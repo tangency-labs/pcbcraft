@@ -18,8 +18,14 @@ pub fn document(ui: &mut Ui, mut add: impl FnMut(&mut Ui, bool)) {
 
 /// Use the shared primary action band after the fields; it stays outside the scrolling body.
 /// An empty Cancel label omits that action because document closing belongs to the workspace.
-pub fn publication(ui: &mut Ui, status: &str, enabled: bool) -> bool {
-    kit::footer(ui, "Publish…", "", enabled, kit::Footer { status: Some(status), confirm: true, ..Default::default() }) == kit::Action::Ok
+pub fn publication(ui: &mut Ui, status: &str, local: bool, enabled: bool) -> bool {
+    kit::footer(
+        ui,
+        if local { "Save to project" } else { "Publish…" },
+        "",
+        enabled,
+        kit::Footer { status: Some(status), confirm: true, ..Default::default() },
+    ) == kit::Action::Ok
 }
 
 /// Keep pad identities and terminal choices aligned with the app's shared selectable tables.
@@ -33,6 +39,7 @@ pub fn mapping(ui: &mut Ui, pads: &[String], selected: &mut Option<String>, mut 
             if table
                 .row_visible(ui, pad, selected.as_ref() == Some(pad), false, |row| {
                     row.cell(|ui| {
+                        crate::theme::selected_row_text(ui, selected.as_ref() == Some(pad));
                         ui.label(pad);
                     });
                     row.cell(|ui| edit(ui, pad));
@@ -141,6 +148,7 @@ pub fn reference_results(ui: &mut Ui, rows: &[crate::library_workspace::TableEnt
             let response = table.row_visible(ui, &entry.key, entry.selected, entry.selected && reveal, |row| {
                 for cell in &entry.cells {
                     row.cell(|ui| {
+                        crate::theme::selected_row_text(ui, entry.selected);
                         ui.add(egui::Label::new(cell).selectable(false).truncate()).on_hover_text(cell);
                     });
                 }
@@ -190,21 +198,7 @@ pub fn documents(ui: &mut Ui, documents: &[(String, bool, String)], selected: Op
         title_bar: false,
         double_click_renames: false,
         rename: None,
-        menu: &[app_bar::TabMenuRow {
-            id: "close",
-            label: "Close",
-            key_on_selected: "",
-            needs_others: false,
-            needs_local_view: false,
-            needs_remote_view: false,
-            icon: "",
-            accent: None,
-            heading: false,
-            separator_before: false,
-            children: &[],
-            checked: false,
-            disabled_tip: None,
-        }],
+        menu: &[kit::Item::action("close", "Close", "")],
         close_name: "Close document",
         close_tip: "Close document",
         more_tip: "Open part documents",

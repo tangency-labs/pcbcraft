@@ -30,9 +30,30 @@ pub(crate) enum Key {
 
 /// Precomputed final copper contacts (including direct pad-to-pad contacts) from a budgeted
 /// copper-edit job, reused so relation finalization never rebuilds the full-board island index.
+/// Both must describe the candidate board being finalized.
 pub(crate) struct Contacts<'a> {
+    /// The candidate's projected pad lands, in footprint order.
     pub(crate) lands: &'a [track::Land],
+    /// Logical islands over node indices in the order lands, tracks, vias, arcs. They must
+    /// partition every node, arcs included, or [`check_with`] rebuilds the islands instead.
     pub(crate) groups: &'a [Vec<usize>],
+}
+
+impl Contacts<'_> {
+    /// Whether the groups partition exactly `nodes` copper nodes: every index is in range and
+    /// the group sizes sum to `nodes`. Groups from a straight-only walk on a board with arcs
+    /// miss the arc nodes and fail this check. Cost is linear in the node count.
+    fn covers(&self, nodes: usize) -> bool {
+        let mut seen = vec![false; nodes];
+        let mut count = 0usize;
+        for &node in self.groups.iter().flatten() {
+            if node >= nodes || std::mem::replace(&mut seen[node], true) {
+                return false;
+            }
+            count += 1;
+        }
+        count == nodes
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -398,6 +419,8 @@ fn diff_arcs(before: &[ArcTrack], after: &[ArcTrack]) -> (Vec<bool>, Vec<usize>,
 /// Refuse a short only on a final changed island containing the land of a relation-named body.
 /// Reuses precomputed final contacts (including direct pad contacts) from a budgeted
 /// `CopperEditJob` when supplied so neither the worker nor commit rebuilds full-board islands.
+/// Groups that do not partition every land, track, via and arc node are ignored, and the
+/// islands are rebuilt with the arc-aware walk when the board has arcs.
 pub(super) fn check_with(
     previous: &Project,
     candidate: &Project,
@@ -487,7 +510,10 @@ pub(super) fn check_with(
     let (mut queries, mut candidates) = (0, 0);
 
     let owned_groups;
-    let groups: &[Vec<usize>] = if let Some(contacts) = precomputed.filter(|_| after.arcs.is_empty()) {
+    // Reuse the job's groups when they partition this board's nodes in the lands, tracks,
+    // vias, arcs order, arc boards included; otherwise rebuild them here.
+    let nodes = after.lands.len() + after.tracks.len() + after.vias.len() + after.arcs.len();
+    let groups: &[Vec<usize>] = if let Some(contacts) = precomputed.filter(|contacts| contacts.covers(nodes)) {
         contacts.groups
     } else {
         let ties = candidate

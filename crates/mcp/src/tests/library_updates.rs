@@ -501,7 +501,7 @@ fn local_footprint_preview_and_apply_return_change_record_with_inspect_false() {
     assert!(applied["delta"].is_object());
 }
 
-/// Local symbol preview and apply are discoverable in MCP and return their full change record even with inspect:false.
+/// Project-only symbol preview and apply are discoverable in MCP and return their full change record even with inspect:false.
 #[test]
 fn local_symbol_preview_and_apply_return_change_record_with_inspect_false() {
     let mut server = server();
@@ -528,12 +528,13 @@ fn local_symbol_preview_and_apply_return_change_record_with_inspect_false() {
         "execute",
         json!({
             "command": PREVIEW_LOCAL_SYMBOL,
-            "params": {"part_instance": component, "item": draft, "expected_revision": rev},
+            "params": {"instances": [component], "item": draft, "expected_revision": rev},
             "inspect": false,
         }),
     ));
     assert_eq!(preview["applied"], false);
-    assert_eq!(preview["part_instance"], component);
+    assert_eq!(preview["instances"][0]["part_instance"], component);
+    assert!(preview["instances"][0]["local_part"].is_null());
     assert_eq!(preview["origin_symbol"], json!({"library":"basic-components","kind":"symbol","id":"resistor","revision":3}));
     assert!(preview["local_symbol"]["library"].as_str().unwrap().starts_with("project-"));
     assert_eq!(preview["delta"]["changed_pin_count"], 1);
@@ -543,7 +544,7 @@ fn local_symbol_preview_and_apply_return_change_record_with_inspect_false() {
         "execute",
         json!({
             "command": APPLY_LOCAL_SYMBOL,
-            "params": {"part_instance": component, "item": draft, "expected_revision": rev},
+            "params": {"instances": [component], "item": draft, "expected_revision": rev},
             "inspect": false,
         }),
     ));

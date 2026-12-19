@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 mod connectivity;
 
+/// Circular copper arcs and circular-arc drawing edges share one board envelope.
 const ARC_FORMAT: &str = "pcbcraft-clipboard/14";
 const NPTH_FORMAT: &str = "pcbcraft-clipboard/7";
 const SLOT_FORMAT: &str = "pcbcraft-clipboard/8";
@@ -31,6 +32,8 @@ const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
 const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
 const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
+/// Carries any drawing, arcs included, and requires a code; older releases refuse the number.
+const CODE_DRAWING_FORMAT: &str = "pcbcraft-clipboard/15";
 
 /// Select the board format for the ratings and hole definitions carried by its circuits.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -170,6 +173,7 @@ pub struct Circuit {
     pub source_sheet: Uuid,
     /// Source sheet name for presentation only.
     pub name: String,
+    source_page: Option<(usize, usize)>,
     fragment: Fragment,
 }
 impl Circuit {
@@ -208,6 +212,8 @@ struct CircuitEnvelope {
     sheet: Uuid,
     name: String,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_page: Option<(usize, usize)>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -317,8 +323,15 @@ impl BoardPastePreview {
 /// Place a drawing using the same transform for pasted geometry and its preview.
 fn transform_drawing(drawing: &mut Drawing, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
     drawing.points = drawing.points.iter().map(|p| crate::clipboard::transformed(*p, anchor, at, turns)).collect::<Result<_, _>>()?;
+    for arc in &mut drawing.arcs {
+        arc.center = crate::clipboard::transformed(arc.center, anchor, at, turns)?;
+    }
     if let Some(text) = &mut drawing.text {
         text.rotation_mdeg = (text.rotation_mdeg + u32::from(turns % 4) * 90_000) % 360_000;
+        drawing.validate().map_err(invalid)?;
+    }
+    if let Some(code) = &mut drawing.code {
+        code.rotation_deg = (code.rotation_deg + u16::from(turns % 4) * 90) % 360;
         drawing.validate().map_err(invalid)?;
     }
     Ok(())
@@ -424,7 +437,8 @@ impl BoardFragment {
     /// component scope. Circuit fragments retain source sheet identities; no flattening is implicit.
     /// Selections containing zones and boards with unsupported copper are refused in full.
     /// Cut also refuses marked test points and vias with their own protection, which no board
-    /// clipboard format carries; Copy drops via protection instead.
+    /// clipboard format carries; Copy drops via protection instead. Likewise Cut refuses vias in a
+    /// stitch group, whose membership no clipboard format carries; Copy leaves the group behind.
     pub fn capture(project: &Project, selection: &BoardSelection, cut: bool) -> Result<Self, CommandError> {
         if !selection.zones.is_empty() {
             return Err(invalid("Zone clipboard copying is not supported yet. Deselect zones before copying or cutting."));
@@ -453,9 +467,14 @@ impl BoardFragment {
         if cut && vias.iter().any(|via| via.protection.is_some()) {
             return Err(invalid("Cut would discard via protection. Use Move to relocate protected vias."));
         }
-        // No board clipboard format carries via protection yet: copies follow the destination's
-        // board default rather than writing a field older readers would refuse.
+        if cut && vias.iter().any(|via| via.stitch_group.is_some()) {
+            return Err(invalid("Cut would discard stitch-group membership. Use Move to relocate grouped vias."));
+        }
+        // No board clipboard format carries stitch groups or via protection yet: copies start
+        // outside any group and follow the destination's board default rather than writing fields
+        // older readers would refuse.
         for via in &mut vias {
+            via.stitch_group = None;
             via.protection = None;
         }
         let components: BTreeSet<_> = footprints.iter().filter_map(Footprint::schematic_owner).collect();
@@ -466,6 +485,7 @@ impl BoardFragment {
             return Err(invalid("a copied footprint must have a live board-eligible schematic component"));
         }
         let mut circuits = Vec::new();
+        let page_order = std::cell::LazyCell::new(|| project.page_order());
         for sheet in project.sheets() {
             let projection = project.for_sheet(sheet.target).ok_or_else(|| invalid("source sheet unavailable"))?;
             let items = circuit_selection(&projection, &components);
@@ -498,7 +518,12 @@ impl BoardFragment {
                 }
             }
             Arc::make_mut(&mut fragment.project).schematic_packages = Arc::new(packages);
-            circuits.push(Circuit { source_sheet: sheet.target.id(), name: sheet.name.into(), fragment });
+            let source_page = connectivity::expression_names(&fragment.project)
+                .next()
+                .and_then(|_| page_order.iter().position(|page| *page == sheet.target))
+                .map(|index| (index + 1, page_order.len()))
+                .filter(|page| *page != (1, 1));
+            circuits.push(Circuit { source_sheet: sheet.target.id(), name: sheet.name.into(), source_page, fragment });
         }
         connectivity::validate(project, &circuits, &components)?;
         let used: BTreeSet<_> = drawings.iter().map(|d| d.layer).chain(tracks.iter().map(|t| t.layer)).chain(arcs.iter().map(|a| a.layer)).collect();
@@ -529,7 +554,7 @@ impl BoardFragment {
 
     /// Decode untrusted bounded text, using native schematic codecs and the existing physical
     /// geometry validators before any destination is addressed or any identity is allocated.
-    /// Footprint lock intent has no clipboard envelope yet and is refused without adoption.
+    /// Refuse footprint lock intent and via stitch groups, which are not part of the clipboard format.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > crate::clipboard::MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));
@@ -539,18 +564,35 @@ impl BoardFragment {
         if envelope.footprints.iter().any(|footprint| footprint.locked) {
             return Err(invalid("footprint locks are not supported by the board clipboard format"));
         }
+        if envelope.vias.iter().any(|via| via.stitch_group.is_some()) {
+            return Err(invalid("via stitch groups are not supported by the board clipboard format"));
+        }
         let assigned = envelope.vias.iter().any(|v| v.net_assignment.is_some());
         let locked = envelope.tracks.iter().any(|track| track.locked) || envelope.vias.iter().any(|via| via.locked);
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
+        let has_drawing_arcs = envelope.drawings.iter().any(|drawing| !drawing.arcs.is_empty());
         let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
         let has_arcs = !envelope.arcs.is_empty();
-        let arc_format = envelope.format == ARC_FORMAT;
+        let code = envelope.drawings.iter().any(|drawing| drawing.code.is_some());
+        let code_format = envelope.format == CODE_DRAWING_FORMAT;
+        // Both carry arcs, text and fills without requiring them.
+        let arc_format = envelope.format == ARC_FORMAT || code_format;
+        let curved = has_arcs || has_drawing_arcs;
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if (!has_arcs && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format
-            || (!has_arcs && !text && filled) != (envelope.format == FILLED_DRAWING_FORMAT) && !arc_format
+        if code != code_format
+            || (has_drawing_arcs && !arc_format)
+            || (!curved && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format
+            || (!curved && !text && filled) != (envelope.format == FILLED_DRAWING_FORMAT) && !arc_format
             || (!matches!(
                 envelope.format.as_str(),
-                ARC_FORMAT | TEXT_DRAWING_FORMAT | FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT
+                ARC_FORMAT
+                    | CODE_DRAWING_FORMAT
+                    | TEXT_DRAWING_FORMAT
+                    | FILLED_DRAWING_FORMAT
+                    | NPTH_FORMAT
+                    | SLOT_FORMAT
+                    | RATED_CIRCUIT_FORMAT
+                    | RATED_SLOT_FORMAT
             ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
@@ -581,6 +623,7 @@ impl BoardFragment {
             if circuit.sheet != fragment.project.sheet_target().id()
                 || fragment.project.id() != envelope.source_project
                 || !sheets.insert(circuit.sheet)
+                || circuit.source_page.is_some_and(|(page, total)| page == 0 || page > total || total > crate::sheets::MAX_SHEETS)
                 || circuit.name.trim() != circuit.name
                 || circuit.name.is_empty()
                 || circuit.name.chars().count() > 200
@@ -593,15 +636,15 @@ impl BoardFragment {
                     return Err(invalid("component occurs in two clipboard circuits"));
                 }
             }
-            circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
+            circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, source_page: circuit.source_page, fragment });
         }
         let pinned_format = circuit_format(&circuits);
         refuse_mixed_arc_clipboard(pinned_format, has_arcs)?;
         if !arc_format && !text && !filled && envelope.format != pinned_format.unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
-        if arc_format != has_arcs {
-            return Err(invalid("board clipboard format does not match its circular copper arcs"));
+        if !code_format && arc_format != curved {
+            return Err(invalid("board clipboard format does not match its circular copper arcs or curved drawings"));
         }
         let mut owners = BTreeSet::new();
         for footprint in &envelope.footprints {
@@ -727,10 +770,12 @@ impl BoardFragment {
         let circuits = self
             .circuits
             .iter()
-            .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
+            .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()?, source_page: c.source_page }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if has_arcs {
+            format: if self.drawings.iter().any(|drawing| drawing.code.is_some()) {
+                CODE_DRAWING_FORMAT
+            } else if has_arcs || self.drawings.iter().any(|drawing| !drawing.arcs.is_empty()) {
                 ARC_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
                 TEXT_DRAWING_FORMAT
@@ -848,6 +893,7 @@ impl BoardFragment {
 
     /// Construct one complete candidate, optionally deferring the expensive copper check for a
     /// preview. Preview snapshots cannot be submitted as project mutations by a caller.
+    /// Pasted vias are placed outside any stitch group (`stitch_group` is cleared on each copy).
     fn build(
         &self,
         destination: &Project,
@@ -914,6 +960,13 @@ impl BoardFragment {
                 }
                 cursor = candidate.allocation_high_water().checked_add(1).ok_or_else(|| invalid("clipboard exhausts object IDs"))?;
                 next = candidate;
+            }
+            for circuit in &self.circuits {
+                let placement = &options.schematic_targets[&circuit.source_sheet];
+                let sheet = next.resolve_sheet(Some(&placement.sheet.to_string()))?;
+                let projection = next.for_sheet(sheet).ok_or_else(|| invalid("destination sheet unavailable"))?;
+                let fragment = &circuit.fragment.project;
+                connectivity::validate_names(fragment, fragment, circuit.source_page, &projection, None, &options.items.net_name_suffix)?;
             }
             next.sheet_index = 0;
             if let Some(accepted) = destination.board.baseline.as_ref() {
@@ -995,6 +1048,7 @@ impl BoardFragment {
             let mut copy = source.clone();
             copy.id = crate::fresh_id()?;
             copy.test_points = Default::default();
+            copy.stitch_group = None;
             copy.at = crate::clipboard::transformed(source.at, self.anchor, at, options.items.quarter_turns)?;
             selected.vias.insert(copy.id);
             Arc::make_mut(&mut next.board).vias.push(copy);
@@ -1019,8 +1073,8 @@ impl BoardFragment {
             board.vias = vias;
         }
         let added = selected.tracks.union(&selected.vias).chain(&selected.arcs).copied().collect();
-        if check_copper && let Some((a, b)) = super::track::short_for_copper_edit(&next, &added, &selected.footprints).map_err(invalid)? {
-            return Err(invalid(format!("pasted copper would connect nets {a} and {b}")));
+        if check_copper && let Some(join) = super::track::short_for_copper_edit(&next, &added, &selected.footprints).map_err(invalid)? {
+            return Err(join.refuse(|a, b| format!("pasted copper would connect nets {a} and {b}"), &Default::default()));
         }
         if !self.footprints.is_empty() {
             next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
@@ -1145,7 +1199,7 @@ impl Session {
         }
         super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change_with_checked_arcs(next)
+        self.change(next)
     }
     /// Revalidate a complete paste at the captured revision and publish one electrical/history
     /// transaction. No unrelated pending board update can be accepted by duplication.
@@ -1173,7 +1227,7 @@ impl Session {
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
         let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change_with_checked_arcs(next)
+        self.change(next)
     }
 }
 

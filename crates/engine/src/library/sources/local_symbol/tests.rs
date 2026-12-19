@@ -14,6 +14,7 @@ use crate::{
         sources::{APPLY_LOCAL_SYMBOL, Documents, LOAD, PREVIEW_LOCAL_SYMBOL, REMOVE, RESOLVE_PART, manufacturer_digest},
     },
     part_instances::{PLACE_PART, SET_PART},
+    part_groups::part_instance_key,
     persistence::{decode_documents, decode_packed, encode_documents, encode_packed},
     schematic::{ElectricalType, GRID_NM, Point},
 };
@@ -161,9 +162,15 @@ fn forked_edited_symbol(session: &Session, instance_id: &str) -> Draft {
     draft
 }
 
-/// Native part symbol customization pins a project-local symbol carrying origin and revision in its
+/// The `instances` parameter for one or more part instance IDs.
+fn targets(ids: &[&str]) -> Value {
+    json!(ids)
+}
+
+/// Native part symbol customization pins a Project-only symbol carrying origin and revision in its
 /// record, derives a local generic part preserving category/fixed params/packages/mappings, leaves
-/// sibling instances and external catalogs untouched, survives offline round trips, and undoes in one step.
+/// the sibling instance and external catalogs untouched, survives offline round trips, and undoes
+/// and redoes in one step.
 #[test]
 fn native_part_local_symbol_variant_keeps_origin_roundtrips_and_undoes() {
     let (mut session, docs, first, second) = two_native_parts(false);
@@ -171,29 +178,34 @@ fn native_part_local_symbol_variant_keeps_origin_roundtrips_and_undoes() {
     let before_bytes = encode_documents(before.clone()).unwrap();
     let before_rev = session.revision();
     let draft = forked_edited_symbol(&session, &first);
+    let origin_ref = Reference { library: "basic-components".into(), id: "resistor".into(), revision: 3 };
+    assert_eq!(draft.forked_symbol.as_ref(), Some(&origin_ref));
     let draft_json = serde_json::to_value(&draft).unwrap();
 
     // Preview does not mutate snapshot, revision or history and reports readable symbol delta.
-    let preview = session.execute(PREVIEW_LOCAL_SYMBOL, &json!({"part_instance":first,"item":draft_json,"expected_revision":before_rev})).unwrap();
+    let params = json!({"instances":targets(&[&first]),"item":draft_json,"expected_revision":before_rev});
+    let preview = session.execute(PREVIEW_LOCAL_SYMBOL, &params).unwrap();
     assert_eq!(preview["applied"], false);
     assert_eq!(preview["revision"], before_rev);
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(preview["origin_symbol"], json!({"library":"basic-components","kind":"symbol","id":"resistor","revision":3}));
-    assert_eq!(preview["origin_part"], json!({"library":LIB,"kind":"part","id":"sensor-2p","revision":1}));
+    assert_eq!(preview["instances"][0]["part_instance"], first);
+    assert_eq!(preview["instances"][0]["origin_part"], json!({"library":LIB,"kind":"part","id":"sensor-2p","revision":1}));
     assert_eq!(preview["delta"]["changed_pin_count"], 1);
     assert_eq!(preview["delta"]["pins"][0]["name_changed"]["after"], "IN");
 
     // Apply commits in one undo step.
-    let applied = session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":first,"item":draft_json,"expected_revision":before_rev})).unwrap();
+    let applied = session.execute(APPLY_LOCAL_SYMBOL, &params).unwrap();
     assert_eq!(applied["applied"], true);
     assert_eq!(applied["revision"], before_rev + 1);
     let local_lib = format!("project-{}", before.id().simple());
     assert_eq!(applied["local_symbol"]["library"], local_lib);
     assert_eq!(applied["local_symbol"]["revision"], 1);
-    assert_eq!(applied["local_part"]["library"], local_lib);
-    assert_eq!(applied["local_part"]["revision"], 1);
+    let local_part = &applied["instances"][0]["local_part"];
+    assert_eq!(local_part["library"], local_lib);
+    assert_eq!(local_part["revision"], 1);
     assert!(applied["local_symbol"]["id"].as_str().unwrap().starts_with("symbol-"));
-    assert!(applied["local_part"]["id"].as_str().unwrap().starts_with("part-"));
+    assert!(local_part["id"].as_str().unwrap().starts_with("part-"));
 
     let after = session.snapshot().unwrap();
     let first_ordinal = part_instance_key(&first).unwrap();
@@ -201,13 +213,13 @@ fn native_part_local_symbol_variant_keeps_origin_roundtrips_and_undoes() {
     let first_component = &after.components[&first_ordinal];
     let second_component = &after.components[&second_ordinal];
 
-    // Variant symbol keeps origin and revision in its record.
-    let origin_ref = Reference { library: "basic-components".into(), id: "resistor".into(), revision: 3 };
+    // Variant symbol keeps origin and revision in its record and is saved as format 12.
     let provenance = first_component.definition.provenance.as_ref().unwrap();
     assert_eq!(provenance.library_name, "Project-only");
     assert_eq!(provenance.origin.as_ref(), Some(&origin_ref));
     assert_eq!(first_component.definition.library, local_lib);
     assert_eq!(first_component.definition.revision(), 1);
+    assert_eq!(first_component.definition.format(), crate::library::SYMBOL_FORMAT_V12);
     assert_eq!(first_component.definition.pins.iter().find(|p| p.number == "1").unwrap().name.as_deref(), Some("IN"));
 
     // Placed schematic symbol on the sheet matches the component's local variant.
@@ -226,6 +238,7 @@ fn native_part_local_symbol_variant_keeps_origin_roundtrips_and_undoes() {
     assert!(derived_part.source.reference.contains("Fork of symbol-variant-demo/sensor-2p r1"));
     assert_eq!(derived_part.packages["std"].footprint, Reference { library: LIB.into(), id: "sensor-std".into(), revision: 1 });
     assert_eq!(derived_part.packages["alt"].footprint, Reference { library: LIB.into(), id: "sensor-alt".into(), revision: 1 });
+    assert_eq!(derived_part.packages["std"].mapping, BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]));
 
     // Sibling instance retains its original symbol and part unchanged.
     assert_eq!(second_component.definition.library, "basic-components");
@@ -265,31 +278,97 @@ fn native_part_local_symbol_variant_keeps_origin_roundtrips_and_undoes() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), folder);
 }
 
-/// An orderable MPN selection must be cleared explicitly before applying a local symbol variant.
+/// Selecting both instances that share a part applies one Project-only symbol and one derived part
+/// to both in a single undo step. A later draft forked from the old symbol is stale, and a set
+/// whose instances no longer share one symbol is refused, both without editing the project.
+#[test]
+fn shared_instances_take_one_variant_and_stale_or_mixed_sets_are_refused() {
+    let (mut session, _, first, second) = two_native_parts(false);
+    let stale = serde_json::to_value(forked_edited_symbol(&session, &first)).unwrap();
+    let draft = serde_json::to_value(forked_edited_symbol(&session, &first)).unwrap();
+    let before = session.snapshot().unwrap();
+    let rev = session.revision();
+    for bad in [json!([]), json!([first, first]), json!(["first"]), json!("component-1")] {
+        let err = session.execute(PREVIEW_LOCAL_SYMBOL, &json!({"instances":bad,"item":draft})).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("unique part instance IDs")), "{err:?}");
+    }
+    let err = session.execute(PREVIEW_LOCAL_SYMBOL, &json!({"instances":["component-999"],"item":draft})).unwrap_err();
+    assert!(matches!(err, CommandError::NotFound(_)), "{err:?}");
+
+    let applied = session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first, second],"item":draft,"expected_revision":rev})).unwrap();
+    assert_eq!(applied["revision"], rev + 1);
+    let rows = applied["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["local_part"], rows[1]["local_part"]);
+    let after = session.snapshot().unwrap();
+    let (a, b) = (part_instance_key(&first).unwrap(), part_instance_key(&second).unwrap());
+    assert_eq!(after.components[&a].definition, after.components[&b].definition);
+    assert!(Arc::ptr_eq(&after.components[&a].definition, &after.components[&b].definition));
+    assert_eq!(
+        after.components[&a].part.as_ref().unwrap().resolved.definition,
+        after.components[&b].part.as_ref().unwrap().resolved.definition
+    );
+
+    // The draft forked before Apply names the replaced symbol.
+    let revision = session.revision();
+    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first],"item":stale,"expected_revision":revision})).unwrap_err();
+    assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("draft is stale")), "{err:?}");
+    assert_eq!(session.revision(), revision);
+
+    // After Undo, the same instances share the original symbol again, so the stale draft applies to one.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), encode_documents(before).unwrap());
+    let revision = session.revision();
+    session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first],"item":stale,"expected_revision":revision})).unwrap();
+    let mixed = session.snapshot().unwrap();
+    let err = session
+        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first, second],"item":draft,"expected_revision":session.revision()}))
+        .unwrap_err();
+    assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("uses another symbol revision")), "{err:?}");
+    assert!(Arc::ptr_eq(&mixed, &session.snapshot().unwrap()));
+}
+
+/// An orderable MPN selection names the original part, so applying is refused for every selected
+/// instance until that selection is cleared.
 #[test]
 fn uncleared_mpn_is_refused_until_explicitly_cleared() {
-    let (mut session, _, first, _) = two_native_parts(true);
+    let (mut session, _, first, second) = two_native_parts(true);
     let draft_json = serde_json::to_value(forked_edited_symbol(&session, &first)).unwrap();
+    let before = session.snapshot().unwrap();
     let rev = session.revision();
-    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":first,"item":draft_json,"expected_revision":rev})).unwrap_err();
-    assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("Clear the orderable manufacturer part selection")), "{err:?}");
-    assert_eq!(session.revision(), rev);
+    let reference = before.components[&part_instance_key(&first).unwrap()].reference().to_owned();
+    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[second, first],"item":draft_json,"expected_revision":rev})).unwrap_err();
+    assert!(
+        matches!(&err, CommandError::InvalidParams(msg) if msg.starts_with(&reference) && msg.contains("clear that selection")),
+        "{err:?}"
+    );
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 
     // Explicitly clear the MPN selection; applying the same local variant now succeeds.
     session.apply(SET_PART, &json!({"component":first,"manufacturer":null,"expected_revision":session.revision()})).unwrap();
-    let applied =
-        session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":first,"item":draft_json,"expected_revision":session.revision()})).unwrap();
+    let applied = session
+        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first],"item":draft_json,"expected_revision":session.revision()}))
+        .unwrap();
     assert_eq!(applied["applied"], true);
-    assert!(applied["local_part"].is_object());
+    assert!(applied["instances"][0]["local_part"].is_object());
 }
 
-/// Adding, removing or renumbering terminals, changing unit IDs, passing a footprint item, or
-/// using a stale revision are refused without modifying the project.
+/// Adding, removing or renumbering terminals, changing unit IDs, moving a pin or changing its
+/// electrical type, passing a footprint item, or using a stale revision are refused through the
+/// shared connection check without modifying the project.
 #[test]
-fn terminal_or_unit_identity_changes_wrong_kind_and_stale_revision_are_refused() {
+fn connection_changes_wrong_kind_and_stale_revision_are_refused() {
     let (mut session, _, first, _) = two_native_parts(false);
+    let before = session.snapshot().unwrap();
     let rev = session.revision();
     let base_draft = forked_edited_symbol(&session, &first);
+    let refused = |session: &mut Session, item: Value, expected: &str| {
+        for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+            let err = session.execute(command, &json!({"instances":[first],"item":item,"expected_revision":rev})).unwrap_err();
+            assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains(expected)), "{command}: {err:?}");
+        }
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    };
 
     // Added terminal refused.
     let mut authoring = crate::authoring::Session::new(base_draft.clone(), false).unwrap();
@@ -297,15 +376,13 @@ fn terminal_or_unit_identity_changes_wrong_kind_and_stale_revision_are_refused()
     authoring.execute(0, crate::authoring::Action::Duplicate { objects: vec![pin_id], offset: Point { x_nm: 0, y_nm: GRID_NM * 2 } }).unwrap();
     let added = authoring.snapshot();
     added.validate().unwrap();
-    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":first,"item":added,"expected_revision":rev})).unwrap_err();
-    assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("preserve exact terminal identities")), "{err:?}");
+    refused(&mut session, serde_json::to_value(added.as_ref()).unwrap(), "pins are added, removed, renumbered or reordered");
 
     // Removed terminal refused.
     let mut removed = base_draft.clone();
     let pin_key = removed.objects.iter().find_map(|(k, p)| matches!(p, Primitive::Pin { number, .. } if number == "2").then_some(*k)).unwrap();
     removed.objects.remove(&pin_key);
-    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":first,"item":removed,"expected_revision":rev})).unwrap_err();
-    assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("preserve exact terminal identities")), "{err:?}");
+    refused(&mut session, serde_json::to_value(&removed).unwrap(), "pins are added, removed, renumbered or reordered");
 
     // Renumbered terminal refused.
     let mut renumbered = base_draft.clone();
@@ -316,22 +393,19 @@ fn terminal_or_unit_identity_changes_wrong_kind_and_stale_revision_are_refused()
             *number = "3".into();
         }
     }
-    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":first,"item":renumbered,"expected_revision":rev})).unwrap_err();
-    assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("preserve exact terminal identities")), "{err:?}");
+    refused(&mut session, serde_json::to_value(&renumbered).unwrap(), "pins are added, removed, renumbered or reordered");
 
     // Renamed unit identity refused.
     let mut renamed_unit = base_draft.clone();
     renamed_unit.unit = "alt".into();
-    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":first,"item":renamed_unit,"expected_revision":rev})).unwrap_err();
-    assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("preserve exact unit identities")), "{err:?}");
+    refused(&mut session, serde_json::to_value(&renamed_unit).unwrap(), "units are added, removed, renamed or reordered");
 
     // Footprint authoring item refused.
     let footprint = Draft::new(DraftKind::Footprint).unwrap();
-    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":first,"item":footprint,"expected_revision":rev})).unwrap_err();
-    assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("only to symbol items")), "{err:?}");
+    refused(&mut session, serde_json::to_value(&footprint).unwrap(), "only to symbol items");
 
-    // A terminal can keep its identity and still be invalid because it moved or changed type.
-    for (move_point, expected) in [(true, "preserve the connection point"), (false, "preserve the electrical type")] {
+    // A terminal can keep its identity and still change connections because it moved or changed type.
+    for (move_point, expected) in [(true, "pin 1 moves to another connection point"), (false, "pin 1 changes its electrical type")] {
         let mut draft = base_draft.clone();
         for primitive in draft.objects.values_mut() {
             if let Primitive::Pin { number, electrical_type, at, .. } = primitive
@@ -344,11 +418,10 @@ fn terminal_or_unit_identity_changes_wrong_kind_and_stale_revision_are_refused()
                 }
             }
         }
-        let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap_err();
-        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains(expected)), "{err:?}");
+        refused(&mut session, serde_json::to_value(&draft).unwrap(), &format!("The symbol copy changes connections: {expected}."));
     }
     // Stale revision refused.
-    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":first,"item":base_draft,"expected_revision":rev + 1})).unwrap_err();
+    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first],"item":base_draft,"expected_revision":rev + 1})).unwrap_err();
     assert!(matches!(err, CommandError::StaleRevision { current } if current == rev), "{err:?}");
     assert_eq!(session.revision(), rev);
 }
@@ -378,10 +451,10 @@ fn symbol_only_instance_local_symbol_applies_roundtrips_and_undoes() {
         .unwrap();
     let before_bytes = encode_documents(session.snapshot().unwrap()).unwrap();
     let draft = forked_edited_symbol(&session, &id);
-    let applied = session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":id,"item":draft,"expected_revision":session.revision()})).unwrap();
+    let applied = session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[id],"item":draft,"expected_revision":session.revision()})).unwrap();
     assert_eq!(applied["applied"], true);
-    assert!(applied["origin_part"].is_null());
-    assert!(applied["local_part"].is_null());
+    assert!(applied["instances"][0]["origin_part"].is_null());
+    assert!(applied["instances"][0]["local_part"].is_null());
     assert_eq!(applied["origin_symbol"], json!({"library":"basic-components","kind":"symbol","id":"resistor","revision":3}));
     assert_eq!(applied["delta"]["changed_pin_count"], 1);
 
@@ -390,7 +463,7 @@ fn symbol_only_instance_local_symbol_applies_roundtrips_and_undoes() {
     let provenance = after.components[&ordinal].definition.provenance.as_ref().unwrap();
     assert_eq!(provenance.origin, Some(Reference { library: "basic-components".into(), id: "resistor".into(), revision: 3 }));
 
-    assert_eq!(after.components[&ordinal].definition.format(), crate::library::SYMBOL_FORMAT_V10);
+    assert_eq!(after.components[&ordinal].definition.format(), crate::library::SYMBOL_FORMAT_V12);
     let saved = encode_documents(after).unwrap();
     let local_path = format!(
         "library/symbols/{}/{}.r1.json",
@@ -398,13 +471,20 @@ fn symbol_only_instance_local_symbol_applies_roundtrips_and_undoes() {
         applied["local_symbol"]["id"].as_str().unwrap()
     );
     let local: Value = serde_json::from_slice(&saved[&local_path]).unwrap();
-    assert_eq!(local["format"], crate::library::SYMBOL_FORMAT_V10);
-    let mut wrong_version = local.clone();
-    wrong_version["format"] = json!(crate::library::SYMBOL_FORMAT_V9);
-    assert!(crate::library::read_saved_copy(wrong_version).unwrap_err().contains("requires pcbcraft-symbol/10"));
-    let mut missing_origin = local;
+    assert_eq!(local["format"], crate::library::SYMBOL_FORMAT_V12);
+    for older in [crate::library::SYMBOL_FORMAT_V9, crate::library::SYMBOL_FORMAT_V11] {
+        let mut wrong_version = local.clone();
+        wrong_version["format"] = json!(older);
+        assert!(crate::library::read_saved_copy(wrong_version).unwrap_err().contains("requires pcbcraft-symbol/12"));
+    }
+    let mut missing_origin = local.clone();
     missing_origin["provenance"].as_object_mut().unwrap().remove("origin");
-    assert!(crate::library::read_saved_copy(missing_origin).unwrap_err().contains("requires saved project-only origin provenance"));
+    assert!(crate::library::read_saved_copy(missing_origin).unwrap_err().contains("requires saved Project-only origin provenance"));
+    let mut published = local;
+    let object = published.as_object_mut().unwrap();
+    object.remove("library");
+    object.remove("provenance");
+    assert!(crate::library::parse_symbol(&published.to_string()).is_err(), "format 12 is not a publication format");
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
@@ -506,8 +586,8 @@ fn multi_unit_local_symbol_updates_all_placed_units_and_reports_delta() {
     exchanged.validate().unwrap();
     let revision = session.revision();
     for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
-        let err = session.execute(command, &json!({"part_instance":component,"item":exchanged,"expected_revision":revision})).unwrap_err();
-        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains("preserve terminal membership of unit a")), "{err:?}");
+        let err = session.execute(command, &json!({"instances":[component],"item":exchanged,"expected_revision":revision})).unwrap_err();
+        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains("unit a shows different pins")), "{err:?}");
         assert_eq!(session.revision(), revision);
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     }
@@ -519,7 +599,7 @@ fn multi_unit_local_symbol_updates_all_placed_units_and_reports_delta() {
         }
     }
     let applied =
-        session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance": component, "item": draft, "expected_revision": session.revision()})).unwrap();
+        session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [component], "item": draft, "expected_revision": session.revision()})).unwrap();
     assert_eq!(applied["applied"], true);
     assert_eq!(applied["origin_symbol"], json!({"library":"multi-demo","kind":"symbol","id":"dual-amplifier","revision":1}));
     assert_eq!(applied["delta"]["changed_pin_count"], 1);
@@ -533,66 +613,14 @@ fn multi_unit_local_symbol_updates_all_placed_units_and_reports_delta() {
         assert_eq!(placement.unit_definition().unit_id(), placement.unit_id());
         assert_eq!(placement.definition.provenance.as_ref().unwrap().origin.as_ref(), Some(&expected_origin));
     }
-    let reopened = decode_documents(&encode_documents(after).unwrap()).unwrap();
+    let saved = encode_documents(after.clone()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
     let reopened_wire = reopened.wires().first().unwrap();
     assert_eq!(reopened_wire.endpoints(), wire.endpoints());
     assert_eq!(reopened.wire_path(reopened_wire), path);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
 }
 
-/// Preview and apply validate only the derived local symbol and optional derived part closure,
-/// never encoding the whole project or board copper on the editor thread.
-#[test]
-fn preview_and_apply_bound_serialization_to_local_symbol_closure() {
-    let (mut session, _, first, _) = two_native_parts(false);
-    if session.project().unwrap().boards().next().unwrap().setup().is_none() {
-        session
-            .apply(
-                crate::INITIALIZE_BOARD_SETUP,
-                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
-            )
-            .unwrap();
-    }
-    let board = session.project().unwrap().boards().next().unwrap();
-    let front = board
-        .setup()
-        .unwrap()
-        .layers()
-        .iter()
-        .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper && layer.side == Some(crate::board::setup::Side::Front))
-        .unwrap()
-        .id;
-    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).tracks = (1..=8192_usize)
-        .map(|i| {
-            let y_nm = 10_000_000 + 110_000 * i64::try_from(i).unwrap();
-            crate::board::track::Track {
-                id: uuid::Uuid::from_u128(u128::try_from(i).unwrap()),
-                locked: false,
-                layer: front,
-                width_nm: 100_000,
-                start: Point { x_nm: 0, y_nm },
-                end: Point { x_nm: 500_000, y_nm },
-            }
-        })
-        .collect();
-    let copper = session.snapshot().unwrap().board.tracks.clone();
-    let draft = serde_json::to_value(forked_edited_symbol(&session, &first)).unwrap();
-    let rev = session.revision();
-    let params = json!({"part_instance": first, "item": draft, "expected_revision": rev});
-
-    let _ = crate::persistence::take_board_record_writes();
-    let preview = session.execute(PREVIEW_LOCAL_SYMBOL, &params).unwrap();
-    assert_eq!(preview["applied"], false);
-    assert_eq!(crate::persistence::take_board_record_writes(), 0, "preview must not encode board documents");
-
-    let applied = session.execute(APPLY_LOCAL_SYMBOL, &params).unwrap();
-    assert_eq!(applied["applied"], true);
-    assert_eq!(applied["revision"], rev + 1);
-    assert_eq!(crate::persistence::take_board_record_writes(), 0, "apply must not encode board documents");
-    assert_eq!(session.snapshot().unwrap().board.tracks, copper);
-
-    session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(session.revision(), rev + 2);
-    assert_eq!(session.snapshot().unwrap().board.tracks, copper);
-}

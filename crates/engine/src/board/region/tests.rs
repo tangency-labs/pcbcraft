@@ -417,6 +417,13 @@ fn pads_include_pad_owned_copper_beyond_the_land_corners() {
     let land = placed.pads.iter().find(|pad| pad.number == "1").unwrap().copper_land_on(front).unwrap();
     let corners = super::points_box(land.corners).unwrap();
     let extent = super::points_box(land.bounds_points()).unwrap();
+
+    let copper_view = view(&session).footprints_for_copper().find(|placed| placed.id == footprint).unwrap();
+    assert_eq!(copper_view.pad_copper_error, None);
+    assert!(copper_view.graphics.is_empty());
+    let copper_land = copper_view.pads.iter().find(|pad| pad.number == "1").unwrap().copper_land_on(front).unwrap();
+    assert_eq!(super::points_box(copper_land.bounds_points()), Some(extent));
+
     // The side where the strap reaches farthest past the land corners.
     let reach = [corners[0] - extent[0], corners[1] - extent[1], extent[2] - corners[2], extent[3] - corners[3]];
     let side = (0..4).max_by(|a, b| reach[*a].total_cmp(&reach[*b])).unwrap();

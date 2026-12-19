@@ -1,10 +1,20 @@
 # Continuous integration
 
 PRs use staged validation so development pushes do not repeat the complete suite.
-Drafts skip CI jobs. Ready code PRs run repository checks, formatting and a quick
-native workspace compile. Adding `approved-for-ci` enables the `linux-tests` job
+Drafts skip CI jobs. Ready code PRs run repository checks, formatting and Clippy
+across all native workspace targets, including test code. The quick job treats
+warnings as errors without running the tests. Adding `approved-for-ci` enables the `linux-tests` job
 with Clippy and tests for the affected packages and their dependents. The
 aggregate `checks` result reports whether the selected stage passed.
+
+## README badge
+
+The badge tracks the latest push to `main`. Yellow indicates a queued or
+running build. Click the badge for the live run list if the image is cached.
+The **Update main CI badge** workflow queries Actions at each transition so
+an older build finishing cannot overwrite the latest result. It publishes
+only `ci.svg` on the dedicated `ci-badge` branch. To refresh the image after
+a publication failure, run that workflow manually from `main`.
 
 ## What runs when
 
@@ -12,7 +22,7 @@ aggregate `checks` result reports whether the selected stage passed.
 | --- | --- |
 | Draft PR | No CI jobs |
 | Documentation-only PR | Markdown, schemas and Python/Node repository checks |
-| Code PR without `approved-for-ci` | Repository checks, formatting and quick native compile |
+| Code PR without `approved-for-ci` | Repository checks, formatting and workspace Clippy with `--all-targets` |
 | Code PR with `approved-for-ci` | Repository checks, formatting, affected-package Clippy and unit/integration tests, plus command-contract comparison |
 | PR changing Cargo manifests, Cargo.lock or deny.toml | Dependency license/source/ban checks in addition to its selected stage |
 | Main code push, merge group or manual CI run | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
@@ -89,13 +99,24 @@ still require a separate run.
 
 The Cargo `ci` profile retains assertions and overflow checks, disables incremental
 builds, and uses reduced debug metadata with optimized dependencies. Shipping
-release and ordinary development profiles are unchanged. Platforms have separate
-cache keys, and only main saves caches. Linux quick and native checks share a
-cache. The native, browser, and WASI jobs cache compiled dependencies and omit
-workspace crate outputs so more targets can fit in the repository's cache
-storage. A cache miss requires a cold build. In full CI, the Linux, Windows and
-macOS test jobs each have 150 minutes for compilation, tests and cache upload.
-The affected-package Linux job on approved PRs has 45 minutes. The default
+release and ordinary development profiles are unchanged. Native Linux, Windows,
+macOS and browser WebAssembly restore one shared Cargo source snapshot. The
+Linux test job refreshes it weekly on successful main runs. The snapshot contains
+registry downloads and Git objects, so Cargo can fetch any new locked inputs
+from the restored snapshot. The archive unpacks into a Cargo home outside the
+checkout so Cargo resolves nested Git dependency workspaces independently.
+
+Each platform and target has a 1 GiB local sccache for libraries from the SolidCraft
+Git repository, including SolidCore. The action selects those packages from
+`Cargo.lock`. A pin change can restore the previous compiler archive for the same
+platform and toolchain. sccache matches individual compiler inputs before reuse,
+and successful main builds can publish under the new key. GitHub handles eviction
+of older archives. Linux quick and native checks share a cache, and PRs restore
+without publishing. WASI retains its separate compiled dependency cache.
+
+In full CI, the Linux, Windows and macOS test jobs each have 150 minutes for
+compilation, tests and cache upload. Quick Linux checks have 30 minutes and
+affected-package Linux checks have 90 minutes to allow for cold runs. The default
 runners are `ubuntu-latest`, `windows-latest` and `macos-latest`.
 `CI_RUNNER`, `CI_RUNNER_WINDOWS` and `CI_RUNNER_MACOS` select provisioned runners.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting

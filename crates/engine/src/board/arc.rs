@@ -1,5 +1,5 @@
-//! Exact authored circular copper arcs. Conductive consumers refuse these records until they
-//! support the same circular contour; storing an arc never substitutes its endpoint chord.
+//! Exact authored circular copper arcs. Geometry that reads copper uses the same circular
+//! contour, or refuses the board; an arc is never replaced by its endpoint chord.
 use super::{setup::LayerPurpose, view::BoardView};
 use crate::{CommandError, Project, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,27 @@ pub const TRANSFORM_ARCS: &str = "pcb.transform_arc_tracks";
 /// Storage bound independent of the straight-segment budget.
 pub const MAX_ARCS: usize = 4096;
 /// Shared refusal text for consumers without a circular copper contour.
-pub const UNSUPPORTED: &str = "circular copper arcs are stored but unsupported by this geometry operation";
+pub const UNSUPPORTED: &str = "this operation does not support boards with circular tracks yet; \
+     remove the circular tracks or replace them with straight ones first";
+
+/// Whether `command` must be refused on a board that holds circular tracks.
+///
+/// This list is an exception list: a command that is not named here runs on arc boards. So when
+/// you add a command, or give one a new check, judge it. It may stay off the list when it
+/// neither reads nor changes copper, or when every copper check it relies on sees
+/// [`BoardView::arc_tracks`]. Add it here when a check would pass over the arcs in silence,
+/// because then it could accept a short or a lost connection. A command that supports arcs
+/// except for one option refuses that option in its own handler instead, as `pcb.move_items`
+/// does for `preserve_contacts`.
+///
+/// Why each entry is here:
+/// - merging tracks looks for other copper at a joint among vias and pads only;
+/// - unrouting and the voltage-drop context walk pads, straight tracks and vias only;
+/// - a board cannot hold teardrops and circular tracks together.
+pub(crate) fn lacks_support(command: &str) -> bool {
+    use super::{power, teardrop, track};
+    matches!(command, track::MERGE_TRACKS | track::UNROUTE_CONNECTION | power::VOLTAGE_DROP_CONTEXT | teardrop::EDIT_TEARDROPS)
+}
 
 /// Direction from start to end in board coordinates (X right, Y down).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -86,23 +106,7 @@ impl ArcTrack {
         {
             return Err("an arc needs non-nil identities, bounded points and a supported track width".into());
         }
-        if self.center == self.start || self.center == self.end || self.start == self.end {
-            return Err("an arc needs a nonzero radius and distinct ends; full circles are unsupported".into());
-        }
-        let (a, b) = (self.radius_squared_nm2()?, squared_distance(self.center, self.end));
-        let (large, small) = (a.max(b), a.min(b));
-        let delta = large - small;
-        // Bounded coordinates are below ±1 m: the squared inequality fits i128.
-        if delta > 1 && (delta - 1) * (delta - 1) > 4 * small {
-            return Err("arc endpoint is more than 1 nm off its circle".into());
-        }
-        // Distinct ends on the same radial ray still have zero angular sweep.
-        let (sx, sy) = (self.start.x_nm as i128 - self.center.x_nm as i128, self.start.y_nm as i128 - self.center.y_nm as i128);
-        let (ex, ey) = (self.end.x_nm as i128 - self.center.x_nm as i128, self.end.y_nm as i128 - self.center.y_nm as i128);
-        if sx * ey == sy * ex && sx * ex + sy * ey > 0 {
-            return Err("an arc needs a nonzero angular sweep".into());
-        }
-        Ok(())
+        validate_arc_geometry(self.center, self.start, self.end)
     }
 
     /// Shift `center`, `start` and `end` by exact integer nanometres, preserving radius and sweep.
@@ -264,8 +268,33 @@ fn mirror_point_about(point: Point, anchor: Point, axis: crate::schematic::Mirro
     }
     Ok(next)
 }
+/// Validate circular arc endpoints and center against the shared 1 nm circle contract.
+/// This is an allowance for quantizing one authored endpoint, not a tolerance for detecting
+/// contact between separate edges. Rejects invalid coordinates, endpoints and sweeps.
+pub(crate) fn validate_arc_geometry(center: Point, start: Point, end: Point) -> Result<(), String> {
+    if [center, start, end].iter().any(|p| !crate::wire::valid_point(p)) {
+        return Err("arc coordinates are out of range".into());
+    }
+    if center == start || center == end || start == end {
+        return Err("an arc needs a nonzero radius and distinct ends; full circles are unsupported".into());
+    }
+    let (a, b) = (squared_distance(center, start), squared_distance(center, end));
+    let (large, small) = (a.max(b), a.min(b));
+    let delta = large - small;
+    // Bounded coordinates are below ±1 m: the squared inequality fits i128.
+    if delta > 1 && (delta - 1) * (delta - 1) > 4 * small {
+        return Err("arc endpoint is more than 1 nm off its circle".into());
+    }
+    // Distinct ends on the same radial ray still have zero angular sweep.
+    let (sx, sy) = (start.x_nm as i128 - center.x_nm as i128, start.y_nm as i128 - center.y_nm as i128);
+    let (ex, ey) = (end.x_nm as i128 - center.x_nm as i128, end.y_nm as i128 - center.y_nm as i128);
+    if sx * ey == sy * ex && sx * ex + sy * ey > 0 {
+        return Err("an arc needs a nonzero angular sweep".into());
+    }
+    Ok(())
+}
 /// Squared distance after coordinate validation; the ±1 m bounds fit i128.
-fn squared_distance(a: Point, b: Point) -> i128 {
+pub(super) fn squared_distance(a: Point, b: Point) -> i128 {
     let (x, y) = (a.x_nm as i128 - b.x_nm as i128, a.y_nm as i128 - b.y_nm as i128);
     x * x + y * y
 }
@@ -310,7 +339,7 @@ impl<'a> BoardView<'a> {
         if self.arc_tracks().is_empty() { Ok(()) } else { Err(UNSUPPORTED.into()) }
     }
     /// Refuse incomplete conductive results while teardrop intents are present.
-    pub(super) fn require_no_teardrops(self) -> Result<(), String> {
+    pub fn require_no_teardrops(self) -> Result<(), String> {
         if self.teardrops().is_empty() { Ok(()) } else { Err(super::teardrop::UNSUPPORTED.into()) }
     }
 }
@@ -383,8 +412,8 @@ impl Session {
         arcs.sort_by_key(|a| a.id);
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).arcs = arcs.clone();
-        if let Some((a, b)) = super::track::short_for_copper_edit(&next, &selected, &BTreeSet::new()).map_err(CommandError::InvalidParams)? {
-            return Err(CommandError::InvalidParams(format!("This arc transform would connect nets {a} and {b}.")));
+        if let Some(join) = super::track::short_for_copper_edit(&next, &selected, &BTreeSet::new()).map_err(CommandError::InvalidParams)? {
+            return Err(join.refuse(|a, b| format!("This arc transform would connect nets {a} and {b}."), &Default::default()));
         }
         let before = &project.board.arcs;
         let changed = before != &arcs;

@@ -2,7 +2,7 @@
 use super::{Record, Selection};
 use crate::{
     library::{
-        parts::{Category, ManufacturerPart, PartDefinition, Reference},
+        parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference},
         sources::ResolvedPart,
     },
     persistence::Documents,
@@ -53,11 +53,19 @@ fn write<T: serde::Serialize>(documents: &mut Documents, kind: &str, reference: 
 pub(crate) struct DependencyEncoding {
     phase: u8,
     footprint: Option<String>,
+    model: Option<Reference>,
 }
 
 impl DependencyEncoding {
-    /// Retain the exact bytes of at most one dependency; return true after the complete closure.
-    pub(crate) fn step(&mut self, selection: &Selection, documents: &mut Documents) -> Result<bool, String> {
+    /// Retain at most one dependency, checking packaged assets on each footprint against the
+    /// project just as on open. Return true after the complete closure, including unused packages.
+    pub(crate) fn step(
+        &mut self,
+        selection: &Selection,
+        payloads: &crate::persistence::assets::Payloads,
+        documents: &mut Documents,
+        footprint_steps: &mut BTreeSet<String>,
+    ) -> Result<bool, String> {
         match self.phase {
             0 => write(documents, "parts", &selection.resolved.definition.reference(), selection.resolved.definition.as_ref())?,
             1 => {
@@ -72,6 +80,8 @@ impl DependencyEncoding {
                     |key| choices.range((std::ops::Bound::Excluded(key.clone()), std::ops::Bound::Unbounded)).next(),
                 );
                 if let Some((key, footprint)) = next {
+                    crate::persistence::assets::check_references(footprint, payloads)?;
+                    footprint_steps.extend(crate::persistence::assets::footprint_steps(footprint).cloned());
                     let reference = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision };
                     insert(documents, path("footprints", &reference)?, crate::board::definition::write_saved(footprint)?)?;
                     self.footprint = Some(key.clone());
@@ -79,6 +89,18 @@ impl DependencyEncoding {
                 }
             }
             3 => {
+                let models = &selection.resolved.models;
+                let next = self.model.as_ref().map_or_else(
+                    || models.first_key_value(),
+                    |key| models.range((std::ops::Bound::Excluded(key.clone()), std::ops::Bound::Unbounded)).next(),
+                );
+                if let Some((reference, model)) = next {
+                    insert(documents, path("models", reference)?, model.encode()?.into_bytes())?;
+                    self.model = Some(reference.clone());
+                    return Ok(false);
+                }
+            }
+            4 => {
                 if let Some(manufacturer) = &selection.manufacturer {
                     write(documents, "manufacturer-parts", &manufacturer.reference(), manufacturer.as_ref())?;
                 }
@@ -99,8 +121,26 @@ fn text<'a>(documents: &'a Documents, used: &mut BTreeSet<String>, kind: &str, r
     used.insert(path);
     Ok(text)
 }
+/// The symbol a stored part record pins, for a record (a variant's substitute) whose symbol no
+/// component supplies. The part is read again, with every check, when its selection is resolved.
+pub(crate) fn part_symbol(documents: &Documents, reference: &Reference) -> Result<Reference, String> {
+    let path = path("parts", reference)?;
+    let bytes = documents.get(&path).ok_or_else(|| format!("Missing pinned dependency {path}."))?;
+    let part = PartDefinition::read_saved(std::str::from_utf8(bytes).map_err(|error| format!("{path}: {error}"))?)?;
+    part.symbol.ok_or_else(|| format!("{path}: the pinned part has no symbol"))
+}
+/// Read a pinned model record. A missing, unreadable or foreign record is not pinned: it never
+/// blocks the open, the binding stays, and the next save that re-encodes leaves the file out.
+fn pinned_model(documents: &Documents, used: &mut BTreeSet<String>, reference: &Reference) -> Option<Arc<ModelRecord>> {
+    let path = path("models", reference).ok()?;
+    let bytes = documents.get(&path)?;
+    used.insert(path);
+    let record = ModelRecord::read(std::str::from_utf8(bytes).ok()?).ok()?;
+    (record.reference() == *reference).then(|| Arc::new(record))
+}
 impl Reader {
-    /// Rebuild exact relationships from native files. Missing, foreign or conflicting records reject the project.
+    /// Rebuild exact relationships from native files. Missing, foreign or conflicting records reject the
+    /// project, apart from bound model records, which are pinned only when readable.
     pub(crate) fn selection(
         &mut self,
         record: Record,
@@ -133,7 +173,13 @@ impl Reader {
                 package.validate_definitions(&symbol, &footprint)?;
                 footprints.insert(id.clone(), footprint);
             }
-            let resolved = Arc::new(ResolvedPart { definition: part, symbol: Some(symbol), category, footprints });
+            let models = part
+                .packages
+                .values()
+                .filter_map(|package| package.model.as_ref()?.definition())
+                .filter_map(|reference| Some((reference.clone(), pinned_model(documents, used, reference)?)))
+                .collect();
+            let resolved = Arc::new(ResolvedPart { definition: part, symbol: Some(symbol), category, footprints, models });
             self.parts.insert(record.definition, resolved.clone());
             resolved
         };

@@ -1,11 +1,6 @@
 //! Fork and apply project-local footprint variants to one part instance without editing any external library.
 use super::{Key, Kind, Reference, ResolvedPart, inventory::Inventory};
-use crate::{
-    CommandError, Session,
-    board::{definition::FootprintDefinition, footprint_delta},
-    part_groups::part_instance_key,
-    part_instances::Selection,
-};
+use crate::{CommandError, Session, board::footprint_delta, part_groups::part_instance_key, part_instances::Selection};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -28,13 +23,13 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     let item_bytes = serde_json::to_vec(item_value).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let item = crate::authoring::Item::decode(&item_bytes).map_err(CommandError::InvalidParams)?;
     if item.kind != crate::authoring::Kind::Footprint {
-        return Err(CommandError::InvalidParams("Project-local variants apply only to footprint items.".into()));
+        return Err(CommandError::InvalidParams("Project-only variants apply only to footprint items.".into()));
     }
-    let native = item.export_native().map_err(CommandError::InvalidParams)?;
-    let mut derived: FootprintDefinition = serde_json::from_value(native).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let mut derived = item.export_project_footprint(&project.asset_payloads).map_err(CommandError::InvalidParams)?;
 
     let placement = project.board.footprint_for_part_instance(instance.ordinal);
-    let assignment = project.package_assignments().get(&instance.ordinal);
+    let effective_assignments = project.effective_package_assignments();
+    let assignment = effective_assignments.get(&instance.ordinal);
     if let Some(placement) = placement {
         if placement.library.is_none() || placement.mapping.is_none() {
             return Err(CommandError::InvalidParams(
@@ -70,11 +65,19 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
         return Err(CommandError::InvalidParams("Placed footprint definition disagrees with the pinned package choice.".into()));
     }
 
+    if let Some(origin) = &item.forked_footprint
+        && (origin.library != pinned.library || origin.id != pinned.id || origin.revision != pinned.revision)
+    {
+        return Err(CommandError::InvalidParams(
+            "This footprint draft is stale because the part instance's footprint changed; fork the current footprint again.".into(),
+        ));
+    }
+
     let old_pads: BTreeSet<&str> = pinned.pads.iter().map(|pad| pad.number.as_str()).collect();
     let new_pads: BTreeSet<&str> = derived.pads.iter().map(|pad| pad.number.as_str()).collect();
     if old_pads != new_pads {
         return Err(CommandError::InvalidParams(
-            "Project-local footprint variants must preserve exact pad identities; add, remove or renumber pads through an explicit part/mapping edit."
+            "Project-only footprint variants must preserve exact pad identities; add, remove or renumber pads through an explicit part/mapping edit."
                 .into(),
         ));
     }
@@ -93,7 +96,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     let (derived_selection, origin_part, local_part, package) = if let Some(selection) = &instance.part {
         if selection.manufacturer.is_some() {
             return Err(CommandError::InvalidParams(
-                "Clear the orderable manufacturer part selection before applying a project-local footprint variant.".into(),
+                "Clear the orderable manufacturer part selection before applying a Project-only footprint variant.".into(),
             ));
         }
         let package_id =
@@ -127,6 +130,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
             symbol: selection.resolved.symbol.clone(),
             category: selection.resolved.category.clone(),
             footprints,
+            models: selection.resolved.models.clone(),
         });
         let next_selection = Selection {
             resolved: derived_resolved,
@@ -151,7 +155,13 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     };
 
     let delta = if let Some(placement) = placement {
-        let comparison = footprint_delta::compare(&project.board, placement, &pinned, &derived, None)?;
+        let comparison = footprint_delta::compare(&project.board, placement, &pinned, &derived, None).map_err(|error| match error {
+            CommandError::CapExceeded(_) => CommandError::CapExceeded(format!(
+                "The {} loose-end row limit was exceeded. Restore pad contacts or reroute affected copper before retrying; no partial report was returned.",
+                footprint_delta::MAX_LOOSE_ENDS
+            )),
+            other => other,
+        })?;
         Some(serde_json::to_value(comparison).map_err(|error| CommandError::InvalidParams(error.to_string()))?)
     } else {
         None
@@ -165,16 +175,6 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     next_assignment.library = derived.library.clone();
     next_assignment.definition = derived.id.clone();
     next_assignment.definition_revision = derived.revision;
-
-    let mut closure = crate::persistence::Documents::new();
-    if let Some(next_selection) = &derived_selection {
-        let mut encoding = crate::part_instances::storage::DependencyEncoding::default();
-        while !encoding.step(next_selection, &mut closure).map_err(CommandError::InvalidParams)? {}
-    } else {
-        let path = format!("library/footprints/{}/{}.r{}.json", derived.library, derived.id, derived.revision);
-        let bytes = crate::board::definition::write_saved(&derived).map_err(CommandError::InvalidParams)?;
-        crate::part_instances::storage::insert(&mut closure, path, bytes).map_err(CommandError::InvalidParams)?;
-    }
 
     let mut candidate = project.clone();
     if let Some(next_selection) = derived_selection {
@@ -206,9 +206,14 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     }
     crate::part_instances::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
     Inventory::from_project(&candidate).map_err(CommandError::InvalidParams)?;
+    // Count the actual saved set, including shared definitions, baseline pins and retained assets.
+    // The encoder also validates the derived dependency closure and collects its STEP references.
+    crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
 
     if apply {
         session.change(candidate)?;
+    } else {
+        session.prepare_change_with_relocated_anchors(candidate, &std::collections::BTreeMap::new())?;
     }
 
     Ok(json!({

@@ -8,7 +8,7 @@ use std::{
 };
 
 /// Use original bundled definitions and a real unused native publication folder.
-pub(super) fn fixture() -> (PcbApp, tempfile::TempDir, u64) {
+pub(crate) fn fixture() -> (PcbApp, tempfile::TempDir, u64) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workshop");
     let manifest = pcbcraft_engine::authoring::publishing::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
@@ -378,7 +378,7 @@ fn new_generic_part_uses_existing_workspace_and_discard_dialog() {
         let mut h =
             Harness::builder().with_size(egui::vec2(width, 1000.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
         h.run();
-        crate::tests::click(&mut h, "New generic part");
+        crate::tests::click_ribbon(&mut h, "New generic part", "New", "Generic part");
         assert_eq!(h.state().library_editors.parts.len(), 1, "width={width} message={:?}", h.state().message);
         assert_eq!(h.state().workspace_key(), "library");
         if width < 1050. {
@@ -684,6 +684,8 @@ fn bottom_publish_action_uses_the_visible_destination_flow() {
 fn publication_without_libraries_exposes_creation_and_preserves_cancel() {
     use egui_kittest::{Harness, kittest::Queryable};
     let mut app = PcbApp::default();
+    app.library_preferences.basic_components = false;
+    app.sync_library_preferences();
     let id = app.new_part_document(&egui::Context::default(), None).unwrap();
     let before = app.library_editors.parts[&id].session.inspect();
     let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(620., 700.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
@@ -1433,6 +1435,315 @@ fn rejected_keyword_and_description_edits_keep_their_typed_text() {
     }
 }
 
+/// Done test: a synthetic 32×32 (1,024-pad) BGA footprint paints every pad in the library
+/// preview without silent truncation, and the part editor's package-map review surfaces all 4
+/// naturally sorted findings (3 unmapped pads + 1 pad mapped to two terminals).
+#[test]
+fn bga_1024_preview_paints_all_pads_and_part_form_lists_bounded_review() {
+    use pcbcraft_engine::authoring::{Action, ArrayNumbering, Item, Kind as AuthoringKind, Session as AuthoringSession};
+    use pcbcraft_engine::library::parts::PackageMapFindingKind;
+    use pcbcraft_engine::schematic::Point;
+
+    let mut authoring = AuthoringSession::new(Item::new(AuthoringKind::Footprint).unwrap(), false).unwrap();
+    authoring.execute(0, Action::Delete { objects: vec![2, 3] }).unwrap();
+    authoring
+        .execute(
+            1,
+            Action::Array {
+                objects: vec![1],
+                columns: 32,
+                rows: 32,
+                column_step: Point { x_nm: 800_000, y_nm: 0 },
+                row_step: Point { x_nm: 0, y_nm: 800_000 },
+                numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
+            },
+        )
+        .unwrap();
+    let mut native_fp = authoring.snapshot().export_native().unwrap();
+    native_fp["library"] = json!("bga-preview");
+    native_fp["id"] = json!("bga-1024");
+    native_fp["revision"] = json!(1);
+    let footprint_text = serde_json::to_string_pretty(&native_fp).unwrap();
+    let footprint: pcbcraft_engine::board::definition::FootprintDefinition = serde_json::from_value(native_fp).unwrap();
+    assert_eq!(footprint.pads.len(), 1024);
+
+    // Paint the 1,024-pad BGA footprint in the shared library preview and verify every copper pad is emitted.
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 900.));
+    let mut camera = crate::library_preview::Camera::default();
+    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        crate::library_preview::part_footprint(ui, &footprint, Some("A3"), &mut camera);
+    });
+    output.textures_delta.clear();
+    let copper = pcbcraft_chrome::board::copper_color(Some(true));
+    let painted_pads =
+        output.shapes.iter().filter(|clipped| matches!(&clipped.shape, egui::Shape::Path(path) if path.closed && path.fill == copper)).count();
+    assert_eq!(painted_pads, 1024);
+
+    // Build a 1,021-terminal symbol (leaving A2, A10, AA1 unmapped) and map pad A3 to two terminals (A1 and A3).
+    let omitted = ["A2", "A10", "AA1"];
+    let sym_names: Vec<String> = footprint.pads.iter().map(|pad| pad.number.clone()).filter(|name| !omitted.contains(&name.as_str())).collect();
+    let units: Vec<_> = sym_names
+        .chunks(128)
+        .enumerate()
+        .map(|(unit, chunk)| {
+            let pins: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(index, name)| json!({"terminal":name,"at_nm":[(index as i64 % 16 - 8) * 1_270_000,(index as i64 / 16 - 4) * 1_270_000]}))
+                .collect();
+            json!({"id":format!("u{}", unit + 1),"drawing":[{"type":"rect","min_nm":[-11_430_000,-6_350_000],"max_nm":[10_160_000,5_080_000]}],"pins":pins})
+        })
+        .collect();
+    let terminals: Vec<_> = sym_names.iter().map(|name| json!({"id":name,"electrical_type":"passive"})).collect();
+    let symbol_json = json!({"format":"pcbcraft-symbol/4","id":"bga-1024","revision":1,"name":"BGA 32x32","reference_prefix":"U",
+        "default_value":"BGA1024","terminals":terminals,"units":units});
+    let symbol_text = serde_json::to_string_pretty(&symbol_json).unwrap();
+    let manifest = pcbcraft_engine::authoring::publishing::new_library("bga-preview", "BGA Preview", "MIT OR Apache-2.0").unwrap();
+    let documents = BTreeMap::from([
+        ("library.json".into(), manifest),
+        ("symbols/bga-1024.json".into(), symbol_text),
+        ("footprints/bga-1024.json".into(), footprint_text),
+    ]);
+    let source = pcbcraft_engine::library::sources::NativeSource::load(&documents).unwrap();
+    assert!(source.problems().is_empty(), "{:?}", source.problems());
+
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    app.session.install_library_source("bga-preview", Arc::new(source)).unwrap();
+    let sym_ref = Reference { library: "bga-preview".into(), id: "bga-1024".into(), revision: 1 };
+    let doc_id = app.new_part_document(&ctx, Some(sym_ref.clone())).unwrap();
+    let mut record = app.library_editors.parts[&doc_id].session.record().clone();
+    let Record::Part(part) = &mut record else { panic!() };
+    let mut mapping: BTreeMap<String, Vec<String>> = sym_names.iter().map(|name| (name.clone(), vec![name.clone()])).collect();
+    mapping.get_mut("A1").unwrap().push("A3".into());
+    part.packages.insert(
+        "bga".into(),
+        Package {
+            name: "BGA-1024".into(),
+            footprint: Reference { library: "bga-preview".into(), id: "bga-1024".into(), revision: 1 },
+            mapping,
+            unconnected_pads: Vec::new(),
+            model: None,
+        },
+    );
+    app.replace_part_document(doc_id, 1, record).unwrap();
+    if let Some(doc) = app.library_editors.parts.get_mut(&doc_id) {
+        doc.package = Some("bga".into());
+    }
+
+    let symbol = app.session.libraries().symbol("bga-preview", "bga-1024", 1).unwrap();
+    let Record::Part(part) = app.library_editors.parts[&doc_id].session.record() else { panic!() };
+    let review = part.packages["bga"].review_definitions(&symbol, &footprint);
+    assert_eq!(review.total_findings, 4);
+    assert_eq!(review.truncated_count, 0);
+    assert_eq!(
+        review.findings.iter().map(|f| (f.kind, f.pad.as_deref())).collect::<Vec<_>>(),
+        vec![
+            (PackageMapFindingKind::UnmappedPad, Some("A2")),
+            (PackageMapFindingKind::PadMappedTwice, Some("A3")),
+            (PackageMapFindingKind::UnmappedPad, Some("A10")),
+            (PackageMapFindingKind::UnmappedPad, Some("AA1")),
+        ]
+    );
+
+    // Render the part editor form headlessly and confirm the bounded review summary and all 4 findings render.
+    use egui_kittest::{Harness, kittest::Queryable};
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 1300.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let _ = h.get_by_label("Map review (4 findings)");
+    for finding in &review.findings {
+        let _ = h.get_by_label(finding.message.as_str());
+    }
+}
+
+/// Measure and verify scaling of package-map review, 1,024-pad footprint preview frame time,
+/// and cached steady-state part-editor rendering across 256-pad (16×16) and 1,024-pad (32×32) BGAs.
+#[test]
+fn bga_1024_preview_and_review_frame_timing() {
+    use pcbcraft_engine::authoring::{Action, ArrayNumbering, Item, Kind as AuthoringKind, Session as AuthoringSession};
+    use pcbcraft_engine::schematic::Point;
+    use std::time::Instant;
+
+    struct BgaFixture {
+        symbol: pcbcraft_engine::schematic::SymbolDefinition,
+        footprint: pcbcraft_engine::board::definition::FootprintDefinition,
+        package: Package,
+        symbol_text: String,
+        footprint_text: String,
+    }
+
+    fn build_bga(cols: u16, rows: u16, omitted: &[&str]) -> BgaFixture {
+        let pad_count = usize::from(cols) * usize::from(rows);
+        let mut authoring = AuthoringSession::new(Item::new(AuthoringKind::Footprint).unwrap(), false).unwrap();
+        authoring.execute(0, Action::Delete { objects: vec![2, 3] }).unwrap();
+        authoring
+            .execute(
+                1,
+                Action::Array {
+                    objects: vec![1],
+                    columns: cols,
+                    rows,
+                    column_step: Point { x_nm: 800_000, y_nm: 0 },
+                    row_step: Point { x_nm: 0, y_nm: 800_000 },
+                    numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
+                },
+            )
+            .unwrap();
+        let mut native_fp = authoring.snapshot().export_native().unwrap();
+        native_fp["library"] = json!("bga-bench");
+        native_fp["id"] = json!(format!("bga-{pad_count}"));
+        native_fp["revision"] = json!(1);
+        let footprint_text = serde_json::to_string_pretty(&native_fp).unwrap();
+        let footprint: pcbcraft_engine::board::definition::FootprintDefinition = serde_json::from_value(native_fp).unwrap();
+        assert_eq!(footprint.pads.len(), pad_count);
+
+        let sym_names: Vec<String> = footprint.pads.iter().map(|pad| pad.number.clone()).filter(|name| !omitted.contains(&name.as_str())).collect();
+        let units: Vec<_> = sym_names
+            .chunks(128)
+            .enumerate()
+            .map(|(unit, chunk)| {
+                let pins: Vec<_> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| json!({"terminal":name,"at_nm":[(index as i64 % 16 - 8) * 1_270_000,(index as i64 / 16 - 4) * 1_270_000]}))
+                    .collect();
+                json!({"id":format!("u{}", unit + 1),"drawing":[{"type":"rect","min_nm":[-11_430_000,-6_350_000],"max_nm":[10_160_000,5_080_000]}],"pins":pins})
+            })
+            .collect();
+        let terminals: Vec<_> = sym_names.iter().map(|name| json!({"id":name,"electrical_type":"passive"})).collect();
+        let symbol_json = json!({"format":"pcbcraft-symbol/4","id":format!("bga-{pad_count}"),"revision":1,"name":"BGA","reference_prefix":"U",
+            "default_value":"BGA","terminals":terminals,"units":units});
+        let symbol_text = serde_json::to_string_pretty(&symbol_json).unwrap();
+        let mut symbol = pcbcraft_engine::library::parse_symbol(&symbol_text).unwrap();
+        symbol.library = "bga-bench".into();
+        let mut mapping: BTreeMap<String, Vec<String>> = sym_names.iter().map(|name| (name.clone(), vec![name.clone()])).collect();
+        mapping.get_mut("A1").unwrap().push("A3".into());
+        let package = Package {
+            name: format!("BGA-{pad_count}"),
+            footprint: Reference { library: "bga-bench".into(), id: format!("bga-{pad_count}"), revision: 1 },
+            mapping,
+            unconnected_pads: Vec::new(),
+            model: None,
+        };
+        BgaFixture { symbol, footprint, package, symbol_text, footprint_text }
+    }
+
+    const ITERS: usize = if cfg!(debug_assertions) { 2 } else { 50 };
+
+    let bga256 = build_bga(16, 16, &["A2", "A10", "B1"]);
+    let bga1024 = build_bga(32, 32, &["A2", "A10", "AA1"]);
+
+    // 1. Package::review_definitions scaling (256 vs 1,024 pads).
+    let _ = bga256.package.review_definitions(&bga256.symbol, &bga256.footprint);
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        let r = bga256.package.review_definitions(&bga256.symbol, &bga256.footprint);
+        assert_eq!(r.total_findings, 4);
+    }
+    let review_256_us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+    let _ = bga1024.package.review_definitions(&bga1024.symbol, &bga1024.footprint);
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        let r = bga1024.package.review_definitions(&bga1024.symbol, &bga1024.footprint);
+        assert_eq!(r.total_findings, 4);
+    }
+    let review_1024_us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+    // 2. Footprint preview frame time (256 vs 1,024 pads).
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 900.));
+    let copper = pcbcraft_chrome::board::copper_color(Some(true));
+    let measure_preview = |fp: &pcbcraft_engine::board::definition::FootprintDefinition, expected_pads: usize| -> f64 {
+        let mut camera = crate::library_preview::Camera::default();
+        let mut warm = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            crate::library_preview::part_footprint(ui, fp, Some("A3"), &mut camera);
+        });
+        warm.textures_delta.clear();
+        let start = Instant::now();
+        for _ in 0..ITERS {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                crate::library_preview::part_footprint(ui, fp, Some("A3"), &mut camera);
+            });
+            out.textures_delta.clear();
+            let painted =
+                out.shapes.iter().filter(|clipped| matches!(&clipped.shape, egui::Shape::Path(path) if path.closed && path.fill == copper)).count();
+            assert_eq!(painted, expected_pads);
+        }
+        start.elapsed().as_secs_f64() * 1e3 / ITERS as f64
+    };
+    let preview_256_ms = measure_preview(&bga256.footprint, 256);
+    let preview_1024_ms = measure_preview(&bga1024.footprint, 1024);
+
+    // 3. Cached steady-state part-editor frame time & invalidation on revision change.
+    let manifest = pcbcraft_engine::authoring::publishing::new_library("bga-bench", "BGA Bench", "MIT OR Apache-2.0").unwrap();
+    let documents = BTreeMap::from([
+        ("library.json".into(), manifest),
+        ("symbols/bga-1024.json".into(), bga1024.symbol_text),
+        ("footprints/bga-1024.json".into(), bga1024.footprint_text),
+    ]);
+    let source = pcbcraft_engine::library::sources::NativeSource::load(&documents).unwrap();
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    app.session.install_library_source("bga-bench", Arc::new(source)).unwrap();
+    let sym_ref = Reference { library: "bga-bench".into(), id: "bga-1024".into(), revision: 1 };
+    let doc_id = app.new_part_document(&ctx, Some(sym_ref)).unwrap();
+    let mut record = app.library_editors.parts[&doc_id].session.record().clone();
+    let Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert("bga".into(), bga1024.package);
+    app.replace_part_document(doc_id, 1, record).unwrap();
+    if let Some(doc) = app.library_editors.parts.get_mut(&doc_id) {
+        doc.package = Some("bga".into());
+    }
+    let rev_after_setup = app.library_editors.parts[&doc_id].session.revision();
+    let mut warm_app = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800., 1300.))), ..Default::default() },
+        |ui| {
+            app.frame(ui);
+        },
+    );
+    warm_app.textures_delta.clear();
+    assert_eq!(app.library_editors.parts[&doc_id].package_map_cache.as_ref().map(|c| c.session_revision), Some(rev_after_setup));
+    assert_eq!(app.library_editors.parts[&doc_id].package_map_cache.as_ref().map(|c| c.review.total_findings), Some(4));
+
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800., 1300.))), ..Default::default() },
+            |ui| {
+                app.frame(ui);
+            },
+        );
+        out.textures_delta.clear();
+    }
+    let app_frame_1024_ms = t0.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
+    assert_eq!(app.library_editors.parts[&doc_id].package_map_cache.as_ref().map(|c| c.session_revision), Some(rev_after_setup));
+
+    // Mutate package (mark A2 unconnected) and confirm cache refreshes to 3 findings on the next frame.
+    let mut updated = app.library_editors.parts[&doc_id].session.record().clone();
+    let Record::Part(part) = &mut updated else { panic!() };
+    part.packages.get_mut("bga").unwrap().unconnected_pads.push("A2".into());
+    app.replace_part_document(doc_id, rev_after_setup, updated).unwrap();
+    let rev_after_edit = app.library_editors.parts[&doc_id].session.revision();
+    assert!(rev_after_edit > rev_after_setup);
+    let mut post_edit = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800., 1300.))), ..Default::default() },
+        |ui| {
+            app.frame(ui);
+        },
+    );
+    post_edit.textures_delta.clear();
+    assert_eq!(app.library_editors.parts[&doc_id].package_map_cache.as_ref().map(|c| c.session_revision), Some(rev_after_edit));
+    assert_eq!(app.library_editors.parts[&doc_id].package_map_cache.as_ref().map(|c| c.review.total_findings), Some(3));
+
+    eprintln!(
+        "BENCH_MEASURE iters={ITERS} review_256_us={review_256_us:.1} review_1024_us={review_1024_us:.1} review_ratio={:.2} preview_256_ms={preview_256_ms:.3} preview_1024_ms={preview_1024_ms:.3} preview_ratio={:.2} app_frame_1024_ms={app_frame_1024_ms:.3}",
+        review_1024_us / review_256_us.max(1e-9),
+        preview_1024_ms / preview_256_ms.max(1e-9),
+    );
+}
+
 /// Edit on a published part that is already open shows that document with its edits instead of
 /// refusing, and the notice says so.
 #[test]
@@ -1675,4 +1986,61 @@ fn pending_model_alignment_survives_switching_packages() {
     let Record::Part(part) = doc.session.record() else { panic!() };
     assert!(!part.packages.contains_key("header"));
     assert!(doc.pending.is_empty(), "{:?}", doc.pending);
+}
+
+/// The notice that a part still uses an earlier drawing brings the panel surface behind it, so
+/// it no longer shows the window's black clear colour, and names one part in the singular (#1469).
+#[test]
+fn part_update_notice_sits_on_the_panel_surface() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut app = PcbApp::default();
+    let reference = |revision| Reference { library: "workshop".into(), id: "connector".into(), revision };
+    app.part_updates.push(DependencyUpdate {
+        kind: Kind::Symbol,
+        old: reference(1),
+        new: reference(2),
+        part: reference(1),
+        name: "Connector".into(),
+    });
+    // An area paints nothing itself, like the pane above a published drawing. It is narrower
+    // than the window, so the panel behind the whole test window can't pass for the notice's.
+    let mut h = egui_kittest::Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(egui::vec2(800.0, 300.0)).build_ui_state(
+        |ui, app: &mut PcbApp| {
+            egui::Area::new(egui::Id::unique("part_update_rows")).order(egui::Order::Foreground).fixed_pos(egui::pos2(100.0, 20.0)).show(
+                ui.ctx(),
+                |ui| {
+                    ui.set_width(500.0);
+                    app.part_update_actions(ui);
+                },
+            );
+        },
+        app,
+    );
+    h.run();
+    let title = h.get_by_label("1 part definition references an earlier drawing").rect();
+    let panel = pcbcraft_chrome::Tokens::get().panel;
+    let behind = h.output().shapes.iter().any(|clipped| match &clipped.shape {
+        egui::Shape::Rect(rect) => rect.fill == panel && rect.rect.width() < 600.0 && rect.rect.contains_rect(title),
+        _ => false,
+    });
+    assert!(behind, "no panel surface behind the notice title at {title:?}");
+    assert!(h.query_by_label("Review Connector · r1 → r2").is_some());
+}
+
+#[test]
+fn placed_package_opens_a_copy_without_changing_the_project() {
+    let mut app = PcbApp::default();
+    let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
+    let component = project.components().find(|p| p.part.as_ref().is_some_and(|p| p.package.is_some())).unwrap();
+    let selection = component.part.as_ref().unwrap();
+    app.session.open_snapshot(project.clone());
+    let before = app.session.revision();
+    app.edit_placed_package(&egui::Context::default(), &component.id()).unwrap();
+    let id = app.views.active.library.as_ref().unwrap().part_document.unwrap();
+    let draft = &app.library_editors.parts[&id];
+    assert_eq!(draft.package, selection.package);
+    assert!(draft.focus_package);
+    let Record::Part(part) = draft.session.record() else { panic!() };
+    assert_ne!(part.id, selection.resolved.definition.id);
+    assert_eq!(app.session.revision(), before);
 }

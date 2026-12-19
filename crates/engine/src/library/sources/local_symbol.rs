@@ -1,152 +1,160 @@
-//! Fork and apply project-local symbol variants to one part instance without editing any external library.
+//! Fork and apply a Project-only symbol variant to selected part instances without editing any
+//! external library or the instances left out of the selection.
 use super::{Key, Kind, Provenance, Reference, ResolvedPart, inventory::Inventory, local_footprint::fork_reference};
 use crate::{
     CommandError, Session,
-    part_groups::part_instance_key,
+    board::assignment::component_ids,
     part_instances::Selection,
     schematic::{SymbolDefinition, SymbolUnit},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
-/// Validate and optionally apply a project-local symbol variant to one part instance.
-/// Native part instances with an orderable MPN must clear that selection first; accepted
-/// native parts derive a project-local part revision that preserves category, fixed
-/// parameters, package footprints and terminal mappings while updating the symbol reference.
+/// Validate and optionally apply one Project-only symbol variant to every selected part instance.
+///
+/// Every selected instance must pin the symbol the draft was forked from. The copy keeps every
+/// connection, as [`SymbolDefinition::connection_change`] decides, and gets a fresh identity in
+/// the project's reserved library with the original address, revision and licence recorded as
+/// provenance. A symbol-only instance pins the copy directly. A native part instance gets a
+/// derived Project-only part that keeps its category, requirements, packages and terminal maps,
+/// one derived part per distinct original part. An orderable manufacturer selection names the
+/// original part and is refused until it is cleared. Any refusal leaves the project unchanged;
+/// Apply commits every instance in one revision-checked undo step.
 pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<Value, CommandError> {
     let project = session.project.as_deref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
     if apply || params.get("expected_revision").is_some() {
         session.check_revision(params)?;
     }
-    let instance_id = params
-        .get("part_instance")
-        .and_then(Value::as_str)
-        .and_then(part_instance_key)
-        .ok_or_else(|| CommandError::InvalidParams("Unknown part instance ID".into()))?;
-    let instance = project.components.get(&instance_id).ok_or_else(|| CommandError::NotFound("Unknown part instance ID".into()))?;
+    let ids = component_ids(&params["instances"]).ok_or_else(|| CommandError::InvalidParams("Select unique part instance IDs.".into()))?;
+    let mut instances = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let instance = project.components.get(id).ok_or_else(|| CommandError::NotFound(format!("Unknown part instance ID component-{id}")))?;
+        instances.push(instance);
+    }
     let item_value = params.get("item").ok_or_else(|| CommandError::InvalidParams("A symbol authoring item is required.".into()))?;
     let item_bytes = serde_json::to_vec(item_value).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let item = crate::authoring::Item::decode(&item_bytes).map_err(CommandError::InvalidParams)?;
     if item.kind != crate::authoring::Kind::Symbol {
-        return Err(CommandError::InvalidParams("Project-local symbol variants apply only to symbol items.".into()));
+        return Err(CommandError::InvalidParams("Project-only symbol variants apply only to symbol items.".into()));
     }
-    let mut native = item.export_native().map_err(CommandError::InvalidParams)?;
 
-    let pinned = &instance.definition;
+    let pinned = instances.first().map(|instance| instance.definition.clone()).ok_or_else(|| CommandError::InvalidParams("Select unique part instance IDs.".into()))?;
+    if let Some(other) = instances.iter().find(|instance| instance.definition != pinned) {
+        return Err(CommandError::InvalidParams(format!(
+            "{} uses another symbol revision; select part instances that share one symbol.",
+            other.reference()
+        )));
+    }
+    let origin = Reference { library: pinned.library.clone(), id: pinned.id.clone(), revision: pinned.revision() };
+    if let Some(forked) = &item.forked_symbol
+        && *forked != origin
+    {
+        return Err(CommandError::InvalidParams(
+            "This symbol draft is stale because the part instances now use another symbol; edit the current symbol again.".into(),
+        ));
+    }
+
+    let mut native = item.export_native().map_err(CommandError::InvalidParams)?;
+    keep_pinned_order(&pinned, &mut native);
     let local_library = format!("project-{}", project.id().simple());
-    let local_id = format!("symbol-{}", crate::fresh_id()?.simple());
-    let origin_ref = Reference { library: pinned.library.clone(), id: pinned.id.clone(), revision: pinned.revision() };
-    let provenance = Provenance { library_name: "Project-only".into(), license: item.license.clone(), origin: Some(origin_ref) };
+    let provenance = Provenance { library_name: "Project-only".into(), license: item.license.clone(), origin: Some(origin.clone()) };
     provenance.validate().map_err(CommandError::InvalidParams)?;
     let object = native.as_object_mut().ok_or_else(|| CommandError::InvalidParams("Exported symbol must be a JSON object.".into()))?;
     object.insert("library".into(), json!(local_library));
-    object.insert("id".into(), json!(local_id));
+    object.insert("id".into(), json!(format!("symbol-{}", crate::fresh_id()?.simple())));
     object.insert("revision".into(), json!(1));
-    object.insert("format".into(), json!(crate::library::SYMBOL_FORMAT_V10));
+    object.insert("format".into(), json!(crate::library::SYMBOL_FORMAT_V12));
     object.insert("provenance".into(), serde_json::to_value(&provenance).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
     let derived = crate::library::read_saved_copy(native).map_err(CommandError::InvalidParams)?;
-    validate_connections(pinned, &derived)?;
-
-    let origin_symbol = Key { library: pinned.library.clone(), kind: Kind::Symbol, id: pinned.id.clone(), revision: pinned.revision() };
-    let local_symbol = Key { library: derived.library.clone(), kind: Kind::Symbol, id: derived.id.clone(), revision: derived.revision() };
-
-    let (derived_selection, origin_part, local_part) = if let Some(selection) = &instance.part {
-        if selection.manufacturer.is_some() {
-            return Err(CommandError::InvalidParams(
-                "Clear the orderable manufacturer part selection before applying a project-local symbol variant.".into(),
-            ));
-        }
-        if selection.resolved.symbol.as_ref() != Some(pinned) {
-            return Err(CommandError::InvalidParams("Placed symbol does not match the pinned native part.".into()));
-        }
-
-        let old_part = &selection.resolved.definition;
-        let mut derived_part = old_part.as_ref().clone();
-        derived_part.library = local_library;
-        derived_part.id = format!("part-{}", crate::fresh_id()?.simple());
-        derived_part.revision = 1;
-        derived_part.source.reference = fork_reference(&old_part.library, &old_part.id, old_part.revision, &old_part.source.reference);
-        derived_part.symbol = Some(Reference { library: derived.library.clone(), id: derived.id.clone(), revision: derived.revision() });
-        derived_part.validate().map_err(CommandError::InvalidParams)?;
-        for (package_id, package) in &derived_part.packages {
-            let footprint = selection
-                .resolved
-                .footprints
-                .get(package_id)
-                .ok_or_else(|| CommandError::InvalidParams("Selected part package has no pinned native geometry.".into()))?;
-            package.validate_definitions(&derived, footprint).map_err(CommandError::InvalidParams)?;
-        }
-
-        let derived_resolved = Arc::new(ResolvedPart {
-            definition: Arc::new(derived_part),
-            symbol: Some(derived.clone()),
-            category: selection.resolved.category.clone(),
-            footprints: selection.resolved.footprints.clone(),
-        });
-        let next_selection = Selection {
-            resolved: derived_resolved,
-            package: selection.package.clone(),
-            manufacturer: None,
-            requirements: selection.requirements.clone(),
-        };
-        next_selection.validate().map_err(CommandError::InvalidParams)?;
-
-        let origin_key = Key { library: old_part.library.clone(), kind: Kind::Part, id: old_part.id.clone(), revision: old_part.revision };
-        let local_key = Key {
-            library: next_selection.resolved.definition.library.clone(),
-            kind: Kind::Part,
-            id: next_selection.resolved.definition.id.clone(),
-            revision: next_selection.resolved.definition.revision,
-        };
-        (Some(next_selection), Some(origin_key), Some(local_key))
-    } else {
-        if let Some(assignment) = project.package_assignments().get(&instance.ordinal) {
-            let pinned_footprint = project
-                .assignment_definition(&assignment.key())
-                .ok_or_else(|| CommandError::Unavailable("Pinned footprint definition is unavailable.".into()))?;
-            crate::library::parts::mapping::validate(&assignment.mapping, &assignment.unconnected_pads, &derived, pinned_footprint)
-                .map_err(CommandError::InvalidParams)?;
-        }
-        (None, None, None)
-    };
-
-    let delta = symbol_delta(pinned, &derived);
-    let project_id = project.id();
-    let instance_key = instance.id();
-    let reference = instance.reference().to_owned();
-
-    // Bound serialization validation strictly to the derived local symbol and optional derived part closure.
-    let mut closure = crate::persistence::Documents::new();
-    let symbol_path = format!("library/symbols/{}/{}.r{}.json", derived.library, derived.id, derived.revision());
-    let symbol_bytes = crate::persistence::encode_saved_symbol(&derived).map_err(CommandError::InvalidParams)?;
-    crate::part_instances::storage::insert(&mut closure, symbol_path, symbol_bytes).map_err(CommandError::InvalidParams)?;
-    if let Some(next_selection) = &derived_selection {
-        let mut encoding = crate::part_instances::storage::DependencyEncoding::default();
-        while !encoding.step(next_selection, &mut closure).map_err(CommandError::InvalidParams)? {}
+    if let Some(reason) = pinned.connection_change(&derived) {
+        return Err(CommandError::InvalidParams(format!("The symbol copy changes connections: {reason}.")));
     }
+    let local_symbol = Reference { library: derived.library.clone(), id: derived.id.clone(), revision: derived.revision() };
+
+    let effective_assignments = project.effective_package_assignments();
+    let mut derived_parts: BTreeMap<Key, Arc<ResolvedPart>> = BTreeMap::new();
+    let mut selections = BTreeMap::new();
+    let mut rows = Vec::with_capacity(instances.len());
+    for instance in &instances {
+        let (origin_part, local_part) = if let Some(selection) = &instance.part {
+            if selection.manufacturer.is_some() {
+                return Err(CommandError::InvalidParams(format!(
+                    "{} has an orderable manufacturer part of the original part selected; clear that selection before applying a Project-only symbol variant.",
+                    instance.reference()
+                )));
+            }
+            if selection.resolved.symbol.as_ref() != Some(&pinned) {
+                return Err(CommandError::InvalidParams(format!("{}: the placed symbol does not match its pinned native part.", instance.reference())));
+            }
+            let old_part = &selection.resolved.definition;
+            let origin_key = Key { library: old_part.library.clone(), kind: Kind::Part, id: old_part.id.clone(), revision: old_part.revision };
+            let resolved = match derived_parts.get(&origin_key) {
+                Some(resolved) => resolved.clone(),
+                None => {
+                    let resolved = derive_part(&selection.resolved, &derived, &local_library)?;
+                    derived_parts.insert(origin_key.clone(), resolved.clone());
+                    resolved
+                }
+            };
+            let local_key = Key {
+                library: resolved.definition.library.clone(),
+                kind: Kind::Part,
+                id: resolved.definition.id.clone(),
+                revision: resolved.definition.revision,
+            };
+            let next = Selection {
+                resolved,
+                package: selection.package.clone(),
+                manufacturer: None,
+                requirements: selection.requirements.clone(),
+            };
+            next.validate().map_err(|reason| CommandError::InvalidParams(format!("{}: {reason}", instance.reference())))?;
+            selections.insert(instance.ordinal, next);
+            (Some(origin_key), Some(local_key))
+        } else {
+            if let Some(assignment) = effective_assignments.get(&instance.ordinal) {
+                let footprint = project
+                    .assignment_definition(&assignment.key())
+                    .ok_or_else(|| CommandError::Unavailable("Pinned footprint definition is unavailable.".into()))?;
+                crate::library::parts::mapping::validate(&assignment.mapping, &assignment.unconnected_pads, &derived, footprint)
+                    .map_err(|reason| CommandError::InvalidParams(format!("{}: {reason}", instance.reference())))?;
+            }
+            (None, None)
+        };
+        rows.push(json!({
+            "part_instance": instance.id(),
+            "reference": instance.reference(),
+            "origin_part": origin_part,
+            "local_part": local_part,
+        }));
+    }
+    let delta = symbol_delta(&pinned, &derived);
+    let project_id = project.id();
 
     let mut candidate = project.clone();
     {
-        let component = Arc::make_mut(&mut candidate.components)
-            .get_mut(&instance_id)
-            .ok_or_else(|| CommandError::NotFound("Unknown part instance ID".into()))?;
-        component.definition = derived.clone();
-        if let Some(next_selection) = derived_selection {
-            component.part = Some(next_selection);
+        let components = Arc::make_mut(&mut candidate.components);
+        for id in &ids {
+            let component = components.get_mut(id).ok_or_else(|| CommandError::NotFound(format!("Unknown part instance ID component-{id}")))?;
+            component.definition = derived.clone();
+            if let Some(selection) = selections.remove(id) {
+                component.part = Some(selection);
+            }
         }
     }
+    let selected: BTreeSet<u64> = ids.iter().copied().collect();
     for sheet in Arc::make_mut(&mut candidate.sheets) {
-        if sheet.symbols.iter().any(|placement| placement.component == instance_id) {
+        if sheet.symbols.iter().any(|placement| selected.contains(&placement.component)) {
             for placement in Arc::make_mut(&mut sheet.symbols) {
-                if placement.component == instance_id {
+                if selected.contains(&placement.component) {
                     let unit_index = derived
                         .units
                         .iter()
                         .position(|unit| unit.unit_id() == placement.unit_id())
-                        .ok_or_else(|| CommandError::InvalidParams("Placed unit is missing from the symbol variant.".into()))?;
+                        .ok_or_else(|| CommandError::InvalidParams("A placed unit is missing from the symbol variant.".into()))?;
                     placement.definition = derived.clone();
                     placement.unit_index = unit_index;
                 }
@@ -154,72 +162,90 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
         }
     }
 
+    if let Some(baseline) = &candidate.board.baseline {
+        baseline.validate_assets(&candidate).map_err(CommandError::InvalidParams)?;
+    }
     crate::part_instances::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
     Inventory::from_project(&candidate).map_err(CommandError::InvalidParams)?;
+    // Count the actual saved set and validate the derived dependency closure the way Save does.
+    crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
 
     if apply {
         session.change(candidate)?;
+    } else {
+        session.prepare_change_with_relocated_anchors(candidate, &BTreeMap::new())?;
     }
 
     Ok(json!({
         "project": project_id,
         "revision": session.revision(),
         "applied": apply,
-        "part_instance": instance_key,
-        "reference": reference,
-        "origin_symbol": origin_symbol,
-        "local_symbol": local_symbol,
-        "origin_part": origin_part,
-        "local_part": local_part,
+        "instances": rows,
+        "origin_symbol": Key { library: origin.library, kind: Kind::Symbol, id: origin.id, revision: origin.revision },
+        "local_symbol": Key { library: local_symbol.library, kind: Kind::Symbol, id: local_symbol.id, revision: local_symbol.revision },
         "delta": delta,
     }))
 }
 
-/// Reject changes to electrical behavior or a placed unit's terminal membership or anchors.
-/// A wire addresses a placement and that unit's terminal, not the aggregate terminal table.
-fn validate_connections(pinned: &SymbolDefinition, derived: &SymbolDefinition) -> Result<(), CommandError> {
-    let old_terminals: BTreeSet<_> = pinned.pins.iter().map(|pin| pin.number.as_str()).collect();
-    let new_terminals: BTreeSet<_> = derived.pins.iter().map(|pin| pin.number.as_str()).collect();
-    if old_terminals != new_terminals {
-        return Err(CommandError::InvalidParams(
-            "Project-local symbol variants must preserve exact terminal identities; use an explicit pin remap or part edit.".into(),
-        ));
+/// A Project-only revision of a generic part that shows `symbol`, with the same category,
+/// fixed values, packages, terminal maps and models. Every package must still map the copy.
+fn derive_part(resolved: &ResolvedPart, symbol: &Arc<SymbolDefinition>, library: &str) -> Result<Arc<ResolvedPart>, CommandError> {
+    let old_part = &resolved.definition;
+    let mut part = old_part.as_ref().clone();
+    part.library = library.to_owned();
+    part.id = format!("part-{}", crate::fresh_id()?.simple());
+    part.revision = 1;
+    part.source.reference = fork_reference(&old_part.library, &old_part.id, old_part.revision, &old_part.source.reference);
+    part.symbol = Some(Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() });
+    part.validate().map_err(CommandError::InvalidParams)?;
+    for (package_id, package) in &part.packages {
+        let footprint = resolved
+            .footprints
+            .get(package_id)
+            .ok_or_else(|| CommandError::InvalidParams("A part package has no pinned native footprint.".into()))?;
+        package.validate_definitions(symbol, footprint).map_err(CommandError::InvalidParams)?;
     }
-    let old_units: BTreeSet<_> = pinned.units.iter().map(SymbolUnit::unit_id).collect();
-    let new_units: BTreeSet<_> = derived.units.iter().map(SymbolUnit::unit_id).collect();
-    if old_units != new_units {
-        return Err(CommandError::InvalidParams("Project-local symbol variants must preserve exact unit identities.".into()));
-    }
-    if pinned.behavior != derived.behavior {
-        return Err(CommandError::InvalidParams("Project-local symbol variants must preserve electrical behavior.".into()));
-    }
-    for old_unit in &pinned.units {
-        let id = old_unit.unit_id();
-        let new_unit = derived.unit(id).ok_or_else(|| CommandError::InvalidParams(format!("Unit {id} is missing from the symbol variant.")))?;
-        let new_pins: BTreeMap<_, _> = new_unit.pins().iter().map(|pin| (pin.number.as_str(), pin)).collect();
-        if old_unit.pins().len() != new_pins.len() || old_unit.pins().iter().any(|pin| !new_pins.contains_key(pin.number.as_str())) {
-            return Err(CommandError::InvalidParams(format!("Project-local symbol variants must preserve terminal membership of unit {id}.")));
+    Ok(Arc::new(ResolvedPart {
+        definition: Arc::new(part),
+        symbol: Some(symbol.clone()),
+        category: resolved.category.clone(),
+        footprints: resolved.footprints.clone(),
+        models: resolved.models.clone(),
+    }))
+}
+
+/// Put the exported terminals, units and each unit's pins back in the pinned symbol's order where
+/// the editor kept the same members. The editor lists terminals by where they first appear, so
+/// an unchanged copy of a multi-unit symbol would otherwise read as reordered. Sets that differ
+/// are left as exported for [`SymbolDefinition::connection_change`] to refuse.
+fn keep_pinned_order(pinned: &SymbolDefinition, native: &mut Value) {
+    /// Reorder `items` by `order` of `key` when both hold exactly the same keys.
+    fn reorder(items: &mut [Value], key: &str, order: &[&str]) {
+        let rank: BTreeMap<&str, usize> = order.iter().enumerate().map(|(index, id)| (*id, index)).collect();
+        let ids: Option<BTreeSet<&str>> = items.iter().map(|item| item[key].as_str()).collect();
+        if rank.len() == order.len() && items.len() == order.len() && ids.is_some_and(|ids| ids == rank.keys().copied().collect()) {
+            items.sort_by_key(|item| item[key].as_str().and_then(|id| rank.get(id)).copied());
         }
-        for old in old_unit.pins() {
-            let new = new_pins[old.number.as_str()];
-            if old.offset != new.offset {
-                return Err(CommandError::InvalidParams(format!(
-                    "Project-local symbol variants must preserve the connection point of terminal {} on unit {id}.",
-                    old.number
-                )));
-            }
-            if old.electrical_type != new.electrical_type || old.alternates != new.alternates {
-                return Err(CommandError::InvalidParams(format!(
-                    "Project-local symbol variants must preserve the electrical type and alternate functions of terminal {} on unit {id}.",
-                    old.number
-                )));
+    }
+    let terminals: Vec<&str> = pinned.pins.iter().map(|pin| pin.number.as_str()).collect();
+    if let Some(items) = native.get_mut("terminals").and_then(Value::as_array_mut) {
+        reorder(items, "id", &terminals);
+    }
+    let units: Vec<&str> = pinned.units.iter().map(SymbolUnit::unit_id).collect();
+    if let Some(items) = native.get_mut("units").and_then(Value::as_array_mut) {
+        reorder(items, "id", &units);
+        for unit in items.iter_mut() {
+            let Some(old) = unit["id"].as_str().and_then(|id| pinned.unit(id)) else { continue };
+            let order: Vec<&str> = old.pins().iter().map(|pin| pin.number.as_str()).collect();
+            if let Some(pins) = unit.get_mut("pins").and_then(Value::as_array_mut) {
+                reorder(pins, "terminal", &order);
             }
         }
     }
-    Ok(())
 }
 
 /// Summarize metadata, terminal and drawing differences between the pinned and variant symbols.
+/// Legacy leads that the fork folded into a pin's appearance do not count as appearance changes.
 fn symbol_delta(pinned: &SymbolDefinition, derived: &SymbolDefinition) -> Value {
     let mut fields = Vec::new();
     for (field, before, after) in [
@@ -242,20 +268,17 @@ fn symbol_delta(pinned: &SymbolDefinition, derived: &SymbolDefinition) -> Value 
     }
 
     let mut pins = Vec::new();
-    for new_pin in &derived.pins {
-        let Some(old_pin) = pinned.pins.iter().find(|pin| pin.number == new_pin.number) else {
-            continue;
-        };
-        let mut entry = serde_json::Map::new();
+    for (old_pin, new_pin) in pinned.pins.iter().zip(&derived.pins) {
+        let mut entry = Map::new();
         if old_pin.name != new_pin.name {
             entry.insert("name_changed".into(), json!({"before": old_pin.name, "after": new_pin.name}));
         }
         let mut appearance_changed_units = Vec::new();
-        for new_unit in &derived.units {
-            let old_appearance = pinned.unit(new_unit.unit_id()).and_then(|unit| unit.pins().iter().find(|pin| pin.number == new_pin.number));
-            let new_appearance = new_unit.pins().iter().find(|pin| pin.number == new_pin.number);
-            let migrated = migrated_appearances.get(&(new_unit.unit_id(), new_pin.number.as_str())).and_then(Option::as_ref);
-            if let (Some(before), Some(after)) = (old_appearance, new_appearance)
+        for (old_unit, new_unit) in pinned.units.iter().zip(&derived.units) {
+            let before = old_unit.pins().iter().find(|pin| pin.number == new_pin.number);
+            let after = new_unit.pins().iter().find(|pin| pin.number == new_pin.number);
+            let migrated = migrated_appearances.get(&(old_unit.unit_id(), new_pin.number.as_str())).and_then(Option::as_ref);
+            if let (Some(before), Some(after)) = (before, after)
                 && before.appearance != after.appearance
                 && migrated != after.appearance.as_ref()
             {
@@ -271,13 +294,12 @@ fn symbol_delta(pinned: &SymbolDefinition, derived: &SymbolDefinition) -> Value 
         }
     }
 
-    let drawing_changed_units: Vec<&str> = derived
+    let drawing_changed_units: Vec<&str> = pinned
         .units
         .iter()
-        .filter(|new_unit| {
-            pinned.units.iter().find(|unit| unit.unit_id() == new_unit.unit_id()).is_some_and(|old_unit| old_unit.drawing != new_unit.drawing)
-        })
-        .map(SymbolUnit::unit_id)
+        .zip(&derived.units)
+        .filter(|(old_unit, new_unit)| old_unit.drawing != new_unit.drawing)
+        .map(|(_, new_unit)| new_unit.unit_id())
         .collect();
 
     json!({

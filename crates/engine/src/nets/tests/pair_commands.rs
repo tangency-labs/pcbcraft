@@ -414,7 +414,7 @@ fn large_board_pair_registry_sizing_respects_the_poll_budget() {
     let layer = board.setup.as_ref().unwrap().layers().iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).unwrap().id;
     board.zones.push(crate::board::zones::Zone {
         id: crate::fresh_id().unwrap(),
-        layer,
+        layers: vec![layer],
         net: late,
         points: vec![crate::Point { x_nm: 0, y_nm: 0 }, crate::Point { x_nm: 10_000_000, y_nm: 0 }, crate::Point { x_nm: 0, y_nm: 10_000_000 }],
         holes: Vec::new(),

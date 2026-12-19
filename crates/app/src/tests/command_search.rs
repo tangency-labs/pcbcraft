@@ -414,3 +414,173 @@ fn fit_and_search_stay_visible_at_narrow_widths() {
         }
     }
 }
+
+/// The desktop command palette shares the engine's ranked keyword and EDA-synonym search core
+/// with MCP `list_commands`, returning identical match order across Altium/KiCad terminology
+/// while preserving the `id {json}` typed-argument fast path.
+#[test]
+fn command_search_matches_engine_ranking_and_eda_synonyms() {
+    use pcbcraft_engine::command_search::search_descriptors;
+
+    let live_descriptors: Vec<serde_json::Value> = pcbcraft_engine::catalog()
+        .iter()
+        .filter(|command| !pcbcraft_engine::headless_only(command.id))
+        .map(pcbcraft_engine::Command::to_json)
+        .chain(window_commands::window_catalog())
+        .chain(crate::ui_automation::catalog())
+        .collect();
+
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+
+    for query in ["trace", "copper pour", "polygon", "ratnest", "airwire", "drc", "gerber", "overlay", "designator", "schematic", "edit.", "undo"] {
+        search(&mut h, query);
+        let Dialog::CommandSearch(box_state) = &h.state().dialog else {
+            panic!("Ctrl+K opens command search for `{query}`");
+        };
+        let expected: Vec<&str> =
+            search_descriptors(&live_descriptors, query).into_iter().map(|hit| live_descriptors[hit.index]["id"].as_str().unwrap()).collect();
+        let actual = box_state.matched_ids();
+        assert_eq!(actual, expected, "GUI palette ranking diverged from engine search core for `{query}`");
+        assert!(!actual.is_empty(), "expected matches for `{query}`");
+        h.key_press(Key::Escape);
+        h.run();
+    }
+
+    // Spot-check key Altium/KiCad synonym results in the live palette (including window commands).
+    search(&mut h, "trace");
+    let Dialog::CommandSearch(box_state) = &h.state().dialog else { panic!("trace search open") };
+    assert_eq!(box_state.matched_ids().first().copied(), Some("pcb.add_tracks"));
+    h.key_press(Key::Escape);
+    h.run();
+
+    search(&mut h, "airwire");
+    let Dialog::CommandSearch(box_state) = &h.state().dialog else { panic!("airwire search open") };
+    let airwire = box_state.matched_ids();
+    assert!(airwire.iter().take(3).any(|&id| id == "view.set_ratsnest_visibility"), "expected ratsnest toggle in top 3: {airwire:?}");
+    assert!(airwire.iter().take(3).any(|&id| id == "pcb.placement_report"), "expected placement report in top 3: {airwire:?}");
+    h.key_press(Key::Escape);
+    h.run();
+
+    // Typed `id {json}` fast path bypasses fuzzy/synonym ranking and matches only the exact ID.
+    search(&mut h, "pcb.add_tracks {}");
+    let Dialog::CommandSearch(box_state) = &h.state().dialog else { panic!("typed line search open") };
+    assert_eq!(box_state.matched_ids(), vec!["pcb.add_tracks"]);
+}
+
+/// Command search needs no local MCP connection: with none enabled, a reversible edit runs from
+/// its name through the in-process dispatcher, the box closes, no text field keeps the keyboard,
+/// and Ctrl+Z on the canvas at once undoes the edit through the shared history.
+#[test]
+fn an_edit_run_without_a_connection_returns_the_keyboard_to_the_canvas_for_undo() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    assert!(h.state().live_control.is_none(), "the editor has no local connection");
+    let before = h.state().session.snapshot().unwrap();
+    search(&mut h, "create board");
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().session.project().unwrap().board_target().is_some(), "{:?}", h.state().message);
+    assert!(matches!(h.state().dialog, Dialog::None), "the box closes after the run");
+    assert!(!h.ctx.egui_wants_keyboard_input(), "no field keeps keyboard focus after the run");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_same_content(&before, &h.state().session.snapshot().unwrap());
+}
+
+/// A command whose values the window cannot fill in does not run from its name: Enter only
+/// fills in its id, the box keeps the keyboard and names the values it needs, and the project
+/// is unchanged.
+#[test]
+fn a_command_that_needs_values_does_not_run_from_its_name() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    let before = h.state().session.snapshot().unwrap();
+    search(&mut h, "rename project");
+    h.key_press(Key::Enter);
+    h.run();
+    let Dialog::CommandSearch(search) = &h.state().dialog else { panic!("the box stays open") };
+    assert_eq!(search.query(), "project.rename {");
+    assert!(h.query_by_label_contains("Rename Project needs name").is_some(), "the box names the missing values");
+    assert!(h.ctx.egui_wants_keyboard_input(), "the field keeps the keyboard for the values");
+    assert_same_content(&before, &h.state().session.snapshot().unwrap());
+}
+
+/// Run the actual search field so that both dispatcher results and dialog state are exercised.
+fn run_export(h: &mut Harness<'_, PcbApp>, id: &str, params: &Value) {
+    search(h, &format!("{id} {params}"));
+    h.key_press(Key::Enter);
+    h.run();
+}
+
+#[test]
+fn command_search_delivers_schematic_pdf_and_keeps_a_busy_save_intact() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    let id = pcbcraft_engine::schematic_pdf::EXPORT_PDF;
+    run_export(&mut h, id, &json!({}));
+    assert!(field(&h).is_none());
+    let (name, bytes) = h.state().fabrication_exports.captured_file.clone().unwrap();
+    assert!(name.ends_with(".pdf"));
+    assert!(bytes.starts_with(b"%PDF"));
+    run_export(&mut h, id, &json!({"style":"color"}));
+    assert!(field(&h).is_some());
+    assert!(h.query_by_label_contains("Finish the current schematic PDF export first").is_some());
+    assert_eq!(h.state().fabrication_exports.captured_file.as_ref(), Some(&(name, bytes)));
+}
+
+#[test]
+fn command_search_saves_drawing_and_bom_bytes_with_the_requested_options() {
+    use base64::Engine as _;
+    for (id, format) in [
+        (pcbcraft_engine::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, None),
+        (pcbcraft_engine::EXPORT_BOM, Some("csv")),
+        (pcbcraft_engine::EXPORT_BOM, Some("xlsx")),
+    ] {
+        let mut h = super::board_views::board_harness();
+        let notes = super::manufacturing::assembly_drawing_board(&mut h, true);
+        let params = match format {
+            Some(format) => json!({"format":format}),
+            None => json!({"notes_layer":notes}),
+        };
+        let reply = h.state_mut().session.execute(id, &params).unwrap();
+        let file = &reply["file"];
+        let contents = file["contents"].as_str().unwrap();
+        let expected =
+            if format == Some("csv") { contents.as_bytes().to_vec() } else { base64::engine::general_purpose::STANDARD.decode(contents).unwrap() };
+        run_export(&mut h, id, &params);
+        let (name, bytes) = h.state().fabrication_exports.captured_file.as_ref().unwrap();
+        assert_eq!(name, file["name"].as_str().unwrap());
+        assert_eq!(bytes, &expected);
+    }
+}
+
+#[test]
+fn command_search_saves_board_archives_without_editing() {
+    for id in [pcbcraft_engine::EXPORT_FABRICATION, pcbcraft_engine::EXPORT_ASSEMBLY] {
+        let mut h = super::board_views::board_harness();
+        super::manufacturing::assembly_drawing_board(&mut h, true);
+        let session = &h.state().session;
+        let before = session.revision();
+        let expected = if id == pcbcraft_engine::EXPORT_FABRICATION {
+            session.export_fabrication_archive(&json!({}))
+        } else {
+            session.export_assembly_archive(&json!({}))
+        }
+        .unwrap();
+        run_export(&mut h, id, &json!({}));
+        let (name, archive) = h.state().fabrication_exports.captured.as_ref().unwrap();
+        assert!(name.ends_with(".zip"));
+        assert_eq!(archive.bytes(), expected.bytes());
+        assert_eq!(before, h.state().session.revision());
+    }
+}
+
+#[test]
+fn command_search_refuses_unknown_archive_options_before_saving() {
+    let mut h = super::board_views::board_harness();
+    super::manufacturing::assembly_drawing_board(&mut h, true);
+    run_export(&mut h, pcbcraft_engine::EXPORT_FABRICATION, &json!({"typo":true}));
+    assert!(field(&h).is_some());
+    assert!(h.state().fabrication_exports.captured.is_none());
+}

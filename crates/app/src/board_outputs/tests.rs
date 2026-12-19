@@ -135,8 +135,8 @@ fn assembly_exports_share_the_slot_without_becoming_the_latest_fabrication() {
 fn bom_files_share_the_slot_and_name_their_media_type() {
     let ctx = egui::Context::default();
     let mut exports = Exports::default();
-    exports.start_file(&ctx, "Sensor-BOM.csv".into(), b"a,b\r\n".to_vec(), None).unwrap();
-    assert_eq!(exports.start_file(&ctx, "x.csv".into(), Vec::new(), None).unwrap_err(), "Finish the current BOM export first.");
+    exports.start_file(&ctx, Kind::Bom, "Sensor-BOM.csv".into(), b"a,b\r\n".to_vec(), None).unwrap();
+    assert_eq!(exports.start_file(&ctx, Kind::Bom, "x.csv".into(), Vec::new(), None).unwrap_err(), "Finish the current BOM export first.");
     assert_eq!(exports.captured_file, Some(("Sensor-BOM.csv".to_owned(), b"a,b\r\n".to_vec())));
     exports.complete_captured(Ok(Outcome::Saved("Sensor-BOM.csv".into()))).unwrap();
     assert!(matches!(exports.poll(), Some((Kind::Bom, Ok(Outcome::Saved(_))))));
@@ -147,6 +147,7 @@ fn bom_files_share_the_slot_and_name_their_media_type() {
         ("a.tsv", "text/tab-separated-values"),
         ("a.html", "text/html"),
         ("a.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        ("a.pdf", "application/pdf"),
         ("a.zip", "application/zip"),
     ] {
         assert_eq!(media_type(name), media);
