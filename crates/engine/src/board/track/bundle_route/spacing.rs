@@ -1,6 +1,128 @@
-//! How far apart neighbouring lanes of a bundle lie: one gap everywhere, or a gap of their own for
-//! the two nets of a saved differential pair.
+//! How far apart neighbouring lanes of a bundle lie: one gap everywhere, a gap of their own for the
+//! two nets of a saved differential pair and beside chosen nets, and the distance their starts have.
 use super::*;
+
+/// Which of the gaps asked for lies between two neighbouring tracks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapKind {
+    /// Between single tracks and pairs.
+    Tracks,
+    /// Within a differential pair.
+    Pair,
+    /// Beside a track, or a pair, with a gap of its own around it.
+    Wide,
+}
+
+impl GapKind {
+    /// Every kind, in the order of [`Gaps::asked_nm`].
+    pub const ALL: [Self; 3] = [Self::Tracks, Self::Pair, Self::Wide];
+}
+
+/// The edge-to-edge gaps asked for between tracks side by side, which are named by their index.
+/// A track without an entry in `partners` or `wide` is an ordinary one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gaps {
+    /// The gap of each [`GapKind`].
+    pub asked_nm: [i64; 3],
+    /// For each track, the other one of its differential pair.
+    pub partners: Vec<Option<usize>>,
+    /// Whether each track has the wide gap on both sides. One track of a pair stands for the pair.
+    pub wide: Vec<bool>,
+    /// Where each track starts across the route, when the tracks keep the distances of their starts.
+    starts: Option<Vec<f64>>,
+}
+
+impl Gaps {
+    /// Tracks that lie as far apart as asked, wherever they start; see the fields.
+    pub fn new(asked_nm: [i64; 3], partners: Vec<Option<usize>>, wide: Vec<bool>) -> Self {
+        Self { asked_nm, partners, wide, starts: None }
+    }
+
+    /// The other track of the pair that `track` belongs to.
+    pub fn partner(&self, track: usize) -> Option<usize> {
+        self.partners.get(track).copied().flatten()
+    }
+
+    /// Whether `track`, or the pair it belongs to, has the wide gap on both sides.
+    pub fn is_wide(&self, track: usize) -> bool {
+        let chosen = |track: usize| self.wide.get(track) == Some(&true);
+        chosen(track) || self.partner(track).is_some_and(chosen)
+    }
+
+    /// Which gap is asked for between two tracks, in either order. The one within a pair goes before
+    /// the one around it.
+    pub fn kind(&self, first: usize, second: usize) -> GapKind {
+        if self.partner(first) == Some(second) {
+            GapKind::Pair
+        } else if self.is_wide(first) || self.is_wide(second) {
+            GapKind::Wide
+        } else {
+            GapKind::Tracks
+        }
+    }
+
+    /// The gap asked for between two tracks.
+    pub fn asked(&self, first: usize, second: usize) -> i64 {
+        self.asked_nm[self.kind(first, second) as usize]
+    }
+
+    /// Keep neighbours as far apart as their starts, which lie at `across` (see [`places_across`]), where
+    /// that is more than the gap asked for. `widths_nm` are the tracks' widths. A pair that closes up to its
+    /// own gap does so about its middle, so the tracks beside it stay where their starts are.
+    pub fn keep_starts(&mut self, across: &[f64], widths_nm: &[i64]) {
+        let mut places = across.to_vec();
+        for (track, partner) in self.partners.iter().enumerate() {
+            let Some(partner) = partner.filter(|partner| *partner > track) else { continue };
+            let (Some(&a), Some(&b), Some(wa), Some(wb)) = (across.get(track), across.get(partner), widths_nm.get(track), widths_nm.get(partner))
+            else {
+                continue;
+            };
+            let pitch = self.asked_nm[GapKind::Pair as usize] as f64 + (wa + wb) as f64 / 2.;
+            let half = pitch.min((a - b).abs()) / 2. * (a - b).signum();
+            (places[track], places[partner]) = ((a + b) / 2. + half, (a + b) / 2. - half);
+        }
+        self.starts = Some(places);
+    }
+
+    /// Whether the tracks keep the distances of their starts.
+    pub fn keeps_starts(&self) -> bool {
+        self.starts.is_some()
+    }
+
+    /// The distance between the starts of two neighbours, centre to centre, that their tracks keep.
+    /// `None` within a pair, and when the tracks do not keep it.
+    pub fn start_pitch(&self, first: usize, second: usize) -> Option<f64> {
+        let starts = self.starts.as_ref().filter(|_| self.kind(first, second) != GapKind::Pair)?;
+        Some((starts.get(first)? - starts.get(second)?).abs())
+    }
+
+    /// How far apart two neighbours of these widths are laid, centre to centre. `widen_nm` is added to
+    /// the gap asked for, not to a wider distance that their starts give.
+    pub fn pitch(&self, [first, second]: [usize; 2], widths_nm: [i64; 2], widen_nm: i64) -> f64 {
+        let asked = (self.asked(first, second) + widen_nm) as f64 + (widths_nm[0] + widths_nm[1]) as f64 / 2.;
+        self.start_pitch(first, second).map_or(asked, |start| start.max(asked))
+    }
+
+    /// The edge-to-edge gap of [`Self::pitch`] without widening, in whole nanometres, rounded down.
+    pub fn laid(&self, tracks: [usize; 2], widths_nm: [i64; 2]) -> i64 {
+        (self.pitch(tracks, widths_nm, 0) - (widths_nm[0] + widths_nm[1]) as f64 / 2.).floor() as i64
+    }
+
+    /// The gaps between neighbours from left to right, for tracks of `widths_nm` whose starts lie at
+    /// `across` (see [`places_across`]).
+    pub fn between_neighbours(&self, across: &[f64], widths_nm: &[i64]) -> Vec<i64> {
+        let mut order: Vec<usize> = (0..across.len().min(widths_nm.len())).collect();
+        order.sort_by(|a, b| across[*b].total_cmp(&across[*a]));
+        order.windows(2).map(|pair| self.laid([pair[0], pair[1]], [widths_nm[pair[0]], widths_nm[pair[1]]])).collect()
+    }
+}
+
+/// How far each of `points` lies to the left of the first one for a route in the unit `direction`.
+pub fn places_across(points: &[Point], direction: (f64, f64)) -> Vec<f64> {
+    let normal = geometry::left_normal(direction);
+    let beside = |from: &Point, at: &Point| geometry::dot(normal, ((at.x_nm - from.x_nm) as f64, (at.y_nm - from.y_nm) as f64));
+    points.first().map_or_else(Vec::new, |first| points.iter().map(|at| beside(first, at)).collect())
+}
 
 /// One saved differential pair with both nets in the bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,25 +134,33 @@ pub(super) struct Coupled {
     pub(super) members: [usize; 2],
 }
 
-/// The edge-to-edge gaps asked for between the members of a bundle, which are named by their index
-/// in the request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The [`Gaps`] of a request, whose tracks are its members, with the saved pairs in it.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Spacing {
-    gap_nm: i64,
-    /// The pairs that keep a gap of their own, and that gap. Without one this is `None`, and pairs
-    /// are ordinary neighbours.
-    coupled: Option<(i64, Vec<Coupled>)>,
+    pub(super) gaps: Gaps,
+    /// The pairs that keep a gap of their own. Without such a gap this is `None`, and pairs are ordinary
+    /// neighbours.
+    coupled: Option<Vec<Coupled>>,
 }
 
 impl Spacing {
     /// The same gap between all neighbours.
     pub(super) fn uniform(gap_nm: i64) -> Self {
-        Self { gap_nm, coupled: None }
+        Self { gaps: Gaps::new([gap_nm; 3], Vec::new(), Vec::new()), coupled: None }
     }
 
     /// `pair_gap_nm` between the two nets of each of `pairs` and `gap_nm` between all others.
     pub(super) fn with_pairs(gap_nm: i64, pair_gap_nm: i64, pairs: Vec<Coupled>) -> Self {
-        Self { gap_nm, coupled: Some((pair_gap_nm, pairs)) }
+        let mut spacing = Self::uniform(gap_nm);
+        spacing.gaps.asked_nm[GapKind::Pair as usize] = pair_gap_nm;
+        let count = pairs.iter().flat_map(|pair| pair.members).max().map_or(0, |last| last + 1);
+        spacing.gaps.partners = vec![None; count];
+        for [positive, negative] in pairs.iter().map(|pair| pair.members) {
+            spacing.gaps.partners[positive] = Some(negative);
+            spacing.gaps.partners[negative] = Some(positive);
+        }
+        spacing.coupled = Some(pairs);
+        spacing
     }
 
     /// The gaps that `gap_nm` and `pair_gap_nm` ask for between tracks on the nets `memberships`.
@@ -58,36 +188,52 @@ impl Spacing {
         Ok(Self::with_pairs(gap_nm, pair_gap_nm, pairs))
     }
 
+    /// Ask for `wide_gap_nm` on both sides of each member in `wide_starts`, of `count` members. Unchanged
+    /// without either.
+    ///
+    /// # Errors
+    /// One of the two without the other, a gap that is not above zero, or an index without a member.
+    pub(super) fn with_wide(mut self, wide_gap_nm: Option<i64>, wide_starts: Option<&[usize]>, count: usize) -> Result<Self, CommandError> {
+        let (gap_nm, starts) = match (wide_gap_nm, wide_starts) {
+            (None, None) => return Ok(self),
+            (Some(gap_nm), Some(starts)) => (gap_nm, starts),
+            (Some(_), None) => {
+                return Err(CommandError::InvalidParams("wide_gap_nm needs wide_starts, the nets to lay that far from the others".into()));
+            }
+            (None, Some(_)) => return Err(CommandError::InvalidParams("wide_starts needs wide_gap_nm, the gap on both sides of those nets".into())),
+        };
+        if gap_nm <= 0 {
+            return Err(CommandError::InvalidParams("wide_gap_nm must be above zero; the tracks may not touch".into()));
+        }
+        if let Some(index) = starts.iter().find(|index| **index >= count) {
+            return Err(CommandError::InvalidParams(format!(
+                "wide_starts names starts[{index}], but starts has only {count} entries, counted from 0"
+            )));
+        }
+        self.gaps.asked_nm[GapKind::Wide as usize] = gap_nm;
+        self.gaps.wide = (0..count).map(|index| starts.contains(&index)).collect();
+        Ok(self)
+    }
+
     /// The pairs that keep their own gap.
     pub(super) fn pairs(&self) -> &[Coupled] {
-        self.coupled.as_ref().map_or(&[], |(_, pairs)| pairs)
+        self.coupled.as_deref().unwrap_or_default()
     }
 
     /// The gap asked for within pairs, when one was.
     pub(super) fn pair_gap_nm(&self) -> Option<i64> {
-        self.coupled.as_ref().map(|(gap_nm, _)| *gap_nm)
+        self.coupled.as_ref().map(|_| self.gaps.asked_nm[GapKind::Pair as usize])
     }
 
     /// The gap asked for between two members and the parameter that asks for it. The order of the two
     /// does not matter.
     pub(super) fn asked(&self, first: usize, second: usize) -> (&'static str, i64) {
-        let couples = |pair: &Coupled| pair.members == [first, second] || pair.members == [second, first];
-        match &self.coupled {
-            Some((pair_gap_nm, pairs)) if pairs.iter().any(couples) => ("pair_gap_nm", *pair_gap_nm),
-            _ => ("gap_nm", self.gap_nm),
-        }
-    }
-
-    /// The gap asked for between two members.
-    pub(super) fn between(&self, first: usize, second: usize) -> i64 {
-        self.asked(first, second).1
-    }
-
-    /// The gaps between the neighbours of `count` members, for the span of the bundle. Their order is
-    /// not that of the lanes, as it does not change the sum.
-    pub(super) fn gaps(&self, count: usize) -> Vec<i64> {
-        let within = self.coupled.iter().flat_map(|(gap_nm, pairs)| std::iter::repeat_n(*gap_nm, pairs.len()));
-        within.chain(std::iter::repeat(self.gap_nm)).take(count.saturating_sub(1)).collect()
+        let parameter = match self.gaps.kind(first, second) {
+            GapKind::Tracks => "gap_nm",
+            GapKind::Pair => "pair_gap_nm",
+            GapKind::Wide => "wide_gap_nm",
+        };
+        (parameter, self.gaps.asked(first, second))
     }
 
     /// Whether the two nets of every pair lie in neighbouring lanes of `order`, the members from left

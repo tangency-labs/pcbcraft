@@ -22003,6 +22003,9 @@
             "minimum": 1,
             "type": "integer"
           },
+          "keep_start_spacing": {
+            "type": "boolean"
+          },
           "layer": {
             "format": "uuid",
             "type": "string"
@@ -22097,6 +22100,22 @@
             },
             "maxItems": 32,
             "minItems": 2,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "wide_gap_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "wide_starts": {
+            "items": {
+              "maximum": 31,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 32,
+            "minItems": 1,
             "type": "array",
             "uniqueItems": true
           },

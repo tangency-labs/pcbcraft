@@ -835,6 +835,15 @@ a path.
   refuses and names the pair. Each gap must keep the clearance between its own two nets.
   `coupled_pairs` in the report lists the pairs and their lanes. Without
   `pair_gap_nm` every gap is `gap_nm`, also within pairs.
+- **Wider gap around chosen nets.** `wide_starts` lists the nets to lay farther from the others, such as a
+  clock or strobe, by their index in `starts` counted from 0. They get `wide_gap_nm` on both sides in place of
+  `gap_nm`; the two parameters go together. With `pair_gap_nm`, either net of a differential pair stands for
+  the pair: the wide gap goes around it, and the gap within stays `pair_gap_nm`.
+- **Spacing of the starts.** With `keep_start_spacing` neighbouring tracks stay as far apart as their
+  starts, measured across the first segment of the centerline, until they close up in front of their ends.
+  Without it they close up to `gap_nm` right after the starts. Starts closer together than the gap asked
+  for spread to that gap. A pair with `pair_gap_nm` closes up to it about its middle, and the tracks beside it
+  keep their places. `lane_gaps_nm` in the report lists the gaps between the lanes from left to right.
 - **Width.** `width_nm` applies to every track. Without it each net uses its preferred width
   from its net classes or the board rules, so widths can differ within a bundle.
 - **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
@@ -857,7 +866,7 @@ centerline that runs along the row has every start at the same place across the 
 usually refused because the tracks would cross neighbouring pads.
 
 The command refuses, with the board, revision and history unchanged, when a start is on no net,
-two starts share a net, `gap_nm` or `pair_gap_nm` is below the clearance between two neighbours, a bend is too
+two starts share a net, `gap_nm`, `pair_gap_nm` or `wide_gap_nm` is below the clearance between two neighbours, a bend is too
 short for the width of the bundle, or a track would come within clearance of another track, of
 other copper or of the board edge. The command also refuses when separate sections of the coupled run
 would bring neighbours closer than the requested gap. The message names the nets, the segment or the obstacle. The

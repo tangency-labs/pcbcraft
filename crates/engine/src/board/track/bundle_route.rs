@@ -11,7 +11,8 @@
 //! each track's own bends beside its start and end become arcs where they have room. A segment named
 //! in `sideways_steps` shifts the bundle and keeps its direction, as for a pair. With `pair_gap_nm`
 //! the two nets of a saved differential pair keep that gap between them, and `gap_nm` separates
-//! the pairs and single tracks; see [`spacing`].
+//! the pairs and single tracks. `wide_gap_nm` goes on both sides of the nets in `wide_starts`, and with
+//! `keep_start_spacing` neighbours stay as far apart as their starts; see [`spacing`].
 use super::pair_route::{
     SidewaysStep, centre_radius, expand,
     geometry::{self, Vector},
@@ -25,6 +26,7 @@ use crate::board::{
     work::Source,
 };
 use spacing::Spacing;
+pub use spacing::{GapKind, Gaps, places_across};
 
 mod spacing;
 
@@ -100,6 +102,18 @@ fn joints(value: &Value) -> Option<Vec<Joint>> {
 /// Whether `value` is a well-formed `starts` or `ends` list.
 pub(crate) fn valid_joints(value: &Value) -> bool {
     joints(value).is_some()
+}
+
+/// The schema of `wide_starts`.
+pub(crate) fn start_indices_schema() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":MAX_NETS,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":MAX_NETS - 1}})
+}
+
+/// Whether `value` is a well-formed `wide_starts`. Whether the starts exist is checked with the route.
+pub(crate) fn valid_start_indices(value: &Value) -> bool {
+    let distinct = |items: &Vec<Value>| items.iter().enumerate().all(|(index, item)| !items[..index].contains(item));
+    let valid = |item: &Value| item.as_u64().is_some_and(|index| index < MAX_NETS as u64);
+    value.as_array().is_some_and(|items| (1..=MAX_NETS).contains(&items.len()) && distinct(items) && items.iter().all(valid))
 }
 
 /// One resolved joint: where the lane meets the copper and the net that copper is on.
@@ -244,8 +258,8 @@ pub enum Refusal {
     Behind { member: usize, end: bool },
     /// Two tracks come within the clearance between them.
     Close { members: [usize; 2], gap_nm: f64, at: Point, clearance_nm: i64 },
-    /// Two sections of the coupled run approach more closely than the requested lane gap.
-    RunGap { members: [usize; 2], gap_nm: f64, at: Point },
+    /// Two sections of the coupled run approach more closely than the gap between those lanes.
+    RunGap { members: [usize; 2], gap_nm: f64, at: Point, laid_nm: i64 },
     /// The two members of a pair with a gap of its own have the member `between` next to one of
     /// them instead of each other.
     Parted { members: [usize; 2], between: usize },
@@ -299,8 +313,9 @@ pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl
 
 /// [`plan`] for a centerline whose segments are checked and whose sideways steps have their bends.
 /// Refusals name its points by `numbers`, their index in the request. Every gap that `spacing` asks for
-/// must keep the clearance between those neighbours; `widen_nm` is how much wider the tracks are drawn
-/// where arcs are rounded to whole nanometres. Pairs with a gap of their own must be neighbours.
+/// must keep the clearance between those neighbours, also where their starts keep them farther apart;
+/// `widen_nm` is how much wider the tracks are drawn where arcs are rounded to whole nanometres. Pairs with
+/// a gap of their own must be neighbours.
 fn plan_course(
     members: &[Member],
     centerline: &[Point],
@@ -316,13 +331,13 @@ fn plan_course(
     let order = arrange(members, centerline)?;
     spacing.check_order(&order)?;
     // Rounding can widen the tracks' real gap past the clearance, so the asked gap is compared.
-    if let Some(pair) = order.windows(2).find(|pair| spacing.between(pair[0], pair[1]) < between(pair[0], pair[1])) {
-        let (gap_nm, clearance_nm) = (spacing.between(pair[0], pair[1]), between(pair[0], pair[1]));
+    let gaps = &spacing.gaps;
+    if let Some(pair) = order.windows(2).find(|pair| gaps.asked(pair[0], pair[1]) < between(pair[0], pair[1])) {
+        let (gap_nm, clearance_nm) = (gaps.asked(pair[0], pair[1]), between(pair[0], pair[1]));
         return Err(Refusal::Close { members: [pair[0], pair[1]], gap_nm: gap_nm as f64, at: centerline[0], clearance_nm });
     }
-    let laid_nm = |a: usize, b: usize| spacing.between(a, b) + widen_nm;
-    let pitches: Vec<f64> =
-        order.windows(2).map(|pair| laid_nm(pair[0], pair[1]) as f64 + (members[pair[0]].width_nm + members[pair[1]].width_nm) as f64 / 2.).collect();
+    let widths_nm = |a: usize, b: usize| [members[a].width_nm, members[b].width_nm];
+    let pitches: Vec<f64> = order.windows(2).map(|pair| gaps.pitch([pair[0], pair[1]], widths_nm(pair[0], pair[1]), widen_nm)).collect();
     // Moving an end inwards shortens its segment, which can leave a bend beside it too little room
     // for the lanes; the drawn ends are kept then, and the fans are judged on them as before.
     let moved = if shift { with_room_for_fans(members, &order, &pitches, centerline) } else { centerline.to_vec() };
@@ -354,7 +369,17 @@ fn plan_course(
             candidates.push(fan_lanes(members, &order, &runs, late)?);
         }
     }
-    if let Some(index) = candidates.iter().position(|tracks| conflict(members, tracks, false, |a, b| laid_nm(a, b).max(between(a, b))).is_none()) {
+    // The gaps between the fans. Only neighbours are held to them.
+    let narrowed = |tracks: &[Planned]| {
+        let laid = |a: usize, b: usize| if tracks[a].lane.abs_diff(tracks[b].lane) == 1 { gaps.laid([a, b], widths_nm(a, b)) } else { 0 };
+        conflict(members, tracks, true, laid)
+    };
+    // The fans need not keep the distances of the starts, so those are checked apart from the gaps asked for.
+    let whole = |tracks: &[Planned]| {
+        conflict(members, tracks, false, |a, b| (gaps.asked(a, b) + widen_nm).max(between(a, b))).is_none()
+            && (!gaps.keeps_starts() || narrowed(tracks).is_none())
+    };
+    if let Some(index) = candidates.iter().position(|tracks| whole(tracks)) {
         return Ok(candidates.swap_remove(index));
     }
     let mut refusal = None;
@@ -362,10 +387,8 @@ fn plan_course(
         match conflict(members, &tracks, false, &between) {
             None => {
                 // Shorter spacing at the pads is useful, but a fan can never fix the coupled run.
-                if let Some(Refusal::Close { members, gap_nm, at, .. }) =
-                    conflict(members, &tracks, true, |a, b| if tracks[a].lane.abs_diff(tracks[b].lane) == 1 { spacing.between(a, b) } else { 0 })
-                {
-                    return Err(Refusal::RunGap { members, gap_nm, at });
+                if let Some(Refusal::Close { members, gap_nm, at, clearance_nm }) = narrowed(&tracks) {
+                    return Err(Refusal::RunGap { members, gap_nm, at, laid_nm: clearance_nm });
                 }
                 return Ok(tracks);
             }
@@ -503,22 +526,22 @@ fn explain(refusal: Refusal, spacing: &Spacing, lanes: &[Lane]) -> CommandError 
             name(second)
         ),
         Refusal::Tight { segment, length_nm, needed_nm } => format!(
-            "the bend at centerline segment {segment} (points {segment} and {}) is too tight for {} tracks: the segment is {length_nm} nm and needs at least {needed_nm} nm; lengthen it, or use a smaller gap or width",
+            "the bend at centerline segment {segment} (points {segment} and {}) is too tight for {} tracks: the segment is {length_nm} nm and needs at least {needed_nm} nm; lengthen it, or {}",
             segment + 1,
-            lanes.len()
+            lanes.len(),
+            if spacing.gaps.keeps_starts() { "leave out keep_start_spacing" } else { "use a smaller gap or width" }
         ),
         Refusal::Behind { member, end } => format!(
             "{}[{member}]: {} lies behind that end of the centerline, so its track would turn back; start or end the centerline farther from it",
             if end { "ends" } else { "starts" },
             name(member)
         ),
-        Refusal::RunGap { members: [first, second], gap_nm, at } => format!(
-            "the coupled tracks of {} and {} would come {gap_nm:.0} nm apart near ({}, {}), below the requested {} nm gap; separate the centerline sections or reduce the requested gap",
+        Refusal::RunGap { members: [first, second], gap_nm, at, laid_nm } => format!(
+            "the coupled tracks of {} and {} would come {gap_nm:.0} nm apart near ({}, {}), below the requested {laid_nm} nm gap; separate the centerline sections or reduce the requested gap",
             name(first),
             name(second),
             at.x_nm,
-            at.y_nm,
-            spacing.between(first, second)
+            at.y_nm
         ),
         Refusal::Parted { members, between } => format!(
             "the tracks of pair {} cannot lie pair_gap_nm apart: {} lies between {} and {}; leave it out, start the pair's tracks next to each other, or omit pair_gap_nm",
@@ -618,9 +641,10 @@ fn contours(lane: &RoundedLane) -> Result<Vec<PadContour>, CommandError> {
 /// Refused, with the board unchanged, when: the layer is not a copper layer; `ends` does not
 /// match `starts` in number; a joint is missing, has no copper on the layer where a track would
 /// join it, or is not on exactly one net;
-/// two starts share a net, or an end is on another net than its start; `gap_nm`, or `pair_gap_nm`
-/// within a pair, is below the clearance between two neighbouring nets; `pair_gap_nm` is given and
-/// another net lies between the two of a saved pair, or that pair awaits review; a width breaks a net-class or board minimum; the
+/// two starts share a net, or an end is on another net than its start; `gap_nm`, `pair_gap_nm`
+/// within a pair or `wide_gap_nm` beside a net of `wide_starts` is below the clearance between two
+/// neighbouring nets; `wide_gap_nm` and `wide_starts` are not given together, or name a start that does not exist;
+/// `pair_gap_nm` is given and another net lies between the two of a saved pair, or that pair awaits review; a width breaks a net-class or board minimum; the
 /// centerline is malformed (see [`geometry::check_segments`] and [`geometry::check_turns`]), a bend is
 /// too tight for the bundle or has no room for the corner radius, a sideways step is too short for its bends, or the board has teardrops, which
 /// arcs do not support yet; two nets would have to cross; a fan would turn back; or a track would come within
@@ -631,6 +655,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let layer: Uuid = param(params, "layer")?;
     let gap_nm: i64 = param(params, "gap_nm")?;
     let pair_gap_nm: Option<i64> = params.get("pair_gap_nm").map(|_| param(params, "pair_gap_nm")).transpose()?;
+    let wide_gap_nm: Option<i64> = params.get("wide_gap_nm").map(|_| param(params, "wide_gap_nm")).transpose()?;
+    let wide_starts: Option<Vec<usize>> = params.get("wide_starts").map(|_| param(params, "wide_starts")).transpose()?;
+    let keep_start_spacing = params["keep_start_spacing"].as_bool() == Some(true);
     let corner_radius_nm = params.get("corner_radius_nm").and_then(Value::as_i64);
     if corner_radius_nm.is_some() && !project.board.teardrops.is_empty() {
         return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
@@ -681,7 +708,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         lanes.push(Lane { start, end, width_nm });
     }
     let memberships: Vec<usize> = lanes.iter().map(|lane| lane.start.membership).collect();
-    let spacing = Spacing::resolve(view, &memberships, gap_nm, pair_gap_nm)?;
+    let mut spacing = Spacing::resolve(view, &memberships, gap_nm, pair_gap_nm)?.with_wide(wide_gap_nm, wide_starts.as_deref(), lanes.len())?;
     let between = |first: usize, second: usize| query.membership_clearance(&[lanes[first].start.membership], &[lanes[second].start.membership]);
     let members: Vec<Member> =
         lanes.iter().map(|lane| Member { start: lane.start.at, end: lane.end.as_ref().map(|end| end.at), width_nm: lane.width_nm }).collect();
@@ -690,8 +717,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     // From here on the centerline has the bends of its sideways steps.
     let widths: Vec<i64> = lanes.iter().map(|lane| lane.width_nm).collect();
     let radius_nm = corner_radius_nm.unwrap_or(0);
-    let course = expand(&asked, &steps, centre_radius(bundle_span_nm(&widths, &spacing.gaps(lanes.len()), radius_nm), radius_nm))
-        .map_err(CommandError::InvalidParams)?;
+    let places: Vec<Point> = members.iter().map(|member| member.start).collect();
+    let across = places_across(&places, run_direction(&asked, &steps, 0).unwrap_or_default());
+    if keep_start_spacing {
+        spacing.gaps.keep_starts(&across, &widths);
+    }
+    let gaps = spacing.gaps.between_neighbours(&across, &widths);
+    let course = expand(&asked, &steps, centre_radius(bundle_span_nm(&widths, &gaps, radius_nm), radius_nm)).map_err(CommandError::InvalidParams)?;
     let centerline = course.points;
     // A shift that creates fan room can put copper against an obstacle. Validate both
     // layouts against the same query before refusing a previously routable centerline.
@@ -788,6 +820,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             json!({"pair": pair.id, "name": pair.name, "positive_lane": positive, "negative_lane": negative})
         })
         .collect();
+    let mut by_lane: Vec<usize> = (0..lanes.len()).collect();
+    by_lane.sort_by_key(|member| tracks[*member].lane);
+    let laid = |pair: &[usize]| spacing.gaps.laid([pair[0], pair[1]], [widths[pair[0]], widths[pair[1]]]);
     let report = json!({"route_bundle": {
         "dry_run": dry_run,
         "board": source.target.board,
@@ -795,6 +830,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         "gap_nm": gap_nm,
         "pair_gap_nm": spacing.pair_gap_nm(),
         "coupled_pairs": coupled,
+        "wide_gap_nm": wide_gap_nm,
+        "wide_starts": wide_starts,
+        "keep_start_spacing": keep_start_spacing,
+        "lane_gaps_nm": by_lane.windows(2).map(laid).collect::<Vec<_>>(),
         "corner_radius_nm": corner_radius_nm,
         "centerline_nm": geometry::path_length(&centerline).round() as i64,
         "length_spread_nm": lengths().max().zip(lengths().min()).map(|(longest, shortest)| longest - shortest),
@@ -827,7 +866,8 @@ impl Session {
     /// same way and publishes nothing. The reply carries `revision` and `route_bundle` with one
     /// entry per net in the order of `starts`: its lane counted from the left of the
     /// centerline, points, arcs, lengths and the new track and arc IDs (empty on a dry run).
-    /// `coupled_pairs` names the saved pairs laid `pair_gap_nm` apart, with their lanes.
+    /// `coupled_pairs` names the saved pairs laid `pair_gap_nm` apart, with their lanes, and
+    /// `lane_gaps_nm` lists the gaps between neighbouring lanes from left to right.
     ///
     /// Planning and validation run as one copper job, the job the live editor runs on its
     /// worker; this drains it and publishes through the same guarded commit, in one undo step.
