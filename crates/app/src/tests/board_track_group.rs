@@ -346,6 +346,106 @@ fn stepping_the_track_gap_keeps_the_gap_within_pairs() {
     assert!(h.query_by_label(FIELD).is_none());
 }
 
+/// Choose `label` in the canvas menu opened with a right click on `point`.
+fn choose(h: &mut Harness<'_, PcbApp>, point: Point, label: &str) {
+    let pos = at(h, point);
+    h.hover_at(pos);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+    click(h, label);
+}
+
+/// With the pads' spacing kept, the tracks of a group leave their pads straight, as far apart as those lie, and
+/// close up to the end pads. The choice stays for the next group until it is taken back.
+#[test]
+fn a_group_keeps_the_spacing_of_its_pads() {
+    const CHOICE: &str = "Keep pad spacing";
+    let mut h = armed();
+    let revision = h.state().session.revision();
+    pick_left(&mut h);
+    let (above, across) = (p(0, -2_540_000), p(PITCH, -2_540_000));
+    let kept = |h: &mut Harness<'_, PcbApp>| {
+        previewed(h, above);
+        let ends: Vec<Point> = group(h).preview_tracks().unwrap().iter().map(|track| track[track.len() - 1]).collect();
+        (group(h).requested().unwrap().get("keep_start_spacing").cloned(), (ends[0].x_nm - ends[1].x_nm).abs())
+    };
+    let [first, second] = ["1", "2"].map(|number| pad_center(&h, &footprint_at(&h, 0), number));
+    let pads = (first.x_nm - second.x_nm).abs();
+    let (asked, apart) = kept(&mut h);
+    assert!(asked.is_none() && apart < pads, "{asked:?} {apart}");
+    choose(&mut h, above, CHOICE);
+    assert_eq!(kept(&mut h), (Some(json!(true)), pads));
+    for at in [above, across] {
+        click_board(&mut h, at);
+        settled(&mut h);
+    }
+    let end = pad_center(&h, &footprint_at(&h, PITCH), "2");
+    previewed(&mut h, end);
+    click_board(&mut h, end);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+
+    pick_left(&mut h);
+    assert_eq!(kept(&mut h), (Some(json!(true)), pads));
+    choose(&mut h, above, CHOICE);
+    assert_eq!(kept(&mut h), (None, apart));
+}
+
+/// A net chosen on its pad gets a gap of its own, twice the track gap until one is entered and never below
+/// it. A pair is chosen as a whole on either of its pads, and the field goes with the last such net.
+#[test]
+fn a_net_of_a_group_gets_a_wider_gap() {
+    const CHOICE: &str = "Wider gap around this net";
+    const FIELD: &str = "Gap on both sides of the nets with a wider gap";
+    let mut h = crowded_board(true);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    let [left, other] = [0, BYSTANDER.x_nm].map(|x| footprint_at(&h, x));
+    let [first, second, clock] = [(&left, "1"), (&left, "2"), (&other, "1")].map(|(footprint, number)| pad_center(&h, footprint, number));
+    for pad in [first, clock, second] {
+        click_board(&mut h, pad);
+    }
+    assert_eq!(group(&h).progress(), (3, false), "{:?}", h.state().message);
+    // The gap, the wide gap and the nets that have it, in the request for a point beside the pads.
+    let request = |h: &mut Harness<'_, PcbApp>| {
+        let pos = at(h, p(4_000_000, -4_000_000));
+        h.hover_at(pos);
+        h.run();
+        let request = group(h).requested().expect("a request for the pointer");
+        (request["gap_nm"].as_i64().unwrap(), request["wide_gap_nm"].as_i64(), request["wide_starts"].clone())
+    };
+    let (gap, none, nets) = request(&mut h);
+    assert_eq!((none, nets), (None, json!(null)));
+    assert!(h.query_by_label(FIELD).is_none());
+
+    choose(&mut h, clock, CHOICE);
+    assert_eq!(request(&mut h), (gap, Some(2 * gap), json!([1])));
+    assert!(h.query_by_label(FIELD).is_some());
+    h.key_press_modifiers(Modifiers::ALT, Key::Period);
+    h.run();
+    let (larger, wide, _) = request(&mut h);
+    assert!(larger > gap && wide == Some(2 * larger), "{larger} {wide:?}");
+    let tool = &mut h.state_mut().views.active.board.tracks.bundle;
+    assert!(tool.select(Size::WideGap, larger - 1).unwrap_err().contains("at least the track gap"));
+    tool.select(Size::WideGap, 3 * larger).unwrap();
+    h.key_press_modifiers(Modifiers::ALT, Key::Comma);
+    h.run();
+    assert_eq!(request(&mut h), (gap, Some(3 * larger), json!([1])), "an entered gap stays");
+
+    choose(&mut h, first, CHOICE);
+    assert_eq!(request(&mut h).2, json!([0, 1, 2]), "the whole pair");
+    choose(&mut h, second, CHOICE);
+    assert_eq!(request(&mut h).2, json!([1]));
+    choose(&mut h, clock, CHOICE);
+    assert_eq!(request(&mut h), (gap, None, json!(null)));
+    assert!(h.query_by_label(FIELD).is_none());
+}
+
 /// A pad of another net can be picked until the route leaves its pads. Then the far pads of the picked
 /// nets are marked as ends, and the other pad is refused with the name of its net.
 #[test]

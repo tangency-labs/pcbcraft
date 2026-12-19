@@ -13,6 +13,9 @@
 //! **Differential pairs.** Where both nets of a saved pair are picked, the two keep a gap of their
 //! own, which the steps of the track gap leave alone.
 //!
+//! **Wider gaps.** The canvas menu on a picked pad gives its net, or the pair it belongs to, a wider gap
+//! on both sides, and can keep all tracks as far apart as their pads until they close up for the end pads.
+//!
 //! **End pads.** A click on another pad of one of the nets finishes there. Every other net ends on its
 //! pad nearest to the clicked one: pads of the same footprint first, then any footprint. A point near
 //! the horizontal or vertical line through the middle of such a row of pads moves onto it. Clicking
@@ -25,7 +28,11 @@ use super::radius_step::{CornerRadius, GapSteps, Note, label_at, stepped_gap};
 use super::*;
 use pcbcraft_engine::{
     ROUTE_BUNDLE,
-    board::track::{MAX_WIDTH_NM, MIN_WIDTH_NM, SidewaysStep, bundle_route::MAX_NETS, bundle_span_nm, pair_centerline, saved_pairs},
+    board::track::{
+        MAX_WIDTH_NM, MIN_WIDTH_NM, SidewaysStep,
+        bundle_route::{Gaps, MAX_NETS, places_across},
+        bundle_span_nm, pair_centerline, run_direction, saved_pairs,
+    },
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -43,6 +50,8 @@ struct Member {
     clearance_nm: i64,
     /// The other net of its saved differential pair, picked or not.
     partner: Option<usize>,
+    /// Whether it was chosen for the wide gap on both sides.
+    wide: bool,
 }
 
 /// An unfinished group route captured with its input authority and layer.
@@ -73,6 +82,19 @@ impl Draft {
     /// The fixed vertices, or the point the centerline starts from while there are none.
     fn course(&self) -> Vec<Point> {
         if self.points.is_empty() { vec![self.middle()] } else { self.points.clone() }
+    }
+
+    /// Whether the start pads lie side by side rather than above each other.
+    fn side_by_side(&self) -> bool {
+        bounds(self.members.iter().map(|member| member.pad.center)).is_some_and(|(low, high)| high.x_nm - low.x_nm > high.y_nm - low.y_nm)
+    }
+
+    /// Where the start pads lie across the first leg; until that is fixed, across a leg straight out of
+    /// their row.
+    fn across(&self) -> Vec<f64> {
+        let pads: Vec<Point> = self.members.iter().map(|member| member.pad.center).collect();
+        let out = if self.side_by_side() { (0., 1.) } else { (1., 0.) };
+        places_across(&pads, run_direction(&self.points, &self.steps, 0).unwrap_or(out))
     }
 
     /// The index of the member on board net `membership`.
@@ -186,6 +208,8 @@ pub(crate) enum Size {
     Gap,
     /// Between the two tracks of every differential pair.
     PairGap,
+    /// On both sides of the nets chosen for a wider gap.
+    WideGap,
     /// The innermost track's corner radius; zero keeps sharp corners.
     Radius,
 }
@@ -197,7 +221,8 @@ impl Size {
             Self::Width => 0,
             Self::Gap => 1,
             Self::PairGap => 2,
-            Self::Radius => 3,
+            Self::WideGap => 3,
+            Self::Radius => 4,
         }
     }
 }
@@ -232,6 +257,9 @@ pub(crate) struct BundleTool {
     width_override: Option<i64>,
     gap_override: Option<i64>,
     pair_gap_override: Option<i64>,
+    wide_gap_override: Option<i64>,
+    /// Keep the tracks as far apart as their start pads until they close up for the end pads.
+    keep_spacing: bool,
     /// Steps of the gap that wait to be applied.
     pub(crate) gap: GapSteps,
     /// Corner radius of the innermost track.
@@ -244,9 +272,9 @@ pub(crate) struct BundleTool {
     keys: [String; 5],
     /// Ribbon field text, whether the field is being edited and whether its text was changed
     /// since it took focus, per [`Size`].
-    pub(crate) text: [String; 4],
-    pub(crate) editing: [bool; 4],
-    pub(crate) edited: [bool; 4],
+    pub(crate) text: [String; 5],
+    pub(crate) editing: [bool; 5],
+    pub(crate) edited: [bool; 5],
 }
 
 impl BundleTool {
@@ -254,8 +282,8 @@ impl BundleTool {
     pub(super) fn start(&mut self) {
         self.cancel();
         self.tool = true;
-        self.editing = [false; 4];
-        self.edited = [false; 4];
+        self.editing = [false; 5];
+        self.edited = [false; 5];
     }
 
     /// Drop the tool, its draft and preview. Size choices remain, and so does `notice`: the host
@@ -318,6 +346,10 @@ impl BundleTool {
         if steps != 0 {
             let label = self.step_gap(steps, unit);
             self.text[Size::Gap.index()] = units::edit_label(self.gap_nm(), unit);
+            // The wide gap can follow the track gap. Text being entered for it stays.
+            if !self.edited[Size::WideGap.index()] {
+                self.text[Size::WideGap.index()] = units::edit_label(self.wide_gap_nm(), unit);
+            }
             self.note.show(label, &response.ctx);
         }
         if let Some(label) = self.radius.step(response, self.widest_nm(), unit) {
@@ -453,6 +485,7 @@ impl BundleTool {
         self.width_override = None;
         self.gap_override = None;
         self.pair_gap_override = None;
+        self.wide_gap_override = None;
     }
 
     /// The board's preferred width and clearance, which apply until the picked nets' rules do.
@@ -476,14 +509,39 @@ impl BundleTool {
         self.partners().iter().any(Option::is_some)
     }
 
+    /// Whether a net is chosen for the wide gap.
+    pub(crate) fn has_wide(&self) -> bool {
+        self.draft.iter().flat_map(|draft| &draft.members).any(|member| member.wide)
+    }
+
+    /// The picked pad under `pointer` as the index of its member, and whether that net, or its pair, has the
+    /// wide gap.
+    fn wide_at(&self, pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>) -> Option<(usize, bool)> {
+        let draft = self.draft.as_ref()?;
+        let hit = pad_at(pointer, camera, rect, view, Uuid::parse_str(&draft.layer).ok()?)?;
+        let index = draft.members.iter().position(|member| member.pad == hit.pad)?;
+        Some((index, self.gaps().is_wide(index)))
+    }
+
+    /// Give the member at `index`, and the other net of its pair, the wide gap or take it back.
+    fn toggle_wide(&mut self, index: usize) {
+        let gaps = self.gaps();
+        let wide = !gaps.is_wide(index);
+        let Some(draft) = &mut self.draft else { return };
+        for index in [Some(index), gaps.partner(index)].into_iter().flatten() {
+            if let Some(member) = draft.members.get_mut(index) {
+                member.wide = wide;
+            }
+        }
+    }
+
     /// The open ends offered to the tracks at their present sizes, with how they meet them or why
     /// they cannot; see [`OpenGroup::meet`].
     fn open(&self) -> Vec<Offer<'_>> {
         let wanted = Wanted {
             widths_nm: self.widths(),
-            partners: self.partners(),
-            gaps_nm: [self.gap_nm(), self.pair_gap_nm()],
-            clearances_nm: [self.clearance_nm().unwrap_or(0), self.pair_clearance_nm()],
+            gaps: self.gaps(),
+            clearances_nm: [self.clearance_nm().unwrap_or(0), self.pair_clearance_nm(), self.clearance_nm().unwrap_or(0)],
             widen_nm: bundle_span_nm(&[0, 0], &[0], self.radius.nm),
         };
         let groups = self.draft.iter().flat_map(|draft| &draft.open.1);
@@ -502,12 +560,26 @@ impl BundleTool {
         self.pair_gap_override.unwrap_or_else(|| default_gap(self.pair_clearance_nm()))
     }
 
-    /// The gaps between the neighbours of the picked tracks, in any order.
-    fn gaps(&self) -> Vec<i64> {
-        let partners = self.partners();
-        let pairs = partners.iter().flatten().count() / 2;
-        let between = partners.len().saturating_sub(1 + pairs);
-        std::iter::repeat_n(self.pair_gap_nm(), pairs).chain(std::iter::repeat_n(self.gap_nm(), between)).collect()
+    /// The gap beside the nets chosen for a wider one: the one entered, or twice the track gap. Never less
+    /// than the track gap.
+    fn wide_gap_nm(&self) -> i64 {
+        let gap_nm = self.gap_nm();
+        self.wide_gap_override.unwrap_or(gap_nm * 2).max(gap_nm)
+    }
+
+    /// The gaps to ask for between the picked tracks, as the command lays them.
+    fn gaps(&self) -> Gaps {
+        let wide = self.draft.iter().flat_map(|draft| &draft.members).map(|member| member.wide).collect();
+        let mut gaps = Gaps::new([self.gap_nm(), self.pair_gap_nm(), self.wide_gap_nm()], self.partners(), wide);
+        if let Some(draft) = self.draft.as_ref().filter(|_| self.keep_spacing) {
+            gaps.keep_starts(&draft.across(), &self.widths());
+        }
+        gaps
+    }
+
+    /// The gaps between the neighbours of the picked tracks, from left to right.
+    fn neighbour_gaps(&self) -> Vec<i64> {
+        self.draft.as_ref().map_or_else(Vec::new, |draft| self.gaps().between_neighbours(&draft.across(), &self.widths()))
     }
 
     /// The largest clearance of the picked nets; `None` without any.
@@ -540,6 +612,7 @@ impl BundleTool {
             Size::Width => self.widest_nm(),
             Size::Gap => self.gap_nm(),
             Size::PairGap => self.pair_gap_nm(),
+            Size::WideGap => self.wide_gap_nm(),
             Size::Radius => self.radius.nm,
         };
         units::edit_label(nm, unit)
@@ -547,18 +620,24 @@ impl BundleTool {
 
     /// Choose a width, a gap or the corner radius. It applies to the current draft at once and to later ones
     /// until the board or its rules change. Refused, unchanged, outside the width limits, for a gap
-    /// that is not above zero, or for a radius outside the command's limits.
+    /// that is not above zero, for a wide gap below the track gap, or for a radius outside the command's
+    /// limits.
     pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
         match size {
             Size::Width if !(MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&value) => {
                 Err(format!("Track width must be between {MIN_WIDTH_NM} nm and {MAX_WIDTH_NM} nm."))
             }
-            Size::Gap | Size::PairGap if value > pcbcraft_engine::schematic::MAX_CENTER_NM => {
-                let name = if size == Size::Gap { "Track gap" } else { "Pair gap" };
+            Size::Gap | Size::PairGap | Size::WideGap if value > pcbcraft_engine::schematic::MAX_CENTER_NM => {
+                let name = match size {
+                    Size::PairGap => "Pair gap",
+                    Size::WideGap => "Wide gap",
+                    _ => "Track gap",
+                };
                 Err(format!("{name} must be at most {} nm.", pcbcraft_engine::schematic::MAX_CENTER_NM))
             }
             Size::Gap if value <= 0 => Err("Track gap must be above zero.".into()),
             Size::PairGap if value <= 0 => Err("Pair gap must be above zero.".into()),
+            Size::WideGap if value < self.gap_nm() => Err(format!("Wide gap must be at least the track gap of {} nm.", self.gap_nm())),
             Size::Width => {
                 self.width_override = Some(value);
                 Ok(())
@@ -571,6 +650,10 @@ impl BundleTool {
                 self.pair_gap_override = Some(value);
                 Ok(())
             }
+            Size::WideGap => {
+                self.wide_gap_override = Some(value);
+                Ok(())
+            }
             Size::Radius => self.radius.select(value),
         }
     }
@@ -578,7 +661,7 @@ impl BundleTool {
     /// How the next leg is drawn, with 45° or 90° `corners`. The widest gap between neighbours sets
     /// the pitch, so a leg that some track has no room for is left out.
     fn style(&self, corners: Posture) -> Style {
-        let (gaps, radius_nm) = (self.gaps(), self.radius.nm);
+        let (gaps, radius_nm) = (self.neighbour_gaps(), self.radius.nm);
         let widest_gap_nm = gaps.iter().copied().max().unwrap_or_else(|| self.gap_nm());
         let sizes = Sizes { pitch_nm: self.widest_nm() + widest_gap_nm, span_nm: bundle_span_nm(&self.widths(), &gaps, radius_nm), radius_nm };
         Style { bend: Bend { posture: corners, flipped: self.diagonal_first }, offset: self.offset, sizes }
@@ -608,7 +691,7 @@ fn member(
         width_nm = policy.track_width(explicit).map_err(|error| error.to_string())?;
         clearance_nm = clearance_nm.max(policy.clearance_nm().map_err(|error| error.to_string())?);
     }
-    Ok(Member { pad: hit.pad, membership, width_nm, clearance_nm, partner: None })
+    Ok(Member { pad: hit.pad, membership, width_nm, clearance_nm, partner: None, wide: false })
 }
 
 /// A net's name for a message.
@@ -729,8 +812,7 @@ fn course(draft: &Draft, target: &Target, style: Style) -> Option<(Vec<Point>, V
         Target::Free(point, on_row) => Some(free_course((&draft.course(), &draft.steps), *point, *on_row, style)),
         Target::Pads(pads) => Some(course_to(&draft.course(), &draft.steps, middle(pads.iter().map(|pad| pad.center)), style, false)),
         Target::Open(group, meeting) => {
-            let (low, high) = bounds(draft.members.iter().map(|member| member.pad.center))?;
-            let approach = Approach::new(style, high.x_nm - low.x_nm > high.y_nm - low.y_nm, meeting.room_nm);
+            let approach = Approach::new(style, draft.side_by_side(), meeting.room_nm);
             Some(group.course(&draft.course(), &draft.steps, approach))
         }
         Target::Pick(_) => None,
@@ -762,8 +844,8 @@ fn arcs_fit(line: &[Point], style: Style) -> bool {
 }
 
 /// The `pcb.route_bundle` parameters for the fixed centerline extended to `target`. The width is left
-/// to each net's rules unless one was chosen, and a corner radius of zero is left out, as is the gap
-/// within pairs while no pair is picked. `None` with
+/// to each net's rules unless one was chosen, and a corner radius of zero is left out, as are the gap
+/// within pairs while no pair is picked and the wide gap while no net is chosen for it. `None` with
 /// fewer than two nets, over a pad to pick, or while the centerline has a single point.
 fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry_run: bool) -> Option<Value> {
     let draft = tool.draft.as_ref().filter(|draft| draft.members.len() > 1)?;
@@ -771,9 +853,9 @@ fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry
     if centerline.len() < 2 {
         return None;
     }
-    let [gap_nm, pair_gap_nm] = match target {
+    let [gap_nm, pair_gap_nm, wide_gap_nm] = match target {
         Target::Open(_, meeting) => meeting.gaps_nm,
-        _ => [tool.gap_nm(), tool.pair_gap_nm()],
+        _ => tool.gaps().asked_nm,
     };
     let mut params = json!({
         "board": board, "layer": draft.layer, "centerline": centerline, "gap_nm": gap_nm,
@@ -785,6 +867,13 @@ fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry
     }
     if tool.has_pairs() {
         params["pair_gap_nm"] = json!(pair_gap_nm);
+    }
+    if tool.has_wide() {
+        params["wide_starts"] = draft.members.iter().enumerate().filter(|(_, member)| member.wide).map(|(index, _)| index).collect();
+        params["wide_gap_nm"] = json!(wide_gap_nm);
+    }
+    if tool.keep_spacing {
+        params["keep_start_spacing"] = json!(true);
     }
     if tool.radius.nm > 0 {
         params["corner_radius_nm"] = json!(tool.radius.nm);
@@ -836,18 +925,24 @@ enum BundleAction {
     Radius(i32),
     /// Step the track gap: up as positive.
     Gap(i32),
+    /// Switch between closing up right after the pads and keeping their spacing.
+    KeepSpacing,
+    /// Give the member with this index the wide gap, or take it back.
+    Wide(usize),
     Cancel,
 }
 
 /// Present the tool's commands in the shared canvas menu. Escape cancels the same step as the canvas
 /// shortcut. `progress` is what [`BundleTool::progress`] gives. `keys` are [`BundleTool::keys`]. `corners` are the
-/// corners of the next leg and the key that switches them.
+/// corners of the next leg and the key that switches them. `keep_spacing` tells whether the pads' spacing is
+/// kept, and `wide` is what [`BundleTool::wide_at`] gives where the menu was opened.
 fn bundle_menu(
     ui: &mut Ui,
     progress: (usize, bool),
     offset: bool,
     keys: &[String; 5],
     (corners, corners_key): (Posture, &str),
+    (keep_spacing, wide): (bool, Option<(usize, bool)>),
 ) -> Option<BundleAction> {
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.close();
@@ -876,6 +971,14 @@ fn bundle_menu(
             return Some(BundleAction::Gap(steps));
         }
     }
+    if MenuItem::new("Keep pad spacing").toggle(keep_spacing).show(ui) {
+        return Some(BundleAction::KeepSpacing);
+    }
+    // Disabled rather than left out away from a picked pad, so it can be found.
+    if MenuItem::new("Wider gap around this net").toggle(wide.is_some_and(|(_, wide)| wide)).enabled(wide.is_some()).show(ui) {
+        return wide.map(|(index, _)| BundleAction::Wide(index));
+    }
+    menu::separator(ui);
     for (label, shortcut, steps) in [("Larger corner radius", &keys[0], 1), ("Smaller corner radius", &keys[1], -1)] {
         if MenuItem::new(label).shortcut(shortcut).show(ui) {
             return Some(BundleAction::Radius(steps));
@@ -1014,8 +1117,12 @@ pub(super) fn interact(
     };
     let menu_open = response.context_menu_opened();
     let progress = state.bundle.progress();
+    // Only while the menu is open or opens, as it looks through the pads of the board.
+    let opened = (menu_open || response.secondary_clicked()).then(|| menu_anchor(response).or_else(|| response.hover_pos())).flatten();
+    let wide = opened.and_then(|pointer| state.bundle.wide_at(pointer, camera, rect, view));
     let action = menu::named_context(response, format!("canvas_menu:{}:route_bundle", source.view().0), |ui| {
-        bundle_menu(ui, progress, state.bundle.offset, &state.bundle.keys, (state.corners, &state.corners_key))
+        let corners = (state.corners, state.corners_key.as_str());
+        bundle_menu(ui, progress, state.bundle.offset, &state.bundle.keys, corners, (state.bundle.keep_spacing, wide))
     })
     .and_then(|menu| menu.inner);
     if action == Some(BundleAction::Cancel) {
@@ -1059,6 +1166,14 @@ pub(super) fn interact(
     if let Some(BundleAction::Gap(steps)) = action {
         state.bundle.gap.steps += steps;
         ui.ctx().request_repaint();
+        return out;
+    }
+    if action == Some(BundleAction::KeepSpacing) {
+        state.bundle.keep_spacing = !state.bundle.keep_spacing;
+        return out;
+    }
+    if let Some(BundleAction::Wide(index)) = action {
+        state.bundle.toggle_wide(index);
         return out;
     }
     if keys.backspace || action == Some(BundleAction::Back) {

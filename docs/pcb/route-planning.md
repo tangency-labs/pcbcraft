@@ -913,6 +913,15 @@ on the view's copper worker, and finishing is one undo step.
    lay three or more tracks a few nanometres wider apart than the gap, so they cannot meet tracks that
    lie at the clearance; the pointer then says so, and sharp corners meet them.
 
+To keep the tracks as far apart as their start pads until they close up for the end pads, right-click the
+canvas and choose **Keep pad spacing**. It stays on for later groups in this view until you choose it again.
+Pads closer together than **Track gap** spread to that gap. Tracks that their pads keep farther apart than the
+gaps also close up to the open ends of an earlier half.
+
+To give a clock or strobe more room, right-click its start pad and choose **Wider gap around this net**. The
+gap goes on both sides of that net, and of the whole pair for a net of a picked differential pair. A second
+time takes it back.
+
 **Backspace** takes back the last vertex, then the last pad. **Esc** drops the group, and a second
 **Esc** the tool. A group stays on one layer: **V** says so, and changing the active layer drops the
 unfinished tracks. Vias and track ends can be starts in the command, not yet on the canvas, and neither
@@ -929,9 +938,13 @@ within every picked pair and starts as for [the pair tool](#interactive-pair-rou
 the two nets, or the largest one over several pairs. **Track gap** is then the space between the pairs
 and other tracks. The tool sends the two as `pair_gap_nm` and `gap_nm`.
 
+While a net has the wider gap, **Wide gap** joins the fields. It is twice the **Track gap**, also when that
+changes, until you enter one, and never less than the **Track gap**. **Alt+.** and **Alt+,** step the
+**Track gap** only.
+
 The live MCP targets are
 `toolbar:Route:menu:Track group`, `routing_size:{view}:group_width`, `group_gap`, `group_pair_gap` (with a
-complete pair only) and `group_radius`, and the `canvas_menu:{view}:route_bundle:…` rows.
+complete pair only), `group_wide_gap` (with a wider gap only) and `group_radius`, and the `canvas_menu:{view}:route_bundle:…` rows.
 
 ## Measurement
 

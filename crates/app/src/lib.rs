@@ -1937,10 +1937,16 @@ impl PcbApp {
     /// so the ribbon reserves room for each: the layer, then the track width and via size, plus the
     /// corner radius while the track tool is armed and the via net while the via tool is. While
     /// Route › Pair or Track group is armed it is the layer and that tool's width, gap and corner
-    /// radius.
+    /// radius, plus a group's gap within pairs and its wide gap while it has such nets.
     fn pinned_board_fields(&self) -> usize {
         let tracks = &self.views.active.board.tracks;
-        if tracks.pair.tool || tracks.bundle.tool { 4 } else { 3 + usize::from(tracks.tool) + usize::from(tracks.via_tool) }
+        if tracks.bundle.tool {
+            4 + usize::from(tracks.bundle.has_pairs()) + usize::from(tracks.bundle.has_wide())
+        } else if tracks.pair.tool {
+            4
+        } else {
+            3 + usize::from(tracks.tool) + usize::from(tracks.via_tool)
+        }
     }
 
     /// The View tab: control the workspace grid, PCB dimension and relation display, contextual

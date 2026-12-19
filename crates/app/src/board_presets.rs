@@ -398,14 +398,15 @@ impl PcbApp {
     /// Route › Track group's width, gap and corner radius fields, as [`Self::pair_size_controls`]
     /// has for a pair. The width reads "By net" while the picked nets' rules ask for different ones.
     /// While both nets of a saved differential pair are picked, a field for the gap within pairs joins
-    /// them. All are live targets: `routing_size:{view}:group_width`, `group_gap`, `group_pair_gap` and
-    /// `group_radius`.
+    /// them, and while a net is chosen for a wider gap, one for that. All are live targets:
+    /// `routing_size:{view}:group_width`, `group_gap`, `group_pair_gap`, `group_wide_gap` and `group_radius`.
     pub(super) fn group_size_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
         use crate::board_tracks::bundle::Size as GroupSize;
         let fields = [
             (GroupSize::Width, "Track width", "Width of every track in the group", "group_width"),
             (GroupSize::Gap, "Track gap", "Gap between neighbouring tracks", "group_gap"),
             (GroupSize::PairGap, "Pair gap", "Gap within each differential pair", "group_pair_gap"),
+            (GroupSize::WideGap, "Wide gap", "Gap on both sides of the nets with a wider gap", "group_wide_gap"),
             (GroupSize::Radius, "Corner radius", "Corner radius of the innermost track", "group_radius"),
         ];
         let unit = self.preferences.units;
@@ -413,8 +414,13 @@ impl PcbApp {
         let group = &mut self.views.active.board.tracks.bundle;
         for (size, title, name, key) in fields {
             let index = size.index();
-            if size == GroupSize::PairGap && !group.has_pairs() {
-                // Text left in the field when the last pair went is no pending edit.
+            let shown = match size {
+                GroupSize::PairGap => group.has_pairs(),
+                GroupSize::WideGap => group.has_wide(),
+                _ => true,
+            };
+            if !shown {
+                // Text left in the field when its last net went is no pending edit.
                 (group.editing[index], group.edited[index]) = (false, false);
                 continue;
             }

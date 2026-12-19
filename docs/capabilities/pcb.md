@@ -246,7 +246,8 @@
   pairs in the bundle can keep a gap of their own, chosen nets can get a wider one on both sides, and the
   tracks can keep the spacing of their starts until they close up for their ends. Bends can be
   arcs about one centre, and a segment can step sideways. **Route › Track group** (Shift+X) drives it
-  from the canvas: pick the pads, click centerline vertices and finish on the far pads. No layer
+  from the canvas: pick the pads, click centerline vertices and finish on the far pads; its canvas menu keeps the
+  spacing of the pads or widens the gap around a net. No layer
   changes yet. See [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
