@@ -9,7 +9,9 @@
 //! `schematic.check_no_connects` response stay as they were. The second rule checks bus
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
-//! The fourth compares part voltage ratings with declared net voltages ([`voltage_rating::check`]).
+//! The fourth reports nets with input pins but no driver ([`undriven_input::check`]), and the fifth
+//! nets whose drivers conflict ([`multiply_driven::check`]). The sixth compares part voltage ratings
+//! with declared net voltages ([`voltage_rating::check`]).
 
 use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
