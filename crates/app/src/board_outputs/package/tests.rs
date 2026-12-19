@@ -640,6 +640,29 @@ fn corrupt_prior_provenance_refuses_replacement() {
     }
 }
 
+/// A prior package exported for an assembly variant records its build in the manifest. Replace
+/// still recognizes it as the same project, board and recipe; a malformed build ID is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn prior_variant_manifest_is_replaceable_and_validated() {
+    let (old, new) = runs();
+    let dir = private_parent().unwrap();
+    let destination = dir.path().join("fab");
+    publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
+    let mut record = serde_json::to_value(old.record()).unwrap();
+    record["variant"] = json!("not-a-build-id");
+    fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+    let before = read_package(&destination);
+    let failure = publish_package_folder(&destination, &new, PackageMode::Replace).unwrap_err();
+    assert!(failure.contains("Incomplete or invalid fabrication provenance"), "{failure}");
+    assert_eq!(read_package(&destination), before);
+    record["variant"] = json!(Uuid::from_u128(0x5a));
+    fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(publish_package_folder(&destination, &new, PackageMode::Replace), Ok(PackagePublication::Published));
+    assert_eq!(read_package(&destination), expected(&new));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 /// Finish a real DRC job on the package test fixture within a bounded step budget.
 #[cfg(target_os = "linux")]
 fn completed_check(session: &Session, board: Uuid) -> CompletedCheck {
