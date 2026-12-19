@@ -57,7 +57,7 @@ fn add_pours(s: &mut Session, connection: Connection, pour: bool) {
     }
 }
 
-fn pour_board(connection: Connection) -> Session {
+pub(in crate::board::fabrication) fn pour_board(connection: Connection) -> Session {
     let mut s = notched_board();
     add_pours(&mut s, connection, true);
     s

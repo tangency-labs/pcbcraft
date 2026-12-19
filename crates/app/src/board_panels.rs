@@ -255,6 +255,7 @@ impl PcbApp {
                 &net_presentation,
                 ratsnest.as_ref().filter(|_| target.has_accepted_connectivity()),
                 &state.ratsnest_nets,
+                &state.ratsnest_classes,
                 properties_dock,
             );
             (self.net_inspector.rect, false)
@@ -505,7 +506,19 @@ impl PcbApp {
             Some(crate::net_inspector::BoardAction::Ratsnest(change)) => {
                 // The same view-local handler as the board context menu and `view.set_ratsnest_net`.
                 // Success clears an earlier filter error, such as the cap that Show all resolves.
+                let show_all = matches!(change, crate::editor_view::RatsnestChange::All);
                 self.message = state.ratsnest_nets.apply(change).err();
+                if self.message.is_none() && show_all {
+                    state.ratsnest_classes.show_all();
+                }
+                self.repaint_editors(ui.ctx());
+            }
+            Some(crate::net_inspector::BoardAction::RatsnestClass(change)) => {
+                self.message = state.ratsnest_classes.apply_live(change, target.net_classes()).err();
+                self.repaint_editors(ui.ctx());
+            }
+            Some(crate::net_inspector::BoardAction::RatsnestClassColor(class)) => {
+                self.begin_ratsnest_class_color(view_id, class);
                 self.repaint_editors(ui.ctx());
             }
             Some(crate::net_inspector::BoardAction::Highlight(membership)) => {

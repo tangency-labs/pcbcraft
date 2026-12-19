@@ -60,7 +60,7 @@ impl PcbApp {
 
     /// The focused view's selected track segments, without vias or stale ids, in board order.
     /// Lazy, so the ribbon's enable check can stop at the second match.
-    fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+    pub(super) fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
         let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target));
         let tracks = board.map_or(&[][..], |board| board.tracks());
         self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
@@ -336,6 +336,15 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
+        let straighten = RibbonTool {
+            icon: ToolIcon::Track,
+            label: "Straighten Tracks…",
+            description: "Remove detours and needless corners from the selected tracks",
+            shortcut: "",
+            enabled: idle && !editing && !self.views.active.board.tracks.committing() && self.selected_track_ids().next().is_some(),
+            active: matches!(self.dialog, Dialog::StraightenTracks(_)),
+            menu_check: None,
+        };
         let count = self.views.active.board.selection.len();
         let aligns: Vec<RibbonTool> = ALIGNMENTS
             .iter()
@@ -376,17 +385,28 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([circle, swap, tidy]).collect();
+        let copy_layout = RibbonTool {
+            icon: ToolIcon::Sheet,
+            label: "Copy Layout to Matching Blocks…",
+            description: "Place and route the copies of the selected block like the block itself",
+            shortcut: "",
+            enabled: enabled && !editing && count > 0,
+            active: matches!(self.dialog, Dialog::CopyLayout(_)),
+            menu_check: None,
+        };
+        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
             Some(2) => self.views.active.board.flip_requested = true,
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
-            Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
-            Some(index) if index == 5 + ALIGNMENTS.len() => self.begin_arrange_circle(),
-            Some(index) if index == 6 + ALIGNMENTS.len() => self.swap_footprints(),
-            Some(index) if index == 7 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(5) => self.begin_straighten_tracks(),
+            Some(index) if (6..6 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 6].1),
+            Some(index) if index == 6 + ALIGNMENTS.len() => self.begin_arrange_circle(),
+            Some(index) if index == 7 + ALIGNMENTS.len() => self.swap_footprints(),
+            Some(index) if index == 8 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(index) if index == 9 + ALIGNMENTS.len() => self.begin_copy_layout(),
             _ => {}
         }
     }
@@ -931,6 +951,7 @@ impl PcbApp {
         let reports = [
             self.bom_tool(),
             self.variants_tool(),
+            self.statistics_tool(),
             #[cfg(not(target_arch = "wasm32"))]
             RibbonTool {
                 icon: ToolIcon::SplitView,
@@ -945,8 +966,9 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Reports", &reports) {
             Some(0) => self.open_bom(),
             Some(1) => self.open_variants(),
+            Some(2) => self.open_statistics(),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(2) => {
+            Some(3) => {
                 self.message = self.compare_board(ui.ctx(), view, None).err();
             }
             _ => {}
@@ -1469,7 +1491,7 @@ impl PcbApp {
         let Some(project) = view.board.target.and_then(|target| project.board_view(target)) else {
             return;
         };
-        let markers = view.board.drc.markers(view.board.target);
+        let markers = view.board.drc.markers(view.board.target, &self.session);
         let overlays = crate::board_canvas::Overlays {
             drc: &markers,
             counterparts: &counterparts,
@@ -1479,6 +1501,13 @@ impl PcbApp {
                 .reference_check
                 .location(&self.session, project.target, Self::reference_check_selection(view, project))
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+            straighten: match &self.dialog {
+                // A proposal made from an earlier project snapshot is not drawn.
+                Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {
+                    Some(edit)
+                }
+                _ => None,
+            },
             #[cfg(not(target_arch = "wasm32"))]
             compare: view.board.compare.overlay(project.target),
             read_only: false,
