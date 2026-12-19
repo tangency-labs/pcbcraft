@@ -169,10 +169,11 @@ impl PcbApp {
     /// slot never hides the saved notice. Returns why there is no file.
     fn offer_step(&mut self, ctx: &egui::Context, running: Running, finished: Result<step_export::Export, String>) -> Result<(), String> {
         let export = finished?;
+        let note = unbound_note(&export.unbound);
         self.file_notice = None;
         self.fabrication_exports.start_file(ctx, board_outputs::Kind::Step, running.name, export.step, running.directory)?;
         self.message = None;
-        self.step_export_note = unbound_note(&export);
+        self.step_export_note = note;
         Ok(())
     }
 
@@ -191,11 +192,11 @@ impl PcbApp {
 }
 
 /// Post-save status-bar detail for placed parts that got no 3D model.
-fn unbound_note(export: &step_export::Export) -> Option<String> {
-    if export.unbound.is_empty() {
+fn unbound_note(unbound: &[step_export::Part]) -> Option<String> {
+    if unbound.is_empty() {
         return None;
     }
-    let parts: Vec<_> = export.unbound.iter().map(|part| part.reference.as_str()).collect();
+    let parts: Vec<_> = unbound.iter().map(|part| part.reference.as_str()).collect();
     Some(format!("No 3D model was written for {}.", parts.join(", ")))
 }
 
