@@ -611,6 +611,7 @@ impl Document {
         if self.pending() {
             return Err("Apply or reset the property fields before editing the document.".into());
         }
+        let history = matches!(&action, Action::Undo | Action::Redo);
         let replaces_every_object = matches!(&action, Action::GenerateFromPinTable { .. });
         let clears_selection = replaces_every_object || matches!(&action, Action::SelectUnit { .. } | Action::AddUnit { .. });
         let remapping = matches!(&action, Action::RemapPins { .. });
@@ -643,8 +644,8 @@ impl Document {
             self.selected_vertex = None;
         }
         self.remap_selected_vertex_after(&old, transforming);
-        if replaces_every_object {
-            self.clear_retained_selections();
+        if replaces_every_object || history {
+            self.reconcile_retained_selections(&next, replaces_every_object);
         }
         self.error = None;
         Ok(())

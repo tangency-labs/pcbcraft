@@ -108,11 +108,19 @@ impl Presentation {
     fn pending(&self) -> bool {
         self.draft.as_ref().is_some_and(form::Draft::dirty)
     }
-    /// Clear a selection whose objects were all replaced, along with its chosen vertex, any clean
-    /// field form and any gesture in progress. Navigation, panels and unapplied fields stay.
-    fn clear_selection(&mut self) {
-        self.selected = None;
-        self.selection.clear();
+    /// History can remove only part of a group. Keep surviving IDs without selecting inserts
+    /// from another pane. Navigation, panels and unapplied fields stay with this presentation.
+    fn reconcile_selection(&mut self, next: &Item, replaced: bool) {
+        if replaced {
+            self.selection.clear();
+        } else {
+            let count = self.selection.len();
+            self.selection.retain(|id| next.objects.contains_key(id));
+            if self.selection.len() == count && self.selected.is_none_or(|id| next.objects.contains_key(&id)) {
+                return;
+            }
+        }
+        self.selected = if self.selection.len() == 1 { self.selection.first().copied() } else { None };
         self.selected_vertex = None;
         if !self.pending() {
             self.draft = None;
@@ -140,11 +148,10 @@ impl Document {
     pub(crate) fn pending_any(&self) -> bool {
         self.pending() || self.presentations.values().any(Presentation::pending)
     }
-    /// Clear the selection retained by every other pane of this document after an edit that
-    /// assigns fresh IDs to every object. The bound pane's selection is reset by `execute`.
-    pub(super) fn clear_retained_selections(&mut self) {
+    /// The bound pane is handled by `execute`; include parked and hidden panes here.
+    pub(super) fn reconcile_retained_selections(&mut self, next: &Item, replaced: bool) {
         for presentation in self.presentations.values_mut() {
-            presentation.clear_selection();
+            presentation.reconcile_selection(next, replaced);
         }
     }
 }
