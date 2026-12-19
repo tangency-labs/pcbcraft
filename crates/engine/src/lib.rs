@@ -602,6 +602,7 @@ enum ParamKind {
     PairId,
     PairName,
     PairRevision,
+    PairSuffix,
     ClassTarget,
     /// The authored fields of a design rule.
     DesignRuleDraft,
@@ -1068,6 +1069,7 @@ impl ParamKind {
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
             Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
+            Self::PairSuffix => nets::pair_suffix_schema(),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
@@ -1825,6 +1827,8 @@ impl ParamKind {
             Self::PairName => Err("must be a pair name string"),
             Self::PairRevision if value.as_u64().is_some() => Ok(()),
             Self::PairRevision => Err("must be an unsigned 64-bit JSON integer token without a fraction or exponent"),
+            Self::PairSuffix if value.as_str().is_some_and(nets::valid_pair_suffix_text) => Ok(()),
+            Self::PairSuffix => Err("must be a trimmed, nonempty, control-free suffix of 1–32 characters"),
             Self::NetAppearance => nets::validate_appearance_patch(value),
             Self::NetPropertyTargets => nets::validate_property_targets(value),
             Self::NetPropertyChanges => nets::validate_property_changes(value),
@@ -2472,6 +2476,9 @@ impl Command {
         }
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
+        }
+        if self.id == nets::PROPOSE_PAIRS {
+            schema["dependentRequired"] = json!({"positive_suffix":["negative_suffix"], "negative_suffix":["positive_suffix"]});
         }
         if self.id == EXPORT_FABRICATION {
             schema["if"] = json!({"required": ["recipe"]});
@@ -7410,6 +7417,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[PAIR_REVISION, PAIR_ID, PAIR_DRY_RUN],
     },
     Command {
+        id: nets::PROPOSE_PAIRS,
+        title: "Review Differential Pair Suggestions",
+        summary: "Suggest differential pairs from net name suffixes. Lists candidate pairs and skipped nets by literal suffix without changing the project.",
+        params: &[
+            PAIR_REVISION,
+            Param {
+                name: "positive_suffix",
+                kind: ParamKind::PairSuffix,
+                required: false,
+                summary: "Custom positive suffix; supply both suffixes to replace the default patterns",
+            },
+            Param {
+                name: "negative_suffix",
+                kind: ParamKind::PairSuffix,
+                required: false,
+                summary: "Custom negative suffix; must not overlap the positive suffix",
+            },
+        ],
+    },
+    Command {
         id: nets::intent::SET,
         title: "Set Authored Electrical Intent",
         summary: "Replace the working-voltage requirement on one net or class in one undo step, or validate it without changing it.",
@@ -8789,6 +8816,7 @@ impl Session {
             | nets::CREATE_PAIR
             | nets::UPDATE_PAIR
             | nets::REMOVE_PAIR
+            | nets::PROPOSE_PAIRS
             | nets::SET_CLASSES
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
@@ -9419,6 +9447,10 @@ impl Session {
         if id == netlist::EXPORT_BOARD_NETLIST {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.board_netlist_report(params)?}));
+        }
+        if id == nets::PROPOSE_PAIRS {
+            self.validate_project_command(id, params)?;
+            return self.propose_pairs(params);
         }
         if id == board::specctra::EXPORT_SPECCTRA_DSN {
             self.validate_project_command(id, params)?;
@@ -10486,6 +10518,7 @@ impl Session {
                 | nets::CREATE_PAIR
                 | nets::UPDATE_PAIR
                 | nets::REMOVE_PAIR
+                | nets::PROPOSE_PAIRS
                 | nets::SET_CLASSES
                 | nets::INSPECT_CLASSES
                 | nets::FIND_CLASS_CANDIDATES
@@ -10682,6 +10715,7 @@ impl Session {
                 self.net_class_query(id, params)?;
             }
             nets::CREATE_PAIR | nets::UPDATE_PAIR | nets::REMOVE_PAIR => self.edit_pair(id, params)?,
+            nets::PROPOSE_PAIRS => return Err(CommandError::Unavailable("Use execute to read the differential pair review list.".into())),
             nets::intent::SET => self.set_electrical_intent(params)?,
             nets::intent::INSPECT => {
                 self.inspect_electrical_intent(params)?;

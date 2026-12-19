@@ -229,7 +229,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             crate::review_comments::LIST => json!({}),
             parameters::LIST => json!({"scope":"project"}),
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
-            annotation::PREVIEW => json!({"expected_revision":revision}),
+            annotation::PREVIEW | nets::PROPOSE_PAIRS => json!({"expected_revision":revision}),
             sheet_split::PREVIEW => json!({"items":{"symbols":[symbol.id()],"wires":[]},"name":"Split","expected_revision":revision}),
             sheet_split::PREVIEW_MERGE => {
                 // A read: this one-sheet fixture has no child sheet to merge, so both hosts must
@@ -626,8 +626,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             // The closed outline drawing supplies the native board datum.
             assert_eq!(actual["features"].as_array().map(Vec::len), Some(1), "{actual}");
         }
-        // Assembly profile preview returns its data only via execute, including in MCP.
-        if id != PREVIEW_ASSEMBLY_PROFILE {
+        // Assembly profile preview and pair suggestions return data only via execute, including in MCP.
+        if id == nets::PROPOSE_PAIRS {
+            let result = reader.apply(id, &params).err().map(|error| error.code());
+            assert_eq!(result, Some(ErrorCode::Unavailable), "{id}");
+        } else if id != PREVIEW_ASSEMBLY_PROFILE {
             assert_eq!(reader.apply(id, &params).unwrap_or_else(|error| panic!("apply {id}: {error}")), revision, "{id}");
         }
     }

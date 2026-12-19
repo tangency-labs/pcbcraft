@@ -63,8 +63,8 @@ impl Session {
 /// returns data without setting a system clipboard. Export/publication preparation does
 /// not write files, and netlist comparison only reads the text it is given. Annotation
 /// preview keeps its proposal and Apply token only in the session. Running ERC replaces only
-/// the session's runtime report. Sheet split and wire
-/// cleanup previews cache no proposal, junction inspection previews a detach on a disposable
+/// the session's runtime report. Sheet split, wire cleanup previews, and differential pair
+/// suggestions cache no proposal. Junction inspection previews a detach on a disposable
 /// candidate, and zone fill inspection starts no pour. The symbol
 /// overlap check only measures drawings in the open snapshot, and sheet inspection only reads
 /// one sheet of it. The fabrication connectivity check only reads the package it is given.
@@ -159,6 +159,7 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET
             | nets::INSPECT_APPEARANCE
+            | nets::PROPOSE_PAIRS
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
             | board::matching_groups::INSPECT

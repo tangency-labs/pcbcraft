@@ -3886,6 +3886,81 @@ fn named_differential_pairs_create_and_remove_through_live_targets() {
     assert!(h.state().session.project().unwrap().differential_pairs().is_empty());
 }
 
+/// Differential pair suggestion review exposes stable named targets for opening, custom suffixes,
+/// paging, and returning to the pair form without changing revision or project state.
+#[test]
+fn named_differential_pair_review_through_live_targets() {
+    let mut h = ready();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    for (index, name) in
+        ["CLK_P", "CLK_N", "MISS_P", "S0.POS", "S1.POS", "S2.POS", "S3.POS", "S4.POS", "S5.POS", "S6.POS", "S7.POS", "S8.POS"].into_iter().enumerate()
+    {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"sheet":sheet,"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":25_400_000,"expected_revision":rev}),
+        );
+        assert!(h.state().message.is_none());
+        if index < 3 {
+            let label = h.state().session.project().unwrap().net_labels().last().unwrap().object_id();
+            let rev = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::nets::PROMOTE, &json!({"sheet":sheet,"anchor":{"net_label":label},"expected_revision":rev}));
+            assert!(h.state().message.is_none());
+        }
+    }
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let view = h.state().views.active.id().0;
+    let scope = format!("differential_pairs:{view}");
+    let review_scope = format!("{scope}:review");
+    let wait_review = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..128 {
+            if h.query_by_label("Building pair review list…").is_none() {
+                break;
+            }
+            h.step();
+        }
+        h.run();
+        assert!(h.query_by_label("Building pair review list…").is_none());
+    };
+
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:Rules");
+    click_handle(&mut h, &format!("net_classes:{view}:pairs"));
+    let pair_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:")})).unwrap();
+    assert!(pair_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == review_scope && row["enabled"] == true));
+    click_handle(&mut h, &review_scope);
+
+    let review_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{review_scope}:")})).unwrap();
+    for suffix in ["back", "custom"] {
+        let handle = format!("{review_scope}:{suffix}");
+        assert!(review_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == handle && row["enabled"] == true), "{handle}");
+    }
+    click_handle(&mut h, "button:Build review list");
+    wait_review(&mut h);
+    h.get_by_label("Suggested pairs: 1 · Skipped nets: 1");
+
+    click_handle(&mut h, &format!("{review_scope}:custom"));
+    replace_named_text(&mut h, &format!("{review_scope}:positive_suffix"), ".POS");
+    replace_named_text(&mut h, &format!("{review_scope}:negative_suffix"), ".NEG");
+    click_handle(&mut h, "button:Build review list");
+    wait_review(&mut h);
+    h.get_by_label("Page 1 of 2");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{review_scope}:previous_page")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{review_scope}:next_page"));
+    h.get_by_label("Page 2 of 2");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{review_scope}:next_page")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{review_scope}:previous_page"));
+    h.get_by_label("Page 1 of 2");
+
+    click_handle(&mut h, &format!("{review_scope}:back"));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":review_scope})).is_ok());
+    click_handle(&mut h, "button:Cancel");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
 /// The Item tab's Edit action is a named target; pressing it twice for the same published
 /// symbol shows the open document the second time instead of failing.
 #[test]
