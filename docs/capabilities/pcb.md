@@ -148,6 +148,20 @@
   measured values at or below their limits. This comparison is not a package qualification,
   a measurement of interactive performance or a fabrication sign-off. The report lists
   unsupported checks separately; no HDI or large-package workload is qualified by this API.
+- `Session::routing_job` captures the same review as a resumable job, so a long review can run
+  on the shared bounded snapshot queue or behind a receipt. Building the candidate, checking the
+  baseline, checking the candidate and assembling the report are four phases (incomplete,
+  canceled and failed runs only assemble); one budget unit is one phase, at most one full design
+  check of a proposal within the 8,192-item limit. `Session::routing_job_report` runs the same
+  job at once, so both give equal reports. A host-owned `RoutingJobs` returns `done` when a
+  submit finishes within its budget. Otherwise it returns `pending` with an opaque UUID receipt
+  and stage progress; later asks advance the job by their own budget and return `pending` or
+  `done`. The report is handed out once, because it holds the only apply handle; asking again
+  is refused as already collected. An edit, undo, redo, reopen or pour change since capture
+  drops the job unpublished, and its receipt answers stale. At most four jobs stay live: another
+  submit is refused until one is collected or canceled, and no live job is evicted. Receipts are
+  runtime state only: never saved, never in undo history, with no format number. Requesting and
+  asking are read-only. No MCP command exposes routing receipts yet.
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
   selected tracks, or from a whole net through the command, between the points a route must keep.
   The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
