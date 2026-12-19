@@ -115,6 +115,21 @@ impl BoardView<'_> {
     }
 }
 
+impl BoardView<'_> {
+    /// Whether each project-wide schematic net has an accepted terminal on this board, in net order.
+    /// Unlike [`Self::net_counterparts`], a pending update makes no difference: a net that has a
+    /// pad here stays here until an update removes it, also when its component was since excluded from
+    /// the board, and a new one is not here before it.
+    pub(crate) fn schematic_nets_present(self) -> Vec<bool> {
+        let accepted = self.project.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
+        let current = terminals_where(self.project, self.project.borrowed_electrical_connectivity(), |component| {
+            accepted.is_some() || self.project.component_is_board_eligible(component)
+        });
+        let present = |key: &TerminalKey| accepted.as_ref().is_none_or(|accepted| accepted.contains_key(&(key.component, key.terminal.as_str())));
+        current.iter().map(|terminals| terminals.iter().any(present)).collect()
+    }
+}
+
 /// Use the same package priority as the update preview. Explicit assignments win over
 /// the placed package. Legacy footprints without a map can only have one land per pin.
 fn has_multiple_desired_lands(project: &Project, terminal: &TerminalKey) -> bool {
@@ -130,11 +145,13 @@ fn has_multiple_desired_lands(project: &Project, terminal: &TerminalKey) -> bool
 /// Strip schematic-only components and deduplicate shared unit appearances using the same
 /// component terminal identities as board capture.
 pub(super) fn projected_terminals(project: &Project, graph: &Connectivity) -> Vec<BTreeSet<TerminalKey>> {
-    let symbols: BTreeMap<_, _> = project
-        .all_symbols()
-        .filter(|symbol| project.component_is_board_eligible(symbol.component))
-        .map(|symbol| (symbol.ordinal, symbol.component))
-        .collect();
+    terminals_where(project, graph, |component| project.component_is_board_eligible(component))
+}
+
+/// The terminals of every schematic net, in net order, for the components that `include` accepts.
+fn terminals_where(project: &Project, graph: &Connectivity, include: impl Fn(u64) -> bool) -> Vec<BTreeSet<TerminalKey>> {
+    let symbols: BTreeMap<_, _> =
+        project.all_symbols().filter(|symbol| include(symbol.component)).map(|symbol| (symbol.ordinal, symbol.component)).collect();
     graph
         .nets
         .iter()
