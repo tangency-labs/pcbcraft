@@ -306,13 +306,12 @@ fn matching_groups_and_zone_minimum_width_select_their_board_formats() {
         decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/71"))
             .err()
             .unwrap()
-            .contains("minimum width requires board format 69, 75, 80 or 82–95")
+            .contains("minimum width requires board format 69, 75, 80 or 82–96")
     );
     assert!(
-        decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69"))
-            .err()
-            .unwrap()
-            .contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95")
+        decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69")).err().unwrap().contains(
+            "matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96"
+        )
     );
     assert!(
         decode_documents(&header(&grouped, "pcbcraft-board/71", "pcbcraft-board/75"))
@@ -491,7 +490,7 @@ fn zone_minimum_width_with_solder_mask_entries_writes_format_75() {
     let mut earlier = saved.clone();
     let path = test_board_path(&saved);
     earlier.insert(path, board_text(&saved).replacen("pcbcraft-board/75", "pcbcraft-board/72", 1).into_bytes());
-    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69, 75, 80 or 82–95"));
+    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69, 75, 80 or 82–96"));
 
     apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
     assert_eq!(save(&session), masked_only);
@@ -556,8 +555,8 @@ fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
         documents.insert(path.clone(), text.into_bytes());
         decode_documents(&documents).err().unwrap()
     };
-    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75 or 79–95"));
-    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69, 75, 80 or 82–95"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75 or 79–96"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69, 75, 80 or 82–96"));
     assert!(
         header(&single, "pcbcraft-board/69", "pcbcraft-board/75")
             .contains("format 75 requires matching_groups, a solder mask entry or a zone on several copper layers")
@@ -578,7 +577,7 @@ fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
     assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
     assert_eq!(board["matching_groups"].as_array().unwrap().len(), 1);
     assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
-    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69, 75, 80 or 82–95"));
+    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69, 75, 80 or 82–96"));
     apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
     assert_eq!(format(&save(&session)), "pcbcraft-board/79");
 }
@@ -604,7 +603,7 @@ fn reader_refuses_groups_under_older_headers_and_malformed_records() {
         let error = decode_documents(&with_header(&grouped, "pcbcraft-board/71", header)).err().unwrap();
         assert!(
             error.contains(
-                "matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"
+                "matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96"
             ),
             "{header}: {error}"
         );
