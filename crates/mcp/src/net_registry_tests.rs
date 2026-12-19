@@ -349,7 +349,10 @@ fn live_assignment_preview_checks_the_encoded_reply_boundary() {
         let exact = serde_json::to_vec(&json!({"result":expected})).unwrap().len();
         let timed = |editor: &mut OpenEditor, budget| {
             let mut timing = crate::timing::EditorTiming::default();
-            crate::live::call_editor_with_commit_limit_timed(editor, &request, budget, &mut timing, || panic!("preview requested a commit"))
+            let result =
+                crate::live::call_editor_with_commit_limit_timed(editor, &request, budget, &mut timing, || panic!("preview requested a commit"));
+            assert!(timing.reply_size_check_ns > 0);
+            result
         };
         assert_eq!(timed(&mut editor, exact).unwrap(), expected);
         let refused = timed(&mut editor, exact - 1).unwrap_err();
@@ -1644,7 +1647,10 @@ fn live_bulk_assignments_require_host_authorization_and_preserve_history() {
     use pcbcraft_engine::{error_codes::ErrorCode, net_classes as classes, part_groups as groups};
     fn dispatch(editor: &mut OpenEditor, wire: &Value, timed: bool, authorize: impl FnOnce() -> Result<(), Failure>) -> Result<Value, Failure> {
         if timed {
-            crate::live::call_editor_with_package_commit_timed(editor, wire, &mut crate::timing::EditorTiming::default(), authorize)
+            let mut timing = crate::timing::EditorTiming::default();
+            let result = crate::live::call_editor_with_package_commit_timed(editor, wire, &mut timing, authorize);
+            assert_eq!(timing.reply_size_check_ns > 0, wire["params"]["params"]["dry_run"] == true);
+            result
         } else {
             crate::live::call_editor_with_package_commit(editor, wire, authorize)
         }

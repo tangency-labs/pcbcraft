@@ -1698,6 +1698,15 @@ impl PcbApp {
         } else {
             outcome.and_then(|worker_result| {
                 let prepared = worker_result.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Project edit canceled"))?;
+                let check_preview = |preview: &Value| {
+                    let size_start = timed.then(Instant::now);
+                    let checked = pcbcraft_mcp::live::check_assignment_preview_reply_size_limit(preview, reply_limit);
+                    if let Some(started) = size_start {
+                        let size_ns = elapsed_ns(started);
+                        request.with_timing(|t| t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(size_ns));
+                    }
+                    checked
+                };
                 let effectful = match &prepared {
                     PreparedProjectEdit::Packages(edit) => {
                         let size_start = timed.then(Instant::now);
@@ -1715,25 +1724,15 @@ impl PcbApp {
                     }
                     PreparedProjectEdit::Rebind(_) => true,
                     PreparedProjectEdit::NetClassBulk(edit) => {
-                        let size_start = timed.then(Instant::now);
-                        let checked = edit
-                            .preview()
-                            .map_or(Ok(()), |preview| pcbcraft_mcp::live::check_assignment_preview_reply_size_limit(preview, reply_limit));
-                        if let Some(started) = size_start {
-                            request.with_timing(|t| t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(elapsed_ns(started)));
+                        if let Some(preview) = edit.preview() {
+                            check_preview(preview)?;
                         }
-                        checked?;
                         edit.is_effectful()
                     }
                     PreparedProjectEdit::PartGroupBulk(edit) => {
-                        let size_start = timed.then(Instant::now);
-                        let checked = edit
-                            .preview()
-                            .map_or(Ok(()), |preview| pcbcraft_mcp::live::check_assignment_preview_reply_size_limit(preview, reply_limit));
-                        if let Some(started) = size_start {
-                            request.with_timing(|t| t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(elapsed_ns(started)));
+                        if let Some(preview) = edit.preview() {
+                            check_preview(preview)?;
                         }
-                        checked?;
                         edit.is_effectful()
                     }
                 };
@@ -4831,10 +4830,13 @@ mod package_completion_tests {
             preview_params["dry_run"] = json!(true);
             let preview_body = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":preview_params}});
             assert!(app.defer_package_completion(&preview_body));
-            let (req, reply, _) = request(&app, preview_body.clone());
+            let (mut req, reply, _) = request(&app, preview_body.clone());
+            let timing = Arc::new(Mutex::new(LiveRequestTiming::new(0, 0)));
+            req.timing = Some(timing.clone());
             app.start_remote_package_completion(&ctx, req, false);
             assert!(app.remote_package_completion.busy());
             let preview = poll_until_reply(&mut app, &ctx, &reply);
+            assert!(timing.lock().unwrap().editor.reply_size_check_ns > 0);
             assert_eq!(preview["result"]["revision"], revision, "{command}: {preview}");
             assert_eq!(preview["result"]["assignments"].as_array().unwrap().len(), 1);
             assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
@@ -4877,9 +4879,12 @@ mod package_completion_tests {
             let mut fresh_body = apply_body;
             fresh_body["params"]["params"]["expected_revision"] = json!(app.session.revision());
             let expected_revision = app.session.revision() + 1;
-            let (req, reply, _) = request(&app, fresh_body);
+            let (mut req, reply, _) = request(&app, fresh_body);
+            let timing = Arc::new(Mutex::new(LiveRequestTiming::new(0, 0)));
+            req.timing = Some(timing.clone());
             app.start_remote_package_completion(&ctx, req, false);
             let success = poll_until_reply(&mut app, &ctx, &reply);
+            assert_eq!(timing.lock().unwrap().editor.reply_size_check_ns, 0);
             assert_eq!(success["result"], json!({"revision":expected_revision}), "{command}: {success}");
             assert_eq!(app.session.revision(), expected_revision);
             if command == part_groups::SET_GROUPS_BULK {

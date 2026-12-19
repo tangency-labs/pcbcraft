@@ -701,13 +701,13 @@ fn apply_assignment_bulk(
     session: &mut Session,
     id: &str,
     params: &Value,
-    reply_limit: usize,
     authorize: impl FnOnce() -> Result<(), Failure>,
+    check_preview: impl FnOnce(&Value) -> Result<(), Failure>,
 ) -> Result<Option<Value>, Failure> {
     if id == pcbcraft_engine::nets::SET_CLASSES_BULK {
         let prepared = session.prepare_net_class_bulk(&params["params"])?.finish()?;
         if let Some(preview) = prepared.preview() {
-            check_assignment_preview_reply_size_limit(preview, reply_limit)?;
+            check_preview(preview)?;
         }
         if prepared.is_effectful() {
             authorize()?;
@@ -716,7 +716,7 @@ fn apply_assignment_bulk(
     } else {
         let prepared = session.prepare_part_group_bulk(&params["params"])?.finish()?;
         if let Some(preview) = prepared.preview() {
-            check_assignment_preview_reply_size_limit(preview, reply_limit)?;
+            check_preview(preview)?;
         }
         if prepared.is_effectful() {
             authorize()?;
@@ -852,7 +852,8 @@ pub(crate) fn call_editor_with_commit_limit(
                 check_deferred_version(id, params)?;
                 let session = editor.session();
                 let inspect = params["inspect"].as_bool() != Some(false);
-                let preview = apply_assignment_bulk(session, id, params, reply_limit, authorize)?;
+                let preview =
+                    apply_assignment_bulk(session, id, params, authorize, |preview| check_assignment_preview_reply_size_limit(preview, reply_limit))?;
                 return Ok(preview.unwrap_or_else(|| if inspect { session.inspect() } else { json!({"revision": session.revision()}) }));
             }
             if id == pcbcraft_engine::part_instances::SET_FIELDS {
@@ -1074,8 +1075,16 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                 version?;
                 let session = editor.session();
                 let exec_start = Instant::now();
-                let result = apply_assignment_bulk(session, id, params, reply_limit, authorize);
-                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                let mut size_ns = 0;
+                let result = apply_assignment_bulk(session, id, params, authorize, |preview| {
+                    let size_start = Instant::now();
+                    let checked = check_assignment_preview_reply_size_limit(preview, reply_limit);
+                    size_ns = elapsed_ns(size_start);
+                    checked
+                });
+                let wall_ns = elapsed_ns(exec_start);
+                timing.execute_ns = timing.execute_ns.saturating_add(wall_ns.saturating_sub(size_ns));
+                timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(size_ns);
                 if let Some(preview) = result? {
                     return Ok(preview);
                 }
