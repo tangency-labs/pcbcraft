@@ -667,6 +667,21 @@ fn newer(path: &str, found: &str, newest: &str) -> String {
     format!("{path}: saved by a newer PCBCraft in format {found}; this version reads formats up to {newest}.")
 }
 
+/// A reader that supports review comments but not class hole limits must refuse the saved entry.
+#[test]
+fn a_format_80_project_with_class_hole_limits_is_refused_by_a_format_79_reader() {
+    use super::documents::{COMMENT_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":500_000}}));
+    let saved = documents(&s);
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    let format = entry["format"].as_str().unwrap();
+    assert_eq!(format, "pcbcraft-project/80");
+    let refused = refuse_newer_format(ENTRY_POINT, format, COMMENT_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/80", "pcbcraft-project/79"));
+}
+
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
