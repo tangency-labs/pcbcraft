@@ -277,12 +277,12 @@ impl Project {
     /// Resolve the board's package bindings once per exact record. Missing records
     /// and unavailable embedded assets have no geometry to draw.
     pub fn placed_models(&self) -> Vec<PlacedModel> {
-        self.model_rows(None, true).1
+        self.placed_models_and_rows(None).1
     }
 
     /// Include linked footprint defaults when a library catalog is available.
     pub fn placed_models_with_catalog(&self, catalog: &Catalog) -> Vec<PlacedModel> {
-        self.model_rows(Some(catalog), true).1
+        self.placed_models_and_rows(Some(catalog)).1
     }
 
     /// The placed models of [`Project::placed_models_with_catalog`] (or of
@@ -292,7 +292,17 @@ impl Project {
     /// `geometry_unavailable` or `hash_mismatch`. A row whose model is placed stays `unbound`
     /// until its bytes are read, so its state says nothing about the model yet.
     pub fn placed_models_and_rows(&self, catalog: Option<&Catalog>) -> (Vec<Row>, Vec<PlacedModel>) {
-        self.model_rows(catalog, true)
+        self.assembly_model_rows(catalog, None)
+    }
+
+    /// Resolve the export's package bindings, using the validated build's pinned selections
+    /// in place of Base without changing the board's placement data.
+    pub fn assembly_model_rows(
+        &self,
+        catalog: Option<&Catalog>,
+        variant: Option<&super::assembly::variants::Variant>,
+    ) -> (Vec<Row>, Vec<PlacedModel>) {
+        self.model_rows(catalog, true, variant)
     }
 
     /// Remember embedded model assets an open found with bytes that differ from the record.
@@ -303,7 +313,12 @@ impl Project {
     /// Classify each placed footprint as far as the snapshot can: every state except those that
     /// need bytes read. Returns the rows and, for each pinned record whose bytes must be read,
     /// where they come from and the rows that wait for it.
-    fn model_rows(&self, catalog: Option<&Catalog>, include_packaged: bool) -> (Vec<Row>, Vec<PlacedModel>) {
+    fn model_rows(
+        &self,
+        catalog: Option<&Catalog>,
+        include_packaged: bool,
+        variant: Option<&super::assembly::variants::Variant>,
+    ) -> (Vec<Row>, Vec<PlacedModel>) {
         let mut rows = Vec::new();
         let mut reads: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
         for footprint in self.board.footprints() {
@@ -320,7 +335,8 @@ impl Project {
                 mode: None,
                 reason: None,
             };
-            let part = component.and_then(|component| component.part.as_ref());
+            let part =
+                component.and_then(|component| variant.and_then(|build| build.substitutions.get(&component.ordinal)).or(component.part.as_ref()));
             let package = part.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
             let placement = ModelPlacement {
                 row: rows.len(),
@@ -434,7 +450,7 @@ impl Session {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
         let target = snapshot.resolve_board(params["board"].as_str())?;
         let effective = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?.effective_rules();
-        let (rows, pending) = snapshot.model_rows(Some(self.libraries()), false);
+        let (rows, pending) = snapshot.model_rows(Some(self.libraries()), false, None);
         let total = pending.len();
         Ok(Job {
             source: Source {

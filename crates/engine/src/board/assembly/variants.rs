@@ -603,6 +603,22 @@ impl Project {
         &self.assembly_variants
     }
 
+    /// Resolve a build for export by exact name or stable ID, applying the same stale-entry
+    /// and package compatibility checks as the assembly files.
+    ///
+    /// # Errors
+    /// Returns a diagnostic naming an unknown or invalid build.
+    pub fn export_variant(&self, selector: &str) -> Result<&Variant, String> {
+        let unknown = || format!("Unknown assembly variant: {selector:?}");
+        let variant = self
+            .assembly_variants()
+            .iter()
+            .find(|variant| variant.name == selector)
+            .or_else(|| self.assembly_variants().iter().find(|variant| variant.id.to_string() == selector))
+            .ok_or_else(unknown)?;
+        self.selected_variant(&serde_json::json!({"variant": variant.id})).map_err(|error| error.to_string())?.ok_or_else(unknown)
+    }
+
     /// The variant `params["variant"]` selects: none for an absent or null value (Base). An
     /// unknown variant, one with stale entries, or one whose substitute no longer matches its
     /// Base part's accepted package is refused.

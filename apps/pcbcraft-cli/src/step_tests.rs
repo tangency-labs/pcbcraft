@@ -115,6 +115,10 @@ fn export_step_refusals_are_coded() {
     assert_eq!(code(&export(&mut edit, json!({"path": root.join("b.step"), "include_copper": "yes"}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({"path": root.join("c.step"), "colour": true}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({"path": taken}))), "invalid_params");
+    assert_eq!(code(&export(&mut edit, json!({"path": root.join("bad.step"), "variant": false}))), "invalid_params");
+    let unknown = export(&mut edit, json!({"path": root.join("missing.step"), "variant": "Winter", "include_components": false}));
+    assert_eq!(code(&unknown), "unavailable");
+    assert!(unknown.to_string().contains("Winter"));
     assert_eq!(code(&export(&mut edit, json!({"path": source.join("nested").join("d.step")}))), "invalid_params");
     assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
     let mut left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
@@ -144,9 +148,10 @@ fn export_step_flags_parse_once_each() {
     assert_eq!(options(&[]), Some(StepOptions::default()));
     assert_eq!(
         options(&["--copper", "--no-components", "--exclude-dnp"]),
-        Some(StepOptions { include_components: false, include_copper: true, exclude_dnp: true })
+        Some(StepOptions { include_components: false, include_copper: true, exclude_dnp: true, variant: None })
     );
-    for bad in [&["--copper", "--copper"][..], &["--dnp"], &["--size", "2x2"]] {
+    assert_eq!(options(&["--variant", "Lite build", "--copper"]).unwrap().variant.as_deref(), Some("Lite build"));
+    for bad in [&["--copper", "--copper"][..], &["--dnp"], &["--size", "2x2"], &["--variant"], &["--variant", "A", "--variant", "B"]] {
         assert_eq!(options(bad), None, "{bad:?}");
     }
 }

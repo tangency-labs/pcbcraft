@@ -95,6 +95,24 @@ fn the_file_menu_exports_the_board_assembly() {
     assert!(h.query_by_label("Saved STEP assembly").is_some(), "the status bar names the saved file");
 }
 
+#[test]
+fn step_export_chooses_a_named_variant() {
+    let (mut h, _) = harness_with_unbound_parts();
+    let id = "11110000-0000-4000-8000-000000000001";
+    apply(&mut h, "project.create_variant", json!({"variant": id, "name": "Lite"}));
+    apply(&mut h, "project.set_variant_population", json!({"variant": id, "population": {"component-8": false, "component-25": false}}));
+    let bytes = expected(&h, step_export::Options { variant: Some("Lite".into()), ..Default::default() });
+    assert!(bytes != expected(&h, step_export::Options::default()));
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_step");
+    click_handle(&mut h, "dialog:step_export:variant");
+    click_handle(&mut h, "dialog:step_export:variant:Lite");
+    click_handle(&mut h, "dialog:step_export:ok");
+    finish_export(&mut h);
+    let (_, saved) = h.state_mut().fabrication_exports.captured_file.take().unwrap();
+    assert!(saved == bytes);
+}
+
 /// Open the bundled dual-LED example with a declared thickness and one embedded model asset
 /// removed, so at least one placed footprint is unbound. Returns the harness and the unbound
 /// references in board order.

@@ -87,11 +87,12 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Copper pours are filled as in the 3D view; removed pours stay removed.
                         Use a new output path outside the input project folder, if any.
                         The default size is 800x600.
-       pcbcraft-cli export-step PROJECT OUTPUT.step [--no-components] [--copper] [--exclude-dnp]
+       pcbcraft-cli export-step PROJECT OUTPUT.step [--variant NAME] [--no-components] [--copper] [--exclude-dnp]
                         Write the board and each placed part's bound 3D model as one STEP assembly
                         whose parts are named by reference designator. --no-components writes the
                         board alone, --copper adds the outer copper layers, and --exclude-dnp
-                        leaves out do-not-populate parts and placements waiting for removal. The
+                        leaves out do-not-populate parts and placements waiting for removal.
+                        --variant NAME uses that build's fitted parts and substituted models. The
                         board needs a Board Outline and a finished thickness in Board Setup. Parts
                         with no readable model are listed. The project is read without a lock and
                         never changed; the same project always gives the same file. Use a new
@@ -348,6 +349,7 @@ impl CliHeadless {
                     "board": {"type": "string", "description": "Board UUID when the project has multiple boards; defaults to the sole board"},
                     "include_components": {"type": "boolean", "default": true, "description": "Place each footprint's bound 3D model"},
                     "include_copper": {"type": "boolean", "default": false, "description": "Add the outer copper layers as solids on the board faces"},
+                    "variant": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Assembly variant name or UUID; include only fitted parts, using substituted models. Omit for Base."},
                     "exclude_dnp": {"type": "boolean", "default": false, "description": "Leave out do-not-populate parts and placements waiting for removal"}
                 }
             }
@@ -361,7 +363,8 @@ impl CliHeadless {
         if self.scope() != Some(SessionScope::Edit) {
             return Err(pcbcraft_engine::CommandError::OutOfScope { command: EXPORT_STEP_COMMAND }.into());
         }
-        let params = picture_params(EXPORT_STEP_COMMAND, request, &["path", "board", "include_components", "include_copper", "exclude_dnp"])?;
+        let params =
+            picture_params(EXPORT_STEP_COMMAND, request, &["path", "board", "include_components", "include_copper", "exclude_dnp", "variant"])?;
         let path = params
             .get("path")
             .and_then(Value::as_str)
@@ -374,6 +377,11 @@ impl CliHeadless {
         };
         let defaults = StepOptions::default();
         let options = StepOptions {
+            variant: match params.get("variant") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) if (1..=80).contains(&name.chars().count()) => Some(name.clone()),
+                _ => return Err(invalid("`variant` must be a name or UUID of 1 to 80 characters".into())),
+            },
             include_components: flag("include_components", defaults.include_components)?,
             include_copper: flag("include_copper", defaults.include_copper)?,
             exclude_dnp: flag("exclude_dnp", defaults.exclude_dnp)?,
@@ -1088,7 +1096,8 @@ fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &P
 fn step_options(options: &[OsString]) -> Option<StepOptions> {
     let mut chosen = StepOptions::default();
     let mut seen = std::collections::BTreeSet::new();
-    for flag in options {
+    let mut args = options.iter();
+    while let Some(flag) = args.next() {
         let flag = flag.to_str()?;
         if !seen.insert(flag) {
             return None;
@@ -1097,6 +1106,7 @@ fn step_options(options: &[OsString]) -> Option<StepOptions> {
             "--no-components" => chosen.include_components = false,
             "--copper" => chosen.include_copper = true,
             "--exclude-dnp" => chosen.exclude_dnp = true,
+            "--variant" => chosen.variant = Some(args.next()?.to_str()?.to_owned()),
             _ => return None,
         }
     }

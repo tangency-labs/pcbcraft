@@ -127,7 +127,57 @@ fn reruns_write_identical_bytes() {
     let third = run(&session, Options::default()).unwrap();
     assert!(first.step == second.step && second.step == third.step);
     let copper = Options { include_components: false, include_copper: true, ..Options::default() };
-    assert!(run(&session, copper).unwrap().step == run(&session, copper).unwrap().step);
+    assert!(run(&session, copper.clone()).unwrap().step == run(&session, copper).unwrap().step);
+}
+
+/// Two builds of one saved board. Give the alternative resistor C1's embedded body so the
+/// STEP reader can tell from shared geometry (not just a product label) which binding won.
+#[test]
+fn variant_step_uses_fitted_parts_and_substitute_geometry() {
+    let mut session = example();
+    let single = "11110000-0000-4000-8000-000000000001";
+    let pair = "22220000-0000-4000-8000-000000000002";
+    for (id, name) in [(single, "Single"), (pair, "Pair")] {
+        apply(&mut session, "project.create_variant", json!({"variant": id, "name": name}));
+        let mut population = json!({});
+        for fp in board_view(&session).footprints() {
+            population[&fp.component] = json!(fp.reference == "R1" || (id == pair && fp.reference == "C1"));
+        }
+        apply(&mut session, "project.set_variant_population", json!({"variant": id, "population": population}));
+    }
+    let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut alternate: Value = serde_json::from_slice(&docs["library/parts/pcbcraft-demos/resistor.r1.json"]).unwrap();
+    alternate["id"] = json!("alternate");
+    alternate["packages"]["default"]["model"]["definition"]["id"] = json!("c-0603-1608metric");
+    docs.insert("library/parts/pcbcraft-demos/alternate.r1.json".into(), serde_json::to_vec(&alternate).unwrap());
+    let path = format!("variants/{pair}.json");
+    let mut build: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    build["format"] = json!("pcbcraft-variant/2");
+    build["overrides"] = json!([]);
+    build["substitutions"] = json!([{"component": "component-8", "part": {
+        "definition": {"library": "pcbcraft-demos", "id": "alternate", "revision": 1}, "package": "default"
+    }}]);
+    docs.insert(path, serde_json::to_vec(&build).unwrap());
+    session.open_snapshot(decode_documents(&docs).unwrap());
+
+    let selected = |name: &str| run(&session, Options { variant: Some(name.into()), ..Options::default() }).unwrap();
+    let one = selected("Single");
+    let two = selected("Pair");
+    assert_eq!(one.components.len(), 1);
+    assert_eq!(two.components.len(), 2);
+    assert_eq!(one.excluded.len(), 13);
+    assert_eq!(two.excluded.len(), 12);
+    assert_eq!(occurrences(&one), ["board", "R1"]);
+    let mut names = occurrences(&two);
+    names.sort();
+    assert_eq!(names, ["C1", "R1", "board"]);
+    let read = pcbcraft_geometry::read_step(&two.step).unwrap();
+    assert!(read.refused.is_empty());
+    assert_eq!(read.placements.len(), 3);
+    assert_eq!(read.bodies.len(), 2, "the board and a single shared model for C1 and alternate R1");
+    assert!(one.step == selected("Single").step);
+    assert!(two.step == selected(pair).step);
+    assert_eq!(run(&session, Options::default()).unwrap().components.len(), 14);
 }
 
 /// A do-not-populate part is reported as excluded and has no occurrence; the others stay.

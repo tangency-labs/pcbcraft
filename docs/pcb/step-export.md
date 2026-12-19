@@ -38,6 +38,15 @@ never change the project.
 | Component models | on | `--no-components` turns them off | `include_components` |
 | Outer copper | off | `--copper` | `include_copper` |
 | Leave out do-not-populate parts and placements waiting for removal | off | `--exclude-dnp` | `exclude_dnp` |
+| Variant | Base | `--variant NAME` | `variant` |
+
+Choose a variant in the editor or supply its exact name or UUID. A name takes
+precedence if it is also a UUID. The export uses that build's fitted choices
+(inheriting Base DNP where there is no choice) and substituted package models
+at the original placements. Unfitted parts and placements waiting for removal
+are excluded even without `--exclude-dnp`. A fitted choice can bring back a
+Base DNP part. Unknown or stale builds are refused, not replaced by Base.
+Omit the option for the original board with its usual DNP setting.
 
 ## What is reported
 
@@ -90,6 +99,7 @@ order.
 
 ```text
 pcbcraft-cli export-step board.pc board.step
+pcbcraft-cli export-step board.pc lite.step --variant Lite
 pcbcraft-cli export-step board.pc board-with-copper.step --copper --exclude-dnp
 ```
 

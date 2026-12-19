@@ -1026,7 +1026,9 @@ STEP assembly with `pcb.export_step`, as **File → Export STEP…** does:
 `path` must be absolute and unused, and outside the opened project folder.
 `include_components` (default `true`), `include_copper` (default `false`) and
 `exclude_dnp` (default `false`) choose what the file holds, and `board` names a
-board when the project has several. Parts are named by reference designator. The
+board when the project has several. Supply `variant` (exact name or UUID) for
+only that build's fitted parts and substituted models; omit it for Base. Unknown
+builds are refused by name. Parts are named by reference designator. The
 result lists `components`, `excluded` and `unbound` parts, `copper_layers`,
 `thickness_nm`, `bytes` and `path`. A board without an outline or a declared
 finished thickness is refused with `unavailable` and the reason; a read-only

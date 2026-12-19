@@ -51,6 +51,8 @@ pub enum AssemblyError {
     /// Board Setup declares no finished thickness. Bottom parts sit on the bottom surface, so no
     /// nominal value stands in for it.
     NoFinishedThickness,
+    /// The requested assembly variant is unknown or no longer valid for the board.
+    InvalidVariant(String),
     /// A binding names a footprint that is not on the board.
     UnknownFootprint(String),
     /// A binding names a model that was not supplied.
@@ -64,6 +66,7 @@ impl fmt::Display for AssemblyError {
         match self {
             Self::NoOutline => f.write_str("the board has no outline; draw a closed Board Outline before exporting the assembly"),
             Self::NoFinishedThickness => f.write_str("declare the finished board thickness in Board Setup before exporting the assembly"),
+            Self::InvalidVariant(reason) => f.write_str(reason),
             Self::UnknownFootprint(id) => write!(f, "a model is bound to {id}, which is not on the board"),
             Self::UnknownModel { footprint, model } => write!(f, "{footprint} is bound to model {model}, which was not supplied"),
             Self::Geometry(e) => fmt::Display::fmt(e, f),

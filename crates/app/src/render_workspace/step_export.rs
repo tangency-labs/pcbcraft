@@ -41,8 +41,10 @@ use super::copper;
 pub const DEFAULT_COPPER_NM: i64 = 35_000;
 
 /// What an export includes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
+    /// Exact assembly variant name or ID. A named build always follows its fitted choices.
+    pub variant: Option<String>,
     /// Place each footprint's bound 3D model. On by default.
     pub include_components: bool,
     /// Add the outer copper layers as solids on the board faces. Off by default.
@@ -53,7 +55,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { include_components: true, include_copper: false, exclude_dnp: false }
+        Self { variant: None, include_components: true, include_copper: false, exclude_dnp: false }
     }
 }
 
@@ -78,7 +80,7 @@ pub struct Export {
     pub thickness_nm: i64,
     /// Each component placed with its model, in board order, named as in the assembly.
     pub components: Vec<Part>,
-    /// The parts left out by [`Options::exclude_dnp`], in board order.
+    /// The parts left out by population choices or [`Options::exclude_dnp`], in board order.
     pub excluded: Vec<Part>,
     /// The placed footprints with no readable model, in board order. They get no body.
     pub unbound: Vec<Part>,
@@ -149,6 +151,7 @@ impl<C> From<GeometryError> for StopOr<C> {
 ///
 /// # Errors
 ///
+/// [`AssemblyError::InvalidVariant`] for an unknown or stale build,
 /// [`AssemblyError::NoOutline`] for a board without a Board Outline,
 /// [`AssemblyError::NoFinishedThickness`] when Board Setup declares no finished thickness, and
 /// the refusals of the board solid, the copper solids and the STEP writer.
@@ -184,13 +187,18 @@ fn export_inner<S: Stop>(
     stop: &S,
 ) -> Result<Export, StopOr<S::Cancelled>> {
     stop.check().map_err(StopOr::Cancelled)?;
+    let variant = options.variant.as_deref().map(|name| project.export_variant(name)).transpose().map_err(AssemblyError::InvalidVariant)?;
     let thickness_nm = assembly::exportable_thickness(board)?;
     let footprints: Vec<_> = board.footprints().collect();
     let label = |reference: &str, footprint: &str| if reference.trim().is_empty() { footprint.to_owned() } else { reference.trim().to_owned() };
 
     let mut excluded = Vec::new();
-    if options.exclude_dnp {
-        let dnp: BTreeSet<String> = project.components().filter(|part| part.metadata.attributes.do_not_populate).map(|part| part.id()).collect();
+    if options.exclude_dnp || variant.is_some() {
+        let dnp: BTreeSet<String> = project
+            .components()
+            .filter(|part| variant.map_or(part.metadata.attributes.do_not_populate, |build| !build.fitted(part)))
+            .map(|part| part.id())
+            .collect();
         for footprint in &footprints {
             let reason = if footprint.pending_removal {
                 "pending_removal"
@@ -212,7 +220,7 @@ fn export_inner<S: Stop>(
     let mut failed = BTreeMap::new();
     if options.include_components {
         let fallback = Catalog::default();
-        let (rows, placed) = project.placed_models_and_rows(catalog);
+        let (rows, placed) = project.assembly_model_rows(catalog, variant);
         // Why a footprint has no placed model, as the model states report it.
         for row in rows {
             if let Some(reason) = missing_model(&row) {
