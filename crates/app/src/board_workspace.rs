@@ -951,6 +951,8 @@ impl PcbApp {
         let reports = [
             self.bom_tool(),
             self.variants_tool(),
+            self.statistics_tool(),
+            self.fabrication_check_tool(),
             #[cfg(not(target_arch = "wasm32"))]
             RibbonTool {
                 icon: ToolIcon::SplitView,
@@ -965,8 +967,10 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Reports", &reports) {
             Some(0) => self.open_bom(),
             Some(1) => self.open_variants(),
+            Some(2) => self.open_statistics(),
+            Some(3) => self.open_fabrication_check(),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(2) => {
+            Some(4) => {
                 self.message = self.compare_board(ui.ctx(), view, None).err();
             }
             _ => {}
@@ -1062,7 +1066,7 @@ impl PcbApp {
                     kind: crate::board_outputs::Kind::Fabrication,
                 };
                 let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-                self.fabrication_exports.start(ctx, source, name, archive, directory)
+                self.fabrication_exports.start(ctx, source, name, archive, directory, self.preferences.open_manufacturing_after_export)
             });
         self.message = result.err();
     }

@@ -1038,6 +1038,7 @@ fn a_eco_compat_lazy_checked_and_target() {
                     "plan_token":plan_token,"revision":revision,"project":target.project,"board":target.board,
                     "source":{"capture_id":capture_id,"content_digest":content_digest},
                     "changes":{"components":[{"kind":"removed","component":component}],"removed_nets":[],"added_nets":[],"blockers":[]},
+                    "change_choices":[{"id":1}],
                     "can_apply":true,
                     "component_details":{(format!("component-{component}")):{
                         "accepted":{"library":"basic-components","definition":"resistor","revision":3,"reference":"R3","value":"R",
@@ -1919,10 +1920,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
+                assert!(props.remove("exclude_changes").is_some());
             }
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+                assert!(props.remove("exclude_changes").is_some());
             }
             board::track::ADD_TRACKS => {
                 for flag in ["remove_loops", "remove_vias", "dry_run"] {
@@ -2098,6 +2101,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             board::zones::ADD_ZONE | board::zones::SET_ZONE => {
                 let options = props["options"]["properties"].as_object_mut().unwrap();
                 assert!(options.remove("min_width_nm").is_some());
+                // An optional hatch (#1378); omission keeps the fill solid.
+                assert!(options.remove("hatch").is_some());
                 let limit = json!({"type": "integer", "minimum": 0, "maximum": board::zones::MAX_ISLAND_AREA_NM2});
                 assert_eq!(options.remove("min_unconnected_island_area_nm2"), Some(limit), "{name}");
                 let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":crate::non_nil_uuid_schema()});

@@ -73,6 +73,11 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// Only explicit channel and class assignments need applying.
+    pub(super) fn changed(&self) -> bool {
+        self.color.mode != Mode::Keep || self.width.mode != Mode::Keep || !self.pending_classes.is_empty()
+    }
+
     /// Read both appearance channels and class counts once when the selection changes.
     pub(super) fn new(targets: Vec<ClassTarget>, values: &[PropertyValues], catalog: &Catalog) -> Self {
         let ink = Tokens::get().schematic_wire;
@@ -179,7 +184,7 @@ impl Edit {
             }
         });
         self.class_fields(ui, handle);
-        let changed = self.color.mode != Mode::Keep || self.width.mode != Mode::Keep || !self.pending_classes.is_empty();
+        let changed = self.changed();
         if changed {
             let (apply, reset) = ui.horizontal(|ui| draft_actions(ui, handle)).inner;
             if apply || enter_width {
