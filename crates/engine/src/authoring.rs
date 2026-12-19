@@ -884,8 +884,11 @@ impl Item {
             _ => {}
         }
         if fork {
-            item.forked_symbol =
-                Some(library::parts::Reference { library: definition.library.clone(), id: definition.id.clone(), revision: definition.revision() });
+            item.forked_symbol = (!definition.library.is_empty()).then(|| library::parts::Reference {
+                library: definition.library.clone(),
+                id: definition.id.clone(),
+                revision: definition.revision(),
+            });
         } else {
             item.library = definition.library.clone();
             item.id = definition.id.clone();

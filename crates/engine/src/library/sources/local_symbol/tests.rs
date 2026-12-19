@@ -292,7 +292,7 @@ fn shared_instances_take_one_variant_and_stale_or_mixed_sets_are_refused() {
     let rev = session.revision();
     for bad in [json!([]), json!([first, first]), json!(["first"]), json!("component-1")] {
         let err = session.execute(PREVIEW_LOCAL_SYMBOL, &json!({"instances":bad,"item":draft})).unwrap_err();
-        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("unique part instance IDs")), "{err:?}");
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("unique component IDs")), "{err:?}");
     }
     let err = session.execute(PREVIEW_LOCAL_SYMBOL, &json!({"instances":["component-999"],"item":draft})).unwrap_err();
     assert!(matches!(err, CommandError::NotFound(_)), "{err:?}");
