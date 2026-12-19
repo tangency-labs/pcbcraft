@@ -195,12 +195,7 @@ impl Fetch<'_> {
         Ok(())
     }
 
-    fn run(&self, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
-        self.checkpoint()?;
-        let fetching = args.first() == Some(&"fetch");
-        let mut output = tempfile::tempfile_in(self.root).map_err(|e| e.to_string())?;
-        let stderr = fetching.then(|| tempfile::tempfile_in(self.root)).transpose().map_err(|e| e.to_string())?;
-        let mut command = Command::new("git");
+    fn configure_command(&self, command: &mut Command, args: &[&str], fetching: bool) {
         command.env_remove("GIT_SSL_NO_VERIFY").args(["-c", "http.sslVerify=true"]);
         // URL-specific settings outrank even a command-line global http.sslVerify.
         if fetching && let Some(origin) = args.iter().find(|s| s.starts_with("https://")) {
@@ -216,12 +211,21 @@ impl Fetch<'_> {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_DEFAULT_HASH")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ALLOW_PROTOCOL", "https:file")
             .args(["-c", "core.hooksPath=disabled-hooks", "-c", "gc.auto=0", "-c", "fetch.fsckObjects=true", "-c", "fetch.unpackLimit=1"])
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(output.try_clone().map_err(|e| e.to_string())?);
+            .args(args);
+    }
+
+    fn run(&self, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+        self.checkpoint()?;
+        let fetching = args.first() == Some(&"fetch");
+        let mut output = tempfile::tempfile_in(self.root).map_err(|e| e.to_string())?;
+        let stderr = fetching.then(|| tempfile::tempfile_in(self.root)).transpose().map_err(|e| e.to_string())?;
+        let mut command = Command::new("git");
+        self.configure_command(&mut command, args, fetching);
+        command.stdin(Stdio::null()).stdout(output.try_clone().map_err(|e| e.to_string())?);
         if let Some(err) = &stderr {
             command.stderr(err.try_clone().map_err(|e| e.to_string())?);
         } else {
@@ -617,5 +621,22 @@ fn distinguish_sha256_object_format_mismatch_from_generic_fetch_errors() -> Resu
     let cancel = AtomicBool::new(false);
     let error = fetch(&cache, selection, None, &cancel, |_| {}).unwrap_err();
     assert!(error.contains("SHA-256"), "expected SHA-256 unsupported error, got: {error}");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn sha1_temp_repo_ignores_inherited_git_default_hash_sha256() -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let cancel = AtomicBool::new(false);
+    let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
+    let mut command = Command::new("git");
+    command.env("GIT_DEFAULT_HASH", "sha256");
+    git.configure_command(&mut command, &["-c", "init.defaultObjectFormat=sha1", "init", "--quiet", "--bare", "--template="], false);
+    assert!(command.get_envs().any(|(key, value)| key == "GIT_DEFAULT_HASH" && value.is_none()));
+    let output = command.stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    assert!(output.status.success(), "git init failed: {}", String::from_utf8_lossy(&output.stderr));
+    let format = git.run(&["rev-parse", "--show-object-format"], 64)?;
+    assert_eq!(String::from_utf8_lossy(&format).trim(), "sha1");
     Ok(())
 }
