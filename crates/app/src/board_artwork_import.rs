@@ -202,12 +202,14 @@ impl Edit {
         let ctx = ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let picker = path.is_none().then(|| crate::native_picker::NativePicker::start(&ctx));
             let spawned = std::thread::Builder::new().name("artwork-import".into()).spawn(move || {
                 let result = match path {
                     Some(path) => read(std::path::Path::new(&path)).map(Some),
                     None => pick_native(),
                 };
                 let _ = send.send(result);
+                drop(picker);
                 ctx.request_repaint();
             });
             if let Err(error) = spawned {

@@ -385,7 +385,16 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy]).collect();
+        let copy_layout = RibbonTool {
+            icon: ToolIcon::Sheet,
+            label: "Copy Layout to Matching Blocks…",
+            description: "Place and route the copies of the selected block like the block itself",
+            shortcut: "",
+            enabled: enabled && !editing && count > 0,
+            active: matches!(self.dialog, Dialog::CopyLayout(_)),
+            menu_check: None,
+        };
+        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -397,6 +406,7 @@ impl PcbApp {
             Some(index) if index == 6 + ALIGNMENTS.len() => self.begin_arrange_circle(),
             Some(index) if index == 7 + ALIGNMENTS.len() => self.swap_footprints(),
             Some(index) if index == 8 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(index) if index == 9 + ALIGNMENTS.len() => self.begin_copy_layout(),
             _ => {}
         }
     }
@@ -849,7 +859,8 @@ impl PcbApp {
         }
     }
 
-    /// Analysis keeps physical checks board-gated; voltage drop opens on the addressed PCB view.
+    /// Analysis keeps physical checks board-gated; Matching Groups opens on the board's project
+    /// and voltage drop on the addressed PCB view.
     fn board_analyze_tab(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
         let view = self.views.active.id();
@@ -869,6 +880,15 @@ impl PcbApp {
                 description: "Edit net classes, assignments and board defaults.",
                 shortcut: "",
                 enabled: self.session.project().is_some(),
+                active: false,
+                menu_check: None,
+            },
+            RibbonTool {
+                icon: ToolIcon::Measure,
+                label: "Matching Groups",
+                description: "Match routed lengths of nets and differential pairs",
+                shortcut: "",
+                enabled: self.matching_groups_available(),
                 active: false,
                 menu_check: None,
             },
@@ -895,9 +915,10 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
-            Some(2) => self.begin_voltage_drop(view),
+            Some(2) => self.begin_matching_groups(),
+            Some(3) => self.begin_voltage_drop(view),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(3) => {
+            Some(4) => {
                 self.views.active.board.drc.cancel();
                 self.views.active.board.drc.open = false;
                 self.views.active.board.compare.close();
@@ -941,6 +962,8 @@ impl PcbApp {
         let reports = [
             self.bom_tool(),
             self.variants_tool(),
+            self.statistics_tool(),
+            self.fabrication_check_tool(),
             #[cfg(not(target_arch = "wasm32"))]
             RibbonTool {
                 icon: ToolIcon::SplitView,
@@ -955,8 +978,10 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Reports", &reports) {
             Some(0) => self.open_bom(),
             Some(1) => self.open_variants(),
+            Some(2) => self.open_statistics(),
+            Some(3) => self.open_fabrication_check(),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(2) => {
+            Some(4) => {
                 self.message = self.compare_board(ui.ctx(), view, None).err();
             }
             _ => {}
@@ -1062,7 +1087,7 @@ impl PcbApp {
                     kind: crate::board_outputs::Kind::Fabrication,
                 };
                 let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-                self.fabrication_exports.start(ctx, source, name, archive, directory)
+                self.fabrication_exports.start(ctx, source, name, archive, directory, self.preferences.open_manufacturing_after_export)
             });
         self.message = result.err();
     }
@@ -1489,7 +1514,7 @@ impl PcbApp {
         let Some(project) = view.board.target.and_then(|target| project.board_view(target)) else {
             return;
         };
-        let markers = view.board.drc.markers(view.board.target);
+        let markers = view.board.drc.markers(view.board.target, &self.session);
         let overlays = crate::board_canvas::Overlays {
             drc: &markers,
             counterparts: &counterparts,

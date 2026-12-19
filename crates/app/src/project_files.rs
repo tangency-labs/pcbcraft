@@ -36,9 +36,15 @@ mod stand_in;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
-/// Check the cancellation flag immediately before starting a native import dialog.
+/// Guard only the chooser, not directory probes or loading. Acquire before checking for
+/// abandonment so a worker cannot show an unguarded dialog after its job is detached.
 #[cfg(not(target_arch = "wasm32"))]
-fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl FnOnce() -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+fn pick_if_active(
+    ctx: &egui::Context,
+    cancelled: &std::sync::atomic::AtomicBool,
+    pick: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let _picker = crate::native_picker::NativePicker::start(ctx);
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
 }
 
@@ -128,7 +134,7 @@ pub(super) struct ProjectFiles {
     /// Workers of abandoned opens that may still be running.
     stalled: abandon::Stalled,
     #[cfg(not(target_arch = "wasm32"))]
-    import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    picker_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) import_progress: Option<Arc<std::sync::Mutex<crate::kicad_import_ui::Progress>>>,
     /// In tests, saves wait here for the test to finish them instead of opening a native picker.
@@ -502,6 +508,8 @@ impl ProjectFiles {
             let directory = self.model_directory.clone();
             #[cfg(test)]
             let picked = self.open_project_source.take();
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancelled = Arc::clone(&cancel);
             std::thread::Builder::new()
                 .name("pcbcraft-open".to_owned())
                 .spawn(move || {
@@ -509,10 +517,13 @@ impl ProjectFiles {
                     let pick = native::pick_project_file;
                     #[cfg(test)]
                     let pick = |_: Option<&std::path::Path>| picked;
-                    let _ = send.send(native::open([active.as_deref(), remembered.as_deref()], pick).map(|out| out.with_links(&directory)));
+                    let result =
+                        native::open([active.as_deref(), remembered.as_deref()], |directory| pick_if_active(&ctx, &cancelled, || pick(directory)));
+                    let _ = send.send(result.map(|out| out.with_links(&directory)));
                     ctx.request_repaint();
                 })
                 .map_err(|error| format!("Could not start opening the project: {error}"))?;
+            self.picker_cancel = Some(cancel);
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -681,7 +692,7 @@ impl ProjectFiles {
                             let pick = native::pick_kicad_source;
                             #[cfg(test)]
                             let pick = || picked.0;
-                            let path = pick_if_import_active(&cancelled, pick);
+                            let path = pick_if_active(&ctx, &cancelled, pick);
                             let Some(path) = path.filter(|_| !cancelled.load(Ordering::Relaxed)) else {
                                 return Ok(Outcome::Cancelled);
                             };
@@ -692,7 +703,7 @@ impl ProjectFiles {
                                 let pick = || native::pick_kicad_schematic(&path);
                                 #[cfg(test)]
                                 let pick = || picked.1;
-                                let root = pick_if_import_active(&cancelled, pick);
+                                let root = pick_if_active(&ctx, &cancelled, pick);
                                 let Some(root) = root else {
                                     return Ok(Outcome::Cancelled);
                                 };
@@ -719,7 +730,7 @@ impl ProjectFiles {
             })
             .map_err(|error| format!("Could not start the KiCad import: {error}"))?;
         self.import_progress = Some(progress);
-        self.import_cancel = Some(cancel);
+        self.picker_cancel = Some(cancel);
         self.job = Some(Job { receiver, revision, operation: "import_kicad", destination });
         Ok(())
     }
@@ -883,9 +894,9 @@ impl ProjectFiles {
         };
         let Job { operation, destination, .. } = self.job.take()?;
         #[cfg(not(target_arch = "wasm32"))]
-        if operation == "import_kicad" {
+        {
+            self.picker_cancel = None;
             self.import_progress = None;
-            self.import_cancel = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
         let mut archive_cleanup = None;
@@ -1064,8 +1075,14 @@ mod picker_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let cancelled = AtomicBool::new(false);
         let project = std::path::PathBuf::from("Example.kicad_pro");
-        assert_eq!(super::pick_if_import_active(&cancelled, || Some(project.clone())), Some(project));
+        let ctx = egui::Context::default();
+        let picked = super::pick_if_active(&ctx, &cancelled, || {
+            assert!(crate::native_picker::NativePicker::busy(&ctx));
+            Some(project.clone())
+        });
+        assert_eq!(picked, Some(project));
+        assert!(!crate::native_picker::NativePicker::busy(&ctx));
         cancelled.store(true, Ordering::Relaxed);
-        assert_eq!(super::pick_if_import_active(&cancelled, || panic!("canceled import opened a picker")), None);
+        assert_eq!(super::pick_if_active(&ctx, &cancelled, || panic!("canceled import opened a picker")), None);
     }
 }

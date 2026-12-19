@@ -11,13 +11,13 @@ fn stub() -> Session {
     s
 }
 
-/// The registry has the no-connect, bus and hierarchy pairing rules in a fixed order with stable
+/// The registry lists rules in a fixed order with stable
 /// ids and titles, and a run reports the rules in registry order with exact per-rule and overall
 /// totals.
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing"]);
+    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
     assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
@@ -33,6 +33,11 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[2].title, rules()[2].title);
     assert_eq!(report.rules[2].total_findings, 0);
     assert!(!report.rules[2].truncated);
+    assert_eq!(report.rules[3].title, "Undriven input nets");
+    assert_eq!(report.rules[3].total_findings, 0);
+    assert!(!report.rules[3].truncated);
+    assert_eq!(report.rules[4].title, "Conflicting drivers");
+    assert_eq!(report.rules[4].total_findings, 0);
     assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -334,4 +339,89 @@ fn run_erc_reports_unmatched_hierarchical_label_and_clears_when_placed() {
     let after = s.execute(RUN, &json!({})).unwrap();
     assert_eq!(after["erc_report"]["total_findings"], 0);
     assert_eq!(after["erc_report"]["rules"][2]["total_findings"], 0);
+}
+
+/// Shared ERC stays deterministic and keeps exact totals under detail capping at the full
+/// 64-sheet, 4,096-symbol schematic capacity with a single 4,096-pin global net.
+#[test]
+fn run_at_schematic_limits_preserves_exact_totals_and_determinism() {
+    use crate::{CONNECT_PINS, clipboard, net_labels, selection::Selection, sheets::CREATE_SHEET};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"ERC schematic limits"})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    for i in 0..64i64 {
+        let params = json!({
+            "sheet": root.id(),
+            "definition": "resistor",
+            "x_nm": (i % 32) * 12_700_000,
+            "y_nm": (i / 32) * 12_700_000,
+            "expected_revision": s.revision(),
+        });
+        s.apply(PLACE_SYMBOL, &params).unwrap();
+    }
+    let root_symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for pair in root_symbols.windows(2) {
+        let params = json!({
+            "sheet": root.id(),
+            "from": {"symbol": pair[0], "terminal": "1"},
+            "to": {"symbol": pair[1], "terminal": "1"},
+            "expected_revision": s.revision(),
+        });
+        s.apply(CONNECT_PINS, &params).unwrap();
+    }
+    let copied = {
+        let project = s.project().unwrap();
+        let items = Selection {
+            symbols: project.symbols().iter().map(|symbol| symbol.id()).collect(),
+            wires: project.wires().iter().map(|wire| wire.id()).collect(),
+            ..Selection::default()
+        };
+        s.execute(clipboard::COPY, &json!({"items": items, "expected_revision": s.revision()})).unwrap()["clipboard"].as_str().unwrap().to_owned()
+    };
+    for sheet_num in 2..=64 {
+        s.apply(CREATE_SHEET, &json!({"name": format!("Sheet {sheet_num}"), "expected_revision": s.revision()})).unwrap();
+    }
+    let sheets: Vec<_> = s.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    assert_eq!(sheets.len(), 64);
+    for &sheet in &sheets[1..] {
+        let params = json!({"text": copied, "sheet": sheet.sheet.to_string(), "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()});
+        s.apply(clipboard::PASTE, &params).unwrap();
+    }
+    for &sheet in &sheets {
+        let pin1 = {
+            let project = s.project().unwrap();
+            let view = project.for_sheet(sheet).unwrap();
+            view.terminal_position(view.symbols()[0].terminals()[0]).unwrap()
+        };
+        let params = json!({
+            "sheet": sheet.id(),
+            "name": "PERF_SHARED",
+            "style": "global",
+            "x_nm": pin1.x_nm,
+            "y_nm": pin1.y_nm,
+            "expected_revision": s.revision(),
+        });
+        s.apply(net_labels::ADD, &params).unwrap();
+    }
+
+    let project = s.snapshot().unwrap();
+    let revision = s.revision();
+    assert_eq!(project.sheets().len(), 64);
+    assert_eq!(project.all_symbols().count(), 4096);
+    assert_eq!(project.components().count(), 4096);
+    assert_eq!(project.borrowed_electrical_connectivity().nets.iter().map(Vec::len).max(), Some(4096));
+
+    let first = run(&project, revision);
+    let second = run(&project, revision);
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    assert_eq!(first.total_findings, 4096);
+    assert_eq!(first.total_errors(), 0);
+    assert_eq!(first.rules.len(), rules().len());
+    assert_eq!(first.rules[0].rule, "no_connect");
+    assert_eq!(first.rules[0].total_findings, 4096);
+    assert!(first.rules[0].truncated);
+    let check = first.no_connect().unwrap();
+    assert_eq!(check.findings.len(), 256);
+    assert!(check.wire_findings.is_empty());
 }
