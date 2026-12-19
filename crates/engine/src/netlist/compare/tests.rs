@@ -1198,7 +1198,7 @@ fn compare_netlist_pin_map_checks_mirrored_twins() {
         row["twin_net"] = json!("N2");
         assert_eq!(report["differences"], if moved { json!([row]) } else { json!([]) });
 
-        let prepared = s.prepare_netlist_comparison_owned(params).unwrap().finish().unwrap();
+        let prepared = s.prepare_netlist_comparison_owned(params).unwrap().run_cancellable(&AtomicBool::new(false)).unwrap().unwrap();
         assert_eq!(prepared["comparison"], report);
     }
 

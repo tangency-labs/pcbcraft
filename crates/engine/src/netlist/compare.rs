@@ -1302,14 +1302,6 @@ impl NetlistComparisonJob {
         &self.source
     }
 
-    /// Run the comparison to completion synchronously, returning the command's `execute` payload.
-    pub fn finish(self) -> Result<Value, CommandError> {
-        let revision = self.source.revision;
-        let comparison =
-            self.run_report(None, &mut WorkStats::default())?.ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))?;
-        Ok(json!({"revision": revision, "comparison": comparison}))
-    }
-
     /// Run parsing, export and comparison off the editor thread, stopping cooperatively if
     /// `cancelled` is set. Returns `Ok(None)` when canceled.
     pub fn run_cancellable(self, cancelled: &AtomicBool) -> Result<Option<Value>, CommandError> {
