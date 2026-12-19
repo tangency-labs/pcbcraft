@@ -995,7 +995,7 @@ fn startup_git_cache_revalidates_across_unrelated_generation_change_and_respects
     app.library_sources.poll(&mut app.session, &ctx);
     let loaded = app.session.libraries().inspect();
     let row = loaded.as_array().unwrap().iter().find(|s| s["source"] == "git-startup").unwrap();
-    assert_eq!(row["library"], "native-parts-demo");
+    assert_eq!(row["library"], "parts-demo");
     assert_eq!(row["available"], true);
     assert!(row["git"].is_object());
     assert_eq!(app.library_sources.statuses.get("git-startup").map(String::as_str), Some("Available"));
@@ -1047,7 +1047,7 @@ fn startup_git_cache_revalidates_across_unrelated_generation_change_and_respects
     }
     let loaded = app.session.libraries().inspect();
     let row = loaded.as_array().unwrap().iter().find(|s| s["source"] == "git-startup").unwrap();
-    assert_eq!(row["library"], "native-parts-demo");
+    assert_eq!(row["library"], "parts-demo");
     assert_eq!(row["available"], true);
 }
 
