@@ -1766,7 +1766,16 @@ impl Catalog {
         }
         self.check_budget(id, source.bytes())?;
         let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
+        if let Some(previous) = self.sources.get(id)
+            && previous.library == source.library
+            && let Some(record) = source.git_history.conflict(&previous.git_history)
+        {
+            return Err(CommandError::InvalidParams(format!("Conflicting Git revision history: {record} in library source {id}")));
+        }
         for (key, hex) in &source.git_history.items {
+            if hex.len() != 64 {
+                return Err(CommandError::InvalidParams("Invalid Git history digest".into()));
+            }
             let mut digest = sha2::digest::Output::<Sha256>::default();
             for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
                 *byte = std::str::from_utf8(pair)
@@ -1774,7 +1783,13 @@ impl Catalog {
                     .and_then(|s| u8::from_str_radix(s, 16).ok())
                     .ok_or_else(|| CommandError::InvalidParams("Invalid Git history digest".into()))?;
             }
-            observed.entry(key.clone()).or_insert(Some(digest));
+            if let Some(previous) = observed.get(key) {
+                if *previous != Some(digest) {
+                    return Err(CommandError::InvalidParams(format!("Conflicting Git revision history: {} in library source {id}", key.describe())));
+                }
+            } else {
+                observed.insert(key.clone(), Some(digest));
+            }
             if observed.len() > MAX_FILES {
                 return Err(CommandError::CapExceeded(format!(
                     "Source update refused. A registration can remember at most {MAX_FILES} distinct revisions. Remove and re-add the source to reset its history."
@@ -1798,6 +1813,19 @@ impl Catalog {
         }
         let mut seen_assertions = self.seen_assertions.get(id).cloned().unwrap_or_default();
         let mut changed_assertions = self.changed_assertions.get(id).cloned().unwrap_or_default();
+        for (address, hex) in &source.git_history.assertions {
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(CommandError::InvalidParams("Invalid Git assertion history digest".into()));
+            }
+            if changed_assertions.contains(address)
+                || seen_assertions.get(address).is_some_and(|previous| previous.digest().ok().as_deref() != Some(hex.as_str()))
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "Conflicting Git lifecycle assertion {}/{} r{} in library source {id}",
+                    address.library, address.id, address.revision
+                )));
+            }
+        }
         for (_, assertion) in &source.assertions {
             if let Some(previous) = seen_assertions.get(&assertion.address) {
                 if previous != assertion {
@@ -2134,7 +2162,15 @@ impl Session {
     /// suffice; that is the cap on passes.
     fn restore_git_passes(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> (BTreeMap<String, String>, usize, RestoreWork) {
         // Never overwrite a live source already loaded under the same ID (e.g. via library.load_source).
-        deferred.retain(|id, _| !self.libraries.has_available_source(id));
+        // Park occupied entries aside for this call so they neither participate in validation nor are
+        // permanently lost if the live occupant is later removed.
+        let mut occupied = BTreeMap::new();
+        let occupied_ids: Vec<_> = deferred.keys().filter(|id| self.libraries.has_available_source(id)).cloned().collect();
+        for id in occupied_ids {
+            if let Some(source) = deferred.remove(&id) {
+                occupied.insert(id, source);
+            }
+        }
         let mut errors = BTreeMap::new();
         let mut passes = 0;
         let mut busiest = RestoreWork::default();
@@ -2165,6 +2201,7 @@ impl Session {
             }
         }
         errors.retain(|id, _| deferred.contains_key(id));
+        deferred.extend(occupied);
         (errors, passes, busiest)
     }
 

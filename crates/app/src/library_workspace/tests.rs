@@ -2174,3 +2174,106 @@ fn basic_components_starts_with_complete_chip_parts() {
     click(&mut h, "Basic components");
     assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn library_header_matches_git_identity_before_reporting_offline_cached() {
+    use crate::native_sources::git::{CacheLease, PREFIX};
+    use pcbcraft_storage::library::git::{Selection, fetch};
+    use std::sync::atomic::AtomicBool;
+
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    let empty_config = root.path().join("empty.gitconfig");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::write(&empty_config, "").unwrap();
+    let run_git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .current_dir(&remote)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", &empty_config)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    run_git(&["init", "--quiet", "--template="]);
+    for (rel, text) in [
+        ("library.json", include_str!("../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../examples/native-parts/parts/resistor.json")),
+    ] {
+        let path = remote.join("native").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "Initial"]);
+    run_git(&["branch", "-M", "stable"]);
+
+    let selection = Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let cancel = AtomicBool::new(false);
+    let (_, snapshot) = fetch(&cache, selection, None, &cancel, |_| {}).unwrap();
+    let commit = snapshot.commit.clone();
+    std::fs::remove_dir_all(&remote).unwrap();
+
+    let locator = format!("{PREFIX}{}", serde_json::to_string(&snapshot).unwrap());
+    let saved = json!([{"source": "git-shared", "path": locator, "name": "Native Parts Demo"}]).to_string();
+
+    let mut app = PcbApp { library_sources: crate::native_sources::Sources::restore(Some(saved)), ..Default::default() };
+    app.set_git_test_cache(cache.clone());
+    app.set_git_cache_lease(Some(CacheLease::open(cache).unwrap()));
+    // Load a live non-Git source under the same ID before startup completes.
+    let live_docs = pcbcraft_engine::library::sources::Documents::from([
+        ("library.json".into(), json!({"format":"pcbcraft-library/1","id":"live-temp","name":"Live Temp Library","license":"MIT"}).to_string()),
+        (
+            "symbols/resistor.json".into(),
+            include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("native-parts-demo", "live-temp"),
+        ),
+    ]);
+    app.session.execute(pcbcraft_engine::library::sources::LOAD, &json!({"source": "git-shared", "documents": live_docs})).unwrap();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view": view, "workspace": "library"})).unwrap();
+    h.state_mut().views.active.library.as_mut().unwrap().source = Some("git-shared".into());
+    h.run();
+
+    // The live occupant is displayed without falsely attributing "Available offline (cached)"
+    // to the saved Git snapshot.
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_none());
+    assert!(h.query_by_label("Loaded in session").is_some());
+    assert!(h.query_by_label(&format!("Saved Git connection: Revision {commit} (refs/heads/stable) · Superseded by live source")).is_some());
+
+    // Removing the live occupant via the engine lets the saved Git snapshot restore offline, and
+    // only then does the header report it as "Available offline (cached)".
+    h.state_mut().session.execute(pcbcraft_engine::library::sources::REMOVE, &json!({"source": "git-shared"})).unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if !h.state().library_sources.busy() && h.state().session.libraries().has_available_source("git-shared") {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for offline restore after live occupant removal");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run();
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_some());
+}
