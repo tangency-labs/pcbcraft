@@ -27,6 +27,10 @@
 - Desktop [saved-version
   history](../formats/native-project-storage.md#local-history-of-saved-versions) with headless list,
   restore and export.
+- Desktop Version History has a Local History tab, which lists the saved versions above without Git
+  and restores one as a separate copy, and a Git History tab, which lists the Git commits and tags
+  that changed the project and restores one as an undoable edit, also [without a
+  window](../automation/headless-mcp.md#restore-a-version-from-git).
 - Opt-in timed Save for a dirty project with a destination (off by default).
 - Shared undo/redo.
 - Supported split document schemas remain readable under the [current project

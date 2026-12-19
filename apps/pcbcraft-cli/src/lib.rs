@@ -24,11 +24,11 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use pcbcraft_mcp::{
-    Backend, Failure, Headless, ReadCopy, Save, SaveAs, SavedProject, Server,
+    Backend, Failure, Headless, ProjectVersions, ReadCopy, Save, SaveAs, SavedProject, Server,
     live::{Remote, TOKEN_ENV, check_reply_size},
     timing::{TimingSink, format_summary, summarize_file},
 };
-use pcbcraft_storage::in_place::Baseline;
+use pcbcraft_storage::{in_place::Baseline, versions::History};
 use serde_json::{Value, json};
 
 const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
@@ -48,8 +48,10 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli mcp --connection-file FILE [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
                         An editable headless session can write a new project copy with file.save_as,
-                        save back to its --project with file.save, and compare its board with
-                        another saved copy of the project with file.compare_board.
+                        save back to its --project with file.save, list and restore the
+                        project's Git versions with file.versions and file.restore_version,
+                        and compare its board with another saved copy of the project with
+                        file.compare_board.
                         --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
@@ -700,21 +702,42 @@ fn open_for_edit(path: &Path) -> Result<Opened, String> {
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
-/// whose `file.save` writes back to the opened project through [`save_in_place`].
-/// `file.compare_board` reads other copies through [`read_copy`]. Read-only sessions keep all
-/// three only so that they refuse the commands as out of scope.
+/// whose `file.save` writes back to the opened project through [`save_in_place`]. `file.versions`
+/// and `file.restore_version` read the repository of the opened project, and `file.compare_board`
+/// reads other copies through [`read_copy`]. Read-only sessions keep all of these only so that they
+/// refuse the commands as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved) = match opened {
         Some(Opened { project, saved }) => (Some(project), saved),
         None => (None, None),
     };
+    let source = source.and_then(|source| std::path::absolute(source).ok());
     Headless::with_scope(scope, project)
         .with_save(Save::new(move |project| save_in_place(&mut saved, project)))
         .with_save_as(SaveAs::new(move |project, destination, encoding| {
             save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
         }))
+        .with_versions(project_versions(source))
         .with_read_copy(ReadCopy::new(read_copy))
+}
+
+/// Read the Git versions of the project opened from `source` for `file.versions` and
+/// `file.restore_version`. Every failure is `unavailable`, as is a session without a project file.
+fn project_versions(source: Option<PathBuf>) -> ProjectVersions {
+    let unavailable = |message: String| Failure::new(ErrorCode::Unavailable, message);
+    let reader = source.clone();
+    let open = move |source: &Option<PathBuf>| match source {
+        Some(path) => History::open(path).map_err(unavailable),
+        None => Err(unavailable("This session was started without a project file, so it has no versions.".into())),
+    };
+    ProjectVersions::new(
+        move |limit| {
+            let listed = open(&source)?.versions(limit).map_err(unavailable)?;
+            serde_json::to_value(listed).map_err(|error| unavailable(error.to_string()))
+        },
+        move |commit| open(&reader)?.read(commit).map_err(unavailable),
+    )
 }
 
 /// Read another saved copy of a project for `file.compare_board`, without taking its writer lock,
@@ -1151,6 +1174,75 @@ mod tests {
         std::fs::create_dir(&legacy).unwrap();
         std::fs::write(legacy.join("project.pc"), "{}").unwrap();
         assert_eq!(project_folder(&legacy.join("project.pc")), Some(legacy));
+    }
+
+    /// Commits of the opened project are listed and restored as an undoable edit, and neither
+    /// the repository nor the saved files change. Wrong parameters, a commit that does not exist
+    /// and a session that may only read are refused with their codes.
+    #[test]
+    fn versions_are_listed_and_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let open = |scope| headless(scope, Some(entry.as_path()), Some(load_project(&entry, scope).unwrap()));
+        let run = |session: &mut Headless, command: &str, params: serde_json::Value| {
+            pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": command, "params": params}), None)
+        };
+        let read =
+            |result: &serde_json::Value| -> serde_json::Value { serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap() };
+        let git = |arguments: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            // A repository named by the environment, as in a Git hook, is never touched.
+            for name in pcbcraft_storage::versions::REDIRECTING_ENVIRONMENT {
+                command.env_remove(name);
+            }
+            let status = command
+                .current_dir(&root)
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+                .args(["-c", "core.autocrlf=false"])
+                .args(arguments)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{arguments:?}");
+        };
+        let mut session = open(SessionScope::Edit);
+        assert_eq!(error_code(&run(&mut session, "file.versions", serde_json::json!({}))), "unavailable");
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "First"]);
+        let before = files(&root);
+
+        let listed = read(&run(&mut session, "file.versions", serde_json::json!({"limit": 5})));
+        assert_eq!((&listed["versions"][0]["message"], &listed["truncated"]), (&serde_json::json!("First"), &serde_json::json!(false)));
+        let commit = &listed["versions"][0]["commit"];
+        let revision = session.revision();
+        let same = read(&run(&mut session, "file.restore_version", serde_json::json!({"commit": commit, "expected_revision": revision})));
+        assert_eq!((&same["changed"], &same["revision"]), (&serde_json::json!(false), &serde_json::json!(revision)));
+
+        let renamed = run(&mut session, "project.rename", serde_json::json!({"name": "Later"}));
+        assert_ne!(renamed["isError"], true, "{renamed}");
+        let stale = serde_json::json!({"commit": commit, "expected_revision": revision});
+        assert_eq!(error_code(&run(&mut session, "file.restore_version", stale)), "stale_revision");
+        let revision = session.revision();
+        let restored = read(&run(&mut session, "file.restore_version", serde_json::json!({"commit": commit, "expected_revision": revision})));
+        assert_eq!(restored["changed"], true);
+        assert_ne!(session.project().unwrap().name, "Later");
+        assert_ne!(run(&mut session, "edit.undo", serde_json::json!({}))["isError"], true);
+        assert_eq!(session.project().unwrap().name, "Later");
+        assert_eq!(files(&root), before);
+
+        let revision = session.revision();
+        for params in [
+            serde_json::json!({"commit": "HEAD", "expected_revision": revision}),
+            serde_json::json!({"commit": commit}),
+            serde_json::json!({"commit": commit, "expected_revision": revision, "x": 1}),
+        ] {
+            assert_eq!(error_code(&run(&mut session, "file.restore_version", params.clone())), "invalid_params", "{params}");
+        }
+        assert_eq!(error_code(&run(&mut session, "file.versions", serde_json::json!({"limit": 0}))), "invalid_params");
+        let missing = serde_json::json!({"commit": "0".repeat(40), "expected_revision": revision});
+        assert_eq!(error_code(&run(&mut session, "file.restore_version", missing)), "unavailable");
+        assert_eq!(error_code(&run(&mut open(SessionScope::ReadOnly), "file.versions", serde_json::json!({}))), "out_of_scope");
     }
 
     /// Run `file.compare_board` through the MCP `execute` tool.
