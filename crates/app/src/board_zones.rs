@@ -543,6 +543,9 @@ fn scalar(
         ui.label(shell::error(invalid_message));
     }
     let pending = draft.edited && draft.text != shown;
+    if !retain_hidden && response.has_focus() && pending {
+        crate::board_panels::mark_property_edit(ui);
+    }
     let keep = pending || response.has_focus();
     ui.data_mut(|d| {
         if keep {

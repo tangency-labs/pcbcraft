@@ -16,6 +16,7 @@ pub mod clipboard_text;
 pub mod command_api;
 pub mod command_rank;
 pub mod command_search;
+pub mod design_rules;
 pub mod edits;
 pub mod erc;
 pub mod error_codes;
@@ -71,6 +72,7 @@ pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
+pub use board::height::CHECK_HEIGHTS;
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
@@ -319,6 +321,8 @@ enum ParamKind {
     Text,
     /// Whole-name `*`/`?` glob pattern: 1–200 characters without control characters.
     GlobPattern,
+    /// Optional part-field name: 1–64 trimmed characters without control characters.
+    PartFieldName,
     SymbolDefinition,
     SymbolId,
     FootprintDefinition,
@@ -328,6 +332,7 @@ enum ParamKind {
     BlockFootprintIds,
     CircleFootprintIds,
     PartIds,
+    BoardUpdateChangeIds,
     ResolveExistingFootprints,
     BoardRotation,
     PadNumber,
@@ -336,6 +341,14 @@ enum ParamKind {
     FanoutPads,
     /// Which way a fan-out via may leave its pad.
     FanoutDirection,
+    /// Text to find on schematic sheets: one line, not empty.
+    FindText,
+    /// Text put in place of found text: one line, possibly empty.
+    ReplacementText,
+    /// Kinds of schematic text to search.
+    TextKinds,
+    /// Texts a replacement is limited to.
+    TextAddresses,
     /// Pins of one symbol to label, each with an optional name.
     LabelPins,
     /// Local, global or hierarchical labels for `schematic.label_pins`.
@@ -494,6 +507,8 @@ enum ParamKind {
     /// Schematic snap spacing for arranging symbols, within the editor's grid range.
     SchematicGrid,
     BoardSide,
+    HeightArea,
+    InstalledHeights,
     RuleLength,
     /// Positive distance between the edges of two tracks.
     CopperGap,
@@ -551,6 +566,8 @@ enum ParamKind {
     VariantSelection,
     /// A BOM file format.
     BomFormat,
+    /// A board statistics file format: csv or json.
+    StatisticsFormat,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
     VariantPopulation,
     /// Field overrides by component ID: an object of field ID to text or null, or null to clear.
@@ -574,6 +591,10 @@ enum ParamKind {
     PairName,
     PairRevision,
     ClassTarget,
+    /// The authored fields of a design rule.
+    DesignRuleDraft,
+    /// A design rule UUID from inspection.
+    DesignRuleId,
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
@@ -921,6 +942,12 @@ impl ParamKind {
             Self::CircleFacing => json!({"type":"string","enum":["keep","center","outward"]}),
             Self::CircleOrder => json!({"type":"string","enum":["given","reference","current"]}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
+            Self::HeightArea => {
+                json!({"type":"object","properties":{"min":point_schema(),"max":point_schema()},"required":["min","max"],"additionalProperties":false})
+            }
+            Self::InstalledHeights => {
+                json!({"type":"object","maxProperties":board::height::MAX_HEIGHTS,"additionalProperties":Self::RuleLength.schema()})
+            }
             Self::SymbolIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::SymbolId.schema()}),
             Self::SymbolAxis => json!({"type":"string","enum":schematic::align::AXES}),
             Self::SymbolAlignAnchor => json!({"type":"string","enum":schematic::align::ALIGN_ANCHORS}),
@@ -975,6 +1002,7 @@ impl ParamKind {
             Self::VariantId => non_nil_uuid_schema(),
             Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
             Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
+            Self::StatisticsFormat => json!({"type":"string","enum":board::statistics::FORMATS}),
             Self::ModelStorageMode => json!({"type":"string","enum":["link","embed"]}),
             Self::ModelStorageChoices => json!({"type":"array","minItems":1,"maxItems":part_instances::model_storage::MAX_MODEL_CHOICES,
                 "items":{"type":"object","additionalProperties":false,"required":["model","mode"],"properties":{
@@ -1017,6 +1045,8 @@ impl ParamKind {
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::DesignRuleDraft => design_rules::draft_schema(),
+            Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
@@ -1122,12 +1152,26 @@ impl ParamKind {
                 "maxLength": glob::MAX_PATTERN_CHARS,
                 "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])",
             }),
+            Self::PartFieldName => {
+                // Rust trim uses Unicode White_Space; ECMAScript \s also includes U+FEFF.
+                // Use an absolute end check in both ECMAScript and Python's JSON Schema validator.
+                let controls = r"\u0000-\u001f\u007f-\u009f";
+                let spaces = r"\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
+                let edge = format!("[^{controls}{spaces}]");
+                json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": part_groups::MAX_FIELD_NAME_CHARS,
+                    "pattern": format!("^{edge}(?:[^{controls}]*{edge})?(?![\\s\\S])"),
+                })
+            }
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
             Self::PartIds => {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::BoardUpdateChangeIds => json!({"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":u32::MAX}}),
             Self::CircleFootprintIds => json!({
                 "type":"array",
                 "minItems":2,
@@ -1154,6 +1198,10 @@ impl ParamKind {
             Self::PadAddress => board::track::pad_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
+            Self::FindText => schematic::replace_text::text_schema(false),
+            Self::ReplacementText => schematic::replace_text::text_schema(true),
+            Self::TextKinds => schematic::replace_text::kinds_schema(),
+            Self::TextAddresses => schematic::replace_text::items_schema(),
             Self::FanoutNets => board::track::fanout::nets_schema(board::track::fanout::MAX_NET_FILTER),
             Self::TestPointNets => board::track::fanout::nets_schema(board::test_points::choose::MAX_NETS),
             Self::LabelPins => schematic::label_pins::pins_schema(),
@@ -1762,6 +1810,12 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
+            Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
+            Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
+                .ok()
+                .filter(|id| !id.is_nil())
+                .map(|_| ())
+                .ok_or("must identify a design rule by non-nil UUID"),
             Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
             Self::ImpedanceTopology if value.is_string() && board::impedance::Topology::deserialize(value).is_ok() => Ok(()),
@@ -1835,6 +1889,8 @@ impl ParamKind {
             Self::VariantSelection => Err("must be an assembly variant UUID, or null for Base"),
             Self::BomFormat if value.as_str().is_some_and(|format| board::assembly::bom::FORMATS.contains(&format)) => Ok(()),
             Self::BomFormat => Err("must be csv, tsv, xlsx or html"),
+            Self::StatisticsFormat if value.as_str().is_some_and(|format| board::statistics::FORMATS.contains(&format)) => Ok(()),
+            Self::StatisticsFormat => Err("must be csv or json"),
             Self::VariantPopulation
                 if value.as_object().is_some_and(|choices| {
                     !choices.is_empty()
@@ -1914,6 +1970,8 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::HeightArea => board::height::validate_area(value),
+            Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::CopperGap => Err("must be a length above 0, within the board coordinate range; the tracks may not touch"),
             Self::FindingOffset if value.as_u64().is_some_and(|n| n <= board::drc::MAX_PAGE_OFFSET) => Ok(()),
@@ -2146,12 +2204,17 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
+            Self::BoardUpdateChangeIds if board::update::parse_exclude_changes(value).is_ok() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::SidewaysSteps => board::track::validate_sideways_steps(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
+            Self::FindText => schematic::replace_text::validate_text(value, false),
+            Self::ReplacementText => schematic::replace_text::validate_text(value, true),
+            Self::TextKinds => schematic::replace_text::validate_kinds(value),
+            Self::TextAddresses => schematic::replace_text::validate_items(value),
             Self::LabelPins => schematic::label_pins::validate_pins(value),
             Self::LabelPinStyle if serde_json::from_value::<schematic::label_pins::Kind>(value.clone()).is_ok() => Ok(()),
             Self::LabelPinStyle => Err("must be local, global or hierarchical"),
@@ -2185,6 +2248,7 @@ impl ParamKind {
             Self::LineStyle if serde_json::from_value::<sheet_graphics::LineStyle>(value.clone()).is_ok() => Ok(()),
             Self::Name | Self::Text if value.is_string() => Ok(()),
             Self::GlobPattern if value.as_str().is_some_and(|s| glob::validate_pattern(s).is_ok()) => Ok(()),
+            Self::PartFieldName if value.as_str().is_some_and(|s| part_groups::validate_field(s).is_ok()) => Ok(()),
             Self::SymbolId if value.as_str().and_then(schematic::parse_symbol_id).is_some() => Ok(()),
             Self::SymbolDefinition if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
             Self::Coordinate if value.as_i64().is_some_and(|n| (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -2236,6 +2300,7 @@ impl ParamKind {
             Self::BoardRotation => Err("must be a whole-degree orientation from 0 through 359"),
             Self::FootprintId => Err("must identify a placed footprint"),
             Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
+            Self::BoardUpdateChangeIds => Err("must be an array of unique positive board update change IDs"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
             Self::CircleFootprintIds => Err("must contain 2 to 512 unique placed footprint IDs"),
             Self::BlockFootprintIds => Err("must contain 1 to 256 unique placed footprint IDs"),
@@ -2258,6 +2323,7 @@ impl ParamKind {
             Self::LineStyle => Err("must be solid, dashed or dotted"),
             Self::Name | Self::Text => Err("must be a string"),
             Self::GlobPattern => Err("must contain 1–200 characters without control characters"),
+            Self::PartFieldName => Err("must contain 1–64 trimmed characters without control characters"),
             Self::SymbolId => Err("must identify a placed symbol"),
             Self::SymbolDefinition => Err("must identify a native symbol"),
             Self::Coordinate => Err("must be a whole number of nanometers within the schematic bounds"),
@@ -3993,7 +4059,17 @@ const CATALOG: &[Command] = &[
         id: PREVIEW_UPDATE,
         title: "Preview Board Update",
         summary: "Freeze a complete schematic-to-board change list and issue a session-local Apply token without changing the design or history.",
-        params: &[BOARD, EXPECTED_REVISION, board::relations::commands::REMAP_CHOICES],
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            board::relations::commands::REMAP_CHOICES,
+            Param {
+                required: false,
+                name: "exclude_changes",
+                summary: "Preview-local change IDs to defer. Supplying the list, even [], consents to applying only the unblocked changes of a blocked preview; relation details then cover that subset",
+                kind: ParamKind::BoardUpdateChangeIds,
+            },
+        ],
     },
     Command {
         id: PREVIEW_REFERENCE_RENAME,
@@ -4009,8 +4085,20 @@ const CATALOG: &[Command] = &[
     Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
-        summary: "Accept one current preview atomically, preserving unchanged footprint placement. Stale, replaced or foreign-session tokens are refused.",
-        params: &[BOARD, EXPECTED_REVISION, UPDATE_PLAN_TOKEN, board::relations::commands::ACCEPT_LOSS, board::relations::commands::CONFIRM_REMAPS],
+        summary: "Accept one current preview atomically, preserving unchanged footprint placement and optionally excluding named changes. A blocked preview is refused unless Preview or Apply supplied exclude_changes. The reply's board_update_result says whether the board is complete and how many changes remain. Stale, replaced or foreign-session tokens are refused.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            UPDATE_PLAN_TOKEN,
+            board::relations::commands::ACCEPT_LOSS,
+            board::relations::commands::CONFIRM_REMAPS,
+            Param {
+                required: false,
+                name: "exclude_changes",
+                summary: "Preview-local change IDs to defer, added to the preview's own exclusions. Supplying the list, even [], consents to applying only the unblocked changes; omitted on both calls, a blocked preview is refused",
+                kind: ParamKind::BoardUpdateChangeIds,
+            },
+        ],
     },
     library::sources::FOOTPRINT_REVISION_COMMAND,
     Command {
@@ -4190,6 +4278,37 @@ const CATALOG: &[Command] = &[
         title: "Mirror Selected Items",
         summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
         params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
+    },
+    Command {
+        id: schematic::replace_text::REPLACE_TEXT,
+        title: "Find and Replace Text",
+        summary: "Replace text in net labels, hierarchical labels and their sheet pins, text notes, part values and component fields, on every sheet or a chosen one. The reply lists each change with its sheet, old and new text, and the nets that the new names join or split. dry_run gives the same list without editing. One text that cannot take its new content refuses the whole edit. One undoable edit.",
+        params: &[
+            Param { required: true, name: "find", summary: "Text to find", kind: ParamKind::FindText },
+            Param {
+                required: true,
+                name: "replace",
+                summary: "Text to put in its place; empty removes the found text",
+                kind: ParamKind::ReplacementText,
+            },
+            Param {
+                required: false,
+                name: "kinds",
+                summary: "Any of net_labels, hierarchical_labels, notes and fields; omitted searches all. A hierarchical label is also its sheet symbol's pin",
+                kind: ParamKind::TextKinds,
+            },
+            Param { required: false, name: "match_case", summary: "Match upper and lower case exactly, the default", kind: ParamKind::Flag },
+            Param { required: false, name: "whole", summary: "Match only texts that equal `find` from end to end", kind: ParamKind::Flag },
+            Param { required: false, name: "sheet", summary: "Search only this sheet UUID; omitted searches every sheet", kind: ParamKind::SheetId },
+            Param {
+                required: false,
+                name: "items",
+                summary: "Change only these texts, each {id, field}, as listed by a dry run. A part without field stands for all its fields",
+                kind: ParamKind::TextAddresses,
+            },
+            Param { required: false, name: "dry_run", summary: "List the changes without editing the project or history", kind: ParamKind::Flag },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: schematic::label_pins::LABEL_PINS,
@@ -4531,6 +4650,8 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[20],
     library::sources::COMMANDS[21],
     library::sources::COMMANDS[22],
+    library::sources::COMMANDS[23],
+    library::sources::COMMANDS[24],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -5877,6 +5998,51 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: design_rules::CREATE,
+        title: "Create Design Rule",
+        summary: "Add a scoped project design rule. Assigns a fresh stable UUID in one undo step.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "definition",
+                kind: ParamKind::DesignRuleDraft,
+                required: true,
+                summary: "Name, kind, scope, integer-nanometre value, priority, and live/full enabling",
+            },
+        ],
+    },
+    Command {
+        id: design_rules::UPDATE,
+        title: "Update Design Rule",
+        summary: "Replace a design rule's authored fields. Keeps its UUID and increases its revision only on change.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
+            Param { name: "definition", kind: ParamKind::DesignRuleDraft, required: true, summary: "Complete replacement fields" },
+        ],
+    },
+    Command {
+        id: design_rules::REMOVE,
+        title: "Remove Design Rule",
+        summary: "Remove a project design rule. Undo restores it in one step.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
+        ],
+    },
+    Command {
+        id: design_rules::KINDS,
+        title: "List Rule Kinds",
+        summary: "List rule kinds and their owners. Describes authoring support without evaluating a design.",
+        params: &[],
+    },
+    Command {
+        id: design_rules::INSPECT,
+        title: "Inspect Scoped Rules",
+        summary: "List the project's design rules. Returns the revision without changing history.",
+        params: &[],
+    },
+    Command {
         id: SET_PLACEMENT_ORIGIN,
         title: "Set Placement Origin",
         summary: "Set the origin fabrication and placement outputs measure from, in one undo step; null restores board zero. Outputs are written with Y up.",
@@ -6185,6 +6351,15 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::FootprintIds,
             },
             Param { name: "limit", required: false, summary: "Rows per ranked list, 1 to 1000; default 20", kind: ParamKind::PlacementReportLimit },
+        ],
+    },
+    Command {
+        id: board::statistics::STATISTICS,
+        title: "Board Statistics",
+        summary: "Report the board's numbers for a quote without editing: outline size and area, copper layers and thickness, holes by finished size with slots apart, parts per side, pads, vias, test points, and the smallest track width, drill, annular ring and copper clearance with positions. A figure that cannot be derived gives its reason. With format, also returns the report as a CSV or JSON file.",
+        params: &[
+            BOARD,
+            Param { name: "format", required: false, summary: "Also return the report as a file: csv or json", kind: ParamKind::StatisticsFormat },
         ],
     },
     Command {
@@ -6543,6 +6718,24 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: CHECK_HEIGHTS,
+        title: "Check Placement Heights",
+        summary: "Compare caller-supplied installed heights with a limit. Missing heights are unknown. Edits nothing; execute returns matching placements.",
+        params: &[
+            BOARD,
+            Param { name: "max_nm", required: true, summary: "Maximum installed height from the mounting face in nm", kind: ParamKind::RuleLength },
+            Param {
+                name: "heights",
+                required: true,
+                summary: "Up to 4096 footprint IDs mapped to installed heights in nm",
+                kind: ParamKind::InstalledHeights,
+            },
+            Param { name: "group", required: false, summary: "Part-group UUID from inspection", kind: ParamKind::ClassId },
+            Param { name: "area", required: false, summary: "Inclusive rectangle selecting footprint origins", kind: ParamKind::HeightArea },
+            Param { name: "side", required: false, summary: "Mounting side", kind: ParamKind::BoardSide },
+        ],
+    },
+    Command {
         id: CHECK_ASSEMBLY,
         title: "Check Assembly Orientation",
         summary: "Warn about each polarized package with no pin 1 or polarity mark and no stated zero orientation. Edits nothing; execute returns the findings.",
@@ -6573,6 +6766,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Assembly variant UUID from project.inspect_variants; absent or null exports Base",
                 kind: ParamKind::VariantSelection,
+            },
+            Param {
+                name: "configuration",
+                required: false,
+                summary: "Pass the same fabrication configuration to use its board, selected outline layers and origin for placement coordinates",
+                kind: ParamKind::OutputRecipeContent,
             },
             Param {
                 name: "assembly_profile",
@@ -7069,7 +7268,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: net_classes::REMOVE,
         title: "Remove Net Class",
-        summary: "Remove a project class, rebinding its assignments if requested. Refuses a class named by another class's clearance_to, even with rebind.",
+        summary: "Remove a project class. Optionally rebind assignments, but first remove references from clearance_to and design rule scopes.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -7328,6 +7527,25 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             required: false,
             summary: "Optional part-instance ID; omit to list every part instance that belongs to a group",
         }],
+    },
+    Command {
+        id: part_groups::FIND_GROUP_CANDIDATES,
+        title: "Find Part-Group Candidates",
+        summary: "Preview part-group candidates by field value. Match a named optional part field with a case-sensitive `*`/`?` pattern and return addresses and complete group sets for part_instances.set_groups. Saves nothing.",
+        params: &[
+            Param {
+                name: "field",
+                kind: ParamKind::PartFieldName,
+                required: true,
+                summary: "Exact, case-sensitive part-field name of 1–64 trimmed characters",
+            },
+            Param {
+                name: "pattern",
+                kind: ParamKind::GlobPattern,
+                required: true,
+                summary: "Whole-value pattern of 1–200 characters; `*` matches any run and `?` one character",
+            },
+        ],
     },
     Command {
         id: board::matching_groups::CREATE,
@@ -7631,6 +7849,8 @@ pub struct Project {
     net_records_proof: nets::RecordsProofCache,
     /// Authored dimensional class definitions, independent of net assignments and boards.
     net_classes: Arc<net_classes::Catalog>,
+    /// Scoped design rules in ascending identity order, owned by the project beside its classes.
+    design_rules: Arc<Vec<Arc<design_rules::Rule>>>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
@@ -7694,6 +7914,12 @@ impl Project {
     pub(crate) fn prepare_designator_metadata(&mut self) -> Result<(), String> {
         #[cfg(test)]
         DESIGNATOR_METADATA_PREPARATIONS.with(|calls| calls.set(calls.get() + 1));
+        self.prepare_storage_metadata()
+    }
+
+    /// Adopt board folders, sheet occurrences and the numeric watermark for records that need
+    /// current storage; each step runs only when it is missing.
+    pub(crate) fn prepare_storage_metadata(&mut self) -> Result<(), String> {
         if self.layout.is_none() {
             *self = self.with_board_folders(".")?;
         }
@@ -8444,6 +8670,8 @@ impl Session {
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT
             | library::sources::lifecycle::INSPECT
+            | library::sources::PREVIEW_LOCAL_FOOTPRINT
+            | library::sources::APPLY_LOCAL_FOOTPRINT
             | pin_functions::SET
             | no_connect::SET
             | no_connect::CHECK
@@ -8455,6 +8683,11 @@ impl Session {
             | net_classes::REMOVE
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | design_rules::CREATE
+            | design_rules::UPDATE
+            | design_rules::REMOVE
+            | design_rules::INSPECT
+            | design_rules::KINDS
             | nets::CREATE_PAIR
             | nets::UPDATE_PAIR
             | nets::REMOVE_PAIR
@@ -8477,6 +8710,7 @@ impl Session {
             | part_groups::INSPECT
             | part_groups::SET_GROUPS
             | part_groups::INSPECT_GROUPS
+            | part_groups::FIND_GROUP_CANDIDATES
             | nets::PROMOTE
             | nets::RESOLVE_AMBIGUITY
             | PLACE_RESISTOR
@@ -8561,6 +8795,7 @@ impl Session {
             | COPY_BLOCK_LAYOUT
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
+            | CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | REFILL_ZONES
             | UNFILL_ZONES
@@ -8579,6 +8814,7 @@ impl Session {
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
+            | board::statistics::STATISTICS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
@@ -8624,6 +8860,7 @@ impl Session {
             | SLICE_WIRE
             | JOIN_WIRES
             | schematic::place_fields::PLACE_FIELDS
+            | schematic::replace_text::REPLACE_TEXT
             | schematic::label_pins::LABEL_PINS
             | wire::route::ROUTE_WIRE
             | BREAK_WIRE
@@ -8739,6 +8976,7 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
+                "design_rules":p.design_rules(),
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
@@ -8829,6 +9067,8 @@ impl Session {
     /// still through or along a symbol body or over a pin after the cleanup, and
     /// `wire_cleanup.skipped_locked_wires`, the selected locked wires it left as drawn.
     /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
+    /// `pcb.apply_update` adds `board_update_result`: `complete` when no preview change is left
+    /// pending, and `remaining_changes`, the preview rows left blocked or excluded.
     /// An edit that leaves a named net connected but without any label or power symbol adds
     /// `net_names_lost`.
     /// `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
@@ -8896,6 +9136,9 @@ impl Session {
         }
         if id == part_instances::SET_FIELDS {
             return self.set_part_fields(params);
+        }
+        if id == schematic::replace_text::REPLACE_TEXT {
+            return self.replace_text(params);
         }
         if id == part_instances::INSPECT_FIELDS {
             self.validate_project_command(id, params)?;
@@ -9147,6 +9390,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.placement_report_query(params);
         }
+        if id == board::statistics::STATISTICS {
+            self.validate_project_command(id, params)?;
+            return self.statistics_query(params);
+        }
         // Returns its own report; running it through apply too would read every model twice.
         if id == board::model_states::INSPECT_MODEL_STATES {
             return self.inspect_model_states(params);
@@ -9171,6 +9418,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
         }
+        if id == CHECK_HEIGHTS {
+            self.validate_project_command(id, params)?;
+            return self.height_check(params);
+        }
         if id == board::route_quality::ROUTE_QUALITY {
             self.validate_project_command(id, params)?;
             return self.route_quality_query(params);
@@ -9194,6 +9445,17 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_zone_fill(params);
         }
+        if id == design_rules::KINDS {
+            self.validate_project_command(id, params)?;
+            self.open_project()?;
+            let mut catalogue = design_rules::catalogue();
+            catalogue["revision"] = json!(self.revision());
+            return Ok(catalogue);
+        }
+        if id == design_rules::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.design_rule_query();
+        }
         if id == board::census::CENSUS {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"census":self.board_census(params)?}));
@@ -9205,6 +9467,10 @@ impl Session {
         if matches!(id, part_groups::INSPECT | part_groups::INSPECT_GROUPS) {
             self.validate_project_command(id, params)?;
             return self.part_group_query(id, params);
+        }
+        if id == part_groups::FIND_GROUP_CANDIDATES {
+            self.validate_project_command(id, params)?;
+            return self.find_part_group_candidates(params);
         }
         if id == board::matching_groups::INSPECT {
             self.validate_project_command(id, params)?;
@@ -9358,6 +9624,13 @@ impl Session {
             }
             return Ok(reply);
         }
+        if id == APPLY_UPDATE {
+            let outcome = self.board_update_apply_outcome(params);
+            self.apply(id, params)?;
+            let mut result = inspect(self);
+            result["board_update_result"] = outcome.unwrap_or(Value::Null);
+            return Ok(result);
+        }
         self.apply(id, params)?;
         if id == wire::cleanup::CLEAN_UP {
             let mut result = self.inspect();
@@ -9403,7 +9676,8 @@ impl Session {
     /// returns the published `track_ids`, `via_ids` and `replacement_track_ids`, while a preview
     /// publishes nothing and returns no created IDs. A dry run of `project.set_variant_overrides` or
     /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
-    /// project inspection. Every other command returns the revision from [`Self::apply`].
+    /// project inspection. `pcb.apply_update` adds `board_update_result` as `execute` does.
+    /// Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
     /// As in `execute`, `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
@@ -9460,6 +9734,11 @@ impl Session {
             }
             reply["net_changes"] = net_changes;
             return Ok(reply);
+        }
+        if id == APPLY_UPDATE {
+            let outcome = self.board_update_apply_outcome(params);
+            let revision = self.apply(id, params)?;
+            return Ok(json!({"revision":revision,"board_update_result":outcome}));
         }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
@@ -9633,6 +9912,10 @@ impl Session {
         }
         if id == part_instances::SET_FIELDS {
             self.set_part_fields(params)?;
+            return Ok(self.revision);
+        }
+        if id == schematic::replace_text::REPLACE_TEXT {
+            self.replace_text(params)?;
             return Ok(self.revision);
         }
         if id == JOIN_WIRES {
@@ -9854,6 +10137,7 @@ impl Session {
                 INSPECT_LAYER_GROUPS
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
+                    | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
                     | INSPECT_PAD_OPENINGS
@@ -9891,7 +10175,8 @@ impl Session {
             // referenced by an intent without reporting its loss in preview. Refuse them before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
             // edits no copper and stays available, while creation refuses in its own branch.
-            && !matches!(id, board::plane_zone::PREVIEW_PLANE_ZONE | board::plane_zone::APPLY_PLANE_ZONE)
+            // Statistics edits nothing and gives a reason for each figure teardrops rule out.
+            && !matches!(id, board::plane_zone::PREVIEW_PLANE_ZONE | board::plane_zone::APPLY_PLANE_ZONE | board::statistics::STATISTICS)
             && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
@@ -9948,6 +10233,7 @@ impl Session {
                 | COPY_BLOCK_LAYOUT
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
+                | CHECK_HEIGHTS
                 | board::drc::capability::CHECK_CAPABILITY
                 | REFILL_ZONES
                 | UNFILL_ZONES
@@ -9965,6 +10251,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
+                | board::statistics::STATISTICS
                 | board::model_states::INSPECT_MODEL_STATES
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
@@ -10057,6 +10344,11 @@ impl Session {
                 | net_classes::UPDATE
                 | net_classes::REMOVE
                 | net_classes::INSPECT
+                | design_rules::CREATE
+                | design_rules::UPDATE
+                | design_rules::REMOVE
+                | design_rules::INSPECT
+                | design_rules::KINDS
                 | net_classes::RESOLVE
                 | nets::CREATE_PAIR
                 | nets::UPDATE_PAIR
@@ -10088,6 +10380,7 @@ impl Session {
                 | part_groups::INSPECT
                 | part_groups::SET_GROUPS
                 | part_groups::INSPECT_GROUPS
+                | part_groups::FIND_GROUP_CANDIDATES
                 | board::matching_groups::CREATE
                 | board::matching_groups::UPDATE
                 | board::matching_groups::REMOVE
@@ -10148,6 +10441,7 @@ impl Session {
                 | SLICE_WIRE
                 | JOIN_WIRES
                 | schematic::place_fields::PLACE_FIELDS
+                | schematic::replace_text::REPLACE_TEXT
                 | schematic::label_pins::LABEL_PINS
                 | wire::route::ROUTE_WIRE
                 | BREAK_WIRE
@@ -10214,6 +10508,7 @@ impl Session {
                     net_registry: Arc::default(),
                     net_records_proof: Default::default(),
                     net_classes: Arc::default(),
+                    design_rules: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
                     local_library: Arc::default(),
@@ -10292,6 +10587,9 @@ impl Session {
             }
             part_instances::INSPECT_FIELDS => {
                 self.inspect_part_fields()?;
+            }
+            part_groups::FIND_GROUP_CANDIDATES => {
+                self.find_part_group_candidates(params)?;
             }
             nets::PROMOTE => self.promote_net(params)?,
             nets::RESOLVE_AMBIGUITY => self.resolve_net_ambiguity(params)?,
@@ -10479,6 +10777,13 @@ impl Session {
             }
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
+            design_rules::CREATE | design_rules::UPDATE | design_rules::REMOVE => self.edit_design_rule(id, params)?,
+            design_rules::KINDS => {
+                self.open_project()?;
+            }
+            design_rules::INSPECT => {
+                self.design_rule_query()?;
+            }
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
@@ -10581,6 +10886,9 @@ impl Session {
             board::placement_report::PLACEMENT_REPORT => {
                 self.placement_report_query(params)?;
             }
+            board::statistics::STATISTICS => {
+                self.statistics_query(params)?;
+            }
             board::model_states::INSPECT_MODEL_STATES => {
                 self.inspect_model_states(params)?;
             }
@@ -10598,6 +10906,9 @@ impl Session {
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
+            }
+            CHECK_HEIGHTS => {
+                self.height_check(params)?;
             }
             board::route_quality::ROUTE_QUALITY => {
                 self.route_quality_query(params)?;
@@ -11492,12 +11803,35 @@ impl Session {
         self.prepare_with_reconcile(project, input, Project::reconcile_nets)
     }
 
+    /// Share full edit preparation while allowing callers that run `encode_documents`
+    /// themselves to avoid encoding the board document twice.
+    pub(crate) fn prepare_with_board_check(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        check_board_size: bool,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_board_check_and_reconcile(project, input, check_board_size, Project::reconcile_nets)
+    }
+
     /// Variant of [`Self::prepare_with`] that runs a caller-supplied net reconciliation step
     /// (for example carrying relocated label anchors across a sheet merge).
     fn prepare_with_reconcile(
         &self,
         project: Project,
         input: &board::relations::RelationInput,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_board_check_and_reconcile(project, input, true, reconcile)
+    }
+
+    /// Shared preparation with an optional board size check and a caller-supplied net
+    /// reconciliation step.
+    fn prepare_with_board_check_and_reconcile(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        check_board_size: bool,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<board::relations::Prepared, CommandError> {
         use board::relations::{self, RelationStage};
@@ -11515,18 +11849,26 @@ impl Session {
         } else {
             relations::Disclosure::default()
         };
+        let check_size = |project: &Project| {
+            if check_board_size {
+                Self::check_snapshot_size(self.project.as_deref(), project, outer)
+            } else {
+                board::zones::validate(project).map_err(CommandError::InvalidParams)?;
+                board::teardrop::validate(project).map_err(CommandError::InvalidParams)
+            }
+        };
         let certify = input.review || disclosure.affected;
         let native = !outer || (!had_relations && project.board.relations.is_none());
         if native && !certify {
             // Preserve the native pre-watermark guard order for ordinary never-opted-in edits.
-            phase_timing::timed("size_check", || Self::check_snapshot_size(self.project.as_deref(), &project, outer))?;
+            phase_timing::timed("size_check", || check_size(&project))?;
         }
         let project = phase_timing::timed("watermark", || self.retain_allocation_watermark(Arc::new(project)));
         let digest = if certify {
             Some(phase_timing::timed("certify", || relations::certify(project.clone()))?)
         } else {
             if !native {
-                phase_timing::timed("size_check", || Self::check_snapshot_size(self.project.as_deref(), &project, outer))?;
+                phase_timing::timed("size_check", || check_size(&project))?;
             }
             None
         };
