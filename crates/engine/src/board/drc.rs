@@ -988,6 +988,7 @@ impl BoardView<'_> {
                 ),
                 at: zone.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 }),
                 items: vec![zone.id.to_string()],
+                clearance: None,
                 nets: Vec::new(),
             });
         }
@@ -2132,7 +2133,7 @@ mod mask;
 mod mask_bridge;
 mod parallel;
 pub(crate) mod placement;
-mod silkscreen;
+pub(super) mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
     let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };

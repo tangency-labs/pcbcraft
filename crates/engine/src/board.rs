@@ -26,6 +26,7 @@ pub mod definition;
 pub mod diff;
 pub mod drawing;
 pub mod drc;
+pub mod dxf;
 pub mod fabrication;
 pub mod fabrication_profile;
 pub mod fill;
