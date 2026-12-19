@@ -577,6 +577,9 @@ impl PcbApp {
                     self.views.bind(view);
                 }
             }
+            Dialog::ReplaceText(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::LabelPins(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -599,6 +602,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::ArtworkImport(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::CopyLayout(edit) => {
                 self.views.bind(edit.view);
             }
             Dialog::SchematicPdf(edit) => {
@@ -747,8 +753,8 @@ impl PcbApp {
         self.sync_library_focus();
     }
 
-    /// Close just the addressed native window and discard its unfinished arrangement form while
-    /// another survives. An open report moves to the surviving main window.
+    /// Close just the addressed native window and discard its unfinished arrangement form or its
+    /// board report while another survives. An open problem report moves to the surviving main window.
     /// The final window uses the shared unsaved-changes controller; neither
     /// dismissal nor promotion changes the project.
     #[cfg(not(target_arch = "wasm32"))]
@@ -760,7 +766,13 @@ impl PcbApp {
             self.begin_project_close(ctx);
             return;
         }
-        let close_dialog = self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
+        let report = match &self.dialog {
+            Dialog::Statistics(report) => Some(report.view),
+            Dialog::FabricationCheck(edit) => Some(edit.view),
+            _ => None,
+        };
+        let report = report.is_some_and(|view| self.views.owner(view) == Some(host));
+        let close_dialog = report || self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
         let next = if host == self.views.main { self.views.hosts.keys().copied().find(|id| *id != host) } else { Some(self.views.main) };
         if let Some(next) = next {
             self.bind_editor_host(next);

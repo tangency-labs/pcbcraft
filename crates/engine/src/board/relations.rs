@@ -18,7 +18,7 @@ mod wire;
 
 pub(crate) use follow::follow;
 pub(crate) use transaction::{
-    Base, Disclosure, Prepared, RelationInput, RelationStage, ReviewSlot, certify, choices, reason, verify_final_with_contacts,
+    Base, Choice, Disclosure, Prepared, RelationInput, RelationStage, ReviewSlot, certify, choices, reason, verify_final_with_contacts,
 };
 
 use crate::schematic::{MAX_CENTER_NM, PinNumber, Point};

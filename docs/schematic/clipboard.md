@@ -13,6 +13,13 @@ or **Ctrl+V** (**⌘** on macOS). These actions also appear in the canvas contex
 changing the system clipboard. In text fields, these keys retain ordinary text
 editing behavior.
 
+On the schematic and board canvases, an exact shortcut set in **Preferences →
+Shortcuts** takes priority over Copy, Cut or Paste when you also hold **Shift**
+or **Alt**. For example, **⌘+Shift+X** can draw a wire on a sheet while still
+placing a via on a board. On macOS, adding physical **Control** alone to
+**⌘+C**, **⌘+X** or **⌘+V** still invokes the system clipboard, so these
+combinations are reserved even if you press Command last while recording.
+
 Paste starts a cursor preview. **R** rotates a flat fragment about its anchor;
 hierarchical objects retain their model-supported orientation. A canvas click
 places it, and **Esc** or a right-click cancels it. Pan/zoom remain available. The

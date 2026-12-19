@@ -2,6 +2,7 @@
 use crate::{Tokens, catalog};
 use egui::{Sense, Ui, UiBuilder, vec2};
 use solidcraft_ui_kit as kit;
+use std::collections::BTreeSet;
 
 /// Message classes describe the report rather than granting permission to apply a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,10 +49,21 @@ pub struct Message {
     pub probe: bool,
     /// Optional corrective action, separate from navigation.
     pub action: Option<String>,
+    /// An optional selectable change. Related messages may share the same ID.
+    pub choice: Option<Choice>,
+}
+
+/// Presentation of a preview-local change choice, with no authority of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct Choice {
+    /// Identifies the checkbox state shared by related rows.
+    pub id: u32,
+    /// A reported blocker prevents selection of this group.
+    pub blocked: bool,
 }
 
 /// Which report groups are expanded. Collapsing a group is presentation only: it never changes
-/// which engine operations an update will accept, and a collapsed error still blocks Apply.
+/// which engine operations an update will accept, and blockers still exclude their affected choices.
 #[derive(Clone, Debug)]
 pub struct Groups {
     errors: bool,
@@ -86,12 +98,12 @@ pub struct ReportAction {
     pub probe: Option<usize>,
     /// Index of the corrective action activated in the unfiltered list.
     pub row: Option<usize>,
-    /// Request a clipboard copy of the full report, independently of filters.
+    /// Request a clipboard copy of the full report, including collapsed groups.
     pub copy: bool,
 }
 
 /// Keep the header, Close and primary action fixed while the bounded body scrolls. Lifecycle-only
-/// prompts use a shorter body; normal review has room for options, messages and filter controls.
+/// prompts use a shorter body; normal review has room for options, messages and group headings.
 pub fn form(ctx: &egui::Context, primary: &str, enabled: bool, report: bool, add: impl FnOnce(&mut Ui)) -> catalog::FormAction {
     review_form(ctx, "board_update", "Update PCB from Schematic", primary, enabled, report, add)
 }
@@ -171,6 +183,14 @@ pub fn options(ui: &mut Ui, place: &mut bool) {
     crate::automation::publish(ui, &response, "board_update:place_new");
 }
 
+/// Selection state belongs to the current review, not to the report's filter or navigation actions.
+pub struct Selection<'a> {
+    /// Choice IDs the user has deferred, including during the applied summary.
+    pub excluded: &'a mut BTreeSet<u32>,
+    /// Whether checkboxes can edit the current review selection.
+    pub editable: bool,
+}
+
 /// Narrative reports retain their wrapping body inside the shared list frame. The toolkit's
 /// report_list now owns table columns; this composition keeps the log's existing live targets.
 fn message_list<R>(ui: &mut Ui, key: &str, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -188,10 +208,17 @@ fn message_list<R>(ui: &mut Ui, key: &str, height: f32, add: impl FnOnce(&mut Ui
     })
 }
 
-/// Draw one scrollable log grouped by severity, each group collapsible with its count, then a
-/// status line and Copy report. `trailing_actions` reserves room for controls the caller draws
-/// after the report. Stale results remain readable and copyable without enabling row actions.
-pub fn report(ui: &mut Ui, messages: &[&Message], groups: &mut Groups, trailing_actions: bool, current: bool, scope: &str) -> ReportAction {
+/// Group the report without changing the original row indices or shared selection.
+/// Stale results remain readable and copyable without enabling row actions.
+pub fn report(
+    ui: &mut Ui,
+    messages: &[&Message],
+    groups: &mut Groups,
+    trailing_actions: bool,
+    current: bool,
+    mut selection: Option<Selection<'_>>,
+    scope: &str,
+) -> ReportAction {
     let t = Tokens::get();
     let mut action = ReportAction::default();
     let count = |kind: Kind| -> usize { messages.iter().filter(|m| m.kind == kind).count() };
@@ -224,7 +251,9 @@ pub fn report(ui: &mut Ui, messages: &[&Message], groups: &mut Groups, trailing_
                 continue;
             }
             for (index, message) in messages.iter().enumerate().filter(|(_, m)| m.kind == kind) {
-                ui.push_id(index, |ui| report_row(ui, message, index, current, scope, &mut action));
+                ui.push_id(index, |ui| {
+                    report_row(ui, message, index, current, scope, &mut action, selection.as_mut());
+                });
             }
         }
         ui.add_space(t.space_4);
@@ -241,7 +270,16 @@ pub fn report(ui: &mut Ui, messages: &[&Message], groups: &mut Groups, trailing_
                 let key = format!("{scope}:status");
                 if errors > 0 {
                     let noun = if errors == 1 { "error" } else { "errors" };
-                    kit::check_status_line(ui, &key, &format!("Resolve {errors} {noun} to continue."), kit::CheckStatus::Error);
+                    let status = if let Some(selection) = &selection
+                        && messages.iter().any(|m| m.choice.is_some_and(|c| !c.blocked))
+                    {
+                        let selected = messages.iter().filter_map(|m| m.choice).filter(|c| !c.blocked && !selection.excluded.contains(&c.id)).count();
+                        let verb = if selection.editable { "selected" } else { "applied" };
+                        format!("{errors} {noun} · {selected} {} {verb}", if selected == 1 { "change" } else { "changes" })
+                    } else {
+                        format!("Resolve {errors} {noun} to continue.")
+                    };
+                    kit::check_status_line(ui, &key, &status, kit::CheckStatus::Error);
                 } else if warnings > 0 {
                     let noun = if warnings == 1 { "warning" } else { "warnings" };
                     kit::check_status_line(ui, &key, &format!("{warnings} {noun} to review."), kit::CheckStatus::Warning);
@@ -291,7 +329,15 @@ fn group_heading(ui: &mut Ui, scope: &str, kind: Kind, count: usize, open: &mut 
 /// and an optional right-aligned corrective button. A navigable row highlights on hover and
 /// reveals its parts when clicked; its hit area stops short of the button so the two actions
 /// never overlap.
-fn report_row(ui: &mut Ui, message: &Message, index: usize, current: bool, scope: &str, action: &mut ReportAction) {
+fn report_row(
+    ui: &mut Ui,
+    message: &Message,
+    index: usize,
+    current: bool,
+    scope: &str,
+    action: &mut ReportAction,
+    selection: Option<&mut Selection<'_>>,
+) {
     let t = solidcraft_theme::Tokens::get();
     let background = ui.painter().add(egui::Shape::Noop);
     let top = ui.cursor().min;
@@ -313,7 +359,58 @@ fn report_row(ui: &mut Ui, message: &Message, index: usize, current: bool, scope
     // Rows sit one step in from their group heading: the glyph under the heading's caption,
     // the text a further step in.
     let indent = t.form_section_icon_size + t.form_gap_y;
-    let left = top.x + indent * 2.0;
+    let mut glyph_left = top.x + indent;
+    let mut hit_left = top.x;
+    if let (Some(choice), Some(selection)) = (message.choice, selection) {
+        if selection.editable && message.kind != Kind::Error {
+            let mut area = band;
+            area.min.x += indent;
+            if message.probe {
+                let button = egui::Rect::from_min_size(egui::pos2(band.right() - t.control_height, top.y), vec2(t.control_height, t.control_height));
+                let reveal = kit::quiet_icon_button_at(ui, button, "fit", "Reveal affected parts").on_hover_text("Reveal affected parts");
+                crate::automation::publish(ui, &reveal, format!("{scope}:row:{index}:probe"));
+                if reveal.clicked() {
+                    action.probe = Some(index);
+                }
+                area.max.x = button.left() - t.space_4;
+            }
+            let mut checked = !choice.blocked && !selection.excluded.contains(&choice.id);
+            ui.scope_builder(UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                let response = ui
+                    .add_enabled_ui(!choice.blocked, |ui| {
+                        crate::controls::named_checkbox(ui, &mut checked, &message.text, format!("{scope}:row:{index}:choice"))
+                    })
+                    .inner;
+                if response.changed() {
+                    if checked {
+                        selection.excluded.remove(&choice.id);
+                    } else {
+                        selection.excluded.insert(choice.id);
+                    }
+                }
+            });
+            return;
+        }
+        if selection.editable {
+            // A missing assignment already has an error row. Keep its disabled choice
+            // alongside the corrective action without listing the same part twice.
+            let box_rect = egui::Rect::from_min_size(egui::pos2(glyph_left, top.y), vec2(t.space_14, t.control_height));
+            ui.scope_builder(UiBuilder::new().max_rect(box_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.disable();
+                let response = kit::checkbox(ui, "", &mut false).accessible_name(format!("Blocked change for {}", message.text));
+                crate::automation::publish(ui, &response, format!("{scope}:row:{index}:choice"));
+            });
+            glyph_left = box_rect.right() + t.space_6;
+            hit_left = glyph_left;
+        } else if message.kind != Kind::Error && (choice.blocked || selection.excluded.contains(&choice.id)) {
+            let response = ui
+                .scope_builder(UiBuilder::new().max_rect(band).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| ui.weak("Skipped"))
+                .inner;
+            text_right = response.rect.left() - t.space_8;
+        }
+    }
+    let left = glyph_left + indent;
     let ink = if current { t.form_ink } else { t.form_dim };
     let mut job = egui::text::LayoutJob::simple(message.text.clone(), egui::TextStyle::Body.resolve(ui.style()), ink, (text_right - left).max(0.0));
     job.halign = egui::Align::LEFT;
@@ -322,8 +419,8 @@ fn report_row(ui: &mut Ui, message: &Message, index: usize, current: bool, scope
     let rect = egui::Rect::from_min_size(top, vec2(width, height));
     let text_top = top.y + (t.control_height.min(height) - galley.rows.first().map_or(galley.size().y, |row| row.height())) / 2.0;
     let first_line = text_top + galley.rows.first().map_or(0.0, |row| row.height()) / 2.0;
-    paint_glyph(ui, egui::pos2(top.x + indent + t.form_section_icon_size / 2.0, first_line), message.kind);
-    let hit = egui::Rect::from_min_max(rect.min, egui::pos2(text_right + t.space_4, rect.bottom()));
+    paint_glyph(ui, egui::pos2(glyph_left + t.form_section_icon_size / 2.0, first_line), message.kind);
+    let hit = egui::Rect::from_min_max(egui::pos2(hit_left, top.y), egui::pos2(text_right + t.space_4, rect.bottom()));
     let id = ui.scope_id().with(("report_row", index));
     if message.probe {
         let response = ui.add_enabled_ui(current, |ui| ui.interact(hit, id, Sense::click())).inner;
