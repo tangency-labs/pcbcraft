@@ -9,6 +9,8 @@ mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
+mod pick;
+#[cfg(not(target_arch = "wasm32"))]
 mod pours;
 #[cfg(not(target_arch = "wasm32"))]
 mod raytrace;

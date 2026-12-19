@@ -14,11 +14,18 @@ fn edit(session: &mut Session, id: &str, mut params: Value) {
     session.apply(id, &params).unwrap();
 }
 
-/// Bind an off-center box to the example package. Both placements use the same record.
+/// A new project with a board, populated as [`populate`] does.
 fn populated() -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    outline(&mut session, [[-30_000_000, -20_000_000], [70_000_000, -20_000_000], [70_000_000, 40_000_000], [-30_000_000, 40_000_000]]);
+    populate(&mut session);
+    session
+}
+
+/// Outline the open project's board and place two resistors that bind an off-center box to the
+/// example package; both placements use the same record. The second is moved to the back.
+pub(super) fn populate(session: &mut Session) {
+    outline(session, [[-30_000_000, -20_000_000], [70_000_000, -20_000_000], [70_000_000, 40_000_000], [-30_000_000, 40_000_000]]);
     let mut docs = sources::Documents::new();
     for path in ["library.json", "symbols/resistor.json", "footprints/resistor-0603.json", "categories/resistor.json", "parts/resistor.json"] {
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/native-parts").join(path);
@@ -42,17 +49,127 @@ fn populated() -> Session {
     let digest = sources::part_digest(session.libraries().resolve_part(&reference).unwrap());
     for x in [0, 40_000_000] {
         edit(
-            &mut session,
+            session,
             "schematic.place_part",
             json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
         "definition_digest":digest,"package":"0603","x_nm":x,"y_nm":0}),
         );
         let component = session.project().unwrap().components().last().unwrap().id();
-        edit(&mut session, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":x,"y_nm":0}));
+        edit(session, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":x,"y_nm":0}));
     }
-    let footprint = last_footprint(&session);
-    edit(&mut session, "pcb.set_footprint_transform", json!({"footprint":footprint,"x_nm":40000000,"y_nm":20000000,"rotation":90,"side":"back"}));
-    session
+    let footprint = last_footprint(session);
+    edit(session, "pcb.set_footprint_transform", json!({"footprint":footprint,"x_nm":40000000,"y_nm":20000000,"rotation":90,"side":"back"}));
+}
+
+/// The placement numbers of the front part and of the part moved to the back.
+pub(super) fn placements(s: &Session) -> [u64; 2] {
+    let p = s.project().unwrap();
+    let numbers: Vec<u64> = p
+        .board_view(p.board_target().unwrap())
+        .unwrap()
+        .footprints()
+        .map(|footprint| {
+            let number = pick::footprint_number(&footprint.id).unwrap();
+            assert_eq!(pick::footprint_id(number), footprint.id);
+            number
+        })
+        .collect();
+    [numbers[0], numbers[1]]
+}
+
+/// The substrate's box in the scene frame.
+fn substrate(mesh: &Mesh) -> Bounds {
+    let center = mesh.stock.center();
+    Bounds { min: mesh.stock.min - center, max: mesh.stock.max - center }
+}
+
+fn near(a: Vec3, b: Vec3) -> bool {
+    (a.x - b.x).abs() < 1e-5 && (a.y - b.y).abs() < 1e-5 && (a.z - b.z).abs() < 1e-5
+}
+
+/// A body is picked from the side it is mounted on; the board hides it from the other side
+/// unless the substrate is hidden.
+#[test]
+fn bodies_pick_from_their_own_side_of_the_board() {
+    let s = populated();
+    let [front, back] = placements(&s);
+    let mesh = preview(&s, &mut None, true);
+    let bodies = mesh.bodies.as_deref();
+    let board = substrate(&mesh);
+    assert!((board.max.z - 0.8).abs() < 1e-5 && (board.min.z + 0.8).abs() < 1e-5, "{board:?}");
+    assert!(board.min.x < -49. && board.max.x > 49. && board.min.y < -29. && board.max.y > 29., "{board:?}");
+    let center = |footprint| bodies.unwrap().footprint_bounds(footprint).center();
+    let (f, b) = (center(front), center(back));
+    assert!(near(f, Vec3::new(-20., 10., 5.8)), "{f:?}");
+    assert!(near(b, Vec3::new(20., -10., -5.8)), "{b:?}");
+    let pick = |x: f64, y: f64, z: f64, substrate: Option<&Bounds>| {
+        let direction = if z > 0. { -Vec3::Z } else { Vec3::Z };
+        pick::pick(Vec3::new(x, y, z), direction, bodies, &[], substrate)
+    };
+    assert_eq!(pick(f.x, f.y, 100., Some(&board)), Some(front), "top part from above");
+    assert_eq!(pick(b.x, b.y, -100., Some(&board)), Some(back), "bottom part from below");
+    assert_eq!(pick(b.x, b.y, 100., Some(&board)), None, "the board hides the bottom part from above");
+    assert_eq!(pick(f.x, f.y, -100., Some(&board)), None, "and the top part from below");
+    assert_eq!(pick(b.x, b.y, 100., None), Some(back), "a hidden substrate hides nothing");
+    assert_eq!(pick(0., 25., 100., Some(&board)), None, "bare board");
+    assert_eq!(bodies.unwrap().footprints(), BTreeSet::from([front, back]));
+}
+
+/// Without bodies, a part is picked by its lands on the face it is mounted on.
+#[test]
+fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
+    let s = populated();
+    let [front, back] = placements(&s);
+    let mesh = preview(&s, &mut None, false);
+    let board = substrate(&mesh);
+    let project = s.snapshot().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let pads = pick::pad_faces(view, &mesh.stock, |_| true);
+    let center = mesh.stock.center();
+    for pad in &pads {
+        let face = if pad.footprint == back { board.min.z } else { board.max.z };
+        assert!(pad.corners.iter().all(|corner| (corner.z - face).abs() < 1e-9), "{pad:?}");
+    }
+    let land = |number: u64| {
+        let footprint = view.footprints().find(|footprint| pick::footprint_number(&footprint.id) == Some(number)).unwrap();
+        let pad = footprint.pads.iter().find(|pad| pad.copper.is_some() || pad.size_nm.0 > 0).unwrap();
+        (pad.center.x_nm as f64 * 1e-6 - center.x, -(pad.center.y_nm as f64) * 1e-6 - center.y)
+    };
+    let pick = |(x, y): (f64, f64), z: f64| {
+        let direction = if z > 0. { -Vec3::Z } else { Vec3::Z };
+        pick::pick(Vec3::new(x, y, z), direction, None, &pads, Some(&board))
+    };
+    assert_eq!(pick(land(front), 100.), Some(front));
+    assert_eq!(pick(land(front), -100.), None, "a surface land is on one face only");
+    assert_eq!(pick(land(back), -100.), Some(back));
+    assert_eq!(pick(land(back), 100.), None);
+    let boxes = pick::footprint_boxes(None, &pads, &BTreeSet::from([front]));
+    let (x, y) = land(front);
+    assert_eq!(boxes.len(), 1);
+    assert!(boxes[0].min.x <= x && x <= boxes[0].max.x && boxes[0].min.y <= y && y <= boxes[0].max.y, "{boxes:?}");
+    assert!(pick::pad_faces(view, &mesh.stock, |number| number == back).iter().all(|pad| pad.footprint == back));
+}
+
+/// The box a selection highlights and frames follows its part through a move and its undo.
+#[test]
+fn picked_parts_follow_a_move_and_its_undo() {
+    let mut s = populated();
+    let [front, _] = placements(&s);
+    let mut cache = None;
+    let before = preview(&s, &mut cache, true).bodies.unwrap().footprint_bounds(front);
+    edit(&mut s, "pcb.set_footprint_transform", json!({"footprint":pick::footprint_id(front),"x_nm":10000000,"y_nm":0,"rotation":0,"side":"front"}));
+    let moved = preview(&s, &mut cache, true);
+    let after = moved.bodies.as_deref().unwrap().footprint_bounds(front);
+    let step = Vec3::new(10., 0., 0.);
+    assert!(near(after.min, before.min + step) && near(after.max, before.max + step), "{before:?} {after:?}");
+    let board = substrate(&moved);
+    let (c, old) = (after.center(), before.center());
+    assert_eq!(pick::pick(Vec3::new(c.x, c.y, 100.), -Vec3::Z, moved.bodies.as_deref(), &[], Some(&board)), Some(front));
+    s.execute("edit.undo", &Value::Null).unwrap();
+    let undone = preview(&s, &mut cache, true);
+    let restored = undone.bodies.as_deref().unwrap().footprint_bounds(front);
+    assert!(near(restored.min, before.min) && near(restored.max, before.max), "{restored:?}");
+    assert_eq!(pick::pick(Vec3::new(old.x, old.y, 100.), -Vec3::Z, undone.bodies.as_deref(), &[], Some(&board)), Some(front));
 }
 
 fn last_footprint(s: &Session) -> String {
@@ -137,6 +254,16 @@ fn check_embedded_colors(id: &str) {
     let placements = project.placed_models().iter().map(|model| model.placements.len()).sum::<usize>();
     assert_eq!(placements, project.boards().next().unwrap().footprints().count(), "{id}");
     assert!(placements > 0);
+    // Each body knows the placement it belongs to, so the 3D view can select it.
+    let board = project.boards().next().unwrap();
+    for placement in project.placed_models().iter().flat_map(|model| &model.placements) {
+        let footprint = board.footprints().find(|footprint| footprint.id == pick::footprint_id(placement.footprint)).unwrap();
+        assert_eq!(
+            (footprint.position.x_nm, footprint.position.y_nm, footprint.bottom),
+            (placement.position.x_nm, placement.position.y_nm, placement.bottom),
+            "{id}"
+        );
+    }
     let request = Request {
         view: ViewId(0),
         target: project.board_target().unwrap(),

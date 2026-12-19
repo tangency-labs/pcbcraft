@@ -1038,14 +1038,94 @@ impl EditorViews {
         let Some((source, workspace)) = self.probe_source(id, session) else {
             return Default::default();
         };
-        match workspace {
-            Workspace::Schematic => session
-                .project()
-                .and_then(|p| p.board_view(self.view(id)?.board.target?))
-                .map_or_else(Default::default, |board| board.footprints_for_selection(&source.schematic.selection)),
-            Workspace::Board if self.view(id).is_some_and(|target| target.board.target == source.board.target) => source.board.probe_footprints(),
-            Workspace::Board => Default::default(),
+        footprints_on(source, workspace, self.view(id).and_then(|view| view.board.target), session)
+    }
+
+    /// Footprints 3D pane `id` highlights on the board it shows, by the rules a PCB Layout view of
+    /// that board paints with: a current report's counterparts on that board, otherwise the latest
+    /// PCB Layout selection on that board or the latest schematic selection projected onto it.
+    /// The pane holds no project input, so its board must instead still be in this opening.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn render_highlight(&self, id: ViewId, session: &Session) -> BTreeSet<String> {
+        let Some(target) = self.view(id).and_then(|view| view.render.as_ref()?.target()) else {
+            return BTreeSet::new();
+        };
+        if self.owner(id).is_none() || session.project().and_then(|project| project.board_view(target)).is_none() {
+            return BTreeSet::new();
         }
+        if let Some(probe) = self.report_probe.as_ref().filter(|probe| self.probe_is_current(probe, session)) {
+            return if probe.board == target { (*probe.footprints).clone() } else { BTreeSet::new() };
+        }
+        let Some((source_id, workspace)) = self.selection_source else {
+            return BTreeSet::new();
+        };
+        match self.view(source_id) {
+            Some(source) if source_id != id && self.owner(source_id).is_some() && source.input(session).is_some() => {
+                footprints_on(source, workspace, Some(target), session)
+            }
+            _ => BTreeSet::new(),
+        }
+    }
+
+    /// The PCB Layout view a 3D pane selects in: the latest selection source when it shows the
+    /// pane's board, otherwise a visible PCB Layout view of that board, otherwise a cached one.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_layout_view(&self, id: ViewId, session: &Session) -> Result<ViewId, String> {
+        let target = self.view(id).and_then(|view| view.render.as_ref()?.target()).ok_or("Choose a board for this 3D view first.")?;
+        let shows = |candidate: ViewId| {
+            self.owner(candidate).is_some()
+                && self.view(candidate).is_some_and(|view| {
+                    view.render.is_none() && view.workspace == Workspace::Board && view.board.target == Some(target) && view.input(session).is_some()
+                })
+        };
+        let source = self.selection_source.map(|(view, _)| view);
+        let visible = self.hosts.values().flat_map(|host| host.layout.visible_views());
+        let cached = std::iter::once(self.active.id()).chain(self.rest.keys().copied());
+        source
+            .into_iter()
+            .chain(visible)
+            .chain(cached)
+            .find(|&candidate| shows(candidate))
+            .ok_or_else(|| "Open PCB Layout for this board to select its parts from 3D.".to_owned())
+    }
+
+    /// Select footprints from 3D pane `id` in the PCB Layout view of its board, through the same
+    /// checks and selection change as `view.select_footprints` addressed to that view. This is view
+    /// state only: the project and its history are unchanged. Returns the view that selected.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn select_from_render(
+        &mut self,
+        id: ViewId,
+        wanted: BTreeSet<String>,
+        session: &Session,
+        policy: SelectionFollow,
+    ) -> Result<ViewId, String> {
+        let layout = self.render_layout_view(id, session)?;
+        self.check_footprint_selection(layout, &wanted, session)?;
+        let previous = self.active.id();
+        self.bind(layout);
+        self.active.cancel_gesture();
+        self.select_board(wanted, session, policy);
+        self.bind(previous);
+        Ok(layout)
+    }
+
+    /// Refuse footprints that view `id`'s board, Selection filters or locked-part setting leave
+    /// out, before any selection changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn check_footprint_selection(&self, id: ViewId, wanted: &BTreeSet<String>, session: &Session) -> Result<(), String> {
+        let state = self.view(id).ok_or("The addressed view closed")?;
+        let board = state.board.target.and_then(|target| session.project()?.board_view(target));
+        if wanted.iter().any(|id| board.and_then(|board| board.footprint_locked(id)).is_none()) {
+            return Err("Some of those footprints aren't on this view's board. Inspect the project for current IDs.".to_owned());
+        }
+        if !wanted.is_empty() && !state.filters.footprints {
+            return Err("Footprint selection is disabled in this view".into());
+        }
+        if !state.filters.include_locked && wanted.iter().any(|id| board.and_then(|board| board.footprint_locked(id)) == Some(true)) {
+            return Err("Locked footprint selection is disabled in this view".into());
+        }
+        Ok(())
     }
 
     /// Consume a reveal once, after the target host supplies geometry. Stale inputs, changed
@@ -2399,6 +2479,20 @@ impl PcbApp {
             }
         }
         pick.map(|pick| (source, pick))
+    }
+}
+
+/// The footprints on the board `target` that a selection in `source`, made in its `workspace`,
+/// corresponds to: a schematic selection's placed footprints on that board, or a board
+/// selection's footprints when it was made on that same board.
+fn footprints_on(source: &EditorView, workspace: Workspace, target: Option<BoardTarget>, session: &Session) -> BTreeSet<String> {
+    match workspace {
+        Workspace::Schematic => session
+            .project()
+            .and_then(|p| p.board_view(target?))
+            .map_or_else(Default::default, |board| board.footprints_for_selection(&source.schematic.selection)),
+        Workspace::Board if target == source.board.target => source.board.probe_footprints(),
+        Workspace::Board => Default::default(),
     }
 }
 

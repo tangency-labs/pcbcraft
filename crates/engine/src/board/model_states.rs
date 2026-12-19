@@ -148,6 +148,8 @@ pub struct PlacedModel {
 #[derive(Clone, Copy)]
 pub struct ModelPlacement {
     row: usize,
+    /// The board placement this occurrence belongs to, addressed as `footprint-{id}`.
+    pub footprint: u64,
     pub position: super::Point,
     pub rotation: u16,
     pub bottom: bool,
@@ -305,6 +307,7 @@ impl Project {
             let package = part.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
             let placement = ModelPlacement {
                 row: rows.len(),
+                footprint: footprint.id,
                 position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
                 rotation: footprint.rotation,
                 bottom: footprint.bottom,
