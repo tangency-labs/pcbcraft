@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 pcbcraft-app = { path = "crates/app" }
 pcbcraft-chrome = { path = "crates/chrome" }
+pcbcraft-easyeda = { path = "crates/easyeda" }
 pcbcraft-engine = { path = "crates/engine" }
 pcbcraft-kicad = { path = "crates/kicad" }
 pcbcraft-mcp = { path = "crates/mcp" }

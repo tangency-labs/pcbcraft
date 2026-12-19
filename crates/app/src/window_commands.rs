@@ -2067,7 +2067,7 @@ mod live {
         WindowCommand {
             id: "file.abandon",
             title: "Stop waiting",
-            summary: "Stop waiting for a running open or KiCad import, such as one stalled on a slow disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
+            summary: "Stop waiting for a running open, KiCad import or EasyEDA import, such as one stalled on a slow disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
             params: &[Param {
                 name: "operation",
                 summary: "The file.operation.id inspect_editor reported for the open or import; a different running job is left alone",
@@ -2078,7 +2078,19 @@ mod live {
         WindowCommand {
             id: crate::kicad_import_ui::CLOSE_REPORT,
             title: "Close import report",
-            summary: "Close the completed or failed KiCad import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no import report is open.",
+            summary: "Close the completed or failed KiCad import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no KiCad import report is open.",
+            params: &[],
+        },
+        WindowCommand {
+            id: "file.import_easyeda",
+            title: "Import EasyEDA Pro Board",
+            summary: "Import an EasyEDA Pro .epru row database or .epro2 archive board into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
+            params: &[Param { name: "path", summary: "Absolute path of an EasyEDA Pro .epru or .epro2 file", required: true, kind: Kind::Path }],
+        },
+        WindowCommand {
+            id: crate::easyeda_import_ui::CLOSE_REPORT,
+            title: "Close EasyEDA import report",
+            summary: "Close the completed or failed EasyEDA Pro import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no EasyEDA import report is open.",
             params: &[],
         },
     ];
@@ -3242,6 +3254,13 @@ mod live {
                     let board = params["board"].as_str().map(std::path::PathBuf::from);
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
                 }
+                ("file.import_easyeda", _, _) => {
+                    if self.files.dirty(&self.session) {
+                        return Err("Save the open project's changes before importing an EasyEDA file.".into());
+                    }
+                    let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
+                    self.begin_easyeda_import(crate::project_files::EasyedaInput::Paths { source: path }, ctx)?;
+                }
                 ("file.new_from_template", _, _) => {
                     // As with file.open, a live client saves first instead of answering the GUI's question.
                     if self.files.dirty(&self.session) {
@@ -3258,6 +3277,7 @@ mod live {
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 (crate::kicad_import_ui::CLOSE_REPORT, _, _) => self.close_kicad_import_report()?,
+                (crate::easyeda_import_ui::CLOSE_REPORT, _, _) => self.close_easyeda_import_report()?,
                 ("file.open_example", _, _) => {
                     // As with file.open, a live client saves first instead of answering the GUI's question.
                     if self.files.dirty(&self.session) {

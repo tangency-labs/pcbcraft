@@ -1,0 +1,300 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::{Session, schematic::GRID_NM};
+use serde_json::{Value, json};
+
+/// Apply a command with the current revision, as the command contract requires.
+fn apply(session: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(session.revision());
+    session.apply(command, &params).unwrap();
+}
+
+/// A one-sheet A4 project with two resistors, one wire between them and one label of each style.
+fn fixture() -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let id = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::sheets::page::SET_PAGE, json!({"sheet":id,"paper":"a4","orientation":"landscape","at":{"x_nm":0,"y_nm":0}}));
+    for x in [20, 40] {
+        apply(&mut session, crate::PLACE_SYMBOL, json!({"sheet":id,"definition":"resistor","x_nm":x*GRID_NM,"y_nm":20*GRID_NM}));
+    }
+    let view = session.project().unwrap();
+    let (a, b) = (view.symbols()[0].id(), view.symbols()[1].id());
+    apply(&mut session, crate::DRAW_WIRE, json!({"sheet":id,"from":{"symbol":a,"terminal":"2"},"to":{"symbol":b,"terminal":"1"},"bends":[]}));
+    for (name, style) in [("CLOCK_IN", "local"), ("POWER_OUT", "global")] {
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":id,"name":name,"style":style,"x_nm":10*GRID_NM,"y_nm":20*GRID_NM}));
+    }
+    session
+}
+
+/// Read the exported text back with the independent reader.
+fn read(exported: &Exported) -> pcbcraft_easyeda::Project {
+    pcbcraft_easyeda::read_epru(&exported.epru).unwrap()
+}
+
+fn count(doc: &pcbcraft_easyeda::Document, kind: &str) -> usize {
+    doc.rows.iter().filter(|row| row.kind == kind).count()
+}
+
+/// The reader accepts every row, and the documents, components, wires and labels match the sheet.
+#[test]
+fn exports_documents_components_wires_and_labels() {
+    let session = fixture();
+    let project = session.project().unwrap();
+    let exported = export_schematic(&project, "Demo").unwrap();
+    let doc = read(&exported);
+    let of = |kind: &str| doc.documents.iter().filter(|d| d.doc_type == kind).collect::<Vec<_>>();
+    assert_eq!(of("SCH").len(), 1);
+    let [page] = of("SCH_PAGE")[..] else { panic!("one page") };
+    assert_eq!(count(page, "WIRE"), 1);
+    assert_eq!(count(page, "LINE"), 1);
+    // Two resistors and two labels.
+    assert_eq!(count(page, "COMPONENT"), 4);
+    // Both resistors share one symbol document; the labels share the net-port symbol.
+    assert_eq!(of("SYMBOL").len(), 2);
+    assert_eq!(of("DEVICE").len(), 2);
+    let names: Vec<_> =
+        page.rows.iter().filter(|r| r.kind == "ATTR" && r.body["key"] == "Global Net Name").map(|r| r.body["value"].as_str().unwrap()).collect();
+    assert_eq!(names, ["CLOCK_IN", "POWER_OUT"]);
+    // Page coordinates run from the bottom-left corner: nothing lies below it or right of the page.
+    for row in page.rows.iter().filter(|r| r.kind == "COMPONENT") {
+        assert!(row.body["y"].as_f64().unwrap() <= 0.0 && row.body["x"].as_f64().unwrap() >= 0.0);
+    }
+    assert!(exported.report.notes().any(|(note, _)| note.contains("frame")));
+}
+
+/// Placing the same pose twice must not duplicate its symbol document, and a pin keeps its
+/// connection point: the wire ends sit on the exported pin positions.
+#[test]
+fn wire_ends_coincide_with_component_pins() {
+    let session = fixture();
+    let project = session.project().unwrap();
+    let doc = read(&export_schematic(&project, "Demo").unwrap());
+    let page = doc.documents.iter().find(|d| d.doc_type == "SCH_PAGE").unwrap();
+    let line = page.rows.iter().find(|r| r.kind == "LINE").unwrap();
+    let ends = [
+        (line.body["startX"].as_f64().unwrap(), line.body["startY"].as_f64().unwrap()),
+        (line.body["endX"].as_f64().unwrap(), line.body["endY"].as_f64().unwrap()),
+    ];
+    let symbol = doc
+        .documents
+        .iter()
+        .find(|d| d.doc_type == "SYMBOL" && d.rows.iter().any(|r| r.kind == "PIN" && r.body["length"].as_f64().unwrap() >= 0.0))
+        .unwrap();
+    let pins: Vec<(f64, f64)> =
+        symbol.rows.iter().filter(|r| r.kind == "PIN").map(|r| (r.body["x"].as_f64().unwrap(), r.body["y"].as_f64().unwrap())).collect();
+    let components: Vec<(f64, f64)> = page
+        .rows
+        .iter()
+        .filter(|r| r.kind == "COMPONENT" && r.body["partId"].as_str().unwrap().starts_with(|c: char| c != 'N'))
+        .map(|r| (r.body["x"].as_f64().unwrap(), r.body["y"].as_f64().unwrap()))
+        .collect();
+    let absolute: Vec<(f64, f64)> = components.iter().flat_map(|c| pins.iter().map(move |p| (c.0 + p.0, c.1 + p.1))).collect();
+    for end in ends {
+        assert!(
+            absolute.iter().any(|p| (p.0 - end.0).abs() < 0.01 && (p.1 - end.1).abs() < 0.01),
+            "wire end {end:?} is not on a pin in {absolute:?}"
+        );
+    }
+}
+
+/// The export is deterministic and the archive reads back through the importer's reader.
+#[test]
+fn export_is_deterministic_and_archives_round_trip() {
+    let session = fixture();
+    let project = session.project().unwrap();
+    let first = export_schematic(&project, "Demo").unwrap();
+    assert_eq!(first, export_schematic(&project, "Demo").unwrap());
+    let bytes = archive("Demo", &first.epru).unwrap();
+    let back = pcbcraft_easyeda::read_epro2(&bytes).unwrap();
+    assert_eq!(back.info.title, "Demo");
+    assert_eq!(back.documents.len(), read(&first).documents.len());
+}
+
+/// A sheet that holds a child sheet symbol is refused with its name and nothing is produced.
+#[test]
+fn hierarchy_is_refused() {
+    let mut session = fixture();
+    let main = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Child"}));
+    let child = session.project().unwrap().sheets().last().unwrap().target;
+    apply(&mut session, crate::hierarchy::PLACE_SHEET, json!({"sheet":main.id(),"child":child.id(),"x_nm":60*GRID_NM,"y_nm":20*GRID_NM}));
+    let project = session.project().unwrap();
+    let error = export_schematic(&project, "Demo").unwrap_err();
+    assert!(matches!(&error, ExportError::Refused(reasons) if reasons.iter().any(|r| r.contains("hierarchical"))), "{error}");
+}
+
+/// Pin rotation follows the observed convention: a pin whose body lies below its end turns 270.
+#[test]
+fn pin_rotation_matches_the_observed_convention() {
+    assert_eq!(pin_rotation(PinOrientation::Right, 0, false), 0);
+    assert_eq!(pin_rotation(PinOrientation::Left, 0, false), 180);
+    assert_eq!(pin_rotation(PinOrientation::Down, 0, false), 270);
+    assert_eq!(pin_rotation(PinOrientation::Up, 0, false), 90);
+    // A quarter turn counterclockwise takes "toward the body is right" to "up".
+    assert_eq!(pin_rotation(PinOrientation::Right, 1, false), 90);
+    assert_eq!(pin_rotation(PinOrientation::Right, 0, true), 180);
+}
+
+/// Names of every `Global Net Name` attribute on the first page.
+fn net_port_names(exported: &Exported) -> Vec<String> {
+    let doc = read(exported);
+    let page = doc.documents.iter().find(|d| d.doc_type == "SCH_PAGE").unwrap();
+    page.rows
+        .iter()
+        .filter(|r| r.kind == "ATTR" && r.body["key"] == "Global Net Name")
+        .map(|r| r.body["value"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A power symbol joins its net by name, so it gets a net port with the power net's name.
+#[test]
+fn power_symbols_export_a_named_net_port_at_their_terminal() {
+    let mut session = fixture();
+    let library = session.libraries().latest_symbol("power", "gnd").unwrap();
+    let params = json!({"library":"power","definition":"gnd","definition_revision":library.revision(),"definition_digest":crate::library::sources::symbol_digest(&library).unwrap(),
+        "value":"GND","x_nm":60*GRID_NM,"y_nm":20*GRID_NM});
+    apply(&mut session, crate::PLACE_SYMBOL, params);
+    let project = session.project().unwrap();
+    let exported = export_schematic(&project, "Demo").unwrap();
+    assert!(net_port_names(&exported).iter().any(|name| name == "GND"));
+    assert!(exported.report.notes().any(|(note, _)| note.contains("power symbols")));
+}
+
+/// A local label name reused on another sheet is refused, because net ports join across sheets.
+#[test]
+fn local_label_names_shared_between_sheets_are_refused() {
+    let mut session = fixture();
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let second = session.project().unwrap().sheets().last().unwrap().target;
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":second.id(),"name":"CLOCK_IN","style":"local","x_nm":0,"y_nm":0}));
+    let project = session.project().unwrap();
+    let error = export_schematic(&project, "Demo").unwrap_err();
+    assert!(matches!(&error, ExportError::Refused(reasons) if reasons.iter().any(|r| r.contains("local label `CLOCK_IN`"))), "{error}");
+    // The same name as a global label on both sheets is one project-wide net and exports.
+    let mut ok = fixture();
+    apply(&mut ok, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let second = ok.project().unwrap().sheets().last().unwrap().target;
+    apply(&mut ok, crate::net_labels::ADD, json!({"sheet":second.id(),"name":"POWER_OUT","style":"global","x_nm":0,"y_nm":0}));
+    assert!(export_schematic(&ok.project().unwrap(), "Demo").is_ok());
+}
+
+/// Rows stop growing once the size cap is reached instead of building the whole export first.
+#[test]
+fn rows_stop_at_the_size_cap() {
+    let mut rows = Rows { text: "x".repeat(MAX_EXPORT_BYTES), ticket: 0, full: false };
+    rows.row("ATTR", "a", json!({}));
+    assert!(rows.full);
+    let length = rows.text.len();
+    rows.row("ATTR", "b", json!({}));
+    rows.head("SYMBOL", "c");
+    assert_eq!(rows.text.len(), length);
+}
+
+/// A bus-style label has no electrical contact in the native schematic, so exporting it as an
+/// ordinary net port would add one: the export refuses it.
+#[test]
+fn refuses_bus_style_net_labels() {
+    let mut session = fixture();
+    let id = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":id,"name":"D[0..3]","style":"bus","x_nm":30*GRID_NM,"y_nm":30*GRID_NM}));
+    let project = session.project().unwrap();
+    let ExportError::Refused(reasons) = export_schematic(&project, "Demo").unwrap_err() else { panic!("refused") };
+    assert!(reasons.iter().any(|reason| reason.contains("bus labels")), "{reasons:?}");
+}
+
+/// Draw a wire between two anchors on a fresh project and return the session and the first wire's
+/// `to` endpoint, so a test can reuse it.
+fn two_free_wires(reuse_end: bool) -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let id = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::sheets::page::SET_PAGE, json!({"sheet":id,"paper":"a4","orientation":"landscape","at":{"x_nm":0,"y_nm":0}}));
+    let point = |x: i64, y: i64| json!({"x_nm":x * GRID_NM,"y_nm":y * GRID_NM});
+    let first = session
+        .execute(crate::DRAW_WIRE, &json!({"sheet":id,"from":point(10, 10),"to":point(20, 10),"bends":[],"expected_revision":session.revision()}))
+        .unwrap();
+    let start = if reuse_end { first["project"]["schematic"]["wires"][0]["to"].clone() } else { point(20, 10) };
+    session
+        .execute(crate::DRAW_WIRE, &json!({"sheet":id,"from":start,"to":point(20, 20),"bends":[],"expected_revision":session.revision()}))
+        .unwrap();
+    session
+}
+
+/// Two free endpoints that merely coincide are refused, since the file cannot tell them from a join.
+#[test]
+fn coincident_unjoined_wire_endpoints_are_refused() {
+    let session = two_free_wires(false);
+    let error = export_schematic(&session.project().unwrap(), "Demo").unwrap_err();
+    assert!(matches!(&error, ExportError::Refused(reasons) if reasons.iter().any(|r| r.contains("coincide"))), "{error}");
+}
+
+/// Branches that explicitly share an endpoint still export.
+#[test]
+fn explicitly_joined_wire_endpoints_export() {
+    let session = two_free_wires(true);
+    export_schematic(&session.project().unwrap(), "Demo").unwrap();
+}
+
+/// Two free endpoints 200 nm apart, which round to one exported position only after the page
+/// origin is subtracted, are refused although their absolute rounding differs.
+#[test]
+fn endpoints_that_coincide_after_the_page_origin_are_refused() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let id = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::sheets::page::SET_PAGE, json!({"sheet":id,"paper":"a4","orientation":"landscape","at":{"x_nm":0,"y_nm":0}}));
+    let oy = session.project().unwrap().page().unwrap().corners()[1].y_nm;
+    let y0 = (0..2540).find(|y| unit_steps(*y) != unit_steps(*y + 200) && unit_steps(*y - oy) == unit_steps(*y + 200 - oy)).unwrap();
+    let point = |x: i64, y: i64| json!({"x_nm":x * GRID_NM,"y_nm":y});
+    for (from, to) in [(point(10, y0), point(20, y0)), (point(20, y0 + 200), point(20, y0 + 20 * GRID_NM))] {
+        session.execute(crate::DRAW_WIRE, &json!({"sheet":id,"from":from,"to":to,"bends":[],"expected_revision":session.revision()})).unwrap();
+    }
+    let error = export_schematic(&session.project().unwrap(), "Demo").unwrap_err();
+    assert!(matches!(&error, ExportError::Refused(reasons) if reasons.iter().any(|r| r.contains("coincide"))), "{error}");
+}
+
+/// Place two resistors so that pin 2 of the first lies on pin 1 of the second.
+fn touching_resistors(wire_them: bool) -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let id = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::sheets::page::SET_PAGE, json!({"sheet":id,"paper":"a4","orientation":"landscape","at":{"x_nm":0,"y_nm":0}}));
+    apply(&mut session, crate::PLACE_SYMBOL, json!({"sheet":id,"definition":"resistor","x_nm":20*GRID_NM,"y_nm":20*GRID_NM}));
+    let shift = {
+        let view = session.project().unwrap();
+        let a = &view.symbols()[0];
+        let (p, q) = (a.pins()[0], a.pins()[1]);
+        (q.x_nm - p.x_nm, q.y_nm - p.y_nm)
+    };
+    apply(&mut session, crate::PLACE_SYMBOL, json!({"sheet":id,"definition":"resistor","x_nm":20*GRID_NM+shift.0,"y_nm":20*GRID_NM+shift.1}));
+    if wire_them {
+        let at = session.project().unwrap().symbols()[0].pins()[1];
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":id,"name":"JOIN","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
+    session
+}
+
+/// Ordinary pins at one exported position without a native connection would read back as joined.
+#[test]
+fn coincident_unconnected_pins_are_refused() {
+    let session = touching_resistors(false);
+    let error = export_schematic(&session.project().unwrap(), "Demo").unwrap_err();
+    assert!(matches!(&error, ExportError::Refused(reasons) if reasons.iter().any(|r| r.contains("pin 2") && r.contains("coincide"))), "{error}");
+}
+
+/// Coincident pins that one net label already joins stay exportable.
+#[test]
+fn coincident_pins_on_one_net_export() {
+    let session = touching_resistors(true);
+    export_schematic(&session.project().unwrap(), "Demo").unwrap();
+}
+
+/// Passive pins are written as `Undefined`, which the export reports.
+#[test]
+fn lossy_pin_types_are_reported() {
+    let note = |exported: &Exported| exported.report.notes().any(|(note, _)| note.contains("pin electrical types"));
+    let session = fixture();
+    assert!(note(&export_schematic(&session.project().unwrap(), "Demo").unwrap()), "passive pins write as Undefined");
+}

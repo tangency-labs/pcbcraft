@@ -1,0 +1,15 @@
+[package]
+name = "pcbcraft-easyeda"
+description = "Bounded, read-only reader for EasyEDA Pro project (.epru / .epro2) board data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+zip = { version = "=9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }

@@ -103,6 +103,9 @@ impl Blocker {
             Self::Dialog(DialogReport { kind: "kicad_import", dismiss: None, abandon: Some(operation), window, .. }) => format!(
                 "A KiCad import is loading in window {window}; stop waiting for it with `file.abandon` and `operation` {operation}, or let it finish, before running `{command}`"
             ),
+            Self::Dialog(DialogReport { kind: "easyeda_import", dismiss: None, abandon: Some(operation), window, .. }) => format!(
+                "An EasyEDA import is loading in window {window}; stop waiting for it with `file.abandon` and `operation` {operation}, or let it finish, before running `{command}`"
+            ),
             Self::Dialog(report @ DialogReport { dismiss: None, abandon: Some(operation), .. }) => format!(
                 "The {} dialog in window {} is waiting for a file operation; stop waiting for it with `file.abandon` and `operation` {operation}, or let it finish, before running `{command}`",
                 report.name(),
@@ -169,6 +172,15 @@ fn describe(dialog: &Dialog) -> Option<Description> {
                 Status::Loading => ("kicad_import", Some("Import"), None),
                 Status::Failed(_) => ("kicad_import", Some("KiCad Import Failed"), fixed("file:import:kicad:close")),
                 _ => ("kicad_import", Some("KiCad Import Report"), fixed("file:import:kicad:close")),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::EasyEDAImport(status) => {
+            use crate::easyeda_import_ui::Status;
+            match status {
+                Status::Loading => ("easyeda_import", Some("Import"), None),
+                Status::Failed(_) => ("easyeda_import", Some("EasyEDA Import Failed"), fixed("file:import:easyeda:close")),
+                _ => ("easyeda_import", Some("EasyEDA Import Report"), fixed("file:import:easyeda:close")),
             }
         }
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
@@ -321,15 +333,25 @@ impl PcbApp {
             dismiss = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let abandon = (copying || matches!(self.dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading)))
-            .then(|| self.files.abandonable_operation())
-            .flatten();
+        let abandon = (copying
+            || matches!(
+                self.dialog,
+                Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) | Dialog::EasyEDAImport(crate::easyeda_import_ui::Status::Loading)
+            ))
+        .then(|| self.files.abandonable_operation())
+        .flatten();
         #[cfg(target_arch = "wasm32")]
         let abandon = None;
         #[cfg(not(target_arch = "wasm32"))]
-        let close_command =
-            matches!(self.dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_) | crate::kicad_import_ui::Status::Failed(_)))
-                .then_some(crate::kicad_import_ui::CLOSE_REPORT);
+        let close_command = match self.dialog {
+            Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_) | crate::kicad_import_ui::Status::Failed(_)) => {
+                Some(crate::kicad_import_ui::CLOSE_REPORT)
+            }
+            Dialog::EasyEDAImport(crate::easyeda_import_ui::Status::Imported(_) | crate::easyeda_import_ui::Status::Failed(_)) => {
+                Some(crate::easyeda_import_ui::CLOSE_REPORT)
+            }
+            _ => None,
+        };
         #[cfg(target_arch = "wasm32")]
         let close_command = None;
         Some(DialogReport { kind, title, window: self.dialog_host().0, dismiss, abandon, close_command })
@@ -401,11 +423,16 @@ mod tests {
             | Dialog::NewLibrary(_)
             | Dialog::Report(_) => Checked::Constructed,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) => Checked::FileJob,
-            #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(_) | Dialog::Recovery | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => {
-                Checked::Constructed
+            Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) | Dialog::EasyEDAImport(crate::easyeda_import_ui::Status::Loading) => {
+                Checked::FileJob
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::KiCadImport(_)
+            | Dialog::EasyEDAImport(_)
+            | Dialog::Recovery
+            | Dialog::ArchiveFolder { .. }
+            | Dialog::LocalMcp { .. }
+            | Dialog::Updates => Checked::Constructed,
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)

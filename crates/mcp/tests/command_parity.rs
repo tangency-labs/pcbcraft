@@ -885,6 +885,7 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_fabrication_drawing", Payload("file"), json!({})),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
+            ("pcb.export_easyeda_pro", Payload("easyeda_pro"), json!({})),
             (
                 "pcb.check_capability",
                 Payload("capability_check"),
@@ -1355,7 +1356,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
     (
         "headless-only commands: omitted from live discovery and refused by live editors",
-        &["library.check", "project.import_kicad_schematic", "schematic.capture_block", "schematic.insert_block"],
+        &["library.check", "project.import_kicad_schematic", "project.import_easyeda_board", "schematic.capture_block", "schematic.insert_block"],
     ),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (

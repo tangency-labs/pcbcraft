@@ -17,6 +17,8 @@ pub mod command_api;
 pub mod command_rank;
 pub mod command_search;
 pub mod design_rules;
+pub mod easyeda_export;
+pub mod easyeda_import;
 pub mod edits;
 pub mod erc;
 pub mod error_codes;
@@ -242,6 +244,8 @@ enum ParamKind {
     BomSeverities,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
+    /// An EasyEDA board row database's text, bounded so every transport can carry it.
+    EasyedaBoardText,
     ClipboardUnits,
     BoardSelection,
     SchematicPasteTargets,
@@ -734,6 +738,8 @@ impl ParamKind {
             Self::BomSeverities => board::assembly::bom::check::severity_schema(),
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
+            Self::EasyedaBoardText => json!({"type":"string","maxLength":easyeda_import::MAX_TEXT_BYTES,
+                "description":"A .epru clipboard/file text, at most 8 MiB when encoded as UTF-8."}),
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
             Self::BoardSelection => json!({"type":"object","properties":{
                 "footprints":{"type":"array","maxItems":4096,"uniqueItems":true,"items":ParamKind::FootprintId.schema()},
@@ -1332,6 +1338,8 @@ impl ParamKind {
             Self::BomSeverities => Err("must map BOM check rules to error, warning or off"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::EasyedaBoardText if value.as_str().is_some_and(|s| s.len() <= easyeda_import::MAX_TEXT_BYTES) => Ok(()),
+            Self::EasyedaBoardText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::ClipboardUnits => Err("must be mm or mil"),
             Self::BoardSelection if board::clipboard::BoardSelection::parse(value).is_some() => Ok(()),
             Self::SchematicPasteTargets
@@ -3425,6 +3433,15 @@ const CATALOG: &[Command] = &[
         params: &[
             NEW_NAME,
             Param { name: "text", kind: ParamKind::KicadSchematicText, required: true, summary: "The schematic file's UTF-8 text, at most 8 MiB" },
+        ],
+    },
+    Command {
+        id: easyeda_import::IMPORT,
+        title: "Import EasyEDA Pro Board",
+        summary: "Replace the open project with a new board project converted from an EasyEDA Pro PCB row database (.epru text), or, when the text has schematic pages and no PCB, a schematic project with one sheet per page. Supported pads, tracks, vias, outline, silkscreen and process artwork, or symbols, wires and power symbols, become native objects; unsupported data is refused with addressed reasons or reported. Undoable. Headless sessions only.",
+        params: &[
+            NEW_NAME,
+            Param { name: "text", kind: ParamKind::EasyedaBoardText, required: true, summary: "The .epru row database UTF-8 text, at most 8 MiB" },
         ],
     },
     Command {
@@ -7051,6 +7068,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[BOARD],
     },
     Command {
+        id: board::easyeda_export::EXPORT_EASYEDA_PRO,
+        title: "Export EasyEDA Pro board",
+        summary: "Generate an EasyEDA Pro .epru row database of the board: outline, copper layers, top-side placed footprints with their pads and pad nets, tracks and vias. Content the file leaves out, such as artwork, zones and stackup thicknesses, is listed in findings; footprints or pads it cannot express exactly refuse the export. Edits nothing; execute returns the file's name and text.",
+        params: &[BOARD],
+    },
+    Command {
         id: board::fabrication::ipc2581::EXPORT_IPC2581,
         title: "Export IPC-2581",
         summary: "Generate the board as one IPC-2581 revision C XML file: layers, stackup, copper, mask, paste, legend, holes, nets, placements and the bill of materials of Base or one assembly variant. Refused when the Gerber files or the BOM would be. Renamed objects and content the file leaves out are listed in findings. Edits nothing; execute returns the file's name and text.",
@@ -7695,7 +7718,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
 /// Hosts protect unsaved work and ask for approval before such commands. The KiCad import is
 /// also [`headless_only`], so open editors refuse it before reaching those checks.
 pub fn replaces_project(id: &str) -> bool {
-    matches!(id, "project.new" | kicad_import::IMPORT)
+    matches!(id, "project.new" | kicad_import::IMPORT | easyeda_import::IMPORT)
 }
 
 /// Whether the synchronous command must stay out of live editor automation. Live hosts leave
@@ -7708,6 +7731,7 @@ pub fn headless_only(id: &str) -> bool {
     matches!(
         id,
         kicad_import::IMPORT
+            | easyeda_import::IMPORT
             | library::check::CHECK
             | library::sources::PREPARE_MODEL_IMPORT
             | clipboard::blocks::CAPTURE
@@ -8336,7 +8360,8 @@ impl Project {
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 enum HistoryEntry {
-    Project(Option<Arc<Project>>),
+    /// The snapshot being left and whether a whole-project replacement was in effect for it.
+    Project(Option<Arc<Project>>, bool),
     Local(Arc<dyn std::any::Any + Send + Sync>),
 }
 
@@ -8344,7 +8369,7 @@ impl HistoryEntry {
     /// Save metadata adoption touches authored snapshots only.
     fn project_mut(&mut self) -> Option<&mut Option<Arc<Project>>> {
         match self {
-            Self::Project(project) => Some(project),
+            Self::Project(project, _) => Some(project),
             Self::Local(_) => None,
         }
     }
@@ -8355,7 +8380,7 @@ impl HistoryEntry {
     /// Access authored snapshots in tests that exercise only the document history.
     fn project(&self) -> Option<&Arc<Project>> {
         match self {
-            Self::Project(project) => project.as_ref(),
+            Self::Project(project, _) => project.as_ref(),
             Self::Local(_) => None,
         }
     }
@@ -8363,8 +8388,8 @@ impl HistoryEntry {
     /// Refused commands must preserve the exact allocations and the kind of every history entry.
     fn same_entry(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Project(Some(a)), Self::Project(Some(b))) => Arc::ptr_eq(a, b),
-            (Self::Project(None), Self::Project(None)) => true,
+            (Self::Project(Some(a), a_replaced), Self::Project(Some(b), b_replaced)) => Arc::ptr_eq(a, b) && a_replaced == b_replaced,
+            (Self::Project(None, a_replaced), Self::Project(None, b_replaced)) => a_replaced == b_replaced,
             (Self::Local(a), Self::Local(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -8412,6 +8437,10 @@ pub struct Session {
     /// Revision at the latest file adoption. View bindings use it to distinguish reopening the
     /// same persistent project from an edit or undo within the current history.
     history_root_revision: u64,
+    /// Whether a command that replaces the whole project succeeded since the last file open.
+    /// Never persisted; hosts use it to retire a saved location even when a deterministic
+    /// replacement keeps the opened project's ID.
+    project_replaced: bool,
     /// One runtime-only review capability; never serialized or counted as an authored edit.
     update_plan: Option<board::relations::ReviewSlot>,
     relation_stage: board::relations::RelationStage,
@@ -8464,6 +8493,7 @@ impl Default for Session {
             local_history_step: None,
             revision: 0,
             history_root_revision: 0,
+            project_replaced: false,
             update_plan: None,
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
@@ -8537,6 +8567,7 @@ impl Session {
         self.erc = None;
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
+        self.project_replaced = false;
         self.project = Some(project);
         self.undo.clear();
         self.redo.clear();
@@ -8564,6 +8595,7 @@ impl Session {
         }
         self.revision += 1;
         self.history_root_revision = self.revision;
+        self.project_replaced = false;
         self.undo.clear();
         self.redo.clear();
         self.local_history_step = None;
@@ -8669,11 +8701,23 @@ impl Session {
         self.history_root_revision
     }
 
+    /// Whether a whole-project replacement is in effect at the current snapshot.
+    ///
+    /// `project.new` and the import commands mark the snapshot they publish even when a
+    /// deterministic import regenerates the same project ID as the opened project. Hosts that
+    /// bind a save location to an opened file use this to distinguish a replacement from an edit
+    /// and require Save As instead. Undo and Redo restore the flag recorded with each snapshot:
+    /// undoing a replacement back to an edit of the opened project reports false again so the host
+    /// can recheck that project's ID and disk baseline, while redoing it reports true.
+    pub fn project_was_replaced(&self) -> bool {
+        self.project_replaced
+    }
+
     /// Whether the next Undo restores an authored snapshot rather than a host-local edit.
     /// Local edits do not change the revision, so a host offering Undo for one authored edit
     /// checks both this and the revision.
     pub fn next_undo_is_authored(&self) -> bool {
-        matches!(self.undo.last(), Some(HistoryEntry::Project(_)))
+        matches!(self.undo.last(), Some(HistoryEntry::Project(..)))
     }
 
     /// Whether the command can run now, for greying out a menu item. Setup initialization
@@ -8716,7 +8760,7 @@ impl Session {
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
-            kicad_import::IMPORT => true,
+            kicad_import::IMPORT | easyeda_import::IMPORT => true,
             sheets::CREATE_SHEET => self.project.as_ref().is_some_and(|p| p.sheets.len() < sheets::MAX_SHEETS),
             sheets::DELETE_SHEET => self.project.as_ref().is_some_and(|p| p.sheets.len() > 1),
             net_labels::ADD
@@ -8928,6 +8972,7 @@ impl Session {
             | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::easyeda_export::EXPORT_EASYEDA_PRO
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | ADD_TRACKS
@@ -9352,6 +9397,11 @@ impl Session {
             self.report_committed(id, params);
             return Ok(json!({"revision": self.revision, "report": report.to_json()}));
         }
+        if id == easyeda_import::IMPORT {
+            let report = self.import_easyeda(params)?;
+            self.report_committed(id, params);
+            return Ok(json!({"revision": self.revision, "report": report.to_json()}));
+        }
         if id == COMPLETE_PACKAGES {
             return self.complete_packages(params);
         }
@@ -9423,6 +9473,10 @@ impl Session {
         if id == board::specctra::EXPORT_SPECCTRA_DSN {
             self.validate_project_command(id, params)?;
             return self.specctra_dsn_report(params);
+        }
+        if id == board::easyeda_export::EXPORT_EASYEDA_PRO {
+            self.validate_project_command(id, params)?;
+            return self.easyeda_pro_report(params);
         }
         if id == board::fabrication::ipc2581::EXPORT_IPC2581 {
             self.validate_project_command(id, params)?;
@@ -10159,18 +10213,32 @@ impl Session {
         let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
         let imported = kicad_import::import(text, &name)?;
         self.change(Project::clone(&imported.project))?;
+        self.project_replaced = true;
+        self.erc = None;
+        Ok(imported.report)
+    }
+
+    /// Replace the open project with one imported from the EasyEDA board row database text in
+    /// `params`, as one undoable change. A refused or unreadable file leaves the session unchanged.
+    fn import_easyeda(&mut self, params: &Value) -> Result<easyeda_import::Report, CommandError> {
+        self.validate_project_command(easyeda_import::IMPORT, params)?;
+        let name = if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() };
+        let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
+        let imported = easyeda_import::import_standalone(&name, text)?;
+        self.change_replacing(Project::clone(&imported.project))?;
+        self.project_replaced = true;
         self.erc = None;
         Ok(imported.report)
     }
 
     /// Tell the edit observer that `command` with `params` produced the current project. Large
-    /// payloads (KiCad, artwork and `.pcblock` imports) are reported as their SHA-256
+    /// payloads (KiCad, EasyEDA, artwork and `.pcblock` imports) are reported as their SHA-256
     /// and length: the resulting project already carries everything a journal needs, and the file
     /// itself stays out of recovery records.
     pub(crate) fn report_committed(&self, command: &str, params: &Value) {
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
             let mut params = params.clone();
-            if matches!(command, kicad_import::IMPORT | board::artwork_import::IMPORT_ARTWORK | clipboard::blocks::INSERT)
+            if matches!(command, kicad_import::IMPORT | easyeda_import::IMPORT | board::artwork_import::IMPORT_ARTWORK | clipboard::blocks::INSERT)
                 && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
             {
                 params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
@@ -10271,6 +10339,7 @@ impl Session {
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                     | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
+                    | board::easyeda_export::EXPORT_EASYEDA_PRO
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
                     | PREVIEW_REFERENCE_RENUMBER
@@ -10396,6 +10465,7 @@ impl Session {
                 | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::specctra::EXPORT_SPECCTRA_DSN
+                | board::easyeda_export::EXPORT_EASYEDA_PRO
                 | board::fabrication::ipc2581::EXPORT_IPC2581
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | ADD_TRACKS
@@ -10611,6 +10681,7 @@ impl Session {
         phase_timing::timed("validate", || self.validate_project_command(id, params))?;
         match id {
             kicad_import::IMPORT => self.import_kicad(params).map(|_| ())?,
+            easyeda_import::IMPORT => self.import_easyeda(params).map(|_| ())?,
             "project.new" => {
                 self.change(Project {
                     name: if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() },
@@ -11078,6 +11149,9 @@ impl Session {
             board::specctra::EXPORT_SPECCTRA_DSN => {
                 self.specctra_dsn_report(params)?;
             }
+            board::easyeda_export::EXPORT_EASYEDA_PRO => {
+                self.easyeda_pro_report(params)?;
+            }
             board::fabrication::ipc2581::EXPORT_IPC2581 => {
                 self.ipc2581_report(params)?;
             }
@@ -11140,6 +11214,9 @@ impl Session {
             "edit.undo" => self.step(false),
             "edit.redo" => self.step(true),
             _ => return Err(CommandError::Unknown(id.to_owned())),
+        }
+        if replaces_project(id) {
+            self.project_replaced = true;
         }
         Ok(self.revision)
     }
@@ -11955,7 +12032,7 @@ impl Session {
         input: &board::relations::RelationInput,
         check_board_size: bool,
     ) -> Result<board::relations::Prepared, CommandError> {
-        self.prepare_with_board_check_and_reconcile(project, input, check_board_size, Project::reconcile_nets)
+        self.prepare_with_source(self.project.as_ref(), project, input, check_board_size, Project::reconcile_nets)
     }
 
     /// Variant of [`Self::prepare_with`] that runs a caller-supplied net reconciliation step
@@ -11966,13 +12043,16 @@ impl Session {
         input: &board::relations::RelationInput,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<board::relations::Prepared, CommandError> {
-        self.prepare_with_board_check_and_reconcile(project, input, true, reconcile)
+        self.prepare_with_source(self.project.as_ref(), project, input, true, reconcile)
     }
 
-    /// Shared preparation with an optional board size check and a caller-supplied net
-    /// reconciliation step.
-    fn prepare_with_board_check_and_reconcile(
+    /// Prepare `project` against an explicit predecessor `source`, with an optional board size
+    /// check. A whole-project replacement passes `None` so the replaced project's lock guards
+    /// and relations do not constrain the fresh candidate; size checks still compare with the
+    /// open project.
+    fn prepare_with_source(
         &self,
+        source: Option<&Arc<Project>>,
         project: Project,
         input: &board::relations::RelationInput,
         check_board_size: bool,
@@ -11981,11 +12061,10 @@ impl Session {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
-        let (mut project, highest) = phase_timing::timed("core", || {
-            Self::prepare_core_from_snapshot(self.project.as_ref(), self.defer_net_reconciliation, project, reconcile)
-        })?;
+        let (mut project, highest) =
+            phase_timing::timed("core", || Self::prepare_core_from_snapshot(source, self.defer_net_reconciliation, project, reconcile))?;
         self.embed_new_model_pins(&mut project);
-        let previous = self.project.as_deref().filter(|p| p.same_document(&project));
+        let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if outer {
@@ -12140,6 +12219,20 @@ impl Session {
         Ok(())
     }
 
+    /// Publish `project` as a replacement of the open project, prepared without the open project
+    /// as its editing predecessor. Re-importing identical source regenerates the same project
+    /// and record IDs, which `change` would reject against locked items of the replaced
+    /// project. The open snapshot stays in history for Undo, and a failure changes nothing.
+    fn change_replacing(&mut self, project: Project) -> Result<(), CommandError> {
+        if self.relation_capture.is_some() {
+            return self.change(project);
+        }
+        let prepared = self.prepare_with_source(None, project, &board::relations::RelationInput::default(), true, Project::reconcile_nets)?;
+        prepared.disclosure.require_no_decisions()?;
+        self.publish(prepared);
+        Ok(())
+    }
+
     /// Publish an already validated candidate. Metadata-only handlers use the same history
     /// boundary after verifying their own payload; only topology edits prepare connectivity.
     fn publish_prepared_change(&mut self, project: Project, highest: u64) {
@@ -12196,12 +12289,14 @@ impl Session {
         let setup_preview = self.setup_preview.take();
         let redo = std::mem::take(&mut self.redo);
         let revision = self.revision;
+        let previous_replaced = self.project_replaced;
         let previous = self.project.replace(project);
-        self.undo.push(HistoryEntry::Project(previous));
+        self.undo.push(HistoryEntry::Project(previous, previous_replaced));
         self.revision = (revision + 1).max(highest);
         if let Err(error) = check(self) {
-            if let Some(HistoryEntry::Project(previous)) = self.undo.pop() {
+            if let Some(HistoryEntry::Project(previous, replaced)) = self.undo.pop() {
                 self.project = previous;
+                self.project_replaced = replaced;
             }
             self.revision = revision;
             self.redo = redo;
@@ -12211,7 +12306,7 @@ impl Session {
         }
         let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let previous = match self.undo.last() {
-            Some(HistoryEntry::Project(previous)) => previous.as_deref(),
+            Some(HistoryEntry::Project(previous, _)) => previous.as_deref(),
             _ => None,
         };
         let notices = part_instances::model_storage::notices(previous, self.project.as_deref(), &refused);
@@ -12254,17 +12349,19 @@ impl Session {
                 self.local_history_step = Some(edits::LocalHistoryStep { edit: edit.clone(), forward });
                 to.push(HistoryEntry::Local(edit));
             }
-            Some(HistoryEntry::Project(state)) => {
+            Some(HistoryEntry::Project(state, replaced)) => {
                 self.update_plan = None;
                 self.setup_preview = None;
+                let prior_replaced = self.project_replaced;
                 let prior = std::mem::replace(&mut self.project, state);
+                self.project_replaced = replaced;
                 if let (Some(project), Some(previous)) = (&self.project, &prior)
                     && previous.same_document(project)
                 {
                     let project = Project::with_allocation_watermark(project.clone(), previous.numeric_id_high_water);
                     self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
                 }
-                to.push(HistoryEntry::Project(prior));
+                to.push(HistoryEntry::Project(prior, prior_replaced));
                 self.revision += 1;
             }
             None => {}

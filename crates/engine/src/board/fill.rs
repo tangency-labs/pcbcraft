@@ -792,6 +792,64 @@ pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
     compute_cancellable(view, None, &mut |_| {})
 }
 
+/// Whether an authored copper zone joins two routed copper islands that are otherwise physically
+/// separate, so omitting zones would change connectivity.
+///
+/// Uses an already completed fill for this snapshot when one is current; otherwise computes the
+/// fill without claiming the cache. Returns `Ok(false)` when the board has no zones. Returns an
+/// error when the fill or its contacts cannot be resolved, so an unavailable fill is never
+/// mistaken for a pour without connectivity effects.
+pub(in crate::board) fn zones_change_connectivity(view: BoardView<'_>) -> Result<bool, String> {
+    if view.zones().is_empty() {
+        return Ok(false);
+    }
+    let fill = match view.filled_zones() {
+        Some(Ok(fill)) if fill.board == view.target => fill,
+        Some(Err(message)) => return Err(message),
+        _ => compute(view)?,
+    };
+    if let Some(problem) = fill.problems.iter().find(|problem| problem.kind == ProblemKind::Unavailable) {
+        return Err(problem.message.clone());
+    }
+    let (geometry, copper, _) = BoardGeometry::try_with_physical_islands(view)?;
+    let mut baseline = BTreeMap::new();
+    for (logical, nodes) in geometry.members.iter().enumerate() {
+        for &node in nodes {
+            baseline.insert(geometry.items[node].island, logical);
+        }
+    }
+    let mut seen = BTreeMap::<usize, usize>::new();
+    let mut check = |fill_island: usize, raw: usize| -> Result<bool, String> {
+        let before = *baseline.get(&raw).ok_or_else(|| "Routed copper island is missing from the fill geometry.".to_owned())?;
+        match seen.get(&fill_island) {
+            Some(&existing) if existing != before => Ok(true),
+            Some(_) => Ok(false),
+            None => {
+                seen.insert(fill_island, before);
+                Ok(false)
+            }
+        }
+    };
+    let mut joined = false;
+    for (key, &island) in &fill.copper.pads {
+        let raw = *copper.pads.get(key).ok_or_else(|| "Fill copper is missing a pad island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    for (key, &island) in &fill.copper.tracks {
+        let raw = *copper.tracks.get(key).ok_or_else(|| "Fill copper is missing a track island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    for (key, &island) in &fill.copper.vias {
+        let raw = *copper.vias.get(key).ok_or_else(|| "Fill copper is missing a via island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    for (key, &island) in &fill.copper.arcs {
+        let raw = *copper.arcs.get(key).ok_or_else(|| "Fill copper is missing an arc island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    Ok(joined)
+}
+
 /// Worker calculation samples cancellation before preparation, between zones and between
 /// indivisible kernel operations, and calls `report` with the count of zones completed so far.
 /// A set flag returns the "Zone fill canceled." error: aborted calculations return no partial

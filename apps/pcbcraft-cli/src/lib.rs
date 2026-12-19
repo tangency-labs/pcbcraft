@@ -75,6 +75,16 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli import-easyeda SOURCE DESTINATION
+                        Import an EasyEDA Pro .epru row database or .epro2 archive board as a new project
+                        at an unused DESTINATION and list what was left out or converted. If writing
+                        fails, open DESTINATION to verify or recover what remains, or choose a new path.
+       pcbcraft-cli export-easyeda PROJECT OUTPUT.epru
+                        Write the board as an EasyEDA Pro .epru row database to a new file and list what
+                        it leaves out. The project is read without a lock and never changed.
+       pcbcraft-cli export-easyeda-schematic PROJECT DESTINATION
+                        Write every schematic sheet as a new EasyEDA Pro .epro2 archive or .epru row
+                        database and list what was left out. Existing files are never overwritten.
        pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
                         Write a PNG of the board in a named 3D view: top, bottom, front, back,
                         left, right, iso or isometric. The project is read without a lock and never changed.
@@ -117,6 +127,10 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
+        [command, source, destination] if command == "import-easyeda" => import_easyeda(Path::new(source), Path::new(destination)),
+        [command, project, destination] if command == "export-easyeda-schematic" => {
+            export_easyeda_schematic(Path::new(project), Path::new(destination))
+        }
         [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
             Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
             None => Err(format!("unrecognized snapshot view or options\n{}", usage())),
@@ -131,6 +145,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 Err(error) => Err(error),
             }
         }
+        [command, project, output] if command == "export-easyeda" => checks::export_easyeda(Path::new(project), Path::new(output)),
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
@@ -575,11 +590,49 @@ impl Backend for CliHeadless {
 fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Result<(), String> {
     let imported = pcbcraft_storage::kicad::import_project(source, board)?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
-    println!("Imported project written to {}", destination.display());
-    for (note, count) in imported.report.notes() {
-        println!("  left out or changed: {note} ({count}×)");
+    report_import("Imported project", destination, imported.report.notes())
+}
+
+/// Print a "written" confirmation and the notes through fallible writes. A closed pipe is an
+/// error, not a panic, and its message says the file or project was already written.
+fn report_import<'a>(what: &str, destination: &Path, notes: impl Iterator<Item = (&'a str, usize)>) -> Result<(), String> {
+    use std::io::Write;
+    let mut text = format!("{what} written to {}\n", destination.display());
+    for (note, count) in notes {
+        text.push_str(&format!("  left out or changed: {note} ({count}×)\n"));
     }
-    Ok(())
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("{what} was already written to {}, but the report could not be printed: {error}", destination.display()))
+}
+
+/// Import an EasyEDA Pro `.epru` or `.epro2` board through the shared conformance path and write
+/// the result as a new project; what was left out or converted is printed.
+///
+/// The destination must be unused. If publication fails part way, the destination may already
+/// exist or contain a recoverable or partial project; the error directs the caller to inspect
+/// it and choose a new path instead of retrying the same spot.
+fn import_easyeda(source: &Path, destination: &Path) -> Result<(), String> {
+    let imported = pcbcraft_storage::easyeda::import_project(source)?;
+    pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination)).map_err(
+        |error| {
+            format!(
+                "Could not write the imported project to {}: {error} Open that destination to verify or recover a project left there, or choose a new unused destination.",
+                destination.display()
+            )
+        },
+    )?;
+    report_import("Imported project", destination, imported.report.notes())
+}
+
+/// Export a saved project's schematic sheets to a new EasyEDA Pro file; the project is read
+/// without a lock and never changed. What was left out is printed.
+fn export_easyeda_schematic(project: &Path, destination: &Path) -> Result<(), String> {
+    // The folder root lets the export refuse a destination inside the project's own folder.
+    let (project, folder) = pcbcraft_storage::preview_with_folder_root(project)?;
+    let report = pcbcraft_storage::easyeda::export_schematic_outside(&project, destination, folder.as_ref())?;
+    report_import("EasyEDA Pro schematic", destination, report.notes())
 }
 
 enum RecoveryAction<'a> {
@@ -768,9 +821,13 @@ enum Protected<'a> {
 /// `--project`) has no saved location. Every refusal is `unavailable` and leaves the files and
 /// `saved` as they were: a different project than the one opened (after `project.new`, say), a
 /// project changed on disk since it was opened or last saved, a writer lock held by another
-/// saver (not waited for), or an I/O failure. The exception is a folder save that fails after
-/// publishing its recovery journal: `saved` then keeps its snapshot with the storage retry
-/// baseline, so the next `file.save` accepts this session's own recovered write (#1046).
+/// saver (not waited for), or an I/O failure. A command that replaces the project retires this
+/// location in the MCP `file.save` dispatch before this writer runs, even when a deterministic
+/// import keeps the same project ID; undoing back to an edit of the opened project restores the
+/// dispatch, and this writer still checks the opened project ID and disk baseline. The exception
+/// is a folder save that fails after publishing its recovery journal: `saved` then keeps its
+/// snapshot with the storage retry baseline, so the next `file.save` accepts this session's own
+/// recovered write (#1046).
 fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Project>) -> Result<SavedProject, Failure> {
     let Some((previous, baseline)) = saved.as_mut() else {
         return Err(Failure::new(ErrorCode::Unavailable, "This session has no saved location; use file.save_as to write a new project."));
@@ -1720,5 +1777,106 @@ mod tests {
         assert_eq!(inspected["project"]["duplicate_references"][0]["reference"], "R5");
         let saved = save(&mut session);
         assert_ne!(saved["isError"], true, "{saved}");
+    }
+
+    /// A minimal EasyEDA board fixture used by the CLI import and replacement tests.
+    fn easyeda_fixture() -> &'static str {
+        concat!(
+            r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#,
+            "\n",
+            r#"{"type":"LAYER_PHYS","ticket":2,"id":"[\"LAYER_PHYS\",1]"}||{"material":null,"thickness":1.4,"zIndex":1000}|"#,
+            "\n",
+            r#"{"type":"LAYER_PHYS","ticket":3,"id":"[\"LAYER_PHYS\",361]"}||{"material":"FR4","thickness":59,"permittivity":4.5,"lossTangent":0.02,"zIndex":1001}|"#,
+            "\n",
+            r#"{"type":"LAYER_PHYS","ticket":4,"id":"[\"LAYER_PHYS\",2]"}||{"material":null,"thickness":1.4,"zIndex":9000}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":5,"id":"line-main"}||{"layerId":1,"netName":"SIG","startX":10,"startY":10,"endX":30,"endY":10,"width":10}|"#,
+            "\n",
+            r#"{"type":"BOARD","ticket":6,"id":"BOARD"}||{"path":["R",0,50,100,50,0,0]}|"#,
+            "\n",
+        )
+    }
+
+    /// A minimal EasyEDA board imports through the CLI entry point and writes a native project.
+    #[test]
+    fn import_easyeda_writes_a_native_project() {
+        let fixture = easyeda_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("EasyEDA.epru");
+        std::fs::write(&source, fixture).unwrap();
+        let destination = dir.path().join("Imported.pc");
+        import_easyeda(&source, &destination).unwrap();
+        let project = pcbcraft_storage::open(&destination).unwrap();
+        assert_eq!(project.name, "EasyEDA");
+        let board = project.boards().next().unwrap();
+        assert_eq!(board.tracks().len(), 1);
+        assert!(board.outline_bounds().is_some());
+        // The imported board exports again to a new EasyEDA file, and an existing file is not overwritten.
+        let exported = dir.path().join("Exported.epru");
+        checks::export_easyeda(&destination, &exported).unwrap();
+        let text = std::fs::read_to_string(&exported).unwrap();
+        assert!(text.contains(r#""docType":"PCB""#) && text.contains("\"LINE\""), "{text}");
+        assert!(checks::export_easyeda(&destination, &exported).is_err());
+        let error = import_easyeda(&source, &destination).unwrap_err();
+        assert!(error.contains("never replaced") && error.contains("new unused destination"), "{error}");
+    }
+
+    /// Re-importing the same EasyEDA text regenerates the opened project's ID, but it is a
+    /// replacement: file.save must retire the opened location without overwriting its files.
+    #[test]
+    fn headless_save_refuses_a_reimported_easyeda_project_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let fixture = easyeda_fixture();
+        let source = root.join("EasyEDA.epru");
+        std::fs::write(&source, fixture).unwrap();
+        for name in ["project", "project.pc"] {
+            let destination = root.join(name);
+            import_easyeda(&source, &destination).unwrap();
+            let opened = load_project(&destination, SessionScope::Edit).unwrap();
+            let original_id = opened.project.id();
+            let before = project_bytes(&destination);
+            let mut session = headless(SessionScope::Edit, Some(destination.as_path()), Some(opened));
+            rename(&mut session, "Edited");
+            let reimport = serde_json::json!({
+                "command": pcbcraft_engine::easyeda_import::IMPORT,
+                "params": {"name": "EasyEDA", "text": fixture},
+                "inspect": false,
+            });
+            let replaced = pcbcraft_mcp::call_tool(&mut session, "execute", &reimport, None);
+            assert_ne!(replaced["isError"], true, "{replaced}");
+            assert_eq!(session.project().unwrap().id(), original_id, "{name}");
+
+            let refused = save(&mut session);
+            assert_eq!(error_code(&refused), "unavailable", "{name}: {refused}");
+            let message = refused["structuredContent"]["error"]["message"].as_str().unwrap();
+            assert!(message.contains("replaced") && message.contains("file.save_as"), "{name}: {refused}");
+            assert_eq!(project_bytes(&destination), before, "{name}");
+
+            // Undoing the replacement restores the edited original project and its save grant.
+            let undo =
+                pcbcraft_mcp::call_tool(&mut session, "execute", &serde_json::json!({"command": "edit.undo", "params": {}, "inspect": false}), None);
+            assert_ne!(undo["isError"], true, "{name}: {undo}");
+            let restored = save(&mut session);
+            assert_ne!(restored["isError"], true, "{name}: {restored}");
+            assert_eq!(pcbcraft_storage::open(&destination).unwrap().name, "Edited", "{name}");
+            let edited = project_bytes(&destination);
+
+            // Redoing the replacement retires the grant again without touching the saved copy.
+            let redo =
+                pcbcraft_mcp::call_tool(&mut session, "execute", &serde_json::json!({"command": "edit.redo", "params": {}, "inspect": false}), None);
+            assert_ne!(redo["isError"], true, "{name}: {redo}");
+            let refused = save(&mut session);
+            assert_eq!(error_code(&refused), "unavailable", "{name}: {refused}");
+            assert_eq!(project_bytes(&destination), edited, "{name}");
+
+            let copy = root.join(format!("{name}-copy"));
+            let format = if name.ends_with(".pc") { "archive" } else { "folder" };
+            let written = save_as(&mut session, &copy, format);
+            assert_ne!(written["isError"], true, "{name}: {written}");
+            let written: serde_json::Value = serde_json::from_str(written["content"][0]["text"].as_str().unwrap()).unwrap();
+            let copy_path = std::path::Path::new(written["path"].as_str().unwrap());
+            assert_eq!(pcbcraft_storage::open(copy_path).unwrap().name, "EasyEDA", "{name}");
+        }
     }
 }

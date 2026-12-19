@@ -14692,6 +14692,19 @@
         "type": "object"
       }
     },
+    "pcb.export_easyeda_pro": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.export_fabrication": {
       "params": {
         "additionalProperties": false,
@@ -31436,6 +31449,24 @@
         "type": "object"
       }
     },
+    "project.import_easyeda_board": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 8388608,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
     "project.import_kicad_schematic": {
       "params": {
         "additionalProperties": false,
@@ -40162,11 +40193,37 @@
       },
       "scope": "window"
     },
+    "file.close_easyeda_import_report": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "file.close_import_report": {
       "params": {
         "additionalProperties": false,
         "properties": {},
         "required": [],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "file.import_easyeda": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
         "type": "object"
       },
       "scope": "window"

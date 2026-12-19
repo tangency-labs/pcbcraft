@@ -840,6 +840,7 @@ pub(crate) fn call_editor_with_commit_limit(
                 return match id {
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => board_netlist_reply(result),
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => specctra_dsn_reply(result),
+                    pcbcraft_engine::board::easyeda_export::EXPORT_EASYEDA_PRO => easyeda_pro_reply(result),
                     pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => ipc2581_reply(result),
                     pcbcraft_engine::netlist::COMPARE_NETLIST => comparison_netlist_reply(result),
                     _ => Ok(result),
@@ -1109,6 +1110,12 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                         timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                         checked
                     }
+                    pcbcraft_engine::board::easyeda_export::EXPORT_EASYEDA_PRO => {
+                        let size_start = Instant::now();
+                        let checked = easyeda_pro_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
                     pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => {
                         let size_start = Instant::now();
                         let checked = ipc2581_reply(result);
@@ -1165,6 +1172,15 @@ fn specctra_dsn_reply(result: Value) -> Result<Value, Failure> {
     bounded_netlist_reply(
         result,
         "Specctra design reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_specctra_dsn in a headless session.",
+    )
+}
+
+/// Cap the live EasyEDA Pro reply with the board netlist's budget and point to the headless
+/// export for a board too large for the live editor.
+fn easyeda_pro_reply(result: Value) -> Result<Value, Failure> {
+    bounded_netlist_reply(
+        result,
+        "EasyEDA Pro export reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_easyeda_pro in a headless session.",
     )
 }
 

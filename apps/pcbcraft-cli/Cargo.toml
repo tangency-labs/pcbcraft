@@ -16,6 +16,5 @@ pcbcraft-engine = { workspace = true }
 pcbcraft-mcp = { workspace = true }
 pcbcraft-storage = { workspace = true }
 serde_json = { workspace = true }
-
-[dev-dependencies]
+# Stages a new output file beside its destination so a failed write leaves nothing behind.
 tempfile = "=3.27.0"
