@@ -275,10 +275,18 @@ impl Regions {
 
     /// Conservative aggregate envelope in board nanometres, with outward rounding.
     pub fn bounds_nm(&self) -> Option<[f64; 4]> {
-        (!self.is_empty()).then(|| {
-            let b = self.profile_bounds().iter().map(|region| region[0]).fold(bounds::empty(), bounds::join);
-            envelope_nm(b)
-        })
+        self.aggregate_bounds_mm().map(envelope_nm)
+    }
+
+    /// Material extrema for distance measurements, without the outward integer
+    /// rounding of `bounds_nm`. Use `bounds_nm` for conservative spatial queries.
+    pub fn unrounded_bounds_nm(&self) -> Option<[f64; 4]> {
+        self.aggregate_bounds_mm().map(|bounds| bounds.map(|coordinate| coordinate * 1e6))
+    }
+
+    /// The outer loops alone determine the aggregate bounds of nonempty material.
+    fn aggregate_bounds_mm(&self) -> Option<bounds::Bounds> {
+        (!self.is_empty()).then(|| self.profile_bounds().iter().map(|region| region[0]).fold(bounds::empty(), bounds::join))
     }
 
     /// Read every region's exact boundary in board nanometres, in the stored region, loop and

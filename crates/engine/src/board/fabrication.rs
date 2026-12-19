@@ -44,6 +44,11 @@ pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
 pub use self::outline_view::OutlineView;
 pub use self::run::{CapturedRun, DrcFreshness, GeneratedRun, RunRecord};
+/// The current UTC time as `YYYY-MM-DDThh:mm:ssZ`, or `None` when the clock has no such time.
+pub(crate) fn utc_now() -> Option<String> {
+    run::format_utc(web_time::SystemTime::now())
+}
+
 use super::{
     arc::{ArcTrack, Direction},
     assembly::variants::Variant,
@@ -1462,7 +1467,9 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// The plated and non-plated holes exactly as the drill files list them.
+    /// The plated and non-plated holes exactly as the drill files list them. Refused, as the drill
+    /// export refuses them, when a drill or slot width rounds to zero at the 0.001 mm output
+    /// resolution or a slot's endpoints coincide on the board grid.
     pub(super) fn drill_census(self) -> Result<[DrillHits; 2], String> {
         Ok([self.plated_drill_hits()?, self.non_plated_drill_hits()?])
     }

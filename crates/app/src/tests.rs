@@ -37,6 +37,7 @@ mod board_pair_route;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
+mod board_test_points;
 mod board_track_group;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness};
@@ -59,6 +60,7 @@ mod display_units;
 mod editor_views;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
+mod fabrication_check;
 mod footprint_assignment;
 #[cfg(not(target_arch = "wasm32"))]
 mod frame_rate;
@@ -73,7 +75,7 @@ mod issue_report;
 mod kicad_import;
 mod label_pins;
 #[cfg(not(target_arch = "wasm32"))]
-mod manufacturing;
+pub(super) mod manufacturing;
 mod mirror;
 mod multiple_sheets;
 mod multiunit;

@@ -374,6 +374,11 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
         let source = app.views.active.input(&app.session).unwrap();
         app.begin_pairs_from(source).unwrap();
     }),
+    ("matching_groups", |h| {
+        let app = h.state_mut();
+        let source = app.views.active.input(&app.session).unwrap();
+        app.begin_matching_groups_from(source).unwrap();
+    }),
     ("annotate", |h| {
         let app = h.state_mut();
         app.begin_annotation(app.views.active.id()).unwrap();
@@ -381,6 +386,10 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("board_update", |h| {
         let app = h.state_mut();
         app.begin_board_update(app.views.active.id()).unwrap();
+    }),
+    ("board_renumber", |h| {
+        let app = h.state_mut();
+        app.begin_board_renumber(app.views.active.id()).unwrap();
     }),
     // Last: Board setup opens from the PCB workspace, so this leaves the view on the board.
     ("board_setup", |h| {
@@ -2988,6 +2997,7 @@ fn named_definition_library_menu_reaches_pin_table_and_publish() {
 /// automation handles for its inputs, presets and close action.
 #[test]
 fn named_definition_library_menu_reaches_land_pattern_checker() {
+    use egui_kittest::kittest::NodeT as _;
     let mut h = ready();
     let ctx = h.ctx.clone();
     h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
@@ -2995,6 +3005,14 @@ fn named_definition_library_menu_reaches_land_pattern_checker() {
     click_handle(&mut h, "menu:Library");
     click_handle(&mut h, "definition_library:land_pattern");
     assert!(matches!(h.state().dialog, crate::Dialog::LibraryLandPattern(_)));
+    // The first check runs on a worker and its report resizes the dialog; settle before naming targets.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.get_by_label("Run check").accesskit_node().is_disabled() {
+        assert!(std::time::Instant::now() < until, "no checker reply");
+        std::thread::yield_now();
+        h.step();
+    }
+    h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"land_pattern:"})).unwrap();
     let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
     let close = names.iter().copied().find(|name| name.ends_with(":close")).expect("close handle");
@@ -3204,8 +3222,13 @@ fn named_update_pcb_selective_choices_toggle_and_respect_blockers() {
         .filter_map(|row| row["name"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(enabled_choices.len(), 2, "{handles}");
-    assert_eq!(blocked_choices.len(), 1, "{handles}");
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":blocked_choices[0]})).unwrap_err().contains("disabled"));
+    assert!(blocked_choices.is_empty(), "{handles}");
+    let probe = |index: usize| enabled_choices[index].replace(":choice", ":probe");
+    click_handle(&mut h, &probe(0));
+    h.get_by_label_contains("R1   ·   ");
+    click_handle(&mut h, &probe(1));
+    h.get_by_label_contains("R2   ·   ");
+    assert!(h.query_by_label_contains("R1   ·   ").is_none());
 
     click_handle(&mut h, &enabled_choices[1]);
     click_handle(&mut h, "board_update:place_new");
@@ -3917,6 +3940,7 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
 #[test]
 fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
     let mut h = ready_board();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     let revision = h.state().session.revision();
     h.state_mut()
         .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
@@ -4331,4 +4355,122 @@ pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
     h.run();
     assert!(listed["handles"].as_array().unwrap().iter().any(|t| t["name"] == format!("{PREFIX}:clear") && t["enabled"] == false));
     click_handle(h, &format!("{PREFIX}:review"));
+}
+
+/// Pour Inspector exposes view-scoped named automation handles (`pour_inspector:<view>:collapse`,
+/// row targets and close) that support live discovery, collapse (keeping the collapse/expand
+/// header target live while collapsed), expansion, row selection with canvas highlighting, and
+/// close purely through named UI input without mutating the board.
+#[test]
+fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
+    use crate::board_panels::pour_inspector::{
+        PourKey,
+        tests::{painted_pour_highlights, two_pour_three_piece_fixture},
+    };
+    use pcbcraft_engine::persistence::encode_documents;
+
+    let (mut h, top, zone_a, zone_b) = two_pour_three_piece_fixture();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    let revision = h.state().session.revision();
+    let undo_before = h.state().session.available("edit.undo");
+    let dirty_before = h.state().files.dirty(&h.state().session);
+    let docs_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    // Open Pour Inspector via named ribbon input (View -> Panels -> Pours).
+    click_handle(&mut h, "tab:View");
+    if command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Panels:Pours"})).is_ok() {
+        click_handle(&mut h, "toolbar:Panels:Pours");
+    } else {
+        click_handle(&mut h, "toolbar:Panels:menu");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Panels:menu:Pours"})).is_ok());
+        click_handle(&mut h, "toolbar:Panels:menu:Pours");
+    }
+    assert!(h.state().views.active.board.pour_inspector.open);
+    assert!(!h.state().views.active.board.pour_inspector.collapsed);
+
+    let view = h.state().views.active.id().0;
+    let prefix = format!("pour_inspector:{view}:");
+    let collapse = format!("{prefix}collapse");
+    let overview = format!("{prefix}overview");
+    let row_a = format!("{prefix}row:{zone_a}:{top}");
+    let row_b = format!("{prefix}row:{zone_b}:{top}");
+    let close = format!("{prefix}close");
+
+    let list_handles = |h: &mut Harness<'_, PcbApp>| -> Vec<(String, bool)> {
+        let out = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        out["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| (entry["name"].as_str().unwrap().to_owned(), entry["enabled"].as_bool().unwrap()))
+            .collect()
+    };
+
+    // The overview is visible, but cannot center until a row is selected.
+    let expanded = list_handles(&mut h);
+    assert!(expanded.contains(&(overview.clone(), false)));
+    for handle in [&collapse, &row_a, &row_b, &close] {
+        assert!(expanded.iter().any(|(name, enabled)| name == handle && *enabled), "expected live enabled {handle} in {expanded:?}");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok(), "{handle}");
+    }
+
+    // Collapse via named header handle: header target stays live while collapsed, body hides.
+    click_handle(&mut h, &collapse);
+    assert!(h.state().views.active.board.pour_inspector.collapsed);
+    let collapsed = list_handles(&mut h);
+    assert!(
+        collapsed.iter().any(|(name, enabled)| name == &collapse && *enabled),
+        "collapse/expand header target must stay live while collapsed: {collapsed:?}"
+    );
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":collapse})).is_ok());
+    for hidden in [&overview, &row_a, &row_b, &close] {
+        assert!(!collapsed.iter().any(|(name, _)| name == hidden), "{hidden} should be folded while collapsed");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":hidden})).is_err(), "{hidden} should not resolve while collapsed");
+    }
+
+    // Expand via the same live named header handle: body targets return.
+    click_handle(&mut h, &collapse);
+    assert!(!h.state().views.active.board.pour_inspector.collapsed);
+    let reopened = list_handles(&mut h);
+    assert!(reopened.contains(&(overview.clone(), false)));
+    for handle in [&collapse, &row_a, &row_b, &close] {
+        assert!(reopened.iter().any(|(name, enabled)| name == handle && *enabled), "expected {handle} after expand: {reopened:?}");
+    }
+
+    // Select each pour by named row handle and verify canvas highlight moves cleanly.
+    click_handle(&mut h, &row_a);
+    assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+    let highlights_a = painted_pour_highlights(&h);
+    assert_eq!(highlights_a.len(), 1);
+
+    click_handle(&mut h, &row_b);
+    assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
+    let highlights_b = painted_pour_highlights(&h);
+    assert_eq!(highlights_b.len(), 1);
+    assert!(highlights_b[0].center().x > highlights_a[0].center().x);
+
+    assert!(list_handles(&mut h).contains(&(overview.clone(), true)));
+    let zoom = h.state().views.active.camera.zoom();
+    click_handle(&mut h, &overview);
+    let center = h.state().views.active.camera.center();
+    assert!(center.x_nm.abs_diff(31_000_000) < 100 && center.y_nm.abs_diff(10_000_000) < 100, "{center:?}");
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
+
+    // Close by named handle: closes panel, clears canvas highlight, removes all panel handles.
+    click_handle(&mut h, &close);
+    assert!(!h.state().views.active.board.pour_inspector.open);
+    assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), None);
+    assert!(painted_pour_highlights(&h).is_empty());
+    assert!(list_handles(&mut h).is_empty());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":collapse})).is_err());
+
+    // Board document, revision, undo history and dirty state remain completely untouched.
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.available("edit.undo"), undo_before);
+    assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
 }
