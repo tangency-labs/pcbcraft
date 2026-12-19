@@ -9,7 +9,7 @@ use crate::{
         arc::SET_ARCS,
         impedance::{ESTIMATE_IMPEDANCE, SOLVE_ROUTED_NET},
         power::tests::command::drop_command::net_pads,
-        reference_intent::{ReferenceIntent, ReferenceProfile, ReferenceTarget, SignalReferences},
+        reference_intent::{ReferenceProfile, ReferenceTarget, SignalReferences},
         route_length::MEASURE_ROUTES,
         setup::CopperRole,
         track::tests::{copper_layers, view},
@@ -492,9 +492,9 @@ fn explicit_reference_profile_and_asymmetric_stripline() {
     let ref_net = Uuid::parse_str(f.net_b["net"].as_str().unwrap()).unwrap();
     let complete_profile_id = Uuid::from_u128(0x70726f66_0000_4000_8000_000000000001);
     let incomplete_profile_id = Uuid::from_u128(0x70726f66_0000_4000_8000_000000000002);
-    let intent = ReferenceIntent {
-        plane_defaults: Vec::new(),
-        profiles: vec![
+    let intent = json!({
+        "plane_defaults": [],
+        "profiles": [
             ReferenceProfile {
                 id: complete_profile_id,
                 name: "Complete".to_owned(),
@@ -521,7 +521,7 @@ fn explicit_reference_profile_and_asymmetric_stripline() {
                 }],
             },
         ],
-    };
+    });
     let setup: BoardSetup = serde_json::from_value(setup_json).unwrap();
     f.session
         .apply(
