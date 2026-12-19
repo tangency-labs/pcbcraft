@@ -50,7 +50,7 @@ fn arc_chords_stay_on_the_arc_and_within_the_stated_error() {
         // A three-quarter turn clockwise and a quarter turn counterclockwise.
         for direction in [Direction::Clockwise, Direction::Counterclockwise] {
             let arc = ArcEdge { center, start: p(center.x_nm + radius, center.y_nm), end: p(center.x_nm, center.y_nm - radius), direction };
-            let chords = arc_chords(arc).unwrap();
+            let chords = arc_chords(arc, OUTLINE_CHORD_ERROR_NM, 1).unwrap();
             assert!(!chords.is_empty(), "radius {radius}");
             let offset = |point: Point| ((point.x_nm - center.x_nm) as f64, (point.y_nm - center.y_nm) as f64);
             for &point in &chords {
@@ -76,11 +76,11 @@ fn arc_chords_stay_on_the_arc_and_within_the_stated_error() {
 fn flattening_takes_points_from_the_budget_and_refuses_past_it() {
     let cut_out = circle(p(0, 0), 1_000_000);
     let mut budget = 10;
-    let error = flatten(&cut_out, &mut budget).unwrap_err();
+    let error = flatten(&cut_out, &mut budget, OUTLINE_CHORD_ERROR_NM).unwrap_err();
     assert!(error.contains(&MAX_OUTLINE_POINTS.to_string()), "{error}");
     assert_eq!(budget, 10);
     let mut budget = MAX_OUTLINE_POINTS;
-    let points = flatten(&cut_out, &mut budget).unwrap();
+    let points = flatten(&cut_out, &mut budget, OUTLINE_CHORD_ERROR_NM).unwrap();
     // Each half of a 1 mm circle needs 36 chords to stay within 1 µm.
     assert_eq!(points.len(), 72);
     assert_eq!(budget, MAX_OUTLINE_POINTS - points.len());
@@ -90,7 +90,7 @@ fn flattening_takes_points_from_the_budget_and_refuses_past_it() {
 #[test]
 fn straight_outlines_keep_their_exact_material() {
     let squares = outline(vec![square(0, 0, 20_000_000), square(5_000_000, 5_000_000, 5_000_000)]);
-    let flat = squares.flattened_material().unwrap();
+    let flat = squares.flattened_material(0).unwrap();
     assert_eq!(flat.chord_error_nm, 0);
     assert_eq!((flat.board, flat.voids), squares.closed_material().unwrap());
 }
@@ -100,7 +100,7 @@ fn straight_outlines_keep_their_exact_material() {
 #[test]
 fn a_circular_cut_out_is_a_flattened_void_of_the_board() {
     let center = p(10_000_000, 10_000_000);
-    let material = outline(vec![square(0, 0, 20_000_000), circle(center, 2_000_000)]).flattened_material().unwrap();
+    let material = outline(vec![square(0, 0, 20_000_000), circle(center, 2_000_000)]).flattened_material(1_000).unwrap();
     assert_eq!(material.chord_error_nm, OUTLINE_CHORD_ERROR_NM);
     let beside = |dx: i64, dy: i64| [center.x_nm + dx, center.y_nm + dy];
     assert_eq!(material.board.contains(beside(0, 0)).unwrap(), Some(false));
@@ -119,7 +119,7 @@ fn a_circular_cut_out_is_a_flattened_void_of_the_board() {
 #[test]
 fn a_contour_inside_a_curved_cut_out_is_board_again() {
     let material = outline(vec![square(0, 0, 40_000_000), circle(p(20_000_000, 20_000_000), 10_000_000), square(18_000_000, 18_000_000, 4_000_000)])
-        .flattened_material()
+        .flattened_material(1_000)
         .unwrap();
     assert_eq!(material.board.contains([20_000_000, 20_000_000]).unwrap(), Some(true));
     assert_eq!(material.board.contains([20_000_000, 15_000_000]).unwrap(), Some(false));
@@ -134,9 +134,29 @@ fn a_notch_tangent_to_the_board_sides_flattens_to_valid_material() {
     let (a, b, c, d) = (p(0, 0), p(30_000_000, 0), p(30_000_000, 40_000_000), p(0, 40_000_000));
     let notch = ArcEdge { center: p(15_000_000, 0), start: a, end: b, direction: Direction::Counterclockwise };
     let board = contour(vec![ContourEdge::Arc(notch), ContourEdge::Line(b, c), ContourEdge::Line(c, d), ContourEdge::Line(d, a)]);
-    let material = outline(vec![board]).flattened_material().unwrap();
+    let shape = outline(vec![board]);
+    let material = shape.flattened_material(1_000).unwrap();
     assert!(material.voids.is_empty());
     assert_eq!(material.board.contains([15_000_000, 10_000_000]).unwrap(), Some(false));
     assert_eq!(material.board.contains([15_000_000, 20_000_000]).unwrap(), Some(true));
     assert_eq!(material.board.contains([1_000_000, 30_000_000]).unwrap(), Some(true));
+    let disc = Regions::circle([15_000_000, 0], 30_000_000).unwrap();
+    for rule in [0, 500] {
+        let stock = shape.flattened_material(rule).unwrap();
+        assert!(stock.board.boolean(&disc, Operation::Intersection).unwrap().is_empty());
+        assert_eq!(stock.board.contains([15_000_000, 15_002_000]).unwrap(), Some(true));
+    }
+}
+
+/// Inspect the resolved stock itself, before the fill's clearance is applied.
+#[test]
+fn submicron_rules_keep_the_true_circular_void_empty() {
+    let shape = outline(vec![square(0, 0, 20_000_000), circle(p(10_000_000, 10_000_000), 1_000_000)]);
+    let disc = Regions::circle([10_000_000, 10_000_000], 2_000_000).unwrap();
+    for rule in [0, 500] {
+        let stock = shape.flattened_material(rule).unwrap();
+        assert!(stock.board.boolean(&disc, Operation::Intersection).unwrap().is_empty());
+        assert!(disc.boolean(&stock.voids, Operation::Difference).unwrap().is_empty());
+        assert_eq!(stock.board.contains([11_002_000, 10_000_000]).unwrap(), Some(true));
+    }
 }

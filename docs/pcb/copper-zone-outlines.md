@@ -122,7 +122,10 @@ material is never displayed as current. A closed Board Outline is required.
 Curved closed Board Outlines, including curved cut-outs, are filled: each arc
 is replaced by chords that stay within 1 µm of the true curve, and fill keeps
 the board-edge clearance plus that 1 µm from the chords, so the clearance holds
-from the authored curve. A cut-out is a void of the board, and fill keeps the
+from the authored curve. For edge rules below 1 µm, including zero, the chords
+stay within 498 nm and the board material is inset by 500 nm before applying
+that clearance, so the approximation adds no stock outside the board.
+A cut-out is a void of the board, and fill keeps the
 same clearance around it. DRC's board-edge check of zone copper measures against
 the same flattened board. A curved outline needing more than 4096 chord points
 in total makes fill unavailable with that reason rather than a coarser pour.

@@ -55,7 +55,7 @@ impl Outline {
     /// # Errors
     /// Refuses an outline whose footprint cut-outs do not fit it, an outline that needs more than
     /// [`MAX_OUTLINE_POINTS`] flattened points, and contours the planar kernel cannot build.
-    pub(in crate::board) fn flattened_material(&self) -> Result<FlatMaterial, String> {
+    pub(in crate::board) fn flattened_material(&self, clearance_nm: i64) -> Result<FlatMaterial, String> {
         if self.polygons.iter().all(|contour| !contour.curved) {
             let (board, voids) = self.closed_material()?;
             return Ok(FlatMaterial { board, voids, chord_error_nm: 0 });
@@ -65,7 +65,12 @@ impl Outline {
         }
         // Spend the point budget before building anything, so a refusal costs no kernel work.
         let mut budget = MAX_OUTLINE_POINTS;
-        let flattened = self.polygons.iter().map(|contour| flatten(contour, &mut budget)).collect::<Result<Vec<_>, _>>()?;
+        // Below the default tolerance use half the budget for chords and half to remove
+        // uncertain stock. This also works at zero clearance, where no finite count of
+        // inscribed chords alone could keep a circular void clear. Leave 2 nm for the offset.
+        let guard = if clearance_nm < OUTLINE_CHORD_ERROR_NM { OUTLINE_CHORD_ERROR_NM / 2 } else { 0 };
+        let tolerance = if guard == 0 { OUTLINE_CHORD_ERROR_NM } else { guard - 2 };
+        let flattened = self.polygons.iter().map(|contour| flatten(contour, &mut budget, tolerance)).collect::<Result<Vec<_>, _>>()?;
         let mut components = vec![Vec::new(); self.component_count];
         for (points, &component) in flattened.into_iter().zip(&self.component) {
             components[component].push(contour_material(&points)?);
@@ -75,7 +80,13 @@ impl Outline {
             .zip(self.component_depths())
             .map(|(parts, depth)| Ok((depth, Regions::union_all(parts).map_err(|error| error.to_string())?)))
             .collect::<Result<Vec<_>, String>>()?;
-        let (board, voids) = even_odd(nested)?;
+        let (mut board, mut voids) = even_odd(nested)?;
+        if guard > 0 {
+            board = board.offset_line_arc(-guard).map_err(|error| error.to_string())?;
+            if !voids.is_empty() {
+                voids = voids.offset_line_arc(guard).map_err(|error| error.to_string())?;
+            }
+        }
         Ok(FlatMaterial { board, voids, chord_error_nm: OUTLINE_CHORD_ERROR_NM })
     }
 
@@ -149,12 +160,14 @@ fn contour_material(points: &[Point]) -> Result<Regions, String> {
 ///
 /// # Errors
 /// Refuses a contour that needs more points than remain in `budget`.
-fn flatten(contour: &OutlineContour, budget: &mut usize) -> Result<Vec<Point>, String> {
+fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Result<Vec<Point>, String> {
     let mut points = Vec::new();
     for &edge in &contour.edges {
         points.push(edge.start());
         if let ContourEdge::Arc(arc) = edge {
-            points.extend(arc_chords(arc)?);
+            // An arc and its straight return must not both become the same single chord.
+            let minimum = if contour.edges.len() == 2 { 2 } else { 1 };
+            points.extend(arc_chords(arc, tolerance, minimum)?);
         }
         if points.len() > *budget {
             return Err(too_many_points());
@@ -175,20 +188,20 @@ fn flatten(contour: &OutlineContour, budget: &mut usize) -> Result<Vec<Point>, S
 ///
 /// # Errors
 /// Refuses an arc that needs more than [`MAX_OUTLINE_POINTS`] chords.
-fn arc_chords(arc: ArcEdge) -> Result<Vec<Point>, String> {
+fn arc_chords(arc: ArcEdge, tolerance: i64, minimum: usize) -> Result<Vec<Point>, String> {
     let (start, sweep, sign) = arc_angles(arc);
     let radius = arc_radius(arc);
     if !sweep.is_finite() || !radius.is_finite() || sweep <= 0. || radius <= 0. {
         return Ok(Vec::new());
     }
     // A chord spanning angle θ is at most r·(1 − cos(θ/2)) from its arc.
-    let sagitta = OUTLINE_CHORD_ERROR_NM as f64 - ROUNDING_NM;
+    let sagitta = tolerance as f64 - ROUNDING_NM;
     let widest = if sagitta < radius { (2. * (1. - sagitta / radius).acos()).min(MAX_CHORD_ANGLE) } else { MAX_CHORD_ANGLE };
     let chords = (sweep / widest).ceil();
     if chords.is_nan() || chords > MAX_OUTLINE_POINTS as f64 {
         return Err(too_many_points());
     }
-    let chords = (chords as usize).max(1);
+    let chords = (chords as usize).max(minimum);
     let step = sweep / chords as f64;
     let (x, y) = (arc.center.x_nm as f64, arc.center.y_nm as f64);
     Ok((1..chords)

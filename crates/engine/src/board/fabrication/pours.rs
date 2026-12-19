@@ -379,7 +379,7 @@ pub(super) fn write_material(gerber: &mut Gerber, material: &Regions, function: 
 /// are flattened as for fill, up to its chord error from their true arcs, so they also grow by
 /// that error and still cover the clearance around the authored curve.
 fn cut_outs(view: BoardView<'_>) -> Result<Regions, String> {
-    let material = view.outline_edges().flattened_material()?;
+    let material = view.outline_edges().flattened_material(view.effective_rules().values.edge_clearance_nm)?;
     if material.voids.is_empty() {
         return Ok(material.voids);
     }

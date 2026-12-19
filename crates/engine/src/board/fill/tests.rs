@@ -122,6 +122,27 @@ fn circular_cutout_is_a_void_with_edge_clearance() {
     assert_eq!(board.contains([center.x_nm, center.y_nm]).unwrap(), Some(false));
 }
 
+/// A shallow circular segment and its straight return still enclose a real cut-out.
+#[test]
+fn shallow_two_vertex_cutout_keeps_its_clearance() {
+    let mut s = fixture(Connection::Solid, 0);
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points = [Point { x_nm: 9_900_000, y_nm: 15_000_000 }, Point { x_nm: 10_100_000, y_nm: 15_000_000 }];
+    let center = Point { x_nm: 10_000_000, y_nm: 25_000_000 };
+    let arcs = [DrawingArc { edge: 0, center, direction: Direction::Clockwise }];
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    let islands = assert_curved_outline_fills(&mut s);
+    let edge = view(&s).effective_rules().values.edge_clearance_nm;
+    // sqrt(10_000_000² + 100_000²) - 10_000_000 < 500 nm. The entire exact
+    // segment lies in this box, so its clearance lies in the expanded box.
+    let bounds = [[9_900_000, 14_999_500], [10_100_000, 14_999_500], [10_100_000, 15_000_000], [9_900_000, 15_000_000]];
+    let forbidden = Regions::polygon(&bounds).unwrap().offset(edge).unwrap();
+    for island in &islands {
+        assert!(clip(&island.region, &forbidden, Operation::Intersection).unwrap().is_empty());
+    }
+    assert!(islands.iter().any(|island| island.region.contains([10_000_000, 15_050_000 + edge]).unwrap() == Some(true)));
+}
+
 /// A rounded-rectangle board fills up to its edge clearance from each exact corner arc and
 /// straight edge, and never closer.
 #[test]

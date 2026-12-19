@@ -329,7 +329,7 @@ pub(super) fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
 /// distance also holds from the authored curves. Missing closure makes fill unavailable; zone
 /// outlines never substitute for it.
 fn board_with_error(view: BoardView<'_>) -> Result<(Regions, i64), String> {
-    let material = view.outline_edges().flattened_material()?;
+    let material = view.outline_edges().flattened_material(view.effective_rules().values.edge_clearance_nm)?;
     if material.board.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());
     }
