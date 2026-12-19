@@ -3948,6 +3948,7 @@ dependencies = [
  "rfd",
  "rustix 1.1.6",
  "rustls",
+ "same-file",
  "semver",
  "serde",
  "serde_json",

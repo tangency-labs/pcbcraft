@@ -98,6 +98,14 @@ impl Edit {
 }
 
 impl State {
+    /// The offset and appearance draft, or an explicit rename, must survive until Apply or Reset.
+    /// A stale draft can only be reloaded, so it no longer holds up review.
+    pub(super) fn has_pending_edit(&self, source: ViewInput) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|edit| edit.source == source && self.selected.as_ref() == Some(&edit.footprint) && (edit.dirty || edit.rename.is_some()))
+    }
+
     /// Preserve a draft for repeated selection of the same reference; changing targets drops its draft.
     pub(super) fn select(&mut self, footprint: String) {
         if self.selected.as_ref() != Some(&footprint) {

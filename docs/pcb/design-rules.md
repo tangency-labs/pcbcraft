@@ -15,6 +15,33 @@ object. This lookup does not combine rules for pairs of objects or change
 routing and design checks; those consumers still use their existing defaults
 and class resolution.
 
+## Find the owner of a rule kind
+
+Run `rules.kinds` with `{}` in an open project, including a schematic without
+boards. This read-only command returns `revision`, `format` (`pcbcraft-rule-kinds/1`),
+`evaluation` (`not_evaluated`) and a stable list `kinds`. Look up the `kind`
+key, not its position. Each entry names one `owner` (the record family for
+this kind), its `targets`, `unit` (null for references and sets) and the
+`authoring_command` to use. A null command reserves vocabulary only: the kind
+cannot be authored through the catalogue or passed to `rules.create`.
+
+- `design_rule` lists the dimensions below with inclusive `minimum` and
+  `maximum` input bounds and a `role` of minimum, maximum or preference.
+  It describes scoped rules, not the source of a resolved value. Existing net
+  classes and board defaults still have their own commands.
+- `electrical_intent` includes working voltage, maximum continuous current and
+  allowed temperature rise on a net or net class.
+  Impedance, length and delay targets are reserved.
+- `matching_group` points to [board matching groups](../formats/matching-groups.md)
+  for length tolerance and intra-pair skew. These limits are not pair-class defaults.
+- `pair_class` reserves pair targets, and `routing_policy` reserves layer,
+  via and reference-net requirements. A logical reference requirement is
+  distinct from [board reference planes](reference-planes.md).
+
+Discovery does not inspect assignments, resolve conflicts or verify physical
+support. Neither a width nor a layer name establishes impedance, delay or
+reference coverage. Use the owner's inspection command for actual records.
+
 ## The rule record
 
 | Field | Meaning |
@@ -130,7 +157,10 @@ Rules are an optional `design_rules` record in `project.json` after the net
 classes. They use `pcbcraft-project/68` or the format already required by other
 features, such as `/69` for assembly variants. They add no format number.
 Earlier project headers refuse the record, and builds that do
-not know it refuse it as an unknown field:
+not know it refuse it as an unknown field. The record uses
+`pcbcraft-design-rules/1` unless a rule has a `nets` term; then it uses
+`pcbcraft-design-rules/2`. Each label must match the content. Builds that
+read only `/1` refuse a `/2` record, but still open projects without net-scoped rules:
 
 ```json
   "design_rules": {"format":"pcbcraft-design-rules/1","rules":[
@@ -141,3 +171,13 @@ not know it refuse it as an unknown field:
 Each rule is on its own line, in ascending UUID order. A project without rules
 omits the record, so its bytes are unchanged. Board documents do not change. See
 [project storage](../formats/native-project-storage.md#design-rule-records).
+
+### Opening a project in a build that reads only `/1`
+
+Such a build refuses the whole project, or a recovery entry, once it holds a
+net-scoped rule. Nothing is lost: open the project or recover the entry in a
+build that reads `/2`, and use Save As to make a separate copy. In the copy,
+remove each rule with a `nets` term, or replace its `nets` term with a board or
+class term, and save. The copy then uses `/1`. Removing only the `nets` term can
+make a rule apply to more objects, so check each replacement before saving.
+Keep the original project, which still holds the latest work.

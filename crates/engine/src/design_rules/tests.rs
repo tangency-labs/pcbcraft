@@ -239,6 +239,10 @@ fn design_rule_record_round_trips_and_refuses_earlier_headers() {
         assert_eq!(format_of(&documents), CURRENT_PROJECT_FORMAT);
         assert!(!original_text.contains("design_rules"), "{original_text}");
         assert!(text.contains("\"design_rules\": {\"format\":\"pcbcraft-design-rules/1\",\"rules\":[\n    {"), "{text}");
+        // Geometry checks measure exactly the bytes the writer adds for the record.
+        let entry = crate::persistence::design_rules_entry(session.project().unwrap().design_rules()).unwrap();
+        assert!(text.contains(&entry), "{text}");
+        assert_eq!(documents[ENTRY_POINT].len(), original[ENTRY_POINT].len() + entry.len());
         assert_eq!(reopen(&session)[0].id, rule);
         let refuse = |text: String| {
             let mut changed = documents.clone();
@@ -373,6 +377,69 @@ fn the_first_rule_adopts_storage_in_a_historical_project() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
 }
 
+/// One owner per kind; specialist targets must not become scalar design-rule fields.
+#[test]
+fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
+    let mut author = Session::default();
+    author.apply("project.new", &json!({})).unwrap();
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(author.snapshot().unwrap());
+    let before = reader.revision();
+    let reply = reader.execute(KINDS, &json!({})).unwrap();
+    assert_eq!(reply["format"], "pcbcraft-rule-kinds/1");
+    assert_eq!(reply["evaluation"], "not_evaluated");
+    assert_eq!(reply["revision"], before);
+    let mut owners = std::collections::BTreeMap::new();
+    for row in reply["kinds"].as_array().unwrap() {
+        let kind = row["kind"].as_str().unwrap();
+        let owner = row["owner"].as_str().unwrap();
+        assert!(owners.insert(kind, owner).is_none(), "duplicate {kind}");
+        let expected = match owner {
+            "design_rule" => json!(CREATE),
+            "matching_group" => json!(crate::board::matching_groups::CREATE),
+            "electrical_intent" if matches!(kind, "working_voltage" | "maximum_continuous_current" | "allowed_temperature_rise") => {
+                json!(crate::nets::intent::SET)
+            }
+            "electrical_intent" | "routing_policy" | "pair_class" => Value::Null,
+            _ => panic!("unknown owner for {kind}"),
+        };
+        assert_eq!(row.get("authoring_command"), Some(&expected));
+        if owner == "design_rule" {
+            assert_eq!(row["targets"], json!(["project", "board", "net_class", "net"]));
+        } else if owner == "electrical_intent" && !expected.is_null() {
+            assert_eq!(row["targets"], json!(["net", "net_class"]));
+            let unit = match kind {
+                "working_voltage" => "V",
+                "maximum_continuous_current" => "A",
+                "allowed_temperature_rise" => "K",
+                _ => panic!("unexpected authored electrical_intent kind {kind}"),
+            };
+            assert_eq!(row["unit"], unit);
+        }
+        if let Some(command) = expected.as_str() {
+            assert!(crate::command(command).is_some());
+        }
+    }
+    for property in Property::ALL {
+        assert_eq!(owners.remove(property.as_str()), Some("design_rule"));
+    }
+    for (owner, kinds) in [
+        ("matching_group", &["tolerance", "max_pair_skew_nm"][..]),
+        ("electrical_intent", &["working_voltage", "maximum_continuous_current", "allowed_temperature_rise"]),
+        ("electrical_intent", &["impedance_target", "impedance_tolerance", "max_length_nm", "max_delay_ps"]),
+        ("routing_policy", &["allowed_layers", "allowed_vias", "reference_net"]),
+        ("pair_class", &["pair_gap_nm", "pair_width_nm", "max_uncoupled_length_nm", "max_skew_nm"]),
+    ] {
+        for kind in kinds {
+            assert_eq!(owners.remove(kind), Some(owner), "{kind}");
+        }
+    }
+    assert!(owners.is_empty());
+    assert!(reader.execute(KINDS, &json!({"kind":"clearance_nm"})).is_err());
+    assert_eq!(reader.execute(KINDS, &json!({})).unwrap(), reply);
+    assert_eq!(reader.revision(), before);
+}
+
 /// A read-only session may inspect rules but not edit them.
 #[test]
 fn read_only_sessions_inspect_but_do_not_edit_rules() {
@@ -466,6 +533,164 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
     let mut bad_record = entry.clone();
     bad_record["design_rules"] = json!([FORMAT, entry["design_rules"]["rules"]]);
     refuse_entry(bad_record);
+}
+
+/// A rule with every scope term at its id limit, built directly: geometry checks measure rules
+/// without checking their scopes against the project's catalogs.
+fn wide_rule(id: u128) -> Arc<Rule> {
+    let ids: Vec<Uuid> = (1..=MAX_SCOPE_IDS as u128).map(Uuid::from_u128).collect();
+    let scope = Scope { boards: Some(ids.clone()), net_classes: Some(ids.clone()), nets: Some(ids) };
+    let enabled = Enabled { live: true, full: true };
+    let draft = Draft { name: "Wide".into(), kind: Property::ClearanceNm, scope, value_nm: 0, priority: 0, enabled };
+    Arc::new(Rule::from_draft(Uuid::from_u128(id), 1, draft))
+}
+
+/// Disposable geometry checks leave rules out of their encoding, so a net the temporary registry
+/// lacks refuses nothing, but they still count the rules' saved bytes: a candidate whose rules
+/// would overflow `project.json` is refused before publication, as the full encoding refuses it.
+#[test]
+fn geometry_checks_count_saved_rule_bytes_against_the_document_limits() {
+    let project = Project::clone(&board_fixture().snapshot().unwrap());
+    let mut small = project.clone();
+    small.design_rules = Arc::new(vec![wide_rule(1)]);
+    assert!(crate::clipboard::validate_candidate(small).is_ok());
+    let mut large = project;
+    large.design_rules = Arc::new((1..=MAX_RULES as u128).map(wide_rule).collect());
+    assert!(crate::persistence::design_rules_entry(&large.design_rules).unwrap().len() > crate::persistence::MAX_DOCUMENT_BYTES);
+    let error = crate::clipboard::validate_candidate(large).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+}
+
+/// A valid project-wide rule; `id` also numbers its name.
+fn project_rule(id: u128) -> Arc<Rule> {
+    let enabled = Enabled { live: true, full: true };
+    let draft = Draft {
+        name: format!("Project clearance {id:04}"),
+        kind: Property::ClearanceNm,
+        scope: Scope::default(),
+        value_nm: 100_000,
+        priority: 0,
+        enabled,
+    };
+    Arc::new(Rule::from_draft(Uuid::from_u128(id), 1, draft))
+}
+
+/// The writer retries an expanded membership encoding once with compact memberships when a byte
+/// limit is exceeded, and geometry checks give the omitted rule bytes the same retry. In a
+/// schematic project whose expanded `project.json` is one byte under the limit, the most rules
+/// that fit beside compact memberships are accepted, as Save accepts them; one more is refused.
+/// When the encoder has already restarted with compact memberships on its own, no second encoding runs.
+#[test]
+fn geometry_checks_retry_compact_memberships_with_the_saved_rule_bytes() {
+    use crate::{
+        persistence::{DocumentsEncoder, MAX_DOCUMENT_BYTES, design_rules_entry},
+        schematic::{GRID_NM, fields::Field},
+    };
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    let spacing = 12 * GRID_NM;
+    for index in 0..MAX_DOCUMENT_BYTES.div_ceil(64 * 2048) {
+        edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64 * spacing,"y_nm":(index / 64) as i64 * spacing})).unwrap();
+    }
+    for index in 0..4 {
+        edit(&mut session, crate::part_groups::CREATE, json!({"name":format!("Group {index}")})).unwrap();
+    }
+    let groups: Vec<Uuid> = session.project().unwrap().part_groups().groups.iter().map(|group| group.id).collect();
+    let members: Vec<String> = session.project().unwrap().part_instance_addresses().take(16).collect();
+    for member in &members {
+        edit(&mut session, crate::part_groups::SET_GROUPS, json!({"part_instance":member,"groups":groups})).unwrap();
+    }
+    let mut project = Project::clone(session.project().unwrap());
+    assert!(!project.prefer_compact_part_groups);
+    assert_eq!(project.part_group_memberships().len(), 64);
+    for part in Arc::make_mut(&mut project.components).values_mut() {
+        for index in 1..=64 {
+            part.metadata.fields.insert(Uuid::from_u128(index).to_string(), Field { name: format!("Padding {index}"), value: String::new() });
+        }
+    }
+    let entry_len = |project: &Project| encode_documents(Arc::new(project.clone())).unwrap()[ENTRY_POINT].len();
+    let mut remaining = MAX_DOCUMENT_BYTES - 1 - entry_len(&project);
+    // ASCII padding grows the canonical entry point by precisely one byte per character.
+    for part in Arc::make_mut(&mut project.components).values_mut() {
+        for field in part.metadata.fields.values_mut() {
+            let count = remaining.min(2048);
+            field.value = "x".repeat(count);
+            remaining -= count;
+        }
+    }
+    assert_eq!(remaining, 0);
+    assert_eq!(entry_len(&project), MAX_DOCUMENT_BYTES - 1);
+    let compact = entry_len(&Project { prefer_compact_part_groups: true, ..project.clone() });
+    // Compact memberships free `saved` bytes, so rules of up to `saved + 1` bytes fit beside them.
+    let saved = MAX_DOCUMENT_BYTES - 1 - compact;
+    let rule_list = |count: usize| -> Arc<Vec<Arc<Rule>>> { Arc::new((1..=count as u128).map(project_rule).collect()) };
+    assert!(design_rules_entry(&rule_list(1)).unwrap().len() <= saved + 1, "one rule must fit beside compact memberships");
+    let refused = (2..=MAX_RULES).find(|&count| design_rules_entry(&rule_list(count)).unwrap().len() > saved + 1).unwrap();
+
+    // Two more bytes make the expanded encoding overflow on its own, so the encoder restarts with
+    // compact memberships by itself. That is the one restart: omitted bytes that overflow the
+    // compact encoding are refused without encoding it again, so the check does exactly the work
+    // of the plain encoding whether it accepts or refuses.
+    let mut alone = project.clone();
+    let padded = Arc::make_mut(&mut alone.components)
+        .values_mut()
+        .flat_map(|part| part.metadata.fields.values_mut())
+        .find(|field| field.value.len() + 2 <= 2048)
+        .unwrap();
+    padded.value.push_str("xx");
+    let alone = Arc::new(alone);
+    let mut plain = DocumentsEncoder::new(alone.clone());
+    let plain_documents = loop {
+        if let Some(documents) = plain.step(256).unwrap() {
+            break documents;
+        }
+    };
+    assert_eq!(plain_documents[ENTRY_POINT].len(), compact + 2);
+    let headroom = MAX_DOCUMENT_BYTES - (compact + 2);
+    for (omitted, fits) in [(headroom, true), (headroom + 1, false)] {
+        let mut checked = DocumentsEncoder::new(alone.clone());
+        let result = checked.finish_with_omitted_entry_bytes(omitted);
+        assert_eq!(checked.work_done(), plain.work_done(), "{omitted} omitted bytes");
+        match result {
+            Ok(documents) => assert!(fits && documents == plain_documents, "{omitted} omitted bytes"),
+            Err(error) => assert!(!fits && error.contains("size limit"), "{error}"),
+        }
+    }
+
+    let mut fits = project.clone();
+    fits.design_rules = rule_list(refused - 1);
+    // More than one byte of rules overflows the expanded encoding, so only the retry accepts it.
+    assert!(design_rules_entry(&fits.design_rules).unwrap().len() > 1);
+    let written = encode_documents(Arc::new(fits.clone())).unwrap();
+    assert!(String::from_utf8_lossy(&written[ENTRY_POINT]).contains("\"compact_part_group_memberships\""));
+    let accepted = crate::clipboard::validate_candidate(fits).unwrap();
+    assert!(!accepted.prefer_compact_part_groups);
+    assert_eq!(accepted.design_rules().len(), refused - 1);
+
+    let mut over = project;
+    over.design_rules = rule_list(refused);
+    assert!(encode_documents(Arc::new(over.clone())).unwrap_err().contains("size limit"));
+    let error = crate::clipboard::validate_candidate(over).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+}
+
+/// Omitted bytes meet the writer's per-document and folder-total limits at their exact boundaries.
+#[test]
+fn omitted_entry_bytes_meet_the_exact_document_limits() {
+    use crate::persistence::{Documents, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES, check_omitted_entry_bytes};
+    let mut documents = Documents::new();
+    documents.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES - 10]);
+    assert!(check_omitted_entry_bytes(&documents, 10).is_ok());
+    assert!(check_omitted_entry_bytes(&documents, 11).unwrap_err().contains(ENTRY_POINT));
+    documents.insert(ENTRY_POINT.to_owned(), vec![b' '; 10]);
+    let mut rest = MAX_DOCUMENTS_BYTES - 10 - 5;
+    while rest > 0 {
+        let size = rest.min(MAX_DOCUMENT_BYTES);
+        documents.insert(format!("sheets/{rest}.json"), vec![b' '; size]);
+        rest -= size;
+    }
+    assert!(check_omitted_entry_bytes(&documents, 5).is_ok());
+    assert!(check_omitted_entry_bytes(&documents, 6).unwrap_err().contains("total size limit"));
 }
 
 /// Discovery, committed contract schemas and parameter checks agree on scope-set bounds and

@@ -195,8 +195,8 @@ impl Baseline {
 
     /// Take the archive's writer lock, for a caller that must keep the published archive from
     /// changing while it finishes, such as moving the archived folder to Trash. Hold the
-    /// returned file until done; the lock is released when it is dropped.
-    pub fn lock_archive(&self) -> Result<File, String> {
+    /// returned guard until done; the lock is released when it is dropped.
+    pub fn lock_archive(&self) -> Result<crate::LockedFile, String> {
         lock_archive(&self.path)
     }
 
@@ -377,10 +377,9 @@ fn existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
 
 /// Lock the archive's sibling lock file across publication or verified folder cleanup.
 /// A lock held by another writer fails at once rather than waiting.
-fn lock_archive(path: &Path) -> Result<File, String> {
+fn lock_archive(path: &Path) -> Result<crate::LockedFile, String> {
     let lock = crate::open_archive_save_lock(path).map_err(|error| format!("Could not open save lock: {error}"))?;
-    crate::try_lock(&lock).map_err(|error| format!("Could not lock project for saving: {error}"))?;
-    Ok(lock)
+    crate::LockedFile::try_lock(lock).map_err(|error| format!("Could not lock project for saving: {error}"))
 }
 
 /// Serialize writers using a persistent sibling lock. Stage, flush, check the destination again,

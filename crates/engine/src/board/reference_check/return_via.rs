@@ -18,7 +18,7 @@ use super::{
         track::{Track, Via},
         view::BoardView,
     },
-    Basis, Evidence, LayerBasis, Side, Sides, capture_from_fill, physical_layer_basis, saved_binding_blocker,
+    Basis, Evidence, LayerBasis, ReferenceTarget, Side, Sides, capture_from_fill, physical_layer_basis, saved_binding_blocker,
 };
 use crate::schematic::Point;
 
@@ -278,6 +278,8 @@ fn resolve_profile_layer(view: BoardView<'_>, profile: Option<Uuid>, signal_laye
 }
 
 /// Plan one transition using the same layer-basis and fill-capture rules as reference copper checks.
+/// Each plane layer is judged for the expected return net, so a hatched zone of that net leaves the
+/// layer unavailable rather than counted as a solid plane.
 #[allow(clippy::too_many_arguments)]
 fn plan_transition(
     view: BoardView<'_>,
@@ -335,7 +337,7 @@ fn plan_transition(
                 let union_set: BTreeSet<Uuid> = from_set.union(to_set).copied().collect();
                 let mut layer_bases = Vec::with_capacity(union_set.len());
                 for &layer in &union_set {
-                    let basis = match physical_layer_basis(view, layer) {
+                    let basis = match physical_layer_basis(view, ReferenceTarget { layer, net: *net }) {
                         LayerBasis::NoAuthoredZones => Basis::NoAuthoredZones,
                         LayerBasis::Unresolved(reason) => Basis::Observation(Evidence::Unavailable { reason }),
                         LayerBasis::NeedsFill => {

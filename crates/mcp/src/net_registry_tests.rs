@@ -99,7 +99,9 @@ fn part_group_commands_share_live_and_headless_behavior() {
     session.open_snapshot(snapshot.clone());
     let mut editor = OpenEditor { session, blocked: false };
     let catalog = headless.call("engine.commands", json!({})).unwrap();
-    for command in [groups::CREATE, groups::UPDATE, groups::REMOVE, groups::INSPECT, groups::SET_GROUPS, groups::INSPECT_GROUPS] {
+    for command in
+        [groups::CREATE, groups::UPDATE, groups::REMOVE, groups::INSPECT, groups::SET_GROUPS, groups::INSPECT_GROUPS, groups::FIND_GROUP_CANDIDATES]
+    {
         assert!(catalog.as_array().unwrap().iter().any(|entry| entry["id"] == command));
     }
     let run = |editor: &mut OpenEditor, headless: &mut Headless, request: Value| {
@@ -117,6 +119,12 @@ fn part_group_commands_share_live_and_headless_behavior() {
     let query = json!({"command":groups::INSPECT_GROUPS,"inspect":false,"params":{}});
     let report = run(&mut editor, &mut headless, query);
     assert_eq!(report["part_instance_memberships"], json!([{"part_instance":part_instance,"groups":[group]}]));
+    let revision = editor.session.revision();
+    let query = json!({"command":groups::FIND_GROUP_CANDIDATES,"inspect":false,"params":{"field":"Rating","pattern":"*"}});
+    let preview = run(&mut editor, &mut headless, query);
+    assert!(preview.get("project").is_none());
+    assert!(preview["candidates"].is_array());
+    assert_eq!((preview["revision"].clone(), editor.session.revision()), (json!(revision), revision));
     call_editor(&mut editor, &json!({"method":"engine.execute","params":{"command":"edit.undo","params":{}}})).unwrap();
     assert_eq!(
         pcbcraft_engine::persistence::encode_documents(editor.session.snapshot().unwrap()).unwrap(),
@@ -1629,4 +1637,108 @@ fn create_pair_replies_with_the_record_in_live_and_headless() {
         assert_eq!((reply["pair"]["positive"].clone(), reply["pair"]["negative"].clone()), (positive.clone(), negative.clone()));
         assert!(reply["pair"].get("state").is_none());
     }
+}
+
+/// Part-field candidate previews publish the same constrained field/pattern schemas on live and
+/// headless adapters, respect modal guards, refuse malformed inputs identically without mutating
+/// state, and return matching part instances with their group sets when inspection is off.
+#[test]
+fn part_group_field_preview_keeps_live_and_headless_payload() {
+    use pcbcraft_engine::{error_codes::ErrorCode, part_groups as groups};
+    let mut setup = circuit(2);
+    let part_instance = setup.project().unwrap().part_instance_addresses().next().unwrap();
+    let symbol = setup.project().unwrap().symbols().iter().find(|sym| sym.component_id() == part_instance).unwrap().id();
+    let part = setup.project().unwrap().components().find(|p| p.id() == part_instance).unwrap();
+    let (reference, value, mut metadata) = (part.reference().to_owned(), part.value().to_owned(), part.metadata.clone());
+    metadata.fields.insert(
+        pcbcraft_engine::schematic::fields::new_id().unwrap(),
+        pcbcraft_engine::schematic::fields::Field { name: "Rating".into(), value: "HV\"界\\".into() },
+    );
+    apply(&mut setup, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":value,"metadata":metadata}));
+    apply(&mut setup, groups::CREATE, json!({"name":"HighVoltage"}));
+    let group = setup.project().unwrap().part_groups().groups[0].id;
+    apply(&mut setup, groups::SET_GROUPS, json!({"part_instance":part_instance,"groups":[group]}));
+
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut session = Session::default();
+    session.open_snapshot(snapshot.clone());
+    let revision = session.revision();
+    let mut editor = OpenEditor { session, blocked: false };
+    let command = groups::FIND_GROUP_CANDIDATES;
+
+    let catalogs = [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap()];
+    for catalog in catalogs {
+        let entry = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == command).unwrap();
+        let field_schema = &entry["params"]["properties"]["field"];
+        assert_eq!(field_schema["minLength"], 1);
+        assert_eq!(field_schema["maxLength"], 64);
+        assert!(field_schema["pattern"].as_str().unwrap().ends_with("(?![\\s\\S])"));
+        let pattern_schema = &entry["params"]["properties"]["pattern"];
+        assert_eq!(pattern_schema["minLength"], 1);
+        assert_eq!(pattern_schema["maxLength"], 200);
+        assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])");
+    }
+
+    let request = json!({"command":command,"inspect":false,"params":{"field":"Rating","pattern":"HV*"}});
+    editor.blocked = true;
+    let blocked = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err();
+    assert_eq!(blocked.code(), ErrorCode::Unavailable.as_str());
+    assert!(blocked.message().contains("dialog"));
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    assert_eq!(editor.session.revision(), revision);
+    editor.blocked = false;
+
+    for bad_params in [
+        json!({"field":"","pattern":"HV*"}),
+        json!({"field":" Rating","pattern":"HV*"}),
+        json!({"field":"Rating\u{3000}","pattern":"HV*"}),
+        json!({"field":"Rat\u{85}ing","pattern":"HV*"}),
+        json!({"field":"Rating","pattern":""}),
+        json!({"field":"Rating","pattern":"HV\n"}),
+    ] {
+        let bad = json!({"command":command,"inspect":false,"params":bad_params});
+        let live_err = call_editor(&mut editor, &json!({"method":"engine.execute","params":bad})).unwrap_err();
+        let headless_err = headless.call("engine.execute", bad).unwrap_err();
+        assert_eq!(live_err.code(), ErrorCode::InvalidParams.as_str());
+        assert_eq!(headless_err.code(), ErrorCode::InvalidParams.as_str());
+        assert_eq!(live_err.message(), headless_err.message());
+        assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+        assert_eq!(editor.session.revision(), revision);
+    }
+
+    for field in ["\u{feff}Rating", "Rating\u{feff}", "Rat\u{3000}ing"] {
+        let query = json!({"command":command,"inspect":false,"params":{"field":field,"pattern":"*"}});
+        let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":query})).unwrap();
+        assert_eq!(live, headless.call("engine.execute", query).unwrap());
+        assert_eq!(live["candidates"], json!([]));
+    }
+    let result = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    assert_eq!(result, headless.call("engine.execute", request.clone()).unwrap());
+    assert_eq!(result["revision"], json!(revision));
+    assert_eq!(result["field"], "Rating");
+    assert_eq!(result["pattern"], "HV*");
+    assert_eq!(result["candidates"], json!([{"part_instance":part_instance,"value":"HV\"界\\","groups":[group]}]));
+    assert!(result.get("project").is_none());
+
+    let wire = json!({"method":"engine.execute","params":request});
+    let frame_len = serde_json::to_vec(&crate::live::success_reply(&wire, result.clone())).unwrap().len();
+    let before = editor.session.inspect();
+    for timed in [false, true] {
+        let mut run = |limit| {
+            let authorize = || panic!("preview requested a commit");
+            if timed {
+                crate::live::call_editor_with_commit_limit_timed(&mut editor, &wire, limit, &mut crate::timing::EditorTiming::default(), authorize)
+            } else {
+                crate::live::call_editor_with_commit_limit(&mut editor, &wire, limit, authorize)
+            }
+        };
+        assert_eq!(run(frame_len).unwrap(), result);
+        let error = run(frame_len - 1).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
+        assert!(error.message().contains("narrower"));
+    }
+    assert_eq!(before, editor.session.inspect());
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    assert_eq!(editor.session.revision(), revision);
 }

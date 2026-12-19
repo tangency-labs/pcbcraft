@@ -1,6 +1,6 @@
 //! Exercise unary rule selection with real promoted nets and class bindings.
 use super::*;
-use crate::design_rules::{CREATE, INSPECT};
+use crate::design_rules::{CREATE, FORMAT, INSPECT, NET_FORMAT};
 
 fn add(s: &mut Session, scope: &Value, priority: u32, live: bool, full: bool) {
     apply(
@@ -69,6 +69,34 @@ fn unrelated_paste_preserves_net_rule_and_winner_after_reopen() {
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
     check(&mut reopened);
+}
+
+/// A net-scoped rule needs the newer record vocabulary, and each label must match its content.
+/// Once no rule names a net, the earlier vocabulary and bytes return.
+#[test]
+fn net_scopes_select_the_newer_rule_vocabulary_only_while_present() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let net = promote(&mut s, &pins[0]);
+    add(&mut s, &json!({}), 0, true, true);
+    let text = |documents: &crate::persistence::Documents| String::from_utf8(documents[ENTRY_POINT].clone()).unwrap();
+    let earlier = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(text(&earlier).contains(&format!("\"design_rules\": {{\"format\":\"{FORMAT}\"")), "{}", text(&earlier));
+    add(&mut s, &json!({"nets":[net]}), 0, true, true);
+    let documents = encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved = text(&documents);
+    assert!(saved.contains(&format!("\"design_rules\": {{\"format\":\"{NET_FORMAT}\"")), "{saved}");
+    assert!(!saved.contains(FORMAT), "{saved}");
+    assert_eq!(decode_documents(&documents).unwrap().design_rules(), s.project().unwrap().design_rules());
+    // The earlier label on a net scope, and the newer label without one, are both refused.
+    let mut relabeled = documents.clone();
+    relabeled.insert(ENTRY_POINT.into(), saved.replace(NET_FORMAT, FORMAT).into_bytes());
+    assert!(decode_documents(&relabeled).unwrap_err().contains(NET_FORMAT));
+    let mut overstated = earlier.clone();
+    overstated.insert(ENTRY_POINT.into(), text(&earlier).replace(FORMAT, NET_FORMAT).into_bytes());
+    assert!(decode_documents(&overstated).unwrap_err().contains(NET_FORMAT));
+    apply(&mut s, "edit.undo", json!({}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
 }
 
 #[test]

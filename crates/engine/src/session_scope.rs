@@ -116,6 +116,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
+            | board::statistics::STATISTICS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
@@ -127,6 +128,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::reference_check::CHECK
             | board::plane_zone::PREVIEW_PLANE_ZONE
             | CHECK_ASSEMBLY
+            | board::height::CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
             | INSPECT_PAD_OPENINGS
@@ -142,6 +144,7 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::COMPARE_BOM
             | net_classes::INSPECT
             | design_rules::INSPECT
+            | design_rules::KINDS
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
@@ -158,6 +161,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::matching_groups::INSPECT
             | board::matching_groups::report::REPORT
             | part_instances::INSPECT_FIELDS
+            | part_groups::FIND_GROUP_CANDIDATES
             | sources::LIST
             | sources::SEARCH
             | sources::AVAILABLE_REVISIONS
@@ -173,6 +177,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | sources::PREVIEW_FOOTPRINT_REVISION
+            | sources::PREVIEW_LOCAL_FOOTPRINT
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
             | sources::PREPARE_MODEL_IMPORT
