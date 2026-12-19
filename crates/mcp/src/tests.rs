@@ -5300,10 +5300,10 @@ fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
         let rev = setup.revision();
         setup.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10 * MM,"y_nm":0,"expected_revision":rev})).unwrap();
     }
-    let symbols: Vec<_> = setup.project().unwrap().symbols().iter().map(|s| (s.id(), s.component)).collect();
+    let symbols: Vec<_> = setup.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    let components: Vec<Value> = setup.inspect()["project"]["components"].as_array().unwrap().iter().map(|c| c["id"].clone()).collect();
     let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
-    for ((_, component), (x, y)) in symbols.iter().zip(places) {
-        let component = format!("component-{component}");
+    for (component, (x, y)) in components.iter().zip(places) {
         let rev = setup.revision();
         setup
             .apply(
@@ -5325,7 +5325,7 @@ fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
         setup
             .apply(
                 pcbcraft_engine::CONNECT_PINS,
-                &json!({"from":{"symbol":symbols[from].0,"terminal":"2"},"to":{"symbol":symbols[to].0,"terminal":"1"},"expected_revision":rev}),
+                &json!({"from":{"symbol":symbols[from],"terminal":"2"},"to":{"symbol":symbols[to],"terminal":"1"},"expected_revision":rev}),
             )
             .unwrap();
     }
