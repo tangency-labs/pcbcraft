@@ -244,6 +244,20 @@ fn a_tool_works_on_the_current_board() {
     assert_eq!(shown(&h), Shown::Earlier);
 }
 
+/// The Test Points form shows its points on the current board, so opening it leaves the earlier one.
+#[test]
+fn test_points_open_on_the_current_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    h.state_mut().begin_choose_test_points();
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::TestPoints(_)));
+    assert_eq!(h.state().views.active.board.compare.shown, Shown::Current);
+}
+
 /// A place chosen in a report of the current board returns the canvas to that board, so the
 /// objects can be seen and are selected.
 #[test]
