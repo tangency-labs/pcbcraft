@@ -7,14 +7,14 @@
 
 use super::super::symbols::native_id;
 use super::convert_as;
+use super::import::{counted, native_ids};
 use crate::library::sources::{Documents, NativeSource, check_documents};
 use pcbcraft_kicad::symbol_library::{SymbolLibrary, read_symbol_directory, read_symbol_library};
 
 /// The largest KiCad symbol library, packed file or unpacked files together, in bytes.
 pub use pcbcraft_kicad::symbol_library::MAX_BYTES;
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// The license recorded for a KiCad library, whose files don't state one.
 pub const LICENSE: &str = "Not stated; see the KiCad library's own terms";
@@ -91,32 +91,6 @@ pub fn library_source(library: &SymbolLibrary, id: &str, name: &str) -> Result<N
     let mut source = NativeSource::load(&documents)?;
     source.add_adapter_problems(problems);
     Ok(source.browse_only(PLACEMENT_REFUSAL))
-}
-
-/// The native IDs of symbols named `names`, in order. A name whose [`native_id`] no other name
-/// shares keeps it; names that share one each get `-` and six hex digits of the SHA-256 of the
-/// exact name added, so `+3V3` and `-3V3` stay apart and neither ID depends on the other's
-/// position in the library.
-fn native_ids<'a>(names: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
-    let mut uses: BTreeMap<String, usize> = BTreeMap::new();
-    for name in names.clone() {
-        *uses.entry(native_id(name)).or_default() += 1;
-    }
-    names
-        .map(|name| {
-            let id = native_id(name);
-            if uses[&id] == 1 {
-                return id;
-            }
-            let digest = Sha256::digest(name.as_bytes());
-            format!("{id}-{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2])
-        })
-        .collect()
-}
-
-/// A library note with how often it applied, when more than once.
-fn counted(what: &str, count: usize) -> String {
-    if count > 1 { format!("{what} ({count} times)") } else { what.to_owned() }
 }
 
 #[cfg(test)]

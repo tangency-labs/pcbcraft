@@ -76,6 +76,8 @@ pub fn convert_library_symbol(symbol: &LibrarySymbol) -> Result<ConvertedLibrary
 /// [`convert_library_symbol`] with the native ID chosen by the caller, which must be a valid
 /// native ID: a library source gives symbols whose names map to the same ID distinct ones.
 fn convert_as(symbol: &LibrarySymbol, id: String) -> Result<ConvertedLibrarySymbol, String> {
+    #[cfg(test)]
+    CONVERSIONS.with(|count| count.set(count.get() + 1));
     let read = symbol.symbol.as_ref().map_err(Clone::clone)?;
     if let Some((what, _)) = symbol.lost.iter().find_map(|lost| lost.iter().next()) {
         return Err(format!("reading it left out what could carry a connection: {what}"));
@@ -146,6 +148,13 @@ fn convert_as(symbol: &LibrarySymbol, id: String) -> Result<ConvertedLibrarySymb
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many symbols [`convert_as`] began to convert on this thread, so a test can check
+    /// what converting one symbol leaves alone.
+    pub(crate) static CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The native default fields of a symbol: its datasheet, and its description (`Description`,
 /// or KiCad 6's `ki_description`). Blank values and `~` are left out; a value longer than
 /// [`MAX_FIELD_CHARS`] or holding control characters is shortened and stripped, with a note.
@@ -165,6 +174,7 @@ fn default_fields(symbol: &pcbcraft_kicad::schematic::LibSymbol, report: &mut Re
     fields
 }
 
+pub mod import;
 pub mod source;
 
 #[cfg(test)]

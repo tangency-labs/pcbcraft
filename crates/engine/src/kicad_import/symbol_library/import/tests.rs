@@ -1,0 +1,74 @@
+use super::*;
+use crate::kicad_import::symbol_library::{CONVERSIONS, convert_library_symbol};
+use pcbcraft_kicad::symbol_library::{read_symbol_directory, read_symbol_library};
+
+const KICAD10: &str = include_str!("../../../../../kicad/tests/fixtures/symbols-kicad10.kicad_sym");
+const BROKEN: &str = include_str!("../../../../../kicad/tests/fixtures/symbols-broken.kicad_sym");
+const DIRECTORY: [(&str, &str); 3] = [
+    ("R_TEST.kicad_sym", include_str!("../../../../../kicad/tests/fixtures/symbols-kicad10.kicad_symdir/R_TEST.kicad_sym")),
+    ("R_TEST_1K.kicad_sym", include_str!("../../../../../kicad/tests/fixtures/symbols-kicad10.kicad_symdir/R_TEST_1K.kicad_sym")),
+    ("R_TEST_1K_PRECISE.kicad_sym", include_str!("../../../../../kicad/tests/fixtures/symbols-kicad10.kicad_symdir/R_TEST_1K_PRECISE.kicad_sym")),
+];
+
+/// The position of the symbol named `name`, which must be in `library`.
+fn position(library: &KicadSymbolLibrary, name: &str) -> usize {
+    library.symbols().iter().position(|symbol| symbol.name == name).unwrap_or_else(|| panic!("no symbol {name}"))
+}
+
+/// Each symbol converts through the index as it does from the whole library read at once, with
+/// the same text and revision, or is refused for the same reason; packed and unpacked alike.
+#[test]
+fn symbols_convert_as_from_the_whole_library() {
+    let packed = (KicadSymbolLibrary::packed(KICAD10).unwrap(), read_symbol_library(KICAD10).unwrap());
+    let broken = (KicadSymbolLibrary::packed(BROKEN).unwrap(), read_symbol_library(BROKEN).unwrap());
+    let unpacked = (
+        KicadSymbolLibrary::unpacked(DIRECTORY.map(|(file, text)| (file.to_owned(), text))).unwrap(),
+        read_symbol_directory(DIRECTORY).unwrap(),
+    );
+    for (library, whole) in [packed, broken, unpacked] {
+        for (position, symbol) in whole.symbols.iter().enumerate() {
+            let indexed = library.convert(position).map(|converted| (converted.text, converted.revision));
+            let direct = convert_library_symbol(symbol).map(|converted| (converted.text, converted.revision));
+            assert_eq!(indexed, direct, "{}", symbol.name);
+        }
+    }
+}
+
+/// Names that map to the same native ID get distinct ones; a position past the end is refused,
+/// and the library's own notes are listed as its problems.
+#[test]
+fn native_ids_and_library_problems() {
+    let library = KicadSymbolLibrary::packed(
+        r#"(kicad_symbol_lib (version 20251024) (symbol "+3V3" (power) (property "Value" "+3V3" (at 0 0 0))) (symbol "-3V3" (power) (property "Value" "-3V3" (at 0 0 0))) (oddity))"#,
+    )
+    .unwrap();
+    let ids: Vec<&str> = (0..2).map(|position| library.native_id(position).unwrap().unwrap()).collect();
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(native_ids(["+3V3", "-3V3"].into_iter()), ids);
+    assert_eq!(library.native_id(2), None);
+    assert_eq!(library.convert(2).unwrap_err(), "the library has no such symbol");
+    assert_eq!(library.problems(), ["library item `oddity` left out"]);
+    let empty = KicadSymbolLibrary::packed("(kicad_symbol_lib (version 20251024))").unwrap();
+    assert_eq!(empty.problems(), ["the library has no symbols"]);
+}
+
+/// Previewing or importing one symbol converts that symbol only, even when the library's other
+/// symbols together are larger than a native library may be (review of #1471).
+#[test]
+fn converting_one_symbol_leaves_the_others_unconverted() {
+    // Two symbols whose descriptions alone take more than a native library may hold, beside the
+    // fixture's resistors.
+    let filler = "x".repeat(crate::library::sources::MAX_SOURCE_BYTES / 2 + 1);
+    let big = |name: &str| format!(r#" (symbol "{name}" (property "Value" "{name}" (at 0 0 0)) (property "Description" "{filler}" (at 0 0 0)))"#);
+    let end = KICAD10.rfind(')').unwrap();
+    let text = format!("{}{}{})", &KICAD10[..end], big("BIG_A"), big("BIG_B"));
+    assert!(text.len() > crate::library::sources::MAX_SOURCE_BYTES);
+    let library = KicadSymbolLibrary::packed(text).unwrap();
+
+    let before = CONVERSIONS.with(|count| count.get());
+    assert!(library.convert(position(&library, "R_TEST")).is_ok());
+    assert_eq!(CONVERSIONS.with(|count| count.get()), before + 1);
+    // A derived symbol reads its parents but converts only itself.
+    assert!(library.convert(position(&library, "R_TEST_1K_PRECISE")).is_ok());
+    assert_eq!(CONVERSIONS.with(|count| count.get()), before + 2);
+}
