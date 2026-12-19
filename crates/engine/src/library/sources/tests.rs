@@ -1324,7 +1324,7 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     });
     conflicting_source.extend_git_history(conflicting_history).unwrap();
     let error = catalog.install("personal", Arc::new(conflicting_source)).unwrap_err();
-    assert!(matches!(error, CommandError::InvalidParams(message) if message.contains("Conflicting Git revision history")), "{error}");
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("Conflicting Git revision history")), "{error}");
     assert_eq!(catalog.generation(), generation);
     assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
     assert_eq!(catalog.observed["personal"].len(), MAX_FILES);

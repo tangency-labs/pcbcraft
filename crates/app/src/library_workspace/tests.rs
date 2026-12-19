@@ -2213,11 +2213,11 @@ fn library_header_matches_git_identity_before_reporting_offline_cached() {
     };
     run_git(&["init", "--quiet", "--template="]);
     for (rel, text) in [
-        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
-        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
-        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
-        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
-        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("library.json", include_str!("../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../examples/native-parts/parts/resistor.json")),
     ] {
         let path = remote.join("native").join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2247,7 +2247,7 @@ fn library_header_matches_git_identity_before_reporting_offline_cached() {
         ),
         (
             "symbols/resistor.json".into(),
-            include_str!("../../../../../examples/native-parts/symbols/resistor.json").replace("native-parts-demo", "live-temp"),
+            include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("native-parts-demo", "live-temp"),
         ),
     ]);
     app.session.execute(pcbcraft_engine::library::sources::LOAD, &json!({"source": "git-shared", "documents": live_docs})).unwrap();
