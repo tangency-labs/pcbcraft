@@ -191,3 +191,14 @@ fn an_undeclared_thickness_is_refused() {
     session.open_snapshot(project);
     assert_eq!(run(&session, Options::default()).unwrap_err(), AssemblyError::NoFinishedThickness);
 }
+
+/// A set cancellation flag stops the export before it reads models or writes the STEP file.
+#[test]
+fn cancelled_export_returns_none() {
+    let session = example();
+    let project = session.project().unwrap();
+    let catalog = session.model_catalog();
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let result = super::export_cancellable(project, board_view(&session), Some(&*catalog), Options::default(), &cancelled).unwrap();
+    assert!(result.is_none());
+}

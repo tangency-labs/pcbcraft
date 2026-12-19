@@ -6,11 +6,15 @@
 //! builds the solids and writes the STEP text on a worker thread, so the editor keeps drawing.
 //! The form stays open with a progress line until the worker reports; its bytes then go to the
 //! export slot's save dialog, or its refusal to the form's error line. Cancel closes the form at
-//! once and drops a running export's result.
+//! once, signals a running export to stop at its next step and drops its result.
 
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
 };
 
 use crate::{Dialog, PcbApp, ViewId, board_outputs, dialog_target, render_workspace::step_export};
@@ -29,6 +33,17 @@ pub(super) struct Edit {
     running: Option<Running>,
 }
 
+/// Sets the shared cancellation flag when dropped, so Cancel stops a running worker at its next
+/// step.
+#[derive(Debug)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// An export on its worker thread, with where its file is offered when it finishes.
 #[derive(Debug)]
 struct Running {
@@ -36,6 +51,7 @@ struct Running {
     name: String,
     /// The folder the save dialog opens in.
     directory: Option<PathBuf>,
+    _cancel: CancelOnDrop,
     result: Receiver<Result<step_export::Export, String>>,
 }
 
@@ -128,20 +144,24 @@ impl PcbApp {
         let stem = output_recipe::default_file_stem(self.files.project_file_name(&self.session).unwrap_or(&project.name));
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         let (send, result) = mpsc::sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("pcbcraft-step-export".into())
             .spawn(move || {
-                let export = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<step_export::Export, String> {
+                let export = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Option<step_export::Export>, String> {
                     let board = project.board_view(target).ok_or("The project has no board.")?;
-                    step_export::export(&project, board, Some(&*catalog), options).map_err(|error| error.to_string())
+                    step_export::export_cancellable(&project, board, Some(&*catalog), options, &worker_cancel).map_err(|error| error.to_string())
                 }))
                 .unwrap_or_else(|_| Err("The STEP export stopped before it completed.".into()));
-                let _ = send.send(export);
-                ctx.request_repaint();
+                if let Some(result) = export.transpose() {
+                    let _ = send.send(result);
+                    ctx.request_repaint();
+                }
             })
             .map_err(|error| format!("Could not start the STEP export. {error}"))?;
-        Ok(Running { name: format!("{stem}.step"), directory, result })
+        Ok(Running { name: format!("{stem}.step"), directory, _cancel: CancelOnDrop(cancel), result })
     }
 
     /// Hand a finished export's file to the export slot. Parts with no readable model are named
@@ -165,5 +185,21 @@ fn finished(result: &Receiver<Result<step_export::Export, String>>) -> Option<Re
         Ok(result) => Some(result),
         Err(TryRecvError::Empty) => None,
         Err(TryRecvError::Disconnected) => Some(Err("The STEP export stopped before reporting its result.".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dropping a running export signals its worker to stop.
+    #[test]
+    fn dropping_running_sets_the_cancel_flag() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_send, result) = mpsc::sync_channel(1);
+        let running = Running { name: "board.step".into(), directory: None, _cancel: CancelOnDrop(Arc::clone(&cancel)), result };
+        assert!(!cancel.load(Ordering::Relaxed));
+        drop(running);
+        assert!(cancel.load(Ordering::Relaxed));
     }
 }
