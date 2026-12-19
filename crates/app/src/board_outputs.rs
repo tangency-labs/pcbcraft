@@ -43,6 +43,8 @@ pub(super) enum Kind {
     Bom,
     /// One assembly drawing PDF from Output Setup.
     Drawing,
+    /// One board statistics file from the statistics window.
+    Statistics,
     /// The schematic PDF from the File menu.
     Schematic,
     /// The board assembly STEP file from the File menu.
@@ -57,6 +59,7 @@ impl Kind {
             Self::Assembly => "BOM and placement ZIP",
             Self::Bom => "BOM file",
             Self::Drawing => "assembly drawing",
+            Self::Statistics => "board statistics",
             Self::Schematic => "schematic PDF",
             Self::Step => "STEP assembly",
         }
@@ -69,6 +72,7 @@ impl Kind {
             Self::Assembly => "BOM and placement export",
             Self::Bom => "BOM export",
             Self::Drawing => "assembly drawing export",
+            Self::Statistics => "board statistics export",
             Self::Schematic => "schematic PDF export",
             Self::Step => "STEP export",
         }
@@ -80,6 +84,7 @@ impl Kind {
 pub(super) fn media_type(name: &str) -> &'static str {
     match name.rsplit_once('.').map(|(_, extension)| extension) {
         Some("csv") => "text/csv",
+        Some("json") => "application/json",
         Some("tsv") => "text/tab-separated-values",
         Some("html") => "text/html",
         Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -248,6 +253,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Assembly => ("Save BOM and placement files", "Zip archive"),
         Kind::Bom => ("Save BOM", "BOM file"),
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
+        Kind::Statistics => ("Save board statistics", "Report file"),
         Kind::Schematic => ("Save schematic PDF", "PDF document"),
         Kind::Step => ("Save STEP assembly", "STEP file"),
     };

@@ -960,12 +960,14 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let headless_report = headless.call("engine.execute", params.clone()).unwrap()["board_update_preview"].clone();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap()["board_update_preview"].clone();
     assert_eq!(headless_report["changes"], live_report["changes"]);
+    assert_eq!(headless_report["change_choices"], live_report["change_choices"]);
     assert_eq!(headless_report["source"]["content_digest"], live_report["source"]["content_digest"]);
     assert_ne!(headless_report["plan_token"], live_report["plan_token"]);
     assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"], before["project"]);
     let foreign = json!({"method":"engine.execute","params":{"command":APPLY_UPDATE,"params":{"plan_token":headless_report["plan_token"],"expected_revision":revision}}});
     assert!(call_editor(&mut editor, &foreign).is_err());
-    let own = json!({"method":"engine.execute","params":{"command":APPLY_UPDATE,"params":{"plan_token":live_report["plan_token"],"expected_revision":revision}}});
+    let own = json!({"method":"engine.execute","params":{"command":APPLY_UPDATE,"params":{
+        "plan_token":live_report["plan_token"],"expected_revision":revision,"exclude_changes":[]}}});
     editor.blocked = true;
     assert!(call_editor(&mut editor, &own).unwrap_err().message().contains("dialog"));
     editor.blocked = false;
@@ -973,7 +975,11 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 1);
     assert!(adopted["board_update_preview"].is_null());
     let adopted = headless
-        .call("engine.execute", json!({"command":APPLY_UPDATE,"params":{"plan_token":headless_report["plan_token"],"expected_revision":revision}}))
+        .call(
+            "engine.execute",
+            json!({"command":APPLY_UPDATE,"params":{
+            "plan_token":headless_report["plan_token"],"expected_revision":revision,"exclude_changes":[]}}),
+        )
         .unwrap();
     assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 1);
     assert!(

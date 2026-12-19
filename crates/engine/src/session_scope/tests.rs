@@ -374,6 +374,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::impedance::ESTIMATE_IMPEDANCE => json!({"board":board,"side":"front","width_nm":300_000,"cover":"none"}),
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
             board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
+            // A read with a figure or a reason in every field, checked in board::statistics::tests.
+            board::statistics::STATISTICS => json!({"board":board}),
             board::placement_report::PLACEMENT_REPORT => {
                 // A read: both hosts give the same report or the same refusal, never a scope
                 // refusal. The reported figures are checked in board::placement_report::tests.
@@ -461,6 +463,18 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 // lookup failure, never a scope refusal. The successful read-only preview is in
                 // library::sources::updates::preview_tests.
                 let params = json!({"board":board,"part_instance":"absent"});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            sources::PREVIEW_LOCAL_FOOTPRINT => {
+                // Read-only preview shares the same lookup/validation errors as edit sessions
+                // without ever mutating project state or returning OutOfScope.
+                let item = serde_json::to_value(crate::authoring::Item::new(crate::authoring::Kind::Footprint).unwrap()).unwrap();
+                let params = json!({"part_instance":"component-999","item":item});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
