@@ -1041,7 +1041,7 @@ Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
 Analyze contains checks, measurement, cross-probing, the BOM report and
 [Compare](pcb/board-object-diff.md), which shows changes since an earlier copy; Manufacture contains
-fabrication outputs; Libraries contains library editors and sources; View contains
+fabrication outputs and [choosing test points](pcb/test-points.md); Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
 **Active layer**, **Track / line width** and **Via pad / drill** stay visible as
@@ -1420,7 +1420,9 @@ replace the displayed package or report an error. Clear the option to show only
 the save notice. This per-user preference is saved with
 your app settings, is never stored in the project, output recipes or archive,
 and does not change the exported ZIP. Run DRC first: outputs do not
-check the design. **Generate assembly drawing** in the same form saves the board's
+check the design. **Generate fabrication drawing** in the same form saves a PDF with the
+outline, the [drill table and the stackup](manufacturing/fabrication-drawing.md) for the
+fabricator. **Generate assembly drawing** saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
 chosen User layer.
 

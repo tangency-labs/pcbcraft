@@ -6981,6 +6981,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
+    board::fabrication::drawing::COMMAND,
     schematic_pdf::command::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
@@ -8933,6 +8934,7 @@ impl Session {
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+            | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581
@@ -9381,6 +9383,10 @@ impl Session {
         if id == board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING {
             self.validate_project_command(id, params)?;
             return self.assembly_drawing_report(params);
+        }
+        if id == board::fabrication::drawing::EXPORT_FABRICATION_DRAWING {
+            self.validate_project_command(id, params)?;
+            return self.fabrication_drawing_report(params);
         }
         if id == INSPECT_VARIANTS {
             self.validate_project_command(id, params)?;
@@ -10272,6 +10278,7 @@ impl Session {
                     | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+                    | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
@@ -10395,6 +10402,7 @@ impl Session {
                 | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+                | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::specctra::EXPORT_SPECCTRA_DSN
                 | board::fabrication::ipc2581::EXPORT_IPC2581
@@ -11072,6 +11080,9 @@ impl Session {
             }
             board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
                 self.assembly_drawing_report(params)?;
+            }
+            board::fabrication::drawing::EXPORT_FABRICATION_DRAWING => {
+                self.fabrication_drawing_report(params)?;
             }
             board::specctra::EXPORT_SPECCTRA_DSN => {
                 self.specctra_dsn_report(params)?;
