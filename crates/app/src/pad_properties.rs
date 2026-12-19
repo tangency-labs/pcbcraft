@@ -36,8 +36,9 @@ pub(super) fn placed(
     let mut draft = if castellated {
         auth.effective.clone()
     } else {
+        // One ahead: the engine refused a mark that the staged fields had moved on for.
         ui.data_mut(|data| data.get_temp::<(u64, RectPad)>(id))
-            .filter(|(captured, _)| *captured == revision)
+            .filter(|(captured, _)| *captured == revision || *captured == revision + 1)
             .map_or_else(|| auth.effective.clone(), |(_, pad)| pad)
     };
     let placement = board.footprint(footprint)?;
