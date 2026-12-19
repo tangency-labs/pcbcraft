@@ -71,17 +71,25 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     object.insert("id".into(), json!(format!("symbol-{}", crate::fresh_id()?.simple())));
     object.insert("revision".into(), json!(1));
     object.insert("format".into(), json!(crate::library::SYMBOL_FORMAT_V12));
-    // Legacy models depend on the source address. Persist the binding, not a chain of lookups.
-    if item.simulation.is_none()
+    object.insert("provenance".into(), serde_json::to_value(&provenance).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
+    // Check wiring before adding an inferred model: its terminal requirements would mask
+    // the shared diagnostic for a removed or renumbered pin. Validate the final copy too.
+    let check_connections = |value| {
+        let copy = crate::library::read_saved_copy(value).map_err(CommandError::InvalidParams)?;
+        if let Some(reason) = pinned.connection_change(&copy) {
+            return Err(CommandError::InvalidParams(format!("The symbol copy changes connections: {reason}.")));
+        }
+        Ok(copy)
+    };
+    let derived = if item.simulation.is_none()
         && let Some(binding) = crate::library::simulation_binding(&pinned)
     {
-        object.insert("simulation".into(), json!(binding));
-    }
-    object.insert("provenance".into(), serde_json::to_value(&provenance).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
-    let derived = crate::library::read_saved_copy(native).map_err(CommandError::InvalidParams)?;
-    if let Some(reason) = pinned.connection_change(&derived) {
-        return Err(CommandError::InvalidParams(format!("The symbol copy changes connections: {reason}.")));
-    }
+        check_connections(native.clone())?;
+        native["simulation"] = json!(binding);
+        crate::library::read_saved_copy(native).map_err(CommandError::InvalidParams)?
+    } else {
+        check_connections(native)?
+    };
     let local_symbol = Reference { library: derived.library.clone(), id: derived.id.clone(), revision: derived.revision() };
 
     let effective_assignments = project.effective_package_assignments();
