@@ -1281,6 +1281,29 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
             .any(|text| text.contains("Shared project files record this repository origin"))
     );
 
+    // Back from preview returns to the form with entries preserved; Back from the form returns
+    // to the shared provider choice with Git as the only provider.
+    click(&mut h, "Back");
+    assert_eq!(
+        h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value(),
+        Some(origin_text.as_str()),
+        "Back from preview must keep the entered repository"
+    );
+    click(&mut h, "Back");
+    h.get_by_label("Git");
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
+    click(&mut h, "Git");
+    set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
+    set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
+    set_field(&mut h, "Library subfolder (optional)", "native");
+    click(&mut h, "Test & preview");
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() || h.query_by_label("Save").is_none() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+
     // Cancelling leaves existing registrations and catalog unchanged.
     click(&mut h, "Cancel");
     assert!(matches!(h.state().dialog, Dialog::None));

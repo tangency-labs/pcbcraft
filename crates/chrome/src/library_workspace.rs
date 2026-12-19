@@ -782,8 +782,8 @@ pub fn connection_choices(ui: &mut Ui, providers: &[&str]) -> Option<usize> {
     ui.set_min_width(Tokens::get().control_height * 8.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut chosen = None;
-    for (index, label) in providers.iter().enumerate() {
-        if crate::MenuItem::new(*label).show(ui) {
+    for (index, &label) in providers.iter().enumerate() {
+        if crate::MenuItem::new(label).show(ui) {
             chosen = Some(index);
         }
     }

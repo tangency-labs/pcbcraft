@@ -351,12 +351,15 @@ impl PcbApp {
             return;
         }
         if let Some(active) = &self.library_sources.git.active {
+            let cancelling = active.cancelled.load(Ordering::Relaxed);
             ui.horizontal(|ui| {
                 ui.spinner();
-                if let Ok(stage) = active.stage.lock() {
+                if cancelling {
+                    ui.label("Cancelling…");
+                } else if let Ok(stage) = active.stage.lock() {
                     ui.label(stage.as_str());
                 }
-                if ui.button("Cancel fetch").clicked() {
+                if ui.add_enabled(!cancelling, egui::Button::new("Cancel fetch")).clicked() {
                     let _ = self.library_sources.cancel_git();
                 }
             });

@@ -216,7 +216,8 @@ impl PcbApp {
                 }
                 Step::Preview { form, preview } => {
                     chrome::detail(ui, "Provider", form.provider().label());
-                    chrome::detail(ui, "Library", &format!("{} ({} · {} items)", preview.library_name, preview.library_id, preview.item_count));
+                    let items = if preview.item_count == 1 { "item" } else { "items" };
+                    chrome::detail(ui, "Library", &format!("{} ({} · {} {items})", preview.library_name, preview.library_id, preview.item_count));
                     chrome::detail(ui, "Origin", &preview.origin);
                     if !preview.folder.is_empty() {
                         chrome::detail(ui, "Subfolder", &preview.folder);
