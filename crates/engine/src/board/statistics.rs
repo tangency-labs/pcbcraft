@@ -7,7 +7,7 @@
 
 use super::{
     clearance::ClearanceQuery,
-    fabrication::{DrillPlating, written_drill_nm},
+    fabrication::DrillPlating,
     setup::LayerPurpose,
     view::{BoardView, CopperLayers},
 };
@@ -277,8 +277,9 @@ fn midpoint([a, b]: [Point; 2]) -> Point {
 
 impl BoardView<'_> {
     /// Derive the report from this snapshot. `query` supplies copper spacing, or the reason it
-    /// cannot be prepared; every other figure is independent of it.
-    pub fn statistics(self, query: Result<&ClearanceQuery, String>) -> Statistics {
+    /// cannot be prepared; every other figure is independent of it. The query must be prepared
+    /// from this same snapshot, so only [`Session::board_statistics`] calls this.
+    fn statistics(self, query: Result<&ClearanceQuery, String>) -> Statistics {
         let setup = self.setup();
         Statistics {
             size: Figure::from_result(
@@ -310,10 +311,11 @@ impl BoardView<'_> {
         let mut rows = Vec::new();
         for (plating, holes) in [(DrillPlating::Plated, plated), (DrillPlating::NonPlated, non_plated)] {
             let mut sizes = BTreeMap::<i64, [usize; 2]>::new();
-            // Tools of one diameter with different tolerances or press-fit share a row here.
+            // Holes of one size with different finished-hole requirements get separate tools but
+            // share a row here.
             for (tool, points) in holes {
                 let slots = points.iter().filter(|[start, end]| start != end).count();
-                let [round, slotted] = sizes.entry(written_drill_nm(tool.diameter_nm)).or_default();
+                let [round, slotted] = sizes.entry(tool.diameter_nm).or_default();
                 *round += points.len() - slots;
                 *slotted += slots;
             }

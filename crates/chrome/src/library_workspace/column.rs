@@ -56,10 +56,17 @@ impl ColumnWidth {
         self.resize = None;
         Ok(())
     }
+    /// Whether this column sash is currently being dragged.
+    pub fn is_resizing(&self) -> bool {
+        self.resize.is_some()
+    }
     /// Escape, focus loss and compact/floating layout transitions restore the pre-gesture choice.
-    pub(super) fn cancel_resize(&mut self) {
+    pub fn cancel_resize(&mut self) -> bool {
         if let Some(resize) = self.resize.take() {
             self.preferred = resize.before;
+            true
+        } else {
+            false
         }
     }
     /// Pointer and keyboard adjustments move the named edge; a held stationary pointer does not
@@ -71,7 +78,9 @@ impl ColumnWidth {
                 input.key_pressed(egui::Key::Escape) || input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))
             })
         {
-            self.cancel_resize();
+            if self.cancel_resize() {
+                ui.ctx().request_repaint();
+            }
             return self.width(default).clamp(sash.min, max);
         }
         let width = self.width(default).clamp(sash.min, max);
@@ -110,8 +119,8 @@ impl ColumnWidth {
                 ui.ctx().request_repaint();
             }
         }
-        if response.drag_stopped() {
-            self.resize = None;
+        if response.drag_stopped() && self.resize.take().is_some() {
+            ui.ctx().request_repaint();
         }
         self.width(default).clamp(sash.min, max)
     }

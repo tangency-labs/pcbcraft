@@ -9,6 +9,9 @@
   Rules → Board defaults and shared GUI/live/headless MCP.
 - Stable rule identity, effective values/provenance, diagnostic overrides that cannot weaken
   authored limits, DRC/query integration and undo/save/reopen.
+- Project-owned scoped [design rules](../pcb/design-rules.md), each with a stable id, a kind, a
+  project, board or net-class scope, a value, a priority and separate live/full enabling, created,
+  updated, removed and inspected through shared commands with undo and save/reopen.
 
 - Project-level [class definitions and dimensional resolution](../formats/net-classes.md), plus [persistent
   assignments](../formats/net-class-assignments.md), are available through shared commands/MCP.
@@ -37,7 +40,7 @@
   shared commands and undo/save/reopen.
 - [Split, subtract from, merge and copy zones](../pcb/copper-zone-outlines.md#splitting-merging-and-copying)
   from the canvas menu or shared commands, keeping net and settings.
-- Cancellable derived copper pours and personal net colors shared by zones, connected tracks and SMD
+- Cancellable derived copper pours, solid or [hatched](../pcb/copper-zone-outlines.md#hatched-fill), and personal net colors shared by zones, connected tracks and SMD
   pads across layers.
 - Closer initial empty-board drawing scale with independent saved navigation.
 - Schematic-only projects and explicit creation of the first board, with optional board targets and
@@ -285,7 +288,8 @@
   ([placing next to a pad](../automation/board-commands.md#placing-a-footprint-next-to-a-pad)).
 - Read-only [matching of repeated blocks](../pcb/match-repeated-blocks.md) by accepted parts and
   connectivity (`pcb.match_block_targets`), and `pcb.copy_block_layout` to
-  [place and route them like the source](../pcb/match-repeated-blocks.md#copy-the-layout).
+  [place and route them like the source](../pcb/match-repeated-blocks.md#copy-the-layout),
+  also from Modify › **Copy Layout to Matching Blocks…**.
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
@@ -501,7 +505,9 @@ edit and remove them, with one Undo per change. Route › Pair and `pcb.route_pa
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
 persistent nets, signal paths through series parts or differential pairs, with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
-named refusals. They are saved in `board.json`. Groups of nets leave the format unchanged;
+named refusals, or in the PCB editor's
+[Matching groups window](../pcb/net-class-editor.md#matching-groups), which shows the
+report beside each member. They are saved in `board.json`. Groups of nets leave the format unchanged;
 a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a pair skew
 limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
@@ -536,15 +542,20 @@ until acceptance. The [PCB ratsnest](../pcb/board-ratsnest.md) displays only acc
 logical connections, with per-view visibility, per-net hiding keyed by persistent
 net ID, live MCP control and explicit unavailable endpoints. The Update PCB dialog reviews those typed changes from
 either workspace in a scrollable change report, with category filters, unfiltered
-warning/error totals and clipboard export. Activating a review message highlights
-its affected symbols and existing footprints without approving the update or
-selecting objects for editing. Current DRC rows select and frame their reported
+warning/error totals and clipboard export. Use **Reveal affected parts** on a
+selectable row, or activate the message on other rows, to highlight the affected
+symbols and existing footprints without approving the update or selecting
+objects for editing. Current DRC rows select and frame their reported
 footprints, tracks, vias, zones and board graphics in the owning view and highlight
 linked schematic parts; findings without bounded objects center the PCB on the
-marker, and out-of-date rows do not navigate. The review resolves missing choices through the package chooser and, by
-default, hands accepted unplaced parts to a spaced cursor group for one-click
-placement, with quarter-turn rotation and cancellation. Package assignment refreshes the review
-directly; compatible pad numbers are preselected for named and unnamed terminals, with
+marker, and out-of-date rows do not navigate. Uncheck individual changes to leave
+them for a later review. Rows needed together share a choice, missing footprint
+choices and pad-override conflicts do not block independent updates, and checked
+removals of locked footprints are refused by name. By default, the dialog hands
+accepted unplaced parts to a spaced cursor group for one-click placement, with
+quarter-turn rotation and cancellation. Package assignment returns to the review;
+previously unchecked choices require a fresh review. Compatible pad numbers are
+preselected for named and unnamed terminals, with
 saved choices taking precedence over revision-qualified library defaults. Full change
 records remain available in the report, and a placement option can leave the
 updated report open. Atomic group placement shares the engine and
