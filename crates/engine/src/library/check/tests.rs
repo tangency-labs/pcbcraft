@@ -1680,7 +1680,8 @@ fn paste_coverage_and_window_ratio_use_resolved_openings() {
     doc["process"] = json!({"paste_margin_nm":-200_000});
     assert_eq!(run(&mut fixture, &doc, json!({}))["findings"], json!([])); // 64%
     doc["pads"][0]["process"] = json!({"paste_margin_nm":100_000});
-    assert_eq!(run(&mut fixture, &doc, json!({}))["findings"][0]["measured"]["value"], 1_210_000);
+    // Positive process offsets round the corners: (2.2² - (4 - π) × 0.1²) / 2².
+    assert_eq!(run(&mut fixture, &doc, json!({}))["findings"][0]["measured"]["value"], 1_207_854);
     doc["pads"][0]["pad_stack"] = json!({"mounting_paste":{"kind":"omitted"}});
     let empty = run(&mut fixture, &doc, json!({}));
     assert_eq!(empty["findings"][0]["measured"]["value"], 0);
