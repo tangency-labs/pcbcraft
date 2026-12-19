@@ -54,8 +54,9 @@ file and fingerprints. **Refresh** fetches a new offer, not a project edit. Revi
 project updates separately. The last snapshot reopens from the personal OS cache
 without contacting the remote. Cached sources that do not load on their own are
 first tried together, without any that would break a part that already resolves.
-Sources that fail beside the others are taken out together and the rest is tried
-again, so two sources that dispute each other both drop out. Each one still left is then tried alone and loads when no other cached source that
+Sources that fail beside the others are taken out together with every source that
+disputes one of them, and the rest is tried again, so neither of two disputing
+sources is chosen. Each one still left is then tried alone and loads when no other cached source that
 also loads alone disputes it. Two such sources that dispute each other both stay
 unavailable; neither is chosen. This repeats while sources load, so a provider lets
 its dependents load. A source that stays unavailable keeps its cache and shows why. A conflict names the

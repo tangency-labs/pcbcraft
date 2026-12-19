@@ -704,6 +704,46 @@ fn offline_restore_does_not_choose_a_rival_that_the_budget_admits_first() {
     assert_eq!(session.libraries().generation(), generation);
 }
 
+/// I3 No arbitration when validation misses a dispute (reviews 11A 19752 and 11B 19753): `a` gives
+/// field `probe:x` one meaning, `b` another, and `c` holds `b`'s category with different content.
+/// On the batch the category key conflict hides the field dispute, so only `b` and `c` fail
+/// validation; `a` leaves the batch with them because it disputes `b`. All three validate alone and
+/// each has an alone-valid rival, so none is installed and the generation is unchanged. The second
+/// form gives `c` the same meaning as `a`, so `a` and `c` do not dispute each other.
+#[test]
+fn offline_restore_does_not_choose_a_field_rival_hidden_by_a_key_conflict() {
+    let category = |id: &str, quantity: &str, unit: &str, name: &str| {
+        snapshot(vec![example("categories/resistor.json", |category| {
+            category["id"] = json!(id);
+            category["name"] = json!(name);
+            category["fields"] = json!({"probe:x": {"name": "X", "value_type": {"type": "quantity", "quantity": quantity, "unit": unit}}});
+        })])
+    };
+    for same_as_a in [false, true] {
+        let a = category("probe-a", "resistance", "Ohm", "Probe A");
+        let b = category("probe-b", "voltage", "V", "Probe B");
+        let c = if same_as_a { category("probe-b", "resistance", "Ohm", "Rival") } else { category("probe-b", "voltage", "V", "Rival") };
+        assert!(a.git_rivals()(&b) && b.git_rivals()(&a));
+        assert!(b.git_rivals()(&c) && c.git_rivals()(&b));
+        assert_eq!(a.git_rivals()(&c), !same_as_a);
+        let mut deferred = BTreeMap::from([("a".into(), a), ("b".into(), b), ("c".into(), c)]);
+        for (id, source) in &deferred {
+            Session::default().install_library_source(id, source.clone()).unwrap();
+        }
+        let mut session = Session::default();
+        let generation = session.libraries().generation();
+        let (errors, passes) = restore_checked(&mut session, &mut deferred);
+        assert_eq!(errors.keys().collect::<Vec<_>>(), ["a", "b", "c"], "{errors:?}");
+        assert!(errors.values().all(|error| error.starts_with("Conflicting")), "{errors:?}");
+        assert_eq!(deferred.len(), 3);
+        assert_eq!(passes, 1);
+        assert_eq!(session.libraries().generation(), generation);
+        for id in ["a", "b", "c"] {
+            assert!(session.libraries().source_items(id).is_empty(), "{id}");
+        }
+    }
+}
+
 /// Rule step 4: a cached library that conflicts with a record of a live library, which no resolving
 /// consumer uses, stays out with a status that names the record and the live library holding it.
 /// The forms cover a different content, a conflicting revision history and a different lifecycle
