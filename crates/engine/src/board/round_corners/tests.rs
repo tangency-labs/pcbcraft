@@ -713,9 +713,9 @@ fn mitre_conversion_checks_clearance_fit_and_non_mitre_cases() {
     // Straight chamfer midpoint is (-50.5, -29.5); 1 mm arc midpoint bows outward to (-50.293, -29.707).
     let mitre = add(&mut s, layer, &[p(-60., -30.), p(-51., -30.), p(-50., -29.), p(-50., -20.)]);
     // Place an obstacle track outside the chamfer near the virtual apex so it clears the mitre
-    // segment cleanly (> 0.25 mm copper + 0.20 mm clearance) but is violated by the outward-bowing
-    // 1 mm tangent arc.
-    let _blocker = add(&mut s, layer, &[p(-49.9, -30.5), p(-49.9, -30.1)]);
+    // segment cleanly (~0.386 mm copper gap > 0.20 mm clearance) but is violated by the
+    // outward-bowing 1 mm tangent arc (~0.094 mm copper gap < 0.20 mm clearance).
+    let _blocker = add(&mut s, layer, &[p(-50.05, -30.5), p(-50.05, -29.95)]);
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let msg = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": mitre, "radius_nm": MM})), "corner_clearance");
     assert!(msg.contains("(-50000000, -30000000)"), "{msg}");
@@ -750,7 +750,7 @@ fn mitre_conversion_checks_clearance_fit_and_non_mitre_cases() {
 #[test]
 fn differential_pair_mitre_converts_to_concentric_arcs() {
     let (mut s, layer, positive, negative) = paired();
-    via(&mut s, p(-50., -30.), Some(positive));
+    via(&mut s, p(-40., -20.), Some(positive));
     via(&mut s, p(-50., -29.5), Some(negative));
     // Outer conductor: apex (-40, -30), chamfer s = 1.5 mm -> (-41.5, -30) to (-40, -28.5).
     // Inner conductor: apex (-40.5, -29.5), chamfer s = 1.0 mm -> (-41.5, -29.5) to (-40.5, -28.5).
