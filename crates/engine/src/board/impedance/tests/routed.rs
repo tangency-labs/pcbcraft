@@ -502,15 +502,19 @@ fn coupling_distinguishes_other_net_from_unknown_and_conflicting_copper() {
     assert_eq!(c2["nearest_unknown_gap_nm"], 80_000);
     assert!(c2["nearest_conflicting_gap_nm"].is_null());
 
-    // 3. Add a conflicting-net island (net B + net C shorted together) on the opposite side of net A
-    //    at center-to-center 450_000 nm (edge gap = 250_000 nm).
+    // 3. Reopen an existing conflicting-net island (net B + net C shorted together) on the opposite
+    //    side of net A at center-to-center 450_000 nm (edge gap = 250_000 nm).
     let conf_b_via = Point { x_nm: 53_000_000, y_nm: 45_000_000 };
-    let conf_c_via = Point { x_nm: 57_000_000, y_nm: 45_000_000 };
+    let conf_c_via = Point { x_nm: 58_000_000, y_nm: 45_000_000 };
     let conf_start = Point { x_nm: 53_000_000, y_nm: 49_550_000 };
     let conf_end = Point { x_nm: 57_000_000, y_nm: 49_550_000 };
+    let conf_tail = Point { x_nm: 57_000_000, y_nm: 45_000_000 };
     add_net_via(&mut f.session, f.board, &f.net_b, conf_b_via);
     add_net_via(&mut f.session, f.board, &net_c, conf_c_via);
-    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[conf_b_via, conf_start, conf_end, conf_c_via]);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[conf_b_via, conf_start, conf_end, conf_tail]);
+    let mut conflicting = f.session.snapshot().unwrap().as_ref().clone();
+    Arc::make_mut(&mut conflicting.board).vias.iter_mut().find(|via| via.at == conf_c_via).unwrap().at = conf_tail;
+    f.session.open_snapshot(Arc::new(conflicting));
 
     let with_conflict = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
     let c3 = &with_conflict["routed_impedance"]["groups"][0]["coupling"];
