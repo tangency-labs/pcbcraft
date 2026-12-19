@@ -94,8 +94,9 @@ fn bus_fixture() -> BusFixture {
     BusFixture { s, sheet, board, bus_label_id, layers, pairs }
 }
 
-/// Schematic bus `D[0..7]` selects its 8 connections in written order, and its returned endpoints
-/// feed straight into `pcb.route_bundle`.
+/// Schematic bus `D[0..7]` selects its 8 connections in written order; orienting each airwire
+/// and projecting `{footprint, pad}` (dropping `at`) feeds `pcb.route_bundle`, whereas raw
+/// endpoints with `at` are rejected by `pcb.route_bundle`.
 #[test]
 fn bus_name_selects_its_eight_connections_in_order() {
     let mut f = bus_fixture();
@@ -132,17 +133,17 @@ fn bus_name_selects_its_eight_connections_in_order() {
 
         let pads = member["pads"].as_array().unwrap();
         assert_eq!(pads, &vec![json!({"footprint":left_fp,"pad":"2"}), json!({"footprint":right_fp,"pad":"1"})]);
-        // Preserve start/end column order for bundle routing.
-        if from["footprint"].as_str() == Some(left_fp.as_str()) {
-            starts.push(json!({"footprint":from["footprint"],"pad":from["pad"]}));
-            ends.push(json!({"footprint":to["footprint"],"pad":to["pad"]}));
-        } else {
-            starts.push(json!({"footprint":to["footprint"],"pad":to["pad"]}));
-            ends.push(json!({"footprint":from["footprint"],"pad":from["pad"]}));
-        }
+        // Orient each airwire consistently (left start column -> right far column) using its
+        // coordinates and project to `{footprint, pad}` (dropping `at`, which `pcb.route_bundle`
+        // rejects on pad joints).
+        let (start, end) = if from["at"]["x_nm"].as_i64() <= to["at"]["x_nm"].as_i64() { (from, to) } else { (to, from) };
+        assert_eq!(start["footprint"].as_str(), Some(left_fp.as_str()));
+        assert_eq!(end["footprint"].as_str(), Some(right_fp.as_str()));
+        starts.push(json!({"footprint":start["footprint"],"pad":start["pad"]}));
+        ends.push(json!({"footprint":end["footprint"],"pad":end["pad"]}));
     }
 
-    // Feed the selected endpoints straight into `pcb.route_bundle` (dry run) to confirm shape compatibility.
+    // Feed the oriented `{footprint, pad}` projections into `pcb.route_bundle` (dry run).
     let route_params = json!({
         "board": f.board,
         "layer": f.layers[0],
@@ -159,6 +160,12 @@ fn bus_name_selects_its_eight_connections_in_order() {
     });
     let bundle = f.s.execute(ROUTE_BUNDLE, &route_params).unwrap();
     assert_eq!(bundle["route_bundle"]["nets"].as_array().unwrap().len(), 8);
+
+    // Raw endpoints (still carrying `at`) are rejected by `pcb.route_bundle`.
+    let mut raw_params = route_params;
+    raw_params["starts"] = json!(members.iter().map(|m| &m["connections"][0]["from"]).collect::<Vec<_>>());
+    raw_params["ends"] = json!(members.iter().map(|m| &m["connections"][0]["to"]).collect::<Vec<_>>());
+    assert_eq!(f.s.execute(ROUTE_BUNDLE, &raw_params).unwrap_err().code(), ErrorCode::InvalidParams);
 }
 
 /// Nets outside the bus (`D10`, `DATA0`, `CLK`) never appear in members, connections or pads.

@@ -6313,7 +6313,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::bus_selection::RESOLVE_BUS,
         title: "Resolve Bus Connections",
-        summary: "Resolve a schematic bus by name or label ID to its board member connections (airwires) and pads in written bus order. Edits nothing.",
+        summary: "Resolve a schematic bus to its board connections and pads. Uses bus name or label ID and preserves written bus order; edits nothing.",
         params: &[
             BOARD,
             Param {

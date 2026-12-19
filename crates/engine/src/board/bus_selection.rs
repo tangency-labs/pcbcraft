@@ -1,8 +1,10 @@
 //! Resolve a schematic bus by name or label ID to its board-side member connections and pads.
 //!
-//! Selection is read-only and preserves written bus order (ascending or descending) so callers
-//! can feed member endpoints straight into [`crate::ROUTE_BUNDLE`]. Members without a matched
-//! board counterpart stay in the list with an explicit status and are never silently dropped.
+//! Selection is read-only and preserves written bus order (ascending or descending). Returned
+//! airwire endpoints keep `at` coordinates so callers can orient start and end sides consistently,
+//! then project each chosen endpoint to `{footprint, pad}` (dropping `at`) for
+//! [`crate::ROUTE_BUNDLE`]. Members without a matched board counterpart stay in the list with an
+//! explicit status and are never silently dropped.
 
 use super::{
     ratsnest::Endpoint,
@@ -31,7 +33,8 @@ pub enum MemberStatus {
     NoNet,
 }
 
-/// One end of an unrouted board connection (airwire), shaped for [`crate::ROUTE_BUNDLE`] inputs.
+/// One end of an unrouted board connection (airwire), with coordinates for choosing and orienting
+/// endpoints before projecting `{footprint, pad}` for [`crate::ROUTE_BUNDLE`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConnectionEndpoint {
     pub footprint: String,

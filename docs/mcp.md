@@ -742,11 +742,13 @@ order that would make two nets cross is refused and names them. See
 
 `pcb.resolve_bus_connections` resolves a schematic bus (by `{"name", "sheet"?}`
 or `{"sheet", "label"}`) to its board member connections (airwires) and pads in
-written bus order, shaped so member endpoints feed straight into
-`pcb.route_bundle`. Members without a matched board net stay in the list with an
-explicit `status` (`matched`, `pending_update`, `unavailable` or `no_net`), and
-nets outside the bus are never included. It is read-only, works headless and
-live, and keeps its result with `inspect: false`. See
+written bus order. Each airwire endpoint carries `{"footprint", "pad", "at"}`
+so callers can orient `starts` and `ends` consistently, then project each chosen
+endpoint to `{"footprint", "pad"}` (dropping `at`, which `pcb.route_bundle`
+rejects) for `pcb.route_bundle`. Members without a matched board net stay in the
+list with an explicit `status` (`matched`, `pending_update`, `unavailable` or
+`no_net`), and nets outside the bus are never included. It is read-only, works
+headless and live, and keeps its result with `inspect: false`. See
 [Select a bus for routing](pcb/route-planning.md#select-a-bus-for-routing).
 
 ## Board regions
