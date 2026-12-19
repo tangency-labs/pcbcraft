@@ -798,12 +798,8 @@ pub(in crate::board) fn compute_cancellable(
         if zone_rules.contains_key(&zone.net) || project.zone_net_state(zone.net) != "active" {
             continue;
         }
-        let classes: BTreeSet<_> =
-            project.net_registry.record(zone.net).into_iter().flat_map(|record| record.class_bindings.iter().map(|binding| binding.class)).collect();
-        let classes: Vec<_> = classes.into_iter().collect();
-        let resolved = project.resolve_net_classes(&classes, Some(view.target)).map_err(|error| error.to_string())?;
-        let minimum = resolved.values[&crate::net_classes::Property::ClearanceNm].unwrap_or(view.effective_rules().values.clearance_nm);
-        zone_rules.insert(zone.net, (minimum, classes));
+        let rules = super::class_rules::zone_clearance_rules(view, zone.net).map_err(|error| error.to_string())?;
+        zone_rules.insert(zone.net, rules);
     }
     let mut solids = Solids::new();
     let board = board_region(view)?;

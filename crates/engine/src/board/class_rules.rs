@@ -207,6 +207,18 @@ impl PairRules {
     }
 }
 
+/// Persistent clearance minimum and deduplicated class IDs for one active zone net, resolved
+/// directly from the net registry even when the net has no projected PCB membership.
+pub(super) fn zone_clearance_rules(view: BoardView<'_>, net: Uuid) -> Result<(i64, Vec<Uuid>), CommandError> {
+    let project = view.project();
+    let classes: BTreeSet<_> =
+        project.net_registry.record(net).into_iter().flat_map(|record| record.class_bindings.iter().map(|binding| binding.class)).collect();
+    let classes: Vec<_> = classes.into_iter().collect();
+    let resolved = project.resolve_net_classes(&classes, Some(view.target))?;
+    let minimum = resolved.values[&Property::ClearanceNm].unwrap_or(view.effective_rules().values.clearance_nm);
+    Ok((minimum, classes))
+}
+
 /// Deduplicated object policies explain each finding/query without copying complete rule
 /// contributions into every geometric pair. Indices are local to this captured result.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]

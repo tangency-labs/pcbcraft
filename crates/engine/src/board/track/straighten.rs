@@ -18,6 +18,7 @@ use super::{
 };
 use crate::board::local_nets::LocalNets;
 use crate::board::{
+    class_rules::{PairRules, zone_clearance_rules},
     clearance::{ClearanceQuery, ObjectKind, index::Tree},
     drc::Outline,
     fill::Fill,
@@ -179,8 +180,9 @@ struct Area {
     nets: Vec<usize>,
     /// The outline and the holes, as lines without width.
     edges: Vec<PadContour>,
-    /// The clearance the zone keeps to other copper.
-    clearance_nm: i64,
+    /// Persistent clearance floor and class IDs from the zone's net, matching refill. `None` when
+    /// those rules could not be resolved, so [`Scene::changes_a_fill`] conservatively compares fills.
+    spacing: Option<(i64, Vec<Uuid>)>,
 }
 
 /// The routes' surroundings: the board as saved, with the changed routes in their new shape.
@@ -189,6 +191,7 @@ struct Scene<'a> {
     chains: &'a Chains,
     outline: Outline,
     rules: crate::board::rules::Values,
+    pairs: PairRules,
     zones: Vec<Area>,
     view: BoardView<'a>,
     placed: Placed,
@@ -347,9 +350,16 @@ impl Scene<'_> {
     /// that they replace: a zone that the old route held back can grow and cut a lower-priority one.
     fn changes_a_fill(&self, route: &Route) -> bool {
         let reaches_any = |source: usize, ends: &[Point]| {
-            let nets = &self.query.objects()[source].intended_nets;
+            let object = &self.query.objects()[source];
+            let nets = &object.intended_nets;
+            let track_classes = self.query.membership_classes(nets);
+            let track_clearance = self.query.membership_clearance(nets, &[]).max(object.local_clearance_nm);
             self.zones.iter().any(|area| {
-                let margin = area.clearance_nm.max(self.query.membership_clearance(nets, &area.nets)) + FILL_RESERVE_NM;
+                let Some((clearance_nm, zone_classes)) = &area.spacing else { return true };
+                let margin = (*clearance_nm)
+                    .max(self.pairs.between(zone_classes, &track_classes, track_clearance))
+                    .max(self.query.membership_clearance(nets, &area.nets))
+                    + FILL_RESERVE_NM;
                 self.reaches(area, source, ends, margin)
             })
         };
@@ -818,6 +828,8 @@ pub(super) async fn prepare(
     let chains = super::chains::capture(query).await?;
     let rules = query.authority().rules().values;
     let accepted = Accepted::new(project)?;
+    let pairs = PairRules::new(project);
+    let mut zone_rules: BTreeMap<Uuid, Option<(i64, Vec<Uuid>)>> = BTreeMap::new();
     let mut zones = Vec::new();
     for (index, zone) in view.zones().iter().enumerate() {
         yield_unit().await;
@@ -827,14 +839,14 @@ pub(super) async fn prepare(
         }
         let rings = std::iter::once(&zone.points).chain(&zone.holes);
         let edges = rings.flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1))).map(|(a, b)| PadContour::capsule(*a, *b, 0.));
-        zones.push(Area {
-            zone: index,
-            nets: accepted.of(project, view, zone.net),
-            edges: edges.collect(),
-            clearance_nm: zone.options.clearance_nm.unwrap_or_default().max(rules.clearance_nm),
-        });
+        let spacing = zone_rules
+            .entry(zone.net)
+            .or_insert_with(|| zone_clearance_rules(view, zone.net).ok())
+            .as_ref()
+            .map(|(minimum, classes)| (zone.options.clearance_nm.unwrap_or_default().max(*minimum).max(rules.clearance_nm), classes.clone()));
+        zones.push(Area { zone: index, nets: accepted.of(project, view, zone.net), edges: edges.collect(), spacing });
     }
-    let mut scene = Scene { query, chains: &chains, outline: view.outline_edges(), rules, zones, view, placed: Placed::default() };
+    let mut scene = Scene { query, chains: &chains, outline: view.outline_edges(), rules, pairs, zones, view, placed: Placed::default() };
 
     let mut skipped: BTreeMap<Skip, Vec<Uuid>> = BTreeMap::new();
     let mut selected = BTreeSet::new();
