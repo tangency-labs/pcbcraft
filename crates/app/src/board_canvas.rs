@@ -211,6 +211,8 @@ pub(super) struct Overlays<'a> {
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
+    /// The test points that the open form would mark.
+    pub(super) test_points: Option<&'a crate::board_test_points::Edit>,
     /// The new routes of an open Straighten Tracks review.
     pub(super) straighten: Option<&'a crate::board_straighten::Edit>,
     /// Changes since an earlier version of the board.
@@ -1296,6 +1298,9 @@ pub(super) fn show(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
+    }
+    if let Some(edit) = overlays.test_points {
+        edit.paint_canvas(&p, rect, camera);
     }
     if let Some(review) = overlays.straighten {
         review.paint_canvas(&p, rect, camera, &state.hidden_layers);

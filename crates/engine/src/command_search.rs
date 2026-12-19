@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use crate::Command;
+use crate::{Command, command_rank::usage_rank};
 
 /// Maximum UTF-8 bytes read from a search query before truncation at a character boundary.
 pub const MAX_QUERY_BYTES: usize = 256;
@@ -209,7 +209,8 @@ struct IndexedCommand {
 ///
 /// An empty or whitespace-only query returns every command in deterministic case-insensitive
 /// title-then-id order. Non-empty queries combine exact/prefix ID and title ranking, multi-token
-/// AND matching across ID/title/summary, and curated EDA synonyms. Inputs longer than
+/// AND matching across ID/title/summary, and curated EDA synonyms. Commands that match equally
+/// well follow [`usage_rank`], then title and ID. Inputs longer than
 /// [`MAX_QUERY_BYTES`] are bounded at a UTF-8 boundary and queries are capped at
 /// [`MAX_QUERY_TOKENS`] tokens.
 #[must_use]
@@ -244,10 +245,16 @@ pub fn search_commands(commands: &[SearchableCommand<'_>], query: &str) -> Vec<S
         })
         .collect();
 
-    // Match class first (direct > expanded > summary-only), then relevance score, then a
-    // deterministic title/id/index tie-break.
+    // Match class first (direct > expanded > summary-only), then relevance score. Equal hits put
+    // the more commonly used command first, then follow title, id and index.
+    let usage = |index: usize| commands.get(index).and_then(|cmd| usage_rank(cmd.id)).unwrap_or(u32::MAX);
     scored.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3)).then_with(|| a.4.cmp(&b.4))
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| usage(a.4).cmp(&usage(b.4)))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
     });
     scored.into_iter().map(|(_, score, _, _, index)| SearchHit { index, score }).collect()
 }
@@ -658,7 +665,7 @@ mod tests {
     #[test]
     fn dotted_id_prefix_matches_ids_only_not_summary_punctuation() {
         let ids = catalog_ids("edit.");
-        assert_eq!(ids, vec!["edit.redo", "edit.undo"]);
+        assert_eq!(ids, vec!["edit.undo", "edit.redo"], "an equal match puts the more used command first");
 
         let exact = catalog_ids("EDIT.UNDO");
         assert_eq!(exact, vec!["edit.undo"]);

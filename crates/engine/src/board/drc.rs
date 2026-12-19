@@ -982,6 +982,7 @@ impl BoardView<'_> {
                 ),
                 at: zone.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 }),
                 items: vec![zone.id.to_string()],
+                clearance: None,
                 nets: Vec::new(),
             });
         }

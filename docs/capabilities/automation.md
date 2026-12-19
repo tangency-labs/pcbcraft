@@ -16,6 +16,8 @@
   OpenAI-/Anthropic-compatible model endpoints, running the same commands with SolidCraft's
   permission modes and approvals.
 - Endpoint keys in the system keychain.
+- [Review comments](../review-comments.md) pinned to schematic and board objects, with replies and an open
+  or resolved state, through `comment.*` commands. Editor markers and a comment list are planned.
 - Read-only `project.export_netlist` writes the schematic's components, logical terminals and nets
   across all sheets as a deterministic [JSON netlist](../formats/netlist-format.md), `project.compare_netlist`
   reads an export back to compare counts and connectivity, with notes for annotation or net-metadata

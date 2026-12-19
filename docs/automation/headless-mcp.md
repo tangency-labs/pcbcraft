@@ -624,6 +624,42 @@ failures, such as a missing parent folder elsewhere, return `unavailable`. The
 opened project is never written, and `file.save` keeps writing to the opened
 project, not to the copy.
 
+#### Restore a version from Git
+
+When the project `P` is in a Git repository, an editable headless session started with
+`--project P` can list the commits that changed it and return to one of them:
+
+```json
+{"command":"file.versions","params":{"limit":20}}
+{"command":"file.restore_version","params":{"commit":"<commit>","expected_revision":7}}
+```
+
+`file.versions` lists the checked-out branch, newest first, with the full `commit` ID,
+`date`, `author`, `message` (its first line) and `tags` of each commit. `limit` is 50 unless
+given and at most 1000; `truncated` says that older commits were left out. Commits that only
+changed other files are not listed, including files of your own in the project's folders, such
+as a `variants/README.md`. Commits of merged branches are listed even when the merge kept the
+other side's project; a merge is listed when it changed the project against its first parent.
+Listing needs Git 2.31 or later.
+
+`file.restore_version` replaces the session's project, edits that are not saved included,
+with its content in that commit. This is one edit, which `edit.undo` takes back, and no file
+changes until `file.save`. Where the project is stored does not change, and later objects get
+new numbers even if the version had fewer. The reply has the `commit`, the `revision` and
+`changed`, which is false when the content was already the same.
+
+Both commands use the installed `git` to read the local repository. They create no commit, change
+no branch or index, and use no network. Git that is not installed, a project outside a
+repository, a branch or commit that cannot be read, an ID that is not a commit of the
+checked-out branch's history and a commit without the project return `unavailable`. A new
+branch without commits lists none. A Git command that runs longer than 60 seconds, for example
+on a disk that stopped answering, is killed and returns `unavailable`. A Git process caught in
+a disk read that the system cannot interrupt ends only when that read returns, so the session
+can wait longer in that case. A commit that holds a different
+project in the same place returns `invalid_params`.
+
+#### Compare with an earlier copy
+
 To see what changed on the board since an earlier version, compare it with
 another saved copy of the project:
 
@@ -638,9 +674,9 @@ default, and `counts` is complete either way. A copy that cannot be opened retur
 `unavailable`; a project without this board returns `invalid_params`.
 
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
-`describe_command` and `describe_commands` list `file.save`, `file.save_as` and
-`file.compare_board` with the session's scope; a `--read-only` session refuses all
-three with `out_of_scope`.
+`describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
+`file.restore_version` and `file.compare_board` with the session's scope; a `--read-only`
+session refuses them with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -669,8 +705,8 @@ Queries, data exports and transient previews remain available, including
 session, `pcb.export_fabrication` pours a missing zone fill in memory, as
 `pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
 ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
-Undo/Redo, Cut, library-source changes, `file.save`, `file.save_as` and
-`file.compare_board` return `out_of_scope` without changing the snapshot or writing a file. Startup does
+Undo/Redo, Cut, library-source changes and the `file.` commands of an editable session return
+`out_of_scope` without changing the snapshot or writing a file. Startup does
 not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
