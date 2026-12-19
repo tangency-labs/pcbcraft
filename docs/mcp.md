@@ -735,6 +735,15 @@ apart, in one undo step. `starts` lists a pad, via or track end for each net and
 order that would make two nets cross is refused and names them. See
 [Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).
 
+`pcb.resolve_bus_connections` resolves a schematic bus (by `{"name", "sheet"?}`
+or `{"sheet", "label"}`) to its board member connections (airwires) and pads in
+written bus order, shaped so member endpoints feed straight into
+`pcb.route_bundle`. Members without a matched board net stay in the list with an
+explicit `status` (`matched`, `pending_update`, `unavailable` or `no_net`), and
+nets outside the bus are never included. It is read-only, works headless and
+live, and keeps its result with `inspect: false`. See
+[Select a bus for routing](pcb/route-planning.md#select-a-bus-for-routing).
+
 ## Board regions
 
 `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of

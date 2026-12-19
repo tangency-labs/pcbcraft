@@ -854,6 +854,18 @@ changing anything.
 with [Length tuning](length-tuning.md). Not yet covered: layer changes within
 the bundle. Two nets of a differential pair belong in [`pcb.route_pair`](#differential-pairs).
 
+### Select a bus for routing
+
+`pcb.resolve_bus_connections` resolves a schematic bus label (for example `D[0..7]` or
+`D[7..0]`) to its board member connections (airwires) and pads in written bus order without
+editing the project. Pass `bus: {"name": "D[0..7]"}` (with optional `sheet` when the same bus
+name appears on more than one sheet) or `bus: {"sheet": "<sheet UUID>", "label": "net-label-N"}`.
+Each member entry reports `name`, `schematic_net`, `board_net`, `status`
+(`matched`, `pending_update`, `unavailable`, or `no_net`), `connections`
+(`{from, to}` with `{footprint, pad, at}`), and `pads` (`{footprint, pad}`), so the returned
+endpoints can be passed straight into `pcb.route_bundle`'s `starts` and `ends`. Only the bus's
+own members are returned; nets outside the bus are never included.
+
 ### Interactive group routing
 
 **Route › Track group** in the Layout ribbon's Route menu, or **Shift+X**, arms the canvas client of

@@ -1001,6 +1001,40 @@ fn board_cases(coverage: &mut Coverage) {
     );
 }
 
+/// Resolve a named schematic bus to its board connections and pads through both dispatchers.
+fn bus_selection_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    for (row, name) in ["D0", "D1"].into_iter().enumerate() {
+        let y_sch = (row as i64) * 10 * pcbcraft_engine::schematic::GRID_NM;
+        seed(&mut s, "schematic.place_resistor", json!({"sheet":sheet.id(),"x_nm":0,"y_nm":y_sch}));
+        let left = s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().clone();
+        seed(&mut s, "schematic.place_resistor", json!({"sheet":sheet.id(),"x_nm":20 * pcbcraft_engine::schematic::GRID_NM,"y_nm":y_sch}));
+        let right = s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().clone();
+        for pin in [left.terminals()[1], right.terminals()[0]] {
+            let at = s.project().unwrap().for_sheet(sheet).unwrap().terminal_position(pin).unwrap();
+            seed(&mut s, "schematic.place_net_label", json!({"sheet":sheet.id(),"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+        let y_board = 5_000_000 + (row as i64) * 2_000_000;
+        for (symbol, x_nm) in [(left.id(), 5_000_000_i64), (right.id(), 15_000_000_i64)] {
+            seed(&mut s, "pcb.place_footprint", json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":y_board}));
+        }
+    }
+    seed(&mut s, "schematic.place_net_label", json!({"sheet":sheet.id(),"name":"D[0..1]","style":"bus","x_nm":0,"y_nm":-20 * pcbcraft_engine::schematic::GRID_NM}));
+    seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    seed(&mut s, "pcb.initialize_baseline", json!({}));
+    coverage.run(
+        &s,
+        &[(
+            pcbcraft_engine::board::bus_selection::RESOLVE_BUS,
+            Payload("members"),
+            json!({"board":board,"bus":{"name":"D[0..1]"},"expected_revision":null}),
+        )],
+    );
+}
+
 /// Fill the assignment and placement cases without relying on any installed library source.
 fn placement_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
@@ -1435,6 +1469,7 @@ fn command_parity_catalog_and_successful_cases() {
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);
+    bus_selection_cases(&mut coverage);
     circular_guide_cases(&mut coverage);
     arc_cases(&mut coverage);
     placement_cases(&mut coverage);
