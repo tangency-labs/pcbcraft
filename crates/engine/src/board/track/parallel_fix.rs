@@ -163,9 +163,7 @@ fn resolve_request(project: &Project, view: BoardView<'_>, query: &ClearanceQuer
             )));
         }
         if found_layers.len() > 2 {
-            return Err(CommandError::InvalidParams(
-                "`tracks` must lie on one copper layer or one pair of neighbouring copper layers".into(),
-            ));
+            return Err(CommandError::InvalidParams("`tracks` must lie on one copper layer or one pair of neighbouring copper layers".into()));
         }
         ([found_nets[0], found_nets[1]], found_layers)
     };
@@ -271,10 +269,7 @@ fn select_violated_target(
             names.join(", ")
         )));
     }
-    all_targets
-        .into_iter()
-        .next()
-        .ok_or_else(|| CommandError::InvalidParams("these two nets do not violate any saved parallel-run limit".into()))
+    all_targets.into_iter().next().ok_or_else(|| CommandError::InvalidParams("these two nets do not violate any saved parallel-run limit".into()))
 }
 
 /// Ordered candidate target gaps (in nanometres) for limits matching `target.layers` covering this
@@ -368,8 +363,7 @@ fn candidate_runs(view: BoardView<'_>, target: ViolationTarget, stretches: &[Tra
         // chain of uniform width, try replacing the whole chain first so split segments work seamlessly.
         if !locked_layers.contains(&layer) && unlocked.len() > 1 {
             let ids: Vec<Uuid> = unlocked.iter().map(|(t, ..)| t.id).collect();
-            if let Ok(replace_path::ResolvedChain { order, ends: (start, end), width_nm: Some(width_nm) }) =
-                replace_path::resolve_chain(tracks, &ids)
+            if let Ok(replace_path::ResolvedChain { order, ends: (start, end), width_nm: Some(width_nm) }) = replace_path::resolve_chain(tracks, &ids)
             {
                 let collinear = order.iter().all(|id| {
                     tracks
@@ -671,11 +665,8 @@ fn verify_candidate(
     let cand_net_rules = NetRules::new(cand_view, source.effective.clone())?;
     let cand_class_rules = cand_net_rules.as_ref().map(|r| r.capture(cand_view, &cand_geom)).transpose()?;
     let after = drc::parallel::analyze_pair(cand_view, &cand_geom, cand_class_rules.as_ref(), &source.effective.parallel_runs, verify.nets);
-    let target_evals: Vec<&LimitEvaluation> = after
-        .evaluations
-        .iter()
-        .filter(|eval| eval.limit.layers == verify.target.layers && eval.layer_ids == verify.target.layer_ids)
-        .collect();
+    let target_evals: Vec<&LimitEvaluation> =
+        after.evaluations.iter().filter(|eval| eval.limit.layers == verify.target.layers && eval.layer_ids == verify.target.layer_ids).collect();
     let max_excess =
         target_evals.iter().filter(|eval| eval.violated).map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.)).reduce(f64::max);
     let after_length_nm = target_evals.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);

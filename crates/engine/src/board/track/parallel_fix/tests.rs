@@ -163,12 +163,8 @@ fn forty_mm_run_at_015_against_20mm_limit_is_spaced_and_passes() {
     assert_eq!(s.revision(), rev_before + 1, "apply must be exactly one history step");
     let applied_report = &applied["propose_parallel_run_fix"];
     assert_eq!(applied_report["dry_run"], false);
-    let added_ids: BTreeSet<Uuid> = applied_report["replace_track_path"]["added"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| serde_json::from_value(v.clone()).unwrap())
-        .collect();
+    let added_ids: BTreeSet<Uuid> =
+        applied_report["replace_track_path"]["added"].as_array().unwrap().iter().map(|v| serde_json::from_value(v.clone()).unwrap()).collect();
     assert!(!added_ids.is_empty());
     assert_eq!(applied_report["proposal"], *proposal);
 
@@ -184,20 +180,14 @@ fn forty_mm_run_at_015_against_20mm_limit_is_spaced_and_passes() {
     let at_gap_segments: Vec<&Track> = added_tracks
         .iter()
         .copied()
-        .filter(|t| {
-            t.start.y_nm == t.end.y_nm
-                && shifted_edge_gap_to_track(t.start, t.end, t.width_nm, other_track) + 0.01 >= 200_000.
-        })
+        .filter(|t| t.start.y_nm == t.end.y_nm && shifted_edge_gap_to_track(t.start, t.end, t.width_nm, other_track) + 0.01 >= 200_000.)
         .collect();
     assert_eq!(at_gap_segments.len(), 1, "expected one straight segment at the 0.20 mm gap: {added_tracks:#?}");
     assert_eq!(dist_nm(at_gap_segments[0].start, at_gap_segments[0].end).round() as i64, 20 * MM);
     let gap = shifted_edge_gap_to_track(at_gap_segments[0].start, at_gap_segments[0].end, at_gap_segments[0].width_nm, other_track);
     assert!((gap - 200_000.).abs() < 1., "expected exact 200_000 nm edge gap, got {gap}");
-    let transitions: Vec<&Track> = added_tracks
-        .iter()
-        .copied()
-        .filter(|t| (t.end.x_nm - t.start.x_nm).abs() == (t.end.y_nm - t.start.y_nm).abs() && t.start != t.end)
-        .collect();
+    let transitions: Vec<&Track> =
+        added_tracks.iter().copied().filter(|t| (t.end.x_nm - t.start.x_nm).abs() == (t.end.y_nm - t.start.y_nm).abs() && t.start != t.end).collect();
     assert_eq!(transitions.len(), 2, "expected two 45-degree transition segments: {added_tracks:#?}");
 
     // After apply, the DRC parallel-run check passes and introduces no clearance violations.
