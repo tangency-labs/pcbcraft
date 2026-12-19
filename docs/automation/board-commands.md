@@ -247,9 +247,11 @@ The one-based `net_index` distinguishes accepted nets that happen to have
 identical names and is local to the accepted snapshot. A point without a
 resolved net still appears, with both net fields blank. A pad with no accepted
 terminal of its own takes the net of its internal jumper group when that group
-has exactly one accepted net. A via's net comes from physical copper contact with
-accepted pads, including such jumper pads; an explicit via net assignment alone
-is not used, and a via that touches no pad with an accepted net stays blank. A via connected to several accepted nets is reported as
+has exactly one accepted net. A via's net comes from copper islands connecting
+it to accepted pads (directly or through tracks and other vias), including such
+jumper pads; an explicit via net assignment alone is not used, and a via not
+connected through copper to any pad with an accepted net stays blank. A via
+connected through copper to several accepted nets is reported as
 `ambiguous_via_net` with its net fields left blank. Pending schematic
 connections are not used. A board with placements and no accepted baseline, or
 with an unresolved placement origin, cannot produce the report. When a marked
