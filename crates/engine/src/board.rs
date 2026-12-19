@@ -26,6 +26,7 @@ pub mod definition;
 pub mod diff;
 pub mod drawing;
 pub mod drc;
+pub mod dxf;
 pub mod fabrication;
 pub mod fabrication_profile;
 pub mod fill;
@@ -38,6 +39,7 @@ pub mod height;
 pub mod identity;
 pub mod impedance;
 pub mod land_pattern;
+mod layer_copper;
 mod library_migration;
 pub(crate) mod local_nets;
 #[cfg(test)]
@@ -51,6 +53,7 @@ std::thread_local! {
     static PLACEMENT_LOOKUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub mod mass;
 pub mod matching_groups;
 pub mod matching_objects;
 pub mod materials;
