@@ -4071,7 +4071,6 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Flag,
             },
             board::relations::commands::REMAP_CHOICES,
-            board::relations::commands::REMAP_CHOICES,
             Param {
                 required: false,
                 name: "exclude_changes",
