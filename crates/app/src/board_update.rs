@@ -362,6 +362,7 @@ impl PcbApp {
                     self.review_board_update(&mut edit)
                 }),
             Action::Review => {
+                edit.groups = form::Groups::default();
                 self.cancel_board_update_review(&mut edit);
                 edit.phase = self.session.project().map_or(Phase::Review, update_phase);
                 if let Some(source) = self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)) {

@@ -337,9 +337,14 @@ fn stale_or_replaced_plan_cannot_apply_or_cancel_another_clients_preview() {
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().session.cached_board_update().unwrap().plan_token, newer);
     open(&mut h);
+    let row = "Add footprint R1: basic-components / resistor-0402 · r4.";
+    h.get_by_label(row);
+    click(&mut h, "Changes (1)");
+    assert!(h.query_by_label(row).is_none());
     change_value(&mut h);
     assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
     click(&mut h, "Review again");
+    h.get_by_label(row);
     assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
     let snapshot = h.state().session.snapshot().unwrap();
     h.state_mut().session.open_snapshot(snapshot);

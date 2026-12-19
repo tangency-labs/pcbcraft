@@ -95,6 +95,13 @@ Ordinary project inspection includes a smaller cached-preview summary.
 `changes.added_nets`, then `changes.promoted_nets` (when present). Each entry has a positive `id` valid only within this plan;
 rows with the same ID are one choice. A `blocked_by` component ID links to a
 blocker in the report, such as a missing package or pad-override conflict.
+
+For UI automation, report handles ending in `:row:<index>:choice` identify
+visible checkboxes. A missing footprint has an assignment action without a
+checkbox, so a list with no disabled choices can still have blockers. Read
+`changes.blockers` from the preview for the complete list. The status line
+counts each selected or applied choice ID once, even when it spans several rows.
+
 When `exclude_changes` is passed to `pcb.preview_update` with unique choice IDs,
 the preview still reports the full `changes` and `change_choices`. A checked
 candidate can include `candidate_digest` and `intent_digest` for the selected

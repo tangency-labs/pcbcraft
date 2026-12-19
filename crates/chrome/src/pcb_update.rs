@@ -193,6 +193,19 @@ pub struct Selection<'a> {
     pub revealed: Option<(usize, &'a [String])>,
 }
 
+fn selected_count(choices: impl Iterator<Item = Choice>, excluded: &BTreeSet<u32>) -> usize {
+    choices.filter(|c| !c.blocked && !excluded.contains(&c.id)).map(|c| c.id).collect::<BTreeSet<_>>().len()
+}
+
+#[test]
+fn shared_choices_count_once_and_skip_blocked_or_deferred_ids() {
+    let choices =
+        [Choice { id: 1, blocked: false }, Choice { id: 1, blocked: false }, Choice { id: 2, blocked: true }, Choice { id: 3, blocked: false }];
+    assert_eq!(selected_count(choices.into_iter(), &BTreeSet::new()), 2);
+    assert_eq!(selected_count(choices.into_iter(), &BTreeSet::from([3])), 1);
+    assert_eq!(selected_count(choices.into_iter(), &BTreeSet::from([1, 3])), 0);
+}
+
 /// Narrative reports retain their wrapping body inside the shared list frame. The toolkit's
 /// report_list now owns table columns; this composition keeps the log's existing live targets.
 fn message_list<R>(ui: &mut Ui, key: &str, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -285,7 +298,7 @@ pub fn report(
                     let status = if let Some(selection) = &selection
                         && messages.iter().any(|m| m.choice.is_some_and(|c| !c.blocked))
                     {
-                        let selected = messages.iter().filter_map(|m| m.choice).filter(|c| !c.blocked && !selection.excluded.contains(&c.id)).count();
+                        let selected = selected_count(messages.iter().filter_map(|m| m.choice), selection.excluded);
                         let verb = if selection.editable { "selected" } else { "applied" };
                         format!("{errors} {noun} · {selected} {} {verb}", if selected == 1 { "change" } else { "changes" })
                     } else {
