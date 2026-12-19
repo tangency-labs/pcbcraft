@@ -169,8 +169,9 @@ impl Filters {
         if category(self.footprints, selection.footprints.is_empty(), "footprints") {
             selection.footprints.clear();
         }
-        if category(self.tracks, selection.tracks.is_empty(), "tracks") {
+        if category(self.tracks, selection.tracks.is_empty() && selection.arcs.is_empty(), "tracks") {
             selection.tracks.clear();
+            selection.arcs.clear();
         }
         if category(self.vias, selection.vias.is_empty(), "vias") {
             selection.vias.clear();

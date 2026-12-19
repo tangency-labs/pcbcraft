@@ -2,6 +2,7 @@
 use crate::{Tokens, catalog};
 use egui::{RichText, Sense, Ui, UiBuilder, vec2};
 use solidcraft_ui_kit as kit;
+use std::collections::BTreeSet;
 
 /// Message classes describe the report rather than granting permission to apply a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,17 @@ pub struct Message {
     pub probe: bool,
     /// Optional corrective action, separate from navigation.
     pub action: Option<String>,
+    /// An optional selectable change. Related messages may share the same ID.
+    pub choice: Option<Choice>,
+}
+
+/// Presentation of a preview-local change choice, with no authority of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct Choice {
+    /// Identifies the checkbox state shared by related rows.
+    pub id: u32,
+    /// A reported blocker prevents selection of this group.
+    pub blocked: bool,
 }
 
 /// Presentation filters never change which engine operations an update will accept.
@@ -143,6 +155,14 @@ pub fn options(ui: &mut Ui, place: &mut bool) {
     crate::automation::publish(ui, &response, "board_update:place_new");
 }
 
+/// Selection state belongs to the current review, not to the report's filter or navigation actions.
+pub struct Selection<'a> {
+    /// Choice IDs the user has deferred, including during the applied summary.
+    pub excluded: &'a mut BTreeSet<u32>,
+    /// Whether checkboxes can edit the current review selection.
+    pub editable: bool,
+}
+
 /// Narrative reports retain their wrapping body inside the shared list frame. The toolkit's
 /// report_list now owns table columns; this composition keeps the log's existing live targets.
 fn message_list<R>(ui: &mut Ui, key: &str, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -162,7 +182,15 @@ fn message_list<R>(ui: &mut Ui, key: &str, height: f32, add: impl FnOnce(&mut Ui
 
 /// Draw one scrollable log, unfiltered warning/error totals and independently selectable message
 /// categories. Stale results remain readable, filterable and copyable without enabling row actions.
-pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailing_actions: bool, current: bool, scope: &str) -> ReportAction {
+pub fn report(
+    ui: &mut Ui,
+    messages: &[&Message],
+    filters: &mut Filters,
+    trailing_actions: bool,
+    current: bool,
+    mut selection: Option<Selection<'_>>,
+    scope: &str,
+) -> ReportAction {
     let t = Tokens::get();
     let mut action = ReportAction::default();
     let errors = messages.iter().filter(|m| m.kind == Kind::Error).count();
@@ -181,16 +209,44 @@ pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailin
                         Kind::Warning => ui.visuals().warn_fg_color,
                         _ => t.text,
                     };
-                    let text = RichText::new(&message.text).color(color);
-                    if message.probe {
-                        if crate::controls::named_button(ui, current, text, format!("{scope}:row:{index}:probe"))
-                            .on_hover_text("Reveal affected parts")
-                            .clicked()
+                    if let (Some(choice), Some(selection)) = (message.choice, selection.as_mut().filter(|selection| selection.editable)) {
+                        let mut included = !choice.blocked && !selection.excluded.contains(&choice.id);
+                        let response = ui.add_enabled_ui(!choice.blocked, |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            crate::controls::named_checkbox(ui, &mut included, &message.text, format!("{scope}:row:{index}:choice"))
+                        });
+                        if response.inner.changed() {
+                            if included {
+                                selection.excluded.remove(&choice.id);
+                            } else {
+                                selection.excluded.insert(choice.id);
+                            }
+                        }
+                        if choice.blocked {
+                            ui.label("Skipped: see reported blockers");
+                        }
+                        if message.probe
+                            && crate::controls::named_button(ui, current, "Reveal affected parts", format!("{scope}:row:{index}:probe")).clicked()
                         {
                             action.probe = Some(index);
                         }
                     } else {
-                        ui.add(egui::Label::new(text).wrap());
+                        let text = RichText::new(&message.text).color(color);
+                        if message.probe {
+                            if crate::controls::named_button(ui, current, text, format!("{scope}:row:{index}:probe"))
+                                .on_hover_text("Reveal affected parts")
+                                .clicked()
+                            {
+                                action.probe = Some(index);
+                            }
+                        } else {
+                            ui.add(egui::Label::new(text).wrap());
+                        }
+                        if message.choice.is_some_and(|choice| {
+                            choice.blocked || selection.as_ref().is_some_and(|selection| selection.excluded.contains(&choice.id))
+                        }) {
+                            ui.label("Skipped");
+                        }
                     }
                     if let Some(label) = &message.action {
                         let response = ui.add_enabled_ui(current, |ui| kit::button(ui, label, kit::Button::Normal)).inner;

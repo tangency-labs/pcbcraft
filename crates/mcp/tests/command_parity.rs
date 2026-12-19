@@ -813,6 +813,7 @@ fn board_cases(coverage: &mut Coverage) {
                     "width_nm": 300_000,
                 }),
             ),
+            ("pcb.board_statistics", Payload("statistics"), json!({"board":board,"format":"csv"})),
         ],
     );
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
@@ -1439,6 +1440,7 @@ fn command_parity_catalog_and_successful_cases() {
     placement_cases(&mut coverage);
     assembly_cases(&mut coverage);
     replication_cases(&mut coverage);
+    local_footprint_cases(&mut coverage);
     for id in coverage.0 {
         assert!(uncovered.remove(id), "successful case {id} is not in the catalog");
     }
@@ -1543,4 +1545,105 @@ fn circular_guide_cases(coverage: &mut Coverage) {
             ),
         ],
     );
+}
+
+/// Preview and apply a project-local footprint variant across both dispatchers, canonicalizing
+/// only the fresh `footprint-<simple-uuid>` identity minted independently by each session.
+fn local_footprint_cases(coverage: &mut Coverage) {
+    /// Replace exact string values without changing object keys and return the number of replacements.
+    fn replace_id(value: &mut Value, needle: &str, replacement: &str) -> usize {
+        match value {
+            Value::String(text) if text == needle => {
+                *text = replacement.to_owned();
+                1
+            }
+            Value::Array(items) => items.iter_mut().map(|item| replace_id(item, needle, replacement)).sum(),
+            Value::Object(map) => map.values_mut().map(|item| replace_id(item, needle, replacement)).sum(),
+            _ => 0,
+        }
+    }
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let placed = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}));
+    let component = placed["project"]["components"][0]["id"].as_str().unwrap().to_owned();
+    let package = placed["footprint_catalog"].as_array().unwrap().iter().find(|entry| entry["id"] == "resistor-0402").unwrap().clone();
+    seed(
+        &mut s,
+        "pcb.assign_footprint",
+        json!({
+            "component":component,
+            "library":package["library"],
+            "definition":package["id"],
+            "definition_revision":package["revision"],
+            "mapping":{"1":"1","2":"2"}
+        }),
+    );
+    seed(&mut s, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":1_000_000,"y_nm":2_000_000}));
+    let view = s.project().unwrap().boards().next().unwrap();
+    let footprint_id = view.footprint_ids().next().unwrap();
+    let pinned = view.footprint_definition(&footprint_id).unwrap();
+    let mut draft = engine::authoring::Item::from_footprint(pinned).unwrap();
+    for primitive in draft.objects.values_mut() {
+        if let engine::authoring::Primitive::Pad { pad } = primitive
+            && pad.number == "1"
+        {
+            pad.width_nm += 250_000;
+        }
+    }
+    let item = serde_json::to_value(&draft).unwrap();
+
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let before_text = before.to_string();
+    let revision = before["revision"].as_u64().unwrap();
+    let params = json!({"part_instance":component,"item":item,"expected_revision":revision});
+
+    let normalize_local_id = |reply: &mut Value, label: &str| -> String {
+        let raw = reply["local_footprint"]["id"].as_str().expect("local footprint id").to_owned();
+        let uuid = raw.strip_prefix("footprint-").expect("footprint- prefix");
+        assert_eq!(uuid.len(), 32, "{label}: {raw}");
+        assert!(uuid.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "{label}: {raw}");
+        assert_ne!(uuid, "00000000000000000000000000000000", "{label}: {raw}");
+        assert!(!before_text.contains(&raw), "{label}: reused existing identity {raw}");
+        reply["local_footprint"]["id"] = json!("<allocated-local-footprint>");
+        raw
+    };
+
+    let (mut headless_preview, mut live_preview) =
+        pair.replies("engine.execute", &json!({"command":"library.preview_local_footprint","params":params,"inspect":false}));
+    let h_preview_id = normalize_local_id(&mut headless_preview, "/local_footprint/id (preview headless)");
+    let l_preview_id = normalize_local_id(&mut live_preview, "/local_footprint/id (preview live)");
+    assert_ne!(h_preview_id, l_preview_id);
+    assert_eq!(headless_preview, live_preview, "library.preview_local_footprint reply");
+    assert_eq!(headless_preview["applied"], false);
+    assert_eq!(headless_preview["revision"], revision);
+    assert!(headless_preview["delta"].is_object());
+    assert_eq!(pair.inspect(), before);
+    assert!(coverage.0.insert("library.preview_local_footprint"));
+
+    let (mut headless_apply, mut live_apply) =
+        pair.replies("engine.execute", &json!({"command":"library.apply_local_footprint","params":params,"inspect":false}));
+    let h_apply_id = normalize_local_id(&mut headless_apply, "/local_footprint/id (apply headless)");
+    let l_apply_id = normalize_local_id(&mut live_apply, "/local_footprint/id (apply live)");
+    assert_ne!(h_apply_id, l_apply_id);
+    assert_eq!(headless_apply, live_apply, "library.apply_local_footprint reply");
+    assert_eq!(headless_apply["applied"], true);
+    assert_eq!(headless_apply["revision"], revision + 1);
+
+    let (mut headless_after, mut live_after) = pair.replies("project.inspect", &json!({}));
+    assert_eq!(headless_after["project"]["board"]["footprints"][0]["definition"], h_apply_id);
+    assert_eq!(live_after["project"]["board"]["footprints"][0]["definition"], l_apply_id);
+    assert!(replace_id(&mut headless_after, &h_apply_id, "<allocated-local-footprint>") >= 1);
+    assert!(replace_id(&mut live_after, &l_apply_id, "<allocated-local-footprint>") >= 1);
+    assert_eq!(headless_after, live_after, "library.apply_local_footprint inspect");
+    assert_eq!(headless_after["revision"], revision + 1);
+    assert_eq!(headless_after["can_undo"], true);
+    assert_ne!(headless_after["project"], before["project"]);
+
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone, pair.inspect());
+    assert_eq!(undone["revision"], revision + 2);
+    assert_eq!(undone["project"], before["project"]);
+    assert_eq!(undone["can_undo"], false);
+    assert!(coverage.0.insert("library.apply_local_footprint"));
 }

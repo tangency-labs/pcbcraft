@@ -6,7 +6,7 @@ use pcbcraft_chrome::{pcb_update as form, shell};
 use pcbcraft_engine::{
     APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE, Project,
     board::{
-        update::{Baseline, Blocker, BoardUpdatePreview, ComponentChange, NetOrigin, NetPromotion, NetState, Package, TerminalKey},
+        update::{Baseline, Blocker, BoardUpdatePreview, ChangeChoice, ComponentChange, NetOrigin, NetPromotion, NetState, Package, TerminalKey},
         view::BoardTarget,
     },
 };
@@ -35,6 +35,8 @@ pub(super) struct Edit {
     error: Option<String>,
     place_new_footprints: bool,
     filters: form::Filters,
+    excluded: BTreeSet<u32>,
+    selection_needs_review: bool,
     report: Vec<ReportRow>,
 }
 
@@ -51,10 +53,22 @@ impl ReportRow {
     fn new(kind: form::Kind, text: String, parts: impl IntoIterator<Item = u64>, assignment: Option<(u64, String)>) -> Self {
         let parts: BTreeSet<_> = parts.into_iter().collect();
         Self {
-            message: form::Message { kind, text, probe: !parts.is_empty(), action: assignment.as_ref().map(|(_, label)| label.clone()) },
+            message: form::Message {
+                kind,
+                text,
+                probe: !parts.is_empty(),
+                action: assignment.as_ref().map(|(_, label)| label.clone()),
+                choice: None,
+            },
             parts,
             assignment: assignment.map(|(id, _)| id),
         }
+    }
+
+    /// Attach the engine's preview-local choice without changing the navigation target.
+    fn with_choice(mut self, choice: Option<&ChangeChoice>) -> Self {
+        self.message.choice = choice.map(|choice| form::Choice { id: choice.id, blocked: choice.blocked_by.is_some() });
+        self
     }
 }
 
@@ -114,6 +128,8 @@ impl PcbApp {
             error: None,
             place_new_footprints: true,
             filters: form::Filters::default(),
+            excluded: BTreeSet::new(),
+            selection_needs_review: false,
             report: Vec::new(),
         };
         if edit.phase == Phase::Review {
@@ -144,6 +160,8 @@ impl PcbApp {
         let preview = self.session.cached_board_update().ok_or("The update preview is unavailable. Review again.")?;
         edit.plan = Some(preview.plan_token);
         edit.source = source;
+        edit.excluded.clear();
+        edit.selection_needs_review = false;
         edit.report = report_entries(&preview);
         edit.phase = Phase::Review;
         Ok(())
@@ -171,19 +189,30 @@ impl PcbApp {
             edit.source = source;
         }
         if edit.phase == Phase::Review {
-            edit.error = self.review_board_update(&mut edit).err();
+            // A chooser may replace the plan. Never interpret old IDs in its successor
+            // or let an implicit refresh re-enable a choice the user deferred.
+            edit.selection_needs_review = !edit.excluded.is_empty();
+            if !edit.selection_needs_review {
+                edit.error = self.review_board_update(&mut edit).err();
+            }
         }
         self.dialog = Dialog::BoardUpdate(edit);
     }
 
     /// Show complete old/new component and connection groups, keeping authoring behind the
-    /// shared engine commands. Stale context, blockers and no-op plans cannot enable Apply.
+    /// shared engine commands. Stale context, no-op plans and plans with no unblocked checked
+    /// choices cannot enable Apply.
     pub(super) fn board_update_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let context = self.board_update_context(&edit);
         let source_current = self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)) == Some(edit.source);
         let preview = self.session.cached_board_update().filter(|preview| Some(preview.plan_token) == edit.plan);
         let current_plan = context && source_current && preview.is_some();
-        let can_apply = current_plan && preview.as_ref().is_some_and(|preview| preview.can_apply && !preview.changes.is_noop());
+        let can_apply = |excluded: &BTreeSet<u32>| {
+            current_plan
+                && preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.change_choices.iter().any(|choice| choice.blocked_by.is_none() && !excluded.contains(&choice.id)))
+        };
         let stale = !context || !source_current || (edit.phase == Phase::Review && !current_plan);
         if stale != edit.stale {
             edit.stale = stale;
@@ -202,7 +231,7 @@ impl PcbApp {
         let (primary, enabled) = match edit.phase {
             Phase::Create => ("Create board", context && source_current),
             Phase::Initialize => ("Use current state", context && source_current && !missing_legacy_package),
-            _ => ("Update PCB", can_apply),
+            _ => ("Update PCB", can_apply(&edit.excluded)),
         };
         let has_report = matches!(edit.phase, Phase::Review | Phase::Applied) && context;
         let report_scope = edit.plan.map_or_else(
@@ -244,12 +273,15 @@ impl PcbApp {
                     Phase::Review => {
                         if let Some(preview) = preview.as_ref().filter(|_| current_plan) {
                             form::options(ui, &mut edit.place_new_footprints);
-                            draw_report(ui, &edit.report, &mut edit.filters, &mut action, preview.changes.is_noop(), true, &report_scope);
-                            if preview.changes.is_noop()
-                                && let Some(project) = project.as_ref()
-                            {
-                                draw_unplaced(ui, project, &mut action);
+                            if !preview.changes.is_noop() {
+                                ui.label("Uncheck changes to leave them for later. Related rows are checked together.");
                             }
+                            draw_report(ui, &mut edit, &mut action, preview.changes.is_noop(), true, &report_scope);
+                            if let Some(project) = project.as_ref() {
+                                draw_unplaced(ui, project, &mut action, preview.changes.is_noop());
+                            }
+                        } else if edit.selection_needs_review {
+                            ui.label("Previous unchecked choices cannot carry over. Review again and reselect changes before applying.");
                         } else {
                             ui.label("The design, footprint choices or review changed. Review again before applying.");
                         }
@@ -257,10 +289,10 @@ impl PcbApp {
                     Phase::Applied => {
                         ui.add_enabled_ui(false, |ui| form::options(ui, &mut edit.place_new_footprints));
                         ui.label("PCB updated.");
-                        draw_report(ui, &edit.report, &mut edit.filters, &mut action, true, source_current, &report_scope);
+                        draw_report(ui, &mut edit, &mut action, true, source_current, &report_scope);
                         if source_current {
                             if let Some(project) = project.as_ref() {
-                                draw_unplaced(ui, project, &mut action);
+                                draw_unplaced(ui, project, &mut action, true);
                             }
                         } else {
                             ui.label("The design changed after this update. Review again before continuing.");
@@ -334,11 +366,11 @@ impl PcbApp {
                 }
                 if edit.phase == Phase::Review { self.review_board_update(&mut edit) } else { Ok(()) }
             }
-            Action::Apply if can_apply => self
+            Action::Apply if can_apply(&edit.excluded) => self
                 .session
                 .apply(
                     APPLY_UPDATE,
-                    &json!({"board":edit.board.map(|board|board.board),"plan_token":edit.plan,"expected_revision":edit.source.revision}),
+                    &json!({"board":edit.board.map(|board|board.board),"plan_token":edit.plan,"expected_revision":edit.source.revision,"exclude_changes":edit.excluded}),
                 )
                 .map_err(|error| error.to_string())
                 .map(|_| {
@@ -381,7 +413,7 @@ impl PcbApp {
         self.views.sync(&self.session);
         self.repaint_editors(ctx);
         edit.error = result.err();
-        if matches!(action, Action::Apply) && edit.error.is_none() && edit.place_new_footprints {
+        if matches!(action, Action::Apply) && edit.phase == Phase::Applied && edit.error.is_none() && edit.place_new_footprints {
             if let Err(error) = self.begin_updated_footprints(&edit, ctx) {
                 edit.error = Some(error);
                 self.dialog = Dialog::BoardUpdate(edit);
@@ -394,13 +426,7 @@ impl PcbApp {
     /// accepted assignments for a disposable group placement. Cancelling placement retains them.
     fn begin_updated_footprints(&mut self, edit: &Edit, ctx: &egui::Context) -> Result<(), String> {
         let project = self.session.project().ok_or("No project is open.")?;
-        let components: Vec<_> = project
-            .footprint_assignments()
-            .into_iter()
-            .filter(|a| a["placed"] == false && a["pending_update"] != true && a["pending_removal"] != true)
-            .filter_map(|a| a["component"].as_str().map(str::to_owned))
-            .filter(|id| component_number(id).is_some_and(|id| project.component_is_board_eligible(id)))
-            .collect();
+        let components = ready_to_place(project);
         let board = edit.board.ok_or("The board is unavailable.")?;
         let candidate = if components.is_empty() {
             None
@@ -486,6 +512,7 @@ fn mapping_label(package: Option<&Package>) -> String {
 /// Each override conflict names the specific placed pad to reset.
 fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     let mut rows = Vec::new();
+    let mut choices = preview.change_choices.iter();
     for blocker in &preview.changes.blockers {
         match blocker {
             Blocker::MissingPackage { component } => {
@@ -522,9 +549,9 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
         let old = preview.accepted_component(id);
         let new = preview.proposed_component(id);
         let package = new.or(old).and_then(|part| part.package.as_ref());
-        rows.push(ReportRow::new(form::Kind::Action, format!("{verb} {label}: {}.", package_label(package)), [id], None));
+        rows.push(ReportRow::new(form::Kind::Action, format!("{verb} {label}: {}.", package_label(package)), [id], None).with_choice(choices.next()));
         if matches!(change, ComponentChange::Removed { .. }) {
-            rows.push(ReportRow::new(form::Kind::Warning, format!("{label} will be removed from the PCB."), [id], None));
+            rows.push(ReportRow::new(form::Kind::Warning, format!("{label} is proposed for removal from the PCB."), [id], None));
         } else {
             let mapping = new.and_then(|part| part.package.as_ref());
             if mapping.is_some() {
@@ -556,16 +583,22 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     }
     for (nets, verb) in [(&preview.changes.removed_nets, "Remove previous connections"), (&preview.changes.added_nets, "Update connections")] {
         for net in nets {
-            rows.push(ReportRow::new(
-                form::Kind::Info,
-                format!("{verb} — {}.", net_label(preview, net)),
-                net.terminals.iter().map(|terminal| terminal.component),
-                None,
-            ));
+            rows.push(
+                ReportRow::new(
+                    form::Kind::Info,
+                    format!("{verb} — {}.", net_label(preview, net)),
+                    net.terminals.iter().map(|terminal| terminal.component),
+                    None,
+                )
+                .with_choice(choices.next()),
+            );
         }
     }
     for net in &preview.changes.promoted_nets {
-        rows.push(ReportRow::new(form::Kind::Info, promotion_label(preview, net), net.terminals.iter().map(|terminal| terminal.component), None));
+        rows.push(
+            ReportRow::new(form::Kind::Action, promotion_label(preview, net), net.terminals.iter().map(|terminal| terminal.component), None)
+                .with_choice(choices.next()),
+        );
     }
     if rows.is_empty() {
         rows.push(ReportRow::new(form::Kind::Info, "PCB is up to date.".into(), [], None));
@@ -573,18 +606,12 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     rows
 }
 
-/// Keep navigation, explicit assignment and clipboard export separate from plan authority.
-fn draw_report(
-    ui: &mut egui::Ui,
-    rows: &[ReportRow],
-    filters: &mut form::Filters,
-    action: &mut Action,
-    trailing_actions: bool,
-    current: bool,
-    scope: &str,
-) {
+/// Keep navigation, checkbox state, explicit assignment and clipboard export separate from plan authority.
+fn draw_report(ui: &mut egui::Ui, edit: &mut Edit, action: &mut Action, trailing_actions: bool, current: bool, scope: &str) {
+    let rows = &edit.report;
     let messages: Vec<_> = rows.iter().map(|row| &row.message).collect();
-    let selected = form::report(ui, &messages, filters, trailing_actions, current, scope);
+    let selection = form::Selection { excluded: &mut edit.excluded, editable: current && edit.phase == Phase::Review };
+    let selected = form::report(ui, &messages, &mut edit.filters, trailing_actions, current, Some(selection), scope);
     if let Some(component) = selected.row.and_then(|index| rows.get(index)).and_then(|row| row.assignment) {
         *action = Action::Assign(component);
     } else if let Some(index) = selected.probe {
@@ -623,19 +650,24 @@ fn promotion_label(preview: &BoardUpdatePreview<'_>, net: &NetPromotion) -> Stri
     text
 }
 
+/// Unplaced board-eligible components already accepted in the board baseline.
+fn ready_to_place(project: &Project) -> Vec<String> {
+    project
+        .footprint_assignments()
+        .into_iter()
+        .filter(|assignment| assignment["placed"] == false && assignment["pending_update"] == false && assignment["pending_removal"] != true)
+        .filter_map(|assignment| assignment["component"].as_str().map(str::to_owned))
+        .filter(|id| component_number(id).is_some_and(|id| project.component_is_board_eligible(id)))
+        .collect()
+}
+
 /// New accepted packages remain unplaced; each action enters the existing explicit placement tool.
-fn draw_unplaced(ui: &mut egui::Ui, project: &Project, action: &mut Action) {
-    let assignments = project.footprint_assignments();
-    let unplaced: Vec<_> = assignments
-        .iter()
-        .filter(|assignment| {
-            assignment["placed"] == false
-                && assignment["pending_removal"] != true
-                && assignment["component"].as_str().and_then(component_number).is_some_and(|id| project.component_is_board_eligible(id))
-        })
-        .collect();
+fn draw_unplaced(ui: &mut egui::Ui, project: &Project, action: &mut Action, show_empty: bool) {
+    let unplaced = ready_to_place(project);
     if unplaced.is_empty() {
-        ui.label("No unplaced footprints.");
+        if show_empty {
+            ui.label("No unplaced footprints.");
+        }
         return;
     }
     ui.label(if unplaced.len() == 1 { "1 footprint ready to place".into() } else { format!("{} footprints ready to place", unplaced.len()) });
