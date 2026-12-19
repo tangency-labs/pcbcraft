@@ -138,8 +138,10 @@ impl Transaction {
             let actual = token(live).unwrap_or_else(|| DesignToken { document_id: CLOSED.into(), revision: live.revision().to_string() });
             return Err(HostError::StaleRevision { expected, actual });
         }
-        let highest = candidate.highest_id();
-        live.publish_change_checked(candidate, highest, |_| Ok::<_, HostError>(()))?;
+        // Keep the adopted revision at least as high as any revision the plugin observed
+        // in the scratch session so a later live edit never reuses an observed number.
+        let floor = candidate.highest_id().max(self.scratch.revision());
+        live.publish_change_checked(candidate, floor, |_| Ok::<_, HostError>(()))?;
         live.report_committed("plugin.run", &json!({"package_hash":package_hash}));
         Ok(())
     }
