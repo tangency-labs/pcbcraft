@@ -44,6 +44,7 @@ mod board_reference_check;
 mod board_rules;
 mod board_select_matching;
 mod board_setup;
+mod board_statistics;
 mod board_straighten;
 mod board_tracks;
 mod board_update;
@@ -132,6 +133,7 @@ mod render_workspace;
 mod schematic_pdf_export;
 #[cfg(not(target_arch = "wasm32"))]
 pub use render_workspace::snapshot as board_snapshot;
+mod replace_text;
 mod requirement_input;
 mod ribbon;
 mod rule_diagram;
@@ -379,6 +381,8 @@ enum Dialog {
     Variants(Box<assembly_variants::Table>),
     /// The BOM table with its build, row mode and export format.
     Bom(Box<assembly_export::Table>),
+    /// Board size, counts and smallest features, captured when the window opened.
+    Statistics(Box<board_statistics::Report>),
     /// Lists a junction's branches and previews detaching the chosen one, for its opening view and revision.
     DetachBranch(Box<junction_detach::Edit>),
     AddLibrary(Option<String>),
@@ -405,6 +409,8 @@ enum Dialog {
     MergeSheet(Box<sheet_split::MergeEdit>),
     /// A captured before/after review of rerouting the selected schematic wires.
     WireCleanup(Box<wire_cleanup::Edit>),
+    /// A search through schematic text with the changes it would make, before they are applied.
+    ReplaceText(Box<replace_text::Edit>),
     /// Labels for the pins of one symbol, reviewed before they are added.
     LabelPins(Box<label_pins::Edit>),
     NetLabel(Box<net_labels::Edit>),
@@ -436,6 +442,8 @@ enum Dialog {
     Code(Box<board_code::Edit>),
     /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
     ArtworkImport(Box<board_artwork_import::Edit>),
+    /// Matching blocks to place and route like the selected one, before they change.
+    CopyLayout(Box<copy_layout::Edit>),
     /// Places around a circle for the selected footprints, before they are applied.
     ArrangeCircle(Box<arrange_circle::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
@@ -452,6 +460,7 @@ enum Dialog {
     EditFields(Box<properties::Edit>),
     /// Closing a definition or quitting protects authoring documents separately from the project.
     LibraryClose(Option<u64>),
+    LocalFootprint(library_editors::LooseEndReview),
     /// Ask before another placed part's library item replaces a changed one in the editor pane.
     LibraryReplace(library_editors::placed::Replacement),
     LibraryProperties(u64, ViewId),
@@ -579,7 +588,7 @@ pub struct PcbApp {
     dialog: Dialog,
     /// What Cancel would restore while Preferences was open last frame: another dialog that took
     /// its place meanwhile cancels its draft instead of leaving it applied.
-    preferences_cancel: Option<(Preferences, Preferences)>,
+    preferences_cancel: Option<preferences::Rollback>,
     /// The BOM table's last choices, restored when it opens again in this session.
     bom_table: assembly_export::Table,
     /// A BOM file being chosen for the table's comparison.
@@ -902,6 +911,40 @@ impl PcbApp {
 
     pub fn keymap_mut(&mut self) -> &mut keymap::Keymap {
         &mut self.keymap
+    }
+
+    /// Enable or disable named automation target publication during frames (for headless tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_automation_observing(&mut self, observing: bool) {
+        self.automation.observing = observing;
+    }
+
+    /// Keymap overrides to persist: while Preferences is open (including while adding an agent
+    /// from it), hold the last applied snapshot so unapplied edits are written only when confirmed
+    /// with Apply or OK.
+    fn persisted_keymap(&self) -> std::borrow::Cow<'_, keymap::Keymap> {
+        let open_preferences = match &self.dialog {
+            Dialog::Preferences(window) => Some(window),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Agent { return_to: Some(window), .. } => Some(window),
+            _ => None,
+        };
+        if let Some(kept) =
+            open_preferences.map(|window| window.kept_keymap()).or_else(|| self.preferences_cancel.as_ref().map(|rollback| &rollback.2))
+        {
+            std::borrow::Cow::Owned(keymap::Keymap::from_custom(kept.clone()))
+        } else {
+            std::borrow::Cow::Borrowed(&self.keymap)
+        }
+    }
+
+    /// Restore unapplied shortcut edits when another dialog displaces an open Preferences window
+    /// (or an Add Agent dialog waiting to return to it) before Apply or OK confirms them.
+    pub(crate) fn dismiss_unapplied_preferences(&mut self) {
+        if let Some(window) = self.dialog.preferences_window() {
+            self.keymap.stop_capture();
+            self.keymap.custom = window.kept_keymap().clone();
+        }
     }
 
     /// The key shown on the ribbon's Search commands control and the File menu row: the keymap's
@@ -1528,15 +1571,24 @@ impl PcbApp {
     /// Open Preferences as `open` does, or, when it is already open, show that page in the open
     /// window so its draft and what Cancel restores survive. A window another dialog displaced
     /// this frame is cancelled first, so the new one does not start from its draft.
-    pub(crate) fn open_preferences_with(&mut self, open: fn(Preferences) -> preferences::PreferencesWindow) {
+    pub(crate) fn open_preferences_with(&mut self, open: fn(Preferences, &keymap::Keymap) -> preferences::PreferencesWindow) {
+        self.keymap.stop_capture();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Dialog::Agent { return_to, .. } = &mut self.dialog
+            && let Some(window) = return_to.take()
+        {
+            self.dialog = Dialog::Preferences(window);
+        }
         if let Dialog::Preferences(window) = &mut self.dialog {
-            window.turn_to(open(self.preferences.clone()));
+            window.turn_to(open(self.preferences.clone(), &self.keymap));
             return;
         }
-        if let Some((kept, seen)) = self.preferences_cancel.take() {
+        if let Some((kept, seen, shortcuts)) = self.preferences_cancel.take() {
             preferences::cancel_replaced(kept, &seen, &mut self.preferences);
+            self.keymap.stop_capture();
+            self.keymap.custom = shortcuts;
         }
-        self.dialog = Dialog::Preferences(open(self.preferences.clone()));
+        self.dialog = Dialog::Preferences(open(self.preferences.clone(), &self.keymap));
     }
 
     /// Run a Help row: a dialog, Preferences on its Shortcuts page, or the local report draft.
@@ -1571,7 +1623,9 @@ impl PcbApp {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
+            Dialog::Statistics(report) => self.views.owner(report.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
+            Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
@@ -1592,6 +1646,7 @@ impl PcbApp {
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
                 Dialog::SelectMatching(edit) => self.views.owner(edit.source.view()),
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),
+                Dialog::ReplaceText(edit) => self.views.owner(edit.source.view()),
                 Dialog::LabelPins(edit) => self.views.owner(edit.source.view()),
                 Dialog::ViewPreset(edit) => self.views.owner(edit.view),
                 _ => None,
@@ -1761,7 +1816,15 @@ impl PcbApp {
         self.dismiss_detach_branch(ctx);
         match request {
             assistant::SettingsRequest::Settings => self.open_preferences_with(preferences::PreferencesWindow::at_ai),
-            assistant::SettingsRequest::Add(form) => self.dialog = Dialog::Agent { form, return_to: None },
+            assistant::SettingsRequest::Add(form) => {
+                self.keymap.stop_capture();
+                let return_to = match std::mem::replace(&mut self.dialog, Dialog::None) {
+                    Dialog::Preferences(window) => Some(window),
+                    Dialog::Agent { return_to, .. } => return_to,
+                    _ => None,
+                };
+                self.dialog = Dialog::Agent { form, return_to };
+            }
         }
     }
 
@@ -2300,14 +2363,15 @@ impl PcbApp {
             } else {
                 format!(" · {} missing endpoint{}", ratsnest.missing.len(), if ratsnest.missing.len() == 1 { "" } else { "s" })
             };
-            // The count stays unfiltered; a per-net filter says how many of them this view hides.
+            // The count stays unfiltered; per-net and per-class filters say how many of them this view hides.
             let board = &self.views.active.board;
-            let filtered = if board.ratsnest_nets.is_default() {
+            let filtered = if board.ratsnest_nets.is_default() && !board.ratsnest_classes.has_hidden_filter() {
                 String::new()
             } else {
-                board
-                    .airwire_nets
-                    .hidden(ratsnest, &board.ratsnest_nets)
+                self.session
+                    .project()
+                    .and_then(|project| project.board_view(ratsnest.board))
+                    .and_then(|view| board.airwire_nets.hidden(ratsnest, view, &board.ratsnest_nets, &board.ratsnest_classes))
                     .map_or_else(|| " · ratsnest filtered".to_owned(), |n| format!(" · {n} hidden"))
             };
             board_status = Some(format!(
@@ -2408,10 +2472,10 @@ impl PcbApp {
                         ui.label(dim(status));
                     }
                     if !empty {
-                        ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, self.session.revision())));
+                        ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, &self.session)));
                         if let Some(hint) = self.views.active.board.drc.collapsed_focus_hint(
                             self.views.active.board.target,
-                            self.session.revision(),
+                            &self.session,
                             self.views.active.camera.has_pending_frame(),
                         ) {
                             ui.label(dim(hint));
@@ -3494,6 +3558,10 @@ impl PcbApp {
                 self.leave_sheet();
                 return;
             }
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_FIND_REPLACE) {
+                self.begin_replace_text();
+                return;
+            }
             if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_GLOBAL_LABEL) {
                 self.begin_net_label(pcbcraft_engine::net_labels::Style::Global);
                 return;
@@ -3583,7 +3651,7 @@ impl PcbApp {
             if !hierarchy_hovered
                 && self.views.active.schematic.tool.is_none()
                 && !self.views.active.schematic.selection.is_empty()
-                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace))
+                && self.keymap.consume_schematic_delete(ctx)
             {
                 self.delete_selection();
             }
@@ -3689,10 +3757,12 @@ impl PcbApp {
             Dialog::Agent { return_to, .. } => return_to.is_some(),
             _ => false,
         };
-        if let Some((kept, seen)) = self.preferences_cancel.take()
+        if let Some((kept, seen, shortcuts)) = self.preferences_cancel.take()
             && !preferences_open
         {
             preferences::cancel_replaced(kept, &seen, &mut self.preferences);
+            self.keymap.stop_capture();
+            self.keymap.custom = shortcuts;
         }
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
@@ -3701,6 +3771,7 @@ impl PcbApp {
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
             Dialog::Variants(table) => self.variants_dialog(ctx, table),
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
+            Dialog::Statistics(report) => self.statistics_dialog(ctx, report),
             Dialog::DetachBranch(edit) => self.detach_branch_dialog(ctx, *edit),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
@@ -3756,6 +3827,7 @@ impl PcbApp {
             }
             Dialog::EditFields(edit) => self.symbol_properties_dialog(ctx, *edit),
             Dialog::LibraryClose(id) => self.library_close_dialog(ctx, id),
+            Dialog::LocalFootprint(review) => self.loose_end_dialog(ctx, review),
             Dialog::LibraryReplace(request) => self.library_replace_dialog(ctx, request),
             Dialog::LibraryProperties(id, view) => self.library_properties_dialog(ctx, id, view),
             Dialog::LibraryPublish(draft) => self.library_publish_dialog(ctx, draft),
@@ -3790,6 +3862,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Template(edit) => self.template_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
+            Dialog::CopyLayout(edit) => self.copy_layout_dialog(ctx, edit),
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
@@ -3803,6 +3876,7 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
             Dialog::MergeSheet(edit) => self.merge_sheet_dialog(ctx, edit),
             Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
+            Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
             Dialog::LabelPins(edit) => self.label_pins_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),
@@ -3865,13 +3939,13 @@ impl PcbApp {
                 let outcome = window.show(
                     ctx,
                     &mut self.preferences,
-                    &self.keymap,
+                    &mut self.keymap,
                     &mut self.library_preferences,
                     self.session.libraries(),
                     &mut self.assistant,
                 );
                 #[cfg(target_arch = "wasm32")]
-                let outcome = window.show(ctx, &mut self.preferences, &self.keymap, &mut self.library_preferences, self.session.libraries());
+                let outcome = window.show(ctx, &mut self.preferences, &mut self.keymap, &mut self.library_preferences, self.session.libraries());
                 if std::mem::take(&mut window.import_theme) {
                     self.start_theme_import(ctx, window.session());
                 }
@@ -4216,6 +4290,7 @@ impl PcbApp {
                     if let Dialog::Report(draft) = &mut self.dialog {
                         draft.refresh_details(details);
                     } else {
+                        self.dismiss_unapplied_preferences();
                         self.dialog = Dialog::None;
                     }
                     self.message = None;
@@ -4626,7 +4701,7 @@ impl eframe::App for PcbApp {
         let _pass = diagnostics::ui_pass(ui.ctx());
         self.frame_cpu_ms = frame.info().cpu_usage.map_or(0.0, |seconds| f64::from(seconds) * 1000.0);
         let before = self.preferences.clone();
-        let previous_keymap = self.keymap.clone();
+        let previous_keymap = self.persisted_keymap().into_owned();
         let previous_libraries = self.library_preferences.clone();
         self.frame_inner(ui, !IN_BROWSER);
         #[cfg(not(target_arch = "wasm32"))]
@@ -4635,7 +4710,7 @@ impl eframe::App for PcbApp {
             frame.retire_root_window();
         }
         let changed = self.preferences != before
-            || self.keymap != previous_keymap
+            || *self.persisted_keymap() != previous_keymap
             || self.library_preferences != previous_libraries
             || self.board_appearance.dirty
             || self.routing_presets.dirty
@@ -4666,7 +4741,7 @@ impl eframe::App for PcbApp {
             storage.set_string(arrangements::STORAGE_KEY, text);
         }
         storage.set_string(PREFERENCES_KEY, self.preferences.to_text());
-        storage.set_string(keymap::STORAGE_KEY, self.keymap.to_text());
+        storage.set_string(keymap::STORAGE_KEY, self.persisted_keymap().to_text());
         storage.set_string(placement_filters::STORAGE_KEY, serde_json::to_string(&self.library_preferences).unwrap_or_default());
         if let Some(text) = self.routing_presets.storage_text() {
             storage.set_string(board_presets::STORAGE_KEY, text);
@@ -4715,3 +4790,4 @@ impl eframe::App for PcbApp {
 mod tests;
 
 mod board_net_choice;
+mod copy_layout;

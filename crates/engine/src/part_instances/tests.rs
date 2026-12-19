@@ -158,6 +158,54 @@ fn native_part_selection_is_atomic_offline_and_shared_by_its_package() {
     }
 }
 
+/// A blocked package change must retain the absence of live intent across partial Apply and save/reopen.
+#[test]
+fn selective_board_update_does_not_restore_cleared_part_package() {
+    use crate::board::update::{APPLY_UPDATE, PREVIEW_UPDATE};
+
+    let mut session = fixture(true);
+    let params = placement(&session, false);
+    apply(&mut session, PLACE_PART, params);
+    let old = session.project().unwrap().components().next().unwrap().id();
+    let old_id: u64 = old.strip_prefix("component-").unwrap().parse().unwrap();
+    let preview = |session: &mut Session| {
+        session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision()})).unwrap()["board_update_preview"].clone()
+    };
+    let first = preview(&mut session);
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":first["plan_token"]}));
+    let project = session.project().unwrap();
+    assert!(project.board.footprints().is_empty());
+    assert_eq!(project.footprint_assignments()[0]["pending_update"], false);
+
+    apply(&mut session, SET_PART, json!({"component":old,"package":null}));
+    assert!(session.project().unwrap().footprint_assignments().is_empty());
+    let mut params = placement(&session, false);
+    params["x_nm"] = json!(10_000_000);
+    apply(&mut session, PLACE_PART, params);
+    let independent = session.project().unwrap().components().last().unwrap().id();
+    let partial = preview(&mut session);
+    let blocker = json!([{"kind":"missing_package","component":old_id}]);
+    assert_eq!(partial["changes"]["blockers"], blocker);
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":partial["plan_token"],"exclude_changes":[]}));
+
+    let project = session.snapshot().unwrap();
+    let assignments = project.footprint_assignments();
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0]["component"], independent);
+    assert_eq!(assignments[0]["pending_update"], false);
+    assert!(project.board.baseline.as_ref().unwrap().components[&old_id].package.is_some());
+    assert_eq!(preview(&mut session)["changes"]["blockers"], blocker);
+
+    let docs = encode_documents(project).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), docs);
+    assert_eq!(reopened.footprint_assignments(), assignments);
+    session.open_snapshot(reopened);
+    let pending = preview(&mut session);
+    assert_eq!(pending["changes"]["blockers"], blocker);
+    assert_eq!(pending["changes"]["components"], json!([{"kind":"package","component":old_id}]));
+}
+
 /// Part placement and package edits use their real native inner assignments, not a second relation preparation.
 #[test]
 fn a_nest_native_part_placement_and_package_edit_prepare_only_outer() {
@@ -522,6 +570,80 @@ fn native_part_clipboard_is_portable() {
     target.apply("edit.undo", &Json::Null).unwrap();
     assert!(target.project().unwrap().components().next().is_none());
     assert!(before.components().next().is_none());
+}
+
+/// A native destination can insert a `.pcblock` without its source catalog. Save and reopen
+/// retain the existing schematic and all new pins, fields, and package choices.
+#[test]
+fn offline_reusable_block_survives_native_save_and_reopen() {
+    use crate::{
+        clipboard::blocks::{CAPTURE, INSERT},
+        persistence::{MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES},
+    };
+
+    let mut source = fixture(false);
+    for x in [0, 25_400_000] {
+        let mut params = placement(&source, true);
+        params["x_nm"] = json!(x);
+        apply(&mut source, PLACE_PART, params);
+    }
+    let first = source.project().unwrap().symbols()[0].id();
+    let second = source.project().unwrap().symbols()[1].id();
+    apply(&mut source, crate::CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    let request = json!({"name":"Native resistor pair","expected_revision":source.revision()});
+    let result = source.execute(CAPTURE, &request).unwrap();
+    let text = result["block"].as_str().unwrap();
+    assert!(text.len() <= crate::clipboard::MAX_BYTES);
+    let original = source.snapshot().unwrap();
+    let original_part = original.components().next().unwrap();
+    let original_assignment = original.package_assignments().get(&original_part.ordinal).unwrap();
+    drop(source);
+
+    let mut destination = Session::default();
+    destination.apply("project.new", &json!({"create_board":false})).unwrap();
+    for x in [0, 25_400_000] {
+        apply(&mut destination, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    let first = destination.project().unwrap().symbols()[0].id();
+    let second = destination.project().unwrap().symbols()[1].id();
+    apply(&mut destination, crate::CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    let destination_docs = encode_documents(destination.snapshot().unwrap()).unwrap();
+    let mut offline = Session { libraries: Arc::new(sources::Catalog::default()), ..Session::default() };
+    offline.open_snapshot(decode_documents(&destination_docs).unwrap());
+    let before = offline.snapshot().unwrap();
+    let highest = before.allocation_high_water();
+    let old_symbols: Vec<_> = before.symbols().iter().map(|sym| (sym.id(), before.reference(sym), before.value(sym))).collect();
+    let old_wires: Vec<_> = before.wires().iter().map(|wire| wire.id()).collect();
+    apply(&mut offline, INSERT, json!({"text":text,"x_nm":0,"y_nm":25_400_000}));
+    let saved = encode_documents(offline.snapshot().unwrap()).unwrap();
+    assert!(saved.len() <= MAX_DOCUMENTS);
+    assert!(saved.values().all(|document| document.len() <= MAX_DOCUMENT_BYTES));
+    assert!(saved.values().map(Vec::len).sum::<usize>() <= MAX_DOCUMENTS_BYTES);
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened = offline.snapshot().unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    assert_eq!(reopened.symbols().iter().map(|sym| (sym.id(), reopened.reference(sym), reopened.value(sym))).collect::<Vec<_>>(), old_symbols);
+    assert_eq!(reopened.wires().iter().map(|wire| wire.id()).collect::<Vec<_>>(), old_wires);
+    let placed: Vec<_> = reopened.all_symbols().filter(|symbol| symbol.definition.library == "parts-demo").collect();
+    assert_eq!(placed.len(), 2);
+    let mut references = std::collections::BTreeSet::new();
+    for symbol in &placed {
+        let component = reopened.component(symbol).unwrap();
+        assert!(component.ordinal > highest);
+        assert!(references.insert(component.reference()));
+        assert!(!old_symbols.iter().any(|(_, reference, _)| reference == component.reference()));
+        assert_eq!(component.value(), original_part.value());
+        assert_eq!(component.definition, original_part.definition);
+        let part = component.part.as_ref().unwrap();
+        assert_eq!(part.package, original_part.part.as_ref().unwrap().package);
+        assert_eq!(part.manufacturer.as_ref().unwrap().mpn, "TEST-R100M-0603");
+        let assignment = &reopened.package_assignments()[&component.ordinal];
+        assert_eq!(assignment.key(), original_assignment.key());
+        assert_eq!(assignment.mapping, original_assignment.mapping);
+        assert!(reopened.assignment_definition(&assignment.key()).is_some());
+    }
+    let connectivity = reopened.electrical_connectivity();
+    assert_eq!(connectivity.net_index_for(placed[0].terminals()[0]).unwrap(), connectivity.net_index_for(placed[1].terminals()[0]).unwrap());
 }
 
 /// Native selections preserve a legacy flat layout until first-save migration, then retain every pinned record.

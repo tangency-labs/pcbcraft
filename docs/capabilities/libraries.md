@@ -116,6 +116,18 @@ do not yet provide comparison or connections.
 Desktop New library, New symbol/footprint, Edit and Edit copy use the existing
 authoring workspaces; Publish writes immutable native revisions into writable
 registered folders. Browser publishing remains unavailable.
+
+For a placed footprint linked to a part instance, Layout **Edit copy** remembers
+that instance. Board-only footprints open as copies without an Apply target.
+Footprint Editor **Apply to part instance** and live `app.library_apply_local_footprint`
+apply the variant and return to the layout. The engine commands
+`library.preview_local_footprint` and `library.apply_local_footprint` preview and
+apply respectively. Apply pins a Project-only footprint (and a derived generic
+part for native parts after clearing any MPN selection) in one undoable edit
+without changing external libraries or sibling instances. See
+[Project-only footprint variants](../libraries/native-library-sources.md#project-only-footprint-variants)
+for restrictions and how to return to Layout.
+
 The symbol editor can declare [alternate pin functions](../libraries/symbol-schema.md#alternate-pin-functions)
 with an electrical type. A placed part's **Pin functions** tab and
 `part_instances.set_pin_function` select one per terminal. Inspection, drawn names,
