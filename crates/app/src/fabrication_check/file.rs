@@ -47,9 +47,16 @@ fn read(path: &std::path::Path) -> Result<Box<FabricationProfile>, String> {
     options.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NONBLOCK.bits() as i32);
-    let file = options.open(path).map_err(|error| error.to_string())?;
+    const NOT_REGULAR: &str = "Choose a regular fabrication profile file.";
+    let file = match options.open(path) {
+        Ok(file) => file,
+        // Windows can reject a directory before we have a handle. Use the path
+        // only to explain a failed open, never to authorize reading a file.
+        Err(_) if path.is_dir() => return Err(NOT_REGULAR.into()),
+        Err(error) => return Err(error.to_string()),
+    };
     if !file.metadata().map_err(|error| error.to_string())?.is_file() {
-        return Err("Choose a regular fabrication profile file.".into());
+        return Err(NOT_REGULAR.into());
     }
     let mut bytes = Vec::new();
     file.take(MAX_PROFILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
@@ -111,6 +118,8 @@ mod tests {
             assert!(read(&pipe).unwrap_err().contains("regular"), "a pipe without a writer is refused at once");
         }
         let path = directory.path().join("profile.json");
+        let missing = std::fs::File::open(&path).unwrap_err();
+        assert_eq!(read(&path).unwrap_err(), missing.to_string());
         std::fs::write(&path, "{}").unwrap();
         assert!(read(&path).unwrap_err().starts_with("This profile cannot be used: "));
         std::fs::write(&path, vec![b' '; MAX_PROFILE_BYTES + 1]).unwrap();

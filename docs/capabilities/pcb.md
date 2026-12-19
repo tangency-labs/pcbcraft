@@ -505,7 +505,9 @@ edit and remove them, with one Undo per change. Route › Pair and `pcb.route_pa
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
 persistent nets, signal paths through series parts or differential pairs, with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
-named refusals. They are saved in `board.json`. Groups of nets leave the format unchanged;
+named refusals, or in the PCB editor's
+[Matching groups window](../pcb/net-class-editor.md#matching-groups), which shows the
+report beside each member. They are saved in `board.json`. Groups of nets leave the format unchanged;
 a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a pair skew
 limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
