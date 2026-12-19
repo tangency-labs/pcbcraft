@@ -54,7 +54,8 @@ pub fn mapping(ui: &mut Ui, pads: &[String], selected: &mut Option<String>, mut 
 
 /// Show terminal metadata and return the selected row; the host shows long values below the table.
 /// Horizontal scrolling keeps the columns reachable in compact panes.
-pub fn terminal_map(ui: &mut Ui, rows: &[[&str; 4]], selected: &str) -> Option<usize> {
+/// Each visible row publishes `{handle}:{terminal}` as a live target alongside its accessible name.
+pub fn terminal_map(ui: &mut Ui, rows: &[[&str; 4]], selected: &str, handle: &str) -> Option<usize> {
     let columns = [
         kit::Column::new("Terminal", 1.).flex().min_content_width(80.),
         kit::Column::new("Name", 1.).flex().min_content_width(105.),
@@ -82,6 +83,7 @@ pub fn terminal_map(ui: &mut Ui, rows: &[[&str; 4]], selected: &str) -> Option<u
                     response.widget_info(|| {
                         egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, format!("Select terminal {terminal}"))
                     });
+                    crate::automation::publish(ui, &response, format!("{handle}:{terminal}"));
                 }
                 if response.clicked() {
                     chosen = Some(index);

@@ -628,3 +628,104 @@ fn gui_input_change_blocks_stale_mcp_pin_map_apply_until_fresh_preview() {
     assert_eq!(part.packages["eight"].mapping["3"], ["6"]);
     assert_eq!(part.packages["eight"].mapping["6"], ["3"]);
 }
+
+/// Saving a project-local part refuses to drop pending remap input and succeeds once applied or cancelled.
+#[test]
+fn save_to_project_preserves_pending_remap_until_applied_or_cancelled() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let sheet = r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+           (symbol "R_1_1"
+             (pin passive line (at -2.54 0 0) (length 1.27) (name "A") (number "1"))
+             (pin passive line (at 2.54 0 180) (length 1.27) (name "B") (number "2")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1") (property "Value" "1k")))"#;
+    let board = r#"(kicad_pcb (version 20260206)
+        (footprint "Test:R_0402" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+           (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu"))
+           (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu"))))"#;
+    let dir = tempfile::tempdir().unwrap();
+    let sch_path = dir.path().join("LocalPart.kicad_sch");
+    let pcb_path = sch_path.with_extension("kicad_pcb");
+    std::fs::write(&sch_path, sheet).unwrap();
+    std::fs::write(&pcb_path, board).unwrap();
+    let project = pcbcraft_storage::kicad::import_with_models(&sch_path, Some(&pcb_path), None, None).unwrap().project;
+    let project_id = project.id();
+
+    let mut app = PcbApp::default();
+    app.session.open_snapshot(project);
+    let base = app
+        .project_library_inventory()
+        .unwrap()
+        .entries()
+        .find(|entry| entry.item.key.kind == Kind::Part)
+        .unwrap()
+        .item
+        .key
+        .clone();
+    let open_local = |app: &mut PcbApp, key: &Key| -> (u64, String) {
+        let local = app.import_draft(Some(project_id), key, false).unwrap().unwrap();
+        let inv = app.project_library_inventory().unwrap();
+        let part = inv.item(key).unwrap().part().unwrap();
+        let package = part.packages.keys().next().unwrap().clone();
+        let id = app.library_editors.open_part(Record::Part((*part).clone()), true, None).unwrap();
+        let doc = app.library_editors.parts.get_mut(&id).unwrap();
+        doc.project = Some(project_id);
+        doc.local = Some(local);
+        (id, package)
+    };
+
+    let (id, package) = open_local(&mut app, &base);
+    let edit = PinMapEdit { package: package.clone(), terminal: "1".into(), old_pad: "1".into(), new_pad: "2".into(), released: ReleasedPad::Swap };
+    let revision = app.library_editors.parts[&id].session.revision();
+    let project_revision = app.session.revision();
+
+    // Unpreviewed pending remap input blocks Save to project and preserves the draft.
+    app.library_editors.parts.get_mut(&id).unwrap().pin_map_input = edit.clone();
+    assert!(app.library_editors.parts[&id].has_pending_pin_map());
+    assert!(app.library_editors.parts[&id].dirty());
+    assert!(!app.library_editors.parts[&id].has_unapplied());
+    let err = app.begin_library_publish(id).unwrap_err();
+    assert!(err.contains("Apply or cancel the pending pin-map remap"), "{err}");
+    assert!(app.library_editors.parts.contains_key(&id));
+    assert_eq!(app.library_editors.parts[&id].pin_map_input, edit);
+    assert_eq!(app.session.revision(), project_revision);
+
+    // Previewed remap input also disables the GUI footer button and blocks programmatic save.
+    command(&mut app, "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"preview","edit":edit})).unwrap();
+    let mut host = part_form_harness(egui::vec2(750., 1100.), app, id);
+    host.run();
+    assert!(host.query_all_by_label("Apply or cancel remap").next().is_some());
+    assert!(host.get_by_role_and_label(egui::accesskit::Role::Button, "Save to project").accesskit_node().is_disabled());
+    let err = host.state_mut().begin_library_publish(id).unwrap_err();
+    assert!(err.contains("Apply or cancel the pending pin-map remap"), "{err}");
+    assert!(host.state().library_editors.parts.contains_key(&id));
+    assert!(host.state().library_editors.parts[&id].pin_map_review.is_some());
+    assert_eq!(host.state().library_editors.parts[&id].pin_map_input, edit);
+    assert_eq!(host.state().session.revision(), project_revision);
+
+    // Cancel clears pending remap input and allows Save to project to commit the unchanged record.
+    command(host.state_mut(), "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"cancel"})).unwrap();
+    host.run();
+    assert!(!host.state().library_editors.parts[&id].has_pending_pin_map());
+    assert!(!host.get_by_role_and_label(egui::accesskit::Role::Button, "Save to project").accesskit_node().is_disabled());
+    host.state_mut().begin_library_publish(id).unwrap();
+    assert!(!host.state().library_editors.parts.contains_key(&id));
+    let rev2 = Key { revision: base.revision + 1, ..base.clone() };
+    let saved_after_cancel = host.state().project_library_inventory().unwrap().item(&rev2).unwrap().part().unwrap().clone();
+    assert_eq!(saved_after_cancel.packages[&package].mapping["1"], ["1"]);
+    assert_eq!(saved_after_cancel.packages[&package].mapping["2"], ["2"]);
+
+    // After Preview + Apply, Save to project commits the remapped record and closes cleanly.
+    let app = host.state_mut();
+    let (id2, _) = open_local(app, &rev2);
+    let revision2 = app.library_editors.parts[&id2].session.revision();
+    command(app, "app.part_pin_map", json!({"document":id2,"expected_revision":revision2,"action":"preview","edit":edit})).unwrap();
+    command(app, "app.part_pin_map", json!({"document":id2,"expected_revision":revision2,"action":"apply","edit":edit})).unwrap();
+    assert!(!app.library_editors.parts[&id2].has_pending_pin_map());
+    app.begin_library_publish(id2).unwrap();
+    assert!(!app.library_editors.parts.contains_key(&id2));
+    let rev3 = Key { revision: rev2.revision + 1, ..base };
+    let saved_after_apply = app.project_library_inventory().unwrap().item(&rev3).unwrap().part().unwrap().clone();
+    assert_eq!(saved_after_apply.packages[&package].mapping["1"], ["2"]);
+    assert_eq!(saved_after_apply.packages[&package].mapping["2"], ["1"]);
+}

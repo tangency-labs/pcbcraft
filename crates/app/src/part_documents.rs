@@ -157,9 +157,13 @@ impl Document {
             package_map_cache: None,
         })
     }
+    /// Whether transient pin-map remap input or a retained preview is pending.
+    pub(crate) fn has_pending_pin_map(&self) -> bool {
+        self.pin_map_input != PinMapEdit::default() || self.pin_map_review.is_some()
+    }
     /// Unapplied fields and remap input participate in close/deletion protection even before it is applied.
     pub(crate) fn dirty(&self) -> bool {
-        self.session.dirty() || self.has_unapplied() || self.pin_map_input != PinMapEdit::default()
+        self.session.dirty() || self.has_unapplied() || self.has_pending_pin_map()
     }
     /// Change history only after unresolved input is handled. Clear applied editing buffers
     /// after success so they cannot hide the restored record or block another history action.

@@ -114,26 +114,28 @@ impl Action {
 }
 
 /// A pending review can still be cancelled after losing the package or one of its drawings.
-pub(super) fn cancel_button(ui: &mut egui::Ui, doc: &Document) -> Option<Action> {
-    (doc.pin_map_input != PinMapEdit::default() && controls::button(ui, "Cancel remap").clicked()).then_some(Action::Cancel)
+pub(super) fn cancel_button(ui: &mut egui::Ui, doc: &Document, scope: &str) -> Option<Action> {
+    (doc.has_pending_pin_map() && controls::named_button(ui, true, "Cancel remap", format!("{scope}:cancel")).clicked()).then_some(Action::Cancel)
 }
 
 /// Render the bounded terminal view and a keyboard-accessible review form within the existing scroller.
 /// The form returns intent rather than changing the part while rendering the other form fields.
+/// All interactive controls publish stable live targets under `scope`.
 pub(super) fn form(
     ui: &mut egui::Ui,
+    scope: &str,
     doc: &mut Document,
     package: &str,
     map: impl FnOnce() -> Result<PinMap, String>,
     generation: u64,
 ) -> Option<Action> {
     let mut action = None;
-    controls::collapsing(ui, "terminal_map", "Terminal pin map", doc.pin_map_review.is_some(), None, |ui| {
+    controls::named_collapsing(ui, "terminal_map", "Terminal pin map", doc.pin_map_review.is_some(), None, scope.to_owned(), |ui| {
         let map = match map() {
             Ok(map) => map,
             Err(error) => {
                 ui.label(format!("Complete the pad assignments below before remapping: {error}"));
-                action = cancel_button(ui, doc);
+                action = cancel_button(ui, doc, scope);
                 return;
             }
         };
@@ -144,8 +146,10 @@ pub(super) fn form(
             .zip(&pad_text)
             .map(|(row, text)| [row.terminal.as_str(), row.name.as_deref().unwrap_or("—"), row.electrical_type.as_str(), text.as_str()])
             .collect();
+        let row_handle = format!("{scope}:terminal");
         if let Some(row) =
-            pcbcraft_chrome::part_form::terminal_map(ui, &rows, doc.selected_pin_map_terminal(package)).and_then(|index| map.rows.get(index))
+            pcbcraft_chrome::part_form::terminal_map(ui, &rows, doc.selected_pin_map_terminal(package), &row_handle)
+                .and_then(|index| map.rows.get(index))
         {
             doc.pin_map_selection = Some((package.into(), row.terminal.clone()));
         }
@@ -172,22 +176,23 @@ pub(super) fn form(
                 }
             }
             let initial = input.clone();
-            properties::text(ui, "Terminal ID", &mut input.terminal);
-            properties::text(ui, "Current pad", &mut input.old_pad);
-            properties::text(ui, "Replacement pad", &mut input.new_pad);
+            properties::named_text(ui, "Terminal ID", &mut input.terminal, format!("{scope}:terminal_id"));
+            properties::named_text(ui, "Current pad", &mut input.old_pad, format!("{scope}:old_pad"));
+            properties::named_text(ui, "Replacement pad", &mut input.new_pad, format!("{scope}:new_pad"));
             let mut release = if input.released == ReleasedPad::Swap { "swap" } else { "unconnected" }.to_owned();
-            properties::choice(
+            properties::named_choice(
                 ui,
                 "Released pad",
                 ui.scope_id().with("release"),
                 &mut release,
                 &[("swap", "Swap pads".into()), ("unconnected", "Mark old pad unconnected".into())],
+                &format!("{scope}:released"),
             );
             input.released = if release == "swap" { ReleasedPad::Swap } else { ReleasedPad::Unconnected };
             if input != initial {
                 doc.pin_map_input = input.clone();
             }
-            if controls::enabled_button(ui, input.validate().is_ok() && !doc.has_unapplied(), "Preview remap").clicked() {
+            if controls::named_button(ui, input.validate().is_ok() && !doc.has_unapplied(), "Preview remap", format!("{scope}:preview")).clicked() {
                 action = Some(Action::Preview(input.clone()));
             }
             if let Some(review) = &doc.pin_map_review {
@@ -201,12 +206,12 @@ pub(super) fn form(
                 if !unchanged {
                     ui.label("Preview the current inputs again before applying.");
                 }
-                if controls::enabled_button(ui, unchanged && !doc.has_unapplied(), "Apply remap").clicked() {
+                if controls::named_button(ui, unchanged && !doc.has_unapplied(), "Apply remap", format!("{scope}:apply")).clicked() {
                     action = Some(Action::Apply(input.clone()));
                 }
             }
         }
-        action = cancel_button(ui, doc).or(action.take());
+        action = cancel_button(ui, doc, scope).or(action.take());
     });
     action
 }

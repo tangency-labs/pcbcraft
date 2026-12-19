@@ -52,7 +52,13 @@ impl PcbApp {
                 let valid = record.validate(if local { catalog } else { self.session.libraries() });
                 let changed = doc.session.dirty() || &record != doc.session.record();
                 let status = if local {
-                    valid.as_ref().err().cloned().unwrap_or_else(|| "Project library".into())
+                    if doc.has_unapplied() {
+                        "Unapplied values".into()
+                    } else if doc.has_pending_pin_map() {
+                        "Apply or cancel remap".into()
+                    } else {
+                        valid.as_ref().err().cloned().unwrap_or_else(|| "Project library".into())
+                    }
                 } else if crate::IN_BROWSER {
                     "Desktop required".into()
                 } else if busy {
@@ -74,7 +80,7 @@ impl PcbApp {
                     ui,
                     &status,
                     local,
-                    (!crate::IN_BROWSER || local) && !busy && valid.is_ok() && !doc.has_unapplied(),
+                    (!crate::IN_BROWSER || local) && !busy && valid.is_ok() && !doc.has_unapplied() && !(local && doc.has_pending_pin_map()),
                 );
                 return;
             }
@@ -847,7 +853,7 @@ fn package_form(
         part.packages.get(package).is_some_and(|package| matches!(package.model, Some(ModelBinding::Library { .. })))
     });
     let Some(package) = part.packages.get_mut(&chosen) else {
-        return pin_map::cancel_button(ui, doc);
+        return pin_map::cancel_button(ui, doc, &format!("{scope}:pin_map"));
     };
     let scope = format!("{scope}:package:{chosen}");
     let footprint = reference_name(catalog, Some(&package.footprint), Kind::Footprint);
@@ -870,7 +876,7 @@ fn package_form(
     let footprint = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision);
     let symbol = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision));
     let (Some(footprint), Some(symbol)) = (footprint, symbol) else {
-        return pin_map::cancel_button(ui, doc);
+        return pin_map::cancel_button(ui, doc, &format!("{scope}:pin_map"));
     };
     properties::section(ui, "Pin mapping");
     if name_edited {
@@ -882,10 +888,11 @@ fn package_form(
         _ => PackageMapCache::build(session_revision, &chosen, &symbol, &footprint, package),
     };
     // Keep the first assignment controls visible while the map is still being built.
+    let map_scope = format!("{scope}:pin_map");
     let action = if cache.review.is_clean() {
-        pin_map::form(ui, doc, &chosen, || package.pin_map(&symbol, &footprint), catalog.generation())
+        pin_map::form(ui, &map_scope, doc, &chosen, || package.pin_map(&symbol, &footprint), catalog.generation())
     } else {
-        pin_map::cancel_button(ui, doc)
+        pin_map::cancel_button(ui, doc, &map_scope)
     };
     if !cache.review.is_clean() {
         let summary =

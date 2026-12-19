@@ -4226,6 +4226,94 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
     assert_eq!(binding(&h), None);
 }
 
+/// Terminal pin-map rows, Released pad choice options, and remap controls publish stable live
+/// targets under the part document's package scope while keeping row accessibility metadata.
+#[test]
+fn named_pin_map_terminal_rows_and_released_pad_controls_work_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let pin_map = format!("part_document:{id}:package:header:pin_map");
+    let released = format!("{pin_map}:released");
+    click_handle(&mut h, &pin_map);
+    let shown = names(&mut h, &format!("{pin_map}:"));
+    for handle in [
+        format!("{pin_map}:terminal:1"),
+        format!("{pin_map}:terminal:2"),
+        format!("{pin_map}:terminal_id"),
+        format!("{pin_map}:old_pad"),
+        format!("{pin_map}:new_pad"),
+        released.clone(),
+        format!("{pin_map}:preview"),
+    ] {
+        assert!(shown.contains(&handle), "missing {handle} in {shown:?}");
+    }
+    h.get_by_label("Select terminal 1");
+    h.get_by_label("Select terminal 2");
+
+    click_handle(&mut h, &format!("{pin_map}:terminal:2"));
+    assert!(h.query_all_by_label("Pads for terminal 2: 2").next().is_some());
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+
+    click_handle(&mut h, &format!("{pin_map}:terminal:1"));
+    assert!(h.query_all_by_label("Pads for terminal 1: 1").next().is_some());
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+
+    click_handle(&mut h, &released);
+    let choices = names(&mut h, &format!("{released}:"));
+    for choice in [format!("{released}:swap"), format!("{released}:unconnected")] {
+        assert!(choices.contains(&choice), "missing {choice} in {choices:?}");
+    }
+    click_handle(&mut h, &format!("{released}:unconnected"));
+    assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
+    assert!(names(&mut h, &format!("{pin_map}:")).contains(&format!("{pin_map}:cancel")));
+
+    click_handle(&mut h, &released);
+    click_handle(&mut h, &format!("{released}:swap"));
+    replace_named_text(&mut h, &format!("{pin_map}:new_pad"), "2");
+    click_handle(&mut h, &format!("{pin_map}:preview"));
+    assert!(h.state().library_editors.parts[&id].pin_map_review().is_some());
+    assert!(h.query_all_by_label("Terminal 1: 1 → 2").next().is_some());
+    assert!(names(&mut h, &format!("{pin_map}:")).contains(&format!("{pin_map}:apply")));
+
+    click_handle(&mut h, &format!("{pin_map}:apply"));
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+    let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!(part.packages["header"].mapping["1"], ["2"]);
+    assert_eq!(part.packages["header"].mapping["2"], ["1"]);
+
+    click_handle(&mut h, &released);
+    click_handle(&mut h, &format!("{released}:unconnected"));
+    assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
+    click_handle(&mut h, &format!("{pin_map}:cancel"));
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+}
+
 /// Route › Pair is a live target: the Route menu row arms the tool, its width and gap are named
 /// ribbon fields that take typed values, the pair canvas menu names its Finish and Switch layer
 /// rows, and its Cancel disarms the tool without editing the project.

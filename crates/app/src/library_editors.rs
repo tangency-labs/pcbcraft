@@ -1991,6 +1991,9 @@ impl PcbApp {
             if doc.has_unapplied() {
                 return Err("Apply or reset part fields before saving.".into());
             }
+            if doc.has_pending_pin_map() {
+                return Err("Apply or cancel the pending pin-map remap before saving.".into());
+            }
             let record = doc.session.record();
             (doc.local.as_ref(), record.kind(), serde_json::to_value(record).map_err(|e| e.to_string())?)
         } else {
