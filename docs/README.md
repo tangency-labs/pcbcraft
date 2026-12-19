@@ -74,6 +74,7 @@ before treating an older plan as implemented behavior.
 | Read board size, hole and part counts and smallest features for a quote | [Board statistics](pcb/board-statistics.md) |
 | Estimate what the assembled board weighs | [Board mass](pcb/board-mass.md) |
 | Round track and differential-pair corners into arcs | [Round track corners](pcb/round-corners.md) |
+| Leave review comments on parts, nets and tracks | [Review comments](review-comments.md), without editor UI |
 | Select every object like one, such as vias of one size | [Select objects that match](pcb/select-matching.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
 | Connect pads to inner-layer planes | [Fan out pads to planes](pcb/fanout.md#fan-out-pads-to-planes) |

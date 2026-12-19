@@ -584,6 +584,9 @@ impl PcbApp {
             Dialog::BoardUpdate(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::BoardRenumber(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::SplitSheet(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -620,6 +623,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::ArtworkImport(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::TestPoints(edit) => {
                 self.views.bind(edit.view);
             }
             Dialog::CopyLayout(edit) => {
