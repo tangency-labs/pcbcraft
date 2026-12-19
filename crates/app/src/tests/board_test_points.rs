@@ -172,6 +172,16 @@ fn ring_centers(h: &Harness<'_, PcbApp>) -> Vec<egui::Pos2> {
         .collect()
 }
 
+/// Whether a solid ring is drawn round a board point, also while a form fades the canvas colors.
+fn ringed(h: &Harness<'_, PcbApp>, at: pcbcraft_engine::schematic::Point) -> bool {
+    let (canvas, center) = (h.get_by_label("PCB canvas").rect(), on_screen(h, at));
+    let width = pcbcraft_chrome::board::test_point_stroke().width;
+    h.output().shapes.iter().filter(|shape| shape.clip_rect == canvas).any(|shape| match &shape.shape {
+        egui::Shape::Circle(circle) => circle.stroke.width == width && circle.center.distance(center) < 0.5,
+        _ => false,
+    })
+}
+
 /// Frame the board and put `at` in the middle of the canvas, clear of the panels.
 fn show_point(h: &mut Harness<'_, PcbApp>, at: pcbcraft_engine::schematic::Point) {
     h.query_all_by_label("Fit board").next().unwrap().click();
@@ -323,12 +333,12 @@ fn the_form_counts_kept_and_new_points_per_net() {
     };
     edit(&mut h, pcbcraft_engine::SET_TEST_POINT, json!({"board":board,"target":pad,"purpose":"fabrication","sides":"top"}));
     show_point(&mut h, center);
-    assert_eq!(ring_centers(&h).len(), 1);
+    assert!(ringed(&h, center));
     open_form(&mut h);
     // The form starts with the assembled board, which does not count this mark.
-    assert!(ring_centers(&h).is_empty());
+    assert!(!ringed(&h, center));
     choose(&mut h, "Test", "Bare board");
-    assert_eq!(ring_centers(&h).len(), 1);
+    assert!(ringed(&h, center));
     choose(&mut h, "Probe from", "Top");
     retype(&mut h, "Smallest land (mm)", "0.1");
     retype(&mut h, "Probe spacing (mm)", "0.1");
