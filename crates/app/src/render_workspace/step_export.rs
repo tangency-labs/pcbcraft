@@ -9,7 +9,11 @@
 //! cannot be read is listed as unbound with the reason; it never fails the export. The same
 //! snapshot and options always give the same bytes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use pcbcraft_board_solid::{
     assembly::{self, AssemblyError, Binding, BoardAssembly, compose},
@@ -99,6 +103,47 @@ impl Export {
     }
 }
 
+/// Cooperative cancellation check passed to the internal export implementation.
+trait Stop {
+    type Cancelled;
+    fn check(&self) -> Result<(), Self::Cancelled>;
+}
+
+struct Never;
+
+impl Stop for Never {
+    type Cancelled = Infallible;
+    fn check(&self) -> Result<(), Self::Cancelled> {
+        Ok(())
+    }
+}
+
+struct Flag<'a>(&'a AtomicBool);
+
+impl Stop for Flag<'_> {
+    type Cancelled = ();
+    fn check(&self) -> Result<(), Self::Cancelled> {
+        if self.0.load(Ordering::Relaxed) { Err(()) } else { Ok(()) }
+    }
+}
+
+enum StopOr<C> {
+    Assembly(AssemblyError),
+    Cancelled(C),
+}
+
+impl<C> From<AssemblyError> for StopOr<C> {
+    fn from(error: AssemblyError) -> Self {
+        Self::Assembly(error)
+    }
+}
+
+impl<C> From<GeometryError> for StopOr<C> {
+    fn from(error: GeometryError) -> Self {
+        Self::Assembly(error.into())
+    }
+}
+
 /// Export `board` of `project` as one STEP assembly. Library-bound models are read from
 /// `catalog`; without one only models the project carries can be placed.
 ///
@@ -108,6 +153,37 @@ impl Export {
 /// [`AssemblyError::NoFinishedThickness`] when Board Setup declares no finished thickness, and
 /// the refusals of the board solid, the copper solids and the STEP writer.
 pub fn export(project: &Project, board: BoardView<'_>, catalog: Option<&Catalog>, options: Options) -> Result<Export, AssemblyError> {
+    match export_inner(project, board, catalog, options, &Never) {
+        Ok(export) => Ok(export),
+        Err(StopOr::Assembly(error)) => Err(error),
+        Err(StopOr::Cancelled(never)) => match never {},
+    }
+}
+
+/// Export `board` of `project` as one STEP assembly, stopping before the next model read,
+/// copper layer or assembly write once `cancelled` is set. Returns `Ok(None)` when cancelled.
+pub(crate) fn export_cancellable(
+    project: &Project,
+    board: BoardView<'_>,
+    catalog: Option<&Catalog>,
+    options: Options,
+    cancelled: &AtomicBool,
+) -> Result<Option<Export>, AssemblyError> {
+    match export_inner(project, board, catalog, options, &Flag(cancelled)) {
+        Ok(export) => Ok(Some(export)),
+        Err(StopOr::Assembly(error)) => Err(error),
+        Err(StopOr::Cancelled(())) => Ok(None),
+    }
+}
+
+fn export_inner<S: Stop>(
+    project: &Project,
+    board: BoardView<'_>,
+    catalog: Option<&Catalog>,
+    options: Options,
+    stop: &S,
+) -> Result<Export, StopOr<S::Cancelled>> {
+    stop.check().map_err(StopOr::Cancelled)?;
     let thickness_nm = assembly::exportable_thickness(board)?;
     let footprints: Vec<_> = board.footprints().collect();
     let label = |reference: &str, footprint: &str| if reference.trim().is_empty() { footprint.to_owned() } else { reference.trim().to_owned() };
@@ -153,8 +229,10 @@ pub fn export(project: &Project, board: BoardView<'_>, catalog: Option<&Catalog>
         }
         let mut local: BTreeMap<usize, Result<Vec<Body>, String>> = BTreeMap::new();
         for footprint in footprints.iter().filter(|footprint| !skipped.contains(footprint.id.as_str())) {
+            stop.check().map_err(StopOr::Cancelled)?;
             let Some(uses) = uses.get(&footprint.id) else { continue };
             for &(index, _) in uses {
+                stop.check().map_err(StopOr::Cancelled)?;
                 local.entry(index).or_insert_with(|| model_bodies(&placed[index], catalog));
             }
             match models.bind(&placed, &local, uses) {
@@ -168,7 +246,9 @@ pub fn export(project: &Project, board: BoardView<'_>, catalog: Option<&Catalog>
         }
     }
 
-    let copper = if options.include_copper { copper_solids(board, thickness_nm)? } else { Vec::new() };
+    stop.check().map_err(StopOr::Cancelled)?;
+    let copper = if options.include_copper { copper_solids(board, thickness_nm, stop)? } else { Vec::new() };
+    stop.check().map_err(StopOr::Cancelled)?;
     let copper_bodies: Vec<[&Body; 1]> = copper.iter().map(|(_, body)| [body]).collect();
     let fixed: Vec<AssemblyPart<'_>> =
         copper.iter().zip(&copper_bodies).map(|((_, body), bodies)| AssemblyPart { name: body.name(), bodies: bodies.as_slice() }).collect();
@@ -354,16 +434,18 @@ fn land_region(land: &PadLand) -> GeometryResult<Regions> {
 /// slot, as thick as the stackup's foil (else [`DEFAULT_COPPER_NM`]) and standing on the board
 /// face, so components still sit on the finished surface. Inner layers lie inside the board
 /// solid and are not written.
-fn copper_solids(board: BoardView<'_>, thickness_nm: i64) -> Result<Vec<(String, Body)>, GeometryError> {
+fn copper_solids<S: Stop>(board: BoardView<'_>, thickness_nm: i64, stop: &S) -> Result<Vec<(String, Body)>, StopOr<S::Cancelled>> {
     let Some(setup) = board.setup() else { return Ok(Vec::new()) };
     let footprints: Vec<_> = board.footprints().collect();
     let drills = copper::round_drills(board, &footprints);
     let recesses: Vec<_> = board.machined_recesses().collect();
     let slots = copper::slot_cutters(&footprints)?;
+    stop.check().map_err(StopOr::Cancelled)?;
     let (fill, _) = super::snapshot::current_fill(board);
     let mut solids = Vec::new();
     for side in [Side::Front, Side::Back] {
         for stratum in &setup.stackup().strata {
+            stop.check().map_err(StopOr::Cancelled)?;
             let Stratum::Copper { layer: id, thickness_nm: foil, .. } = stratum else { continue };
             let Some(layer) = setup.layers().iter().find(|layer| layer.id == *id && layer.side == Some(side)) else { continue };
             let mut pieces = Vec::new();

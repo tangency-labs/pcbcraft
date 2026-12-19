@@ -53,7 +53,8 @@ than written in part.
 
 In the editor the export runs in the background: the form shows a progress
 line until the file is ready, then the system Save dialog asks where to put it.
-**Cancel** closes the form and drops an export still running.
+**Cancel** closes the form, signals an export still running to stop at its next
+step and drops its result.
 
 ## Refusals
 
