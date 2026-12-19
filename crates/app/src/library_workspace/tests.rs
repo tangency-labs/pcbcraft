@@ -1228,8 +1228,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     let git_row = h.get_by_label("Git");
     assert!(!git_row.accesskit_node().is_disabled());
     assert!(h.query_by_label("Connect remote catalog…").is_none());
-    let after_buttons: BTreeSet<String> =
-        h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
+    let after_buttons: BTreeSet<String> = h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
     let added: Vec<String> = after_buttons.difference(&before_buttons).cloned().collect();
     assert_eq!(added, vec!["Git".to_owned()], "Git must be the only provider in Add connection +");
 
