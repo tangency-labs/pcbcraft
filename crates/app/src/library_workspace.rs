@@ -73,6 +73,15 @@ impl State {
     pub(crate) fn selected_key(&self) -> Option<&Key> {
         self.selected.as_ref()
     }
+    /// Whether either workspace column sash is currently being dragged.
+    pub(super) fn is_resizing(&self) -> bool {
+        self.browser.is_resizing() || self.preview_width.is_resizing()
+    }
+    /// Restore column widths if focus or host ownership changes during a sash drag.
+    pub(super) fn cancel_resize(&mut self) {
+        self.browser.cancel_resize();
+        self.preview_width.cancel_resize();
+    }
     pub(crate) fn expand_preview(&mut self) {
         self.preview_collapsed = false;
     }
@@ -799,11 +808,13 @@ impl PcbApp {
                 if self.library_mutation_busy() || self.library_sources.busy() || self.library_editors.busy() {
                     return Err("Finish the current library operation first.".into());
                 }
+                self.dismiss_unapplied_preferences();
                 self.dialog = Dialog::NewLibrary(Default::default());
                 Ok(())
             }
             Action::Add if path.is_some() => self.acquire_library(ctx, None, true, path),
             Action::Add => {
+                self.dismiss_unapplied_preferences();
                 self.dialog = Dialog::AddLibrary(None);
                 Ok(())
             }
@@ -832,6 +843,7 @@ impl PcbApp {
             Action::Refresh | Action::Relocate => {
                 #[cfg(target_arch = "wasm32")]
                 if matches!(action, Action::Refresh) {
+                    self.dismiss_unapplied_preferences();
                     self.dialog = Dialog::AddLibrary(source);
                     return Ok(());
                 }

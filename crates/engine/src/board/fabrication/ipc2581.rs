@@ -1,9 +1,11 @@
 //! IPC-2581 revision C export: one XML file with the board's layers, stackup, copper, mask,
 //! paste, legend, holes, nets, placements and bill of materials.
 //!
-//! Shapes come from the Gerber export of the same snapshot ([`super::plot`]), so the two outputs
-//! agree and share its refusals: an open Board Outline, curved drawings or missing pours stop
-//! both. Coordinates are millimetres with nanometre resolution from the placement origin, X right
+//! Shapes come from the Gerber export of the same snapshot ([`super::plot`]). A missing closed
+//! Board Outline, unplottable arcs or missing pours stop both exports. Gerber plots curved edges
+//! of closed outlines and cut-outs as native arcs, but IPC-2581 rejects those curves.
+//!
+//! Coordinates are millimetres with nanometre resolution from the placement origin, X right
 //! and Y up, seen from the top. Solder mask layers draw their openings, as the Gerber files do.
 //!
 //! A component keeps its footprint's own axes: rotate the package counter-clockwise by `rotation`,

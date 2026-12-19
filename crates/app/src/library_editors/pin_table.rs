@@ -228,11 +228,11 @@ impl Draft {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (send, receive) = mpsc::sync_channel(1);
-            let ctx = ctx.clone();
+            let picker = crate::native_picker::NativePicker::start(ctx);
             match std::thread::Builder::new().name("pin-table-file".into()).spawn(move || {
                 let outcome = pick_pin_table_file();
                 let _ = send.send(outcome);
-                ctx.request_repaint();
+                drop(picker);
             }) {
                 Ok(_) => self.begin_file_job(receive),
                 Err(error) => self.io_error = Some(format!("Could not start file loader: {error}")),

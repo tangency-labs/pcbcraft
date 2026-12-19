@@ -56,6 +56,9 @@ pub(super) fn placed(
             }
         });
     });
+    if draft != *auth.effective {
+        crate::board_panels::mark_property_edit(ui);
+    }
     ui.data_mut(|data| data.insert_temp(id, (revision, draft)));
     action
 }
@@ -311,6 +314,9 @@ fn land_fields(ui: &mut Ui, id: Id, land: &mut OffsetLand, unit: Unit, offset: b
         }
     }
     let angle = properties::field(ui, "Angle", |ui| ui.add(egui::DragValue::new(&mut land.geometry.rotation).range(0..=359).suffix("°")));
+    if angle.has_focus() {
+        crate::board_panels::mark_property_edit(ui);
+    }
     if let Some(handle) = handle {
         automation::publish(ui, &angle, format!("{handle}:angle"));
     }
@@ -325,6 +331,10 @@ fn length(ui: &mut Ui, label: &str, value: &mut i64, unit: Unit, signed: bool, h
     let limit = pcbcraft_engine::board::MAX_REFERENCE_OFFSET_NM;
     let min = if signed { -limit } else { 1 };
     let response = length_in_range(ui, label, value, unit, min..=limit);
+    // DragValue retains unfinished text even when it cannot update the numeric draft.
+    if response.has_focus() {
+        crate::board_panels::mark_property_edit(ui);
+    }
     if let Some(handle) = handle {
         automation::publish(ui, &response, handle);
     }
