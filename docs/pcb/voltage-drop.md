@@ -59,28 +59,33 @@ and the [a2z.tools via calculator](https://a2z.tools/pcb-via-current-calculator)
 Straight tracks contribute their exact segment lengths; arc tracks contribute
 their true swept length.
 
-Via barrels contribute `R = ρ · h / (π · t · (d − t))`, where the hole wall
-plating `t` spans the published fabrication range of 20–35 µm, so every barrel
-has resistance bounds. The solver runs once with all barrels at 20 µm and
-once with all at 35 µm. On a tree, branch currents are fixed, so these runs
-bound each load's drop. In a loop, mixed plating can redistribute current and
-move a load's drop outside both results. Check `voltage_drop.version` before
-reading a `calculated` result: version 1 retains the tree bounds contract.
-Solved loops alone use version 2, which sets
-`uniform_plating_scenarios_only` to `true`: load `drop_v.optimistic` and
-`drop_v.pessimistic` are the lower and higher scenario results, not bounds.
-There is no `voltage_drop` finding or budget verdict in this case.
+Via barrels use the board's finished hole diameter `d` (`via.drill_nm`, matching
+the plated drill file, via protection schedule and capability checks). Plating
+of wall thickness `t` extends outward from radius `d/2` to `d/2 + t`, giving
+annular copper cross-sectional area `A = π · t · (d + t)` (mean diameter
+`d + t`, as in [Infineon AN52209 equation 17](https://www.infineon.com/assets/row/public/documents/30/42/infineon-an52209-cy8cled0xx0x-powerpsoc-hardware-design-guidelines-applicationnotes-en.pdf#page=44))
+and resistance `R = ρ · h / (π · t · (d + t))`. The hole wall plating `t` spans
+the published fabrication range of 20–35 µm, so every barrel has resistance
+bounds. The solver runs once with all barrels at 20 µm and once with all at
+35 µm. On a tree, branch currents are fixed, so these runs bound each load's
+drop. In a loop, mixed plating can redistribute current and move a load's drop
+outside both results. Check `voltage_drop.version` before reading a `calculated`
+result: version 1 retains the tree bounds contract. Solved loops alone use
+version 2, which sets `uniform_plating_scenarios_only` to `true`: load
+`drop_v.optimistic` and `drop_v.pessimistic` are the lower and higher scenario
+results, not bounds. There is no `voltage_drop` finding or budget verdict in
+this case.
 
 Each via barrel's solved current in each run is also checked
 against the IPC-2221 external-layer ampacity relationship
-`I = 0.048 · ΔT^0.44 · A_mil^0.725` over its annular copper cross-section
-`A = π · t · (d − t)` at that run's plating thickness. A `via_current` finding
-identifies an overload observed in either run. On trees, zero, one or two runs
-above capacity mean `within`, `straddles` or `exceeded`, respectively.
-On loops the corresponding statuses are `no_observed_overload`, `over_one_scenario`
-and `over_both_scenarios`. These describe only the two uniform runs. Current,
-share and utilization are scenario values, not bounds. Mixed plating can overload
-a via even when neither run produces a finding for it.
+`I = 0.048 · ΔT^0.44 · A_mil^0.725` over the same finished-hole annular copper
+cross-section `A = π · t · (d + t)` at that run's plating thickness. A
+`via_current` finding identifies an overload observed in either run. On trees,
+zero, one or two runs above capacity mean `within`, `straddles` or `exceeded`,
+respectively. On loops the corresponding statuses are `no_observed_overload`,
+`over_one_scenario` and `over_both_scenarios`. These describe only the two
+uniform runs. Current, share and utilization are scenario values, not bounds.
+Mixed plating can overload a via even when neither run produces a finding for it.
 
 For a via with
 intermediate contacts, each run uses its own highest-current segment and that
@@ -94,10 +99,11 @@ gives its corresponding layers and count, and the table labels the shares separa
 On individual edges, `optimistic` (thick) and `pessimistic` (thin) identify runs,
 not magnitude order: a branch can carry more current and drop more voltage with
 thicker plating. The card sums segment drops by run before ordering object totals.
-Drills at or
-below twice the plating ceiling cannot carry the published range without
-plugging and report an unsupported barrel instead of a guessed one; the plating
-range follows published fabrication norms such as the
+Because `d` is the finished hole diameter after plating, plating sits outside
+the bore and never plugs a positive finished hole — small holes down to the
+board's 50 µm minimum are modeled across the full 20–35 µm range, while only a
+non-positive finished hole diameter or layer span reports an unsupported barrel.
+The plating range follows published fabrication norms such as the
 [poe-pcba plating overview](https://www.poe-pcba.com/blogs-detail/pcb-knowledge-blog/pcb-via-plating-thickness)
 and the [JLCPCB capability page](https://jlcpcb.com/blog/pcb-plating-thickness).
 
