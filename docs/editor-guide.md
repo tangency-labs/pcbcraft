@@ -1420,7 +1420,9 @@ replace the displayed package or report an error. Clear the option to show only
 the save notice. This per-user preference is saved with
 your app settings, is never stored in the project, output recipes or archive,
 and does not change the exported ZIP. Run DRC first: outputs do not
-check the design. **Generate assembly drawing** in the same form saves the board's
+check the design. **Generate fabrication drawing** in the same form saves a PDF with the
+outline, the [drill table and the stackup](manufacturing/fabrication-drawing.md) for the
+fabricator. **Generate assembly drawing** saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
 chosen User layer.
 
