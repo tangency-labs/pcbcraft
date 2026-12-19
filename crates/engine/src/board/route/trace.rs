@@ -240,10 +240,8 @@ fn octilinear(chords: &[Point], tolerance_nm: i64) -> Option<Vec<Point>> {
     let limit = i128::from(tolerance_nm) * i128::from(tolerance_nm);
     let mut out = vec![chords[0]];
     for index in 0..chords.len() - 1 {
-        let next_fixed = chords
-            .get(index + 2)
-            .filter(|&&next| Posture::Diagonal.allows(chords[index + 1], next))
-            .map(|&next| lattice(chords[index + 1], next).1);
+        let next_fixed =
+            chords.get(index + 2).filter(|&&next| Posture::Diagonal.allows(chords[index + 1], next)).map(|&next| lattice(chords[index + 1], next).1);
         let mut pending = vec![(chords[index], chords[index + 1])];
         while let Some((a, b)) = pending.pop() {
             if out.len() > OCTILINEAR_CAP {
