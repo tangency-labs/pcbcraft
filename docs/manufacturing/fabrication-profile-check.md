@@ -8,7 +8,17 @@ not changed, so one board can be compared with several fabricators.
 PCBcraft ships no fabricator's values. Take them from the fabricator's own page, and name the page
 and the day in the profile's `provenance` and `version_date`, because such limits change.
 
-## Run the check
+## Check in PCB Layout
+
+1. Choose **Analyze → Reports → Fab Check**, then **Open profile…** and the profile's JSON file.
+2. Read the results. **Passed** means the whole board stays within the limit. Select a limit to
+   list only its places, or to read why it is incomplete.
+3. Click a place to close the window and go to it on the board.
+
+Open several profiles to compare them: the **Profile** list shows each one's result. They stay
+open until you close them or the app. Large boards are checked in the background.
+
+## Check through MCP
 
 `pcb.check_capability` takes the complete profile document as `profile` and an optional `board`.
 It edits nothing.

@@ -188,6 +188,22 @@ unsupported record kinds fail without returning a partial netlist. The sheet
 limit is 100,000 data records and 200,000 wire vertices (2 to 4,096 per wire),
 in addition to the framer's per-record limits.
 
+## Reporting incomplete objects
+
+`known_loss` lets a caller flag incomplete records by kind and either a true
+flag or a missing property. Its synthetic board tests model TrueType text
+without font data and board regions without outline vertices. These are test
+scenarios, not verified board export rules. There are no built-in rules.
+
+For a match, the caller skips the ASCII object. The router asks each
+`ReplacementSource` in order and records the first source to supply outlines
+in nanometres. For `RegionWithoutVertices`, the router skips sources whose
+outlines contain no points and tries the next source. If no source supplies
+a replacement, the report marks the object `source_lossy` with
+its kind, byte offset and line, and `can_sign_off()` returns false. The tests
+use stand-ins for a binary board and Gerber X2 and STEP exports; no replacement
+reader is implemented. Unmatched records stay on the normal reader path.
+
 ## Fuzzing
 
 `crates/altium-ascii/fuzz` holds a cargo-fuzz target that frames arbitrary input
@@ -202,3 +218,23 @@ in [Continuous integration](../testing/continuous-integration.md#scheduled-fuzzi
 The ordinary tests run the same check on synthetic seeds, their cut and changed
 copies, and every input kept in `fuzz/regressions`. A focused test distinguishes
 raw decoding of duplicate and non-UTF-8-named properties from named lookup.
+
+## Size and speed
+
+`crates/altium-ascii/tests/ascii_board_size.rs` generates a synthetic workload
+in memory, not an exported `.PcbDoc` or a test of board import. It uses a test
+`KIND` dialect with tracks, arcs, pads, vias, two-line texts, regions with
+vertices, components sharing a line with an unknown record, and records without
+a leading `|`. The test frames the records, decodes the selected properties,
+takes the inventory and serialises it as JSON. It checks the counts, including
+unknown records and unread track properties.
+
+By default the target size is 2 MB and only correctness is checked. Setting
+`PCBCRAFT_ALTIUM_ASCII_BOARD_MB` (1–200 decimal MB, rounded up to whole groups)
+also requires at least 20 MB/s, at most 60 seconds for reading including the
+report, and at most 2 GB peak resident memory including the input. The latter
+requires Linux `/proc/self/status`. Run the full size in an optimised build:
+
+```sh
+PCBCRAFT_ALTIUM_ASCII_BOARD_MB=200 cargo test --release -p pcbcraft-altium-ascii --test ascii_board_size -- --nocapture
+```

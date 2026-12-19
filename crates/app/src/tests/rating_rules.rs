@@ -46,6 +46,17 @@ fn open<'a>() -> Harness<'a, PcbApp> {
     h
 }
 
+/// Replace the text of the percentage field by typing, as a person does.
+fn type_percent(h: &mut Harness<'_, PcbApp>, percent: &str) {
+    let input = egui::accesskit::Role::TextInput;
+    h.get_by_role_and_label(input, "Use up to (%)").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_role_and_label(input, "Use up to (%)").type_text(percent);
+    h.run();
+}
+
 fn rules(h: &Harness<'_, PcbApp>) -> Vec<Rule> {
     h.state().session.project().unwrap().rating_rules().to_vec()
 }
@@ -61,14 +72,15 @@ fn a_rating_rule_is_chosen_from_the_erc_dialog() {
     let revision = h.state().session.revision();
     click(&mut h, "Voltage ratings…");
     h.get_by_label("Capacitor · 1 part");
-    let Dialog::RatingRules(edit) = &mut h.state_mut().dialog else { panic!("the form is open") };
-    edit.choose(0, FIELD, "0");
-    h.run();
+    let trigger = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Rating field").rect().center();
+    same_frame_click(&mut h, trigger);
+    let option = h.query_all_by_label("Voltage rating").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Rating field").value().as_deref(), Some("Voltage rating"));
+    type_percent(&mut h, "0");
     h.get_by_label_contains("whole percentage from 1 to 100");
     assert!(h.get_by_label("OK").accesskit_node().is_disabled());
-    let Dialog::RatingRules(edit) = &mut h.state_mut().dialog else { panic!("the form is open") };
-    edit.choose(0, FIELD, "50 %");
-    h.run();
+    type_percent(&mut h, "50 %");
     click(&mut h, "OK");
     let category = CategoryKey { library: "rating-test".into(), id: "capacitor".into() };
     assert_eq!(rules(&h), [Rule { category, field: FIELD.into(), percent: 50 }]);
