@@ -170,6 +170,11 @@ left there, or choose a new unused destination; do not assume a same-path retry 
 replace it. The CLI error text says so. The desktop import keeps the project in memory
 until the editor saves it, so this applies to the CLI writer.
 
+An editable headless MCP session also retires its opened save location when a command
+replaces the project, including re-importing the same deterministic EasyEDA source under
+the same name (which regenerates the opened project's ID). `file.save` refuses rather than
+writing over the saved project, and `file.save_as` writes the replacement as a new project.
+
 ## Explicitly reported or refused data
 
 Non-blocking omissions and conversions are listed in the UI, CLI and command report:

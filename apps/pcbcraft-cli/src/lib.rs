@@ -821,7 +821,9 @@ enum Protected<'a> {
 /// `--project`) has no saved location. Every refusal is `unavailable` and leaves the files and
 /// `saved` as they were: a different project than the one opened (after `project.new`, say), a
 /// project changed on disk since it was opened or last saved, a writer lock held by another
-/// saver (not waited for), or an I/O failure. The exception is a folder save that fails after
+/// saver (not waited for), or an I/O failure. A command that replaces the project retires this
+/// location in the MCP `file.save` dispatch before this writer runs, even when a deterministic
+/// import keeps the same project ID. The exception is a folder save that fails after
 /// publishing its recovery journal: `saved` then keeps its snapshot with the storage retry
 /// baseline, so the next `file.save` accepts this session's own recovered write (#1046).
 fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Project>) -> Result<SavedProject, Failure> {
@@ -1775,10 +1777,9 @@ mod tests {
         assert_ne!(saved["isError"], true, "{saved}");
     }
 
-    /// A minimal EasyEDA board imports through the CLI entry point and writes a native project.
-    #[test]
-    fn import_easyeda_writes_a_native_project() {
-        let fixture = concat!(
+    /// A minimal EasyEDA board fixture used by the CLI import and replacement tests.
+    fn easyeda_fixture() -> &'static str {
+        concat!(
             r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#,
             "\n",
             r#"{"type":"LAYER_PHYS","ticket":2,"id":"[\"LAYER_PHYS\",1]"}||{"material":null,"thickness":1.4,"zIndex":1000}|"#,
@@ -1791,7 +1792,13 @@ mod tests {
             "\n",
             r#"{"type":"BOARD","ticket":6,"id":"BOARD"}||{"path":["R",0,50,100,50,0,0]}|"#,
             "\n",
-        );
+        )
+    }
+
+    /// A minimal EasyEDA board imports through the CLI entry point and writes a native project.
+    #[test]
+    fn import_easyeda_writes_a_native_project() {
+        let fixture = easyeda_fixture();
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("EasyEDA.epru");
         std::fs::write(&source, fixture).unwrap();
@@ -1810,5 +1817,44 @@ mod tests {
         assert!(checks::export_easyeda(&destination, &exported).is_err());
         let error = import_easyeda(&source, &destination).unwrap_err();
         assert!(error.contains("never replaced") && error.contains("new unused destination"), "{error}");
+    }
+
+    /// Re-importing the same EasyEDA text regenerates the opened project's ID, but it is a
+    /// replacement: file.save must retire the opened location without overwriting its files.
+    #[test]
+    fn headless_save_refuses_a_reimported_easyeda_project_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let fixture = easyeda_fixture();
+        let source = root.join("EasyEDA.epru");
+        std::fs::write(&source, fixture).unwrap();
+        for name in ["project", "project.pc"] {
+            let destination = root.join(name);
+            import_easyeda(&source, &destination).unwrap();
+            let opened = load_project(&destination, SessionScope::Edit).unwrap();
+            let original_id = opened.project.id();
+            let before = project_bytes(&destination);
+            let mut session = headless(SessionScope::Edit, Some(destination.as_path()), Some(opened));
+            rename(&mut session, "Edited");
+            let reimport = serde_json::json!({
+                "command": pcbcraft_engine::easyeda_import::IMPORT,
+                "params": {"name": "EasyEDA", "text": fixture},
+                "inspect": false,
+            });
+            let replaced = pcbcraft_mcp::call_tool(&mut session, "execute", &reimport, None);
+            assert_ne!(replaced["isError"], true, "{replaced}");
+            assert_eq!(session.project().unwrap().id(), original_id, "{name}");
+
+            let refused = save(&mut session);
+            assert_eq!(error_code(&refused), "unavailable", "{name}: {refused}");
+            let message = refused["structuredContent"]["error"]["message"].as_str().unwrap();
+            assert!(message.contains("replaced") && message.contains("file.save_as"), "{name}: {refused}");
+            assert_eq!(project_bytes(&destination), before, "{name}");
+
+            let copy = root.join(format!("{name}-copy"));
+            let format = if name.ends_with(".pc") { "archive" } else { "folder" };
+            let written = save_as(&mut session, &copy, format);
+            assert_ne!(written["isError"], true, "{name}: {written}");
+        }
     }
 }

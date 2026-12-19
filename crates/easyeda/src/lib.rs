@@ -79,6 +79,9 @@ fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
     let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u64::from(u16::from_le_bytes([b[0], b[1]])));
     let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
     let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
+    // Index ZIP64 end-record signatures once so overlapping EOCD candidates do not rescan bytes.
+    let zip64_signatures: Vec<usize> =
+        bytes.windows(ZIP64_EOCD.len()).enumerate().filter_map(|(at, window)| (window == ZIP64_EOCD).then_some(at)).collect();
     // Resolve the entry count from a ZIP64 end record named by a locator before `eocd`.
     // Returns `None` when the locator or record is ineligible and the parser skips the EOCD.
     let zip64_count = |eocd: usize| -> Option<u64> {
@@ -90,9 +93,12 @@ fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
             return None;
         }
         let start = usize::try_from(record_offset).ok()?;
-        let mut at = start;
-        while at < locator {
-            if bytes.get(at..at + 4) == Some(&ZIP64_EOCD) && at + ZIP64_FIXED_BYTES <= bytes.len() {
+        let first = zip64_signatures.partition_point(|&at| at < start);
+        for &at in &zip64_signatures[first..] {
+            if at >= locator {
+                break;
+            }
+            if at + ZIP64_FIXED_BYTES <= bytes.len() {
                 let record_size = u64_at(at + 4)?;
                 let expected = (locator - at) as u64;
                 if record_size >= ZIP64_MIN_RECORD && record_size.saturating_add(ZIP64_OVERHEAD) == expected {
@@ -107,7 +113,6 @@ fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
                     }
                 }
             }
-            at += 1;
         }
         None
     };

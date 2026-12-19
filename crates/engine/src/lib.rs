@@ -8436,6 +8436,10 @@ pub struct Session {
     /// Revision at the latest file adoption. View bindings use it to distinguish reopening the
     /// same persistent project from an edit or undo within the current history.
     history_root_revision: u64,
+    /// Whether a command that replaces the whole project succeeded since the last file open.
+    /// Never persisted; hosts use it to retire a saved location even when a deterministic
+    /// replacement keeps the opened project's ID.
+    project_replaced: bool,
     /// One runtime-only review capability; never serialized or counted as an authored edit.
     update_plan: Option<board::relations::ReviewSlot>,
     relation_stage: board::relations::RelationStage,
@@ -8488,6 +8492,7 @@ impl Default for Session {
             local_history_step: None,
             revision: 0,
             history_root_revision: 0,
+            project_replaced: false,
             update_plan: None,
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
@@ -8561,6 +8566,7 @@ impl Session {
         self.erc = None;
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
+        self.project_replaced = false;
         self.project = Some(project);
         self.undo.clear();
         self.redo.clear();
@@ -8588,6 +8594,7 @@ impl Session {
         }
         self.revision += 1;
         self.history_root_revision = self.revision;
+        self.project_replaced = false;
         self.undo.clear();
         self.redo.clear();
         self.local_history_step = None;
@@ -8691,6 +8698,15 @@ impl Session {
     /// the first open. Reopening even the same snapshot changes this value; edits and undo do not.
     pub fn history_root_revision(&self) -> u64 {
         self.history_root_revision
+    }
+
+    /// Whether a whole-project replacement succeeded since this session last opened a snapshot.
+    ///
+    /// `project.new` and the import commands set this even when a deterministic import regenerates
+    /// the same project ID as the opened project. Hosts that bind a save location to an opened
+    /// file use this to distinguish a replacement from an edit and require Save As instead.
+    pub fn project_was_replaced(&self) -> bool {
+        self.project_replaced
     }
 
     /// Whether the next Undo restores an authored snapshot rather than a host-local edit.
@@ -10193,6 +10209,7 @@ impl Session {
         let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
         let imported = kicad_import::import(text, &name)?;
         self.change(Project::clone(&imported.project))?;
+        self.project_replaced = true;
         self.erc = None;
         Ok(imported.report)
     }
@@ -10205,6 +10222,7 @@ impl Session {
         let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
         let imported = easyeda_import::import_standalone(&name, text)?;
         self.change_replacing(Project::clone(&imported.project))?;
+        self.project_replaced = true;
         self.erc = None;
         Ok(imported.report)
     }
@@ -11192,6 +11210,9 @@ impl Session {
             "edit.undo" => self.step(false),
             "edit.redo" => self.step(true),
             _ => return Err(CommandError::Unknown(id.to_owned())),
+        }
+        if replaces_project(id) {
+            self.project_replaced = true;
         }
         Ok(self.revision)
     }

@@ -1201,14 +1201,14 @@ fn wire_page(
     }
     // A pin joins a wire only at a wire end; a pin under a wire's interior stays apart.
     let ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
-    // A source wire end that touches a pin must still touch its placed terminal. If the two
-    // roundings differ, a terminal anchor would resolve to another coordinate and either fail
-    // the native wire check or lose the connection, so refuse the mismatch explicitly.
+    // A source wire end that touches a pin must still touch its placed terminal, and rounding
+    // must not move a terminal onto a wire end it did not touch in source. An unchanged contact
+    // or no contact on either side is accepted.
     for p in placed {
         for ((terminal, source), (_, native)) in p.source_pins.iter().zip(&p.pins) {
-            if source != native && ends.contains(source) {
+            if ends.contains(source) != ends.contains(native) {
                 refusals.add(format!(
-                    "page {:?}: pin {terminal} of symbol {} touches a wire at ({:.2}, {:.2}) mm in the EasyEDA source, but its placed terminal is at ({:.2}, {:.2}) mm; the contact cannot be represented exactly",
+                    "page {:?}: pin {terminal} of symbol {} is at ({:.2}, {:.2}) mm in the EasyEDA source and at ({:.2}, {:.2}) mm on the placed sheet, but a wire end touches only one of them; the contact cannot be represented exactly",
                     page.title,
                     crate::schematic::symbol_id(p.symbol),
                     source.x_nm as f64 / 1e6,
@@ -1568,7 +1568,7 @@ mod tests {
 
     #[test]
     fn a_wire_end_contact_that_rounds_apart_from_its_pin_is_refused() {
-        let text = page("")
+        let rounded_pin = page("")
             .replace(
                 r#"{"type":"PIN","ticket":6,"id":"p2"}||{"partId":"R.1","x":20,"y":0,"length":10,"rotation":180}|"#,
                 r#"{"type":"PIN","ticket":6,"id":"p2"}||{"partId":"R.1","x":20,"y":0.000002,"length":10,"rotation":180}|"#,
@@ -1576,12 +1576,20 @@ mod tests {
             .replace(
                 r#"{"type":"COMPONENT","ticket":32,"id":"c1"}||{"partId":"R.1","x":100,"y":100,"rotation":0,"isMirror":false}|"#,
                 r#"{"type":"COMPONENT","ticket":32,"id":"c1"}||{"partId":"R.1","x":100,"y":300.000002,"rotation":0,"isMirror":false}|"#,
-            )
-            .replace(
-                r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":100,"endX":140,"endY":100}|"#,
-                r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":300.000004,"endX":140,"endY":300.000004}|"#,
             );
-        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        // A wire end at the source contact point is a contact in source that rounds away natively.
+        let removed = rounded_pin.replace(
+            r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":100,"endX":140,"endY":100}|"#,
+            r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":300.000004,"endX":140,"endY":300.000004}|"#,
+        );
+        let error = import_standalone("Demo", &removed).unwrap_err().to_string();
+        assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
+        // A wire end at the native terminal rounds from source as no contact, creating one natively.
+        let created = rounded_pin.replace(
+            r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":100,"endX":140,"endY":100}|"#,
+            r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":300.000006,"endX":140,"endY":300.000006}|"#,
+        );
+        let error = import_standalone("Demo", &created).unwrap_err().to_string();
         assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
     }
 
