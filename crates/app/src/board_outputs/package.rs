@@ -156,7 +156,7 @@ mod staging;
 #[cfg(target_os = "linux")]
 mod native {
     use super::{
-        staging::{Stage, open_and_chmod_dir_at, read_dir_names, validate_leaf_name},
+        staging::{DirMount, Stage, open_and_chmod_dir_at, read_dir_names, validate_leaf_name},
         *,
     };
     use pcbcraft_engine::{
@@ -426,6 +426,8 @@ mod native {
     /// Observe an existing destination directory and regular `manifest.json` strictly through
     /// `parent_fd`, returning its generation fingerprint if present and readable.
     pub(super) fn observe_existing_package_at(parent_fd: &File, dest_name: &OsStr) -> Option<PackageGeneration> {
+        let parent_stat = fstat(parent_fd).ok()?;
+        let parent_mount = DirMount::from_fd(parent_fd, &parent_stat).ok()?;
         let folder_stat = statat(parent_fd, dest_name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
         if FileType::from_raw_mode(folder_stat.st_mode) != FileType::Directory {
             return None;
@@ -433,17 +435,27 @@ mod native {
         let folder_fd =
             File::from(openat(parent_fd, dest_name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).ok()?);
         let opened_stat = fstat(&folder_fd).ok()?;
-        if opened_stat.st_dev != folder_stat.st_dev || opened_stat.st_ino != folder_stat.st_ino {
+        if opened_stat.st_dev != folder_stat.st_dev
+            || opened_stat.st_ino != folder_stat.st_ino
+            || opened_stat.st_dev != parent_stat.st_dev
+            || !parent_mount.matches_fd(&folder_fd, opened_stat.st_dev).ok()?
+        {
             return None;
         }
         let manifest_stat = statat(&folder_fd, MANIFEST, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-        if FileType::from_raw_mode(manifest_stat.st_mode) != FileType::RegularFile || manifest_stat.st_dev != opened_stat.st_dev {
+        if FileType::from_raw_mode(manifest_stat.st_mode) != FileType::RegularFile
+            || !parent_mount.matches_entry(&folder_fd, OsStr::new(MANIFEST), manifest_stat.st_dev).ok()?
+        {
             return None;
         }
         let manifest_fd =
             File::from(openat(&folder_fd, MANIFEST, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).ok()?);
         let manifest_fstat = fstat(&manifest_fd).ok()?;
-        if FileType::from_raw_mode(manifest_fstat.st_mode) != FileType::RegularFile || manifest_fstat.st_dev != opened_stat.st_dev {
+        if FileType::from_raw_mode(manifest_fstat.st_mode) != FileType::RegularFile
+            || manifest_fstat.st_dev != manifest_stat.st_dev
+            || manifest_fstat.st_ino != manifest_stat.st_ino
+            || !parent_mount.matches_fd(&manifest_fd, manifest_fstat.st_dev).ok()?
+        {
             return None;
         }
         let mut hash = Sha256::new();
@@ -464,6 +476,8 @@ mod native {
         expected: &RunRecord,
         exact_manifest: Option<&[u8]>,
     ) -> io::Result<ValidatedPackage> {
+        let parent_stat = fstat(parent_fd)?;
+        let parent_mount = DirMount::from_fd(parent_fd, &parent_stat)?;
         let folder_stat = statat(parent_fd, folder_name, AtFlags::SYMLINK_NOFOLLOW)?;
         if FileType::from_raw_mode(folder_stat.st_mode) != FileType::Directory {
             return Err(invalid("Expected a package directory, not a file or link."));
@@ -475,17 +489,26 @@ mod native {
         if folder_fstat.st_dev != folder_stat.st_dev || folder_fstat.st_ino != folder_stat.st_ino {
             return Err(invalid("Expected a stable package directory."));
         }
+        if folder_fstat.st_dev != parent_stat.st_dev || !parent_mount.matches_fd(&folder_fd, folder_fstat.st_dev)? {
+            return Err(invalid("Expected a package directory on the destination filesystem."));
+        }
         check_mode_fd(&folder_fd, &folder_fstat, 0o700)?;
 
         let manifest_stat = statat(&folder_fd, MANIFEST, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(manifest_stat.st_mode) != FileType::RegularFile || manifest_stat.st_dev != folder_fstat.st_dev {
+        if FileType::from_raw_mode(manifest_stat.st_mode) != FileType::RegularFile
+            || !parent_mount.matches_entry(&folder_fd, OsStr::new(MANIFEST), manifest_stat.st_dev)?
+        {
             return Err(invalid("Expected a regular manifest file on the package filesystem."));
         }
         check_owner_and_mode(&manifest_stat, 0o400)?;
         let manifest_fd =
             File::from(openat(&folder_fd, MANIFEST, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?);
         let manifest_fstat = fstat(&manifest_fd)?;
-        if FileType::from_raw_mode(manifest_fstat.st_mode) != FileType::RegularFile || manifest_fstat.st_dev != folder_fstat.st_dev {
+        if FileType::from_raw_mode(manifest_fstat.st_mode) != FileType::RegularFile
+            || manifest_fstat.st_dev != manifest_stat.st_dev
+            || manifest_fstat.st_ino != manifest_stat.st_ino
+            || !parent_mount.matches_fd(&manifest_fd, manifest_fstat.st_dev)?
+        {
             return Err(invalid("Expected a regular manifest file on the package filesystem."));
         }
         let mut mode = check_mode_fd(&manifest_fd, &manifest_fstat, 0o400)? & 0o600;
@@ -513,7 +536,7 @@ mod native {
             if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
                 || stat.st_size < 0
                 || stat.st_size as u64 != member.size_bytes
-                || stat.st_dev != folder_fstat.st_dev
+                || !parent_mount.matches_entry(&folder_fd, OsStr::new(member.name.as_str()), stat.st_dev)?
             {
                 return Err(invalid(format!("Package member {} is not a local regular file with the recorded size.", member.name)));
             }
@@ -528,7 +551,9 @@ mod native {
             if FileType::from_raw_mode(file_stat.st_mode) != FileType::RegularFile
                 || file_stat.st_size < 0
                 || file_stat.st_size as u64 != member.size_bytes
-                || file_stat.st_dev != folder_fstat.st_dev
+                || file_stat.st_dev != stat.st_dev
+                || file_stat.st_ino != stat.st_ino
+                || !parent_mount.matches_fd(&file, file_stat.st_dev)?
             {
                 return Err(invalid(format!("Package member {} is not a local regular file with the recorded size.", member.name)));
             }

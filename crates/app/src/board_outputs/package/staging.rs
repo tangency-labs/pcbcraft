@@ -2,8 +2,8 @@
 
 use rustix::{
     fs::{
-        AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat, chmodat, fchmod, flock, fstat, mkdirat, open, openat, readlinkat, statat,
-        symlinkat, unlinkat,
+        AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat, StatxFlags, chmodat, fchmod, flock, fstat, mkdirat, open, openat, readlinkat,
+        statat, statx, symlinkat, unlinkat,
     },
     io::Errno,
     process::geteuid,
@@ -132,6 +132,64 @@ impl Stage {
     }
 }
 
+/// Mount identity of an opened directory handle used to verify that child entries and
+/// descriptors stay on the same VFS mount without crossing bind mounts or submounts.
+/// On Linux >= 5.8, `statx(STATX_MNT_ID)` identifies the VFS mount directly, which stays
+/// consistent across directories and regular files on overlayfs (where directories report the
+/// overlayfs virtual `st_dev` while regular files report the underlying layer's `st_dev`).
+/// When `STATX_MNT_ID` is unavailable, falls back to comparing `st_dev`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DirMount {
+    mnt_id: Option<u64>,
+    dev: u64,
+}
+
+impl DirMount {
+    pub(super) fn from_fd(dir_fd: &File, dir_stat: &Stat) -> io::Result<Self> {
+        Ok(Self { mnt_id: mount_id_of_fd(dir_fd)?, dev: dir_stat.st_dev })
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_raw(mnt_id: Option<u64>, dev: u64) -> Self {
+        Self { mnt_id, dev }
+    }
+
+    #[cfg(test)]
+    pub(super) fn mnt_id(self) -> Option<u64> {
+        self.mnt_id
+    }
+
+    pub(super) fn matches_entry(&self, dir_fd: &File, name: &OsStr, entry_dev: u64) -> io::Result<bool> {
+        match self.mnt_id {
+            Some(expected) => Ok(mount_id_at(dir_fd, name)? == Some(expected)),
+            None => Ok(entry_dev == self.dev),
+        }
+    }
+
+    pub(super) fn matches_fd(&self, fd: &File, fd_dev: u64) -> io::Result<bool> {
+        match self.mnt_id {
+            Some(expected) => Ok(mount_id_of_fd(fd)? == Some(expected)),
+            None => Ok(fd_dev == self.dev),
+        }
+    }
+}
+
+fn mount_id_of_fd(fd: &File) -> io::Result<Option<u64>> {
+    match statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
+        Ok(stx) if stx.stx_mask & StatxFlags::MNT_ID.bits() != 0 => Ok(Some(stx.stx_mnt_id)),
+        Ok(_) | Err(Errno::NOSYS | Errno::PERM | Errno::OPNOTSUPP) => Ok(None),
+        Err(error) => Err(io::Error::from(error)),
+    }
+}
+
+fn mount_id_at(dir_fd: &File, name: &OsStr) -> io::Result<Option<u64>> {
+    match statx(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID) {
+        Ok(stx) if stx.stx_mask & StatxFlags::MNT_ID.bits() != 0 => Ok(Some(stx.stx_mnt_id)),
+        Ok(_) | Err(Errno::NOSYS | Errno::PERM | Errno::OPNOTSUPP) => Ok(None),
+        Err(error) => Err(io::Error::from(error)),
+    }
+}
+
 /// Reject traversal or separator syntax in a single directory leaf name.
 pub(super) fn validate_leaf_name(name: &OsStr) -> io::Result<()> {
     let bytes = name.as_bytes();
@@ -147,12 +205,17 @@ pub(super) fn validate_leaf_name(name: &OsStr) -> io::Result<()> {
 pub(super) fn open_and_chmod_dir_at(parent_fd: &File, name: &str, mode: u32) -> io::Result<File> {
     let uid = geteuid().as_raw();
     let parent_stat = fstat(parent_fd)?;
+    let parent_mount = DirMount::from_fd(parent_fd, &parent_stat)?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let file = match openat(parent_fd, name, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(Errno::ACCESS) => {
             let stat = statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory || stat.st_uid != uid || stat.st_dev != parent_stat.st_dev {
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+                || stat.st_uid != uid
+                || stat.st_dev != parent_stat.st_dev
+                || !parent_mount.matches_entry(parent_fd, OsStr::new(name), stat.st_dev)?
+            {
                 return Err(io::Error::other("Expected a private staging directory."));
             }
             chmodat(parent_fd, name, Mode::from_raw_mode(mode), AtFlags::empty())?;
@@ -161,7 +224,11 @@ pub(super) fn open_and_chmod_dir_at(parent_fd: &File, name: &str, mode: u32) -> 
         Err(error) => return Err(io::Error::from(error)),
     };
     let stat = fstat(&file)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory || stat.st_uid != uid || stat.st_dev != parent_stat.st_dev {
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+        || stat.st_uid != uid
+        || stat.st_dev != parent_stat.st_dev
+        || !parent_mount.matches_fd(&file, stat.st_dev)?
+    {
         return Err(io::Error::other("Expected a private staging directory."));
     }
     fchmod(&file, Mode::from_raw_mode(mode))?;
@@ -254,10 +321,12 @@ fn clean_at(parent_fd: &File, marker_name: &str, dir_name: &str, tag: &str, disp
     let dir_path = display_parent.join(dir_name);
     if let Some(dir) = stat_at(parent_fd, dir_name)? {
         let parent_stat = fstat(parent_fd)?;
+        let parent_mount = DirMount::from_fd(parent_fd, &parent_stat)?;
         if FileType::from_raw_mode(dir.st_mode) != FileType::Directory
             || dir.st_uid != uid
             || dir.st_mode & 0o077 != 0
             || dir.st_dev != parent_stat.st_dev
+            || !parent_mount.matches_entry(parent_fd, OsStr::new(dir_name), dir.st_dev)?
         {
             return Err(unknown_stage(&dir_path));
         }
@@ -268,7 +337,12 @@ fn clean_at(parent_fd: &File, marker_name: &str, dir_name: &str, tag: &str, disp
         let slot_fd =
             File::from(openat(parent_fd, dir_name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
         let slot_stat = fstat(&slot_fd)?;
-        if slot_stat.st_dev != dir.st_dev || slot_stat.st_ino != dir.st_ino || slot_stat.st_uid != uid || slot_stat.st_mode & 0o077 != 0 {
+        if slot_stat.st_dev != dir.st_dev
+            || slot_stat.st_ino != dir.st_ino
+            || slot_stat.st_uid != uid
+            || slot_stat.st_mode & 0o077 != 0
+            || !parent_mount.matches_fd(&slot_fd, slot_stat.st_dev)?
+        {
             return Err(unknown_stage(&dir_path));
         }
         for item_name in read_dir_names(&slot_fd)? {
@@ -277,7 +351,11 @@ fn clean_at(parent_fd: &File, marker_name: &str, dir_name: &str, tag: &str, disp
                 return Err(unknown_stage(&item_path));
             }
             let package = statat(&slot_fd, "package", AtFlags::SYMLINK_NOFOLLOW)?;
-            if FileType::from_raw_mode(package.st_mode) != FileType::Directory || package.st_uid != uid || package.st_dev != dir.st_dev {
+            if FileType::from_raw_mode(package.st_mode) != FileType::Directory
+                || package.st_uid != uid
+                || package.st_dev != dir.st_dev
+                || !parent_mount.matches_entry(&slot_fd, OsStr::new("package"), package.st_dev)?
+            {
                 return Err(unknown_stage(&item_path));
             }
             if remove_inaccessible_setup_directory_at(&slot_fd, "package", &package, &item_path)? {
@@ -286,13 +364,20 @@ fn clean_at(parent_fd: &File, marker_name: &str, dir_name: &str, tag: &str, disp
             let package_fd =
                 File::from(openat(&slot_fd, "package", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
             let package_stat = fstat(&package_fd)?;
-            if package_stat.st_dev != package.st_dev || package_stat.st_ino != package.st_ino || package_stat.st_uid != uid {
+            if package_stat.st_dev != package.st_dev
+                || package_stat.st_ino != package.st_ino
+                || package_stat.st_uid != uid
+                || !parent_mount.matches_fd(&package_fd, package_stat.st_dev)?
+            {
                 return Err(unknown_stage(&item_path));
             }
             let members = read_dir_names(&package_fd)?;
             for member_name in &members {
                 let meta = statat(&package_fd, member_name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)?;
-                if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile || meta.st_uid != uid || meta.st_dev != dir.st_dev {
+                if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile
+                    || meta.st_uid != uid
+                    || !parent_mount.matches_entry(&package_fd, member_name.as_os_str(), meta.st_dev)?
+                {
                     return Err(unknown_stage(&item_path.join(member_name)));
                 }
             }
