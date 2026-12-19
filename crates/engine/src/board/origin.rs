@@ -2,7 +2,7 @@
 //!
 //! Board coordinates grow Y downward on screen. Outputs are written from the top with Y up and
 //! measured from one named origin, so fabrication and placement files of the same board agree.
-use super::view::BoardView;
+use super::{drawing::Drawing, view::BoardView};
 use crate::{CommandError, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -206,19 +206,29 @@ impl<'a> BoardView<'a> {
     /// Resolve the placement origin without changing the board. Without a saved origin this is
     /// board zero. An outline-attached origin needs Board Outline geometry and fails without it.
     pub fn placement_origin(self) -> Result<Resolved, String> {
-        let (anchor, source) = self
-            .authored_placement_origin()
-            .map_or((Anchor::BoardZero, Source::Builtin), |origin| (origin.anchor, Source::Board { origin: origin.id }));
-        self.resolve_output_origin(anchor, source)
+        self.resolve_output_origin(None, None)
     }
 
-    /// Resolve a board-relative output anchor with the supplied provenance.
-    pub(super) fn resolve_output_origin(self, anchor: Anchor, source: Source) -> Result<Resolved, String> {
+    /// Prefer a configured anchor over the board's, measuring either against the plotted profile when supplied.
+    pub(super) fn resolve_output_origin(self, configured: Option<(Anchor, Source)>, plotted: Option<&[Drawing]>) -> Result<Resolved, String> {
+        let (anchor, source) = configured.unwrap_or_else(|| {
+            self.authored_placement_origin()
+                .map_or((Anchor::BoardZero, Source::Builtin), |origin| (origin.anchor, Source::Board { origin: origin.id }))
+        });
         let at = match anchor {
             Anchor::BoardZero => Point { x_nm: 0, y_nm: 0 },
             Anchor::Point { x_nm, y_nm } => Point { x_nm, y_nm },
             Anchor::OutlineLowerLeft => {
-                let (min, max) = self.outline_bounds().ok_or("Draw a Board Outline before using its lower-left corner as the placement origin.")?;
+                let bounds = match plotted {
+                    Some(profile) => Self::drawing_bounds(profile),
+                    None => {
+                        // Without a plotted profile use the whole board, falling back to raw geometry while editing.
+                        let mut profile = self.profile_drawings().unwrap_or_default();
+                        profile.retain(|drawing| drawing.closed);
+                        Self::drawing_bounds(&profile).or_else(|| self.outline_bounds())
+                    }
+                };
+                let (min, max) = bounds.ok_or("Draw a Board Outline before using its lower-left corner as the placement origin.")?;
                 Point { x_nm: min.x_nm, y_nm: max.y_nm }
             }
         };

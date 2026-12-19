@@ -18,6 +18,9 @@ use std::sync::Arc;
 
 pub mod conflict_table;
 pub mod hierarchy_pairing;
+pub mod multiply_driven;
+mod net_pins;
+pub mod undriven_input;
 pub mod voltage_rating;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
@@ -52,11 +55,17 @@ pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate
 /// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
 pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
 
+/// Warn once per resolved net containing inputs but no driver.
+pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", evaluate: undriven_input_rule };
+
+/// Report conflicting physical drivers once per resolved net.
+pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", evaluate: multiply_driven_rule };
+
 /// The voltage rating rule: parts whose declared voltage is over the usable share of their rating.
 pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ratings", evaluate: voltage_rating_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, VOLTAGE_RATING];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, VOLTAGE_RATING];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -78,6 +87,14 @@ fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
 }
 
+fn undriven_input_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::UndrivenInputCheck(undriven_input::check(project, revision))
+}
+
+fn multiply_driven_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision))
+}
+
 /// Compare the parts of every category with a rating rule.
 fn voltage_rating_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::VoltageRating(voltage_rating::check(project, revision))
@@ -93,6 +110,10 @@ pub enum RuleResult {
     BusCheck(buses::Report),
     /// Unmatched hierarchical label findings for sheets without a parent placement.
     HierarchyPairing(hierarchy_pairing::Report),
+    /// Input nets without a driving terminal.
+    UndrivenInputCheck(undriven_input::Report),
+    /// Conflicting physical drivers.
+    MultiplyDrivenCheck(multiply_driven::Report),
     /// Parts over their voltage limit, and parts that could not be compared.
     VoltageRating(voltage_rating::Report),
 }
@@ -104,6 +125,8 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::BusCheck(report) => report.total_findings,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(report) => report.total_findings,
+            Self::MultiplyDrivenCheck(report) => report.total_findings,
             Self::VoltageRating(report) => report.total_findings,
         }
     }
@@ -115,6 +138,8 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_errors,
             Self::BusCheck(report) => report.total_errors,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(_) => 0,
+            Self::MultiplyDrivenCheck(report) => report.total_errors,
             Self::VoltageRating(report) => report.total_errors,
         }
     }
@@ -125,6 +150,8 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.truncated,
             Self::BusCheck(report) => report.truncated,
             Self::HierarchyPairing(report) => report.truncated,
+            Self::UndrivenInputCheck(report) => report.truncated,
+            Self::MultiplyDrivenCheck(report) => report.truncated,
             Self::VoltageRating(report) => report.truncated,
         }
     }
@@ -133,7 +160,9 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::VoltageRating(_) => None,
+            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) | Self::VoltageRating(_) => {
+                None
+            }
         }
     }
 
@@ -141,7 +170,11 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::VoltageRating(_) => None,
+            Self::NoConnectCheck(_)
+            | Self::HierarchyPairing(_)
+            | Self::UndrivenInputCheck(_)
+            | Self::MultiplyDrivenCheck(_)
+            | Self::VoltageRating(_) => None,
         }
     }
 
@@ -149,7 +182,23 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::VoltageRating(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) | Self::VoltageRating(_) => None,
+        }
+    }
+
+    /// Return the driver contention report for this rule only.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        match self {
+            Self::MultiplyDrivenCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::VoltageRating(_) => None,
+        }
+    }
+
+    /// Return the undriven-input report for this rule only.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        match self {
+            Self::UndrivenInputCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::MultiplyDrivenCheck(_) | Self::VoltageRating(_) => None,
         }
     }
 
@@ -157,7 +206,9 @@ impl RuleResult {
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         match self {
             Self::VoltageRating(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) => {
+                None
+            }
         }
     }
 }
@@ -217,6 +268,16 @@ impl Report {
     /// The hierarchy pairing rule's report, which the schematic findings list navigates.
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
+
+    /// The driver contention report, if present in this run.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        self.rules.iter().find_map(|run| run.result.multiply_driven())
+    }
+
+    /// The undriven-input rule's report, if present in this run.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        self.rules.iter().find_map(|run| run.result.undriven_input())
     }
 
     /// The voltage rating rule's report, which the schematic findings list navigates.

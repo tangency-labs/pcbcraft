@@ -283,6 +283,17 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     for finding in report.hierarchy_pairing().into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.name, Some((finding.appearance.sheet, finding.appearance.at)));
     }
+    // One finding covers a net, so the line names the net and its first listed pin gives the place.
+    for finding in report.undriven_input().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {}, {} without a driver", finding.net_name, counted(finding.total_receivers, "input pin"));
+        let at = finding.receivers.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.multiply_driven().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {}, {}", finding.net_name, counted(finding.total_drivers, "conflicting driver"));
+        let at = finding.drivers.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity.as_str(), finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
     let ratings = report.voltage_rating();
     for finding in ratings.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
