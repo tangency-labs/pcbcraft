@@ -324,6 +324,10 @@ fn moved_git_records_keep_their_identity_across_folders_and_restart() {
     }
 }
 
+/// I3 No arbitration, I4 Progress (step 3 removal retry): two deferred cached Git libraries that
+/// each validate alone and dispute each other both stay unavailable without changing the catalog
+/// generation; removing one clears the retry gate so the surviving library restores on the next
+/// poll.
 #[test]
 fn offline_restore_retries_after_removing_a_deferred_peer() {
     let mut manager = Sources::default();

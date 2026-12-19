@@ -766,18 +766,28 @@ pub fn type_filter(ui: &mut Ui, current: &mut usize) {
     *current = TYPES.iter().position(|s| *s == value).unwrap_or(0);
 }
 
-/// The single acquisition action leads to folder/bundle selection on either platform.
-pub fn add_choices(ui: &mut Ui) -> (bool, bool, bool) {
+/// Folder and bundle selection for native libraries on either platform.
+pub fn add_choices(ui: &mut Ui) -> (bool, bool) {
     ui.set_min_width(Tokens::get().control_height * 8.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     let folder = crate::MenuItem::new("Choose folder…")
         .tool_icon(crate::workspace::ToolIcon::LibraryFolder(crate::workspace::LibraryFolderAction::Add))
         .show(ui);
     let bundle = crate::MenuItem::new("Choose bundle…").tool_icon(crate::workspace::ToolIcon::Shared("library")).show(ui);
-    crate::menu::separator(ui);
-    let git = crate::MenuItem::new("Connect Git…").enabled(cfg!(not(target_arch = "wasm32"))).show(ui);
-    crate::MenuItem::new("Connect remote catalog…").enabled(false).show(ui);
-    (folder, bundle, git)
+    (folder, bundle)
+}
+
+/// Available provider choices for **Add connection +**, with no disabled placeholder rows.
+pub fn connection_choices(ui: &mut Ui, providers: &[&str]) -> Option<usize> {
+    ui.set_min_width(Tokens::get().control_height * 8.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut chosen = None;
+    for (index, &label) in providers.iter().enumerate() {
+        if crate::MenuItem::new(label).show(ui) {
+            chosen = Some(index);
+        }
+    }
+    chosen
 }
 
 /// Main item titles use the same interface introduction face as the app's catalog forms.

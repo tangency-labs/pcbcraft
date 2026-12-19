@@ -1,6 +1,8 @@
 //! Source registration and background loading are application services, separate from project files.
 use crate::PcbApp;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod connection;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod git;
 pub(crate) mod items;
 pub(super) mod lifecycle;
@@ -411,7 +413,17 @@ impl Sources {
             #[cfg(not(target_arch = "wasm32"))]
             let active = if matches!(&result, Err(TryRecvError::Empty)) { None } else { self.git.active.take() };
             #[cfg(not(target_arch = "wasm32"))]
+            let preview = if matches!(&result, Err(TryRecvError::Empty)) { false } else { std::mem::take(&mut self.git.preview) };
+            #[cfg(not(target_arch = "wasm32"))]
             let result = if active.as_ref().is_some_and(|p| p.cancelled.load(std::sync::atomic::Ordering::Relaxed)) { Ok(Ok(None)) } else { result };
+            #[cfg(not(target_arch = "wasm32"))]
+            if preview {
+                if let Some(job) = self.job.take() {
+                    self.finish_git_preview(session, job.source, job.generation, result);
+                    ctx.request_repaint();
+                }
+                return;
+            }
             #[cfg(not(target_arch = "wasm32"))]
             let preserve = active.is_some();
             #[cfg(not(target_arch = "wasm32"))]
@@ -613,6 +625,12 @@ impl PcbApp {
         let generation = self.session.libraries().generation();
         if !self.library_editors.publisher.busy() {
             self.library_sources.poll(&mut self.session, ctx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(outcome) = self.library_sources.git.preview_outcome.take()
+            && let crate::Dialog::AddConnection(flow) = &mut self.dialog
+        {
+            flow.on_preview_outcome(outcome);
         }
         #[cfg(target_arch = "wasm32")]
         if let Err(error) = self.library_sources.persist_browser() {
