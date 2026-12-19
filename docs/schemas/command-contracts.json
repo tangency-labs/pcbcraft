@@ -38295,6 +38295,89 @@
                     "jumper_groups"
                   ]
                 }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "operation": {
+                      "const": "generate_from_pin_table"
+                    }
+                  },
+                  "required": [
+                    "operation"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "pins": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "electrical_type": {
+                            "enum": [
+                              "passive",
+                              "input",
+                              "output",
+                              "bidirectional",
+                              "power_in",
+                              "power_out",
+                              "unspecified",
+                              "tri_state",
+                              "open_collector",
+                              "open_emitter",
+                              "no_connect"
+                            ],
+                            "type": "string"
+                          },
+                          "name": {
+                            "oneOf": [
+                              {
+                                "maxLength": 32,
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "number": {
+                            "maxLength": 8,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "side": {
+                            "enum": [
+                              "left",
+                              "right",
+                              "top",
+                              "bottom"
+                            ],
+                            "type": "string"
+                          },
+                          "unit": {
+                            "maxLength": 64,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "number",
+                          "electrical_type",
+                          "unit",
+                          "side"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 1024,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "pins"
+                  ]
+                }
               }
             ],
             "if": {

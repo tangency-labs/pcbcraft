@@ -162,7 +162,11 @@ reply reports it as `generation_error` with `can_generate` false. Headless
 `library.preview_pin_table` and runs **Generate symbol** on a new in-memory symbol.
 The reply includes the unsaved authoring `item` with a fresh ID (`saved: false`)
 and a `draft` showing the unit order, bodies, pin sides, positions, pitch and lead lengths.
-You can pass `item` directly to `library.check`. No open symbol is edited and no file
+Generation validates the pin table and authoring symbol, but does not run `library.check`:
+`library.check`'s `item` parameter accepts footprint drafts only, so to run library checks on
+the generated symbol, prepare its native document with `library.prepare_publication` (against
+destination `documents` containing a `library.json` matching the symbol's license) and pass
+the resulting `documents` to `library.check`. No open symbol is edited and no file
 is written. Preview findings return both `item` and `draft` as null. If a side is too
 full, the command names the unit and side just as the editor does.
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
