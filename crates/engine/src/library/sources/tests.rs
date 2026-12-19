@@ -726,7 +726,7 @@ fn offline_restore_does_not_choose_a_field_rival_hidden_by_a_key_conflict() {
         assert!(a.git_rivals()(&b) && b.git_rivals()(&a));
         assert!(b.git_rivals()(&c) && c.git_rivals()(&b));
         assert_eq!(a.git_rivals()(&c), !same_as_a);
-        let mut deferred = BTreeMap::from([("a".into(), a), ("b".into(), b), ("c".into(), c)]);
+        let mut deferred: BTreeMap<String, _> = BTreeMap::from([("a".into(), a), ("b".into(), b), ("c".into(), c)]);
         for (id, source) in &deferred {
             Session::default().install_library_source(id, source.clone()).unwrap();
         }
