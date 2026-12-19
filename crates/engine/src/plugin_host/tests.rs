@@ -9,16 +9,16 @@ use crate::{
 
 const HASH: &str = "approved-package-hash";
 
-fn open() -> Mutex<Session> {
+fn open() -> Arc<Mutex<Session>> {
     let mut session = Session::default();
     session.execute("project.new", &json!({})).unwrap();
     // Start with a fresh history, like opening an existing design.
     session.open_snapshot(session.snapshot().unwrap());
-    Mutex::new(session)
+    Arc::new(Mutex::new(session))
 }
 
-fn host(live: &Mutex<Session>) -> SessionHost<'_> {
-    SessionHost::new(live, HASH, Arc::default(), |_| {})
+fn host(live: &Arc<Mutex<Session>>) -> SessionHost {
+    SessionHost::new(Arc::clone(live), HASH, Arc::default(), |_| {})
 }
 
 /// Include both stacks: an aborted transaction must not even discard pending redo.
@@ -129,7 +129,7 @@ fn isolated_sheet_is_not_a_live_session() {
     let live = open();
     let before = Before::capture(&live);
     let projection = live.lock().unwrap().sheet_projection(PLACE_SYMBOL, &resistor(before.revision)).unwrap();
-    let isolated = Mutex::new(projection);
+    let isolated = Arc::new(Mutex::new(projection));
     let mut host = host(&isolated);
     assert!(host.begin_transaction().unwrap_err().to_string().contains("isolated sheet"));
     before.unchanged(&live);
@@ -202,7 +202,13 @@ fn two_edits_are_one_history_entry_and_one_recovery_snapshot() {
         assert_eq!(edit.params, json!({"package_hash":HASH}));
         assert_eq!(edit.revision, session.revision());
         assert!(Arc::ptr_eq(&edit.project, &adopted));
-        assert_eq!(persistence::encode_documents(edit.project.clone()).unwrap(), persistence::encode_documents(adopted.clone()).unwrap());
+        let documents = persistence::encode_documents(adopted.clone()).unwrap();
+        let reopened = persistence::decode_documents(&documents).unwrap();
+        assert!(reopened.same_document(&adopted));
+        assert_eq!(reopened.name, "Guest");
+        assert_eq!(reopened.symbols().len(), 1);
+        assert_same_content(&adopted, &reopened);
+        assert_eq!(persistence::encode_documents(reopened).unwrap(), documents);
     }
     session.execute("edit.undo", &json!({})).unwrap();
     assert_same_content(&before.project, &session.snapshot().unwrap());
@@ -237,8 +243,8 @@ fn invalid_edit_poison_survives_nested_begin_and_preserves_redo() {
 #[test]
 fn read_only_scope_and_preview_tokens_are_transaction_local() {
     let mut reader = Session::with_scope(SessionScope::ReadOnly);
-    reader.open_snapshot(open().into_inner().unwrap().snapshot().unwrap());
-    let live = Mutex::new(reader);
+    reader.open_snapshot(open().lock().unwrap().snapshot().unwrap());
+    let live = Arc::new(Mutex::new(reader));
     let before = Before::capture(&live);
     let mut host = host(&live);
     host.begin_transaction().unwrap();
@@ -395,7 +401,7 @@ fn cancellation_rolls_back_and_also_guards_commit() {
     let live = open();
     let before = Before::capture(&live);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let mut host = SessionHost::new(&live, HASH, cancelled.clone(), |_| {});
+    let mut host = SessionHost::new(Arc::clone(&live), HASH, cancelled.clone(), |_| {});
     for rollback in [true, false] {
         cancelled.store(false, Ordering::Release);
         host.begin_transaction().unwrap();
@@ -414,7 +420,7 @@ fn cancellation_rolls_back_and_also_guards_commit() {
 
 #[test]
 fn design_token_tracks_committed_state_and_open_identity() {
-    let live = Mutex::new(Session::default());
+    let live = Arc::new(Mutex::new(Session::default()));
     let mut host = host(&live);
     assert!(host.design_token().unwrap().is_none());
     assert!(host.begin_transaction().is_err());
@@ -440,12 +446,13 @@ fn design_token_tracks_committed_state_and_open_identity() {
 #[test]
 fn control_is_forwarded_and_usage_survives_commit() {
     let live = open();
-    let mut events = Vec::new();
-    let mut sink = |event: Event<'_>| {
-        assert!(live.try_lock().is_ok());
-        events.push(format!("{event:?}"));
-    };
-    let mut host = SessionHost::new(&live, HASH, Arc::default(), &mut sink);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_live = Arc::clone(&live);
+    let sink_events = Arc::clone(&events);
+    let mut host = SessionHost::new(Arc::clone(&live), HASH, Arc::default(), move |event: Event<'_>| {
+        assert!(sink_live.try_lock().is_ok());
+        sink_events.lock().unwrap().push(format!("{event:?}"));
+    });
     host.begin_transaction().unwrap();
     host.log("start");
     host.log_level(LogLevel::Warn, "warning");
@@ -470,7 +477,28 @@ fn control_is_forwarded_and_usage_survives_commit() {
     assert!(host.report().usage.is_none());
     host.rollback_transaction().unwrap();
     drop(host);
-    assert_eq!(events, ["Log(Info, \"start\")", "Log(Warn, \"warning\")", "Progress(0.5, \"halfway\")"]);
+    assert_eq!(*events.lock().unwrap(), ["Log(Info, \"start\")", "Log(Warn, \"warning\")", "Progress(0.5, \"halfway\")"]);
+}
+
+#[test]
+fn session_host_is_owned_and_send() {
+    fn assert_host<H: PluginHost + Send + 'static>() {}
+    assert_host::<SessionHost>();
+    let live = open();
+    let host = SessionHost::new(Arc::clone(&live), String::from(HASH), Arc::default(), |_| {});
+    let returned = std::thread::spawn(move || {
+        let mut host = host;
+        host.begin_transaction().unwrap();
+        rename(&mut host);
+        host.commit_transaction().unwrap();
+        host
+    })
+    .join()
+    .unwrap();
+    assert!(returned.report().usage.is_none());
+    let session = live.lock().unwrap();
+    assert_eq!(session.project().unwrap().name, "Guest");
+    assert_eq!(session.undo.len(), 1);
 }
 
 #[test]

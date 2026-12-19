@@ -41,11 +41,11 @@ pub struct RunReport {
 
 /// One invocation's connection to an open electronics session. The caller supplies
 /// the approved package hash, never a value taken from command arguments.
-pub struct SessionHost<'a> {
-    live: &'a Mutex<Session>,
-    package_hash: &'a str,
+pub struct SessionHost {
+    live: Arc<Mutex<Session>>,
+    package_hash: String,
     cancelled: Arc<AtomicBool>,
-    sink: Box<dyn FnMut(Event<'_>) + 'a>,
+    sink: Box<dyn FnMut(Event<'_>) + Send>,
     transaction: Option<Transaction>,
     report: RunReport,
 }
@@ -145,9 +145,14 @@ impl Transaction {
     }
 }
 
-impl<'a> SessionHost<'a> {
-    pub fn new(live: &'a Mutex<Session>, package_hash: &'a str, cancelled: Arc<AtomicBool>, sink: impl FnMut(Event<'_>) + 'a) -> Self {
-        Self { live, package_hash, cancelled, sink: Box::new(sink), transaction: None, report: RunReport::default() }
+impl SessionHost {
+    pub fn new(
+        live: Arc<Mutex<Session>>,
+        package_hash: impl Into<String>,
+        cancelled: Arc<AtomicBool>,
+        sink: impl FnMut(Event<'_>) + Send + 'static,
+    ) -> Self {
+        Self { live, package_hash: package_hash.into(), cancelled, sink: Box::new(sink), transaction: None, report: RunReport::default() }
     }
 
     /// Most recent run, retained through commit or rollback until the next begin.
@@ -165,11 +170,11 @@ impl<'a> SessionHost<'a> {
         if self.is_cancelled() {
             return Err(HostError::Cancelled);
         }
-        transaction.adopt(&mut live, self.package_hash)
+        transaction.adopt(&mut live, &self.package_hash)
     }
 }
 
-impl PluginHost for SessionHost<'_> {
+impl PluginHost for SessionHost {
     fn command_catalog(&self) -> Vec<CommandSchema> {
         COMMANDS
             .iter()
