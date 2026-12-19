@@ -189,6 +189,12 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
         mixed.push(ENTRY_POINT.to_owned());
     }
     let mut project = open_merged(&mut documents, &restored, &mixed).map_err(fits)?;
+    // Either copy's claim on the `comments` folder stays, also when no comment is left. A format
+    // that was only tried to open the project, such as `/79`, adds no claim of its own.
+    let owns_comments = our_project.owns_comments || their_project.owns_comments;
+    if project.owns_comments != owns_comments {
+        Arc::make_mut(&mut project).owns_comments = owns_comments;
+    }
     if let Some(packages) = accepted {
         project = accept(project, &packages).map_err(fits)?;
     }

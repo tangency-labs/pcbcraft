@@ -35,6 +35,10 @@ text conflict. This command matches objects by their saved numbers, gives collid
   groups by position, merge as a whole.
 - Different fields of one part, symbol or footprint: one person changes the value, another moves the
   footprint. A position with its rotation and side counts as one field.
+- [Review comments](../review-comments.md), each matched by its ID. Replies that both copies wrote to
+  one comment are all kept, in the order of their times, and a comment on a renumbered object of
+  `THEIRS` follows it. A comment that one copy deleted stays deleted unless the other copy replied to
+  it, resolved it or reopened it, which is a conflict.
 - Board updates that both copies accepted. The merged board has then accepted the merged schematic.
   If one copy still has changes waiting in **Update PCB**, accept them there first. Conflicts are
   listed before that check, so both can be settled in one round.

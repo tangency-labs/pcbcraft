@@ -35,6 +35,7 @@ const TEXT_FIELDS: &[&str] = &[
     "names",
     "display_name",
     "text",
+    "author",
     "content",
     "description",
     "metadata",
@@ -102,13 +103,17 @@ impl Renumber {
         })
     }
 
-    /// Renumber `value`, stored under `key`; list items are stored under their list's key. Text
-    /// and library fields are skipped whole. A moving number or text ID changes only under an
-    /// object field, and a moving number under a field that is neither an object, plain nor
-    /// measured one is refused, as is a moving text ID outside an object field. Map keys move
-    /// only in [`OBJECT_MAPS`]. An error is the path of an unknown field.
+    /// Renumber `value`, stored under `key`; list items are stored under their list's key. Text and
+    /// library fields are skipped whole, except a `pin` or `pad` that is an address. A moving
+    /// number or text ID changes only under an object field, and a moving number under a field that
+    /// is neither an object, plain nor measured one is refused, as is a moving text ID outside an
+    /// object field. Map keys move only in [`OBJECT_MAPS`]. An error is the path of an unknown
+    /// field.
     fn value(&self, key: &str, value: &mut Value) -> Result<(), String> {
-        if TEXT_FIELDS.contains(&key) {
+        // The `pin` or `pad` a review comment follows is an object that names its symbol or
+        // footprint beside the pin's or pad's own name; elsewhere these fields are plain names.
+        let address = matches!(key, "pin" | "pad") && (value.get("symbol").is_some() || value.get("footprint").is_some());
+        if TEXT_FIELDS.contains(&key) && !address {
             return Ok(());
         }
         match value {

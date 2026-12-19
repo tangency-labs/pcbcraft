@@ -28,6 +28,8 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "assembly_variants",
     "part_group_memberships",
 ];
+/// The replies of a review comment, which are read in the order they were written.
+const REPLIES: &str = "replies";
 /// Fields that together say where an object is. They are taken from one side.
 const POSE: &[&str] = &["x_nm", "y_nm", "rotation", "bottom", "mirrored"];
 
@@ -145,7 +147,8 @@ impl Merger {
     }
 
     /// Merge two lists of records by identity. The order is by identity when every input has it,
-    /// and otherwise the first copy's order with the other's additions at the end.
+    /// and otherwise the first copy's order with the other's additions at the end. Replies to a
+    /// review comment keep the base's order, followed by both copies' new ones by their time.
     fn list(&mut self, list: &str, base: &[(Key, &Value)], ours: &[(Key, &Value)], theirs: &[(Key, &Value)]) -> Vec<Value> {
         let index = |records: &[(Key, &Value)]| records.iter().map(|(key, value)| (key.clone(), (*value).clone())).collect::<BTreeMap<_, _>>();
         let (before, left, right) = (index(base), index(ours), index(theirs));
@@ -153,7 +156,12 @@ impl Merger {
         let sorted = [base, ours, theirs].iter().all(|records| records.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let mut seen = BTreeSet::new();
         keys.retain(|key| seen.insert(*key));
-        if sorted {
+        if list == REPLIES {
+            keys.sort_by_key(|key| {
+                let written = || left.get(*key).or_else(|| right.get(*key)).and_then(|reply| reply["created"].as_str());
+                (!before.contains_key(*key)).then(written)
+            });
+        } else if sorted {
             keys.sort();
         }
         keys.into_iter()

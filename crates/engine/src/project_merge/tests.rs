@@ -785,3 +785,129 @@ fn assembly_variants_of_both_copies_are_kept() {
     let variants: Vec<_> = project.assembly_variants().iter().map(|variant| (variant.id, variant.name.as_str())).collect();
     assert_eq!(variants, [(first, "Lite"), (second, "Full")]);
 }
+
+/// Add a review comment and return its ID.
+fn comment(session: &mut Session, mut params: Value) -> uuid::Uuid {
+    params["text"] = json!("Check this");
+    params["author"] = json!("symbol-12");
+    params["expected_revision"] = json!(session.revision());
+    let reply = session.execute(crate::review_comments::ADD, &params).unwrap();
+    reply["comment"].as_str().unwrap().parse().unwrap()
+}
+
+/// Both copies add a part with colliding numbers and comment on its pin, pad, symbol and
+/// footprint. Every comment is kept and still follows the part it was written on.
+#[test]
+fn comments_of_both_copies_follow_their_renumbered_objects() {
+    use crate::review_comments::Object;
+    let base = base();
+    let first = open(&base).project().unwrap().symbols()[0].id();
+    let add = |name: &'static str, column: i64| {
+        let first = first.clone();
+        edited(&base, move |session| {
+            let symbol = resistor(session, column);
+            rename(session, &symbol, name);
+            connect(session, &first, "2", &symbol, "1");
+            update_board(session);
+            let board = session.project().unwrap().board_target().unwrap().board;
+            let footprint = session.project().unwrap().boards().next().unwrap().footprints().last().unwrap().id;
+            comment(session, json!({"object":{"pin":{"symbol":symbol,"terminal":"1"}}}));
+            comment(session, json!({"object":{"symbol":symbol}}));
+            comment(session, json!({"board":board,"object":{"pad":{"footprint":footprint,"pad":"1"}}}));
+            comment(session, json!({"board":board,"object":{"footprint":footprint}}));
+        })
+    };
+    let (ours, theirs) = (add("R50", 3), add("R60", 4));
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert!(merged.renumbered > 0);
+    let project = decode_documents(&merged.documents).unwrap();
+    let mut followed: Vec<String> = Vec::new();
+    for comment in project.review_comments().values() {
+        assert!(project.locate_comment(&comment.anchor).exists);
+        let placed = |id: &str| project.boards().next().unwrap().footprints().find(|footprint| footprint.id == id).unwrap().reference.to_string();
+        let drawn = |id: &str| {
+            let component = project.symbols().iter().find(|symbol| symbol.id() == id).unwrap().component;
+            project.components[&component].reference().to_owned()
+        };
+        let reference = match comment.anchor.object.as_ref().unwrap() {
+            Object::Pin(pin) => drawn(&pin.symbol),
+            Object::Symbol(id) => drawn(id),
+            Object::Pad(pad) => placed(&pad.footprint),
+            Object::Footprint(id) => placed(id),
+            other => panic!("{other:?}"),
+        };
+        followed.push(reference);
+        // Each comment is on the part of the copy that wrote it.
+        let own = if ours.contains_key(&format!("comments/{}.json", comment.id)) { "R50" } else { "R60" };
+        assert_eq!(followed.last().unwrap(), own);
+    }
+    followed.sort();
+    assert_eq!(followed, ["R50", "R50", "R50", "R50", "R60", "R60", "R60", "R60"]);
+}
+
+/// Replies of both copies to one comment are kept after the base's, and resolving it in one copy
+/// is taken. Deleting a comment that the other copy answered is a conflict, not a loss.
+#[test]
+fn replies_of_both_copies_are_kept() {
+    use crate::review_comments::{DELETE, REPLY, SET_RESOLVED};
+    let mut session = open(&base());
+    let id = comment(&mut session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    apply(&mut session, REPLY, json!({"comment":id,"text":"First","author":"Ada"}));
+    let base = save(&session);
+    let answered = |text: &str| edited(&base, |session| apply(session, REPLY, json!({"comment":id,"text":text,"author":"Lin"})));
+    let ours = answered("Ours");
+    let theirs = edited(&answered("Theirs"), |session| apply(session, SET_RESOLVED, json!({"comment":id,"resolved":true})));
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    let project = decode_documents(&merged.documents).unwrap();
+    let kept = &project.review_comments()[&id];
+    let mut texts: Vec<_> = kept.replies.iter().map(|reply| reply.text.as_str()).collect();
+    assert_eq!((kept.resolved, texts.remove(0)), (true, "First"));
+    texts.sort();
+    assert_eq!(texts, ["Ours", "Theirs"]);
+
+    let deleted = edited(&base, |session| apply(session, DELETE, json!({"comment":id})));
+    let found = conflicts(merge(&base, &deleted, &theirs, None));
+    assert_eq!(found, [format!("The file comments/{id}.json was deleted in ours and changed in theirs")]);
+}
+
+/// New replies are put in the order of their times, whatever their IDs are.
+#[test]
+fn new_replies_follow_the_earlier_ones_by_time() {
+    let reply = |id: &str, created: &str| json!({"id":id,"created":created});
+    let document = |replies: &[&Value]| json!({"replies":replies});
+    let first = reply("f", "2026-01-05T00:00:00Z");
+    let (late, early) = (reply("a", "2026-01-03T00:00:00Z"), reply("b", "2026-01-02T00:00:00Z"));
+    let (base, ours, theirs) = (document(&[&first]), document(&[&first, &late]), document(&[&first, &early]));
+    let none = Parsed::new();
+    let mut merger = Merger::new(None, [&none, &none, &none]);
+    let merged = merger.document("comments/c.json", Some(&base), Some(&ours), Some(&theirs)).unwrap();
+    assert_eq!(merged, document(&[&first, &early, &late]));
+}
+
+/// A project that had comments keeps its claim on the folder after a merge, also when the last one
+/// is gone. One that never had any claims nothing, even when its header has to change: here each
+/// copy clears the alternate parts of one part, and the format of both requires some.
+#[test]
+fn a_merge_keeps_and_never_adds_the_claim_on_the_comments_folder() {
+    use crate::{persistence::project_owns_comments, review_comments::DELETE};
+    let plain = base();
+    let mut session = open(&plain);
+    let id = comment(&mut session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    let base = save(&session);
+    let ours = edited(&base, |session| apply(session, DELETE, json!({"comment":id})));
+    let theirs = edited(&base, |session| add_track(session, 4_000_000));
+    let merged = merge(&base, &ours, &theirs, None).unwrap().documents;
+    assert!(!merged.contains_key(&format!("comments/{id}.json")) && project_owns_comments(&merged[ENTRY_POINT]));
+
+    let components: Vec<String> = open(&plain).project().unwrap().components().map(|part| part.id()).collect();
+    let set = |documents: &Documents, component: &str, alternates: Value| {
+        let edits = json!({"edits":[{"component":component,"alternates":alternates}]});
+        edited(documents, |session| apply(session, crate::part_instances::SET_FIELDS, edits))
+    };
+    let some = json!([{"manufacturer":"Vishay","mpn":"CRCW040210K0FKED"}]);
+    let base = set(&set(&plain, &components[0], some.clone()), &components[1], some);
+    let (ours, theirs) = (set(&base, &components[0], json!([])), set(&base, &components[1], json!([])));
+    let merged = merge(&base, &ours, &theirs, None).unwrap().documents;
+    assert!(!project_owns_comments(&merged[ENTRY_POINT]));
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], parse(&plain).unwrap()[ENTRY_POINT]["format"]);
+}
