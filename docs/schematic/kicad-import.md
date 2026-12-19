@@ -124,11 +124,36 @@ importer uses independently implemented geometry.
 
 A custom SMD pad can use a filled straight-edged polygon or a union of filled,
 unstroked straight polygons and rectangles. The result must have a single simple
-outline that covers the anchor. A single convex polygon may have a stroke.
+outline that covers the anchor. A single polygon may have a stroke and up to 256
+corners, which covers rounded corners plotted as short edges. A polygon with
+more than 32 corners, or a concave one with a stroke, becomes native compound
+copper with the same shape.
 The converter preserves pad numbering, orientation and layer membership. Mask and
 paste use the resolved process clearances where the native opening can represent
 them. Unsupported geometry such as curved primitives, disconnected unions, or
 a convex-hull clearance on concave copper stops import with a pad reference.
+
+KiCad's thermal-via footprints repeat the exposed pad on the face opposite the
+part. That land imports as the opposite-face copper of a plated hole with the
+same pad number and net whose own copper lies inside it, so each layer keeps its
+written shape. The land's zone and thermal settings then apply to that hole on
+every layer, and the report says so. A surface pad on the opposite face without
+such a hole, as on a card-edge connector, still stops the import.
+
+A filled solder-mask, paste or adhesive polygon in a footprint imports with up to
+256 corners. Beyond 64 corners it becomes several native drawings that cover the
+same area.
+
+Copper drawn across the pads of a declared net tie imports with the tie. When
+the copper also reaches pads the tie doesn't list, the copper is kept, the tie
+is widened to those pads and the report names the footprint. KiCad's own DRC
+reports such a pad as a short, so correct the net-tie pad group in the source
+footprint if the connection is intended.
+
+KiCad gives each pad of an unconnected pin its own net, such as
+`unconnected-(J1-SHIELD-PadS1)_2`. These pads import as one unconnected
+terminal. Pads that share a number but belong to other different nets stop the
+import.
 
 Board-only logos can carry supported stroke artwork. Footprint artwork holds
 outlines only, so the filled silkscreen polygons and rectangles of a board-only

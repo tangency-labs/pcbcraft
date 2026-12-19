@@ -90,6 +90,9 @@ impl Geometry {
     }
 }
 
+/// Most vertices read from one filled custom-pad polygon.
+const MAX_FILLED_VERTICES: usize = 256;
+
 /// Decode the complete record. An unsupported option or primitive prevents partial conversion.
 pub(super) fn read(node: &Node<'_>) -> Option<Geometry> {
     if ["chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some()) {
@@ -191,15 +194,26 @@ fn primitive(node: &Node<'_>) -> Option<Primitive> {
         }
         "gr_poly" if fields == 2 => {
             let vertices = unique(node, "pts").ok()??.args();
-            if !(3..=32).contains(&vertices.len()) {
+            // Filled outlines carry plotted corner arcs as many short edges. The engine cuts the
+            // longer ones into native pieces; an unfilled outline has to fit one piece.
+            let most = if filled { MAX_FILLED_VERTICES } else { 32 };
+            if !(3..=most).contains(&vertices.len()) {
                 return None;
             }
-            Shape::Polygon(
-                vertices
-                    .iter()
-                    .map(|point_node| (point_node.head() == Some("xy") && point_node.args().len() == 2).then(|| point(point_node)).flatten())
-                    .collect::<Option<Vec<_>>>()?,
-            )
+            let mut points = vertices
+                .iter()
+                .map(|point_node| (point_node.head() == Some("xy") && point_node.args().len() == 2).then(|| point(point_node)).flatten())
+                .collect::<Option<Vec<_>>>()?;
+            // Some tools write the first corner again to close the ring. A repeated neighbour adds
+            // no edge, so dropping it leaves the copper unchanged.
+            points.dedup();
+            while points.len() > 1 && points.first() == points.last() {
+                points.pop();
+            }
+            if points.len() < 3 {
+                return None;
+            }
+            Shape::Polygon(points)
         }
         _ => return None,
     };

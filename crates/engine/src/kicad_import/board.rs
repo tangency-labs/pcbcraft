@@ -21,6 +21,7 @@ use std::{
 };
 
 mod compound;
+mod opposite;
 mod outline;
 mod process;
 mod record_ids;
@@ -31,6 +32,9 @@ mod stackup;
 mod zones;
 
 const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
+
+/// Most corners of one filled footprint drawing that is cut into native pieces.
+const MAX_DETAILED_ARTWORK_POINTS: usize = 257;
 
 /// Maximum board input accepted by the reader.
 pub use pcbcraft_kicad::board::MAX_BYTES as MAX_TEXT_BYTES;
@@ -534,6 +538,9 @@ fn convert(
                 !footprint.net_tie_pad_groups.is_empty() || !footprint.jumper_pad_groups.is_empty() || footprint.duplicate_pad_numbers_are_jumpers;
             let mut physical_pad_numbers = BTreeMap::<&str, Vec<String>>::new();
             let mut pads_refused = diagnostic_only;
+            // Plated pads by number, and the opposite-face lands that one of them has to carry.
+            let mut plated = BTreeMap::<&str, Vec<(usize, Option<SourceNet<'_>>)>>::new();
+            let mut opposite_lands = Vec::new();
             for pad in &footprint.pads {
                 let converted = (|| -> Result<(), CommandError> {
                     let address = || format!("pad {:?} (record {})", pad.number, pad.record);
@@ -618,6 +625,13 @@ fn convert(
                         }
                         return Ok(());
                     }
+                    if !pad.number.is_empty() && opposite::is_opposite(pad, bottom) {
+                        let land = opposite::facing_mount(pad);
+                        let land = convert_pad(&land, pad.number.clone(), anchor, angle, bottom, &copper, (clearances, source.version))
+                            .map_err(|why| pad_error(&why))?;
+                        opposite_lands.push((pad, net, land));
+                        return Ok(());
+                    }
                     let source_number = PinNumber::new(&pad.number).is_some();
                     let number = if source_number && first.insert(pad.number.as_str()) {
                         pad.number.clone()
@@ -640,7 +654,7 @@ fn convert(
                     }
                     if !pad.number.is_empty()
                         && let Some(net) = net
-                        && numbered_nets.insert(pad.number.as_str(), net).is_some_and(|first| first != net)
+                        && numbered_nets.insert(pad.number.as_str(), net).is_some_and(|first| first != net && !both_unconnected(first, net))
                     {
                         return Err(pad_error("same pad number is assigned to different nets"));
                     }
@@ -665,6 +679,9 @@ fn convert(
                         }
                         unconnected.push(number);
                     }
+                    if pad.kind == PadKind::Plated {
+                        plated.entry(pad.number.as_str()).or_default().push((definition.pads.len(), net));
+                    }
                     definition.pads.push(native);
                     Ok(())
                 })();
@@ -673,6 +690,25 @@ fn convert(
                     Err(error @ CommandError::CapExceeded(_)) => return Err(error),
                     Err(error) => {
                         refusals.add(error.to_string());
+                        pads_refused = true;
+                    }
+                }
+            }
+            for (pad, net, land) in &opposite_lands {
+                // A hole on another net must not carry the land.
+                let carriers: Vec<_> =
+                    plated.get(pad.number.as_str()).into_iter().flatten().filter(|(_, own)| own == net).map(|(index, _)| *index).collect();
+                match opposite::attach(&mut definition.pads, &carriers, land) {
+                    Ok(settings_changed) => {
+                        imported.report.note("opposite-face copper of a surface pad kept as the land of a plated hole inside it");
+                        if settings_changed {
+                            imported
+                                .report
+                                .note("zone and thermal settings of an opposite-face pad applied to every layer of the plated hole that carries it");
+                        }
+                    }
+                    Err(why) => {
+                        refusals.add(error(format!("pad {:?} (record {}): {why}", pad.number, pad.record)).to_string());
                         pads_refused = true;
                     }
                 }
@@ -734,11 +770,23 @@ fn convert(
                         imported.report.note("footprint dimension presentation converted to native reference style");
                     }
                     definition.layer_artwork.push(item);
+                } else if let Some(items) = convert_detailed_artwork(artwork, footprint.at.position, rotation, bottom)
+                    // Leave room for the footprint's other drawings within the native limit.
+                    .filter(|items| definition.layer_artwork.len() + items.len() + footprint.artwork.len() <= 512)
+                {
+                    definition.layer_artwork.extend(items);
                 } else {
                     omitted_artwork += 1;
                 }
             }
-            let (copper_artwork, omitted_copper) = convert_copper_artwork(copper_artwork, &definition, bottom);
+            let (copper_artwork, ties, omitted_copper) = convert_copper_artwork(copper_artwork, &definition, bottom);
+            if ties != definition.net_ties {
+                imported.report.note(&format!(
+                    "footprint {:?}: its copper joins pads beyond its declared net tie; the copper was kept and the net tie widened to those pads",
+                    footprint.reference
+                ));
+                definition.net_ties = ties;
+            }
             definition.layer_artwork.extend(copper_artwork);
             if omitted_copper != 0 {
                 imported.report.add(
@@ -1078,6 +1126,20 @@ enum SourceNet<'a> {
     Code(u32),
 }
 
+/// Whether two nets are the names KiCad gives the separate pads of one unconnected pin, such as
+/// `unconnected-(J1-SHIELD-PadS1)` and `unconnected-(J1-SHIELD-PadS1)_2`. They differ only in the
+/// trailing count, and carry no connection between the pads.
+fn both_unconnected(a: SourceNet<'_>, b: SourceNet<'_>) -> bool {
+    let pin = |net| {
+        let SourceNet::Name(name) = net else { return None };
+        let end = name.starts_with("unconnected-(").then(|| name.rfind(')')).flatten()? + 1;
+        let count = &name[end..];
+        let counted = count.strip_prefix('_').is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+        (count.is_empty() || counted).then(|| &name[..end])
+    };
+    pin(a).is_some_and(|name| pin(b) == Some(name))
+}
+
 /// Canonicalize legacy codes through the board table, keeping quoted names distinct.
 fn source_net<'a>(net: Option<&'a PadNet>, names: &'a BTreeMap<u32, String>) -> Result<Option<SourceNet<'a>>, &'static str> {
     let (code, inline_name) = match net {
@@ -1359,11 +1421,14 @@ fn convert_pad_process(source: source::PadProcess, bottom: bool, version: u32) -
 }
 
 /// Resolve same-face artwork islands before assigning their geometry to a pad or tie.
+/// Copper that joins every pad of one declared tie and also reaches pads outside all ties widens
+/// that tie, since leaving the copper out would open the connection on the finished board. The
+/// result holds the kept artwork, the footprint's ties and the number of shapes left out.
 fn convert_copper_artwork(
     sources: Vec<&source::Artwork>,
     definition: &FootprintDefinition,
     bottom: bool,
-) -> (Vec<board::user_artwork::Artwork>, usize) {
+) -> (Vec<board::user_artwork::Artwork>, Vec<board::pad_groups::Group>, usize) {
     use board::{
         geometry::Contour,
         user_artwork::{self, Artwork, CopperOwner, LayerRef, LocalSide},
@@ -1385,6 +1450,7 @@ fn convert_copper_artwork(
         })
         .collect();
 
+    let mut ties = definition.net_ties.clone();
     let mut retained = Vec::new();
     for first in 0..shapes.len() {
         let Some((side, contour, item)) = shapes[first].take() else { continue };
@@ -1407,7 +1473,14 @@ fn convert_copper_artwork(
         if contacts.is_empty() {
             continue;
         }
-        let owner = if let Some(tie) = definition.net_ties.iter().find(|tie| contacts.iter().all(|pad| tie.pads.iter().any(|id| id == pad))) {
+        let touched = ties.iter().filter(|tie| tie.pads.iter().any(|pad| contacts.contains(pad.as_str()))).count();
+        if touched == 1
+            && contacts.len() <= 128
+            && let Some(tie) = ties.iter_mut().find(|tie| tie.pads.iter().all(|pad| contacts.contains(pad.as_str())))
+        {
+            tie.pads = contacts.iter().map(|&pad| pad.to_owned()).collect();
+        }
+        let owner = if let Some(tie) = ties.iter().find(|tie| contacts.iter().all(|pad| tie.pads.iter().any(|id| id == pad))) {
             CopperOwner::NetTie { id: tie.id.clone() }
         } else if contacts.len() == 1 {
             let number = contacts.into_iter().next().unwrap_or_default();
@@ -1433,7 +1506,7 @@ fn convert_copper_artwork(
         }));
     }
     let omitted = count - retained.len();
-    (retained, omitted)
+    (retained, ties, omitted)
 }
 
 /// Decode sided technical artwork in the footprint's mounting frame.
@@ -1457,6 +1530,33 @@ fn convert_technical_artwork(
     };
     let side = if (face == "B") == bottom { LocalSide::Mounting } else { LocalSide::Opposite };
     convert_layer_artwork(source, LayerRef::Technical { purpose, side }, origin, rotation, bottom)
+}
+
+/// Convert a filled mask, paste or adhesive polygon with more corners than one
+/// native drawing holds. Its pieces cover the source shape exactly, so an opening drawn over a
+/// pad stays open. Returns `None` for any other artwork, or when a piece can't be converted.
+fn convert_detailed_artwork(
+    source: &source::Artwork,
+    origin: pcbcraft_kicad::Point,
+    rotation: u16,
+    bottom: bool,
+) -> Option<Vec<board::user_artwork::Artwork>> {
+    let source::ArtworkShape::Polygon(points) = &source.shape else { return None };
+    if !source.filled || !(65..=MAX_DETAILED_ARTWORK_POINTS).contains(&points.len()) {
+        return None;
+    }
+    let mut points: Vec<_> = points.iter().copied().map(compound::point).collect();
+    points.dedup();
+    while points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    let pieces = compound::split_polygon(points).ok()?;
+    let convert = |points: Vec<Point>| {
+        let points = points.into_iter().map(|p| pcbcraft_kicad::Point { x_nm: p.x_nm, y_nm: p.y_nm }).collect();
+        let piece = source::Artwork { shape: source::ArtworkShape::Polygon(points), ..source.clone() };
+        convert_technical_artwork(&piece, origin, rotation, bottom)
+    };
+    pieces.into_iter().map(convert).collect()
 }
 
 /// Give legacy and current names of the same KiCad user layer one stable identity.
@@ -1793,8 +1893,20 @@ fn convert_pad(
         .and_then(source::custom::Geometry::circle_land)
         .filter(|circle| custom_circle_offset(*circle, pad.size_nm, rotation, bottom).is_ok());
     let mut polygon = pad.custom.as_ref().and_then(source::custom::Geometry::polygon_land);
-    let straight_outline = polygon.as_ref().filter(|land| !land.additional.is_empty()).map(|land| compound::straight_outline(land, pad.size_nm));
     let mut analytic = None;
+    // A simple outline with more corners than a native polygon holds, or a stroked concave one,
+    // is kept as compound copper.
+    if let Some(land) = polygon.as_ref().filter(|land| land.additional.is_empty()) {
+        let points: Vec<_> = land.points.iter().map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm }).collect();
+        if !PadShape::valid_polygon(&points, land.stroke_nm) && board::geometry::polygon::simple(&points) {
+            if pad.kind != PadKind::Surface || pad.padstack.is_some() {
+                return Err("custom polygon requires a surface anchor and one shared land".into());
+            }
+            analytic = Some(compound::native_pad(pad.custom.as_ref().ok_or("missing compound source")?)?);
+            polygon = None;
+        }
+    }
+    let straight_outline = polygon.as_ref().filter(|land| !land.additional.is_empty()).map(|land| compound::straight_outline(land, pad.size_nm));
     if straight_outline.as_ref().is_some_and(Result::is_err) {
         analytic = Some(compound::native_pad(pad.custom.as_ref().ok_or("missing compound source")?)?);
         polygon = None;
@@ -5764,6 +5876,216 @@ mod tests {
             assert_eq!(inventory.status(item, &catalog), "Project-only");
         }
         assert_eq!(crate::persistence::encode_packed(reopened.project).unwrap(), bytes);
+    }
+
+    /// Some libraries draw a pad's mask and paste openings as detailed polygons instead of
+    /// listing the layers on the pad. The openings have to reach the fabrication files.
+    #[test]
+    fn detailed_mask_and_paste_drawings_keep_the_opening() {
+        use std::fmt::Write as _;
+        let mut points = String::new();
+        for step in 0..120 {
+            let angle = std::f64::consts::TAU * f64::from(step) / 120.;
+            write!(points, "(xy {:.6} {:.6}) ", angle.cos(), angle.sin()).unwrap();
+        }
+        points.push_str("(xy 1 0)");
+        let drawing = |layer: &str| format!(r#"(fp_poly (pts {points}) (stroke (width 0.01) (type solid)) (fill yes) (layer "{layer}"))"#);
+        let source = format!(
+            r#"(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+              (footprint "Original:Openings" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+                {} {}
+                (pad "1" smd circle (at 0 0) (size 2 2) (layers "F.Cu"))))"#,
+            drawing("F.Mask"),
+            drawing("F.Paste"),
+        );
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Drawn openings").unwrap(), &source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("artwork")), "{:?}", imported.report.notes().collect::<Vec<_>>());
+        let project = imported.project;
+        let definition = project.board.definitions.values().next().unwrap();
+        let area = |purpose| {
+            let shapes = definition.layer_artwork.iter().filter_map(|item| match item {
+                board::user_artwork::Artwork::Shape { layer: board::user_artwork::LayerRef::Technical { purpose: found, .. }, shape }
+                    if *found == purpose =>
+                {
+                    Some(shape)
+                }
+                _ => None,
+            });
+            shapes
+                .map(|shape| {
+                    let Geometry::Polyline { points, closed: true } = &shape.geometry else { panic!("expected a polygon") };
+                    assert!(points.len() <= 64 && shape.stroke_nm == 10_000 && shape.fill == Fill::Solid);
+                    compound::signed_area(points).abs() as f64 / 2e12
+                })
+                .sum::<f64>()
+        };
+        let expected = 60. * (std::f64::consts::TAU / 120.).sin();
+        for purpose in [board::user_artwork::TechnicalPurpose::Mask, board::user_artwork::TechnicalPurpose::Paste] {
+            assert!((area(purpose) - expected).abs() < 1e-4, "{purpose:?}");
+        }
+        assert!(project.boards().next().unwrap().fabrication_outputs().is_ok());
+    }
+
+    /// A bridged three-pad jumper whose tie names only two pads keeps its bridge, and the tie
+    /// covers what the copper joins.
+    #[test]
+    fn bridge_past_its_declared_net_tie_widens_the_tie() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Bridged" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "JP1")
+            (net_tie_pad_groups "1, 2")
+            (fp_poly (pts (xy -0.9 -0.3) (xy 0.88 -0.3) (xy 0.88 0.3) (xy -0.9 0.3)) (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu"))
+            (pad "1" smd rect (at -1.3 0) (size 1 1.5) (layers "F.Cu" "F.Mask"))
+            (pad "2" smd rect (at 0 0) (size 1 1.5) (layers "F.Cu" "F.Mask"))
+            (pad "3" smd rect (at 1.3 0) (size 1 1.5) (layers "F.Cu" "F.Mask"))))"#;
+        let fresh = || super::super::import(MECHANICAL_SCHEMATIC, "Bridged jumper").unwrap();
+        let widened = |imported: &Imported| imported.report.notes().any(|(note, _)| note.contains("net tie widened"));
+        let imported = import(fresh(), source).unwrap();
+        assert!(widened(&imported));
+        let definition = imported.project.board.definitions.values().next().unwrap();
+        assert_eq!(definition.net_ties.len(), 1);
+        assert_eq!(definition.net_ties[0].pads, ["1", "2", "3"]);
+        assert_eq!(definition.layer_artwork.len(), 1);
+
+        // Copper within the declared tie leaves it alone.
+        let imported = import(fresh(), &source.replace("0.88", "-0.4")).unwrap();
+        assert!(!widened(&imported));
+        let definition = imported.project.board.definitions.values().next().unwrap();
+        assert_eq!(definition.net_ties[0].pads, ["1", "2"]);
+        assert_eq!(definition.layer_artwork.len(), 1);
+    }
+
+    /// KiCad names the net of every pad of an unconnected pin separately. The pads stay one
+    /// unconnected terminal, while two real nets on one number remain a refusal.
+    #[test]
+    fn repeated_pads_of_an_unconnected_pin_import() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Shield" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+            (pad "1" thru_hole circle (at -2 0) (size 1.2 1.2) (drill 0.7) (layers "*.Cu" "*.Mask") (net "unconnected-(R1-SHIELD-Pad1)"))
+            (pad "1" thru_hole circle (at 2 0) (size 1.2 1.2) (drill 0.7) (layers "*.Cu" "*.Mask") (net "unconnected-(R1-SHIELD-Pad1)_2"))
+            (pad "2" smd rect (at 0 3) (size 1 1) (layers "F.Cu" "F.Mask"))))"#;
+        let fresh = || super::super::import(MECHANICAL_SCHEMATIC, "Shield pads").unwrap();
+        let project = import(fresh(), source).unwrap().project;
+        let footprint = &project.board.footprints()[0];
+        let shield = footprint.mapping.as_ref().unwrap().get("1").unwrap();
+        assert_eq!(shield.pads().len(), 2);
+        assert!(project.netlist().unwrap().netlist.nets.iter().all(|net| net.terminals.len() < 2));
+
+        for other in ["unconnected-(R1-SHIELD-Pad2)", "unconnected-(R1-SHIELD-Pad1)_x", "GND"] {
+            let conflicting = source.replace("unconnected-(R1-SHIELD-Pad1)_2", other);
+            let error = import(fresh(), &conflicting).unwrap_err().to_string();
+            assert!(error.contains("same pad number is assigned to different nets"), "{other}: {error}");
+        }
+    }
+
+    /// A thermal-via footprint repeats its exposed pad on the other face. The copper lands on
+    /// that layer alone, on both mounting sides, and needs a hole on the same net inside it.
+    #[test]
+    fn opposite_face_land_is_carried_by_a_plated_hole_inside_it() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Thermal" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+            (pad "1" thru_hole circle (at 1 0.5) (size 0.5 0.5) (drill 0.2) (layers "*.Cu") (net "GND"))
+            (pad "1" smd rect (at 0 0) (size 4 3) (layers "B.Cu") (net "GND") (zone_connect 2))
+            (pad "1" smd rect (at 0 0) (size 3 2) (layers "F.Cu" "F.Mask") (net "GND"))
+            (pad "2" smd rect (at 0 5) (size 1 1) (layers "F.Cu" "F.Mask"))))"#;
+        let fresh = || super::super::import(MECHANICAL_SCHEMATIC, "Thermal pad").unwrap();
+        // On the back, KiCad writes the same footprint with its layers exchanged.
+        let flipped = source
+            .replace("\"F.Cu\")", "\"X.Cu\")")
+            .replace("(layers \"F.Cu\" \"F.Mask\")", "(layers \"B.Cu\" \"B.Mask\")")
+            .replace("(layers \"B.Cu\") (net", "(layers \"F.Cu\") (net")
+            .replace("\"X.Cu\")", "\"B.Cu\")");
+        for (source, bottom) in [(source.to_owned(), false), (flipped, true)] {
+            let imported = import(fresh(), &source).unwrap();
+            assert!(imported.report.notes().any(|(note, _)| note.contains("opposite-face copper of a surface pad")));
+            let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+            let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+            assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
+            let board = project.boards().next().unwrap();
+            let layers: Vec<_> = board.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+            let placed = board.footprints().next().unwrap();
+            assert_eq!(placed.pads.len(), 3);
+            let covered = |layer: usize, x_nm: i64, y_nm: i64| {
+                placed.pads.iter().any(|pad| pad.copper_land_on(layers[layer]).is_some_and(|land| land.contains_point(Point { x_nm, y_nm })))
+            };
+            let (mounting, opposite) = if bottom { (3, 0) } else { (0, 3) };
+            for (x, y) in [(11_950_000, 11_450_000), (8_050_000, 8_550_000), (11_950_000, 8_550_000), (8_050_000, 11_450_000)] {
+                assert!(covered(opposite, x, y), "bottom {bottom}: {x} {y}");
+                assert!(!covered(mounting, x, y) && !covered(1, x, y) && !covered(2, x, y));
+            }
+            assert!(!covered(opposite, 12_050_000, 10_000_000) && !covered(opposite, 10_000_000, 11_550_000));
+        }
+
+        for (from, to) in [("(at 1 0.5) (size 0.5 0.5)", "(at 1.9 0.5) (size 0.5 0.5)"), ("thru_hole circle", "smd circle")] {
+            let error = import(fresh(), &source.replace(from, to)).unwrap_err().to_string();
+            assert!(error.contains("layer other than its mounting face"), "{error}");
+        }
+    }
+
+    /// Plotted corner arcs take a custom outline past one native polygon, and a stroke on a
+    /// concave outline widens its copper all round. Both keep the source shape.
+    #[test]
+    fn detailed_and_stroked_concave_custom_pads_keep_their_copper() {
+        use std::fmt::Write as _;
+        // An L with a notch at the lower right, its outer corner plotted as a quarter circle.
+        let outline = |corner_points: usize| {
+            let mut text = "(xy -1 -1) (xy 2 -1) (xy 2 0.5) (xy 0.5 0.5) (xy 0.5 2)".to_owned();
+            let mut ring = vec![[-1.0, -1.0], [2.0, -1.0], [2.0, 0.5], [0.5, 0.5], [0.5, 2.0]];
+            for step in 0..=corner_points {
+                let angle = std::f64::consts::FRAC_PI_2 * step as f64 / corner_points as f64;
+                let point = [-0.5 - 0.5 * angle.sin(), 1.5 + 0.5 * angle.cos()].map(|value: f64| (value * 1e6).round() / 1e6);
+                write!(text, " (xy {} {})", point[0], point[1]).unwrap();
+                ring.push(point);
+            }
+            let area = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() / 2.;
+            (text, area)
+        };
+        let source = |points: &str, width: f64| {
+            format!(
+                r#"(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+              (footprint "Original:Detailed" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+                (pad "1" smd custom (at 0 0) (size 0.3 0.3) (layers "F.Cu" "F.Mask" "F.Paste")
+                  (options (clearance outline) (anchor rect))
+                  (primitives (gr_poly (pts {points}) (width {width}) (fill yes))))))"#
+            )
+        };
+        let fresh = || super::super::import(MECHANICAL_SCHEMATIC, "Detailed pad").unwrap();
+        for (corner_points, width) in [(40, 0.), (100, 0.), (200, 0.), (4, 0.1), (100, 0.1)] {
+            let (points, area) = outline(corner_points);
+            let imported = import(fresh(), &source(&points, width)).unwrap();
+            let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+            let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+            let board = project.boards().next().unwrap();
+            let land = board.footprints().next().unwrap().pads[0].default_copper_land().unwrap();
+            let contour = land.contour();
+            let shape = contour.resolved_regions().expect("compound copper");
+            let boundaries = shape.boundaries().unwrap();
+            assert!(boundaries.len() == 1 && boundaries[0].holes.is_empty(), "{corner_points} {width}");
+            if width == 0. {
+                assert!((shape.area().unwrap().value_nm2 - area.abs() * 1e12).abs() < 1e4, "{corner_points}");
+            }
+            // 0.04 mm into the notch is copper only when the 0.05 mm half-stroke reaches it.
+            assert_eq!(shape.contains([11_000_000, 10_540_000]).unwrap(), Some(width > 0.));
+            assert_eq!(shape.contains([11_000_000, 10_560_000]).unwrap(), Some(false));
+            assert_eq!(shape.contains([11_000_000, 10_460_000]).unwrap(), Some(true));
+            assert!(board.fabrication_outputs().is_ok());
+        }
+        // Repeating the first corner to close the ring changes nothing.
+        let (points, area) = outline(100);
+        let project = import(fresh(), &source(&format!("{points} (xy -1 -1)"), 0.)).unwrap().project;
+        let land = project.boards().next().unwrap().footprints().next().unwrap().pads[0].default_copper_land().unwrap();
+        let closed = land.contour().resolved_regions().expect("compound copper").area().unwrap().value_nm2;
+        assert!((closed - area.abs() * 1e12).abs() < 1e4);
+
+        let (points, _) = outline(300);
+        assert!(import(fresh(), &source(&points, 0.)).unwrap_err().to_string().contains("unsupported"));
+        let crossing = "(xy -1 -1) (xy 1 1) (xy 1 -1) (xy -1 1)";
+        assert!(import(fresh(), &source(crossing, 0.)).is_err());
     }
 
     /// Refuse unreliable terminal joins and invalid lands with a source address.
