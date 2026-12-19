@@ -222,6 +222,10 @@ pub struct Preferences {
     pub show_frame_rate: bool,
     /// Expand the frame-time graph, histogram and renderer info above the frame-rate readout.
     pub frame_rate_details: bool,
+    /// Open or focus the Manufacturing workspace with the saved ZIP once a fabrication output run
+    /// finishes saving on desktop. On by default; saved with personal preferences, never in
+    /// projects, output recipes or exported packages.
+    pub open_manufacturing_after_export: bool,
 }
 
 impl Default for Preferences {
@@ -262,6 +266,7 @@ impl Default for Preferences {
             check_updates_automatically: true,
             show_frame_rate: false,
             frame_rate_details: false,
+            open_manufacturing_after_export: true,
         }
     }
 }
@@ -1874,6 +1879,7 @@ mod tests {
             check_updates_automatically: false,
             show_frame_rate: true,
             frame_rate_details: true,
+            open_manufacturing_after_export: false,
         };
         for style in [grid::Style::Off, grid::Style::Dots, grid::Style::Lines] {
             let preferences = Preferences { board_grid_style: style, ..preferences.clone() };
@@ -2290,6 +2296,7 @@ mod tests {
             check_updates_automatically: false,
             show_frame_rate: true,
             frame_rate_details: true,
+            open_manufacturing_after_export: false,
         };
         #[cfg(not(target_arch = "wasm32"))]
         let (expected_autosave, expected_save_to_project) = {
@@ -2324,6 +2331,7 @@ mod tests {
                 keep_wires_on_delete: true,
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
+                open_manufacturing_after_export: false,
                 ..Preferences::default()
             }
         );
@@ -2335,6 +2343,7 @@ mod tests {
                 board_grid_nm: 25 * grid::NM_PER_MIL,
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
+                open_manufacturing_after_export: false,
                 ..Preferences::default()
             }
         );
@@ -2586,5 +2595,23 @@ mod tests {
         restore_page_defaults(&mut reset, APPEARANCE);
         assert!(!reset.show_frame_rate && !reset.frame_rate_details);
         assert!(!reset.auto_heal_wires);
+    }
+
+    /// Opening Manufacturing after an output run defaults on for fresh and legacy settings,
+    /// preserves a saved off choice across round trips, and is untouched by Preferences page resets.
+    #[test]
+    fn open_manufacturing_after_export_defaults_on_and_round_trips() {
+        assert!(Preferences::default().open_manufacturing_after_export);
+        assert!(Preferences::parse(r#"{"theme":"Light"}"#).open_manufacturing_after_export);
+
+        let disabled = Preferences { open_manufacturing_after_export: false, ..Preferences::default() };
+        let restored = Preferences::parse(&disabled.to_text());
+        assert!(!restored.open_manufacturing_after_export);
+
+        let mut reset = disabled;
+        for page in [APPEARANCE, NAVIGATION, VIEWS, SCHEMATIC] {
+            restore_page_defaults(&mut reset, page);
+            assert!(!reset.open_manufacturing_after_export);
+        }
     }
 }

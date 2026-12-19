@@ -534,6 +534,8 @@ impl PcbApp {
             edit.focused = false;
             self.dialog = Dialog::Text(Box::new(edit.clone()));
         }
+        self.views.active.schematic.properties.changed_inspector =
+            (edit.read().as_ref() != Ok(&current.text)).then(|| (edit.source, self.views.active.schematic.selection.clone()));
         self.views.active.schematic.properties.text_draft = Some(edit);
         Some(rect)
     }

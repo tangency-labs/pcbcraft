@@ -614,6 +614,45 @@ fn native_library_close_preserves_unsaved_authoring() -> eframe::Result {
     Ok(())
 }
 
+/// Closing the polygon commits one revision; Escape leaves revision zero. Both release review.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_polygon_pad_vertices() {
+    use crate::tests::manufacturing::{assert_canvas_review, finish_canvas_export, pending_canvas_export};
+    use pcbcraft_engine::schematic::Point;
+
+    for commit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = pending_canvas_export();
+        h.set_size(egui::vec2(1600., 900.));
+        h.state_mut().new_library_item(Kind::Footprint);
+        h.run();
+        let editor = h.state().views.active.id();
+        let id = h.state().library_editors.active.unwrap();
+        h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.set_zoom(8.);
+        crate::tests::click(&mut h, "Polygon pad");
+        assert!(!h.state().has_library_gesture());
+        let area = h.get_by_label("Library canvas").rect();
+        let vertex = |h: &mut Harness<'_, PcbApp>, x_nm, y_nm| {
+            let position = h.state().library_editors.documents[&id].camera.screen(Point { x_nm, y_nm }, area);
+            crate::tests::same_frame_click(h, position);
+        };
+        vertex(&mut h, -600_000, -600_000);
+        vertex(&mut h, 600_000, -600_000);
+        vertex(&mut h, 600_000, 600_000);
+        finish_canvas_export(&mut h, dir.path());
+        assert!(matches!(&h.state().library_editors.documents[&id].tool, canvas::Tool::Polyline { points, .. } if points.len() == 3));
+        if commit {
+            vertex(&mut h, -600_000, 600_000);
+            vertex(&mut h, -600_000, -600_000);
+        } else {
+            h.key_press(egui::Key::Escape);
+        }
+        assert_canvas_review(&mut h, editor);
+        assert_eq!(h.state().library_editors.documents[&id].session.revision(), u64::from(commit));
+    }
+}
+
 /// The shared toolbar arms a real pad placement and closing the outline commits one insertion.
 #[test]
 fn footprint_editor_draws_a_numbered_polygon_pad() {

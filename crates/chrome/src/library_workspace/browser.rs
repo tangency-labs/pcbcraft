@@ -18,9 +18,13 @@ impl Browser {
     pub fn set_width(&mut self, width: f32) -> Result<(), String> {
         self.column.set_width(width)
     }
+    /// Whether the browser column sash is currently being dragged.
+    pub fn is_resizing(&self) -> bool {
+        self.column.is_resizing()
+    }
     /// Compact hosts restore a pending drag's original preference.
-    pub(super) fn cancel_resize(&mut self) {
-        self.column.cancel_resize();
+    pub fn cancel_resize(&mut self) -> bool {
+        self.column.cancel_resize()
     }
     /// The quiet shared sash sits centred in the `gap` at the Browser's right edge; a compact
     /// layout has no gap, so the sash straddles the joined column boundary.
