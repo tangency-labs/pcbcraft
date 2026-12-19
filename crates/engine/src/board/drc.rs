@@ -2085,6 +2085,7 @@ mod mask_tests;
 mod parallel_tests;
 
 mod courtyard;
+pub(super) mod curved_outline;
 mod holes;
 pub(in crate::board) use holes::drilled_holes;
 mod mask;

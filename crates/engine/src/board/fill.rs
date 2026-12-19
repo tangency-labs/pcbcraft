@@ -316,14 +316,18 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
         .collect())
 }
 
-/// Resolve the same closed components and nested cutouts used by DRC and fabrication.
-/// Missing closure or a curved boundary makes fill unavailable; neither zone outlines nor arc chords substitute.
-fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
-    let (stock, _) = view.outline_edges().closed_material()?;
-    if stock.is_empty() {
+/// Resolve the same closed components and nested cutouts used by DRC and fabrication, with the
+/// largest distance between the returned material's edges and the authored outline. Curved
+/// edges, including those of cut-outs, are flattened to chords within that distance of the true
+/// arcs (zero for a straight outline), so a clearance kept from the returned edges plus that
+/// distance also holds from the authored curves. Missing closure makes fill unavailable; zone
+/// outlines never substitute for it.
+fn board_region(view: BoardView<'_>) -> Result<(Regions, i64), String> {
+    let material = view.outline_edges().flattened_material()?;
+    if material.board.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());
     }
-    Ok(stock)
+    Ok((material.board, material.chord_error_nm))
 }
 
 /// Keep the simple-polygon fast path for zones with no internal cutouts.
@@ -782,7 +786,7 @@ pub(in crate::board) fn compute_cancellable(
         })
         .collect();
     let mut solids = Solids::new();
-    let board = board_region(view)?;
+    let (board, chord_error_nm) = board_region(view)?;
     let inset = std::sync::OnceLock::new();
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
@@ -803,7 +807,9 @@ pub(in crate::board) fn compute_cancellable(
                 }
                 let inset = inset
                     .get_or_init(|| {
-                        let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM;
+                        // Flattened curved edges can lie up to the chord error outside the true
+                        // curve, so keep that much farther away to hold the clearance from it.
+                        let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM + chord_error_nm;
                         keep_away(&board, -edge)
                     })
                     .as_ref()
@@ -1038,8 +1044,12 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         // where a request asks for more than the corresponding cuts guaranteed.
         let authored_rules = view.effective_rules().values;
         let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
+        // Measure from the same flattened board as the fill, widened by its chord error.
         let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
-            .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
+            .then(|| {
+                let (board, chord_error_nm) = board_region(view)?;
+                board.offset(-(rules.edge_clearance_nm + chord_error_nm)).map_err(|e| e.to_string())
+            })
             .transpose()?;
         // Fabrication writes pours in the placement origin's frame unless an output setup names
         // another origin; rounding to the file's 1 nm grid differs between frames only at

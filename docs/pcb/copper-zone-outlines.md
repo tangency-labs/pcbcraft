@@ -118,10 +118,15 @@ Board → Pour copper** explicitly recalculates it. Circular tracks participate
 as curved copper on their own layer. The status bar shows active
 work or a calculation failure, while zone Properties shows whether current fill
 is ready. Pending or failed fill contributes no copper; a previous revision's
-material is never displayed as current. A closed Board Outline is required. If
-any closed Board Outline contains an arc, including a curved cut-out, fill and
-DRC's zone-fill check report fill as unavailable instead of using arc chords.
-Curved artwork on other layers does not block fill.
+material is never displayed as current. A closed Board Outline is required.
+Curved closed Board Outlines, including curved cut-outs, are filled: each arc
+is replaced by chords that stay within 1 µm of the true curve, and fill keeps
+the board-edge clearance plus that 1 µm from the chords, so the clearance holds
+from the authored curve. A cut-out is a void of the board, and fill keeps the
+same clearance around it. DRC's board-edge check of zone copper measures against
+the same flattened board. A curved outline needing more than 4096 chord points
+in total makes fill unavailable with that reason rather than a coarser pour.
+Curved artwork on other layers does not affect fill.
 **Layout → Board → Remove pours** removes the actual derived copper while
 retaining zone outlines, so affected airwires
 return. It stays unfilled across edits and DRC until **Pour copper** is used again.
@@ -254,7 +259,7 @@ plane's islands and connectivity before publishing it for the new board.
 During the preview, the existing pour still describes the board before the edit.
 A non-plated hole gets clearance on every copper layer. Circular tracks
 participate in zone clearance and connectivity on their copper layer. Active
-teardrops and curved closed Board Outlines still make fill unavailable.
+teardrops still make fill unavailable.
 
 Fill uses the layer's copper envelopes to select nearby clearance shapes. It
 checks each thermal spoke against the local cutouts it can reach. After clipping

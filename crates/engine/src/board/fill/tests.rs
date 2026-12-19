@@ -55,22 +55,126 @@ fn headless_refill_and_status_are_revision_checked_derived_results() {
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), native);
 }
 
-/// A multi-vertex outline with an inward arc must not pour across the notch's chord.
+/// A multi-vertex outline with an inward arc fills, but never across the notch: no copper comes
+/// within the board-edge clearance of the exact semicircle, whose ends touch the board's sides.
 #[test]
-fn curved_outer_outline_refuses_zone_fill() {
+fn curved_outer_outline_fills_clear_of_the_notch() {
     let mut s = fixture(Connection::Solid, 0);
     let outline = view(&s).drawings().into_iter().find(|d| d.closed).unwrap();
-    let arcs = [DrawingArc { edge: 0, center: Point { x_nm: 10_000_000, y_nm: -5_000_000 }, direction: Direction::Counterclockwise }];
+    let center = Point { x_nm: 10_000_000, y_nm: -5_000_000 };
+    let arcs = [DrawingArc { edge: 0, center, direction: Direction::Counterclockwise }];
     s.apply(SET_DRAWING, &json!({"drawing":outline.id,"points":outline.points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
-    assert_curved_outline_fill_unavailable(&mut s);
+    let islands = assert_curved_outline_fills(&mut s);
+    let edge = view(&s).effective_rules().values.edge_clearance_nm;
+    // The notch is a semicircle of radius 15 mm reaching down to y = 10 mm.
+    assert_clear_of_disc(&islands, center, 15_000_000 + edge);
+    let below_notch = [10_000_000, 10_000_000 + edge + 50_000];
+    assert!(islands.iter().any(|island| island.region.contains(below_notch).unwrap() == Some(true)));
 }
 
-/// A two-vertex circular cut-out is valid drawing geometry, not a malformed polygon.
+/// A two-vertex circular cut-out is a void of the board: the pour keeps the board-edge clearance
+/// from the exact circle and still reaches just beyond it.
 #[test]
-fn circular_cutout_refuses_zone_fill() {
+fn circular_cutout_is_a_void_with_edge_clearance() {
     let mut s = fixture(Connection::Solid, 0);
     add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
-    assert_curved_outline_fill_unavailable(&mut s);
+    let islands = assert_curved_outline_fills(&mut s);
+    let edge = view(&s).effective_rules().values.edge_clearance_nm;
+    let center = Point { x_nm: 10_000_000, y_nm: 15_000_000 };
+    assert_clear_of_disc(&islands, center, 1_000_000 + edge);
+    assert!(islands.iter().all(|island| island.region.contains([center.x_nm, center.y_nm]).unwrap() != Some(true)));
+    let beside = [center.x_nm + 1_000_000 + edge + 50_000, center.y_nm];
+    assert!(islands.iter().any(|island| island.region.contains(beside).unwrap() == Some(true)));
+    let (board, chord_error_nm) = board_region(view(&s)).unwrap();
+    assert_eq!(chord_error_nm, super::super::drc::curved_outline::OUTLINE_CHORD_ERROR_NM);
+    assert_eq!(board.contains([center.x_nm, center.y_nm]).unwrap(), Some(false));
+}
+
+/// A rounded-rectangle board fills up to its edge clearance from each exact corner arc and
+/// straight edge, and never closer.
+#[test]
+fn rounded_rectangle_board_fills_with_edge_clearance_from_the_exact_corners() {
+    let mut s = fixture(Connection::Solid, 0);
+    round_outline_corners(&mut s);
+    let islands = assert_curved_outline_fills(&mut s);
+    let edge = view(&s).effective_rules().values.edge_clearance_nm;
+    // The authored board is its corner centres grown by 3 mm, so the copper may only lie in the
+    // same centres grown by 3 mm less the edge clearance: exact arcs, not chords.
+    let centres = CORNER_CENTRES.map(|corner| [corner.x_nm, corner.y_nm]);
+    let allowed = Regions::rounded_core(&centres, (CORNER_RADIUS_NM - edge) as f64).unwrap();
+    for island in &islands {
+        assert!(clip(&island.region, &allowed, Operation::Difference).unwrap().is_empty());
+    }
+    // Copper reaches 50 µm past the clearance on each corner's diagonal and beside a straight edge.
+    let reach = (CORNER_RADIUS_NM - edge - 50_000) as f64 / std::f64::consts::SQRT_2;
+    let on_board = |at: [i64; 2]| islands.iter().any(|island| island.region.contains(at).unwrap() == Some(true));
+    for (corner, [dx, dy]) in CORNER_CENTRES.iter().zip([[1., -1.], [1., 1.], [-1., 1.], [-1., -1.]]) {
+        let at = [corner.x_nm + (dx * reach).round() as i64, corner.y_nm + (dy * reach).round() as i64];
+        assert!(on_board(at), "copper near the corner at {corner:?}");
+    }
+    assert!(on_board([-5_000_000 + edge + 50_000, 15_000_000]));
+    assert!(!on_board([-5_000_000 + edge, 15_000_000]));
+}
+
+/// Refilling a board with a curved outline and a curved cut-out gives the same copper every
+/// time, natively and through the browser worker's transport.
+#[test]
+fn curved_outline_refill_is_deterministic_natively_and_in_the_worker() {
+    let mut s = fixture(Connection::Solid, 0);
+    round_outline_corners(&mut s);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+    let first = compute(view(&s)).unwrap();
+    let second = compute(view(&s)).unwrap();
+    assert!(!island_bytes(&first).is_empty());
+    assert_eq!(island_bytes(&first), island_bytes(&second));
+    assert_eq!(first.copper, second.copper);
+    let mut job = s.prepare_zone_fill(view(&s).target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let accepted = job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap();
+    assert_eq!(island_bytes(&accepted), island_bytes(&first));
+    assert_eq!(accepted.copper, first.copper);
+}
+
+/// A pour that comes closer to a curved cut-out than a stricter board-edge rule allows is an
+/// edge-clearance finding for that zone, while the authored rule passes and fill stays available.
+#[test]
+fn fill_closer_to_a_curved_cutout_than_the_rule_is_reported_by_drc() {
+    use super::super::drc::Kind::EdgeClearance;
+
+    let mut s = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+    let zone = view(&s).zones()[0].id;
+    // Keep the zone around the cut-out only, 2 mm from it, so no outer edge is near its copper.
+    let points = [[7_000_000, 12_000_000], [13_000_000, 12_000_000], [13_000_000, 18_000_000], [7_000_000, 18_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"points":points,"expected_revision":s.revision()})).unwrap();
+    assert_curved_outline_fills(&mut s);
+    let v = view(&s);
+    let zone_edge_findings = |report: &super::super::drc::Report| {
+        report.violations.iter().filter(|finding| finding.kind == EdgeClearance && finding.items.first() == Some(&zone.to_string())).count()
+    };
+    let authored = v.check_design(v.effective_rules().values);
+    assert_eq!(zone_edge_findings(&authored), 0, "{authored:#?}");
+    let edge_clearance_nm = v.effective_rules().values.edge_clearance_nm + 100_000;
+    let stricter = v.check_design(super::super::rules::Values { edge_clearance_nm, ..v.effective_rules().values });
+    assert_eq!(stricter.counts.get(&ZoneFillUnavailable), None, "{stricter:#?}");
+    assert!(zone_edge_findings(&stricter) > 0, "{stricter:#?}");
+}
+
+/// A curved outline that needs more flattened points than the board allows leaves fill
+/// unavailable with the reason, rather than a coarser pour.
+#[test]
+fn curved_outline_past_the_point_budget_leaves_fill_unavailable() {
+    let mut s = fixture(Connection::Solid, 0);
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    // Two concentric circles around the board: an outer edge at 950 mm and a cut-out at 900 mm,
+    // so the fixture's square is board again. Together they need over 4,200 chord points.
+    for radius in [950_000_000, 900_000_000] {
+        let points = [Point { x_nm: -radius, y_nm: 0 }, Point { x_nm: radius, y_nm: 0 }];
+        let arcs = [0, 1].map(|edge| DrawingArc { edge, center: Point { x_nm: 0, y_nm: 0 }, direction: Direction::Clockwise });
+        s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    }
+    assert_fill_unavailable(&mut s, "needs more than 4096 points");
 }
 
 /// Even a closed curved drawing on a different layer is not a fill boundary.
@@ -95,16 +199,77 @@ fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
         .unwrap();
 }
 
-/// Assert that both the explicit pour and DRC surface the refusal without publishing copper.
-fn assert_curved_outline_fill_unavailable(s: &mut Session) {
+/// Assert that both the explicit pour and DRC surface a refusal containing `reason` without
+/// publishing copper.
+fn assert_fill_unavailable(s: &mut Session, reason: &str) {
     let error = s.execute(REFILL_ZONES, &json!({})).unwrap_err();
-    assert!(matches!(error, CommandError::Unavailable(ref message) if message.contains("curved Board Outline")), "{error:?}");
+    assert!(matches!(error, CommandError::Unavailable(ref message) if message.contains(reason)), "{error:?}");
     let status = s.execute(INSPECT_FILL, &json!({})).unwrap();
     assert_eq!(status["zone_fill"]["result"]["state"], "unavailable");
     let v = view(s);
     let report = v.check_design(v.effective_rules().values);
     assert_eq!(report.counts.get(&ZoneFillUnavailable), Some(&1), "{report:#?}");
-    assert!(report.violations.iter().any(|finding| finding.kind == ZoneFillUnavailable && finding.message.contains("curved Board Outline")));
+    assert!(report.violations.iter().any(|finding| finding.kind == ZoneFillUnavailable && finding.message.contains(reason)));
+}
+
+/// Pour through the shared command, then assert that the pour, its status and DRC all treat the
+/// curved Board Outline as fillable. Returns the one zone's islands, which are never empty.
+fn assert_curved_outline_fills(s: &mut Session) -> Vec<Island> {
+    let ready = s.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(ready["zone_fill"]["result"]["state"], "ready");
+    let status = s.execute(INSPECT_FILL, &json!({})).unwrap();
+    assert_eq!(status["zone_fill"]["result"]["state"], "ready");
+    let v = view(s);
+    let report = v.check_design(v.effective_rules().values);
+    assert_eq!(report.counts.get(&ZoneFillUnavailable), None, "{report:#?}");
+    let fill = v.filled_zones().unwrap().unwrap();
+    assert_eq!(fill.zones.len(), 1);
+    assert!(!fill.zones[0].islands.is_empty());
+    fill.zones[0].islands.clone()
+}
+
+/// Assert that no island has copper closer than `radius_nm` to `center`, by the exact circle.
+fn assert_clear_of_disc(islands: &[Island], center: Point, radius_nm: i64) {
+    let disc = Regions::circle([center.x_nm, center.y_nm], 2 * radius_nm).unwrap();
+    for island in islands {
+        assert!(clip(&island.region, &disc, Operation::Intersection).unwrap().is_empty(), "copper within {radius_nm} nm of {center:?}");
+    }
+}
+
+/// The radius of the corners [`round_outline_corners`] draws.
+const CORNER_RADIUS_NM: i64 = 3_000_000;
+
+/// The centres of the rounded corners, clockwise from the top right on the Y-down board.
+const CORNER_CENTRES: [Point; 4] = [
+    Point { x_nm: 22_000_000, y_nm: -2_000_000 },
+    Point { x_nm: 22_000_000, y_nm: 32_000_000 },
+    Point { x_nm: -2_000_000, y_nm: 32_000_000 },
+    Point { x_nm: -2_000_000, y_nm: -2_000_000 },
+];
+
+/// Replace the fixture's square Board Outline with the same square, its corners rounded to
+/// [`CORNER_RADIUS_NM`] about [`CORNER_CENTRES`].
+fn round_outline_corners(s: &mut Session) {
+    let outline = view(s).drawings().into_iter().find(|d| d.closed).unwrap();
+    let points = [
+        [-2_000_000, -5_000_000],
+        [22_000_000, -5_000_000],
+        [25_000_000, -2_000_000],
+        [25_000_000, 32_000_000],
+        [22_000_000, 35_000_000],
+        [-2_000_000, 35_000_000],
+        [-5_000_000, 32_000_000],
+        [-5_000_000, -2_000_000],
+    ]
+    .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let arcs: Vec<_> =
+        [1, 3, 5, 7].into_iter().zip(CORNER_CENTRES).map(|(edge, center)| DrawingArc { edge, center, direction: Direction::Clockwise }).collect();
+    s.apply(SET_DRAWING, &json!({"drawing":outline.id,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+}
+
+/// Every island's planar material in worker transport bytes, zone by zone.
+fn island_bytes(fill: &Fill) -> Vec<Vec<u8>> {
+    fill.zones.iter().flat_map(|zone| &zone.islands).map(|island| island.region.worker_bytes().unwrap()).collect()
 }
 
 /// Read-only observations capture authority even without material. A ready observation retains
@@ -705,7 +870,9 @@ fn explicit_pour_respects_board_edge_clearance_after_removal() {
     s.execute(UNFILL_ZONES, &json!({})).unwrap();
     s.execute(REFILL_ZONES, &json!({})).unwrap();
     let filled = view(&s).filled_zones().unwrap().unwrap();
-    let inset = board_region(view(&s)).unwrap().offset(-600_000).unwrap();
+    let (board, chord_error_nm) = board_region(view(&s)).unwrap();
+    assert_eq!(chord_error_nm, 0);
+    let inset = board.offset(-600_000).unwrap();
     assert!(!filled.zones[0].islands.is_empty());
     for island in &filled.zones[0].islands {
         assert!(clip(&island.region, &inset, Operation::Difference).unwrap().is_empty());
@@ -1971,7 +2138,7 @@ fn curved_board_keeps_a_zone_minimum_width_in_format_85() {
 }
 
 /// Boards combining circular copper tracks with curved drawings refill across native and
-/// worker codecs when only non-outline artwork is curved, and still refuse curved outlines.
+/// worker codecs, whether the curved drawing is artwork or a Board Outline cut-out.
 #[test]
 fn curved_drawings_and_circular_copper_refill_parity() {
     use super::super::arc::{ArcTrack, SET_ARCS};
@@ -2016,11 +2183,15 @@ fn curved_drawings_and_circular_copper_refill_parity() {
     let mut outline = fixture(Connection::Solid, 0);
     add_closed_curved_drawing(&mut outline, LayerPurpose::Outline);
     let outline_target = add_foreign_arc(&mut outline);
-    assert_curved_outline_fill_unavailable(&mut outline);
+    let native = compute(view(&outline)).unwrap();
+    assert!(!native.zones[0].islands.is_empty());
     let mut job = outline.prepare_zone_fill(outline_target, true).unwrap();
     let request = job.worker_request().unwrap();
-    let error = job.accept_worker_response(&super::worker::execute(&request)).unwrap_err();
-    assert!(error.contains("curved Board Outline"), "{error}");
+    let accepted = job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap();
+    assert_eq!(accepted.copper, native.copper);
+    assert_eq!(island_bytes(&accepted), island_bytes(&native));
+    let ready = outline.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(ready["zone_fill"]["result"]["state"], "ready");
 }
 
 /// A square of side `side` nm with its lower-left corner at (`x`, `y`).

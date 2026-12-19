@@ -375,13 +375,16 @@ pub(super) fn write_material(gerber: &mut Gerber, material: &Regions, function: 
     Ok(())
 }
 
-/// Grow the voids of the shared board material by the effective edge clearance.
+/// Grow the voids of the shared board material by the effective edge clearance. Curved cut-outs
+/// are flattened as for fill, up to its chord error from their true arcs, so they also grow by
+/// that error and still cover the clearance around the authored curve.
 fn cut_outs(view: BoardView<'_>) -> Result<Regions, String> {
-    let (_, voids) = view.outline_edges().closed_material()?;
-    if voids.is_empty() {
-        return Ok(voids);
+    let material = view.outline_edges().flattened_material()?;
+    if material.voids.is_empty() {
+        return Ok(material.voids);
     }
-    voids.offset(view.effective_rules().values.edge_clearance_nm).map_err(|error| error.to_string())
+    let grow_nm = view.effective_rules().values.edge_clearance_nm + material.chord_error_nm;
+    material.voids.offset(grow_nm).map_err(|error| error.to_string())
 }
 
 /// Round half up, so equal fractions round alike everywhere in the output frame.

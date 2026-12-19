@@ -1244,8 +1244,9 @@ With an open footprint outline segment, all open outline paths must join
 into closed loops. Gerber plots those loops, but export fails if even an
 unrelated outline path has an unmatched endpoint.
 Manufacturing ZIP review displays arcs as short strokes.
-Copper zone fill is unavailable with a curved closed **Board Outline**, including
-curved cut-outs; curved artwork on other layers does not block pouring.
+Copper zones fill boards with a curved closed **Board Outline** and curved cut-outs:
+arcs are followed within 1 µm and the board-edge clearance is kept from the true curve.
+Curved artwork on other layers does not affect pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
 and one drawn inside a cut-out is board again: closed outlines whose boundaries cross,
 touch or share an edge (such as an L-shaped board drawn as two overlapping rectangles or
@@ -1266,7 +1267,8 @@ one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent
 points along the adjoining edges. The board stores the resulting arc. Curved
-outlines currently prevent whole-board pours, but export as Gerber arcs.
+outlines fill copper zones and export as Gerber arcs, but currently prevent
+generating a whole-board zone.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units

@@ -1170,7 +1170,7 @@ pub(crate) fn arc_radius(arc: ArcEdge) -> f64 {
 /// When the endpoint rays are nearly parallel, the rounded `atan2` difference cannot tell a
 /// tiny sweep from a near-full one, so exact integer cross and dot products decide, as in
 /// `ArcGeometry`; distinct ends on one ray have no angular sweep.
-fn arc_angles(arc: ArcEdge) -> (f64, f64, f64) {
+pub(crate) fn arc_angles(arc: ArcEdge) -> (f64, f64, f64) {
     use std::f64::consts::TAU;
     let (s, e) = (relative(arc.start, arc.center), relative(arc.end, arc.center));
     let a0 = (s.1 as f64).atan2(s.0 as f64);

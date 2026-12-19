@@ -684,6 +684,28 @@ fn pours_export_around_the_board_cut_out_without_editing_the_board() {
     assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 }
 
+/// Pours on a board with a circular cut-out export, with the cut-out and its edge clearance
+/// checked against the same flattened curve the fill keeps clear of.
+#[test]
+fn pours_export_around_a_circular_board_cut_out() {
+    let mut s = notched_board();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let center = at(19_500_000, 29_500_000);
+    let points = [at(17 * MM, 29_500_000), at(22 * MM, 29_500_000)];
+    let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":center,"direction":"clockwise"}));
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    add_pours(&mut s, Connection::Solid, true);
+    let output = view(&s).fabrication().unwrap();
+    let frame = output.origin.frame();
+    let probe = frame.to_output(center);
+    for top in [true, false] {
+        let read = copper(&output.files, top);
+        let (pours, _) = read_copper(&s, &read, frame);
+        assert!(!pours.is_empty());
+        assert!(!pours.iter().any(|(contours, _)| inside(contours, [probe.x_nm as f64, probe.y_nm as f64])));
+    }
+}
+
 /// A cut-out inside two overlapping outlines remains void under the shared outline classifier.
 #[test]
 fn a_cut_out_inside_overlapping_outlines_does_not_export_with_copper() {
