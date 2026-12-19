@@ -580,6 +580,380 @@ fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
     assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
 }
 
+/// Output Setup publishes a saved, unmodified recipe as an atomic fabrication package folder on
+/// Linux: Create succeeds on a fresh destination, a second publish to the same destination shows
+/// the error and offers Replace, Replace atomically updates the package, and warning/error
+/// outcomes surface in the same status bar as ZIP exports.
+#[cfg(target_os = "linux")]
+#[test]
+fn output_setup_publishes_and_replaces_fabrication_package_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut h = board_harness();
+    let parent = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = parent.path().join("working-project");
+    let app = h.state_mut();
+    app.files.save_to(&app.session, SaveFormat::Folder, root.clone(), &egui::Context::default()).unwrap();
+    for _ in 0..200 {
+        h.run();
+        if !h.state().files.busy() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(h.state().files.archive_source(&h.state().session), Some(root.as_path()));
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let outline = h
+        .state()
+        .session
+        .project()
+        .and_then(|p| p.board_view(p.board_target()?))
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.name == "Board Outline")
+        .unwrap()
+        .id;
+    let at = |x_nm, y_nm| json!({"x_nm": x_nm, "y_nm": y_nm});
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({
+                "layer": outline,
+                "points": [at(-4_000_000, -3_000_000), at(4_000_000, -3_000_000), at(4_000_000, 3_000_000), at(-4_000_000, 3_000_000)],
+                "closed": true,
+                "expected_revision": revision,
+            }),
+        )
+        .unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at": at(2_500_000, 1_000_000), "via_diameter_nm": 700_000, "via_drill_nm": 356_000, "expected_revision": revision}),
+        )
+        .unwrap();
+    h.run();
+
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert!(h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "unsaved draft cannot publish as folder");
+    h.get_by_label("Publish as folder…").hover();
+    h.run();
+    h.run();
+    assert!(h.query_by_label("Save the recipe first.").is_some(), "unsaved draft explains why folder publish is disabled");
+
+    click(&mut h, "Save recipe");
+    assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "saved unmodified recipe enables folder publish");
+
+    // Modifying a field disables folder publish until saved again.
+    click(&mut h, "Excellon drill files");
+    assert!(h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "modified recipe disables folder publish");
+    h.get_by_label("Publish as folder…").hover();
+    h.run();
+    h.run();
+    assert!(h.query_by_label("Save the recipe first.").is_some());
+    click(&mut h, "Excellon drill files");
+    assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "reverting the edit re-enables folder publish");
+
+    let first_revision = h.state().session.revision();
+    let stem = h.state().session.project().unwrap().output_recipes()[0].content.file_stem.clone();
+    // The default stem is the project folder name. Publishing directly under its parent
+    // would target the project itself, so choose a separate sibling export directory.
+    let exports = parent.path().join("exports");
+    std::fs::create_dir(&exports).unwrap();
+    std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let destination = exports.join(&stem);
+
+    let wait_idle = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..200 {
+            h.run();
+            if !h.state().fabrication_exports.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!h.state().fabrication_exports.busy(), "export worker did not finish in time");
+    };
+
+    // A managed subtree is not an export location, even when the picker returns it directly.
+    let before = pcbcraft_storage::load(&root).unwrap();
+    let sheets = root.join("sheets");
+    assert!(sheets.is_dir());
+    h.state_mut().fabrication_exports.next_package_parent = Some(Some(sheets.clone()));
+    click(&mut h, "Publish as folder…");
+    wait_idle(&mut h);
+    assert!(h.state().message.as_deref().unwrap().contains("outside the open project"));
+    assert!(!sheets.join(&stem).exists());
+    assert_eq!(pcbcraft_storage::load(&root).unwrap(), before);
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+
+    // First publish uses PackageMode::Create into <chosen>/<file_stem>.
+    h.state_mut().fabrication_exports.next_package_parent = Some(Some(exports.clone()));
+    click(&mut h, "Publish as folder…");
+    assert!(matches!(h.state().dialog, Dialog::None), "starting folder publish closes Output Setup");
+    wait_idle(&mut h);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().file_notice.as_deref(), Some("Saved fabrication package folder"));
+    let first_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(first_manifest["revision"], json!(first_revision));
+
+    // Edit the board so the second publish has a new revision.
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at": at(-2_000_000, -1_000_000), "via_diameter_nm": 700_000, "via_drill_nm": 356_000, "expected_revision": revision}),
+        )
+        .unwrap();
+    let second_revision = h.state().session.revision();
+    assert_ne!(second_revision, first_revision);
+    h.run();
+
+    // Second publish to the same destination refuses Create, shows the error, and offers Replace.
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled());
+    h.state_mut().fabrication_exports.next_package_parent = Some(Some(exports));
+    click(&mut h, "Publish as folder…");
+    wait_idle(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)), "existing package opens the Replace prompt");
+    assert!(
+        h.state().message.as_deref().is_some_and(|error| error.contains("Atomic directory rename (Create) failed")),
+        "unexpected error: {:?}",
+        h.state().message
+    );
+    assert!(
+        h.query_all_by_label_contains("Atomic directory rename (Create) failed").any(|node| !node.accesskit_node().is_disabled()),
+        "Replace dialog shows the Create error"
+    );
+    let still_first: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(still_first["revision"], json!(first_revision), "Create refusal leaves the prior package intact");
+
+    // Clicking Replace runs PackageMode::Replace and atomically swaps in the second revision.
+    click(&mut h, "Replace");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    wait_idle(&mut h);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().file_notice.as_deref(), Some("Saved fabrication package folder"));
+    let replaced_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(replaced_manifest["revision"], json!(second_revision));
+
+    // Deliver a collision while About owns the modal, independently of worker scheduling.
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Publish as folder…");
+    let app = h.state_mut();
+    let (_, run, _) = app.fabrication_exports.captured_package.take().unwrap();
+    app.dialog = Dialog::About;
+    let collision = crate::board_outputs::Outcome::PackageExists {
+        view: app.views.active.id(),
+        opening: app.session.history_root_revision(),
+        destination: destination.clone(),
+        run: Box::new(run),
+        error: "Package already exists".into(),
+    };
+    app.fabrication_exports.complete_captured(Ok(collision)).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::About));
+    assert!(h.state().pending_package.is_some());
+    h.state_mut().dialog = Dialog::None;
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)));
+    assert!(h.state().pending_package.is_none());
+    click(&mut h, "Replace");
+    wait_idle(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().file_notice.as_deref(), Some("Saved fabrication package folder"));
+
+    // PublishedWithWarning keeps the saved notice plus the warning; Err shows the error.
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Publish as folder…");
+    assert!(h.state().fabrication_exports.busy());
+    let warning = "Fabrication package published, but syncing the destination directory failed: io".to_owned();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::SavedWithWarning(warning.clone()))).unwrap();
+    h.run();
+    assert_eq!(h.state().message, None);
+    let notice = h.state().file_notice.as_deref().expect("warning notice");
+    assert!(notice.contains("Saved fabrication package folder") && notice.contains(&warning), "{notice}");
+
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Publish as folder…");
+    h.state_mut().fabrication_exports.complete_captured(Err("Fabrication package not published: permission denied".into())).unwrap();
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some("Fabrication package not published: permission denied"));
+}
+
+/// Undoable project replacement (`project.new`) keeps `history_root_revision` and the active
+/// view ID unchanged while replacing the project ID. Deferred, newly arrived, and already-open
+/// `ReplacePackage` prompts must all be discarded without opening the modal or leaving a stale
+/// error banner over the new project.
+#[cfg(target_os = "linux")]
+#[test]
+fn project_new_discards_deferred_and_open_package_replacement_prompts() {
+    let setup_captured = || {
+        let mut h = board_harness();
+        let revision = h.state().session.revision();
+        let setup = json!({"copper_layers": 2, "resolve_existing_footprints": true, "expected_revision": revision});
+        h.state_mut().session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &setup).unwrap();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
+        let outline = h
+            .state()
+            .session
+            .project()
+            .and_then(|p| p.board_view(p.board_target()?))
+            .unwrap()
+            .layers()
+            .iter()
+            .find(|layer| layer.name == "Board Outline")
+            .unwrap()
+            .id;
+        let at = |x_nm, y_nm| json!({"x_nm": x_nm, "y_nm": y_nm});
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({
+                    "layer": outline,
+                    "points": [at(-4_000_000, -3_000_000), at(4_000_000, -3_000_000), at(4_000_000, 3_000_000), at(-4_000_000, 3_000_000)],
+                    "closed": true,
+                    "expected_revision": revision,
+                }),
+            )
+            .unwrap();
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &json!({"at": at(2_500_000, 1_000_000), "via_diameter_nm": 700_000, "via_drill_nm": 356_000, "expected_revision": revision}),
+            )
+            .unwrap();
+        h.run();
+        click_tab(&mut h, "Manufacture");
+        click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+        click(&mut h, "Save recipe");
+        click(&mut h, "Publish as folder…");
+        let app = h.state_mut();
+        let (_, run, _) = app.fabrication_exports.captured_package.take().unwrap();
+        let view = app.views.active.id();
+        let opening = app.session.history_root_revision();
+        (h, view, opening, run)
+    };
+    let destination = std::path::PathBuf::from("stale-replace-package");
+    let error = "Package already exists";
+
+    // 1. Deferred prompt while another modal is open is discarded once `project.new` runs, and
+    //    stays discarded even after closing the modal or undoing `project.new`.
+    let (mut h, view, opening, run) = setup_captured();
+    h.state_mut().dialog = Dialog::About;
+    let collision =
+        crate::board_outputs::Outcome::PackageExists { view, opening, destination: destination.clone(), run: Box::new(run), error: error.into() };
+    h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::About));
+    assert!(h.state().pending_package.is_some());
+    assert_eq!(h.state().message, None);
+    h.state_mut().run("project.new", &json!({"name": "Replacement", "create_board": true}));
+    assert_eq!(h.state().session.history_root_revision(), opening);
+    assert_eq!(h.state().views.active.id(), view);
+    h.run();
+    assert!(h.state().pending_package.is_none(), "deferred prompt must be discarded on project.new");
+    assert!(matches!(h.state().dialog, Dialog::About));
+    assert_eq!(h.state().message, None);
+    h.state_mut().dialog = Dialog::None;
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().message, None);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "undoing project.new must not revive a discarded prompt");
+    assert_eq!(h.state().message, None);
+
+    // 2. Collision arriving after `project.new` already replaced the project is discarded without
+    //    opening the modal or setting `self.message`.
+    let (mut h, view, opening, run) = setup_captured();
+    h.state_mut().run("project.new", &json!({"name": "Replacement", "create_board": true}));
+    assert_eq!(h.state().session.history_root_revision(), opening);
+    assert_eq!(h.state().views.active.id(), view);
+    let collision =
+        crate::board_outputs::Outcome::PackageExists { view, opening, destination: destination.clone(), run: Box::new(run), error: error.into() };
+    h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().pending_package.is_none());
+    assert_eq!(h.state().message, None);
+
+    // 3. An already-open `ReplacePackage` modal is dismissed and its stale error cleared when
+    //    `project.new` replaces the project directly.
+    let (mut h, view, opening, run) = setup_captured();
+    let collision = crate::board_outputs::Outcome::PackageExists { view, opening, destination, run: Box::new(run), error: error.into() };
+    h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)));
+    assert_eq!(h.state().message.as_deref(), Some(error));
+    h.state_mut().session.apply("project.new", &json!({"name": "Replacement", "create_board": true})).unwrap();
+    assert_eq!(h.state().session.history_root_revision(), opening);
+    assert_eq!(h.state().views.active.id(), view);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "open ReplacePackage dialog must dismiss on project.new");
+    assert_eq!(h.state().message, None, "dismissing stale ReplacePackage must clear its error banner");
+    assert!(!h.state().fabrication_exports.busy());
+}
+
+/// On non-Linux native targets, Output Setup keeps "Publish as folder…" visible but disabled
+/// with the platform stub's exact refusal reason as its tooltip, while Generate ZIP stays usable.
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+#[test]
+fn output_setup_disables_folder_publish_with_platform_reason_on_other_targets() {
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Save recipe");
+    assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Publish as folder…").accesskit_node().is_disabled());
+    h.get_by_label("Publish as folder…").hover();
+    h.run();
+    h.run();
+    assert!(
+        h.query_by_label(crate::board_outputs::package::UNSUPPORTED_PLATFORM_REASON).is_some(),
+        "disabled action shows the platform stub reason as its tooltip"
+    );
+}
+
 #[derive(Default)]
 struct PreferencesStorage(std::collections::BTreeMap<String, String>);
 

@@ -186,6 +186,8 @@ use pcbcraft_engine::{
 use serde_json::{Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use board_outputs::package::{PackageMode, PackagePublication, publish_package_folder};
+#[cfg(not(target_arch = "wasm32"))]
 pub use editor_windows::app_icon;
 pub use editor_windows::{APP_ID, APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
 pub use pcbcraft_chrome::i18n::LanguageChoice;
@@ -467,6 +469,8 @@ enum Dialog {
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
+    #[cfg(not(target_arch = "wasm32"))]
+    ReplacePackage(Box<output_setup::ReplacePackage>),
     /// Sheets and print colours of a schematic PDF.
     SchematicPdf(Box<schematic_pdf_export::Edit>),
     BoardProperties(Box<board_properties::Edit>),
@@ -599,6 +603,8 @@ pub struct PcbApp {
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_package: Option<Box<output_setup::ReplacePackage>>,
     /// Fabrication profiles the fabrication check window last had open, kept until the app closes.
     fabrication_profiles: Vec<Arc<pcbcraft_engine::board::fabrication_profile::FabricationProfile>>,
     /// The one profile check that may be running at a time.
@@ -3947,6 +3953,8 @@ impl PcbApp {
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::ReplacePackage(replace) => self.replace_package_dialog(ctx, replace),
             Dialog::SchematicPdf(edit) => self.schematic_pdf_dialog(ctx, edit),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
@@ -4491,6 +4499,17 @@ impl PcbApp {
                 self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
                 self.file_notice = Some(format!("Saved {}", kind.label()));
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::SavedWithWarning(warning)) }) => {
+                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+                self.file_notice = Some(format!("Saved {}. {warning}", kind.label()));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(board_outputs::Completed {
+                result: Ok(board_outputs::Outcome::PackageExists { view, opening, destination, run, error }), ..
+            }) => {
+                self.pending_package = Some(Box::new(output_setup::ReplacePackage::new(view, opening, destination, *run, error)));
+            }
             #[cfg(any(test, target_arch = "wasm32"))]
             Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {
                 self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
@@ -4505,6 +4524,7 @@ impl PcbApp {
         self.sync_arrangements(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.offer_package_replacement();
             self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);

@@ -3934,6 +3934,7 @@ dependencies = [
  "egui-winit",
  "egui_kittest",
  "faer",
+ "hex",
  "image",
  "js-sys",
  "keyring",
