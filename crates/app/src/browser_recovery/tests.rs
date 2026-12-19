@@ -75,7 +75,7 @@ fn shared(memory: &Memory) -> Shared {
 
 /// The recorder of another tab, which this test process plays.
 fn other_tab(store: Shared, tab: &str) -> Recorder {
-    Recorder { tab: tab.to_owned(), ..Recorder::new(Ok(store)) }
+    Recorder::with_lock(store, TabLock::Held(tab.to_owned()))
 }
 
 const NOBODY: &dyn Fn(&str) -> bool = &|_| false;
@@ -345,10 +345,11 @@ fn entries_in_use_are_not_offered() {
     assert_eq!(discard(&store, &id, &writing).unwrap_err(), BUSY);
     let claimed = entry_lock(&id);
     assert!(list(&store, None, &|name: &str| name == claimed, ALL).unwrap().is_empty());
-    let mut own = Recorder::new(Ok(store.clone()));
+    let mut own = other_tab(store.clone(), "0000aaaa");
     let mut mine = new_project("Mine");
     own.tick(&mut mine, true);
-    assert_eq!(list(&store, None, NOBODY, ALL).unwrap().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(), [id]);
+    let own_lock = tab_lock("0000aaaa");
+    assert_eq!(list(&store, None, &|name: &str| name == own_lock, ALL).unwrap().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(), [id]);
 }
 
 /// Listing removes entries no tab holds past the retention age, without a snapshot, or beyond
@@ -384,12 +385,12 @@ fn listing_applies_retention() {
 /// recovery is off.
 #[test]
 fn unavailable_store_says_recovery_is_off_once_there_is_work() {
-    let mut unlocked = Recorder::new(Err(NO_LOCKS));
+    let mut unlocked = Recorder::unavailable(NO_LOCKS);
     let mut session = new_project("Unlocked");
     unlocked.tick(&mut session, true);
     assert_eq!(unlocked.notice(), Some(format!("{OFF}: this browser can't coordinate recovery between tabs").as_str()));
 
-    let mut recorder = Recorder::new(Err(NO_STORAGE));
+    let mut recorder = Recorder::unavailable(NO_STORAGE);
     let mut session = Session::default();
     recorder.tick(&mut session, false);
     assert_eq!(recorder.notice(), None);
@@ -523,4 +524,128 @@ fn damaged_values_stay_with_their_entry() {
     memory.put(&key(&id, "time"), "not Base64!".into());
     let entries = list(&store, None, NOBODY, ALL).unwrap();
     assert_eq!(entries.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(), [other_id]);
+}
+
+/// A recent entry with a damaged (non-Base64) snapshot is offered so the person can remove it:
+/// Recover still refuses it and keeps the entry, while confirmed Discard claims and deletes
+/// every key of the entry. A missing snapshot key is still refused as busy.
+#[test]
+fn discard_removes_a_damaged_snapshot_while_recover_refuses_it() {
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut session = new_project("DamagedSnapshot");
+    let mut recorder = other_tab(store.clone(), "0000beef");
+    recorder.tick(&mut session, true);
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    recorder.tick(&mut session, true);
+    let id = recorder.entry.as_ref().unwrap().id.clone();
+    drop(recorder);
+
+    memory.put(&key(&id, "pc"), "not Base64!".into());
+    let entries = list(&store, None, NOBODY, ALL).unwrap();
+    assert_eq!(entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+
+    assert!(recover(&store, &id, NOBODY).is_err());
+    assert!(memory.keys().contains(&key(&id, "pc")), "failed recover leaves the entry in place");
+
+    discard(&store, &id, NOBODY).unwrap();
+    assert!(memory.keys().is_empty());
+    assert!(list(&store, None, NOBODY, ALL).unwrap().is_empty());
+    assert_eq!(discard(&store, &id, NOBODY).unwrap_err(), BUSY);
+}
+
+/// The recorder writes nothing until its exclusive writer Web Lock is confirmed. Once confirmed,
+/// it records using that confirmed token; if lock acquisition fails or disconnects, it never
+/// writes and reports recovery off once there is unsaved work.
+#[test]
+fn recorder_waits_for_confirmed_tab_lock_before_writing() {
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut recorder = Recorder::with_lock(store.clone(), TabLock::Pending(recv));
+    let mut session = new_project("PendingLock");
+    recorder.tick(&mut session, true);
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    recorder.tick(&mut session, true);
+    assert!(memory.keys().is_empty(), "nothing written while writer lock is still pending");
+    assert_eq!(recorder.stored(), None);
+    assert_eq!(recorder.notice(), None);
+
+    let confirmed = "0123456789abcdef";
+    send.send(Ok(confirmed.to_owned())).unwrap();
+    recorder.tick(&mut session, true);
+    let id = recorder.entry.as_ref().unwrap().id.clone();
+    assert_eq!(id_parts(&id).1, Some(confirmed));
+    assert_eq!(recorder.stored(), Some((session.project().unwrap().id(), session.history_root_revision())));
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":20 * GRID_NM,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    recorder.tick(&mut session, true);
+    let expected = documents(&session);
+    drop(recorder);
+    let (_, recovered) = recover(&store, &id, NOBODY).unwrap();
+    assert_eq!(encode_documents(recovered.project).unwrap(), expected);
+
+    // Refused writer lock: never writes, shows NO_LOCKS notice once there is unsaved work.
+    let memory_refused = Memory::default();
+    let (send_err, recv_err) = std::sync::mpsc::channel();
+    let mut refused = Recorder::with_lock(shared(&memory_refused), TabLock::Pending(recv_err));
+    send_err.send(Err(NO_LOCKS)).unwrap();
+    refused.tick(&mut session, true);
+    assert!(memory_refused.keys().is_empty());
+    assert_eq!(refused.stored(), None);
+    assert_eq!(refused.notice(), Some(format!("{OFF}: {NO_LOCKS}").as_str()));
+
+    // Disconnected lock channel also fails closed without writing.
+    let memory_drop = Memory::default();
+    let (send_drop, recv_drop) = std::sync::mpsc::channel();
+    let mut dropped = Recorder::with_lock(shared(&memory_drop), TabLock::Pending(recv_drop));
+    drop(send_drop);
+    dropped.tick(&mut session, true);
+    assert!(memory_drop.keys().is_empty());
+    assert_eq!(dropped.notice(), Some(format!("{OFF}: {NO_LOCKS}").as_str()));
+}
+
+fn poll_once<T>(future: impl std::future::Future<Output = T>) -> std::task::Poll<T> {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    future.as_mut().poll(&mut cx)
+}
+
+/// Acquiring a tab lock retries with a fresh token when another tab already holds the candidate
+/// lock, and stops with [`NO_LOCKS`] after [`MAX_TAB_LOCK_ATTEMPTS`] refusals.
+#[test]
+fn acquire_tab_lock_retries_colliding_tokens_and_fails_when_all_refused() {
+    let mut seen = Vec::new();
+    let tokens = ["aaaa0001", "aaaa0002", "aaaa0003"];
+    let acquired = poll_once(acquire_tab_lock(
+        |attempt| tokens[attempt].to_owned(),
+        |name| {
+            seen.push(name.clone());
+            let granted = name == tab_lock("aaaa0003");
+            async move { granted }
+        },
+    ));
+    assert_eq!(acquired, std::task::Poll::Ready(Ok("aaaa0003".to_owned())));
+    assert_eq!(seen, [tab_lock("aaaa0001"), tab_lock("aaaa0002"), tab_lock("aaaa0003")]);
+
+    let mut attempts = 0;
+    let refused = poll_once(acquire_tab_lock(
+        |attempt| format!("{attempt:016x}"),
+        |_name| {
+            attempts += 1;
+            async { false }
+        },
+    ));
+    assert_eq!(refused, std::task::Poll::Ready(Err(NO_LOCKS)));
+    assert_eq!(attempts, MAX_TAB_LOCK_ATTEMPTS);
+}
+
+/// Entry IDs parse both 8-character legacy tokens and 16-character (64-bit) tokens.
+#[test]
+fn id_parts_handles_legacy_and_64_bit_tab_tokens() {
+    let uuid = "00000000-0000-0000-0000-000000000001";
+    assert_eq!(id_parts(&format!("{uuid}-0000beef-1a")), (Some(uuid), Some("0000beef")));
+    assert_eq!(id_parts(&format!("{uuid}-0123456789abcdef-1a")), (Some(uuid), Some("0123456789abcdef")));
+    assert_eq!(id_parts(&format!("{uuid}--1a")), (Some(uuid), None));
+    assert_eq!(id_parts(&format!("{uuid}-no-stamp-hyphen")), (Some(uuid), Some("no")));
+    assert_eq!(id_parts("not-a-uuid-0000beef-1a"), (None, None));
 }

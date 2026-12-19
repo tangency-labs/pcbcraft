@@ -2796,15 +2796,18 @@ another tab has claimed in the meantime is kept. A removal that fails on
 **Discard** is reported in the dialog; whatever was not removed stays for a later
 **Discard** or for retention.
 
-**Tabs.** Each tab holds a Web Lock named for its token while it is open, and a
-tab holds one named for an entry it recovers, discards or removes for retention.
-The offer does not list, recover or remove entries another open tab holds, nor
-the tab's own. Without the Web Locks API (browsers offer it only on HTTPS or
-`localhost` pages) a tab cannot tell which entries are in use, so recovery is
-off: the tab neither records nor offers entries, and the status bar says once,
-when there is unsaved work, "Unsaved work isn’t being kept for recovery: this
-browser can't coordinate recovery between tabs". Entries are not synchronized
-between tabs, browser profiles or devices.
+**Tabs.** Before recording, a tab confirms an exclusive Web Lock named for a
+fresh random token (retrying with a new token if another tab already holds it)
+and holds that lock while it is open; if no tab lock can be acquired, recording
+turns off with the Web Locks notice below. A tab also holds a lock named for an
+entry it recovers, discards or removes for retention. The offer does not list,
+recover or remove entries another open tab holds, nor the tab's own. Without the
+Web Locks API (browsers offer it only on HTTPS or `localhost` pages) a tab
+cannot tell which entries are in use, so recovery is off: the tab neither
+records nor offers entries, and the status bar says once, when there is unsaved
+work, "Unsaved work isn’t being kept for recovery: this browser can't coordinate
+recovery between tabs". Entries are not synchronized between tabs, browser
+profiles or devices.
 
 **Storage limits.** Local storage usually holds about 5 MB of text per site,
 shared with the app's preferences, and Base64 makes entries a third larger than

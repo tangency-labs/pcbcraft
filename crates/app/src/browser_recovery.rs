@@ -21,7 +21,8 @@
 //! stops recording for this tab and leaves one notice; editing goes on. An entry the tab no
 //! longer needs but could not remove is removed again on later frames until that succeeds.
 //!
-//! Each tab holds a Web Lock named for its own token, and a tab that recovers, discards or
+//! Each tab confirms an exclusive Web Lock named for a fresh random token before it writes
+//! anything and holds that lock for as long as it is open, and a tab that recovers, discards or
 //! removes an expired entry holds a lock named for that entry, so other tabs never offer,
 //! recover or remove an entry that is still in use. A browser without the Web Locks API cannot
 //! tell which entries are in use, so recovery is off there.
@@ -30,8 +31,9 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, TryRecvError},
     },
 };
 
@@ -66,6 +68,8 @@ const RETENTION_SECONDS: u64 = 14 * 24 * 60 * 60;
 const RETENTION_ENTRIES: usize = 8;
 /// Entry ids are a project UUID, a tab token and a time stamp.
 const MAX_ID_LEN: usize = 80;
+/// How many random tokens a tab tries before concluding Web Locks cannot hold a writer lock.
+const MAX_TAB_LOCK_ATTEMPTS: usize = 8;
 
 /// A value as read from storage.
 #[derive(Debug, PartialEq, Eq)]
@@ -99,16 +103,30 @@ pub(crate) trait Store: Send + Sync + std::fmt::Debug {
 
 pub(crate) type Shared = Arc<dyn Store>;
 
-/// This tab's token: 8 random hexadecimal digits, the same for the life of the page.
-pub(crate) fn tab() -> &'static str {
-    static TAB: OnceLock<String> = OnceLock::new();
-    TAB.get_or_init(|| {
-        let mut bytes = [0; 4];
-        if pcbcraft_engine::id_entropy::fill(&mut bytes).is_err() {
-            bytes = u32::try_from(now_millis() & u64::from(u32::MAX)).unwrap_or_default().to_le_bytes();
+/// A fresh random tab token: 16 lowercase hexadecimal digits (64 bits). `attempt` distinguishes
+/// retries when OS entropy is unavailable and the clock fallback is used.
+fn random_tab_token(attempt: usize) -> String {
+    let mut bytes = [0; 8];
+    if pcbcraft_engine::id_entropy::fill(&mut bytes).is_err() {
+        bytes = now_millis().wrapping_add(u64::try_from(attempt).unwrap_or_default()).to_le_bytes();
+    }
+    format!("{:016x}", u64::from_le_bytes(bytes))
+}
+
+/// Confirm an exclusive writer lock for a fresh random tab token, retrying with a new token if
+/// another tab already holds it. Returns the confirmed token, or [`NO_LOCKS`] if no lock can be
+/// acquired in [`MAX_TAB_LOCK_ATTEMPTS`] tries.
+async fn acquire_tab_lock<F>(mut next_token: impl FnMut(usize) -> String, mut try_hold: impl FnMut(String) -> F) -> Result<String, &'static str>
+where
+    F: std::future::Future<Output = bool>,
+{
+    for attempt in 0..MAX_TAB_LOCK_ATTEMPTS {
+        let token = next_token(attempt);
+        if try_hold(tab_lock(&token)).await {
+            return Ok(token);
         }
-        format!("{:08x}", u32::from_le_bytes(bytes))
-    })
+    }
+    Err(NO_LOCKS)
 }
 
 /// The Web Lock a tab holds for as long as it is open.
@@ -163,14 +181,18 @@ fn valid_id(id: &str) -> bool {
 /// The project UUID and tab token an id starts with.
 fn id_parts(id: &str) -> (Option<&str>, Option<&str>) {
     let project = id.get(..36).filter(|prefix| uuid::Uuid::try_parse(prefix).is_ok());
-    let tab = project.and_then(|_| id.get(37..45)).filter(|_| id.as_bytes().get(36) == Some(&b'-'));
+    let tab = project
+        .and_then(|_| id.get(37..).filter(|_| id.as_bytes().get(36) == Some(&b'-')))
+        .and_then(|rest| rest.split_once('-'))
+        .map(|(tab, _)| tab)
+        .filter(|tab| !tab.is_empty());
     (project, tab)
 }
 
-/// Whether another tab holds entry `id`, as its writer or by having claimed it.
+/// Whether a tab holds entry `id`, as its writer or by having claimed it.
 fn in_use(id: &str, held: &dyn Fn(&str) -> bool) -> bool {
     let (_, writer) = id_parts(id);
-    writer == Some(tab()) || writer.is_some_and(|writer| held(&tab_lock(writer))) || held(&entry_lock(id))
+    writer.is_some_and(|writer| held(&tab_lock(writer))) || held(&entry_lock(id))
 }
 
 fn random_generation() -> String {
@@ -385,11 +407,23 @@ fn touch(store: &dyn Store, id: &str) -> Result<(), String> {
     store.set(&key(id, "time"), (now_millis() / 1000).to_string().as_bytes())
 }
 
-/// This tab's recorder. It keeps an entry only while the project has unsaved changes.
+/// State of this tab's writer Web Lock. The recorder writes nothing until the lock is confirmed.
+#[derive(Debug)]
+pub(crate) enum TabLock {
+    /// Waiting for the browser to confirm an exclusive lock for a fresh random token.
+    Pending(Receiver<Result<String, &'static str>>),
+    /// This tab holds `tab_lock(token)` for the rest of the page's life.
+    Held(String),
+    /// No writer lock is held; recording stays off and reports the reason when given.
+    Failed(Option<&'static str>),
+}
+
+/// This tab's recorder. It keeps an entry only while the project has unsaved changes and this
+/// tab's writer Web Lock is confirmed held.
 #[derive(Debug)]
 pub(crate) struct Recorder {
     store: Option<Shared>,
-    tab: String,
+    lock: TabLock,
     pending: Arc<Pending>,
     attached: bool,
     entry: Option<Live>,
@@ -397,32 +431,31 @@ pub(crate) struct Recorder {
     /// every frame, also once recording has stopped, until it succeeds.
     leftover: Vec<String>,
     notice: Option<String>,
-    /// Why there is no store, which is said once there is work to keep.
-    off: Option<&'static str>,
 }
 
 impl Default for Recorder {
     fn default() -> Self {
         Self {
             store: None,
-            tab: tab().to_owned(),
+            lock: TabLock::Failed(None),
             pending: Arc::default(),
             attached: false,
             entry: None,
             leftover: Vec::new(),
             notice: None,
-            off: None,
         }
     }
 }
 
 impl Recorder {
-    /// Record into `store`, or only report why recovery is off when there is none.
-    pub(crate) fn new(store: Result<Shared, &'static str>) -> Self {
-        match store {
-            Ok(store) => Self { store: Some(store), ..Self::default() },
-            Err(reason) => Self { off: Some(reason), ..Self::default() },
-        }
+    /// Record into `store` once `lock` confirms this tab holds its exclusive writer lock.
+    pub(crate) fn with_lock(store: Shared, lock: TabLock) -> Self {
+        Self { store: Some(store), lock, ..Self::default() }
+    }
+
+    /// Record nothing, and report `reason` once there is unsaved work.
+    pub(crate) fn unavailable(reason: &'static str) -> Self {
+        Self { lock: TabLock::Failed(Some(reason)), ..Self::default() }
     }
 
     /// The notice for the status bar once recording stopped, shown until the tab closes.
@@ -435,11 +468,26 @@ impl Recorder {
         self.entry.as_ref().map(|live| (live.project_id, live.root))
     }
 
+    /// Advance a pending writer lock once the browser settles it.
+    fn poll_lock(&mut self) {
+        let TabLock::Pending(reply) = &self.lock else { return };
+        match reply.try_recv() {
+            Ok(Ok(token)) => self.lock = TabLock::Held(token),
+            Ok(Err(reason)) => self.lock = TabLock::Failed(Some(reason)),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.lock = TabLock::Failed(Some(NO_LOCKS)),
+        }
+    }
+
     /// Follow the session once per frame. `dirty` says whether the project differs from its last
     /// real save; a download does not change it.
     pub(crate) fn tick(&mut self, session: &mut Session, dirty: bool) {
-        let Some(store) = self.store.clone() else {
-            if let Some(reason) = self.off
+        self.poll_lock();
+        if let Some(store) = &self.store {
+            self.leftover.retain(|id| remove_entry(store.as_ref(), id).is_err());
+        }
+        let (Some(store), TabLock::Held(tab)) = (self.store.clone(), &self.lock) else {
+            if let TabLock::Failed(Some(reason)) = self.lock
                 && dirty
                 && self.notice.is_none()
                 && session.project().is_some()
@@ -448,7 +496,7 @@ impl Recorder {
             }
             return;
         };
-        self.leftover.retain(|id| remove_entry(store.as_ref(), id).is_err());
+        let tab = tab.clone();
         if !self.attached {
             self.attached = true;
             session.observe_edits(Some(self.pending.clone()));
@@ -466,7 +514,7 @@ impl Recorder {
         let result = match &mut self.entry {
             Some(live) if Arc::ptr_eq(&live.recorded, &project) => Ok(()),
             Some(live) => live.record(store.as_ref(), Arc::clone(&project), edit.as_ref().filter(|edit| Arc::ptr_eq(&edit.project, &project))),
-            None => Live::start(store.as_ref(), &self.tab, project, session.history_root_revision(), &mut self.leftover)
+            None => Live::start(store.as_ref(), &tab, project, session.history_root_revision(), &mut self.leftover)
                 .map(|live| self.entry = Some(live)),
         };
         if let Err(error) = result {
@@ -552,13 +600,14 @@ pub(crate) fn list(
 }
 
 /// Take entry `id` for a decision, unless another tab holds it. The caller has already taken
-/// its Web Lock, so `held` does not report it.
+/// its Web Lock, so `held` does not report it. A damaged snapshot key is still claimable so
+/// [`discard`] can remove it; [`recover`] validates and decodes the snapshot strictly.
 fn claim(store: &Shared, id: &str, held: &dyn Fn(&str) -> bool) -> Result<Claim, String> {
     let claim = Claim { store: Arc::clone(store), id: id.to_owned() };
     if !valid_id(id) {
         return Err("Invalid recovery entry ID.".into());
     }
-    if in_use(id, held) || store.get(&key(id, "pc"))?.is_none() {
+    if in_use(id, held) || matches!(store.read(&key(id, "pc"))?, Item::Missing) {
         return Err(BUSY.into());
     }
     Ok(claim)
@@ -704,11 +753,16 @@ const released = new Map();
 export function recoveryHold(name) {
     if (!navigator.locks) return Promise.resolve(false);
     return new Promise((resolve) => {
-        navigator.locks.request(name, {ifAvailable: true}, (lock) => {
-            if (!lock) { resolve(false); return null; }
-            resolve(true);
-            return new Promise((release) => released.set(name, release));
-        }).catch(() => resolve(false));
+        try {
+            navigator.locks.request(name, {ifAvailable: true}, (lock) => {
+                if (!lock) { resolve(false); return null; }
+                const held = new Promise((release) => released.set(name, release));
+                resolve(true);
+                return held;
+            }).catch(() => resolve(false));
+        } catch (_) {
+            resolve(false);
+        }
     });
 }
 
@@ -719,9 +773,13 @@ export function recoveryRelease(name) {
 
 export function recoveryHeld() {
     if (!navigator.locks || !navigator.locks.query) return Promise.reject('this browser can\\'t coordinate recovery between tabs');
-    return navigator.locks.query()
-        .then((state) => (state.held || []).map((lock) => lock.name).join('\\n'))
-        .catch((error) => { throw String((error && error.message) || error); });
+    try {
+        return navigator.locks.query()
+            .then((state) => (state.held || []).map((lock) => lock.name).join('\\n'))
+            .catch((error) => { throw String((error && error.message) || error); });
+    } catch (error) {
+        return Promise.reject(String((error && error.message) || error));
+    }
 }
 ")]
     extern "C" {
@@ -748,8 +806,10 @@ export function recoveryHeld() {
     thread_local! {
         /// Lock names any tab held at the last refresh.
         static HELD: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-        /// Lock names this tab holds.
+        /// Entry lock names this tab holds (claimed or being pruned).
         static OWN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+        /// This tab's confirmed writer lock name, set only once the browser grants it.
+        static TAB_LOCK: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Entries whose lock this tab took to remove them for retention.
         static PRUNING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     }
@@ -796,16 +856,40 @@ export function recoveryHeld() {
         Ok(Arc::new(Base64Values(LocalStorage)) as Shared)
     }
 
-    /// Hold this tab's own lock until the page goes away.
-    pub(crate) fn hold_tab() {
-        let name = super::tab_lock(super::tab());
-        OWN.with_borrow_mut(|own| own.insert(name.clone()));
-        // The promise settles once the lock is granted; nothing waits for it.
-        drop(hold_js(&name));
+    /// Acquire an exclusive Web Lock for a fresh random tab token (retrying on collision) and
+    /// hold it until the page goes away. Recording waits for the returned [`super::TabLock`] to
+    /// confirm before writing anything.
+    pub(crate) fn hold_tab(ctx: &egui::Context) -> super::TabLock {
+        let (send, recv) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = super::acquire_tab_lock(super::random_tab_token, |name| async move { hold(&name).await }).await;
+            let lock_name = result.as_ref().ok().map(|token| super::tab_lock(token));
+            if let Some(name) = &lock_name {
+                TAB_LOCK.with_borrow_mut(|slot| *slot = Some(name.clone()));
+            }
+            if send.send(result).is_err()
+                && let Some(name) = lock_name
+            {
+                TAB_LOCK.with_borrow_mut(|slot| {
+                    if slot.as_deref() == Some(name.as_str()) {
+                        *slot = None;
+                    }
+                });
+                release_js(&name);
+            }
+            wake.request_repaint();
+        });
+        super::TabLock::Pending(recv)
     }
 
-    /// Whether another tab held lock `name` at the last refresh.
+    /// Whether this tab holds `name` as its confirmed writer lock, or another tab held `name` at
+    /// the last refresh. Entry locks this tab took for Recover, Discard or retention (`OWN`) are
+    /// excluded so this tab can act on an entry it claimed.
     pub(crate) fn held(name: &str) -> bool {
+        if TAB_LOCK.with_borrow(|tab| tab.as_deref() == Some(name)) {
+            return true;
+        }
         !OWN.with_borrow(|own| own.contains(name)) && HELD.with_borrow(|held| held.contains(name))
     }
 

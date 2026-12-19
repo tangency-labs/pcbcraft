@@ -835,9 +835,9 @@ impl PcbApp {
             #[cfg(target_arch = "wasm32")]
             recovery: recovery_offer::Startup::start(browser_recovery::web::store().ok(), &cc.egui_ctx),
             #[cfg(target_arch = "wasm32")]
-            browser_recovery: {
-                browser_recovery::web::hold_tab();
-                browser_recovery::Recorder::new(browser_recovery::web::store())
+            browser_recovery: match browser_recovery::web::store() {
+                Ok(store) => browser_recovery::Recorder::with_lock(store, browser_recovery::web::hold_tab(&cc.egui_ctx)),
+                Err(reason) => browser_recovery::Recorder::unavailable(reason),
             },
             #[cfg(not(target_arch = "wasm32"))]
             assistant: assistant::Assistant::from_setting(
