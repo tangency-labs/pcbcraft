@@ -19,6 +19,22 @@ by static usage rank in three tiers:
    Should those lines not fit, or crowd top commands out of tier 1, they fold
    into one `{"more": N, "summary": "N more commands: use search"}` line.
 
+To walk the catalog, collect only entries with both `id` and `summary`.
+When more summaries remain, `structuredContent.next_cursor` is an opaque
+string. Pass it as `cursor` to `list_commands` (no filter, `detail: false`
+or omitted). The overview's text parts do not change. Each further page
+uses the same 40,000-character text budget and contains only tier-1-style
+entries, starting with the title-only previews, then the folded commands.
+The last page omits `next_cursor`. The cursor remembers `allowed_only`;
+omit it or repeat the same value. A cursor takes precedence over
+`if_none_match`. A change to the catalog revision, session scope or ordered
+list of eligible command IDs (even a change in discovery order that breaks
+a rank tie without changing the revision) returns
+`{"catalog_changed":true,"catalog_revision":"...","message":"..."}`
+instead of commands: discard the walk and restart without a cursor or
+cache validator. Malformed cursors and incompatible arguments return
+`invalid_params`.
+
 Folded lines carry no `id`. Searching with `filter` (a command's ID, or for
 example `"pcb."` for a namespace) finds every command, folded ones included,
 and `describe_commands` describes them. While the whole catalog fits, every
@@ -184,6 +200,14 @@ instead. The cross-revision check sees only recorded contracts, so a changed
 meaning still needs review, and it cannot tell whether a raise was the right
 decision; a review must still read
 every change to `command-contracts.json`.
+
+For [class-to-class clearance](../formats/net-classes.md#class-to-class-clearance),
+`net_classes.create` and `net_classes.update` accept optional `clearance_to`,
+and pair results include `class_pairs` only when an entry applies.
+`net_classes.remove` refuses to remove a class named by another class's
+`clearance_to` even with `rebind`, which rebinds net assignments and parallel run limits. Because
+the refusal applies only to these new references, the command API
+version does not change.
 
 A field added to a command's result is compatible: clients ignore result
 fields they do not know, and existing fields keep their meaning. For example,

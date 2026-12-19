@@ -35,6 +35,29 @@ uses GitHub's API to match the open PR to the source branch and exact revision.
 It reads PR metadata without checking out contributor code or using CI
 artifacts. New and reopened issues trigger triage directly.
 
+The **Clear follow-up label** workflow listens for PR CI requests through
+`workflow_run`. Requests from the same source repository and branch run
+one at a time with up to 100 jobs waiting. The job checks GitHub's PR
+association when available. For forks without an association it looks for a
+single PR from the same repository and branch open at the time of the request,
+including PRs closed since then. The PR must still be open at the same head
+commit. Ambiguous matches, stale revisions and branch histories of 100 or more
+PRs skip cleanup. A later CI request can retry a missed transition.
+
+The trusted job has only `pull-requests: write` and must never check out or run
+contributor code, consume PR artifacts or interpolate PR data into shell
+commands. CI provides the trigger only. Readiness comes from the PR timeline,
+and formal reviews remain unchanged.
+
+Before each deletion, including one retry after a transient error, it checks
+that the PR is open, out of Draft, at the same head revision and still carries
+`review: needs follow-up`. A reopen at or after the request timestamp skips
+cleanup because GitHub clears the previous closure timestamp on reopen.
+The latest relevant event among the last 100 label additions and readiness
+events must be a readiness event. A later follow-up label takes precedence.
+GitHub deletes by label name, so a manual reapplication between the last read
+and deletion can still race. If that happens, reapply the label after the run.
+
 Windows and macOS tests, browser packaging, WASI, doctests and the opt-in performance harness do
 not run on ordinary PR events, even after approval. Removing `approved-for-ci`
 returns later pushes to quick feedback. Adding it enables affected native tests;
@@ -122,6 +145,30 @@ runners are `ubuntu-latest`, `windows-latest` and `macos-latest`.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting
 `windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
 `CI_BUILD_JOBS_WINDOWS` and `CI_BUILD_JOBS_MACOS` default to two.
+
+## Scheduled fuzzing
+
+The separate `Fuzz` workflow fuzzes the Altium ASCII reader
+(`crates/altium-ascii`) for one hour each week, and for a chosen number of seconds
+when started by hand. It never runs on pull requests. The harness in
+`crates/altium-ascii/fuzz` has its own Cargo workspace and needs nightly Rust and
+`cargo-fuzz`. Main workspace commands do not build the fuzz package, and the main
+lock file is unchanged. `cargo test --workspace` now runs the reader's regression
+tests in `crates/altium-ascii/tests/fuzz_regressions.rs`.
+
+A fuzz run fails on a panic, a broken reader property, an input that takes over 10 seconds, a single
+allocation over 256 MiB or more than 2 GiB in use, and uploads the failing input.
+The seed corpus is synthetic. Failing inputs belong in
+`crates/altium-ascii/fuzz/regressions`, where the ordinary test run checks them
+with the same property, together with the seeds and their cut and changed copies.
+Locally, from `crates/altium-ascii`:
+
+```sh
+mkdir -p fuzz/corpus/ascii_reader
+cargo +nightly fuzz run ascii_reader fuzz/corpus/ascii_reader fuzz/seeds
+```
+
+New inputs go to the first, ignored, directory.
 
 ## Evidence and scope
 

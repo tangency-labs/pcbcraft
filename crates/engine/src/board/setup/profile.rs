@@ -66,6 +66,14 @@ impl SetupProfile {
                 _ => return Err("The layer_groups field requires setup profile version 5 or 6.".into()),
             }
         }
+        if raw["silkscreen"].get("text_readability").is_some() {
+            if profile.format != CURRENT_FORMAT {
+                return Err(format!("Silkscreen text_readability requires setup profile format {CURRENT_FORMAT}."));
+            }
+            if profile.silkscreen.text_readability.is_default() {
+                return Err("Setup profile text_readability must be omitted when off.".into());
+            }
+        }
         profile.validate()?;
         Ok(profile)
     }
@@ -94,6 +102,9 @@ impl SetupProfile {
         }
         if self.format != CURRENT_FORMAT && self.setup.has_solder_mask() {
             return Err(format!("Solder mask stackup entries require setup profile format {CURRENT_FORMAT}."));
+        }
+        if self.format != CURRENT_FORMAT && !self.silkscreen.text_readability.is_default() {
+            return Err(format!("Silkscreen text_readability requires setup profile format {CURRENT_FORMAT}."));
         }
         if self.format != CURRENT_FORMAT && self.format != historical_format_for(&self.setup) {
             return Err(if self.setup.requires_group_format() || self.format == GROUP_FORMAT {
@@ -203,7 +214,7 @@ mod tests {
     fn portable_profile_is_strict_and_self_contained() {
         let s = session();
         let setup = s.project().unwrap().board_setup().unwrap().with_starting_stackup(StackupPreset::Fr4OneOz).unwrap();
-        let style = Settings { text_height_nm: 1_000_001, stroke_width_nm: 150_001, pad_clearance_nm: 250_001 };
+        let style = Settings { text_height_nm: 1_000_001, stroke_width_nm: 150_001, pad_clearance_nm: 250_001, ..Settings::default() };
         let profile = SetupProfile::new("Starter board".into(), setup, style).unwrap();
         let bytes = profile.encode().unwrap();
         assert_eq!(SetupProfile::decode(&bytes).unwrap(), profile);
