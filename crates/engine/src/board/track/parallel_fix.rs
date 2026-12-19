@@ -66,12 +66,7 @@ enum Anchor {
 
 /// Resolve either `nets` (`[ClassTarget; 2]`) or `tracks` (`Vec<Uuid>`) and optional `layer` /
 /// `move_net` / `dry_run` against the captured snapshot.
-fn resolve_request(
-    project: &Project,
-    view: BoardView<'_>,
-    query: &ClearanceQuery,
-    params: &Value,
-) -> Result<ResolvedRequest, CommandError> {
+fn resolve_request(project: &Project, view: BoardView<'_>, query: &ClearanceQuery, params: &Value) -> Result<ResolvedRequest, CommandError> {
     let has_nets = params.get("nets").is_some_and(|value| !value.is_null());
     let has_tracks = params.get("tracks").is_some_and(|value| !value.is_null());
     if has_nets == has_tracks {
@@ -183,12 +178,12 @@ fn select_violated_layer(view: BoardView<'_>, analysis: &PairAnalysis, requested
         if same_layers.contains(&layer) {
             return Ok(layer);
         }
-        let has_neighboring_on_layer = violated
-            .iter()
-            .any(|eval| eval.limit.layers == ParallelLayers::Neighboring && eval.layer_ids.contains(&layer));
+        let has_neighboring_on_layer =
+            violated.iter().any(|eval| eval.limit.layers == ParallelLayers::Neighboring && eval.layer_ids.contains(&layer));
         if has_neighboring_on_layer {
             return Err(CommandError::InvalidParams(
-                "neighbouring-layer parallel-run violations are not supported for automatic spacing; move one net manually or change its layer".into(),
+                "neighbouring-layer parallel-run violations are not supported for automatic spacing; move one net manually or change its layer"
+                    .into(),
             ));
         }
         return Err(CommandError::InvalidParams(format!("these two nets have no same-layer parallel-run violation on layer {layer}")));
@@ -255,11 +250,7 @@ fn unit_dir(a: Point, b: Point) -> [f64; 2] {
 /// participating tracks form a single unlocked collinear chain of one width and layer, include
 /// that chain first; also include individual participating tracks in descending order of their
 /// facing length. Refuses if every participating track is locked.
-fn candidate_runs(
-    view: BoardView<'_>,
-    layer: Uuid,
-    stretches: &[TrackStretch],
-) -> Result<Vec<StraightRun>, CommandError> {
+fn candidate_runs(view: BoardView<'_>, layer: Uuid, stretches: &[TrackStretch]) -> Result<Vec<StraightRun>, CommandError> {
     // Map track UUID -> (geometry item index, min_from, max_to, total_stretch_len).
     let mut per_track: BTreeMap<Uuid, (usize, f64, f64, f64)> = BTreeMap::new();
     for stretch in stretches {
@@ -466,11 +457,7 @@ fn check_candidate_space(
 ) -> Result<(), CommandError> {
     let outline = view.outline_edges();
     let edge_clearance = query.authority().rules().values.edge_clearance_nm;
-    let run_contours: Vec<PadContour> = run
-        .items
-        .iter()
-        .filter_map(|&idx| query.objects().get(idx).map(|obj| obj.contour.clone()))
-        .collect();
+    let run_contours: Vec<PadContour> = run.items.iter().filter_map(|&idx| query.objects().get(idx).map(|obj| obj.contour.clone())).collect();
     for pair in points.windows(2).filter(|pair| !tune::on_line(run.start, run.end, pair)) {
         let contour = PadContour::capsule(pair[0], pair[1], run.width_nm as f64 / 2.);
         if !outline.allows_copper(&contour, edge_clearance) {
@@ -480,10 +467,7 @@ fn check_candidate_space(
             )));
         }
         if let Some(area) = query.authority().restricted_area(&contour, &[run.layer], Restriction::Tracks, &[mover_net])? {
-            return Err(CommandError::InvalidParams(format!(
-                "spacing track {} outward would enter restricted rule area {area}",
-                run.tracks[0]
-            )));
+            return Err(CommandError::InvalidParams(format!("spacing track {} outward would enter restricted rule area {area}", run.tracks[0])));
         }
         let is_jog = tune::on_line(run.start, run.end, &[pair[0]]) || tune::on_line(run.start, run.end, &[pair[1]]);
         let probe = query.probe_membership_excluding(&contour, &[run.layer], &[mover_net], |idx| run.items.contains(&idx))?;
@@ -555,11 +539,8 @@ fn verify_candidate(
     let after = drc::parallel::analyze_pair(cand_view, &cand_geom, cand_class_rules.as_ref(), &source.effective.parallel_runs, target.nets);
     let same_evals: Vec<&LimitEvaluation> =
         after.evaluations.iter().filter(|eval| eval.limit.layers == ParallelLayers::Same && eval.layer_ids[0] == target.layer).collect();
-    let max_excess = same_evals
-        .iter()
-        .filter(|eval| eval.violated)
-        .map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.))
-        .reduce(f64::max);
+    let max_excess =
+        same_evals.iter().filter(|eval| eval.violated).map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.)).reduce(f64::max);
     let after_length_nm = same_evals.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);
     let after_gap_nm = same_evals.iter().map(|eval| eval.gap_nm).reduce(f64::min);
     if let Some(excess_nm) = max_excess {
@@ -607,11 +588,8 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     let req = resolve_request(&source.snapshot, view, &query, params)?;
     let analysis = drc::parallel::analyze_pair(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, req.nets);
     let layer = select_violated_layer(view, &analysis, req.layer)?;
-    let violated_same: Vec<&LimitEvaluation> = analysis
-        .evaluations
-        .iter()
-        .filter(|eval| eval.violated && eval.limit.layers == ParallelLayers::Same && eval.layer_ids[0] == layer)
-        .collect();
+    let violated_same: Vec<&LimitEvaluation> =
+        analysis.evaluations.iter().filter(|eval| eval.violated && eval.limit.layers == ParallelLayers::Same && eval.layer_ids[0] == layer).collect();
     // Refuse if either net's participating stretch contains an arc track (v1 straight tracks only).
     if violated_same.iter().any(|eval| eval.stretches.iter().flatten().any(|s| s.arc_id.is_some())) {
         return Err(CommandError::InvalidParams(
@@ -620,11 +598,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     }
     let before_length_nm = violated_same.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);
     let before_gap_nm = violated_same.iter().map(|eval| eval.gap_nm).reduce(f64::min).unwrap_or(0.);
-    let initial_excess_nm = violated_same
-        .iter()
-        .map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.))
-        .reduce(f64::max)
-        .unwrap_or(0.);
+    let initial_excess_nm = violated_same.iter().map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.)).reduce(f64::max).unwrap_or(0.);
     let applicable_same_gaps: Vec<i64> = analysis
         .applicable_limits
         .iter()
@@ -821,9 +795,7 @@ impl Session {
         let mut job = self.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, params)?;
         while !job.step(usize::MAX) {}
         let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Parallel-run spacing returned no result.".into()))?;
-        self.commit_copper_edit_with_report(prepared)?
-            .1
-            .ok_or_else(|| CommandError::Unavailable("Parallel-run spacing returned no report.".into()))
+        self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Parallel-run spacing returned no report.".into()))
     }
 }
 

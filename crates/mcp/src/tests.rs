@@ -5331,10 +5331,7 @@ fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
     }
     let rev = setup.revision();
     setup
-        .apply(
-            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
-            &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":rev}),
-        )
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":rev}))
         .unwrap();
     let rev = setup.revision();
     setup.apply(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":rev})).unwrap();
@@ -5374,15 +5371,8 @@ fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
                 "expected_revision":rev}),
         )
         .unwrap();
-    let finding = setup
-        .check_design(&json!({}))
-        .unwrap()["violations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v["kind"] == "parallel_run")
-        .unwrap()
-        .clone();
+    let finding =
+        setup.check_design(&json!({})).unwrap()["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "parallel_run").unwrap().clone();
     let items = finding["items"].clone();
     let snapshot = setup.snapshot().unwrap();
     let mut headless = Headless::with_project(snapshot.clone());

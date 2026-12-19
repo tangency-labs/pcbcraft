@@ -374,11 +374,7 @@ pub(in crate::board) fn analyze_pair(
             unavailable_limits.push(format!("Parallel run limit {} was not checked: its net class no longer exists", index + 1));
             continue;
         }
-        limits.push((
-            index,
-            rule,
-            Limit { classes: rule.classes, layers: rule.layers, gap: rule.gap_nm as f64, length: rule.length_nm as f64 },
-        ));
+        limits.push((index, rule, Limit { classes: rule.classes, layers: rule.layers, gap: rule.gap_nm as f64, length: rule.length_nm as f64 }));
     }
     let order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();
     let mut classes = BTreeMap::<usize, BTreeSet<Uuid>>::new();
@@ -412,9 +408,7 @@ pub(in crate::board) fn analyze_pair(
     let applicable: Vec<(usize, ApplicableLimit, Limit)> = limits
         .into_iter()
         .filter(|(_, _, limit)| limit_covers(&classes, limit, nets))
-        .map(|(index, rule, limit)| {
-            (index, ApplicableLimit { index, layers: rule.layers, gap_nm: rule.gap_nm, length_nm: rule.length_nm }, limit)
-        })
+        .map(|(index, rule, limit)| (index, ApplicableLimit { index, layers: rule.layers, gap_nm: rule.gap_nm, length_nm: rule.length_nm }, limit))
         .collect();
     let applicable_limits: Vec<ApplicableLimit> = applicable.iter().map(|(_, info, _)| *info).collect();
     if is_differential_pair || applicable.is_empty() {

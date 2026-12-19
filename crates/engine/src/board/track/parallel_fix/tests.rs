@@ -111,13 +111,7 @@ fn set_rules_with_limits(s: &mut Session, clearance_nm: i64, runs: &[Value]) {
 
 fn parallel_findings(s: &Session) -> Vec<Value> {
     let report = s.check_design(&json!({})).unwrap();
-    report["violations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|v| v["kind"].as_str().unwrap().starts_with("parallel_run"))
-        .cloned()
-        .collect()
+    report["violations"].as_array().unwrap().iter().filter(|v| v["kind"].as_str().unwrap().starts_with("parallel_run")).cloned().collect()
 }
 
 /// Two straight nets running 40 mm side by side at 0.15 mm edge-to-edge gap (width 0.25 mm,
@@ -165,12 +159,7 @@ fn forty_mm_run_at_015_against_20mm_limit_is_spaced_and_passes() {
     assert_eq!(parallel_findings(&s).len(), 1, "dry run must leave the violation untouched");
 
     // Apply in one undo step.
-    let applied = s
-        .execute(
-            PROPOSE_PARALLEL_RUN_FIX,
-            &json!({"nets": nets, "dry_run": false, "expected_revision": rev_before}),
-        )
-        .unwrap();
+    let applied = s.execute(PROPOSE_PARALLEL_RUN_FIX, &json!({"nets": nets, "dry_run": false, "expected_revision": rev_before})).unwrap();
     assert_eq!(s.revision(), rev_before + 1, "apply must be exactly one history step");
     let applied_report = &applied["propose_parallel_run_fix"];
     assert_eq!(applied_report["dry_run"], false);
@@ -217,11 +206,7 @@ fn addressing_by_tracks_from_drc_finding_resolves_violation() {
 #[test]
 fn two_limits_choose_smallest_gap_band_that_passes_both() {
     let mut s = forty_mm_at_015();
-    set_rules_with_limits(
-        &mut s,
-        100_000,
-        &[limit([None, None], "same", 200, 20), limit([None, None], "same", 300, 30)],
-    );
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20), limit([None, None], "same", 300, 30)]);
     assert_eq!(parallel_findings(&s).len(), 2);
     let nets = json!([net_target(&s, 0), net_target(&s, 1)]);
     let reply = propose(&mut s, json!({"nets": nets, "dry_run": false})).unwrap();
@@ -234,11 +219,7 @@ fn two_limits_choose_smallest_gap_band_that_passes_both() {
     let mut s2 = fixture(2);
     route(&mut s2, 5, &[(8 * MM, 14_800_000), (38 * MM, 14_800_000)]);
     route(&mut s2, 25, &[(8 * MM, 15_200_000), (38 * MM, 15_200_000)]);
-    set_rules_with_limits(
-        &mut s2,
-        100_000,
-        &[limit([None, None], "same", 200, 20), limit([None, None], "same", 300, 35)],
-    );
+    set_rules_with_limits(&mut s2, 100_000, &[limit([None, None], "same", 200, 20), limit([None, None], "same", 300, 35)]);
     assert_eq!(parallel_findings(&s2).len(), 1);
     let nets2 = json!([net_target(&s2, 0), net_target(&s2, 1)]);
     let reply2 = propose(&mut s2, json!({"nets": nets2, "dry_run": false})).unwrap();
