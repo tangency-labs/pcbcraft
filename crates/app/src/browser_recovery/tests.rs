@@ -374,10 +374,9 @@ fn listing_applies_retention() {
     let headless = "00000000-0000-0000-0000-000000000002-0000dddd-1";
     store.set(&key(headless, "journal"), b"torn").unwrap();
     let entries = list(&store, None, NOBODY, ALL).unwrap();
-    assert_eq!(
-        entries.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(),
-        ids.iter().rev().take(RETENTION_ENTRIES).cloned().collect::<Vec<_>>()
-    );
+    let expected_newest_eight: Vec<String> = ids[2..10].iter().rev().cloned().collect();
+    assert_eq!(expected_newest_eight.len(), 8);
+    assert_eq!(entries.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(), expected_newest_eight);
     assert!(memory.keys().iter().all(|key| !key.contains(stale) && !key.contains(headless) && !key.contains(&ids[0]) && !key.contains(&ids[1])));
 }
 
@@ -416,7 +415,13 @@ fn retention_keeps_an_entry_claimed_after_it_was_read() {
         store.set(&key(id, "pc"), b"old").unwrap();
     }
     assert_eq!(retention_candidates(store.as_ref(), NOBODY).unwrap(), [stale, gone]);
-    // Another tab claims `stale` next, so this tab gets only the lock of `gone`.
+    // Lock refusal alone (without `held` filtering `stale` out) keeps `stale` while removing `gone`.
+    prune(store.as_ref(), NOBODY, &|id: &str| id == gone).unwrap();
+    assert!(memory.keys().iter().any(|key| key.contains(stale)));
+    assert!(memory.keys().iter().all(|key| !key.contains(gone)));
+    // Restore `gone` and check that a reported held claim also hides `stale` from `list`.
+    store.set(&key(gone, "time"), (now_millis() / 1000 - RETENTION_SECONDS - 60).to_string().as_bytes()).unwrap();
+    store.set(&key(gone, "pc"), b"old").unwrap();
     let claimed = entry_lock(stale);
     let held = |name: &str| name == claimed;
     assert!(list(&store, None, &held, &|id: &str| id == gone).unwrap().is_empty());
@@ -949,4 +954,189 @@ fn remove_entry_is_independent_of_mutable_key_walk_and_keeps_snapshot_on_failure
     *fail_on_zero.0.fail_remove.lock().unwrap() = None;
     remove_entry(&fail_on_zero, &id).unwrap();
     assert!(memory.keys().is_empty());
+}
+
+/// A stand-in store whose `keys()` enumeration omits specific keys (modeling live `localStorage`
+/// index shifts caused by another tab adding or removing unrelated keys during iteration), while
+/// exact-key `get` / `exists` still sees them.
+#[derive(Debug)]
+struct OmittedKeys {
+    memory: Memory,
+    omitted: Vec<String>,
+}
+
+impl TextStore for OmittedKeys {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.memory.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        self.memory.set(key, value)
+    }
+
+    fn remove(&self, key: &str) -> Result<(), String> {
+        self.memory.remove(key)
+    }
+
+    fn keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+        Ok(TextStore::keys(&self.memory, prefix)?.into_iter().filter(|name| !self.omitted.contains(name)).collect())
+    }
+}
+
+/// Retention uses enumeration only to discover entry IDs and reads `.pc` and `.time` by exact
+/// key: a recent entry survives even when both scans miss its `.time` or `.pc` during indexed
+/// enumeration, while genuinely missing, damaged, or expired timestamps are still removed.
+#[test]
+fn retention_reads_metadata_by_exact_key_despite_shifted_enumeration() {
+    let memory = Memory::default();
+    let plain = shared(&memory);
+
+    let mut s1 = new_project("MissedTime");
+    let mut r1 = other_tab(plain.clone(), "0000aaaa");
+    r1.tick(&mut s1, true);
+    let missed_time_id = r1.entry.as_ref().unwrap().id.clone();
+    let expected_s1 = documents(&s1);
+    drop(r1);
+
+    let mut s2 = new_project("MissedSnapshot");
+    let mut r2 = other_tab(plain.clone(), "0000bbbb");
+    r2.tick(&mut s2, true);
+    let missed_pc_id = r2.entry.as_ref().unwrap().id.clone();
+    let expected_s2 = documents(&s2);
+    drop(r2);
+
+    // Truly expired, truly missing-time, and truly missing-snapshot entries must still be pruned.
+    let expired_id = "00000000-0000-0000-0000-000000000001-0000cccc-1";
+    plain.set(&key(expired_id, "time"), (now_millis() / 1000 - RETENTION_SECONDS - 60).to_string().as_bytes()).unwrap();
+    plain.set(&key(expired_id, "pc"), b"old").unwrap();
+
+    let missing_time_id = "00000000-0000-0000-0000-000000000002-0000dddd-1";
+    plain.set(&key(missing_time_id, "pc"), b"no-time").unwrap();
+
+    let damaged_time_id = "00000000-0000-0000-0000-000000000003-0000eeee-1";
+    memory.put(&key(damaged_time_id, "time"), "not Base64!".into());
+    plain.set(&key(damaged_time_id, "pc"), b"bad-time").unwrap();
+
+    let headless_id = "00000000-0000-0000-0000-000000000004-0000ffff-1";
+    plain.set(&key(headless_id, "time"), (now_millis() / 1000).to_string().as_bytes()).unwrap();
+    plain.set(&key(headless_id, "journal"), b"no-pc").unwrap();
+
+    // Enumeration skips `<missed_time_id>.time` and `<missed_pc_id>.pc` on EVERY scan.
+    let shifted: Shared =
+        Arc::new(Base64Values(OmittedKeys { memory: memory.clone(), omitted: vec![key(&missed_time_id, "time"), key(&missed_pc_id, "pc")] }));
+
+    let mut candidates = retention_candidates(shifted.as_ref(), NOBODY).unwrap();
+    candidates.sort();
+    assert_eq!(candidates, [expired_id, missing_time_id, damaged_time_id, headless_id]);
+
+    // Listing runs prune (a second shifted scan under lock) and still keeps both recent entries.
+    let entries = list(&shifted, None, NOBODY, ALL).unwrap();
+    let listed_ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+    assert_eq!(listed_ids.len(), 2);
+    assert!(listed_ids.contains(&missed_time_id.as_str()));
+    assert!(listed_ids.contains(&missed_pc_id.as_str()));
+    assert!(entries.iter().all(|entry| entry.modified_unix_seconds.is_some()));
+
+    // Truly bad entries were removed; both recent entries still recover completely.
+    for gone in [expired_id, missing_time_id, damaged_time_id, headless_id] {
+        assert!(memory.keys().iter().all(|name| !name.contains(gone)));
+    }
+    let (_, recovered_s1) = recover(&plain, &missed_time_id, NOBODY).unwrap();
+    assert_eq!(encode_documents(recovered_s1.project).unwrap(), expected_s1);
+    let (_, recovered_s2) = recover(&plain, &missed_pc_id, NOBODY).unwrap();
+    assert_eq!(encode_documents(recovered_s2.project).unwrap(), expected_s2);
+}
+
+/// When a replacement entry is written successfully but storage refuses to remove the adopted
+/// source entry, `tick` reports the failure through its returned cleanup error and keeps the
+/// claim queued in `retiring` until a later frame removes it.
+#[test]
+fn replacement_cleanup_failure_is_reported_and_retried() {
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut first = new_project("ReplaceNotice");
+    let mut tab1 = other_tab(store.clone(), "0000beef");
+    tab1.tick(&mut first, true);
+    let source_id = tab1.entry.as_ref().unwrap().id.clone();
+    drop(tab1);
+
+    let (claim, recovered) = recover(&store, &source_id, NOBODY).unwrap();
+    let mut second = Session::default();
+    second.open_snapshot(recovered.project);
+    let mut tab2 = other_tab(store.clone(), "0000cafe");
+    tab2.adopt(second.project().unwrap().id(), second.history_root_revision(), claim);
+    // Allow writes for the replacement entry, but refuse removals for the adopted source.
+    memory.refuse_removal(true);
+    let error = tab2.tick(&mut second, true);
+    assert_eq!(error.as_deref(), Some("browser storage is unavailable"));
+    let replacement_id = tab2.entry.as_ref().unwrap().id.clone();
+    assert_ne!(replacement_id, source_id);
+    assert!(tab2.adopted.is_none());
+    assert_eq!(tab2.retiring.len(), 1);
+    assert!(tab2.has_pending_cleanup());
+    assert!(memory.keys().contains(&key(&source_id, "pc")));
+    assert!(memory.keys().contains(&key(&replacement_id, "pc")));
+
+    // Subsequent frames while removal is still refused stay silent and keep retrying.
+    assert_eq!(tab2.tick(&mut second, true), None);
+    assert!(tab2.has_pending_cleanup());
+
+    // Once storage allows removal, the retired claim clears and the replacement stays intact.
+    memory.refuse_removal(false);
+    assert_eq!(tab2.tick(&mut second, true), None);
+    assert!(!tab2.has_pending_cleanup());
+    assert!(tab2.retiring.is_empty());
+    assert!(memory.keys().iter().all(|name| !name.contains(&source_id)));
+    assert!(memory.keys().contains(&key(&replacement_id, "pc")));
+}
+
+/// A present, empty stored journal record (`""`, which Base64-decodes to zero bytes) is treated
+/// as `Stop::Unreadable` at its key index rather than a clean end of journal, while a missing
+/// key ends cleanly and any earlier stop reported by the shared reader is preserved.
+#[test]
+fn empty_journal_record_stops_as_unreadable_and_preserves_earlier_stop() {
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut session = new_project("EmptyRecord");
+    let mut recorder = other_tab(store.clone(), "0000beef");
+    recorder.tick(&mut session, true);
+    let snapshot_docs = documents(&session);
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    recorder.tick(&mut session, true);
+    let after_first_edit = documents(&session);
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":20 * GRID_NM,"expected_revision":session.revision()})).unwrap();
+    recorder.tick(&mut session, true);
+    let id = recorder.entry.as_ref().unwrap().id.clone();
+    let original_record_0 = store.get(&record_key(&id, 0)).unwrap().unwrap();
+    drop(recorder);
+
+    // Present empty value at journal.1 -> restores after_first_edit with Stop::Unreadable at index 1.
+    memory.put(&record_key(&id, 1), String::new());
+    let (claim, recovered) = recover(&store, &id, NOBODY).unwrap();
+    assert!(matches!(recovered.stop, Some(Stop::Unreadable { index: 1, .. })));
+    assert_eq!(encode_documents(recovered.project).unwrap(), after_first_edit);
+    drop(claim);
+
+    // If journal.0 is ALSO torn, the earlier stop from journal::replay (index 0) is preserved.
+    let mut torn = original_record_0.clone();
+    torn.truncate(torn.len() - 5);
+    store.set(&record_key(&id, 0), &torn).unwrap();
+    let (claim, recovered) = recover(&store, &id, NOBODY).unwrap();
+    assert!(matches!(recovered.stop, Some(Stop::Unreadable { index: 0, .. })));
+    assert_eq!(encode_documents(recovered.project).unwrap(), snapshot_docs);
+    drop(claim);
+
+    // Missing journal.1 with valid journal.0 -> clean end of journal (stop is None).
+    store.set(&record_key(&id, 0), &original_record_0).unwrap();
+    store.remove(&record_key(&id, 1)).unwrap();
+    let (claim, recovered) = recover(&store, &id, NOBODY).unwrap();
+    assert_eq!(recovered.stop, None);
+    assert_eq!(encode_documents(recovered.project).unwrap(), after_first_edit);
+    drop(claim);
+
+    // Present empty value at journal.0 -> restores snapshot with Stop::Unreadable at index 0.
+    memory.put(&record_key(&id, 0), String::new());
+    let (_, recovered) = recover(&store, &id, NOBODY).unwrap();
+    assert!(matches!(recovered.stop, Some(Stop::Unreadable { index: 0, .. })));
+    assert_eq!(encode_documents(recovered.project).unwrap(), snapshot_docs);
 }

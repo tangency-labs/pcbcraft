@@ -29,7 +29,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -90,6 +90,11 @@ pub(crate) trait Store: Send + Sync + std::fmt::Debug {
     fn remove(&self, key: &str) -> Result<(), String>;
     /// Every key that starts with [`PREFIX`].
     fn keys(&self) -> Result<Vec<String>, String>;
+
+    /// Whether `key` is present in storage (even if its value is damaged).
+    fn exists(&self, key: &str) -> Result<bool, String> {
+        Ok(!matches!(self.read(key)?, Item::Missing))
+    }
 
     /// Read `key`, with a damaged value as an error.
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
@@ -210,26 +215,33 @@ struct Stored {
     time: Option<u64>,
 }
 
-/// Every entry id in the store with what it has.
+/// Read one entry's snapshot presence and timestamp by exact key, rather than trusting
+/// indexed key enumeration (which concurrent key additions or removals in another tab can shift).
+fn read_stored(store: &dyn Store, id: &str) -> Result<Stored, String> {
+    let snapshot = store.exists(&key(id, "pc"))?;
+    // A damaged time is the entry's own problem: it reads as no time, which retention removes.
+    let time = match store.read(&key(id, "time"))? {
+        Item::Bytes(bytes) => String::from_utf8(bytes).ok().and_then(|text| text.parse().ok()),
+        Item::Missing | Item::Damaged(_) => None,
+    };
+    Ok(Stored { snapshot, time })
+}
+
+/// Every entry id discovered in the store, with its snapshot presence and timestamp read
+/// directly by exact key so an indexed `localStorage` walk shifted by another tab cannot make
+/// a present `.pc` or `.time` key look missing.
 fn scan(store: &dyn Store) -> Result<BTreeMap<String, Stored>, String> {
-    let mut entries = BTreeMap::<String, Stored>::new();
+    let mut ids = BTreeSet::new();
     for name in store.keys()? {
-        let Some((id, part)) = name.strip_prefix(PREFIX).and_then(|name| name.split_once('.')) else { continue };
-        if !valid_id(id) {
-            continue;
+        let Some((id, _)) = name.strip_prefix(PREFIX).and_then(|name| name.split_once('.')) else { continue };
+        if valid_id(id) {
+            ids.insert(id.to_owned());
         }
-        let entry = entries.entry(id.to_owned()).or_default();
-        match part {
-            "pc" => entry.snapshot = true,
-            // A damaged time is the entry's own problem: it reads as no time, which retention removes.
-            "time" => {
-                entry.time = match store.read(&name)? {
-                    Item::Bytes(bytes) => String::from_utf8(bytes).ok().and_then(|text| text.parse().ok()),
-                    Item::Missing | Item::Damaged(_) => None,
-                }
-            }
-            _ => {}
-        }
+    }
+    let mut entries = BTreeMap::new();
+    for id in ids {
+        let stored = read_stored(store, &id)?;
+        entries.insert(id, stored);
     }
     Ok(entries)
 }
@@ -241,11 +253,13 @@ fn scan(store: &dyn Store) -> Result<BTreeMap<String, Stored>, String> {
 /// relying on a single live `localStorage.key(index)` walk, which concurrent key additions or
 /// removals in another tab can shift. Any other keys under `<id>.` found by `store.keys()` are
 /// also removed first. Stopping on the first removal error keeps any surviving `journal.<n>`
-/// prefix contiguous and leaves `.pc` and `.time` in place so a failed Discard stays retryable.
+/// prefix contiguous and leaves `.pc` and `.time` in place for retry whenever failure occurs
+/// before or on `.pc` removal; a failure removing only the final `.time` key occurs after `.pc`
+/// is gone and leaves an orphaned `.time` key for retention to remove later.
 fn remove_entry(store: &dyn Store, id: &str) -> Result<(), String> {
     let start = key(id, "");
     let mut contiguous = 0;
-    while !matches!(store.read(&record_key(id, contiguous))?, Item::Missing) {
+    while store.exists(&record_key(id, contiguous))? {
         contiguous += 1;
     }
     let pc = key(id, "pc");
@@ -365,8 +379,8 @@ impl Live {
         let started = touch(store, &live.id).and_then(|()| live.rebase(store));
         if let Err(error) = started {
             // Nothing of a first snapshot that failed is worth keeping.
-            if let Err(cleanup) = remove_entry(store, &live.id) {
-                log::warn!("recovery: could not remove a failed entry: {cleanup}");
+            if remove_entry(store, &live.id).is_err() {
+                log::warn!("recovery: failed to remove initial entry; queued for retry");
                 leftover.push(live.id);
             }
             return Err(error);
@@ -464,7 +478,7 @@ fn retire_claim(claim: Claim, retiring: &mut Vec<Claim>, what: &str) -> Result<(
     match claim.remove() {
         Ok(()) => Ok(()),
         Err(error) => {
-            log::warn!("recovery: could not remove {what}, trying again: {error}");
+            log::warn!("recovery: failed to remove {what}; queued for retry");
             retiring.push(claim);
             Err(error)
         }
@@ -558,7 +572,7 @@ impl Recorder {
             match &self.store {
                 Some(store) => {
                     if let Err(error) = remove_entry(store.as_ref(), &live.id) {
-                        log::warn!("recovery: could not remove the entry of a closed project: {error}");
+                        log::warn!("recovery: failed to remove closed entry; queued for retry");
                         self.leftover.push(live.id);
                         failed.get_or_insert(error);
                     }
@@ -589,8 +603,8 @@ impl Recorder {
     }
 
     /// Follow the session once per frame. `dirty` says whether the project differs from its last
-    /// real save; a download does not change it. Returns an error message if a departing project's
-    /// recovery copy could not be removed right away (it stays queued for retry).
+    /// real save; a download does not change it. Returns an error message if a departing or
+    /// replaced project's recovery copy could not be removed right away (it stays queued for retry).
     pub(crate) fn tick(&mut self, session: &mut Session, dirty: bool) -> Option<String> {
         self.poll_lock();
         if let Some(store) = &self.store {
@@ -624,7 +638,7 @@ impl Recorder {
         if let Some(live) = self.entry.take_if(|live| target != Some((live.project_id, live.root)))
             && let Err(error) = remove_entry(store.as_ref(), &live.id)
         {
-            log::warn!("recovery: could not remove the entry of a saved or closed project: {error}");
+            log::warn!("recovery: failed to remove departed entry; queued for retry");
             self.leftover.push(live.id);
             cleanup_error.get_or_insert(error);
         }
@@ -636,13 +650,15 @@ impl Recorder {
                 None => Live::start(store.as_ref(), &tab, project, root, &mut self.leftover).map(|live| self.entry = Some(live)),
             };
             if let Err(error) = result {
-                log::warn!("recovery: {error}");
+                log::warn!("recovery: recording stopped after write or encode failure");
                 self.notice = Some(format!("{OFF}: {error}"));
             }
         }
         let replaced = self.entry.as_ref().map(|live| (live.project_id, live.root));
-        if let Some(adopted) = self.adopted.take_if(|adopted| replaced == Some((adopted.project_id, adopted.root))) {
-            let _ = retire_claim(adopted.claim, &mut self.retiring, "the recovered entry");
+        if let Some(adopted) = self.adopted.take_if(|adopted| replaced == Some((adopted.project_id, adopted.root)))
+            && let Err(error) = retire_claim(adopted.claim, &mut self.retiring, "the recovered entry")
+        {
+            cleanup_error.get_or_insert(error);
         }
         cleanup_error
     }
@@ -731,7 +747,7 @@ fn claim(store: &Shared, id: &str, held: &dyn Fn(&str) -> bool) -> Result<Claim,
     if !valid_id(id) {
         return Err("Invalid recovery entry ID.".into());
     }
-    if in_use(id, held) || matches!(store.read(&key(id, "pc"))?, Item::Missing) {
+    if in_use(id, held) || !store.exists(&key(id, "pc"))? {
         return Err(BUSY.into());
     }
     Ok(claim)
@@ -754,6 +770,10 @@ pub(crate) fn recover(store: &Shared, id: &str, held: &dyn Fn(&str) -> bool) -> 
             for index in 0.. {
                 match store.read(&record_key(id, index))? {
                     Item::Missing => break,
+                    Item::Bytes(frame) if frame.is_empty() => {
+                        damaged = Some(Stop::Unreadable { index, reason: "record is empty".to_owned() });
+                        break;
+                    }
                     Item::Bytes(frame) => bytes.extend(frame),
                     Item::Damaged(reason) => {
                         damaged = Some(Stop::Unreadable { index, reason });
@@ -761,7 +781,7 @@ pub(crate) fn recover(store: &Shared, id: &str, held: &dyn Fn(&str) -> bool) -> 
                     }
                 }
             }
-            // Replay that reads every record before a damaged one ends there.
+            // Replay that reads every record before a damaged or empty one ends there.
             journal::replay(&mut bytes.as_slice(), &header.generation, &mut documents, &mut sha256, &mut commands)?.or(damaged)
         }
     };
@@ -781,6 +801,9 @@ pub(crate) struct Base64Values<S>(pub(crate) S);
 /// String storage under [`Base64Values`].
 pub(crate) trait TextStore: Send + Sync + std::fmt::Debug {
     fn get(&self, key: &str) -> Result<Option<String>, String>;
+    fn exists(&self, key: &str) -> Result<bool, String> {
+        Ok(self.get(key)?.is_some())
+    }
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
     /// Remove `key`; a key that is already gone is removed.
     fn remove(&self, key: &str) -> Result<(), String>;
@@ -806,6 +829,10 @@ impl<S: TextStore> Store for Base64Values<S> {
 
     fn keys(&self) -> Result<Vec<String>, String> {
         self.0.keys(PREFIX)
+    }
+
+    fn exists(&self, key: &str) -> Result<bool, String> {
+        self.0.exists(key)
     }
 }
 
@@ -841,6 +868,10 @@ export function recoveryLocks() {
 
 export function recoveryGet(key) {
     return opened().getItem(key);
+}
+
+export function recoveryHas(key) {
+    return opened().getItem(key) !== null;
 }
 
 export function recoverySet(key, value) {
@@ -913,6 +944,8 @@ export function recoveryHeld() {
         fn locks_js() -> bool;
         #[wasm_bindgen(catch, js_name = recoveryGet)]
         fn get_js(key: &str) -> Result<Option<String>, JsValue>;
+        #[wasm_bindgen(catch, js_name = recoveryHas)]
+        fn has_js(key: &str) -> Result<bool, JsValue>;
         #[wasm_bindgen(catch, js_name = recoverySet)]
         fn set_js(key: &str, value: &str) -> Result<(), JsValue>;
         #[wasm_bindgen(catch, js_name = recoveryRemove)]
@@ -956,6 +989,10 @@ export function recoveryHeld() {
     impl TextStore for LocalStorage {
         fn get(&self, key: &str) -> Result<Option<String>, String> {
             get_js(key).map_err(|error| message(&error))
+        }
+
+        fn exists(&self, key: &str) -> Result<bool, String> {
+            has_js(key).map_err(|error| message(&error))
         }
 
         fn set(&self, key: &str, value: &str) -> Result<(), String> {

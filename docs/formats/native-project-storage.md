@@ -2810,13 +2810,18 @@ failure and the tab tries again on later frames, also after recording stopped,
 until the removal succeeds. Entry deletion removes the known contiguous journal
 records from highest to lowest before the header, snapshot and timestamp by
 exact key name (plus any extra keys under the entry's prefix), so concurrent
-key changes by another tab cannot hide keys belonging to the locked entry, and
-a failed removal leaves the snapshot in place for retry. When the
-offer lists entries, it first removes entries no open tab holds that last
-changed more than 14 days ago, have no snapshot or have a damaged time, then all
-but the newest 8. It takes each such entry's lock first and removes the entry
-only if, read again under that lock, it is still due for removal, so an entry
-another tab has claimed in the meantime is kept. A removal that fails on
+key changes by another tab cannot hide keys belonging to the locked entry. A
+failure before snapshot deletion (or when deleting the snapshot itself) leaves
+the snapshot in place for retry, while a failure removing only the final
+timestamp key happens after the snapshot is gone and can leave an orphaned
+timestamp for retention to remove later. When the
+offer lists entries, it discovers entry IDs from storage and reads each entry's
+snapshot presence and timestamp by exact key; it first removes entries no open
+tab holds that last changed more than 14 days ago, have no snapshot or have a
+damaged time, then all but the newest 8. It takes each such entry's lock first
+and removes the entry only if, checked again by exact key under that lock, it
+is still due for removal, so an entry another tab has claimed in the meantime
+is kept. A removal that fails on
 **Discard** is reported in the dialog; whatever was not removed stays for a later
 **Discard** or for retention.
 
