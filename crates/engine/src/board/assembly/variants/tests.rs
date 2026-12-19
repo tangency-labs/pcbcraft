@@ -736,6 +736,43 @@ mod substitution {
         (s, component)
     }
 
+    #[test]
+    fn channel_overrides_use_pinned_parts_without_changing_the_board_or_variant() {
+        let (mut s, _) = fixture();
+        for (id, x) in [("resistor-alt", 10_000_000), ("resistor-sense", 20_000_000)] {
+            let mut params = request(&s, id, None);
+            params["x_nm"] = json!(x);
+            params["y_nm"] = json!(0);
+            apply(&mut s, crate::part_instances::PLACE_PART, params);
+        }
+        let p = s.project().unwrap();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
+        let row = &records.component_instances[3];
+        let mut choices = row.overrides.clone();
+        let parts: Vec<_> = p.components().collect();
+        choices.set_part(parts[2].part.as_ref());
+        assert!(p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).unwrap_err().contains("symbol"));
+        choices.set_part(parts[1].part.as_ref());
+        choices.value = Some("not a resistance".into());
+        assert!(p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).is_err());
+        choices.value = Some("220 Ohm".into());
+        let edited = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).unwrap();
+        let restored = serde_json::from_value(serde_json::to_value(&edited).unwrap()).unwrap();
+        let inspected = p.instance_properties(&restored, row.circuit_use, row.definition).unwrap();
+        assert!(inspected.overrides.has_part());
+        assert_eq!(inspected.default.part.as_ref().unwrap().resolved.definition.id, "resistor");
+        assert_eq!(inspected.resolved.part.as_ref().unwrap().resolved.definition.id, "resistor-alt");
+        assert_eq!(inspected.resolved.value(), p.instance_netlist(&edited).unwrap().components[3].value);
+        choices.set_part(None);
+        let reset = p.with_instance_overrides(&edited, row.circuit_use, row.definition, choices).unwrap();
+        let inherited = p.instance_properties(&reset, row.circuit_use, row.definition).unwrap();
+        assert!(!inherited.overrides.has_part());
+        assert_eq!(inherited.resolved.part.as_ref().unwrap().resolved.definition.id, "resistor");
+        assert_eq!(inherited.resolved.value(), inspected.resolved.value());
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+
     /// The exact pinned request for a part of the demo library, with an optional MPN record.
     fn request(s: &Session, id: &str, manufacturer: Option<&str>) -> Value {
         let reference = Reference { library: "parts-demo".into(), id: id.into(), revision: 1 };

@@ -22,6 +22,9 @@ pub struct ComponentInstance {
     pub id: u64,
     pub reference_number: usize,
     pub reference: String,
+    /// Only explicitly chosen properties; absence follows the drawing.
+    #[serde(default, skip_serializing_if = "super::InstanceOverrides::is_empty")]
+    pub overrides: super::InstanceOverrides,
 }
 
 /// One designator change in a channel naming preview.
@@ -135,6 +138,7 @@ impl Project {
                 id: part.ordinal,
                 reference_number: part.reference_number,
                 reference: part.reference.clone(),
+                overrides: Default::default(),
             });
         }
         let mut channels = Vec::with_capacity(count - 1);
@@ -187,7 +191,8 @@ impl Project {
                 if part.reference != row.reference {
                     designators.push(DesignatorRename { id: row.id, from: row.reference.clone(), to: part.reference.clone() });
                 }
-                *row = part;
+                row.reference = part.reference;
+                row.reference_number = part.reference_number;
             }
         }
         designators.sort_by_key(|rename| rename.id);
@@ -261,7 +266,14 @@ impl Project {
                         (number, format!("{prefix}{number}"))
                     }
                 };
-                parts.push(ComponentInstance { circuit_use, definition, id: id(circuit_use, definition)?, reference_number, reference });
+                parts.push(ComponentInstance {
+                    circuit_use,
+                    definition,
+                    id: id(circuit_use, definition)?,
+                    reference_number,
+                    reference,
+                    overrides: Default::default(),
+                });
             }
         }
         Ok(parts)
@@ -433,7 +445,7 @@ impl Project {
         let originals = result.components.len();
         let nets = result.nets.len();
         let unconnected = result.unconnected.len();
-        let order: BTreeMap<_, _> = records.component_instances.iter().map(|p| (format!("component-{}", p.id), p.id)).collect();
+        let order: BTreeMap<_, _> = records.component_instances.iter().map(|p| (format!("component-{}", p.id), p)).collect();
         let mut names: BTreeSet<String> = match naming {
             Some(_) => result.nets.iter().flat_map(|net| std::iter::once(&net.name).chain(&net.names)).cloned().collect(),
             None => BTreeSet::new(),
@@ -494,11 +506,16 @@ impl Project {
         }
         // Keep the native netlist's numeric component and definition-pin order even if a
         // serialized model's uses or component rows were reordered.
-        result.components.sort_by_key(|part| order[&part.id]);
+        result.components.sort_by_key(|part| order[&part.id].id);
         let mut terminal_order = BTreeMap::new();
-        for part in &result.components {
+        for part in &mut result.components {
+            // Apply after expansion so an override on the original cannot leak into a copy.
+            let row = order[&part.id];
+            if !row.overrides.is_empty() {
+                part.value = self.resolve_instance(row)?.value;
+            }
             for (index, pin) in part.terminals.iter().enumerate() {
-                terminal_order.insert(TerminalRef { part: part.id.clone(), terminal: pin.terminal.clone() }, (order[&part.id], index));
+                terminal_order.insert(TerminalRef { part: part.id.clone(), terminal: pin.terminal.clone() }, (row.id, index));
             }
         }
         for net in &mut result.nets {

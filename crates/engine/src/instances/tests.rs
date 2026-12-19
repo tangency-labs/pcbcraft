@@ -115,6 +115,57 @@ fn channel_session(locals: &[&str]) -> Session {
     s
 }
 
+#[test]
+fn channel_overrides_follow_identity_and_reset_to_the_current_default() {
+    let mut s = channel_session(&["SIGNAL"]);
+    let p = s.project().unwrap();
+    let plain = p.repeat_sheet(p.sheet_target(), 3).unwrap();
+    let encoded = serde_json::to_value(&plain).unwrap();
+    assert!(encoded["component_instances"].as_array().unwrap().iter().all(|row| row.get("overrides").is_none()));
+    assert_eq!(serde_json::from_value::<Instances>(encoded).unwrap(), plain);
+    let [first, second, third] = &plain.component_instances[..] else { panic!() };
+    let definition = first.definition;
+    let original = p.instance_properties(&plain, first.circuit_use, definition).unwrap();
+    let mut choices = original.overrides;
+    choices.value = Some(original.default.value().to_owned());
+    let pinned = p.with_instance_overrides(&plain, first.circuit_use, definition, choices.clone()).unwrap();
+    assert_ne!(pinned, plain);
+    choices.value = Some("47k".into());
+    let edited = p.with_instance_overrides(&pinned, second.circuit_use, definition, choices.clone()).unwrap();
+    assert!(p.with_instance_overrides(&edited, Uuid::nil(), definition, choices.clone()).is_err());
+    assert!(p.with_instance_overrides(&edited, second.circuit_use, u64::MAX, choices.clone()).is_err());
+    let naming = scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "_");
+    let mut renamed = p.rename_channels(&edited, Some(naming)).unwrap().records;
+    renamed.component_instances.reverse();
+    let restored: Instances = serde_json::from_slice(&serde_json::to_vec(&renamed).unwrap()).unwrap();
+    let before = p.instance_netlist(&restored).unwrap();
+    assert_eq!(before.components[1].value, "47k");
+    assert_eq!(before.components[2].value, original.default.value());
+    apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":original.default.id(),"value":"22k"}]}));
+    let p = s.project().unwrap();
+    let after = p.instance_netlist(&restored).unwrap();
+    assert_eq!(before.nets, after.nets);
+    assert_eq!(after.components[0].value, original.default.value());
+    assert_eq!(after.components[1].value, "47k");
+    assert_eq!(after.components[2].value, "22k");
+    let inspected = p.instance_properties(&restored, second.circuit_use, definition).unwrap();
+    assert_eq!(inspected.default.value(), "22k");
+    assert_eq!(inspected.overrides, choices);
+    assert_eq!(inspected.resolved.id(), after.components[1].id);
+    assert_eq!(inspected.resolved.value(), "47k");
+    assert_eq!(p.instance_properties(&restored, third.circuit_use, definition).unwrap().overrides, InstanceOverrides::default());
+    let reset = p.with_instance_overrides(&restored, second.circuit_use, definition, InstanceOverrides::default()).unwrap();
+    assert_eq!(p.instance_netlist(&reset).unwrap().components[1].value, "22k");
+    assert_eq!(p.instance_netlist(&restored).unwrap(), after);
+    for invalid in ["", "bad\nvalue", &"x".repeat(65)] {
+        choices.value = Some(invalid.into());
+        assert!(p.with_instance_overrides(&reset, second.circuit_use, definition, choices.clone()).is_err());
+    }
+    let mut invalid = reset;
+    invalid.component_instances[0].overrides = choices;
+    assert!(p.instance_netlist(&invalid).unwrap_err().contains(&format!("component-{}", third.id)));
+}
+
 /// A scheme with the given designators, label and separator.
 fn scheme(designators: DesignatorScheme, label: ChannelLabel, separator: &str) -> ChannelNaming {
     ChannelNaming { designators, label, separator: separator.into() }
