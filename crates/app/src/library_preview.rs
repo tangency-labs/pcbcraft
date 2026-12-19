@@ -114,24 +114,35 @@ impl FootprintProjection {
 /// Designator strokes cached with the definition they were laid out for.
 type CachedReference = (Arc<FootprintDefinition>, Arc<[Vec<Point>]>);
 
+/// The most designator layouts kept at once: enough for every preview pane on screen, while
+/// browsing a large library retains no more than this many definitions.
+const CACHED_REFERENCES: usize = 4;
+
 /// The `REF` sample designator the Footprint Editor previews, in local footprint coordinates, or
 /// no strokes when the definition has no reference font. Like the editor, the layout is computed
-/// once and reused while zoom and pan only reproject it: it is cached in `ctx`'s temporary data
-/// per library item and revision, and recomputed whenever the painted definition differs from the
-/// cached one, so two conflicting copies of one revision never share strokes.
+/// once and reused while zoom and pan only reproject it. The most recently laid-out definitions,
+/// at most [`CACHED_REFERENCES`], are kept in `ctx`'s temporary data, and a cached layout is
+/// reused only for an equal definition, so two conflicting copies of one revision never share
+/// strokes. A new layout replaces any entry for the same item and revision and evicts the oldest.
 fn reference_strokes(ctx: &egui::Context, definition: &FootprintDefinition) -> Arc<[Vec<Point>]> {
     if definition.reference.is_none() {
         return Arc::from(Vec::new());
     }
-    let id = egui::Id::unique(("library_preview_reference", &definition.library, &definition.id, definition.revision));
-    if let Some((cached, strokes)) = ctx.data(|data| data.get_temp::<CachedReference>(id))
-        && *cached == *definition
-    {
-        return strokes;
+    let id = egui::Id::unique("library_preview_reference");
+    let cached = ctx.data(|data| data.get_temp::<Vec<CachedReference>>(id)).unwrap_or_default();
+    if let Some((_, strokes)) = cached.iter().find(|(cached, _)| **cached == *definition) {
+        return strokes.clone();
     }
     let style = pcbcraft_engine::board::silkscreen::Settings::default();
     let strokes: Arc<[_]> = definition.reference_preview("REF", style, pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET).0.into();
-    ctx.data_mut(|data| data.insert_temp::<CachedReference>(id, (Arc::new(definition.clone()), strokes.clone())));
+    let same_item =
+        |cached: &FootprintDefinition| cached.library == definition.library && cached.id == definition.id && cached.revision == definition.revision;
+    ctx.data_mut(|data| {
+        let cached = data.get_temp_mut_or_default::<Vec<CachedReference>>(id);
+        cached.retain(|(cached, _)| !same_item(cached));
+        cached.insert(0, (Arc::new(definition.clone()), strokes.clone()));
+        cached.truncate(CACHED_REFERENCES);
+    });
     strokes
 }
 
@@ -463,5 +474,14 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &reference_strokes(&ctx, &definition)));
         definition.pads[0].center.x_nm += 1_000_000;
         assert!(!Arc::ptr_eq(&first, &reference_strokes(&ctx, &definition)));
+
+        // Browsing many footprints retains a bounded number of layouts.
+        for revision in 2..2 + 2 * CACHED_REFERENCES as u32 {
+            definition.revision = revision;
+            reference_strokes(&ctx, &definition);
+        }
+        let retained = ctx.data(|data| data.get_temp::<Vec<CachedReference>>(egui::Id::unique("library_preview_reference"))).unwrap();
+        assert_eq!(retained.len(), CACHED_REFERENCES);
+        assert_eq!(retained[0].0.revision, 1 + 2 * CACHED_REFERENCES as u32, "the latest layout is kept");
     }
 }
