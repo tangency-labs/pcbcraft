@@ -36,7 +36,7 @@ conflicts skip the affected changes without blocking independent checked changes
 **Update PCB** stays enabled while at least one unblocked change remains checked.
 A checked removal of a locked footprint refuses the whole update and names the
 footprint; uncheck it to apply the rest. A package replacement keeps the footprint's lock.
-Missing-package errors provide **Assign footprint**. To highlight affected parts
+Missing-package errors show **Assign footprint** without a checkbox. To highlight affected parts
 without changing the plan, use **Reveal affected parts** on a selectable row or
 activate the message on other rows. **Copy report** copies the complete report,
 including collapsed groups. Closing the dialog cancels the preview without
@@ -253,8 +253,10 @@ and undoable; accepted history and its package assets remain until reconciled.
 ## Reveal parts from the review
 
 Use **Reveal affected parts** on a selectable change row, or activate the
-message on non-selectable rows, to highlight the affected symbols and existing
-footprints in open editors without selecting them for editing; clicking a
+message on non-selectable rows. The dialog shows each affected symbol’s sheet
+and coordinates, along with its PCB position or **Not placed on PCB**.
+The same action highlights the affected symbols and existing
+footprints in open editors without selecting them for editing. Clicking a
 selectable change row's text toggles its checkbox instead. Connection
 messages reveal the parts at their ends, not the net itself. A proposed
 addition has no board geometry before it is placed. Another schematic pane

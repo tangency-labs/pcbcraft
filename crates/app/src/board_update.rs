@@ -38,6 +38,7 @@ pub(super) struct Edit {
     excluded: BTreeSet<u32>,
     selection_needs_review: bool,
     report: Vec<ReportRow>,
+    revealed: Option<(usize, Vec<String>)>,
 }
 
 /// Frozen report text and the part instances it describes, independently of approval.
@@ -131,6 +132,7 @@ impl PcbApp {
             excluded: BTreeSet::new(),
             selection_needs_review: false,
             report: Vec::new(),
+            revealed: None,
         };
         if edit.phase == Phase::Review {
             edit.error = self.review_board_update(&mut edit).err();
@@ -162,6 +164,7 @@ impl PcbApp {
         edit.source = source;
         edit.excluded.clear();
         edit.selection_needs_review = false;
+        edit.revealed = None;
         edit.report = report_entries(&preview);
         edit.phase = Phase::Review;
         Ok(())
@@ -328,6 +331,7 @@ impl PcbApp {
             if (current_plan || (edit.phase == Phase::Applied && source_current))
                 && let (Some(board), Some(row)) = (edit.board, edit.report.get(index))
             {
+                edit.revealed = project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, preview.as_ref())));
                 self.views.probe_update_parts(edit.source.view(), board, &row.parts, &self.session);
                 self.repaint_editors(ctx);
             }
@@ -374,6 +378,7 @@ impl PcbApp {
                 .map_err(|error| error.to_string())
                 .map(|_| {
                     edit.plan = None;
+                    edit.revealed = None;
                     edit.phase = Phase::Applied;
                     self.views.sync(&self.session);
                     if let Some(source) = self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)) {
@@ -512,12 +517,12 @@ fn mapping_label(package: Option<&Package>) -> String {
 fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     let mut rows = Vec::new();
     let mut choices = preview.change_choices.iter();
-    let mut missing = std::collections::BTreeMap::new();
+    let mut missing = BTreeSet::new();
     for blocker in &preview.changes.blockers {
         match blocker {
             Blocker::MissingPackage { component } => {
                 let label = component_label(preview, *component);
-                missing.insert(*component, rows.len());
+                missing.insert(*component);
                 rows.push(ReportRow::new(
                     form::Kind::Error,
                     format!("{label}: no footprint assigned."),
@@ -542,9 +547,8 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
         // Choices follow engine order, including additions folded into their assignment error.
         let choice = choices.next();
         if let ComponentChange::Added { component } = change
-            && let Some(&index) = missing.get(component)
+            && missing.contains(component)
         {
-            rows[index].message.choice = choice.map(|c| form::Choice { id: c.id, blocked: c.blocked_by.is_some() });
             continue;
         }
         let (id, verb) = match change {
@@ -615,11 +619,42 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     rows
 }
 
+/// Resolve locations only on a reveal gesture. The modal covers the centered canvas,
+/// so show each affected unit and its current physical placement in the review too.
+fn affected_parts(project: &Project, board: BoardTarget, parts: &BTreeSet<u64>, preview: Option<&BoardUpdatePreview<'_>>) -> Vec<String> {
+    let Some(view) = project.board_view(board) else { return Vec::new() };
+    let sheets: std::collections::HashMap<_, _> = project.sheets().map(|sheet| (sheet.target, sheet.name)).collect();
+    let coords = |at: pcbcraft_engine::schematic::Point| format!("X {:.2}  Y {:.2} mm", at.x_nm as f64 / 1e6, at.y_nm as f64 / 1e6);
+    let mut placements = std::collections::BTreeMap::new();
+    for id in view.footprints_for_parts(parts) {
+        if let (Some(part), Some(at)) = (view.footprint_part(&id), view.footprint_anchor(&id)) {
+            placements.insert(part, format!("PCB  {}", coords(at)));
+        }
+    }
+    let location = |part: &u64| placements.get(part).map_or("Not placed on PCB", String::as_str);
+    let mut lines = Vec::new();
+    let mut missing = parts.clone();
+    for (sheet, part, unit) in view.sheet_symbols().filter(|(_, part, _)| parts.contains(part)) {
+        missing.remove(&part);
+        let name = sheets.get(&sheet).copied().unwrap_or("Schematic");
+        lines.push(format!("{}   ·   {name}  {}   ·   {}", project.reference(unit), coords(unit.position), location(&part)));
+    }
+    for part in missing {
+        let reference = preview.and_then(|p| p.component(part)).map_or_else(|| format!("component-{part}"), |p| p.reference.clone());
+        lines.push(format!("{reference}   ·   Removed from schematic   ·   {}", location(&part)));
+    }
+    lines
+}
+
 /// Keep navigation, checkbox state, explicit assignment and clipboard export separate from plan authority.
 fn draw_report(ui: &mut egui::Ui, edit: &mut Edit, action: &mut Action, trailing_actions: bool, current: bool, scope: &str) {
     let rows = &edit.report;
     let messages: Vec<_> = rows.iter().map(|row| &row.message).collect();
-    let selection = form::Selection { excluded: &mut edit.excluded, editable: current && edit.phase == Phase::Review };
+    let selection = form::Selection {
+        excluded: &mut edit.excluded,
+        editable: current && edit.phase == Phase::Review,
+        revealed: edit.revealed.as_ref().filter(|_| current).map(|(index, lines)| (*index, lines.as_slice())),
+    };
     let selected = form::report(ui, &messages, &mut edit.groups, trailing_actions, current, Some(selection), scope);
     if let Some(component) = selected.row.and_then(|index| rows.get(index)).and_then(|row| row.assignment) {
         *action = Action::Assign(component);

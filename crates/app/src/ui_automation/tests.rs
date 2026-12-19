@@ -3204,8 +3204,13 @@ fn named_update_pcb_selective_choices_toggle_and_respect_blockers() {
         .filter_map(|row| row["name"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(enabled_choices.len(), 2, "{handles}");
-    assert_eq!(blocked_choices.len(), 1, "{handles}");
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":blocked_choices[0]})).unwrap_err().contains("disabled"));
+    assert!(blocked_choices.is_empty(), "{handles}");
+    let probe = |index: usize| enabled_choices[index].replace(":choice", ":probe");
+    click_handle(&mut h, &probe(0));
+    h.get_by_label_contains("R1   ·   ");
+    click_handle(&mut h, &probe(1));
+    h.get_by_label_contains("R2   ·   ");
+    assert!(h.query_by_label_contains("R1   ·   ").is_none());
 
     click_handle(&mut h, &enabled_choices[1]);
     click_handle(&mut h, "board_update:place_new");

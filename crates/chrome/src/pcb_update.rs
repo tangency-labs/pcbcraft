@@ -189,6 +189,8 @@ pub struct Selection<'a> {
     pub excluded: &'a mut BTreeSet<u32>,
     /// Whether checkboxes can edit the current review selection.
     pub editable: bool,
+    /// Last row revealed on this plan, with one location per affected unit.
+    pub revealed: Option<(usize, &'a [String])>,
 }
 
 /// Narrative reports retain their wrapping body inside the shared list frame. The toolkit's
@@ -230,7 +232,9 @@ pub fn report(
     let gap = ui.spacing().item_spacing.y;
     let row = t.control_height.max(solidcraft_theme::Tokens::get().form_button_height);
     let trailing = if trailing_actions { (row + gap) * 2.0 } else { 0.0 };
-    let reserve = t.space_4 + gap + t.space_8 + row + gap + trailing + 1.0;
+    let revealed = selection.as_ref().and_then(|s| s.revealed);
+    let reveal_height = revealed.map_or(0.0, |(_, lines)| row * lines.len().min(3) as f32 + gap + t.space_4);
+    let reserve = reveal_height + t.space_4 + gap + t.space_8 + row + gap + trailing + 1.0;
     let height = (ui.available_height() - reserve).max(t.control_height * 3.0);
     ui.add_space(t.space_4);
     message_list(ui, "pcb_update_report", height, |ui| {
@@ -258,6 +262,14 @@ pub fn report(
         }
         ui.add_space(t.space_4);
     });
+    if let Some((index, lines)) = revealed {
+        ui.add_space(t.space_4);
+        egui::ScrollArea::vertical().id_salt((scope, "affected", index)).max_height(row * 3.0).show_rows(ui, row - gap, lines.len(), |ui, range| {
+            for line in &lines[range] {
+                ui.add_sized([ui.available_width(), row - gap], egui::Label::new(egui::RichText::new(line).strong()).truncate()).on_hover_text(line);
+            }
+        });
+    }
     ui.add_space(t.space_8);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -359,10 +371,12 @@ fn report_row(
     // Rows sit one step in from their group heading: the glyph under the heading's caption,
     // the text a further step in.
     let indent = t.form_section_icon_size + t.form_gap_y;
-    let mut glyph_left = top.x + indent;
-    let mut hit_left = top.x;
+    let glyph_left = top.x + indent;
     if let (Some(choice), Some(selection)) = (message.choice, selection) {
-        if selection.editable && message.kind != Kind::Error {
+        if selection.revealed.is_some_and(|(active, _)| active == index) {
+            ui.painter().set(background, egui::Shape::rect_filled(band, t.radius_sm, t.hover));
+        }
+        if selection.editable {
             let mut area = band;
             area.min.x += indent;
             if message.probe {
@@ -392,18 +406,7 @@ fn report_row(
             });
             return;
         }
-        if selection.editable {
-            // A missing assignment already has an error row. Keep its disabled choice
-            // alongside the corrective action without listing the same part twice.
-            let box_rect = egui::Rect::from_min_size(egui::pos2(glyph_left, top.y), vec2(t.space_14, t.control_height));
-            ui.scope_builder(UiBuilder::new().max_rect(box_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                ui.disable();
-                let response = kit::checkbox(ui, "", &mut false).accessible_name(format!("Blocked change for {}", message.text));
-                crate::automation::publish(ui, &response, format!("{scope}:row:{index}:choice"));
-            });
-            glyph_left = box_rect.right() + t.space_6;
-            hit_left = glyph_left;
-        } else if message.kind != Kind::Error && (choice.blocked || selection.excluded.contains(&choice.id)) {
+        if choice.blocked || selection.excluded.contains(&choice.id) {
             let response = ui
                 .scope_builder(UiBuilder::new().max_rect(band).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| ui.weak("Skipped"))
                 .inner;
@@ -420,7 +423,7 @@ fn report_row(
     let text_top = top.y + (t.control_height.min(height) - galley.rows.first().map_or(galley.size().y, |row| row.height())) / 2.0;
     let first_line = text_top + galley.rows.first().map_or(0.0, |row| row.height()) / 2.0;
     paint_glyph(ui, egui::pos2(glyph_left + t.form_section_icon_size / 2.0, first_line), message.kind);
-    let hit = egui::Rect::from_min_max(egui::pos2(hit_left, top.y), egui::pos2(text_right + t.space_4, rect.bottom()));
+    let hit = egui::Rect::from_min_max(rect.min, egui::pos2(text_right + t.space_4, rect.bottom()));
     let id = ui.scope_id().with(("report_row", index));
     if message.probe {
         let response = ui.add_enabled_ui(current, |ui| ui.interact(hit, id, Sense::click())).inner;

@@ -108,6 +108,7 @@ fn initial_update_apply_undo_reopen_and_noop_use_the_real_dialog() {
     let plan = h.state().session.cached_board_update().unwrap().plan_token;
     let symbol = h.state().session.project().unwrap().symbols()[0].id();
     click(&mut h, "Reveal affected parts");
+    h.get_by_label_contains("Not placed on PCB");
     assert_eq!(
         h.get_by_label("Add footprint R1: basic-components / resistor-0402 · r4.").accesskit_node().toggled(),
         Some(egui::accesskit::Toggled::True)
@@ -1069,7 +1070,7 @@ fn missing_first_footprint_keeps_the_next_choice_and_group_state() {
     assert_eq!(assignments.iter().filter(|a| a["pending_update"] == false).count(), 1);
 }
 
-/// Show a blocked addition once, with a disabled choice beside the assignment action.
+/// A missing addition has only its error and assignment action.
 #[test]
 fn selective_apply_blocked_missing_footprint_state() {
     let mut h = fixture(true);
@@ -1077,7 +1078,7 @@ fn selective_apply_blocked_missing_footprint_state() {
     open(&mut h);
     h.get_by_label("R2: no footprint assigned.");
     assert!(h.query_by_label("Add footprint R2: Unassigned.").is_none());
-    assert!(h.get_by_label("Blocked change for R2: no footprint assigned.").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Blocked change for R2: no footprint assigned.").is_none());
     h.get_by_label("1 error · 1 change selected");
     assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
 }
