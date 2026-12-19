@@ -1,7 +1,7 @@
 //! Shared pad-stack fields for reusable footprints and placed-pad overrides.
 
 use egui::{Id, Ui};
-use pcbcraft_chrome::{automation, controls, properties, units::Unit};
+use pcbcraft_chrome::{automation, controls, properties, shell, units::Unit};
 use pcbcraft_engine::{
     board::{
         definition::{CopperBinding, PadShape, RectPad},
@@ -12,6 +12,9 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use serde_json::{Value, json};
+
+/// Shown when a placed castellated pad is inspected read-only because overrides are unsupported.
+pub(super) const CASTELLATED_OVERRIDE_NOTICE: &str = "Board-local pad overrides do not support castellated pads.";
 
 /// Read and stage the selected pad's board-local properties until Apply or Reset.
 pub(super) fn placed(
@@ -26,23 +29,30 @@ pub(super) fn placed(
     let (footprint, number) = address;
     let handle = format!("pad_inspector:{}:{footprint}:{number}", view.0);
     let auth = board.pad_properties(footprint, number)?;
+    let castellated = auth.default.castellated || auth.effective.castellated;
     let id = ui.make_persistent_id(("pad-properties", board.target.board, footprint, number));
-    let mut draft = ui
-        .data_mut(|data| data.get_temp::<(u64, RectPad)>(id))
-        .filter(|(captured, _)| *captured == revision)
-        .map_or_else(|| auth.effective.clone(), |(_, pad)| pad);
+    let mut draft = if castellated {
+        auth.effective.clone()
+    } else {
+        ui.data_mut(|data| data.get_temp::<(u64, RectPad)>(id))
+            .filter(|(captured, _)| *captured == revision)
+            .map_or_else(|| auth.effective.clone(), |(_, pad)| pad)
+    };
     let placement = board.footprint(footprint)?;
     let layers = layer_choices(board, placement.bottom);
     let mut action = None;
     properties::identity(ui, "Pad Properties", &format!("{} · Pad {number}", placement.reference));
     ui.label(if auth.overridden { "Board override" } else { "Footprint default" });
-    ui.add_enabled_ui(enabled && !auth.locked, |ui| {
+    if castellated {
+        ui.label(shell::dim(CASTELLATED_OVERRIDE_NOTICE));
+    }
+    ui.add_enabled_ui(enabled && !auth.locked && !castellated, |ui| {
         egui::ScrollArea::vertical().id_salt(id).max_height(440.).show(ui, |ui| {
             default_fields(ui, id, &mut draft, unit, &handle);
             stack_fields(ui, id.with("stack"), &mut draft, unit, Some(&layers), Some(&handle));
         });
         ui.horizontal_wrapped(|ui| {
-            let apply = ui.add_enabled_ui(draft != *auth.effective, |ui| controls::button(ui, "Apply")).inner;
+            let apply = ui.add_enabled_ui(!castellated && draft != *auth.effective, |ui| controls::button(ui, "Apply")).inner;
             automation::publish(ui, &apply, format!("{handle}:apply"));
             if apply.clicked() {
                 action = Some(json!({"footprint":footprint,"pad":number,"properties":draft}));
@@ -56,6 +66,9 @@ pub(super) fn placed(
             }
         });
     });
+    if draft != *auth.effective {
+        crate::board_panels::mark_property_edit(ui);
+    }
     ui.data_mut(|data| data.insert_temp(id, (revision, draft)));
     action
 }
@@ -311,6 +324,9 @@ fn land_fields(ui: &mut Ui, id: Id, land: &mut OffsetLand, unit: Unit, offset: b
         }
     }
     let angle = properties::field(ui, "Angle", |ui| ui.add(egui::DragValue::new(&mut land.geometry.rotation).range(0..=359).suffix("°")));
+    if angle.has_focus() {
+        crate::board_panels::mark_property_edit(ui);
+    }
     if let Some(handle) = handle {
         automation::publish(ui, &angle, format!("{handle}:angle"));
     }
@@ -325,6 +341,10 @@ fn length(ui: &mut Ui, label: &str, value: &mut i64, unit: Unit, signed: bool, h
     let limit = pcbcraft_engine::board::MAX_REFERENCE_OFFSET_NM;
     let min = if signed { -limit } else { 1 };
     let response = length_in_range(ui, label, value, unit, min..=limit);
+    // DragValue retains unfinished text even when it cannot update the numeric draft.
+    if response.has_focus() {
+        crate::board_panels::mark_property_edit(ui);
+    }
     if let Some(handle) = handle {
         automation::publish(ui, &response, handle);
     }

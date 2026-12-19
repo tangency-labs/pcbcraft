@@ -18,6 +18,13 @@ on it and an ID read before initializing still addresses the same layer. A
 complete `setup` supplied by the caller is adopted as given: keep those layer IDs
 in it to preserve them. Only the board document changes.
 
+## Board reference renumbering
+
+[`pcb.preview_reference_renumber`](../pcb/single-board-update.md#renumber-by-board-position)
+returns `back_annotation_preview` with the project and board IDs, ordered changes
+and a review token. Call `pcb.apply_reference_rename` with that `token` and the
+same explicit `board` and `expected_revision` to apply the entire batch or none.
+
 ## Board reference rename preview
 
 [`pcb.preview_reference_rename`](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
@@ -359,6 +366,10 @@ when more matches or split aliases remain. It returns data with `inspect: false`
 and does not edit the project. See
 [pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
 for applying reviewed choices with `nets.set_properties`.
+`part_instances.find_group_candidates` likewise previews part instances whose named
+part field matches a value pattern, with their complete group sets, and does not edit
+the project. See [field candidates](../formats/part-groups.md#field-candidates) for
+applying reviewed choices with `part_instances.set_groups`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)

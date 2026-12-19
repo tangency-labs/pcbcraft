@@ -46,6 +46,7 @@ struct Edit {
     use_width: bool,
     color: [u8; 3],
     width_cp: u16,
+    editing_width: bool,
 }
 
 impl Edit {
@@ -61,6 +62,7 @@ impl Edit {
             use_width: width.is_some(),
             color: color.unwrap_or([ink.r(), ink.g(), ink.b()]),
             width_cp: width.unwrap_or(DEFAULT_WIDTH_CP),
+            editing_width: false,
         }
     }
 
@@ -99,6 +101,7 @@ impl Edit {
         ui.horizontal(|ui| {
             controls::named_checkbox(ui, &mut self.use_width, "Set wire width", format!("{handle}:width:enabled"));
             let (response, enter) = ui.add_enabled_ui(self.use_width, |ui| width_field(ui, &mut self.width_cp)).inner;
+            self.editing_width = self.use_width && response.has_focus();
             enter_width = enter;
             automation::publish(ui, &response, format!("{handle}:width:value"));
         });
@@ -149,6 +152,25 @@ fn draft_actions(ui: &mut egui::Ui, handle: &str) -> (bool, bool) {
 }
 
 impl Inspector {
+    /// A hidden width field no longer owns focus. Keep unapplied appearance values intact.
+    pub(super) fn clear_width_focus(&mut self) {
+        if let Ok(Some(Fields::Single(edit))) = &mut self.edit {
+            edit.editing_width = false;
+        }
+    }
+
+    /// Count only changes still applicable to this input, including mixed-selection assignments.
+    pub(super) fn has_pending_edit(&self, source: ViewInput, selection: &Selection) -> bool {
+        if self.source != source || &self.selection != selection {
+            return false;
+        }
+        match &self.edit {
+            Ok(Some(Fields::Single(edit))) => edit.editing_width || edit.appearance() != edit.saved,
+            Ok(Some(Fields::Bulk(edit))) => edit.changed(),
+            Ok(None) | Err(_) => false,
+        }
+    }
+
     /// Bulk selections edit assignments here and use the Rules window to manage class definitions.
     pub(super) fn is_bulk(&self) -> bool {
         matches!(self.edit, Ok(Some(Fields::Bulk(_))))

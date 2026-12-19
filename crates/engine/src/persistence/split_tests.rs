@@ -662,6 +662,41 @@ fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
     }
 }
 
+/// A project saved with custom placement columns writes `pcbcraft-project/80`, so a reader that
+/// stops at `pcbcraft-project/79` refuses it as saved by a newer PCBCraft before inspecting the
+/// unknown `placement_columns` recipe field.
+#[test]
+fn a_format_placement_columns_is_refused_by_a_reader_up_to_79() {
+    use super::documents::{COMMENT_PROJECT_FORMAT, PLACEMENT_COLUMNS_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"PlacementFormat", "create_board":true})).unwrap();
+    let board = s.project().unwrap().boards().next().unwrap();
+    let layer = board.layers()[0].id;
+    apply(
+        &mut s,
+        crate::board::output_recipe::SET_OUTPUT_RECIPE,
+        json!({
+            "recipe": Uuid::from_u128(0x80),
+            "content": {
+                "name": "JLC",
+                "board": board.target.board,
+                "units": "mm",
+                "file_stem": "jlc",
+                "gerber_layers": [layer],
+                "drill": true,
+                "placement_columns": [{"field": "reference", "title": "Designator"}],
+            },
+        }),
+    );
+    let saved = documents(&s);
+    let format = document_format(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!(format, PLACEMENT_COLUMNS_PROJECT_FORMAT);
+    assert_eq!(format, "pcbcraft-project/80");
+    assert_eq!(COMMENT_PROJECT_FORMAT, "pcbcraft-project/79");
+    let refused = refuse_newer_format(ENTRY_POINT, &format, COMMENT_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, PLACEMENT_COLUMNS_PROJECT_FORMAT, COMMENT_PROJECT_FORMAT));
+}
+
 /// The refusal for a document written by a newer release, naming the found and newest formats.
 fn newer(path: &str, found: &str, newest: &str) -> String {
     format!("{path}: saved by a newer PCBCraft in format {found}; this version reads formats up to {newest}.")
@@ -683,7 +718,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => super::documents::PLACEMENT_COLUMNS_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::READABLE_TEXT_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::HATCHED_ZONE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -718,7 +753,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::READABLE_TEXT_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::HATCHED_ZONE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -1493,6 +1528,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            castellated: false,
             finished_hole: None,
         })
         .collect();
@@ -1571,6 +1607,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                     ..PadStack::default()
                 })),
                 process: None,
+                castellated: false,
                 finished_hole: None,
             },
             RectPad {
@@ -1588,6 +1625,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                castellated: false,
                 finished_hole: None,
             },
         ],

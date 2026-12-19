@@ -39,6 +39,9 @@ impl PcbApp {
             Panel::Properties => {
                 if !open {
                     self.views.active.panels[crate::workspace_panels::PROPERTIES].cancel_drag();
+                    if let Some(inspector) = &mut self.views.active.schematic.properties.wire_appearance {
+                        inspector.clear_width_focus();
+                    }
                 }
                 self.properties_open = open;
             }
@@ -1139,6 +1142,15 @@ mod live {
             params: &[Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument }],
         },
         WindowCommand {
+            id: "app.library_apply_local_footprint",
+            title: "Apply Local Footprint Variant",
+            summary: "Apply a forked footprint draft to its part instance. Runs in one project undo step and returns to the layout.",
+            params: &[
+                Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Current authoring document revision", required: true, kind: Kind::LibraryRevision },
+            ],
+        },
+        WindowCommand {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
             summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
@@ -1663,6 +1675,15 @@ mod live {
                 setting("graphics", "Select board graphics, or schematic lines and rectangles", Kind::Bool),
                 setting("collapsed", "Collapse the filter card", Kind::Bool),
                 setting("open", "Show the filter card", Kind::Bool),
+            ],
+        },
+        WindowCommand {
+            id: "view.go_to_part_or_pin",
+            title: "Go to Part or Pin",
+            summary: "Select and center a part or pad in a PCB Layout view without editing the board.",
+            params: &[
+                VIEW,
+                Param { name: "query", summary: "Part reference or reference-pad, e.g. U1 or U1-6", required: true, kind: Kind::Text(80) },
             ],
         },
         WindowCommand {
@@ -2911,6 +2932,7 @@ mod live {
                     self.views.sync(&self.session);
                 }
                 ("view.set_panel_position", Some((view, _)), _) => self.set_panel_position(view, params)?,
+                ("view.go_to_part_or_pin", Some((view, _)), _) => self.go_to_part_or_pin(view, params["query"].as_str().unwrap_or_default())?,
                 ("view.locate_track", Some((view, _)), _) => {
                     let project = self.session.project().ok_or("Open a project first.")?;
                     let board = project.resolve_board(params["board"].as_str()).map_err(|error| error.to_string())?;
