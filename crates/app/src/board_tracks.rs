@@ -3264,8 +3264,7 @@ pub(super) fn paint_draft(
     {
         if let Some(centre) = state.lined_up.filter(|_| state.draft.is_some()) {
             let centre = camera.screen(centre, rect);
-            pcbcraft_chrome::board::airwire(painter, camera.screen(at, rect), centre);
-            pcbcraft_chrome::board::drawing_target(painter, centre);
+            pcbcraft_chrome::board::drawing_alignment(painter, [centre, camera.screen(at, rect)]);
         }
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(at, rect), contacted);

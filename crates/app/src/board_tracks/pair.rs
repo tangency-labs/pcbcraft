@@ -1555,8 +1555,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             for middle in draft.middles.iter().chain([&start]).filter(|middle| {
                 *middle != aim && ((middle.x_nm == at.x_nm && aim.x_nm == at.x_nm) || (middle.y_nm == at.y_nm && aim.y_nm == at.y_nm))
             }) {
-                pcbcraft_chrome::board::airwire(painter, camera.screen(*aim, rect), camera.screen(*middle, rect));
-                pcbcraft_chrome::board::drawing_target(painter, camera.screen(*middle, rect));
+                pcbcraft_chrome::board::drawing_alignment(painter, [camera.screen(*middle, rect), camera.screen(*aim, rect)]);
             }
         }
         for pad in [&draft.start.positive, &draft.start.negative].into_iter().chain(end.into_iter().flat_map(|end| [&end.positive, &end.negative])) {

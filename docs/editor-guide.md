@@ -1298,7 +1298,7 @@ corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
 
 Near the horizontal or vertical line through the centre of the nearest visible pad the route can end
-on, the pointer moves onto that line and the line is shown, so the last run enters the pad straight.
+on, the pointer moves onto that line and the line is shown dashed, so the last run enters the pad straight.
 This works for a route started on a pad. Hold **Ctrl** to place a point freely.
 
 **Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,

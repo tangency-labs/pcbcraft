@@ -1417,8 +1417,7 @@ pub(super) fn paint(
                 let end = settled.unwrap_or(*point);
                 // A point lined up with a row of end pads shows the line to the middle of the row.
                 if let Some(OnRow { row, .. }) = on_row.filter(|on_row| on_row.keeps(end) && on_row.row != end) {
-                    pcbcraft_chrome::board::airwire(painter, camera.screen(end, rect), camera.screen(row, rect));
-                    pcbcraft_chrome::board::drawing_target(painter, camera.screen(row, rect));
+                    pcbcraft_chrome::board::drawing_alignment(painter, [camera.screen(row, rect), camera.screen(end, rect)]);
                 }
                 aim = Some((end, false));
             }
