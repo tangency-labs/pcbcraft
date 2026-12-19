@@ -93,6 +93,7 @@ mod library_workspace;
 mod live_control;
 mod live_editor;
 mod manufacturing;
+mod matching_group_editor;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
 #[cfg(not(target_arch = "wasm32"))]
@@ -460,6 +461,8 @@ enum Dialog {
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     Pairs(Box<pair_editor::Edit>),
+    /// A board's length-matching groups with their routed-length report, bound to its source view.
+    MatchingGroups(Box<matching_group_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
     /// Expanded selection properties retain their originating view and revision.
     EditFields(Box<properties::Edit>),
@@ -3882,6 +3885,7 @@ impl PcbApp {
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Pairs(edit) => self.pair_dialog(ctx, edit),
+            Dialog::MatchingGroups(edit) => self.matching_groups_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
