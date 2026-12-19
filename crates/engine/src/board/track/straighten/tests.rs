@@ -537,7 +537,6 @@ fn a_route_holding_back_an_unprojected_zone_stays() {
         let high_net = view(&s).zones().iter().find(|zone| zone.options.priority == 1).unwrap().net;
         let project = s.project().unwrap();
         assert_eq!(project.zone_net_state(high_net), "active");
-        assert!(Accepted::new(project).unwrap().of(project, view(&s), high_net).is_empty());
         let high_target = json!(ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net: high_net });
 
         let class_id = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == name).unwrap().id;
@@ -562,6 +561,10 @@ fn a_route_holding_back_an_unprojected_zone_stays() {
             let high_class = class_id(&s, "High");
             run(&mut s, SET_CLASSES, json!({"target":high_target,"classes":[high_class]}));
         }
+        let query = s.clearance_query_with_rules(view(&s).target, &json!({})).unwrap();
+        let accepted_high = Accepted::new(s.project().unwrap()).unwrap().of(s.project().unwrap(), view(&s), high_net);
+        assert!(query.membership_classes(&accepted_high).is_empty(), "zone net has no projected PCB class membership");
+        assert_eq!(query.membership_clearance(&[], &accepted_high), 200_000);
 
         let joined = |s: &Session| {
             let fill = crate::board::fill::compute(view(s)).unwrap();
