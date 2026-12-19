@@ -1685,10 +1685,11 @@ mod tests {
         let mut pointer_frame = |events, controls: &[Rect]| {
             let mut click = None;
             let input = egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() };
-            let _ = input_ctx.run_ui(input, |ui| {
+            let mut output = input_ctx.run_ui(input, |ui| {
                 let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
                 click = navigate(ui, canvas, controls, &mut state.camera).click;
             });
+            output.textures_delta.clear();
             click
         };
         let button =
