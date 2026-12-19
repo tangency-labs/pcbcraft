@@ -66,6 +66,11 @@ pub(crate) struct Cache {
     memo: Arc<Memo>,
 }
 impl Cache {
+    /// A speculative board inherits the pour setting but never shares a slot or memo.
+    pub(in crate::board) fn detached(&self) -> Self {
+        Self { suppressed: self.suppressed, ..Self::default() }
+    }
+
     /// Preview reads may inspect a different temporary board; they must not replace the live
     /// job's slot or discard a completed result for the actual session snapshot.
     fn matches(&self, project: &Project) -> bool {
