@@ -319,7 +319,7 @@ mod native {
         validate_leaf_name(name).map_err(|err| PublishError::Failed(format!("Could not prepare fabrication staging: {err}")))?;
         let parent = super::super::output_directory(destination);
         let destination = parent.join(name);
-        let mut stage = Stage::begin_with_excluded_root(parent, &destination, excluded_root)
+        let stage = Stage::begin_with_excluded_root(parent, &destination, excluded_root)
             .map_err(|err| PublishError::Failed(format!("Could not prepare fabrication staging: {err}")))?;
         let display_stage = stage.package_display_path();
         let published = (|| {
@@ -346,7 +346,7 @@ mod native {
             } else {
                 None
             };
-            let cleanup = stage.clean();
+            let (cleanup, _parent_fd) = stage.clean();
             let error = format!("Fabrication package not published: {err}");
             let message = match cleanup {
                 Ok(()) => error,
@@ -357,10 +357,10 @@ mod native {
                 None => PublishError::Failed(message),
             });
         }
-        let cleanup = stage.clean();
+        let (cleanup, parent_fd) = stage.clean();
         let warnings: Vec<_> = [
             cleanup.err().map(|err| format!("staging cleanup failed: {err}")),
-            sync(stage.parent_fd()).err().map(|err| format!("syncing the destination directory failed: {err}")),
+            sync(&parent_fd).err().map(|err| format!("syncing the destination directory failed: {err}")),
         ]
         .into_iter()
         .flatten()

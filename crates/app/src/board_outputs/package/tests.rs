@@ -581,9 +581,10 @@ fn an_unmarked_slot_is_not_recovered() {
     let (old, _) = runs();
     let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
-    let mut stage = Stage::begin(dir.path(), &destination).unwrap();
+    let stage = Stage::begin(dir.path(), &destination).unwrap();
     let slot = stage.package_display_path().parent().unwrap().to_owned();
-    stage.clean().unwrap();
+    let (cleanup, _lock) = stage.clean();
+    cleanup.unwrap();
     drop(stage);
     fs::create_dir(&slot).unwrap();
     fs::write(slot.join("keep"), b"not ours").unwrap();

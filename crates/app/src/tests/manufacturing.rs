@@ -1062,7 +1062,7 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
                 "command": "project.new",
                 "params": {"name": "Replacement", "create_board": true, "expected_revision": rev},
                 "inspect": false,
-                "version": pcbcraft_engine::COMMAND_API_VERSION
+                "version": pcbcraft_engine::command_api::COMMAND_API_VERSION
             }
         }),
     );
@@ -1077,7 +1077,7 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
                 "command": "edit.undo",
                 "params": {},
                 "inspect": false,
-                "version": pcbcraft_engine::COMMAND_API_VERSION
+                "version": pcbcraft_engine::command_api::COMMAND_API_VERSION
             }
         }),
     );
