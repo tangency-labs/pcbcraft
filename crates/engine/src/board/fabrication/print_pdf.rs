@@ -53,6 +53,9 @@ enum Drawn {
     Outline,
 }
 
+/// The resolved layers of one page, in the listed order, with what each draws.
+type PageLayers<'a> = Vec<(&'a Layer, Drawn)>;
+
 /// Map output nanometres (Y up) to page points: one scale, the board box centred in the
 /// drawing area, X reversed on a mirrored page as seen from below.
 struct View {
@@ -243,7 +246,7 @@ fn field(page: &mut Page, at: [f64; 2], size: f64, width: f64, text: &str) -> Re
 /// The layers of each page of `set`, resolved against the board's `layers`, and the one ad-hoc
 /// selection that plots every chosen layer and the outline in one frame. A layer the board does
 /// not have, or one with no Gerber plot, is refused with its page number and ID.
-fn resolve<'a>(layers: &'a [Layer], set: &PrintSet) -> Result<(Vec<Vec<(&'a Layer, Drawn)>>, Recipe), CommandError> {
+fn resolve<'a>(layers: &'a [Layer], set: &PrintSet) -> Result<(Vec<PageLayers<'a>>, Recipe), CommandError> {
     let content = &set.content;
     let mut pages = Vec::with_capacity(content.pages.len());
     for (index, page) in content.pages.iter().enumerate() {
