@@ -662,12 +662,12 @@ fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
     }
 }
 
-/// A project saved with custom placement columns writes `pcbcraft-project/80`, so a reader that
-/// stops at `pcbcraft-project/79` refuses it as saved by a newer PCBCraft before inspecting the
+/// A project saved with custom placement columns writes `pcbcraft-project/81`, so a reader that
+/// stops at `pcbcraft-project/80` refuses it as saved by a newer PCBCraft before inspecting the
 /// unknown `placement_columns` recipe field.
 #[test]
-fn a_format_placement_columns_is_refused_by_a_reader_up_to_79() {
-    use super::documents::{COMMENT_PROJECT_FORMAT, PLACEMENT_COLUMNS_PROJECT_FORMAT, refuse_newer_format};
+fn a_format_placement_columns_is_refused_by_a_reader_up_to_80() {
+    use super::documents::{DECOUPLING_PROJECT_FORMAT, PLACEMENT_COLUMNS_PROJECT_FORMAT, refuse_newer_format};
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"PlacementFormat", "create_board":true})).unwrap();
     let (board_id, layer) = {
@@ -693,10 +693,10 @@ fn a_format_placement_columns_is_refused_by_a_reader_up_to_79() {
     let saved = documents(&s);
     let format = document_format(&saved[ENTRY_POINT]).unwrap();
     assert_eq!(format, PLACEMENT_COLUMNS_PROJECT_FORMAT);
-    assert_eq!(format, "pcbcraft-project/80");
-    assert_eq!(COMMENT_PROJECT_FORMAT, "pcbcraft-project/79");
-    let refused = refuse_newer_format(ENTRY_POINT, &format, COMMENT_PROJECT_FORMAT).unwrap_err();
-    assert_eq!(refused, newer(ENTRY_POINT, PLACEMENT_COLUMNS_PROJECT_FORMAT, COMMENT_PROJECT_FORMAT));
+    assert_eq!(format, "pcbcraft-project/81");
+    assert_eq!(DECOUPLING_PROJECT_FORMAT, "pcbcraft-project/80");
+    let refused = refuse_newer_format(ENTRY_POINT, &format, DECOUPLING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, PLACEMENT_COLUMNS_PROJECT_FORMAT, DECOUPLING_PROJECT_FORMAT));
 }
 
 /// The refusal for a document written by a newer release, naming the found and newest formats.

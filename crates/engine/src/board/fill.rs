@@ -170,7 +170,7 @@ struct Obstacle {
 
 /// Convert the existing physical core plus radius, without approximating pad shapes a second
 /// time or rounding odd copper widths. All generation and contact checks call this adapter.
-fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
+pub(super) fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
     if let Some(material) = contour.resolved_regions() {
         if material.is_empty() {
             return Err("Compound material could not be placed in the board coordinate range.".into());
@@ -488,7 +488,8 @@ fn zone_fill(
     let mut thermals = Vec::new();
     let mut thermal_pads = Vec::new();
     // Net-class thermal intent replaces the zone's own connection, gap and spoke width; pad and
-    // footprint overrides still win in `Process::resolve`. Clearances above are unaffected.
+    // footprint overrides still win in `Process::resolve`, which also raises every spoke to the
+    // zone's minimum width so the trim below keeps it. Clearances above are unaffected.
     let thermal_options = view.project().effective_zone_options(zone)?;
     let scope =
         objects.iter().enumerate().filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&layer) && obstacle.pad);
