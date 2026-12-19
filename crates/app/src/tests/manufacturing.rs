@@ -1038,14 +1038,7 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     //    discard the deferred prompt so the next painted frame never revives it.
     let (mut h, view, opening, run) = setup_captured();
     h.state_mut().dialog = Dialog::About;
-    let collision = crate::board_outputs::Outcome::PackageExists {
-        view,
-        opening,
-        destination,
-        generation,
-        run: Box::new(run),
-        error: error.into(),
-    };
+    let collision = crate::board_outputs::Outcome::PackageExists { view, opening, destination, generation, run: Box::new(run), error: error.into() };
     h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::About));

@@ -164,7 +164,9 @@ mod native {
         schematic::Point,
     };
     use rustix::{
-        fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, flistxattr, flistxattr_query, fstat, mkdirat, openat, renameat_with, statat},
+        fs::{
+            AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, flistxattr, flistxattr_query, fstat, mkdirat, openat, renameat_with, statat,
+        },
         process::geteuid,
     };
     use serde::{Deserialize, de};
@@ -313,9 +315,7 @@ mod native {
         rename: impl FnOnce(&File, &File, &OsStr, PackageMode) -> io::Result<()>,
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<PackagePublication, PublishError> {
-        let name = destination
-            .file_name()
-            .ok_or_else(|| PublishError::Failed("A fabrication package needs a destination folder name.".into()))?;
+        let name = destination.file_name().ok_or_else(|| PublishError::Failed("A fabrication package needs a destination folder name.".into()))?;
         validate_leaf_name(name).map_err(|err| PublishError::Failed(format!("Could not prepare fabrication staging: {err}")))?;
         let parent = super::super::output_directory(destination);
         let destination = parent.join(name);
@@ -458,7 +458,12 @@ mod native {
     /// adopting symlinks or extras. The returned mode ceiling is the common owner read/write
     /// ceiling of every file, including the manifest. Apply it even to members renamed or
     /// added by the new recipe revision.
-    fn validate_folder_at(parent_fd: &File, folder_name: &OsStr, expected: &RunRecord, exact_manifest: Option<&[u8]>) -> io::Result<ValidatedPackage> {
+    fn validate_folder_at(
+        parent_fd: &File,
+        folder_name: &OsStr,
+        expected: &RunRecord,
+        exact_manifest: Option<&[u8]>,
+    ) -> io::Result<ValidatedPackage> {
         let folder_stat = statat(parent_fd, folder_name, AtFlags::SYMLINK_NOFOLLOW)?;
         if FileType::from_raw_mode(folder_stat.st_mode) != FileType::Directory {
             return Err(invalid("Expected a package directory, not a file or link."));

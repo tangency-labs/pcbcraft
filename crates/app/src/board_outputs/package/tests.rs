@@ -433,10 +433,17 @@ fn retry_reclaims_only_its_own_interrupted_stage() {
     for stop in 0..=new.files().len() + 1 {
         let stage = Stage::begin(dir.path(), &destination).unwrap();
         let staged = stage.package_display_path();
-        let failure = populate(stage.slot_fd(), &staged, &new, 0o600, |written, _| {
-            if written == stop { Err(io::Error::other("injected interruption")) } else { Ok(()) }
-        })
-        .unwrap_err();
+        let failure =
+            populate(
+                stage.slot_fd(),
+                &staged,
+                &new,
+                0o600,
+                |written, _| {
+                    if written == stop { Err(io::Error::other("injected interruption")) } else { Ok(()) }
+                },
+            )
+            .unwrap_err();
         assert_eq!(failure.to_string(), "injected interruption");
         assert_eq!(read_package(&staged).len(), stop);
         let busy = publish_package_folder(&destination, &new, PackageMode::Replace).unwrap_err();
@@ -882,10 +889,7 @@ fn create_non_collision_rename_error_does_not_classify_as_destination_exists() {
         None,
         |_, _| Ok(()),
         |_, _, _, mode| {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("Atomic directory rename ({mode:?}) failed on this destination: EPERM"),
-            ))
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("Atomic directory rename ({mode:?}) failed on this destination: EPERM")))
         },
         File::sync_all,
     )

@@ -359,7 +359,9 @@ impl Exports {
                 .name("fabrication-export".into())
                 .spawn(move || {
                     let result = match chosen {
-                        Some(parent) => publish_package_at(view, opening, parent.join(stem), run, package::PackageMode::Create, None, &working_folder),
+                        Some(parent) => {
+                            publish_package_at(view, opening, parent.join(stem), run, package::PackageMode::Create, None, &working_folder)
+                        }
                         None => Ok(Outcome::Cancelled),
                     };
                     let _ = send.send(result.map_err(SaveError::from));
@@ -409,15 +411,8 @@ impl Exports {
         std::thread::Builder::new()
             .name("fabrication-export".into())
             .spawn(move || {
-                let result = publish_package_at(
-                    view,
-                    opening,
-                    destination,
-                    run,
-                    package::PackageMode::Replace,
-                    Some(&expected_generation),
-                    &working_folder,
-                );
+                let result =
+                    publish_package_at(view, opening, destination, run, package::PackageMode::Replace, Some(&expected_generation), &working_folder);
                 let _ = send.send(result.map_err(SaveError::from));
                 ctx.request_repaint();
             })
