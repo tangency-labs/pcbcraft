@@ -218,8 +218,9 @@ those of added or removed parts. Terminals are matched by part and terminal, nev
 position; see [comparing a file with the design](../formats/netlist-format.md#comparing-a-file-with-the-design).
 With `inputs` instead of `netlist`, compare 2 to 8 inputs, each `"open"` or
 `{"netlist": text}`, against the first. No project need be open if all inputs
-are netlist documents. `report: "full"` adds every net and terminal, with a
-`same`, `differs` or `missing` status per input. Pass `pin_map` with two inputs
+are netlist documents. `report: "full"` adds each net and the terminals on that
+net, with a `same`, `differs` or `missing` status per input; a terminal that no
+input lists on a net, such as one only in `unconnected`, has no terminal row. Pass `pin_map` with two inputs
 (or `netlist`) to compare mirrored twin boards by declared `{reference, twin}`
 pin pairs and exact net display name. See
 [comparing several netlists](../formats/netlist-format.md#comparing-several-netlists)

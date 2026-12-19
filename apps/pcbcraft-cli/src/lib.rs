@@ -97,14 +97,15 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]
                         Compare 2 to 8 netlist files or saved projects with the first and print
                         the report as JSON. A folder, a .pc file or a project.json file is a
-                        saved project. --full, anywhere in the list, lists every net and
-                        terminal. Exits 0 when every input is identical to the first, 1 when
+                        saved project. --full, anywhere in the list, lists each net and the
+                        terminals on it. Exits 0 when every input is identical to the first, 1 when
                         any differs, even only in a note such as a renamed net, 2 when an input
                         is refused.
        pcbcraft-cli compare --pin-map MAP REFERENCE TWIN
                         Compare mapped pins in two netlist files by net name. MAP is a JSON
-                        array of reference/twin terminal pairs. Exit 0 for a match, 1 for
-                        differences, 2 for a refused input.
+                        array of reference/twin terminal pairs. Exits 0 when every mapped
+                        pair agrees, even if the files differ elsewhere, 1 when a mapped
+                        pair differs, 2 for a refused input.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -729,7 +730,11 @@ fn load_input(path: &Path, projects: &mut Vec<(Arc<Project>, String)>) -> Result
         || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"))
         || path.file_name().is_some_and(|name| name == "project.json");
     if saved {
-        let project = pcbcraft_storage::preview(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
+        let refused = |error: String| format!("could not open {}: {error}", path.display());
+        // A folder may be named without a file name, such as `.` or `..`, which `preview`
+        // cannot place. Resolve folders first; errors still name the path as given.
+        let resolved = if path.is_dir() { std::fs::canonicalize(path).map_err(|error| refused(error.to_string()))? } else { path.to_path_buf() };
+        let project = pcbcraft_storage::preview(&resolved).map_err(refused)?;
         projects.push((project, path.display().to_string()));
         return Ok(Loaded::Project(projects.len() - 1));
     }

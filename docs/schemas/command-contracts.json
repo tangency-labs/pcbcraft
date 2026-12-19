@@ -30760,6 +30760,11 @@
     "project.compare_netlist": {
       "params": {
         "additionalProperties": false,
+        "if": {
+          "required": [
+            "pin_map"
+          ]
+        },
         "oneOf": [
           {
             "required": [
@@ -30861,6 +30866,16 @@
           }
         },
         "required": [],
+        "then": {
+          "properties": {
+            "inputs": {
+              "maxItems": 2
+            },
+            "report": {
+              "const": "summary"
+            }
+          }
+        },
         "type": "object"
       }
     },

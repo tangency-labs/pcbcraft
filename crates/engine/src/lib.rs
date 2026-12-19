@@ -2566,6 +2566,9 @@ impl Command {
         }
         if self.id == netlist::COMPARE_NETLIST {
             schema["oneOf"] = json!([{"required":["netlist"]}, {"required":["inputs"]}]);
+            // A pin map compares exactly one pair and has no full report.
+            schema["if"] = json!({"required":["pin_map"]});
+            schema["then"] = json!({"properties":{"inputs":{"maxItems":2},"report":{"const":"summary"}}});
         }
         if self.id == SET_VIA_STITCH_GROUP {
             schema["oneOf"] = json!([

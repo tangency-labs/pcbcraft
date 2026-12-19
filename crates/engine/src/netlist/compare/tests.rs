@@ -935,6 +935,42 @@ fn inputs_and_tree_share_one_report_budget() {
     assert!(refused(assemble_within(&pair, Detail::Full, budget(difference, 100))));
 }
 
+/// The 16 MiB limit applies to the complete encoded report, with no fixed reserve: two
+/// documents that differ only in project names of 8,388,192 bytes each give one note whose row
+/// alone exceeds the old allowance of 16 MiB less two 512-byte reserves, yet the whole report
+/// fits and is returned. Names long enough to push the whole report one byte past the limit
+/// are refused, and a lone value of exactly 16 MiB passes the final check while one more byte
+/// does not.
+#[test]
+fn batch_report_is_limited_by_its_complete_encoding() {
+    let document = |name: String| -> Box<Netlist> {
+        let id = "00000000-0000-4000-8000-000000000099";
+        let value = json!({"format":"pcbcraft-netlist/1","project":{"id":id,"name":name},"basis":"schematic",
+            "components":[],"nets":[],"unconnected":[]});
+        Box::new(serde_json::from_value(value).unwrap())
+    };
+    let run = |length: usize| {
+        compare_inputs(vec![Input::Document(document("a".repeat(length))), Input::Document(document("b".repeat(length)))], Detail::Summary)
+    };
+    let length = 8_388_192;
+    let report = run(length).unwrap();
+    let encoded = serde_json::to_vec(&report).unwrap().len();
+    assert!(encoded <= MAX_REPORT_BYTES, "{encoded}");
+    let note = &report["comparisons"][0]["notes"];
+    assert_eq!(note.as_array().unwrap().len(), 1);
+    assert_eq!(report["comparisons"][0]["differences"], json!([]));
+    let row = serde_json::to_vec(&note[0]).unwrap().len() + 1;
+    assert!(row > MAX_REPORT_BYTES - 2 * REPORT_HEADER_BYTES, "the old reserve would refuse this {row}-byte note");
+
+    // Each extra name byte adds one byte to the report, on both sides.
+    let over = length + (MAX_REPORT_BYTES - encoded) / 2 + 1;
+    assert!(matches!(run(over), Err(CommandError::Unavailable(_))));
+
+    let exact = json!("x".repeat(MAX_REPORT_BYTES - 2));
+    assert!(within_report_limit(exact).is_ok());
+    assert!(matches!(within_report_limit(json!("x".repeat(MAX_REPORT_BYTES - 1))), Err(CommandError::Unavailable(_))));
+}
+
 /// A peer `Netlist` behind two slots is placed, paired and compared once, yet each slot still
 /// charges its rows: the same budgets that refuse two distinct moved copies refuse one shared
 /// copy in two slots, and the tree reuses the shared pairing in both columns.
@@ -1119,6 +1155,19 @@ fn schema_accepts_compare_params(schema: &Value, candidate: &Value) -> bool {
             }
         }
     }
+    // The `if`/`then` guard: with `pin_map`, at most `then.inputs.maxItems` inputs and only the
+    // `then.report` constant.
+    let guard = schema["if"]["required"].as_array().unwrap();
+    if guard.iter().all(|key| object.contains_key(key.as_str().unwrap())) {
+        let then = &schema["then"]["properties"];
+        let most = usize::try_from(then["inputs"]["maxItems"].as_u64().unwrap()).unwrap();
+        if object.get("inputs").and_then(Value::as_array).is_some_and(|items| items.len() > most) {
+            return false;
+        }
+        if object.get("report").is_some_and(|report| *report != then["report"]["const"]) {
+            return false;
+        }
+    }
     true
 }
 
@@ -1132,6 +1181,8 @@ fn compare_netlist_schema_and_runtime_agree_on_input_forms() {
     let expected_one_of = json!([{"required":["netlist"]}, {"required":["inputs"]}]);
     for schema in [&described, &snapshot] {
         assert_eq!(schema["oneOf"], expected_one_of);
+        assert_eq!(schema["if"], json!({"required":["pin_map"]}));
+        assert_eq!(schema["then"], json!({"properties":{"inputs":{"maxItems":2},"report":{"const":"summary"}}}));
         assert_eq!(schema["required"], json!([]));
         assert_eq!(schema["additionalProperties"], json!(false));
     }
@@ -1159,6 +1210,14 @@ fn compare_netlist_schema_and_runtime_agree_on_input_forms() {
         (json!({"inputs":["open",{"netlist":text}]}), true),
         (json!({"inputs":["open",{"netlist":text}],"report":"full"}), true),
         (json!({"inputs":["open",{"netlist":text}],"pin_map":pin_map}), true),
+        (json!({"inputs":["open",{"netlist":text}],"pin_map":pin_map,"report":"summary"}), true),
+        (json!({"netlist":text,"pin_map":pin_map,"report":"summary"}), true),
+        // The pin map limits are in the schema as well as the handler.
+        (json!({"inputs":["open","open","open"],"pin_map":pin_map,"report":"summary"}), false),
+        (json!({"inputs":["open","open","open"],"pin_map":pin_map}), false),
+        (json!({"inputs":["open","open"],"pin_map":pin_map,"report":"full"}), false),
+        (json!({"netlist":text,"pin_map":pin_map,"report":"full"}), false),
+        (json!({"inputs":["open","open","open"],"report":"full"}), true),
     ] {
         assert_eq!(schema_accepts_compare_params(&described, &params), should_accept, "described schema mismatch for {params}");
         assert_eq!(schema_accepts_compare_params(&snapshot, &params), should_accept, "snapshot schema mismatch for {params}");
@@ -1205,6 +1264,40 @@ fn compare_netlist_pin_map_checks_mirrored_twins() {
     for invalid_map in [json!([]), json!([pair("1", "2"), pair("2", "2")]), json!([pair("1", "2"), pair("1", "1")]), json!([pair("99", "1")])] {
         let params = json!({"inputs":[{"netlist":reference},{"netlist":reference.replace("component-1", "component-9")}],"pin_map":invalid_map});
         assert!(matches!(s.execute(COMPARE_NETLIST, &params), Err(CommandError::InvalidParams(_))), "{invalid_map}");
+    }
+}
+
+/// Directly decoded documents (no address check) that list addresses their parts lack on a net
+/// do not make those addresses known pins: mapping one is refused even though both boards list
+/// it on the same net, while a part's own terminal on no net still resolves to a null net.
+#[test]
+fn twin_compare_refuses_net_members_that_are_not_part_terminals() {
+    let mut document: Value = serde_json::from_str(&five_nets(false)).unwrap();
+    for (part, terminal) in [("component-1", "99"), ("ghost", "1")] {
+        document["nets"][0]["terminals"].as_array_mut().unwrap().push(json!({"part":part,"terminal":terminal}));
+    }
+    let reference: Netlist = serde_json::from_str(&document.to_string()).unwrap();
+    let twin: Netlist = serde_json::from_str(&document.to_string().replace("component-1", "component-9")).unwrap();
+    assert!(Netlist::parse(&document.to_string()).is_err(), "the checked reader refuses these addresses");
+    let pin = |part: &str, terminal: &str| json!({"part":part,"terminal":terminal});
+    let pair = |a: Value, b: Value| serde_json::from_value::<TwinPin>(json!({"reference":a,"twin":b})).unwrap();
+
+    let unconnected = compare_twins(&reference, &twin, &[pair(pin("component-1", "7"), pin("component-9", "7"))]).unwrap();
+    assert_eq!(unconnected, json!({"matches":true,"differences":[]}));
+    let one_sided = compare_twins(&reference, &twin, &[pair(pin("component-1", "7"), pin("component-9", "1"))]).unwrap();
+    assert_eq!(one_sided["differences"][0]["reference_net"], Value::Null, "{one_sided}");
+    assert_eq!(one_sided["differences"][0]["twin_net"], json!("N1"), "{one_sided}");
+
+    for unknown in [
+        pair(pin("component-1", "99"), pin("component-9", "99")),
+        pair(pin("ghost", "1"), pin("ghost", "1")),
+        pair(pin("component-1", "1"), pin("component-9", "99")),
+    ] {
+        let refused = compare_twins(&reference, &twin, std::slice::from_ref(&unknown));
+        assert!(
+            matches!(&refused, Err(CommandError::InvalidParams(message)) if message.starts_with("unknown or repeated pin")),
+            "{unknown:?}: {refused:?}"
+        );
     }
 }
 
@@ -1319,6 +1412,11 @@ fn prepared_comparison_reuses_open_export_pairings_and_honours_cancellation() {
     let canceled = AtomicBool::new(true);
     let canceled_job = session.prepare_netlist_comparison_owned(eight_open).unwrap();
     assert_eq!(canceled_job.run_cancellable(&canceled).unwrap(), None);
+    // A cancel that lands after the report is built, while it is serialized, still drops it;
+    // a clear flag returns the built reply unchanged.
+    let built = json!({"revision": 0, "comparison": {"matches": true}});
+    assert_eq!(unless_cancelled(Some(built.clone()), &canceled), None);
+    assert_eq!(unless_cancelled(Some(built.clone()), &AtomicBool::new(false)), Some(built));
 
     // Editing the session invalidates the captured source authority.
     session.apply("project.rename", &json!({"name":"Changed"})).unwrap();

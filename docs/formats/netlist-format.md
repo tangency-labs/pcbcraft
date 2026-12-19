@@ -194,8 +194,10 @@ These are separate from the transport limits:
 
 The engine also refuses a comparison report that would exceed **16 MiB** of
 encoded JSON or **16,384** entries across `differences`, `notes`, `net_changes` and, in a full
-report, net rows. It checks
-this as it assembles the report; it does not return a truncated comparison.
+report, net rows. It counts the entries and their bytes as it assembles the
+report, then checks the complete encoded report against the 16 MiB limit
+before returning it, so a report that fits is never refused for its fixed
+framing. It does not return a truncated comparison.
 
 The reader rejects duplicate definitions or persistent net IDs, and repeated
 or unknown placements. An accepted-board file must place every defined
@@ -269,7 +271,10 @@ nonempty set of `(part, terminal)` pairs. A name alone never groups additions.
 Each row has the `name` of the net in
 the first input that has it, `indices` (the net's index in each input's `nets`,
 or null), `status` and `terminals`. Each terminal row has `part`, `terminal` and
-`status`. Every `status` list has one entry per input, in input order:
+`status`. A net row lists the terminals that some input places on that net, so
+a terminal that no input lists on any net, such as one only in `unconnected`,
+has no terminal row: the full report is a list of nets, not of every pin.
+Every `status` list has one entry per input, in input order:
 
 - A net is `same` when both the reference and the input have it with identical
   terminals, `differs` when the input has it but the reference lacks it or has
@@ -298,7 +303,7 @@ and compared through what it exports, as `"open"` is. It prints the
 `comparison` as JSON and exits 0 when every input is identical to the
 reference, 1 when any input differs, including a difference only in notes such
 as a renamed net, and 2, with the reason on stderr and nothing on stdout,
-when an input is refused.
+when an input is refused. A saved project folder may be named as `.` or `..`.
 
 ### Mirrored boards with different pin numbers
 
@@ -323,12 +328,17 @@ is not in the open project. To compare accepted exports of twin boards from
 different boards or projects, pass both exports as two `inputs`. It compares exact net display names across boards; an unlisted or
 unconnected pin has no net (`null`). Each board must have unique, nonempty
 net names. List 1 to 16,384 pairs and use each pin at most once per side.
+A pin is known when its component's `terminals` list it; a net that lists any
+other address does not make that address known.
 Unknown pins, more than two inputs, and `report: "full"` are refused. Each
 export has an 8 MiB limit, as does the CLI's map file; over MCP, `pin_map` is
 bounded by its 16,384 pairs and the request size limit. The report shares the
 16 MiB and 16,384-entry limits. The JSON result has `matches` and `differences`: only
 mismatched pairs appear, with `reference_net` and `twin_net` added. Over the
-CLI, exit codes are 0 for agreement, 1 for differences and 2 for refused input.
+CLI, `--pin-map` exits 0 when every mapped pair is on nets of the same name,
+even if the exports differ elsewhere, such as in unmapped pins, components or
+notes; 1 when a mapped pair differs; and 2 for refused input. Exit 0 in this
+mode therefore does not mean the exports are identical.
 
 ### Net membership changes
 

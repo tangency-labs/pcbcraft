@@ -366,8 +366,12 @@ fn compare_twins_cancellable(
             if net.name.is_empty() || !names.insert(&net.name) {
                 return Err(CommandError::InvalidParams("twin comparison needs nonempty, unique net names on each board".into()));
             }
+            // Only a part's own terminals are known pins. A net listing any other address, which a
+            // directly decoded document can do, does not make that address resolvable.
             for pin in &net.terminals {
-                pins.insert((pin.part.as_str(), pin.terminal.as_str()), Some(net.name.as_str()));
+                if let Some(slot) = pins.get_mut(&(pin.part.as_str(), pin.terminal.as_str())) {
+                    *slot = Some(net.name.as_str());
+                }
             }
         }
         Ok(Some(pins))
@@ -385,7 +389,7 @@ fn compare_twins_cancellable(
         return Ok(None);
     };
     let mut differences = Vec::new();
-    let mut budget = Budget { bytes: ByteBudget(MAX_REPORT_BYTES - REPORT_HEADER_BYTES), rows_left: MAX_REPORT_ROWS };
+    let mut budget = Budget { bytes: ByteBudget(MAX_REPORT_BYTES), rows_left: MAX_REPORT_ROWS };
     for pair in mapping {
         if is_cancelled(cancelled) {
             return Ok(None);
@@ -401,7 +405,16 @@ fn compare_twins_cancellable(
             differences.push(row);
         }
     }
-    Ok(Some(json!({"matches": differences.is_empty(), "differences": differences})))
+    within_report_limit(json!({"matches": differences.is_empty(), "differences": differences})).map(Some)
+}
+
+/// Refuse a finished report whose complete compact JSON encoding exceeds the 16 MiB limit.
+/// Building it charged every row without reserving room for the fixed framing around them, so
+/// a report is refused only when its whole encoding is over the limit. Counting stops at the
+/// first byte past the limit, and nothing is buffered.
+fn within_report_limit(report: Value) -> Result<Value, CommandError> {
+    serde_json::to_writer(ByteBudget(MAX_REPORT_BYTES), &report).map_err(|_| too_large())?;
+    Ok(report)
 }
 
 /// Each listed terminal's place; a terminal listed twice keeps its first place, although
@@ -427,6 +440,12 @@ fn members(net: &Net) -> BTreeSet<Key<'_>> {
 /// Cooperative cancellation check used across multi-input export, parsing, pairing and tree builds.
 fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
     cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// The finished `reply`, or `None` when `cancelled` was set at any point before this final read,
+/// such as during the report's last serialization, which no earlier check covers.
+fn unless_cancelled(reply: Option<Value>, cancelled: &AtomicBool) -> Option<Value> {
+    reply.filter(|_| !is_cancelled(Some(cancelled)))
 }
 
 /// Zero-sized in non-test builds; lets unit tests assert export, reference-index and pairing reuse.
@@ -824,7 +843,7 @@ pub enum Detail {
     /// Counts, connectivity differences and notes for each input against the reference.
     #[default]
     Summary,
-    /// The summary plus every net with every terminal and a status for each input.
+    /// The summary plus every net with the terminals on it and a status for each input.
     Full,
 }
 
@@ -939,23 +958,15 @@ fn resolve_cancellable(
 type Assembled<'a> = (Vec<Comparison<'a>>, Option<Vec<NetRow<'a>>>);
 
 /// Compare every later netlist with the first, and for a full report list every net, all within
-/// one 16 MiB and 16,384-entry budget. `wrapped` reserves room for an enclosing object or the
-/// net list.
+/// one 16 MiB and 16,384-entry budget for their rows. The caller checks the finished report's
+/// complete encoding with [`within_report_limit`], so no room is reserved here for framing.
 fn assemble_cancellable<'a>(
     netlists: &[&'a Netlist],
     detail: Detail,
-    wrapped: bool,
     cancelled: Option<&AtomicBool>,
     stats: &mut WorkStats,
 ) -> Result<Option<Assembled<'a>>, CommandError> {
-    let headers = REPORT_HEADER_BYTES.saturating_mul(netlists.len().saturating_sub(1) + usize::from(wrapped));
-    assemble_refs(
-        netlists,
-        detail,
-        Budget { bytes: ByteBudget(MAX_REPORT_BYTES.saturating_sub(headers)), rows_left: MAX_REPORT_ROWS },
-        cancelled,
-        stats,
-    )
+    assemble_refs(netlists, detail, Budget { bytes: ByteBudget(MAX_REPORT_BYTES), rows_left: MAX_REPORT_ROWS }, cancelled, stats)
 }
 
 /// [`assemble_cancellable`] within `budget`, which every comparison and every net row draw on.
@@ -1217,7 +1228,7 @@ fn compare_inputs_inner(
         return Ok(None);
     };
     let refs: Vec<&Netlist> = netlists.iter().map(Arc::as_ref).collect();
-    let Some((comparisons, nets)) = assemble_cancellable(&refs, detail, true, cancelled, stats)? else {
+    let Some((comparisons, nets)) = assemble_cancellable(&refs, detail, cancelled, stats)? else {
         return Ok(None);
     };
     let mut report = json!({
@@ -1228,7 +1239,7 @@ fn compare_inputs_inner(
     if let Some(nets) = nets {
         report["nets"] = to_value(&nets)?;
     }
-    Ok(Some(report))
+    within_report_limit(report).map(Some)
 }
 
 /// The open project as an input.
@@ -1303,10 +1314,13 @@ impl NetlistComparisonJob {
     }
 
     /// Run parsing, export and comparison off the editor thread, stopping cooperatively if
-    /// `cancelled` is set. Returns `Ok(None)` when canceled.
+    /// `cancelled` is set. Returns `Ok(None)` when canceled, including a cancel that arrives
+    /// while the finished report is being serialized.
     pub fn run_cancellable(self, cancelled: &AtomicBool) -> Result<Option<Value>, CommandError> {
         let revision = self.source.revision;
-        Ok(self.run_report(Some(cancelled), &mut WorkStats::default())?.map(|comparison| json!({"revision": revision, "comparison": comparison})))
+        let reply =
+            self.run_report(Some(cancelled), &mut WorkStats::default())?.map(|comparison| json!({"revision": revision, "comparison": comparison}));
+        Ok(unless_cancelled(reply, cancelled))
     }
 
     fn run_report(&self, cancelled: Option<&AtomicBool>, stats: &mut WorkStats) -> Result<Option<Value>, CommandError> {
@@ -1373,7 +1387,7 @@ fn run_raw_comparison(
                 return compare_twins_cancellable(&netlists[0], &netlists[1], mapping, cancelled);
             }
             let refs: Vec<&Netlist> = netlists.iter().map(Arc::as_ref).collect();
-            let Some((comparisons, nets)) = assemble_cancellable(&refs, detail, detail == Detail::Full, cancelled, stats)? else {
+            let Some((comparisons, nets)) = assemble_cancellable(&refs, detail, cancelled, stats)? else {
                 return Ok(None);
             };
             let comparison = comparisons.first().ok_or_else(|| CommandError::Unavailable("the comparison produced no report".into()))?;
@@ -1381,7 +1395,7 @@ fn run_raw_comparison(
             if let Some(nets) = nets {
                 report["nets"] = to_value(&nets)?;
             }
-            Ok(Some(report))
+            within_report_limit(report).map(Some)
         }
         RawComparisonRef::Many(items) => {
             let mut inputs = Vec::with_capacity(items.len());

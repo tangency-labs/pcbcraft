@@ -1931,7 +1931,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("inputs").is_some());
                 assert!(props.remove("pin_map").is_some());
                 assert!(props.remove("report").is_some());
-                assert_eq!(now["params"].as_object_mut().unwrap().remove("oneOf"), Some(json!([{"required":["netlist"]}, {"required":["inputs"]}])));
+                let params = now["params"].as_object_mut().unwrap();
+                assert_eq!(params.remove("oneOf"), Some(json!([{"required":["netlist"]}, {"required":["inputs"]}])));
+                assert_eq!(params.remove("if"), Some(json!({"required":["pin_map"]})));
+                assert_eq!(params.remove("then"), Some(json!({"properties":{"inputs":{"maxItems":2},"report":{"const":"summary"}}})));
                 assert_eq!(now["params"]["required"], json!([]));
                 now["params"]["required"] = json!(["netlist"]);
             }

@@ -63,6 +63,33 @@ fn cli_compare_mapped_twins() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A saved project folder named without a file name, `.` from the folder itself or `..` from
+/// a folder inside it, is read as that project rather than refused.
+#[test]
+fn cli_compare_reads_a_project_folder_named_by_dot_or_dot_dot() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut editor = pcbcraft_engine::Session::default();
+    editor.apply("project.new", &Default::default())?;
+    let folder = dir.path().join("board");
+    let project = editor.snapshot().ok_or("missing synthetic project")?;
+    pcbcraft_storage::conversion::create(project, &folder, pcbcraft_storage::conversion::encoding_for(&folder))?;
+    let mut reader = pcbcraft_engine::Session::default();
+    reader.open_snapshot(pcbcraft_storage::preview(&folder)?);
+    let export = reader.execute(pcbcraft_engine::netlist::EXPORT_NETLIST, &Default::default())?;
+    let exported = dir.path().join("export.json");
+    fs::write(&exported, export["netlist"]["files"][0]["contents"].as_str().ok_or("missing export text")?)?;
+    let inside = folder.join("scratch");
+    fs::create_dir(&inside)?;
+    for (cwd, name) in [(&folder, "."), (&inside, "..")] {
+        let run = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).current_dir(cwd).arg("compare").arg(name).arg(&exported).output()?;
+        assert_eq!(run.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&run.stderr));
+    }
+    let missing = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).current_dir(&inside).arg("compare").arg("../absent/..").arg(&exported).output()?;
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8(missing.stderr)?.contains("../absent/.."));
+    Ok(())
+}
+
 /// The byte limit is inclusive; one extra byte is refused without printing a report.
 #[test]
 fn cli_compare_enforces_netlist_byte_limit() -> Result<(), Box<dyn std::error::Error>> {
