@@ -28,7 +28,7 @@ pub(crate) use documents::{
     ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT, historical_documents, take_board_record_writes,
 };
 pub(crate) use documents::{
-    BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, UNUSED_DOCUMENT, check_board_document_size, check_documents_size,
+    BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size, check_documents_size,
     document_row_framing_bytes, newest_format, oldest_written_format, simulation_setup_flagged,
 };
 pub mod layout;

@@ -299,6 +299,10 @@ impl Coverage {
             if params.get("expected_revision") == Some(&Value::Null) {
                 params["expected_revision"] = json!(revision);
             }
+            if id == "pcb.apply_reference_rename" {
+                let report = pair.same_reply("engine.execute", json!({"command":"pcb.preview_reference_renumber","params":{"board":params["board"],"expected_revision":revision},"inspect":false}));
+                params["token"] = report["back_annotation_preview"]["token"].clone();
+            }
             let list_parameters = |pair: &mut Pair| {
                 pair.same_reply("engine.execute", json!({"command":"parameter.list","params":{"scope":"project"}}))["parameters"].clone()
             };
@@ -846,6 +850,15 @@ fn board_cases(coverage: &mut Coverage) {
         json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":6_000_000,"y_nm":8_000_000}),
     );
     let footprint = &state["project"]["board"]["footprints"][0]["id"];
+    seed(&mut s, "schematic.set_symbol_fields", json!({"symbol":symbol,"reference":"R9"}));
+    coverage.run(
+        &s,
+        &[
+            ("pcb.preview_reference_renumber", Payload("back_annotation_preview"), json!({"board":board,"expected_revision":null})),
+            ("pcb.apply_reference_rename", Edit, json!({"board":board,"expected_revision":null})),
+        ],
+    );
+    seed(&mut s, "schematic.set_symbol_fields", json!({"symbol":symbol,"reference":"R1"}));
     let items = json!({"footprints":[footprint]});
     let mut setup = state["project"]["board"]["setup"].clone();
     setup["layers"].as_array_mut().unwrap().iter_mut().find(|layer| layer["id"] == *copper).unwrap()["name"] = json!("Signal copper");
@@ -1234,6 +1247,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.check_design",
             "pcb.check_reference_copper",
             "pcb.delete_tracks",
+            "pcb.escape_pads",
             "pcb.move_tracks",
             "pcb.reshape_tracks",
             "pcb.set_arc_tracks",
