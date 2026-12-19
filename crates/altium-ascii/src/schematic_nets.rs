@@ -129,7 +129,7 @@ impl Sheet {
             Some(b"2") => self.pins.push(pin(record, false)?),
             Some(b"17") => self.power.push((line, location(record)?, identifier(record, "TEXT")?)),
             Some(b"27") => {
-                let vertices = wire(record, MAX_VERTICES - self.vertex_count)?;
+                let vertices = wire(record, MAX_VERTICES - self.vertex_count, "wire vertex count is outside the reader limits")?;
                 self.vertex_count += vertices.len();
                 self.wires.push((line, vertices));
             }
@@ -323,10 +323,14 @@ fn pin(record: &Record, conversion: bool) -> Result<Pin, NetReadError> {
 }
 
 /// Read bounded, distinctly numbered orthogonal wire vertices in a single property pass.
-fn wire(record: &Record, remaining: usize) -> Result<Vec<Point>, NetReadError> {
+fn wire(record: &Record, remaining: usize, budget_error: &'static str) -> Result<Vec<Point>, NetReadError> {
     let line = record.line();
-    let count = usize::try_from(integer(record, "LOCATIONCOUNT")?).unwrap_or_default();
-    if !(2..=MAX_WIRE_VERTICES.min(remaining)).contains(&count) {
+    let raw = integer(record, "LOCATIONCOUNT")?;
+    if raw < 2 {
+        return Err(sheet_error(line, "wire vertex count is outside the reader limits"));
+    }
+    let count = usize::try_from(raw).ok().filter(|&count| count <= remaining).ok_or_else(|| sheet_error(line, budget_error))?;
+    if count > MAX_WIRE_VERTICES {
         return Err(sheet_error(line, "wire vertex count is outside the reader limits"));
     }
     let mut coords = vec![(None, None); count];

@@ -57,6 +57,11 @@ fn pin_type(electrical: u8, report: &mut Report) -> &'static str {
     }
 }
 
+fn reference_prefix(reference: &str) -> String {
+    let prefix: String = reference.bytes().take_while(u8::is_ascii_alphabetic).take(4).map(|b| char::from(b.to_ascii_uppercase())).collect();
+    if prefix.is_empty() { "U".to_owned() } else { prefix }
+}
+
 /// Read, build and check a project in isolation. A refused input yields no project.
 pub fn import(text: &str, name: &str) -> Result<Imported, CommandError> {
     if text.len() > MAX_TEXT_BYTES {
@@ -75,13 +80,6 @@ pub fn import(text: &str, name: &str) -> Result<Imported, CommandError> {
     }
     report.add("symbol bodies represented as native terminal-only symbols", sheet.parts.len());
     report.add("component values not read; references used as placeholders", sheet.parts.len());
-    // Reserve a temporary annotation prefix that cannot take a later source reference.
-    let used: BTreeSet<_> =
-        sheet.parts.iter().map(|part| part.reference.trim_end_matches(|ch: char| ch.is_ascii_digit()).to_ascii_uppercase()).collect();
-    let temporary_prefix = (b'A'..=b'Z')
-        .flat_map(|a| (b'A'..=b'Z').map(move |b| format!("{}{}", char::from(a), char::from(b))))
-        .find(|prefix| !used.contains(prefix))
-        .ok_or_else(|| refusal("could not reserve temporary references"))?;
     let mut documents = BTreeMap::new();
     for (index, part) in sheet.parts.iter().enumerate() {
         check_reference(&part.reference).map_err(|error| refusal(format!("{}: {error}", part.reference)))?;
@@ -97,7 +95,7 @@ pub fn import(text: &str, name: &str) -> Result<Imported, CommandError> {
             pins.push(json!({"terminal": pin.number, "at_nm": [x, y]}));
         }
         let definition = json!({"format": crate::library::SYMBOL_FORMAT_V6, "id": id, "revision": 1,
-            "name": part.reference, "reference_prefix": temporary_prefix, "default_value": part.reference, "terminals": terminals,
+            "name": part.reference, "reference_prefix": reference_prefix(&part.reference), "default_value": part.reference, "terminals": terminals,
             "units": [{"id": "main", "drawing": [], "pins": pins}]});
         documents.insert(format!("symbols/{id}.json"), definition.to_string());
     }

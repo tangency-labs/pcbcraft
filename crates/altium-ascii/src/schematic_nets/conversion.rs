@@ -39,7 +39,8 @@ pub struct ConversionSheet {
     pub segments: Vec<(Point, Point)>,
     /// Authored markers, with one stable spelling per case-insensitive name.
     pub labels: BTreeMap<Point, String>,
-    /// All pin groups, including named and unnamed singleton pins.
+    /// All pin groups, including named and unnamed singleton pins. Named groups use their
+    /// canonical authored label; unnamed groups use a unique internal key beginning with a space.
     pub nets: NetMembership,
     /// What was intentionally left out or represented differently, and how often.
     pub omissions: BTreeMap<&'static str, usize>,
@@ -105,7 +106,7 @@ pub fn read_conversion_sheet(input: impl BufRead) -> Result<ConversionSheet, Net
                 }
             }
             Some(b"27") => {
-                let vertices = wire(&record, MAX_SEGMENTS - segment_count + 1)?;
+                let vertices = wire(&record, MAX_SEGMENTS - segment_count + 1, "wire segment limit exceeded")?;
                 segment_count += vertices.len() - 1;
                 wires.push((line, vertices));
             }
@@ -161,19 +162,19 @@ pub fn read_conversion_sheet(input: impl BufRead) -> Result<ConversionSheet, Net
     let mut names = BTreeMap::<String, String>::new();
     for (_, _, name) in &markers {
         let spelling = names.entry(name.to_ascii_lowercase()).or_insert_with(|| name.clone());
-        if *spelling != *name {
-            count(&mut omissions, "case variants consolidated to a deterministic label spelling");
-            if name.as_str() < spelling.as_str() {
-                *spelling = name.clone();
-            }
+        if name.as_str() < spelling.as_str() {
+            *spelling = name.clone();
         }
     }
     let mut canonical = BTreeMap::<String, usize>::new();
     let mut electrical_names = BTreeMap::new();
     let mut labels = BTreeMap::new();
-    for (line, at, name) in markers {
-        let key = name.to_ascii_lowercase();
+    for (line, at, original) in markers {
+        let key = original.to_ascii_lowercase();
         let name = names[&key].clone();
+        if name != original {
+            count(&mut omissions, "case variants consolidated to a deterministic label spelling");
+        }
         let node = nodes[&at];
         let root = groups.root(node);
         if electrical_names.insert(root, name.clone()).is_some_and(|prior| prior != name) {
@@ -203,21 +204,18 @@ pub fn read_conversion_sheet(input: impl BufRead) -> Result<ConversionSheet, Net
         return Err(sheet_error(1, "wire or label group has no terminal"));
     }
     let mut nets = BTreeMap::new();
-    let mut used_names = BTreeSet::new();
+    let mut unnamed = 0usize;
     for (root, mut pins) in members {
         pins.sort_unstable();
-        let Some(first) = pins.first() else { continue };
+        if pins.is_empty() {
+            continue;
+        }
         let name = if let Some(name) = named_roots.remove(&root) {
             name
         } else {
-            if pins.get(1).is_some_and(|pin| pin.designator == first.designator) {
-                return Err(sheet_error(1, "automatic naming for multiple pins on the first component is unsupported"));
-            }
-            format!("Net{}_{}", first.designator, first.number)
+            unnamed += 1;
+            format!(" unnamed:{unnamed}")
         };
-        if !used_names.insert(name.to_ascii_lowercase()) {
-            return Err(sheet_error(1, "authored and automatic net names collide"));
-        }
         nets.insert(name, pins);
     }
     Ok(ConversionSheet { parts, segments, labels, nets, omissions })
@@ -300,8 +298,8 @@ fn cut_segments(
         }
     }
     for (line, point, _) in markers {
-        if !wired.contains(point) {
-            return Err(sheet_error(*line, "net marker is not on a wire"));
+        if !wired.contains(point) && !pins.contains(point) {
+            return Err(sheet_error(*line, "net marker is not on a wire or pin"));
         }
     }
     Ok((segments, points.into_iter().enumerate().map(|(i, point)| (point, i)).collect()))
