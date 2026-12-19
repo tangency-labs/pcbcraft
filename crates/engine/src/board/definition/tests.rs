@@ -855,8 +855,8 @@ fn current_format_carries_windowed_paste_openings() {
 }
 
 /// The current format also carries the format 14 records, which a format 14 file keeps without
-/// label settings. The body centre counts fabrication-layer shapes, and non-plated slots when the
-/// footprint has no body or pads.
+/// label settings. The body centre counts mounting-side fabrication-layer shapes, and non-plated
+/// slots when the footprint has no mounting-side body or pads.
 #[test]
 fn current_format_carries_format_14_records_and_bounds_their_body() {
     use crate::{
@@ -897,7 +897,7 @@ fn current_format_carries_format_14_records_and_bounds_their_body() {
     definition.layer_artwork.push(Artwork::Shape {
         layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Opposite },
         shape: Graphic {
-            geometry: Geometry::Rectangle { min: point(-6_000_000, -2_000_000), max: point(-2_000_000, 4_000_000) },
+            geometry: Geometry::Rectangle { min: point(20_000_000, 10_000_000), max: point(24_000_000, 14_000_000) },
             stroke_nm: 100_000,
             fill: Fill::None,
         },
@@ -906,7 +906,24 @@ fn current_format_carries_format_14_records_and_bounds_their_body() {
         layer: LayerRef::User { id: "guide".into() },
         shape: Graphic { geometry: Geometry::Line { from: point(50_000_000, 0), to: point(60_000_000, 0) }, stroke_nm: 100_000, fill: Fill::None },
     });
-    assert_eq!(definition.body_centre(), point(-4_000_000, 1_000_000), "fabrication shapes bound the body; user-layer guides do not");
+    assert_eq!(
+        definition.body_centre(),
+        point(2_000_000, 1_000_000),
+        "opposite-side fabrication shapes and user-layer guides do not bound the mounting-side body"
+    );
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: point(-6_000_000, -2_000_000), max: point(-2_000_000, 4_000_000) },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    });
+    assert_eq!(
+        definition.body_centre(),
+        point(-4_000_000, 1_000_000),
+        "mounting-side fabrication shapes bound the body; opposite-side fabrication shapes and user-layer guides do not"
+    );
 }
 
 /// Omitted settings put the label on the body centre: the middle of the fabrication outline, or
@@ -1997,4 +2014,53 @@ fn body_source_order_is_fabrication_then_courtyard_then_bounds() {
     assert_eq!(definition.body(), None, "an empty draft has no body");
     assert_eq!(definition.body_centre(), point(0, 0));
     assert_eq!(definition.assembly_label().position, point(0, 0));
+}
+
+/// Fabrication layer artwork on the opposite side never suppresses the courtyard or pad bounds
+/// fallback, and an offset opposite-side fabrication shape never shifts the mounting-side body
+/// centre when mounting-side fabrication geometry exists.
+#[test]
+fn opposite_fabrication_artwork_does_not_suppress_fallback_or_shift_body_centre() {
+    use crate::board::user_artwork::{Artwork as LayerArtwork, LayerRef, LocalSide, TechnicalPurpose};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.graphics = vec![GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: point(-3_000_000, 2_000_000),
+        width_nm: 2_000_000,
+        height_nm: 1_000_000,
+        rotation: 0,
+        height_min_nm: None,
+        height_max_nm: None,
+    }];
+    definition.artwork.clear();
+    definition.layer_artwork = vec![LayerArtwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Opposite },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: point(20_000_000, 10_000_000), max: point(24_000_000, 14_000_000) },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    }];
+    assert_eq!(definition.body(), Some((BodySource::Courtyard, [point(-4_000_000, 1_500_000), point(-2_000_000, 2_500_000)])));
+    assert_eq!(definition.assembly_label().position, point(-3_000_000, 2_000_000));
+
+    definition.graphics.clear();
+    let Some((BodySource::Bounds, [min, max])) = definition.body() else { panic!("pads bound the body: {:?}", definition.body()) };
+    for (got, want) in [min.x_nm, min.y_nm, max.x_nm, max.y_nm].into_iter().zip([-825_000, -300_000, 825_000, 300_000]) {
+        assert!((got - want).abs() <= 2, "{min:?} {max:?}");
+    }
+    assert!(definition.assembly_label().position.x_nm.abs() <= 2 && definition.assembly_label().position.y_nm.abs() <= 2);
+
+    definition.layer_artwork.push(LayerArtwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: point(-1_000_000, -500_000), max: point(3_000_000, 1_500_000) },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    });
+    assert_eq!(definition.body(), Some((BodySource::Fabrication, [point(-1_000_000, -500_000), point(3_000_000, 1_500_000)])));
+    assert_eq!(definition.assembly_label().position, point(1_000_000, 500_000));
 }

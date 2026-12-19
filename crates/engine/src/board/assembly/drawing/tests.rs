@@ -1039,3 +1039,124 @@ fn a_bottom_part_without_fabrication_or_courtyard_prints_its_mirrored_bounds() {
     assert_eq!(drawing.sides, [Side::Front, Side::Back]);
     assert_eq!(path_counts(&objects, kids(&objects)[1]), (2, 2), "the Board Outline and the box");
 }
+
+/// Opposite-side fabrication layer artwork does not print on the part's side, does not suppress
+/// the courtyard or pad-bounds fallbacks, and does not pull an unset assembly label away from
+/// the mounting-side body; non-body text on the mounting Fabrication layer and authored assembly
+/// label positions are retained.
+#[test]
+fn opposite_fabrication_artwork_falls_back_to_courtyard_then_bounds_and_keeps_mounting_centre() {
+    use crate::{
+        board::{
+            definition::{AssemblyLabel, CURRENT_FORMAT, GraphicPurpose},
+            drawing::VerticalAlign,
+            user_artwork::{Artwork, Content, LayerRef, LocalSide, TechnicalPurpose, Text, TextStyle},
+        },
+        library_graphics::{Geometry, Graphic},
+    };
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let fab_shape = |side, min, max| Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side },
+        shape: Graphic { geometry: Geometry::Rectangle { min, max }, stroke_nm: 100_000, fill: Fill::None },
+    };
+    let mounting_note = Artwork::Text {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+        text: Text {
+            at: point(0, -1_500_000),
+            style: TextStyle {
+                height_nm: 800_000,
+                width_nm: 800_000,
+                stroke_nm: 120_000,
+                rotation_mdeg: 0,
+                horizontal: Some(TextAlign::Middle),
+                vertical: Some(VerticalAlign::Middle),
+                mirrored: false,
+            },
+            content: Content::Literal { value: "NOTE".into() },
+        },
+    };
+    let opposite_offset = fab_shape(LocalSide::Opposite, point(12_000_000, 6_000_000), point(16_000_000, 10_000_000));
+
+    // Case 1: opposite-only fabrication artwork plus a courtyard and mounting-side non-body text.
+    let (mut s, _) = bare_board();
+    outline(&mut s);
+    add_resistor(&mut s, 10_000_000, point(10_000_000, 10_000_000), "front");
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.format = CURRENT_FORMAT.into();
+        definition.graphics.retain(|graphic| graphic.purpose == GraphicPurpose::Courtyard);
+        definition.artwork.clear();
+        for graphic in &mut definition.graphics {
+            graphic.center = COURTYARD_CENTRE;
+        }
+        definition.layer_artwork = vec![opposite_offset.clone(), mounting_note.clone()];
+    });
+    let board = view(&s);
+    let footprint = board.footprints().next().unwrap();
+    let fab_layer = board.layers().iter().find(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(Side::Front)).unwrap().id;
+    let note_paths: Vec<_> =
+        footprint.user_graphics.iter().filter(|path| path.layer == fab_layer).map(|path| (path.points.clone(), path.closed)).collect();
+    assert!(!note_paths.is_empty(), "non-body text stays on the mounting Fabrication layer");
+    let courtyard: Vec<_> = footprint
+        .graphics
+        .iter()
+        .filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard && !graphic.reference)
+        .map(|graphic| (graphic.points.clone(), graphic.closed))
+        .collect();
+    assert_eq!(courtyard.len(), 1);
+    let parts = board.assembly_parts();
+    assert_eq!(parts[0].outlines, [note_paths.as_slice(), courtyard.as_slice()].concat(), "courtyard prints alongside non-body text");
+    let expected_courtyard = point(footprint.position.x_nm + COURTYARD_CENTRE.x_nm, footprint.position.y_nm + COURTYARD_CENTRE.y_nm);
+    assert_eq!(parts[0].label.as_ref().unwrap().at, expected_courtyard, "unset label centres on the courtyard");
+
+    // An authored label position still wins over the courtyard fallback.
+    let authored = point(-300_000, 250_000);
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.assembly_label = Some(AssemblyLabel { position: Some(authored), ..Default::default() });
+    });
+    let parts = view(&s).assembly_parts();
+    assert_eq!(
+        parts[0].label.as_ref().unwrap().at,
+        point(footprint.position.x_nm + authored.x_nm, footprint.position.y_nm + authored.y_nm),
+        "authored label position survives"
+    );
+
+    // Case 2: removing the courtyard falls back to pad bounds while retaining non-body text.
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.graphics.clear();
+        definition.assembly_label = None;
+        definition.pads[1].center.x_nm += 2_000_000;
+    });
+    let board = view(&s);
+    let footprint = board.footprints().next().unwrap();
+    let parts = board.assembly_parts();
+    assert_eq!(parts[0].outlines.len(), note_paths.len() + 1, "non-body text plus one pad bounding box");
+    let (rectangle, closed) = parts[0].outlines.last().unwrap();
+    assert!(*closed && rectangle.len() == 4, "a closed rectangle: {rectangle:?}");
+    let copper: Vec<Point> = footprint.pads.iter().filter_map(|pad| pad.copper).flatten().collect();
+    let [left, top, right, bottom] = extent(rectangle);
+    for (got, want) in [left, top, right, bottom].into_iter().zip(extent(&copper)) {
+        assert!((got - want).abs() <= 1_000, "the box bounds the pads: {rectangle:?} against {copper:?}");
+    }
+    let bounds_centre = point(left + (right - left) / 2, top + (bottom - top) / 2);
+    let label_at = parts[0].label.as_ref().unwrap().at;
+    assert!((label_at.x_nm - bounds_centre.x_nm).abs() <= 10_000 && (label_at.y_nm - bounds_centre.y_nm).abs() <= 10_000);
+
+    // Case 3: offset opposite-side fabrication artwork alongside mounting-side fabrication artwork.
+    let mounting_box = fab_shape(LocalSide::Mounting, point(-1_000_000, -500_000), point(3_000_000, 1_500_000));
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.layer_artwork = vec![opposite_offset, mounting_box];
+    });
+    let board = view(&s);
+    let footprint = board.footprints().next().unwrap();
+    let parts = board.assembly_parts();
+    let [(outline_points, true)] = parts[0].outlines.as_slice() else {
+        panic!("only the mounting-side fabrication outline prints: {:?}", parts[0].outlines)
+    };
+    let [left, top, right, bottom] = extent(outline_points);
+    let mounting_centre = point(left + (right - left) / 2, top + (bottom - top) / 2);
+    assert_eq!(mounting_centre, point(footprint.position.x_nm + 1_000_000, footprint.position.y_nm + 500_000));
+    assert_eq!(parts[0].label.as_ref().unwrap().at, mounting_centre, "offset opposite artwork does not shift the unset label");
+    let drawing = board.assembly_drawing(None).unwrap();
+    let objects = objects(&drawing.bytes);
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (2, 2), "the Board Outline and the mounting-side fabrication outline");
+}

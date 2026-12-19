@@ -22,13 +22,14 @@ The PDF has one A4 landscape page per side with placed parts, top first. A side
 without parts has no page. Each page has a bookmark and carries:
 
 - every closed Board Outline drawing, cut-outs included;
-- the fabrication outlines of that side's footprints, including layer artwork on
-  that side's Fabrication layer;
-- for a part whose footprint has no fabrication outline, its courtyard; for a part
-  with neither, one rectangle around its pads, holes and non-plated slots, which turns
-  and mirrors with the part. The same source places a designator whose assembly label
-  has no position, at its centre. A placement without a pinned footprint definition
-  has no outline;
+- the mounting-side fabrication outlines of that side's footprints, including layer
+  artwork on that side's Fabrication layer (opposite-side fabrication artwork is not
+  drawn for that part and does not suppress the fallbacks below);
+- for a part whose footprint has no mounting-side fabrication outline, its courtyard;
+  for a part with neither, one rectangle around its pads, holes and non-plated slots,
+  which turns and mirrors with the part. The same mounting-side source places a
+  designator whose assembly label has no position, at its centre. A placement without
+  a pinned footprint definition has no outline;
 - each part's reference designator as searchable PDF text, centred on the
   footprint's [assembly label](../libraries/footprint-schema.md#assembly-label) position, at its
   rotation and size. A placement without a pinned footprint definition prints it

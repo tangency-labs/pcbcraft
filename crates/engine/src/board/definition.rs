@@ -808,9 +808,9 @@ pub struct ResolvedAssemblyLabel {
 /// bounds the body, centres the default assembly label and outlines the part on assembly drawings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodySource {
-    /// Fabrication graphics and artwork, including shapes on either fabrication layer.
+    /// Fabrication graphics and artwork, including shapes on the mounting-side fabrication layer.
     Fabrication,
-    /// Courtyard graphics and artwork, for a footprint without fabrication geometry.
+    /// Courtyard graphics and artwork, for a footprint without mounting-side fabrication geometry.
     Courtyard,
     /// The bounding box of the pads, holes and non-plated slots, for a footprint with neither.
     Bounds,
@@ -1312,7 +1312,12 @@ impl FootprintDefinition {
     /// origin of an empty draft. The result is clamped to the definition offset limit so defaults
     /// stay valid explicit values.
     pub fn body_centre(&self) -> Point {
-        let Some((_, [min, max])) = self.body() else { return Point { x_nm: 0, y_nm: 0 } };
+        Self::body_centre_from(self.body())
+    }
+
+    /// The clamped midpoint of a resolved [`body`](Self::body), or the origin when there is none.
+    pub(crate) fn body_centre_from(body: Option<(BodySource, [Point; 2])>) -> Point {
+        let Some((_, [min, max])) = body else { return Point { x_nm: 0, y_nm: 0 } };
         Point {
             x_nm: (min.x_nm + (max.x_nm - min.x_nm) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
             y_nm: (min.y_nm + (max.y_nm - min.y_nm) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
@@ -1320,13 +1325,21 @@ impl FootprintDefinition {
     }
 
     /// The footprint body as the first [`BodySource`] that has geometry, with the local bounding
-    /// box of that geometry as its least and greatest corners: the fabrication graphics and
-    /// artwork, including shapes on either fabrication layer; else the courtyard graphics and
-    /// artwork; else the pads, holes and non-plated slots. An empty draft has no body. Pads are
-    /// bounded by the copper contour they have on the mounting face (a mounting-face override when
-    /// they have one, the base land otherwise, nothing when that copper is omitted), so rounded
-    /// ends and corners of rotated pads are taken into account.
+    /// box of that geometry as its least and greatest corners: the mounting-side fabrication
+    /// graphics and artwork, including shapes on the mounting-side fabrication layer; else the
+    /// courtyard graphics and artwork; else the pads, holes and non-plated slots. Opposite-side
+    /// fabrication layer artwork does not bound the body or suppress the fallbacks. An empty draft
+    /// has no body. Pads are bounded by the copper contour they have on the mounting face (a
+    /// mounting-face override when they have one, the base land otherwise, nothing when that
+    /// copper is omitted), so rounded ends and corners of rotated pads are taken into account.
     pub fn body(&self) -> Option<(BodySource, [Point; 2])> {
+        self.body_with_fabrication_layer(true)
+    }
+
+    /// Like [`body`](Self::body), including mounting-side fabrication layer artwork only when the
+    /// board stackup has a Fabrication layer on the part's side to draw it on.
+    pub(crate) fn body_with_fabrication_layer(&self, has_fabrication_layer: bool) -> Option<(BodySource, [Point; 2])> {
+        use super::user_artwork::{Artwork as LayerArtwork, LayerRef, LocalSide, TechnicalPurpose};
         let corners = |center: Point, width: i64, height: i64, rotation: u16| {
             let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
             [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(rx, ry)| {
@@ -1348,9 +1361,10 @@ impl FootprintDefinition {
             .chain(
                 self.layer_artwork
                     .iter()
+                    .filter(|_| has_fabrication_layer)
                     .filter_map(|artwork| match artwork {
-                        super::user_artwork::Artwork::Shape {
-                            layer: super::user_artwork::LayerRef::Technical { purpose: super::user_artwork::TechnicalPurpose::Fabrication, .. },
+                        LayerArtwork::Shape {
+                            layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
                             shape,
                         } => Some(shape),
                         _ => None,
