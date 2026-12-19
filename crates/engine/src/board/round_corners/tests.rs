@@ -752,10 +752,21 @@ fn differential_pair_mitre_converts_to_concentric_arcs() {
     let (mut s, layer, positive, negative) = paired();
     via(&mut s, p(-40., -20.), Some(positive));
     via(&mut s, p(-50., -29.5), Some(negative));
-    // Outer conductor: apex (-40, -30), chamfer s = 1.5 mm -> (-41.5, -30) to (-40, -28.5).
-    // Inner conductor: apex (-40.5, -29.5), chamfer s = 1.0 mm -> (-41.5, -29.5) to (-40.5, -28.5).
-    let outer = add(&mut s, layer, &[p(-50., -30.), p(-41.5, -30.), p(-40., -28.5), p(-40., -20.)]);
-    let inner = add(&mut s, layer, &[p(-50., -29.5), p(-41.5, -29.5), p(-40.5, -28.5), p(-40.5, -20.)]);
+    // Constant 0.5 mm pitch along incoming, 45° mitre, and outgoing legs:
+    // outer apex (-40, -30) with chamfer 1.2 mm; inner apex (-40.5, -29.5) with chamfer
+    // 1.2 - 0.5*(sqrt(2)-1) ≈ 0.907107 mm so the diagonal gap is also 0.5 mm.
+    let shift = (500_000.0 * (std::f64::consts::SQRT_2 - 1.0)).round() as i64;
+    let outer = add(&mut s, layer, &[p(-50., -30.), p(-41.2, -30.), p(-40., -28.8), p(-40., -20.)]);
+    let inner = add(
+        &mut s,
+        layer,
+        &[
+            p(-50., -29.5),
+            Point { x_nm: -41_200_000 - shift, y_nm: -29_500_000 },
+            Point { x_nm: -40_500_000, y_nm: -28_800_000 + shift },
+            p(-40.5, -20.),
+        ],
+    );
     let both: Vec<Uuid> = outer.iter().chain(&inner).copied().collect();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
 
