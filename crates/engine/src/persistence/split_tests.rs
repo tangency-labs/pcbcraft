@@ -670,8 +670,10 @@ fn a_format_placement_columns_is_refused_by_a_reader_up_to_79() {
     use super::documents::{COMMENT_PROJECT_FORMAT, PLACEMENT_COLUMNS_PROJECT_FORMAT, refuse_newer_format};
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"PlacementFormat", "create_board":true})).unwrap();
-    let board = s.project().unwrap().boards().next().unwrap();
-    let layer = board.layers()[0].id;
+    let (board_id, layer) = {
+        let board = s.project().unwrap().boards().next().unwrap();
+        (board.target.board, board.layers()[0].id)
+    };
     apply(
         &mut s,
         crate::board::output_recipe::SET_OUTPUT_RECIPE,
@@ -679,7 +681,7 @@ fn a_format_placement_columns_is_refused_by_a_reader_up_to_79() {
             "recipe": Uuid::from_u128(0x80),
             "content": {
                 "name": "JLC",
-                "board": board.target.board,
+                "board": board_id,
                 "units": "mm",
                 "file_stem": "jlc",
                 "gerber_layers": [layer],
