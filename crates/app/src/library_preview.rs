@@ -4,6 +4,8 @@ use pcbcraft_engine::board::{
     definition::{CopperBinding, FootprintDefinition, GraphicPurpose},
     user_artwork::{self, Path},
 };
+use pcbcraft_engine::schematic::Point;
+use std::sync::Arc;
 
 /// Preview navigation is local presentation state and never changes a pinned definition.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,19 +111,38 @@ impl FootprintProjection {
     }
 }
 
-/// The silkscreen a placement prints, in local footprint coordinates: the definition's own
-/// `silkscreen` paths, then the `REF` sample designator the Footprint Editor previews when the
-/// definition generates a reference. Each path carries the default board silkscreen stroke; the
-/// flag marks the designator strokes. A definition without a reference font yields no designator.
-fn silkscreen_paths(definition: &FootprintDefinition) -> Vec<(Path, bool)> {
-    let style = pcbcraft_engine::board::silkscreen::Settings::default();
-    let path = |points, closed, reference| (Path { points, closed, stroke_nm: style.stroke_width_nm, triangles: Vec::new() }, reference);
-    let mut paths: Vec<_> = definition.silkscreen.iter().map(|silk| path(silk.points.clone(), silk.closed, false)).collect();
-    if definition.reference.is_some() {
-        let (reference, _) = definition.reference_preview("REF", style, pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET);
-        paths.extend(reference.into_iter().map(|points| path(points, false, true)));
+/// Designator strokes cached with the definition they were laid out for.
+type CachedReference = (Arc<FootprintDefinition>, Arc<[Vec<Point>]>);
+
+/// The `REF` sample designator the Footprint Editor previews, in local footprint coordinates, or
+/// no strokes when the definition has no reference font. Like the editor, the layout is computed
+/// once and reused while zoom and pan only reproject it: it is cached in `ctx`'s temporary data
+/// per library item and revision, and recomputed whenever the painted definition differs from the
+/// cached one, so two conflicting copies of one revision never share strokes.
+fn reference_strokes(ctx: &egui::Context, definition: &FootprintDefinition) -> Arc<[Vec<Point>]> {
+    if definition.reference.is_none() {
+        return Arc::from(Vec::new());
     }
-    paths
+    let id = egui::Id::unique(("library_preview_reference", &definition.library, &definition.id, definition.revision));
+    if let Some((cached, strokes)) = ctx.data(|data| data.get_temp::<CachedReference>(id))
+        && *cached == *definition
+    {
+        return strokes;
+    }
+    let style = pcbcraft_engine::board::silkscreen::Settings::default();
+    let strokes: Arc<[_]> = definition.reference_preview("REF", style, pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET).0.into();
+    ctx.data_mut(|data| data.insert_temp::<CachedReference>(id, (Arc::new(definition.clone()), strokes.clone())));
+    strokes
+}
+
+/// The silkscreen a placement prints, in local footprint coordinates: the definition's own
+/// `silkscreen` paths, then the `reference` designator strokes. Each path carries the default
+/// board silkscreen stroke; the flag marks the designator strokes.
+fn silkscreen_paths(definition: &FootprintDefinition, reference: &[Vec<Point>]) -> Vec<(Path, bool)> {
+    let stroke_nm = pcbcraft_engine::board::silkscreen::Settings::default().stroke_width_nm;
+    let path = |points, closed, reference| (Path { points, closed, stroke_nm, triangles: Vec::new() }, reference);
+    let silkscreen = definition.silkscreen.iter().map(|silk| path(silk.points.clone(), silk.closed, false));
+    silkscreen.chain(reference.iter().map(|points| path(points.clone(), false, true))).collect()
 }
 
 /// Fit all physical features while retaining the existing margins on pads and artwork.
@@ -169,7 +190,7 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
         pcbcraft_engine::library::sources::inventory::upright_import_labels(artwork.to_mut(), fields.to_mut());
     }
     let paths: Vec<_> = user_artwork::paths(&artwork, &fields, None, |_| true).map(|(_, path)| path).collect();
-    let silkscreen = silkscreen_paths(definition);
+    let silkscreen = silkscreen_paths(definition, &reference_strokes(painter.ctx(), definition));
     let fitted: Vec<_> = paths.iter().chain(silkscreen.iter().map(|(path, _)| path)).collect();
     let projection = footprint_projection(rect, definition, &fitted, zoom, pan);
     let scale = projection.scale;
@@ -409,7 +430,9 @@ mod tests {
         let far = Point { x_nm: 9_000_000, y_nm: 0 };
         definition.silkscreen = vec![SilkPath { points: vec![Point { x_nm: 9_000_000, y_nm: -1_000_000 }, far], closed: false }];
 
-        let without_reference = silkscreen_paths(&definition);
+        let ctx = egui::Context::default();
+        assert!(reference_strokes(&ctx, &definition).is_empty());
+        let without_reference = silkscreen_paths(&definition, &[]);
         assert_eq!(without_reference.len(), 1);
         assert!(!without_reference[0].1);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.));
@@ -420,8 +443,25 @@ mod tests {
         assert!((edge - rect.right()).abs() < 0.01);
 
         definition.reference = Some("pcbcraft-technical-1".into());
-        let with_reference = silkscreen_paths(&definition);
+        let strokes = reference_strokes(&ctx, &definition);
+        assert!(!strokes.is_empty(), "the REF designator adds strokes");
+        let with_reference = silkscreen_paths(&definition, &strokes);
+        assert_eq!(with_reference.len(), 1 + strokes.len());
         assert!(with_reference.iter().skip(1).all(|(path, reference)| *reference && !path.points.is_empty()));
-        assert!(with_reference.len() > 1, "the REF designator adds strokes");
+    }
+
+    /// Repaints reuse the designator layout; a different definition under the same item and
+    /// revision, such as a conflicting copy, is laid out again (#1751).
+    #[test]
+    fn reference_layout_is_cached_per_definition() {
+        use pcbcraft_engine::authoring::{Item, Kind};
+
+        let ctx = egui::Context::default();
+        let mut definition = Item::new(Kind::Footprint).unwrap().footprint().unwrap();
+        definition.reference = Some("pcbcraft-technical-1".into());
+        let first = reference_strokes(&ctx, &definition);
+        assert!(Arc::ptr_eq(&first, &reference_strokes(&ctx, &definition)));
+        definition.pads[0].center.x_nm += 1_000_000;
+        assert!(!Arc::ptr_eq(&first, &reference_strokes(&ctx, &definition)));
     }
 }
