@@ -46,6 +46,7 @@ struct Edit {
     held: bool,
     handle: Option<Handle>,
     radial: Option<RadialDrag>,
+    rounded_edge: Option<RoundedEdgeDrag>,
 }
 
 #[derive(Clone, Debug)]
@@ -54,11 +55,49 @@ struct RadialDrag {
     last: Option<(i64, Result<Drawing, String>)>,
 }
 
+/// Live resize state when dragging one straight side of a rounded rectangle outline.
+#[derive(Clone, Debug)]
+struct RoundedEdgeDrag {
+    side: pcbcraft_engine::board::drawing::dimensions::RoundedRectSide,
+    fixed_nm: i64,
+    start_coord_nm: i64,
+    origin_snapped: Point,
+    origin_unsnapped: Point,
+    last_size: Option<i64>,
+    last_valid: Drawing,
+    last_target: Option<Point>,
+    error: Option<String>,
+}
+
+impl RoundedEdgeDrag {
+    /// Compute the target side position from `pointer` while preserving the initial grab offset
+    /// along the resize axis, matching ordinary path-edge dragging.
+    fn target(&self, camera: &Camera, rect: Rect, pointer: Pos2, bypass_snap: bool) -> Point {
+        let (current, origin) =
+            if bypass_snap { (camera.unsnapped(pointer, rect), self.origin_unsnapped) } else { (camera.snap(pointer, rect), self.origin_snapped) };
+        let dx = current.x_nm.saturating_sub(origin.x_nm);
+        let dy = current.y_nm.saturating_sub(origin.y_nm);
+        match self.side {
+            pcbcraft_engine::board::drawing::dimensions::RoundedRectSide::Left
+            | pcbcraft_engine::board::drawing::dimensions::RoundedRectSide::Right => {
+                Point { x_nm: self.start_coord_nm.saturating_add(dx), y_nm: current.y_nm }
+            }
+            pcbcraft_engine::board::drawing::dimensions::RoundedRectSide::Top
+            | pcbcraft_engine::board::drawing::dimensions::RoundedRectSide::Bottom => {
+                Point { x_nm: current.x_nm, y_nm: self.start_coord_nm.saturating_add(dy) }
+            }
+        }
+    }
+}
+
 impl Edit {
     /// Keep arc centers and endpoints together for both the paint pass and the final command.
     fn preview(&self) -> Result<Drawing, String> {
         if let Some(radial) = &self.radial {
             return radial.last.as_ref().map(|(_, result)| result.clone()).unwrap_or_else(|| Err("Choose a radius.".into()));
+        }
+        if let Some(rounded) = &self.rounded_edge {
+            return Ok(rounded.last_valid.clone());
         }
         let mut candidate = self.drawing.clone();
         if !candidate.arcs.is_empty()
@@ -446,6 +485,49 @@ fn hit(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, drawing:
     canvas.hit_edge(pointer, path(drawing)) || (drawing.filled && canvas.hit_body(pointer, path(drawing)))
 }
 
+/// Return the closest straight side edge handle of a rounded rectangle under `pointer`,
+/// giving corner arcs priority only when an arc is within tolerance and at least as close as the
+/// nearest straight side (so dragging an arc or tangent join still translates the whole outline).
+fn rounded_rect_edge_hit(pointer: Pos2, camera: &Camera, rect: Rect, drawing: &Drawing) -> Option<Handle> {
+    let rr = pcbcraft_engine::board::drawing::dimensions::rounded_rect(drawing)?;
+    let screen = |point| camera.screen(point, rect);
+    let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+    let arc_tol = 5. + drawing.stroke_nm.unwrap_or_default() as f32 * scale * 0.5;
+    let arc_distance = drawing
+        .arcs
+        .iter()
+        .filter_map(|arc| {
+            let geometry = drawing.arc_geometry(arc).ok()?;
+            // Use the same projected joins as the sides. Converting the pointer back to
+            // integer board coordinates can move it several nanometres at high zoom.
+            let ends = pointer.distance(screen(geometry.start_point())).min(pointer.distance(screen(geometry.end_point())));
+            let mut radial = pointer - screen(arc.center);
+            if camera.mirrored() {
+                radial.x = -radial.x;
+            }
+            let distance = if geometry.contains_angle(f64::from(radial.y).atan2(f64::from(radial.x))) {
+                ends.min((radial.length() - geometry.radius() as f32 * scale).abs())
+            } else {
+                ends
+            };
+            Some(distance)
+        })
+        .fold(f32::INFINITY, f32::min);
+    let edge_tol = drawing.stroke_nm.map_or(6., |w| (w as f32 * scale / 2.).max(6.));
+    let n = drawing.points.len();
+    let side = (0..n)
+        .filter(|&i| rr.side_of_edge(i).is_some())
+        .filter_map(|i| {
+            let (_, distance) = crate::path_edit::projection(pointer, screen(drawing.points[i]), screen(drawing.points[(i + 1) % n]));
+            (distance <= edge_tol).then_some((i, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if arc_distance <= arc_tol && side.is_none_or(|(_, d)| arc_distance <= d) {
+        return None;
+    }
+    side.map(|(i, _)| Handle::Edge(i))
+}
+
 /// Prefer selected handles, then another edge. A selected closed path can be moved by its
 /// interior when no edge is hit. Open-path edge drags continue to translate the whole path.
 /// Prefer selected handles, then visible drawing ink, using the same resolved text as paint.
@@ -459,7 +541,13 @@ fn drag_target<'a>(
 ) -> Option<(&'a Drawing, Option<Handle>)> {
     let canvas = Canvas { camera, rect };
     let handle = |drawing: &'a Drawing| {
-        if drawing.is_anchored() || !drawing.arcs.is_empty() {
+        if drawing.is_anchored() {
+            return hit(pointer, camera, rect, view, drawing).then_some((drawing, None));
+        }
+        if !drawing.arcs.is_empty() {
+            if let Some(edge_handle) = rounded_rect_edge_hit(pointer, camera, rect, drawing) {
+                return Some((drawing, Some(edge_handle)));
+            }
             return hit(pointer, camera, rect, view, drawing).then_some((drawing, None));
         }
         let handle = canvas.handle(pointer, path(drawing))?;
@@ -825,6 +913,24 @@ pub(super) fn interact(
             let radial = radial_center(view, drawing)
                 .filter(|center| !move_requested && camera.screen(*center, rect).distance(origin) > 6. && hit(origin, camera, rect, view, drawing))
                 .map(|center| RadialDrag { center, last: None });
+            let rounded_edge = (!move_requested && !state.zone).then_some(handle).flatten().and_then(|h| match h {
+                Handle::Edge(edge) => {
+                    let rr = pcbcraft_engine::board::drawing::dimensions::rounded_rect(drawing)?;
+                    let side = rr.side_of_edge(edge)?;
+                    Some(RoundedEdgeDrag {
+                        side,
+                        fixed_nm: rr.fixed_coord(side),
+                        start_coord_nm: rr.moving_coord(side),
+                        origin_snapped: camera.snap(origin, rect),
+                        origin_unsnapped: camera.unsnapped(origin, rect),
+                        last_size: None,
+                        last_valid: drawing.clone(),
+                        last_target: None,
+                        error: None,
+                    })
+                }
+                Handle::Vertex(_) => None,
+            });
             state.select(Some(drawing.id.to_string()));
             state.edit = Some(Edit {
                 source,
@@ -833,6 +939,7 @@ pub(super) fn interact(
                 held: !move_requested,
                 handle,
                 radial,
+                rounded_edge,
             });
         }
     }
@@ -850,6 +957,29 @@ pub(super) fn interact(
                     if edit.drawing.closed { solver::circle(view, &edit.drawing, 2 * radius) } else { solver::resize(&edit.drawing, 0, radius) };
                 radial.last = Some((radius, result));
             }
+        } else if let Some(pointer) = pointer
+            && let Some(rounded) = &mut edit.rounded_edge
+        {
+            use pcbcraft_engine::board::drawing::dimensions::RoundedRect;
+            let at = rounded.target(camera, rect, pointer, modifiers.alt);
+            let dim_edit = RoundedRect::resize_edit(rounded.side, rounded.fixed_nm, at);
+            let (_, _, size_nm) = RoundedRect::command_params(rounded.side, rounded.fixed_nm, at);
+            if rounded.last_size != Some(size_nm) {
+                rounded.last_size = Some(size_nm);
+                match view.preview_outline_dimension(edit.drawing.id, dim_edit) {
+                    Ok(plan) => {
+                        let mut next = edit.drawing.clone();
+                        next.points = plan.after;
+                        next.arcs = plan.arcs;
+                        rounded.last_valid = next;
+                        rounded.last_target = Some(at);
+                        rounded.error = None;
+                    }
+                    Err(error) => {
+                        rounded.error = Some(error.to_string());
+                    }
+                }
+            }
         } else if let Some(pointer) = pointer {
             let canvas = Canvas { camera, rect };
             let external = drawings.iter().filter(|drawing| drawing.id != edit.drawing.id).flat_map(|drawing| drawing.points.iter().copied());
@@ -858,6 +988,27 @@ pub(super) fn interact(
         let completed = if edit.held { response.drag_stopped_by(PointerButton::Primary) } else { response.clicked() && !move_requested };
         if completed {
             if response.contains_pointer() {
+                if let Some(rounded) = &edit.rounded_edge {
+                    if let Some(error) = &rounded.error {
+                        out.error = Some(error.clone());
+                        state.edit = None;
+                        return out;
+                    }
+                    if rounded.last_valid != edit.drawing
+                        && let Some(target) = rounded.last_target
+                    {
+                        let (dim, anchor, value_nm) =
+                            pcbcraft_engine::board::drawing::dimensions::RoundedRect::command_params(rounded.side, rounded.fixed_nm, target);
+                        out.command = Some(command(
+                            edit.source,
+                            pcbcraft_engine::SET_OUTLINE_DIMENSION,
+                            json!({"drawing": edit.drawing.id, "dimension": dim, "anchor": anchor, "value_nm": value_nm}),
+                        ));
+                        state.committed = Some(rounded.last_valid.clone());
+                    }
+                    state.edit = None;
+                    return out;
+                }
                 let mut candidate = match edit.preview() {
                     Ok(d) => d,
                     Err(error) => {
@@ -1242,7 +1393,7 @@ mod tests {
         }
         let source = h.state().views.active.input(h.state().session()).unwrap();
         let drag = Drag::new(Canvas { camera: &camera, rect }, path(drawing), rect.center(), None);
-        let mut edit = Edit { source, drawing: drawing.clone(), drag, held: true, handle: None, radial: None };
+        let mut edit = Edit { source, drawing: drawing.clone(), drag, held: true, handle: None, radial: None, rounded_edge: None };
         for dx in [5_000_000, 10_000_000] {
             for (p, original) in edit.drag.points.iter_mut().zip(&drawing.points) {
                 p.x_nm = original.x_nm + dx;
@@ -1407,5 +1558,176 @@ mod tests {
         assert!(h.state().views.active.board.drawing.draft.is_none());
         assert_eq!(h.state().session().project().unwrap().boards().next().unwrap().tracks().len(), 255);
         assert_eq!(h.state().session().revision(), revision + 1);
+    }
+
+    /// Comparing straight-side and corner-arc distances lets a press on a short straight side
+    /// near a fillet join pick the side-resize handle, while a press on the arc or at the join
+    /// still translates the whole outline.
+    #[test]
+    fn rounded_rect_side_hit_compares_arc_and_side_distances() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1400., 900.));
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        h.run();
+        let layer = h
+            .state()
+            .session()
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let pt = |x, y| Point { x_nm: x, y_nm: y };
+        // 10 × 10 mm rectangle with 4 mm corners -> 2 mm straight sides between tangent joins.
+        let points = vec![
+            pt(0, 4_000_000),
+            pt(4_000_000, 0),
+            pt(6_000_000, 0),
+            pt(10_000_000, 4_000_000),
+            pt(10_000_000, 6_000_000),
+            pt(6_000_000, 10_000_000),
+            pt(4_000_000, 10_000_000),
+            pt(0, 6_000_000),
+        ];
+        let arcs = vec![
+            json!({"edge": 0, "center": pt(4_000_000, 4_000_000), "direction": "clockwise"}),
+            json!({"edge": 2, "center": pt(6_000_000, 4_000_000), "direction": "clockwise"}),
+            json!({"edge": 4, "center": pt(6_000_000, 6_000_000), "direction": "clockwise"}),
+            json!({"edge": 6, "center": pt(4_000_000, 6_000_000), "direction": "clockwise"}),
+        ];
+        let rev = h.state().session().revision();
+        h.state_mut()
+            .run(pcbcraft_engine::ADD_DRAWING, &json!({"layer": layer, "points": points, "arcs": arcs, "closed": true, "expected_revision": rev}));
+        h.run();
+        let view = h.state().session().project().unwrap().boards().next().unwrap();
+        let drawings = view.drawings();
+        let drawing = &drawings[0];
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(600., 600.));
+        let mut camera = Camera::default();
+        // Low zoom so the entire 2 mm side sits well inside the 5 px arc tolerance of both joins.
+        camera.set_zoom(0.2);
+        camera.center_on(pt(5_000_000, 5_000_000));
+
+        // Pointer on the short top straight side near its join: closer to side (0 px) than arc (> 0 px).
+        let on_short_side = camera.screen(pt(5_000_000, 0), rect);
+        assert!(matches!(rounded_rect_edge_hit(on_short_side, &camera, rect, drawing), Some(Handle::Edge(1))));
+        assert!(matches!(
+            drag_target(on_short_side, &camera, rect, view, Some(drawing), &drawings).map(|(d, handle)| (d.id, handle)),
+            Some((id, Some(Handle::Edge(1)))) if id == drawing.id
+        ));
+
+        // Pointer on the top-left corner arc midpoint: closer to arc (0 px) -> whole-outline translate.
+        let on_arc = camera.screen(drawing.arc_geometry(&drawing.arcs[0]).unwrap().midpoint(), rect);
+        assert!(rounded_rect_edge_hit(on_arc, &camera, rect, drawing).is_none());
+        assert!(matches!(
+            drag_target(on_arc, &camera, rect, view, Some(drawing), &drawings).map(|(d, handle)| (d.id, handle)),
+            Some((id, None)) if id == drawing.id
+        ));
+
+        // Pointer right on the tangent join (0 == 0 tie): arc wins -> whole-outline translate.
+        let on_join = camera.screen(pt(4_000_000, 0), rect);
+        assert!(rounded_rect_edge_hit(on_join, &camera, rect, drawing).is_none());
+    }
+
+    /// A displayed join far from the origin must still tie with its side at maximum zoom.
+    #[test]
+    fn rounded_rect_high_zoom_join_moves_outline_but_nearby_side_resizes() {
+        let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+        let join = pt(200_000_000, 0);
+        let drawing = Drawing {
+            id: uuid::Uuid::nil(),
+            layer: uuid::Uuid::nil(),
+            points: vec![pt(198_000_000, 2_000_000), join, pt(208_000_000, 0), pt(208_000_000, 10_000_000), pt(198_000_000, 10_000_000)],
+            arcs: vec![pcbcraft_engine::board::drawing::DrawingArc {
+                edge: 0,
+                center: pt(200_000_000, 2_000_000),
+                direction: pcbcraft_engine::board::arc::Direction::Clockwise,
+            }],
+            closed: true,
+            filled: false,
+            stroke_nm: None,
+            text: None,
+            code: None,
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(600., 600.));
+        let mut camera = Camera::default();
+        camera.set_zoom(1024.);
+        for mirrored in [false, true] {
+            camera.set_mirrored(mirrored);
+            camera.center_on(join);
+            let at = camera.screen(join, rect);
+            assert!(rounded_rect_edge_hit(at, &camera, rect, &drawing).is_none());
+            let along = at + egui::vec2(if mirrored { -1. } else { 1. }, 0.);
+            assert!(matches!(rounded_rect_edge_hit(along, &camera, rect, &drawing), Some(Handle::Edge(1))));
+        }
+    }
+
+    /// Dragging a rounded side captures the grab offset at pointer press so a parallel drag with
+    /// snapping off leaves the outline unchanged and a perpendicular drag applies the exact delta.
+    #[test]
+    fn rounded_edge_drag_preserves_grab_offset() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1400., 900.));
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        h.run();
+        let layer = h
+            .state()
+            .session()
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let rev = h.state().session().revision();
+        let pts = [(0, 0), (80_000_000, 0), (80_000_000, 50_000_000), (0, 50_000_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+        h.state_mut().run(pcbcraft_engine::ADD_DRAWING, &json!({"layer": layer, "points": pts, "closed": true, "expected_revision": rev}));
+        h.run();
+        let id = h.state().session().project().unwrap().boards().next().unwrap().drawings()[0].id;
+        let rev = h.state().session().revision();
+        h.state_mut()
+            .run(pcbcraft_engine::EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev, "drawing": id, "style": "round", "size_nm": 2_000_000}));
+        h.run();
+        let drawing = h.state().session().project().unwrap().boards().next().unwrap().drawings()[0].clone();
+        let rr = pcbcraft_engine::board::drawing::dimensions::rounded_rect(&drawing).unwrap();
+        let side = pcbcraft_engine::board::drawing::dimensions::RoundedRectSide::Right;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut camera = Camera::default();
+        camera.set_zoom(1.0);
+        camera.set_snap_nm(1_000_000);
+        camera.center_on(Point { x_nm: 40_000_000, y_nm: 25_000_000 });
+
+        // Press slightly inside the right side (79.4 mm instead of 80.0 mm).
+        let press_pos = camera.screen(Point { x_nm: 79_400_000, y_nm: 25_000_000 }, rect);
+        let drag = RoundedEdgeDrag {
+            side,
+            fixed_nm: rr.fixed_coord(side),
+            start_coord_nm: rr.moving_coord(side),
+            origin_snapped: camera.snap(press_pos, rect),
+            origin_unsnapped: camera.unsnapped(press_pos, rect),
+            last_size: None,
+            last_valid: drawing,
+            last_target: None,
+            error: None,
+        };
+
+        // Purely vertical drag (same X = 79.4 mm) leaves right side at 80 mm with or without snap.
+        let parallel_pos = camera.screen(Point { x_nm: 79_400_000, y_nm: 35_000_000 }, rect);
+        assert_eq!(drag.target(&camera, rect, parallel_pos, true).x_nm, 80_000_000);
+        assert_eq!(drag.target(&camera, rect, parallel_pos, false).x_nm, 80_000_000);
+
+        // Moving +5 mm right (to 84.4 mm) shifts the right side from 80 mm to 85 mm cleanly.
+        let perp_pos = camera.screen(Point { x_nm: 84_400_000, y_nm: 35_000_000 }, rect);
+        assert!((drag.target(&camera, rect, perp_pos, true).x_nm - 85_000_000).abs() <= 10_000);
+        assert_eq!(drag.target(&camera, rect, perp_pos, false).x_nm, 85_000_000);
     }
 }

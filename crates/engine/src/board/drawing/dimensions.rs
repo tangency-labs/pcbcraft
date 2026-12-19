@@ -7,13 +7,15 @@
 //! themselves are not stored: the accepted vertices are the saved result.
 
 use super::{
-    Drawing, Drawings,
+    Drawing, DrawingArc, Drawings,
     corners::{collect_other_outlines, offset_along_edge, point_in_polygon, resolve_candidate_profile, segments_intersect, to_outline_path},
 };
 use crate::{
     CommandError, Project, Session,
     board::{
-        geometry::{ArcEdge, segment_meets_arc},
+        arc::geometry::ArcGeometry,
+        drc::{ContourEdge, contour_edge_crossings, contour_edges_meet},
+        geometry::{ArcEdge, any_segment_arc_contact, segment_meets_arc},
         setup::LayerPurpose,
         view::BoardView,
     },
@@ -136,6 +138,577 @@ pub struct OutlineDimensionPlan {
     pub before: Vec<Point>,
     /// Vertices after the edit; same count and order as `before`.
     pub after: Vec<Point>,
+    /// Updated circular-arc edges when resizing a rounded rectangle; empty for straight outlines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arcs: Vec<DrawingArc>,
+}
+
+/// One of the four axis-aligned sides of a rounded rectangle outline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundedRectSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Corner geometry for one of the four corners of a [`RoundedRect`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoundedRectCorner {
+    /// Unrounded corner at one vertex of the outline.
+    Sharp { vertex: usize },
+    /// Quarter-circle tangent fillet arc at one corner of the outline.
+    Rounded { arc_index: usize, start_vertex: usize, end_vertex: usize, rx_nm: i64, ry_nm: i64 },
+}
+
+impl RoundedRectCorner {
+    /// Horizontal setback consumed by this corner along the top or bottom side.
+    fn rx_nm(self) -> i64 {
+        match self {
+            Self::Sharp { .. } => 0,
+            Self::Rounded { rx_nm, .. } => rx_nm,
+        }
+    }
+
+    /// Vertical setback consumed by this corner along the left or right side.
+    fn ry_nm(self) -> i64 {
+        match self {
+            Self::Sharp { .. } => 0,
+            Self::Rounded { ry_nm, .. } => ry_nm,
+        }
+    }
+}
+
+/// A closed axis-aligned rectangle with one to four convex tangent 90° corner arcs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundedRect {
+    x_min: i64,
+    x_max: i64,
+    y_min: i64,
+    y_max: i64,
+    /// Straight edge indices in `[Left, Right, Top, Bottom]` order.
+    sides: [usize; 4],
+    /// Corner records in `[TopLeft, TopRight, BottomRight, BottomLeft]` order.
+    corners: [RoundedRectCorner; 4],
+}
+
+/// Grid tolerance in nanometres when recognizing axis-aligned rounded-rectangle edges and arcs.
+const ROUNDED_RECT_TOL_NM: i64 = 2;
+
+/// Format a nanometre length in millimetres without trailing fractional zeroes for refusal text.
+fn format_mm_nm(nm: i64) -> String {
+    let sign = if nm < 0 { "-" } else { "" };
+    let abs = nm.unsigned_abs();
+    let whole = abs / 1_000_000;
+    let frac = abs % 1_000_000;
+    if frac == 0 {
+        format!("{sign}{whole} mm")
+    } else {
+        let mut s = format!("{frac:06}");
+        while s.ends_with('0') {
+            s.pop();
+        }
+        format!("{sign}{whole}.{s} mm")
+    }
+}
+
+/// Map `(is_right, is_bottom)` to a `[TopLeft, TopRight, BottomRight, BottomLeft]` corner slot.
+fn corner_slot(is_right: bool, is_bottom: bool) -> usize {
+    match (is_right, is_bottom) {
+        (false, false) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+        (false, true) => 3,
+    }
+}
+
+/// Recognize a closed axis-aligned rectangle whose corners have one to four convex tangent 90°
+/// arcs. Returns `None` for straight outlines, open paths, circles, D-shapes, concave cutouts, or
+/// non-rectangular curved outlines.
+pub fn rounded_rect(drawing: &Drawing) -> Option<RoundedRect> {
+    let n = drawing.points.len();
+    if !drawing.closed || drawing.arcs.is_empty() || drawing.is_anchored() || drawing.arcs.len() > 4 || n != 4 + drawing.arcs.len() {
+        return None;
+    }
+    let (x_min, x_max) = extent(&drawing.points, 0)?;
+    let (y_min, y_max) = extent(&drawing.points, 1)?;
+    if x_max <= x_min || y_max <= y_min {
+        return None;
+    }
+    let near = |a: i64, b: i64| (a - b).abs() <= ROUNDED_RECT_TOL_NM;
+    let classify_bound = |coord: i64, min: i64, max: i64| -> Option<bool> {
+        if coord == min {
+            Some(false)
+        } else if coord == max {
+            Some(true)
+        } else {
+            let d_min = (coord - min).abs();
+            let d_max = (coord - max).abs();
+            if d_min <= ROUNDED_RECT_TOL_NM && d_min <= d_max {
+                Some(false)
+            } else if d_max <= ROUNDED_RECT_TOL_NM {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    };
+    let mut sides: [Option<usize>; 4] = [None; 4];
+    let mut corners: [Option<RoundedRectCorner>; 4] = [None; 4];
+    let mut arc_vertices = [false; 8];
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let (a, b) = (drawing.points[i], drawing.points[next]);
+        if let Ok(arc_index) = drawing.arcs.binary_search_by_key(&i, |arc| arc.edge) {
+            let arc = drawing.arcs[arc_index];
+            let geom = drawing.arc_geometry(&arc).ok()?;
+            if (geom.sweep() - std::f64::consts::FRAC_PI_2).abs() > 1e-2 {
+                return None;
+            }
+            // Identify which endpoint sits on a horizontal boundary (x == cx) and which on a
+            // vertical boundary (y == cy). Try exact matches before the 2 nm tolerance fallback so
+            // small valid rounded rectangles remain unambiguous.
+            let assign_error = |h: Point, v: Point, tol: i64| -> Option<i64> {
+                let hy = (h.y_nm - y_min).abs().min((h.y_nm - y_max).abs());
+                let hx = (h.x_nm - arc.center.x_nm).abs();
+                let vx = (v.x_nm - x_min).abs().min((v.x_nm - x_max).abs());
+                let vy = (v.y_nm - arc.center.y_nm).abs();
+                (hy <= tol && hx <= tol && vx <= tol && vy <= tol).then_some(hy + hx + vx + vy)
+            };
+            let match_endpoints = |tol: i64| match (assign_error(a, b, tol), assign_error(b, a, tol)) {
+                (Some(e_ab), Some(e_ba)) => Some(if e_ab <= e_ba { (a, b) } else { (b, a) }),
+                (Some(_), None) => Some((a, b)),
+                (None, Some(_)) => Some((b, a)),
+                (None, None) => None,
+            };
+            let (h_pt, v_pt) = match_endpoints(0).or_else(|| match_endpoints(ROUNDED_RECT_TOL_NM))?;
+            let is_right = classify_bound(v_pt.x_nm, x_min, x_max)?;
+            let is_bottom = classify_bound(h_pt.y_nm, y_min, y_max)?;
+            let x_side = if is_right { x_max } else { x_min };
+            let y_side = if is_bottom { y_max } else { y_min };
+            let rx_nm = (x_side - arc.center.x_nm).abs();
+            let ry_nm = (y_side - arc.center.y_nm).abs();
+            if rx_nm <= 0 || ry_nm <= 0 || (rx_nm - ry_nm).abs() > ROUNDED_RECT_TOL_NM {
+                return None;
+            }
+            if (is_right && arc.center.x_nm >= x_max)
+                || (!is_right && arc.center.x_nm <= x_min)
+                || (is_bottom && arc.center.y_nm >= y_max)
+                || (!is_bottom && arc.center.y_nm <= y_min)
+            {
+                return None;
+            }
+            // Reject concave fillets and 270° arcs: a convex corner arc's midpoint sits strictly
+            // in the quadrant between its center and the virtual outer rectangle corner.
+            let mid = geom.midpoint();
+            if (mid.x_nm - arc.center.x_nm).signum() != (x_side - arc.center.x_nm).signum()
+                || (mid.y_nm - arc.center.y_nm).signum() != (y_side - arc.center.y_nm).signum()
+            {
+                return None;
+            }
+            let slot = corner_slot(is_right, is_bottom);
+            if corners[slot].is_some() {
+                return None;
+            }
+            corners[slot] = Some(RoundedRectCorner::Rounded { arc_index, start_vertex: i, end_vertex: next, rx_nm, ry_nm });
+            arc_vertices[i] = true;
+            arc_vertices[next] = true;
+        } else {
+            let side_slot = if a.x_nm == x_min && b.x_nm == x_min && a.y_nm != b.y_nm {
+                0
+            } else if a.x_nm == x_max && b.x_nm == x_max && a.y_nm != b.y_nm {
+                1
+            } else if a.y_nm == y_min && b.y_nm == y_min && a.x_nm != b.x_nm {
+                2
+            } else if a.y_nm == y_max && b.y_nm == y_max && a.x_nm != b.x_nm {
+                3
+            } else if near(a.x_nm, x_min) && near(b.x_nm, x_min) && a.y_nm != b.y_nm {
+                0
+            } else if near(a.x_nm, x_max) && near(b.x_nm, x_max) && a.y_nm != b.y_nm {
+                1
+            } else if near(a.y_nm, y_min) && near(b.y_nm, y_min) && a.x_nm != b.x_nm {
+                2
+            } else if near(a.y_nm, y_max) && near(b.y_nm, y_max) && a.x_nm != b.x_nm {
+                3
+            } else {
+                return None;
+            };
+            if sides[side_slot].is_some() {
+                return None;
+            }
+            sides[side_slot] = Some(i);
+        }
+    }
+    let sides = [sides[0]?, sides[1]?, sides[2]?, sides[3]?];
+    for (v, &p) in drawing.points.iter().enumerate() {
+        if arc_vertices[v] {
+            continue;
+        }
+        let is_right = classify_bound(p.x_nm, x_min, x_max)?;
+        let is_bottom = classify_bound(p.y_nm, y_min, y_max)?;
+        let slot = corner_slot(is_right, is_bottom);
+        if corners[slot].is_some() {
+            return None;
+        }
+        corners[slot] = Some(RoundedRectCorner::Sharp { vertex: v });
+    }
+    Some(RoundedRect { x_min, x_max, y_min, y_max, sides, corners: [corners[0]?, corners[1]?, corners[2]?, corners[3]?] })
+}
+
+impl RoundedRect {
+    /// Return which side of the rectangle `edge` lies on, or `None` for a corner arc edge.
+    pub fn side_of_edge(&self, edge: usize) -> Option<RoundedRectSide> {
+        [
+            (self.sides[0], RoundedRectSide::Left),
+            (self.sides[1], RoundedRectSide::Right),
+            (self.sides[2], RoundedRectSide::Top),
+            (self.sides[3], RoundedRectSide::Bottom),
+        ]
+        .into_iter()
+        .find_map(|(index, side)| (index == edge).then_some(side))
+    }
+
+    /// Return the fixed coordinate of the side opposite `side` (the anchor edge that stays put).
+    pub fn fixed_coord(&self, side: RoundedRectSide) -> i64 {
+        match side {
+            RoundedRectSide::Right => self.x_min,
+            RoundedRectSide::Left => self.x_max,
+            RoundedRectSide::Bottom => self.y_min,
+            RoundedRectSide::Top => self.y_max,
+        }
+    }
+
+    /// Return the current coordinate of `side` along its resize axis.
+    pub fn moving_coord(&self, side: RoundedRectSide) -> i64 {
+        match side {
+            RoundedRectSide::Right => self.x_max,
+            RoundedRectSide::Left => self.x_min,
+            RoundedRectSide::Bottom => self.y_max,
+            RoundedRectSide::Top => self.y_min,
+        }
+    }
+
+    /// Build the width or height [`DimensionEdit`] corresponding to dragging `side` to `target`
+    /// while holding the opposite side at `fixed_nm`.
+    pub fn resize_edit(side: RoundedRectSide, fixed_nm: i64, target: Point) -> DimensionEdit {
+        match side {
+            RoundedRectSide::Right => DimensionEdit::Width { size_nm: target.x_nm.saturating_sub(fixed_nm), anchor: Anchor::Start },
+            RoundedRectSide::Left => DimensionEdit::Width { size_nm: fixed_nm.saturating_sub(target.x_nm), anchor: Anchor::End },
+            RoundedRectSide::Bottom => DimensionEdit::Height { size_nm: target.y_nm.saturating_sub(fixed_nm), anchor: Anchor::Start },
+            RoundedRectSide::Top => DimensionEdit::Height { size_nm: fixed_nm.saturating_sub(target.y_nm), anchor: Anchor::End },
+        }
+    }
+
+    /// Return the wire parameters `(dimension, anchor, value_nm)` for a drag of `side` to `target`.
+    pub fn command_params(side: RoundedRectSide, fixed_nm: i64, target: Point) -> (&'static str, &'static str, i64) {
+        match Self::resize_edit(side, fixed_nm, target) {
+            DimensionEdit::Width { size_nm, anchor } => ("width", anchor.as_str(), size_nm),
+            DimensionEdit::Height { size_nm, anchor } => ("height", anchor.as_str(), size_nm),
+            DimensionEdit::EdgeLength { .. } | DimensionEdit::Corner { .. } => ("width", "start", 0),
+        }
+    }
+
+    /// Translate the moving side's sharp vertices and rounded corner arcs rigidly to achieve
+    /// `edit`, keeping every arc radius and tangent join intact. Refuses sizes too small for the
+    /// corner radii or outside the board coordinate range.
+    fn compute(&self, drawing: &Drawing, edit: DimensionEdit) -> Result<(Vec<Point>, Vec<DrawingArc>, i64), CommandError> {
+        let (is_y, name, size_nm, anchor) = match edit {
+            DimensionEdit::Width { size_nm, anchor } => (false, "Width", size_nm, anchor),
+            DimensionEdit::Height { size_nm, anchor } => (true, "Height", size_nm, anchor),
+            DimensionEdit::EdgeLength { .. } | DimensionEdit::Corner { .. } => {
+                return Err(CommandError::InvalidParams(format!(
+                    "Outline drawing {} has arc edges; edge length and corner edits support only straight edges.",
+                    drawing.id
+                )));
+            }
+        };
+        let min_span = if !is_y {
+            (self.corners[0].rx_nm() + self.corners[1].rx_nm()).max(self.corners[3].rx_nm() + self.corners[2].rx_nm())
+        } else {
+            (self.corners[0].ry_nm() + self.corners[3].ry_nm()).max(self.corners[1].ry_nm() + self.corners[2].ry_nm())
+        };
+        if size_nm <= min_span {
+            return Err(CommandError::InvalidParams(format!(
+                "{name} {} cannot fit the existing corner radii (needs more than {}); the outline was not changed.",
+                format_mm_nm(size_nm),
+                format_mm_nm(min_span)
+            )));
+        }
+        if size_nm > MAX_DIMENSION_NM {
+            return Err(CommandError::InvalidParams(format!("{name} must be between 1 and {MAX_DIMENSION_NM} nm.")));
+        }
+        let current = if !is_y { i128::from(self.x_max) - i128::from(self.x_min) } else { i128::from(self.y_max) - i128::from(self.y_min) };
+        let delta = i128::from(size_nm) - current;
+        let (moving_slots, shift) = match (is_y, anchor) {
+            (false, Anchor::Start) => ([1usize, 2usize], delta),
+            (false, Anchor::End) => ([0usize, 3usize], -delta),
+            (true, Anchor::Start) => ([3usize, 2usize], delta),
+            (true, Anchor::End) => ([0usize, 1usize], -delta),
+        };
+        let limit = i128::from(MAX_CENTER_NM);
+        let shift_coord = |coord: i64| -> Result<i64, CommandError> {
+            let next = i128::from(coord) + shift;
+            if !(-limit..=limit).contains(&next) {
+                return Err(CommandError::InvalidParams(format!("{name} {size_nm} nm would leave the board coordinate range.")));
+            }
+            Ok(next as i64)
+        };
+        let mut after_points = drawing.points.clone();
+        let mut after_arcs = drawing.arcs.clone();
+        let shift_point = |point: &mut Point| -> Result<(), CommandError> {
+            if !is_y {
+                point.x_nm = shift_coord(point.x_nm)?;
+            } else {
+                point.y_nm = shift_coord(point.y_nm)?;
+            }
+            Ok(())
+        };
+        for slot in moving_slots {
+            match self.corners[slot] {
+                RoundedRectCorner::Sharp { vertex } => shift_point(&mut after_points[vertex])?,
+                RoundedRectCorner::Rounded { arc_index, start_vertex, end_vertex, .. } => {
+                    shift_point(&mut after_points[start_vertex])?;
+                    shift_point(&mut after_points[end_vertex])?;
+                    shift_point(&mut after_arcs[arc_index].center)?;
+                }
+            }
+        }
+        check_extent(&after_points, usize::from(is_y), name, size_nm)?;
+        Ok((after_points, after_arcs, size_nm))
+    }
+}
+
+/// Convert a drawing's straight and circular edges into DRC contour edges for exact arc checks.
+fn contour_edges(drawing: &Drawing) -> Vec<ContourEdge> {
+    let n = drawing.points.len();
+    let count = if drawing.closed { n } else { n.saturating_sub(1) };
+    (0..count)
+        .map(|i| {
+            let (start, end) = (drawing.points[i], drawing.points[(i + 1) % n]);
+            match drawing.arcs.binary_search_by_key(&i, |arc| arc.edge) {
+                Ok(j) => {
+                    let arc = drawing.arcs[j];
+                    ContourEdge::Arc(ArcEdge { start, end, center: arc.center, direction: arc.direction })
+                }
+                Err(_) => ContourEdge::Line(start, end),
+            }
+        })
+        .collect()
+}
+
+/// Ray-parity test on exact line and arc contour edges; `None` if `point` lies on an edge.
+fn contour_inside(point: Point, chain: &[ContourEdge]) -> Option<bool> {
+    chain.iter().try_fold(false, |odd, &edge| Some(odd ^ (contour_edge_crossings(point, edge, true)? % 2 == 1)))
+}
+
+/// Compare two contour edges for exact geometric equality.
+fn same_contour_edge(a: ContourEdge, b: ContourEdge) -> bool {
+    match (a, b) {
+        (ContourEdge::Line(a0, a1), ContourEdge::Line(b0, b1)) => a0 == b0 && a1 == b1,
+        (ContourEdge::Arc(a), ContourEdge::Arc(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Tolerance in nanometres for comparing computed contact locations against prior contour edges.
+const CONTACT_MATCH_TOL_NM: f64 = 1e-3;
+
+/// Euclidean distance from `point` to segment `a`-`b` in board nanometres.
+fn point_to_segment_distance(point: (f64, f64), a: Point, b: Point) -> f64 {
+    let (ax, ay) = (a.x_nm as f64, a.y_nm as f64);
+    let (dx, dy) = (b.x_nm as f64 - ax, b.y_nm as f64 - ay);
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 0.0 { (((point.0 - ax) * dx + (point.1 - ay) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+    (point.0 - (ax + t * dx)).hypot(point.1 - (ay + t * dy))
+}
+
+/// Whether `point` lies on `edge` within [`CONTACT_MATCH_TOL_NM`].
+fn point_on_contour_edge(point: (f64, f64), edge: ContourEdge) -> bool {
+    match edge {
+        ContourEdge::Line(a, b) => point_to_segment_distance(point, a, b) <= CONTACT_MATCH_TOL_NM,
+        ContourEdge::Arc(arc) => ArcGeometry::from_edge(arc).is_ok_and(|g| g.distance_to_point(point) <= CONTACT_MATCH_TOL_NM),
+    }
+}
+
+/// Collect only actual contacts with the circular sweep and its closing radial join.
+fn line_arc_contacts(p: Point, q: Point, arc: ArcEdge) -> Vec<(f64, f64)> {
+    let mut contacts = Vec::new();
+    any_segment_arc_contact(p, q, arc, |at| {
+        contacts.push(at);
+        false
+    });
+    contacts
+}
+
+/// Collect representative contact points where two contour edges meet. For collinear or concentric
+/// overlaps, returns the overlap endpoints plus their midpoint so new overlap extensions are
+/// detected even when the ends already touched.
+fn contour_edge_contacts(u: ContourEdge, v: ContourEdge) -> Vec<(f64, f64)> {
+    match (u, v) {
+        (ContourEdge::Line(p, q), ContourEdge::Line(r, s)) => {
+            let dx1 = i128::from(q.x_nm) - i128::from(p.x_nm);
+            let dy1 = i128::from(q.y_nm) - i128::from(p.y_nm);
+            let dx2 = i128::from(s.x_nm) - i128::from(r.x_nm);
+            let dy2 = i128::from(s.y_nm) - i128::from(r.y_nm);
+            let cross = dx1 * dy2 - dy1 * dx2;
+            if cross != 0 {
+                let num = (i128::from(r.x_nm) - i128::from(p.x_nm)) * dy2 - (i128::from(r.y_nm) - i128::from(p.y_nm)) * dx2;
+                let t = num as f64 / cross as f64;
+                return vec![(p.x_nm as f64 + t * dx1 as f64, p.y_nm as f64 + t * dy1 as f64)];
+            }
+            let mut pts = Vec::new();
+            for pt in [(p.x_nm as f64, p.y_nm as f64), (q.x_nm as f64, q.y_nm as f64)] {
+                if point_to_segment_distance(pt, r, s) <= CONTACT_MATCH_TOL_NM {
+                    pts.push(pt);
+                }
+            }
+            for pt in [(r.x_nm as f64, r.y_nm as f64), (s.x_nm as f64, s.y_nm as f64)] {
+                if point_to_segment_distance(pt, p, q) <= CONTACT_MATCH_TOL_NM {
+                    pts.push(pt);
+                }
+            }
+            if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                for &other in &pts[1..] {
+                    if (other.0 - first.0).hypot(other.1 - first.1) > CONTACT_MATCH_TOL_NM {
+                        pts.push(((first.0 + other.0) * 0.5, (first.1 + other.1) * 0.5));
+                        break;
+                    }
+                }
+                if (last.0 - first.0).hypot(last.1 - first.1) > CONTACT_MATCH_TOL_NM {
+                    pts.push(((first.0 + last.0) * 0.5, (first.1 + last.1) * 0.5));
+                }
+            }
+            pts
+        }
+        (ContourEdge::Line(p, q), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(p, q)) => line_arc_contacts(p, q, arc),
+        (ContourEdge::Arc(a), ContourEdge::Arc(b)) => {
+            let (Ok(ga), Ok(gb)) = (ArcGeometry::from_edge(a), ArcGeometry::from_edge(b)) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let ((ax, ay), (bx, by)) = (ga.center(), gb.center());
+            let (dx, dy) = (bx - ax, by - ay);
+            let d = dx.hypot(dy);
+            let (ra, rb) = (ga.radius(), gb.radius());
+            if d > 2.0 {
+                let along = (d * d + ra * ra - rb * rb) / (2.0 * d);
+                let h_sq = ra * ra - along * along;
+                if h_sq >= -2.0 * ra * 2.0 {
+                    let h = h_sq.max(0.0).sqrt();
+                    let (ux, uy) = (dx / d, dy / d);
+                    let (px, py) = (ax + along * ux, ay + along * uy);
+                    for sign in [-1.0, 1.0] {
+                        let at = (px - sign * h * uy, py + sign * h * ux);
+                        if ga.distance_to_point(at) <= 1.0 && gb.distance_to_point(at) <= 1.0 {
+                            out.push(at);
+                        }
+                    }
+                }
+            } else if (ra - rb).abs() <= 2.0 {
+                let ma = ga.midpoint();
+                let mb = gb.midpoint();
+                for pt in [(ma.x_nm as f64, ma.y_nm as f64), (mb.x_nm as f64, mb.y_nm as f64)] {
+                    if ga.distance_to_point(pt) <= 1.0 && gb.distance_to_point(pt) <= 1.0 {
+                        out.push(pt);
+                    }
+                }
+            }
+            for pt in [(a.start.x_nm as f64, a.start.y_nm as f64), (a.end.x_nm as f64, a.end.y_nm as f64)] {
+                if gb.distance_to_point(pt) <= 1.0 {
+                    out.push(pt);
+                }
+            }
+            for pt in [(b.start.x_nm as f64, b.start.y_nm as f64), (b.end.x_nm as f64, b.end.y_nm as f64)] {
+                if ga.distance_to_point(pt) <= 1.0 {
+                    out.push(pt);
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Whether `candidate` introduces a contact with `other_edge` at a location not already on `before`.
+fn introduces_new_contact(candidate: ContourEdge, other_edge: ContourEdge, before: &[ContourEdge], other_touched_before: bool) -> bool {
+    if !contour_edges_meet(candidate, other_edge) {
+        return false;
+    }
+    if !other_touched_before {
+        return true;
+    }
+    let contacts = contour_edge_contacts(candidate, other_edge);
+    contacts.is_empty() || contacts.iter().any(|&pt| !before.iter().any(|&edge| point_on_contour_edge(pt, edge)))
+}
+
+/// Validate a resized curved outline against self-intersections and all other outlines or cutouts
+/// on Board Outline layers, using exact arc-aware edge intersection and nesting checks.
+fn validate_rounded_outline(
+    view: BoardView<'_>,
+    items: &[Drawing],
+    before: &Drawing,
+    after: &Drawing,
+    outline_layers: &BTreeSet<Uuid>,
+) -> Result<(), CommandError> {
+    let before_edges = contour_edges(before);
+    let after_edges = contour_edges(after);
+    let m = after_edges.len();
+    for (i, &a) in after_edges.iter().enumerate() {
+        for (j, &b) in after_edges.iter().enumerate().skip(i + 2) {
+            if !(i == 0 && j + 1 == m) && contour_edges_meet(a, b) {
+                return Err(CommandError::InvalidParams("The outline would cross itself or become degenerate; the outline was not changed.".into()));
+            }
+        }
+    }
+    if !outline_layers.contains(&before.layer) {
+        return Ok(());
+    }
+    let changed: Vec<(usize, ContourEdge)> =
+        after_edges.iter().copied().enumerate().filter(|&(i, edge)| before_edges.get(i).is_none_or(|&prev| !same_contour_edge(prev, edge))).collect();
+    let owned: Vec<Drawing> = view.footprint_outline().collect();
+    let others = items.iter().filter(|item| item.id != before.id && !item.is_anchored() && outline_layers.contains(&item.layer));
+    for other in others.chain(&owned) {
+        if other.points.is_empty() {
+            continue;
+        }
+        let other_edges = contour_edges(other);
+        let mut had_contact = false;
+        for &other_edge in &other_edges {
+            let other_touched_before = before_edges.iter().any(|&edge| contour_edges_meet(edge, other_edge));
+            had_contact |= other_touched_before;
+            if let Some(&(edge, _)) =
+                changed.iter().find(|&&(_, candidate)| introduces_new_contact(candidate, other_edge, &before_edges, other_touched_before))
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "Edge {edge} would touch or cross another board outline or cut-out; the outline was not changed."
+                )));
+            }
+        }
+        // A touching vertex may separate in either direction. Include arc interiors
+        // because both ends of a semicircle can lie on the original side.
+        let changed_nesting = if had_contact {
+            let midpoints = other.arcs.iter().filter_map(|arc| other.arc_geometry(arc).ok().map(|g| g.midpoint()));
+            other.closed
+                && other
+                    .points
+                    .iter()
+                    .copied()
+                    .chain(midpoints)
+                    .any(|p| contour_inside(p, &before_edges).zip(contour_inside(p, &after_edges)).is_some_and(|(was, now)| was != now))
+        } else {
+            contour_inside(other.points[0], &before_edges) != contour_inside(other.points[0], &after_edges)
+        };
+        if changed_nesting {
+            return Err(CommandError::InvalidParams(
+                "The edit would move a cut-out or another board outline across this outline; the outline was not changed.".into(),
+            ));
+        }
+        if !had_contact && other.closed && contour_inside(before.points[0], &other_edges) != contour_inside(after.points[0], &other_edges) {
+            return Err(CommandError::InvalidParams(
+                "The edit would change which board outline encloses this one; the outline was not changed.".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl BoardView<'_> {
@@ -151,6 +724,14 @@ pub fn segment_length_nm(a: Point, b: Point) -> i64 {
     let dx = (i128::from(b.x_nm) - i128::from(a.x_nm)) as f64;
     let dy = (i128::from(b.y_nm) - i128::from(a.y_nm)) as f64;
     dx.hypot(dy).round() as i64
+}
+
+/// Reject a side move if a retained vertex leaves the actual span different from the request.
+fn check_extent(points: &[Point], axis: usize, name: &str, size_nm: i64) -> Result<(), CommandError> {
+    if extent(points, axis).is_some_and(|(low, high)| i128::from(high) - i128::from(low) == i128::from(size_nm)) {
+        return Ok(());
+    }
+    Err(CommandError::InvalidParams(format!("{name} {size_nm} nm would fold the outline over itself; the moved side would pass the fixed half.")))
 }
 
 /// The drawing's extent along X (`axis` 0) or Y (`axis` 1) as `(min, max)`; `None` when empty.
@@ -213,12 +794,7 @@ fn compute(points: &[Point], edit: DimensionEdit) -> Result<(Vec<Point>, Option<
                 }
                 *value = next as i64;
             }
-            let (new_low, new_high) = extent(&after, axis).unwrap_or((low, high));
-            if i128::from(new_high) - i128::from(new_low) != i128::from(size_nm) {
-                return Err(CommandError::InvalidParams(format!(
-                    "{name} {size_nm} nm would fold the outline over itself; the moved side would pass the fixed half."
-                )));
-            }
+            check_extent(&after, axis, name, size_nm)?;
             Ok((after, Some(size_nm)))
         }
         DimensionEdit::Corner { vertex, at } => {
@@ -343,9 +919,36 @@ pub(crate) fn plan_outline_dimension(
         return Err(CommandError::InvalidParams(format!("Text drawing {drawing_id} has no outline dimensions.")));
     }
     if !drawing.arcs.is_empty() {
-        return Err(CommandError::InvalidParams(format!(
-            "Outline drawing {drawing_id} has arc edges; outline dimensions support only straight edges."
-        )));
+        let Some(rect) = rounded_rect(drawing) else {
+            return Err(CommandError::InvalidParams(format!(
+                "Outline drawing {drawing_id} has arc edges; outline dimensions support only straight edges and rounded rectangles."
+            )));
+        };
+        let before_drawing = drawing.clone();
+        let (after, after_arcs, value_nm) = rect.compute(&before_drawing, edit)?;
+        let moved: Vec<usize> = (0..before_drawing.points.len()).filter(|&i| before_drawing.points[i] != after[i]).collect();
+        let plan = OutlineDimensionPlan {
+            drawing: drawing_id,
+            dimension: edit.kind(),
+            value_nm: Some(value_nm),
+            moved,
+            before: before_drawing.points.clone(),
+            after: after.clone(),
+            arcs: after_arcs.clone(),
+        };
+        if plan.moved.is_empty() {
+            return Ok((plan, data));
+        }
+        let mut candidate = before_drawing.clone();
+        candidate.points = after;
+        candidate.arcs = after_arcs;
+        candidate.validate().map_err(CommandError::InvalidParams)?;
+        let outline_layers: BTreeSet<Uuid> =
+            view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
+        validate_rounded_outline(view, &data.items, &before_drawing, &candidate, &outline_layers)?;
+        data.items[index] = candidate;
+        data.validate(project).map_err(CommandError::InvalidParams)?;
+        return Ok((plan, data));
     }
     if !drawing.closed || drawing.points.len() < 3 {
         return Err(CommandError::InvalidParams(format!(
@@ -355,7 +958,7 @@ pub(crate) fn plan_outline_dimension(
     let before = drawing.points.clone();
     let (after, value_nm) = compute(&before, edit)?;
     let moved: Vec<usize> = (0..before.len()).filter(|&i| before[i] != after[i]).collect();
-    let plan = OutlineDimensionPlan { drawing: drawing_id, dimension: edit.kind(), value_nm, moved, before, after };
+    let plan = OutlineDimensionPlan { drawing: drawing_id, dimension: edit.kind(), value_nm, moved, before, after, arcs: Vec::new() };
     if plan.moved.is_empty() {
         return Ok((plan, data));
     }
@@ -481,18 +1084,22 @@ impl Session {
             board.drawings = Some(data);
             self.change(next)?;
         }
+        let mut report = json!({
+            "drawing": plan.drawing,
+            "dimension": plan.dimension.as_str(),
+            "value_nm": plan.value_nm,
+            "moved": plan.moved,
+            "dry_run": dry_run,
+            "changed": changed,
+            "before": plan.before,
+            "after": plan.after
+        });
+        if !plan.arcs.is_empty() {
+            report["arcs"] = json!(plan.arcs);
+        }
         Ok(json!({
             "revision": self.revision,
-            "outline_dimension": {
-                "drawing": plan.drawing,
-                "dimension": plan.dimension.as_str(),
-                "value_nm": plan.value_nm,
-                "moved": plan.moved,
-                "dry_run": dry_run,
-                "changed": changed,
-                "before": plan.before,
-                "after": plan.after
-            }
+            "outline_dimension": report
         }))
     }
 }

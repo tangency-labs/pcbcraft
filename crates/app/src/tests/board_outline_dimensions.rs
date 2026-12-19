@@ -609,3 +609,97 @@ fn drive_rounded_corner_from_canvas() {
     h.run();
     assert_eq!(outline(&h, id), before);
 }
+
+/// Rounding one or all four corners keeps overall Width/Height editable on canvas and in
+/// Properties, keeps straight-edge dragging working with live updated dimensions, explains and
+/// preserves the last valid outline on impossible sizes, and supports Cancel, Undo and reopen
+/// (#1719).
+#[test]
+fn rounded_rectangle_keeps_width_height_and_edge_resizing() {
+    let (mut h, id) = selected_outline(&[(0, 0), (80, 0), (80, 50), (0, 50)]);
+    h.state_mut().views.active.camera.set_zoom(0.75);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 40 * MM, y_nm: 25 * MM });
+    h.state_mut().views.active.camera.set_snap_nm(MM);
+    h.run();
+
+    // Round all four corners to 2 mm.
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev, "drawing": id, "style": "round", "size_nm": 2 * MM}));
+    h.run();
+    let rounded_original = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    // Overall width and height remain visible on canvas and in Properties, spanning the full board.
+    assert_eq!(h.get_by_label("Outline width").value().as_deref(), Some("80 mm"));
+    assert_eq!(h.get_by_label("Outline height").value().as_deref(), Some("50 mm"));
+    h.get_by_label("Edit Outline width");
+    h.get_by_label("Edit Outline height");
+
+    // Properties width 80 -> 85 mm keeps left edge fixed, height 50 mm, and 2 mm radii intact.
+    enter(&mut h, "Outline width", "85");
+    assert_eq!(h.state().message, None);
+    let d = h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].clone();
+    assert_eq!(pcbcraft_engine::board::drawing::dimensions::extent(&d.points, 0), Some((0, 85 * MM)));
+    assert_eq!(pcbcraft_engine::board::drawing::dimensions::extent(&d.points, 1), Some((0, 50 * MM)));
+    assert_eq!(d.arcs.len(), 4);
+    for arc in &d.arcs {
+        let g = d.arc_geometry(arc).unwrap();
+        assert!((g.radius() - (2 * MM) as f64).abs() <= 1.0);
+    }
+
+    // One Undo restores the exact pre-resize rounded outline.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), rounded_original);
+
+    // Canvas width draft can be cancelled with Escape without modifying the board.
+    let rev = h.state().session.revision();
+    h.get_by_label("Edit Outline width").click();
+    h.run();
+    h.get_by_label("Canvas width").type_text("90");
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(h.state().session.revision(), rev);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), rounded_original);
+
+    // Canvas width refuses an impossible size (<= 4 mm for two 2 mm corners) and explains why.
+    h.get_by_label("Edit Outline width").click();
+    h.run();
+    h.get_by_label("Canvas width").type_text("3");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(painted_text(&h).iter().any(|t| t.contains("corner radii")), "{:?}", painted_text(&h));
+    assert_eq!(h.state().session.revision(), rev);
+    h.key_press(Key::Escape);
+    h.run();
+
+    // Dragging the right straight edge moves only the right side, shows updated width live, and
+    // commits in one undo step.
+    let end = drag_preview(&mut h, (80, 25), (85, 25));
+    assert!(painted_text(&h).iter().any(|s| s == "85 mm"), "{:?}", painted_text(&h));
+    assert_eq!(h.state().session.revision(), rev);
+    h.drop_at(end);
+    h.run();
+    assert_eq!(h.state().session.revision(), rev + 1);
+    let dragged = h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].clone();
+    assert_eq!(pcbcraft_engine::board::drawing::dimensions::extent(&dragged.points, 0), Some((0, 85 * MM)));
+    assert_eq!(pcbcraft_engine::board::drawing::dimensions::extent(&dragged.points, 1), Some((0, 50 * MM)));
+    assert!(pcbcraft_engine::board::drawing::dimensions::rounded_rect(&dragged).is_some());
+
+    // Dragging past the corner radii explains why and keeps the last valid outline.
+    let after_drag_rev = h.state().session.revision();
+    let after_drag_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let bad_end = drag_preview(&mut h, (85, 25), (3, 25));
+    h.drop_at(bad_end);
+    h.run();
+    assert!(h.state().message.as_deref().is_some_and(|m| m.contains("corner radii")), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), after_drag_rev);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after_drag_bytes);
+
+    // Selecting a rounded corner still allows corner radius edits after resizing.
+    let at = dragged.arc_geometry(&dragged.arcs[0]).unwrap().midpoint();
+    let pos = h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
+    click_canvas_at(&mut h, pos);
+    h.get_by_label("Edit Outline corner radius");
+}

@@ -758,24 +758,30 @@ append their key, such as `:anchor:center`.
 
 `pcb.set_outline_dimension` sets one dimension of a closed outline drawing
 (outer contour, cut-out, or other closed non-text drawing) by moving its
-vertices. Drawings with arc edges are refused. It keeps the vertex count and order, so edge and corner indices stay
-the same, and it writes ordinary vertices with no file-format change: the
-dimension itself is not stored. It takes `drawing` (UUID), `dimension`, and
+vertices. It keeps the vertex count and order, so edge and corner indices stay
+the same. The board stores the resulting geometry. The dimension itself is
+not stored. The command takes `drawing` (UUID), `dimension`, and
 `expected_revision`, plus optional `board` (UUID) and `dry_run`:
 
 | `dimension` | Parameters | Effect |
 | --- | --- | --- |
 | `edge_length` | `edge`, `value_nm`, optional `anchor` | Edge `i` runs from vertex `i` to the next vertex. The free vertex moves along the edge's own line; only that vertex moves. |
-| `width`, `height` | `value_nm`, optional `anchor` | Every vertex strictly past the midline of the drawing's extent on the free side moves by the same distance along X or Y, so chamfers and notches near that side keep their shape. |
+| `width`, `height` | `value_nm`, optional `anchor` | On a straight-sided outline, every vertex strictly past the midline on the free side moves by the same distance along X or Y. On a rounded rectangle, the free side and its two corners move together. |
 | `corner` | `vertex`, `x_nm`, `y_nm` | Moves one vertex to the exact position. |
 
 `anchor` is `start` (default: the edge's first vertex, or the side with the
 smaller coordinate) or `end`. A parameter that belongs to another dimension is
 refused rather than ignored.
 
+An axis-aligned rectangle with one to four tangent quarter-circle corners
+supports `width` and `height`. Each radius stays fixed. The command refuses
+sizes that leave no straight length on a side or cannot achieve the exact
+requested span. Other drawings with arc edges are unsupported.
+
 Both previews and applied edits return `revision` and `outline_dimension`
 (`drawing`, `dimension`, `value_nm`, `moved`, `dry_run`, `changed`, `before`,
-`after`), including when `inspect: false` is set. `value_nm` is the resulting
+`after`), including when `inspect: false` is set. For rounded rectangles the
+report also includes the resulting `arcs`. `value_nm` is the resulting
 length: exact for width, height and axis-aligned edges, and the rounded length
 of a diagonal edge whose moved vertex was rounded to whole nanometres; it is
 `null` for `corner`. A value equal to the current one changes nothing. An
@@ -784,6 +790,7 @@ drawing is open or text, an index is out of range, a stretch would fold the
 outline so the requested extent is not reached, an edge would collapse, the
 outline would cross itself, or `expected_revision` is stale. For a drawing on a
 Board Outline layer it also refuses a result that makes the board profile
-invalid when it was valid before, a changed edge that touches or crosses an
-edge of another outline drawing the original outline did not already touch,
-and an edit that moves a cut-out or another outline across this one.
+invalid when it was valid before, new contacts or crossings with another
+outline, and an edit that moves a cut-out or another outline across this one.
+A rounded rectangle can separate from a touching contour, but cannot expand
+past it and enclose it in one step.
