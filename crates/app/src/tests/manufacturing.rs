@@ -785,6 +785,135 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     assert_eq!(h.state().message.as_deref(), Some("Fabrication package not published: permission denied"));
 }
 
+/// Undoable project replacement (`project.new`) keeps `history_root_revision` and the active
+/// view ID unchanged while replacing the project ID. Deferred, newly arrived, and already-open
+/// `ReplacePackage` prompts must all be discarded without opening the modal or leaving a stale
+/// error banner over the new project.
+#[cfg(target_os = "linux")]
+#[test]
+fn project_new_discards_deferred_and_open_package_replacement_prompts() {
+    let setup_captured = || {
+        let mut h = board_harness();
+        let revision = h.state().session.revision();
+        let setup = json!({"copper_layers": 2, "resolve_existing_footprints": true, "expected_revision": revision});
+        h.state_mut().session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &setup).unwrap();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
+        let outline = h
+            .state()
+            .session
+            .project()
+            .and_then(|p| p.board_view(p.board_target()?))
+            .unwrap()
+            .layers()
+            .iter()
+            .find(|layer| layer.name == "Board Outline")
+            .unwrap()
+            .id;
+        let at = |x_nm, y_nm| json!({"x_nm": x_nm, "y_nm": y_nm});
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({
+                    "layer": outline,
+                    "points": [at(-4_000_000, -3_000_000), at(4_000_000, -3_000_000), at(4_000_000, 3_000_000), at(-4_000_000, 3_000_000)],
+                    "closed": true,
+                    "expected_revision": revision,
+                }),
+            )
+            .unwrap();
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &json!({"at": at(2_500_000, 1_000_000), "via_diameter_nm": 700_000, "via_drill_nm": 356_000, "expected_revision": revision}),
+            )
+            .unwrap();
+        h.run();
+        click_tab(&mut h, "Manufacture");
+        click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+        click(&mut h, "Save recipe");
+        click(&mut h, "Publish as folder…");
+        let app = h.state_mut();
+        let (_, run, _) = app.fabrication_exports.captured_package.take().unwrap();
+        let view = app.views.active.id();
+        let opening = app.session.history_root_revision();
+        (h, view, opening, run)
+    };
+    let destination = std::path::PathBuf::from("stale-replace-package");
+    let error = "Package already exists";
+
+    // 1. Deferred prompt while another modal is open is discarded once `project.new` runs, and
+    //    stays discarded even after closing the modal or undoing `project.new`.
+    let (mut h, view, opening, run) = setup_captured();
+    h.state_mut().dialog = Dialog::About;
+    let collision = crate::board_outputs::Outcome::PackageExists {
+        view,
+        opening,
+        destination: destination.clone(),
+        run: Box::new(run),
+        error: error.into(),
+    };
+    h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::About));
+    assert!(h.state().pending_package.is_some());
+    assert_eq!(h.state().message, None);
+    h.state_mut().run("project.new", &json!({"name": "Replacement", "create_board": true}));
+    assert_eq!(h.state().session.history_root_revision(), opening);
+    assert_eq!(h.state().views.active.id(), view);
+    h.run();
+    assert!(h.state().pending_package.is_none(), "deferred prompt must be discarded on project.new");
+    assert!(matches!(h.state().dialog, Dialog::About));
+    assert_eq!(h.state().message, None);
+    h.state_mut().dialog = Dialog::None;
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().message, None);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "undoing project.new must not revive a discarded prompt");
+    assert_eq!(h.state().message, None);
+
+    // 2. Collision arriving after `project.new` already replaced the project is discarded without
+    //    opening the modal or setting `self.message`.
+    let (mut h, view, opening, run) = setup_captured();
+    h.state_mut().run("project.new", &json!({"name": "Replacement", "create_board": true}));
+    assert_eq!(h.state().session.history_root_revision(), opening);
+    assert_eq!(h.state().views.active.id(), view);
+    let collision = crate::board_outputs::Outcome::PackageExists {
+        view,
+        opening,
+        destination: destination.clone(),
+        run: Box::new(run),
+        error: error.into(),
+    };
+    h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().pending_package.is_none());
+    assert_eq!(h.state().message, None);
+
+    // 3. An already-open `ReplacePackage` modal is dismissed and its stale error cleared when
+    //    `project.new` replaces the project directly.
+    let (mut h, view, opening, run) = setup_captured();
+    let collision = crate::board_outputs::Outcome::PackageExists { view, opening, destination, run: Box::new(run), error: error.into() };
+    h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)));
+    assert_eq!(h.state().message.as_deref(), Some(error));
+    h.state_mut().session.apply("project.new", &json!({"name": "Replacement", "create_board": true})).unwrap();
+    assert_eq!(h.state().session.history_root_revision(), opening);
+    assert_eq!(h.state().views.active.id(), view);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "open ReplacePackage dialog must dismiss on project.new");
+    assert_eq!(h.state().message, None, "dismissing stale ReplacePackage must clear its error banner");
+    assert!(!h.state().fabrication_exports.busy());
+}
+
 /// On non-Linux native targets, Output Setup keeps "Publish as folder…" visible but disabled
 /// with the platform stub's exact refusal reason as its tooltip, while Generate ZIP stays usable.
 #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
