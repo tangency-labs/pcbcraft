@@ -40,8 +40,9 @@ keeps that sheet's labels.
 ## Storage
 
 Showing references adds `page_references` to `project.json`, for example
-`"page_references": {"limit": 5}`. This uses `pcbcraft-project/78` unless an
-output recipe stores custom placement columns. In that case the format stays
-`pcbcraft-project/79` whether references are on or off. Otherwise, turning
-references off restores the earlier format.
+`"page_references": {"limit": 5}`. This uses `pcbcraft-project/78` unless the
+project owns review comments (`pcbcraft-project/79`) or an output recipe stores
+custom placement columns (`pcbcraft-project/80`). In those cases the higher
+format stays whether references are on or off. Otherwise, turning references
+off restores the earlier format.
 See [native project storage](../formats/native-project-storage.md).
