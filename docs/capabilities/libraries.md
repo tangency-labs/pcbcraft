@@ -162,17 +162,22 @@ reply reports it as `generation_error` with `can_generate` false. Headless
 `library.preview_pin_table` and runs **Generate symbol** on a new in-memory symbol.
 The reply includes the unsaved authoring `item` with a fresh ID (`saved: false`)
 and a `draft` showing the unit order, bodies, pin sides, positions, pitch and lead lengths.
-You can pass `item` directly to `library.check`. No open symbol is edited and no file
-is written. Preview findings return both `item` and `draft` as null. If a side is too
-full, the command names the unit and side just as the editor does.
+Generation validates the pin table and authoring symbol, but does not run `library.check`:
+`library.check`'s `item` parameter accepts footprint drafts only, so to run library checks on
+the generated symbol, prepare its native symbol document with `library.prepare_publication`
+(against destination `documents` containing a `library.json` for a non-reserved library
+matching the symbol's license) and pass that `library.json` together with the prepared symbol
+document in `library.check`'s `documents` parameter (in headless MCP; `library.check` is not
+offered through live editor MCP). No open symbol is edited and no file is written. Preview
+findings return both `item` and `draft` as null. If a side is too full, the command names the
+unit and side just as the editor does.
 
-Passing an
-existing symbol `item` to `library.preview_pin_table` (or reopening the pin-table
-dialog on an existing symbol) previews the re-import without editing the symbol.
-The diff matches pins by terminal number and reports added, removed and modified
-pins (name, electrical type, unit or side), unit additions and removals, and
-existing `(unit, object)` primitive references. `has_terminal_number_changes`
-flags additions or removals so renumbering can be reviewed separately in Remap pins.
+Passing an existing symbol `item` to `library.preview_pin_table` (or reopening the pin-table
+dialog on an existing symbol) previews the re-import without editing the symbol. The diff
+matches pins by terminal number and reports added, removed and modified pins (name, electrical
+type, unit or side), unit additions and removals, and existing `(unit, object)` primitive
+references. `has_terminal_number_changes` flags additions or removals so renumbering can be
+reviewed separately in Remap pins.
 
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only

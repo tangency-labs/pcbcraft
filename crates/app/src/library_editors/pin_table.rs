@@ -485,8 +485,26 @@ impl PcbApp {
     }
 
     /// Stage a validated [`ImportPlan`] in memory on the owning symbol document.
-    /// Never mutates symbol geometry or project undo history.
+    /// Never mutates symbol geometry or project undo history. The notice tells the user to
+    /// reopen the dialog to generate the symbol, or explains why Generate symbol is unavailable.
     pub(super) fn stage_library_pin_table(&mut self, draft: &Draft, plan: ImportPlan) -> Result<(), String> {
+        let pin_count = plan.pins.len();
+        let unit_count = plan.units.len();
+        self.keep_staged_pin_table(draft, plan)?;
+        let next = match &draft.generation_error {
+            None => "Reopen the pin table dialog and click Generate symbol to create them.".to_owned(),
+            Some(error) => format!("Generate symbol is unavailable: {error}"),
+        };
+        self.library_editors.notice = Some(format!(
+            "Pin table staged ({pin_count} {} across {unit_count} {}); no pins were created. {next}",
+            plural(pin_count, "pin", "pins"),
+            plural(unit_count, "unit", "units"),
+        ));
+        Ok(())
+    }
+
+    /// Keep a validated plan, with the dialog's source and mapping, on its symbol document.
+    fn keep_staged_pin_table(&mut self, draft: &Draft, plan: ImportPlan) -> Result<(), String> {
         let doc = self.library_editors.documents.get_mut(&draft.document).ok_or("Symbol document was closed before staging.")?;
         if doc.session.snapshot().kind != Kind::Symbol {
             return Err("Pin-table preview applies only to symbol definitions.".into());
@@ -494,8 +512,6 @@ impl PcbApp {
         if doc.session.revision() != draft.revision {
             return Err("Symbol changed while the pin-table dialog was open; click Refresh revision to stage on the current revision.".into());
         }
-        let pin_count = plan.pins.len();
-        let unit_count = plan.units.len();
         doc.staged_pin_table = Some(StagedPinTable {
             plan,
             raw_text: draft.raw_text.clone(),
@@ -504,11 +520,6 @@ impl PcbApp {
             mapping: draft.mapping.clone(),
             manual_mapping: draft.manual_mapping,
         });
-        self.library_editors.notice = Some(format!(
-            "Pin table staged ({pin_count} {} across {unit_count} {}); no pins were created. Click Generate symbol in the pin table dialog to create them.",
-            plural(pin_count, "pin", "pins"),
-            plural(unit_count, "unit", "units"),
-        ));
         Ok(())
     }
 
@@ -519,7 +530,7 @@ impl PcbApp {
         let pins = plan.pins.clone();
         let pin_count = pins.len();
         let unit_count = plan.units.len();
-        self.stage_library_pin_table(draft, plan)?;
+        self.keep_staged_pin_table(draft, plan)?;
         self.library_editors.edit(draft.document, draft.revision, Action::GenerateFromPinTable { pins })?;
         self.library_editors.notice = Some(format!(
             "Generated {pin_count} {} across {unit_count} {} from the pin table. Undo restores the previous symbol.",
@@ -1035,6 +1046,9 @@ impl PcbApp {
             draft.recompute();
         }
 
+        let is_empty = draft.raw_text.trim().is_empty();
+        let can_stage = !is_empty && draft.preview.can_accept() && !loading;
+        let can_generate = can_stage && draft.generation_error.is_none();
         let generate = generate && can_generate;
         if (stage && can_stage) || generate {
             let plan = draft.preview.into_import_plan(draft.revision);
@@ -2491,5 +2505,186 @@ mod tests {
             existing_objects: Vec::new(),
         };
         assert_eq!(format_pin_change_details(&fallback), "VCC (Power in, main, Left)");
+    }
+
+    /// Staging an over-capacity table keeps staging available and explains the capacity limit in
+    /// the notice instead of telling the user to click Generate symbol. Staging a fitting table
+    /// tells the user to reopen the dialog before generating.
+    #[test]
+    fn staging_notice_distinguishes_fitting_and_over_capacity_tables() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        let mut oversized = String::from("Number,Name,Type,Unit,Side\n");
+        for i in 1..=22 {
+            oversized.push_str(&format!("{i},P{i},input,main,left\n"));
+        }
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = oversized;
+            draft.recompute();
+            assert!(draft.generation_error.as_deref().is_some_and(|e| e.contains("Unit 'main' has 22 pins on its left side")));
+        }
+        h.run();
+        h.get_by_label("Stage pin table").scroll_to_me();
+        h.run();
+        click(&mut h, "Stage pin table");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        let notice = h.state().library_editors.notice().unwrap().to_owned();
+        assert!(notice.contains("Pin table staged (22 pins across 1 unit); no pins were created."), "{notice}");
+        assert!(notice.contains("Generate symbol is unavailable: Unit 'main' has 22 pins on its left side"), "{notice}");
+        assert!(!notice.contains("click Generate symbol"), "{notice}");
+
+        h.state_mut().begin_library_pin_table(doc_id).unwrap();
+        h.run();
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = TWO_UNIT_TABLE.into();
+            draft.recompute();
+            assert_eq!(draft.generation_error, None);
+        }
+        h.run();
+        h.get_by_label("Stage pin table").scroll_to_me();
+        h.run();
+        click(&mut h, "Stage pin table");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert_eq!(
+            h.state().library_editors.notice(),
+            Some(
+                "Pin table staged (4 pins across 2 units); no pins were created. Reopen the pin table dialog and click Generate symbol to create them."
+            )
+        );
+    }
+
+    /// Generating a replacement symbol from pane B clears primitive and vertex selections in every
+    /// retained pane (pane A) because every generated object receives a fresh ID, while preserving
+    /// pane A's navigation and any unapplied property fields.
+    #[test]
+    fn generate_from_pin_table_clears_retained_pane_selections_while_preserving_navigation_and_pending_fields() {
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 820.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), PcbApp::default());
+        h.state_mut().new_library_item(Kind::Symbol);
+        h.run();
+        let doc_id = h.state().library_editors.active.unwrap();
+        click(&mut h, "View");
+        h.get_by_label("Split library workspace").scroll_to_me();
+        h.run();
+        click(&mut h, "Split library workspace");
+        let panes = h.state().views.hosts[&h.state().views.main].layout.visible_views();
+        assert_eq!(panes.len(), 2);
+        let (pane_a, pane_b) = (panes[0], panes[1]);
+        let ctx = Context::default();
+
+        let existing_pin = {
+            let doc = &h.state().library_editors.documents[&doc_id];
+            *doc.session.snapshot().objects.keys().next().expect("default symbol primitive")
+        };
+        h.state_mut()
+            .run_window_command(
+                &ctx,
+                "app.library_view",
+                &serde_json::json!({"document": doc_id, "view": pane_a.0, "selected": existing_pin, "zoom_percent": 200}),
+            )
+            .unwrap();
+        h.state_mut().library_editors.documents.get_mut(&doc_id).unwrap().selected_vertex = Some(0);
+        // Bind pane B so pane A is parked in `presentations`.
+        h.state_mut()
+            .run_window_command(&ctx, "app.library_view", &serde_json::json!({"document": doc_id, "view": pane_b.0, "zoom_percent": 100}))
+            .unwrap();
+        assert_eq!(h.state().inspect_library_view(pane_a).unwrap()["selected"], existing_pin);
+        assert_eq!(h.state().inspect_library_view(pane_a).unwrap()["zoom_percent"].as_f64(), Some(200.0));
+
+        let pins = pin_table::preview(TWO_UNIT_TABLE, Delimiter::Auto, true, None).into_import_plan(0).unwrap().pins;
+        let revision = h.state().library_editors.documents[&doc_id].session.revision();
+        h.state_mut().library_editors.edit(doc_id, revision, Action::GenerateFromPinTable { pins: pins.clone() }).unwrap();
+
+        let inspected_a = h.state().inspect_library_view(pane_a).unwrap();
+        assert_eq!(inspected_a["selected"], serde_json::Value::Null);
+        assert_eq!(inspected_a["selection"], serde_json::json!([]));
+        assert_eq!(inspected_a["zoom_percent"].as_f64(), Some(200.0));
+
+        // Rebinding pane A must not restore the deleted primitive or vertex selection.
+        assert_eq!(h.state_mut().bind_library_view(pane_a), Some(doc_id));
+        let doc = &h.state().library_editors.documents[&doc_id];
+        assert_eq!(doc.selected, None);
+        assert!(doc.selection.is_empty());
+        assert_eq!(doc.selected_vertex, None);
+
+        // Now select a generated pin in pane A and leave unapplied property fields dirty;
+        // generating from pane B still clears pane A's stale selection without silently
+        // discarding pane A's draft.
+        let new_pin = doc
+            .session
+            .snapshot()
+            .objects
+            .iter()
+            .find_map(|(&id, primitive)| matches!(primitive, pcbcraft_engine::authoring::Primitive::Pin { .. }).then_some(id))
+            .expect("generated pin primitive");
+        // Undo removes the generated pin; redo removes the original primitive restored by undo.
+        for (action, removed) in [(Action::Undo, new_pin), (Action::Redo, existing_pin)] {
+            let doc = h.state_mut().library_editors.documents.get_mut(&doc_id).unwrap();
+            assert!(doc.session.snapshot().objects.contains_key(&removed));
+            doc.selection = [removed].into_iter().collect();
+            doc.selected = Some(removed);
+            doc.selected_vertex = Some(0);
+            assert_eq!(h.state_mut().bind_library_view(pane_b), Some(doc_id));
+            assert_eq!(h.state().inspect_library_view(pane_a).unwrap()["selected"], removed);
+            let revision = h.state().library_editors.documents[&doc_id].session.revision();
+            h.state_mut().library_editors.edit(doc_id, revision, action).unwrap();
+            let inspected = h.state().inspect_library_view(pane_a).unwrap();
+            assert_eq!(inspected["selected"], serde_json::Value::Null);
+            assert_eq!(inspected["selection"], serde_json::json!([]));
+            assert_eq!(inspected["zoom_percent"].as_f64(), Some(200.0));
+            assert_eq!(h.state_mut().bind_library_view(pane_a), Some(doc_id));
+            let doc = &h.state().library_editors.documents[&doc_id];
+            assert!(!doc.session.snapshot().objects.contains_key(&removed));
+            assert_eq!(doc.selected, None);
+            assert!(doc.selection.is_empty());
+            assert_eq!(doc.selected_vertex, None);
+        }
+        h.state_mut()
+            .run_window_command(&ctx, "app.library_view", &serde_json::json!({"document": doc_id, "view": pane_b.0, "properties": false}))
+            .unwrap();
+        h.state_mut()
+            .run_window_command(
+                &ctx,
+                "app.library_view",
+                &serde_json::json!({"document": doc_id, "view": pane_a.0, "selected": new_pin, "properties": true}),
+            )
+            .unwrap();
+        h.run();
+        h.get_by_label("Name").click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_label("Name").type_text("Unapplied");
+        h.run();
+        assert_eq!(h.state_mut().bind_library_view(pane_a), Some(doc_id));
+        assert!(h.state().library_editors.documents[&doc_id].pending());
+        assert_eq!(h.state().library_editors.documents[&doc_id].selected, Some(new_pin));
+
+        assert_eq!(h.state_mut().bind_library_view(pane_b), Some(doc_id));
+        assert_eq!(h.state().inspect_library_view(pane_a).unwrap()["pending_fields"], true);
+        let revision = h.state().library_editors.documents[&doc_id].session.revision();
+        h.state_mut().library_editors.edit(doc_id, revision, Action::GenerateFromPinTable { pins }).unwrap();
+
+        let inspected_a = h.state().inspect_library_view(pane_a).unwrap();
+        assert_eq!(inspected_a["selected"], serde_json::Value::Null);
+        assert_eq!(inspected_a["selection"], serde_json::json!([]));
+        assert_eq!(inspected_a["pending_fields"], true);
+        assert_eq!(inspected_a["zoom_percent"].as_f64(), Some(200.0));
+        assert_eq!(h.state_mut().bind_library_view(pane_a), Some(doc_id));
+        let doc = &h.state().library_editors.documents[&doc_id];
+        assert_eq!(doc.selected, None);
+        assert!(doc.selection.is_empty());
+        assert_eq!(doc.selected_vertex, None);
+        assert!(doc.pending());
+
+        assert_eq!(h.state_mut().bind_library_view(pane_b), Some(doc_id));
+        for action in [Action::Undo, Action::Redo] {
+            let revision = h.state().library_editors.documents[&doc_id].session.revision();
+            h.state_mut().library_editors.edit(doc_id, revision, action).unwrap();
+            assert_eq!(h.state().inspect_library_view(pane_a).unwrap()["pending_fields"], true);
+        }
     }
 }
