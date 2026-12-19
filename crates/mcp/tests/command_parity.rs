@@ -1029,7 +1029,7 @@ fn bus_selection_cases(coverage: &mut Coverage) {
     }
     seed(&mut s, "schematic.place_net_label", json!({"sheet":sheet.id(),"name":"D[0..1]","style":"bus","x_nm":0,"y_nm":-20 * g}));
     seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
-    seed(&mut s, "pcb.initialize_baseline", json!({}));
+    seed(&mut s, pcbcraft_engine::board::update::INITIALIZE_BASELINE, json!({}));
     coverage.run(
         &s,
         &[(
