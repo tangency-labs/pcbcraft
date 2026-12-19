@@ -29,7 +29,8 @@ cannot be authored through the catalogue or passed to `rules.create`.
   `maximum` input bounds and a `role` of minimum, maximum or preference.
   It describes scoped rules, not the source of a resolved value. Existing net
   classes and board defaults still have their own commands.
-- `electrical_intent` includes working voltage on a net or net class.
+- `electrical_intent` includes working voltage, maximum continuous current and
+  allowed temperature rise on a net or net class.
   Impedance, length and delay targets are reserved.
 - `matching_group` points to [board matching groups](../formats/matching-groups.md)
   for length tolerance and intra-pair skew. These limits are not pair-class defaults.
