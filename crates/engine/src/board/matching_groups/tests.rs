@@ -309,10 +309,9 @@ fn matching_groups_and_zone_minimum_width_select_their_board_formats() {
             .contains("minimum width requires board format 69, 75, 80 or 82–96")
     );
     assert!(
-        decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69"))
-            .err()
-            .unwrap()
-            .contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96")
+        decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69")).err().unwrap().contains(
+            "matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96"
+        )
     );
     assert!(
         decode_documents(&header(&grouped, "pcbcraft-board/71", "pcbcraft-board/75"))
