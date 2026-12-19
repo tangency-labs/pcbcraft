@@ -4433,7 +4433,9 @@ impl PcbApp {
                 self.file_notice = Some(format!("Saved {}. {warning}", kind.label()));
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::PackageExists { view, opening, destination, run, error }), .. }) => {
+            Some(board_outputs::Completed {
+                result: Ok(board_outputs::Outcome::PackageExists { view, opening, destination, run, error }), ..
+            }) => {
                 self.pending_package = Some(Box::new(output_setup::ReplacePackage::new(view, opening, destination, *run, error)));
             }
             #[cfg(any(test, target_arch = "wasm32"))]
