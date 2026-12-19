@@ -301,6 +301,27 @@ fn live_edits_and_even_reopening_the_same_arc_make_adoption_stale() {
 }
 
 #[test]
+fn closing_the_project_mid_run_is_stale_and_leaves_it_closed() {
+    let live = open();
+    let mut host = host(&live);
+    host.begin_transaction().unwrap();
+    rename(&mut host);
+    live.lock().unwrap().close_project();
+    let revision = live.lock().unwrap().revision();
+    let Err(HostError::StaleRevision { expected, actual }) = host.commit_transaction() else {
+        panic!("closing the project must make adoption stale");
+    };
+    assert_ne!(expected.revision, actual.revision);
+    assert_eq!(actual, DesignToken { document_id: CLOSED.into(), revision: revision.to_string() });
+    // The token stays valid for the wire contract (1 to 128 printable characters per part).
+    let wire = serde_json::to_value(&actual).unwrap();
+    assert_eq!(serde_json::from_value::<DesignToken>(wire).unwrap(), actual);
+    let session = live.lock().unwrap();
+    assert!(session.project().is_none());
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, 0, 0));
+}
+
+#[test]
 fn only_snapshot_replacing_saves_invalidate_adoption() {
     stale(|live| {
         let original = live.snapshot().unwrap();
