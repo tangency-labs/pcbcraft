@@ -10300,3 +10300,64 @@ fn push_mode_route_switched_to_walkaround_after_three_segments_keeps_prefix_and_
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// Undoing a shoved leg after switching to Walkaround rolls back that leg's displacement so
+/// untouched neighbor copper is not moved on Finish.
+#[test]
+fn shove_to_walkaround_backspace_rolls_back_undone_displacement() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -6_350_000);
+    let v1 = p(2_540_000, -6_350_000);
+    let v2 = p(5_080_000, -7_620_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    // Leg 1 is clear of the obstacle rail.
+    h.hover_at(at(&h, v1));
+    h.run_steps(200);
+    click_route(&mut h, v1);
+    h.run_steps(200);
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "leg 1 should not displace the rail");
+    let len_after_leg1 = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
+
+    // Leg 2 shoves the obstacle rail.
+    h.hover_at(at(&h, v2));
+    h.run_steps(200);
+    click_route(&mut h, v2);
+    h.run_steps(200);
+    assert!(
+        h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id),
+        "leg 2 should displace the obstacle rail"
+    );
+
+    // Switch to Walkaround, Backspace all vertices back to leg 1, and Finish.
+    right_click_route(&mut h, v2);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    while h.state().views.active.board.tracks.fixed_route_points().unwrap().len() > len_after_leg1 {
+        h.key_press(Key::Backspace);
+        h.run();
+    }
+    assert!(
+        h.state().views.active.board.tracks.displacements().0.is_empty(),
+        "rolling back to leg 1 must drop the undone leg's displacement"
+    );
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "untouched neighbor rail must stay unmoved");
+}

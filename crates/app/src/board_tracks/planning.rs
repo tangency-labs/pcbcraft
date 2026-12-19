@@ -121,8 +121,8 @@ impl Planning {
             return;
         };
         let head = draft.points.last().copied().unwrap_or(at);
-        let (replacements, via_moves) =
-            if draft.shove_prefix_dirty { (Vec::new(), Vec::new()) } else { (draft.replacements.clone(), draft.via_moves.clone()) };
+        let replacements = draft.replacements.clone();
+        let via_moves = draft.via_moves.clone();
         let request = Request {
             mode: draft.mode,
             merge_same_net: draft.merge_same_net,
@@ -673,6 +673,7 @@ mod tests {
             merge_same_net: false,
             via_moves: Vec::new(),
             replacements: Vec::new(),
+            displacement_history: vec![(1, Vec::new(), Vec::new())],
             contact: None,
             start: layer.clone(),
             layer,
@@ -1513,5 +1514,77 @@ mod tests {
         assert_eq!(command.params["replacements"], json!([repl]));
         assert_eq!(command.params["via_moves"], json!([via_move]));
         assert_eq!(command.params["merge_same_net"], true);
+    }
+
+    /// Backspace rolls displacements back to the matching adoption snapshot, keeps
+    /// `shove_prefix_dirty` set across a switch to Walkaround when a multi-segment shove
+    /// adoption is split, and preserves earlier via moves in `Planning::request`.
+    #[test]
+    fn mixed_mode_backspace_rolls_back_displacements_and_preserves_prior_via_moves() {
+        let (_, view, mut draft) = fixture();
+        draft.mode = Mode::ShoveVias;
+        let sizes = (250_000, 600_000, 300_000);
+        let p0 = Point { x_nm: 0, y_nm: 0 };
+        let p1 = Point { x_nm: 2_000_000, y_nm: 0 };
+        let p2 = Point { x_nm: 4_000_000, y_nm: 1_000_000 };
+        let p3 = Point { x_nm: 6_000_000, y_nm: 1_000_000 };
+        let follower =
+            Replacement { track: Uuid::from_u128(11), points: vec![Point { x_nm: 1_000_000, y_nm: 2_000_000 }, Point { x_nm: 1_000_000, y_nm: 4_000_000 }] };
+        let via_move = ViaMove { via: Uuid::from_u128(22), at: Point { x_nm: 1_000_000, y_nm: 4_000_000 } };
+        let rail =
+            Replacement { track: Uuid::from_u128(33), points: vec![Point { x_nm: 3_000_000, y_nm: 5_000_000 }, Point { x_nm: 7_000_000, y_nm: 5_000_000 }] };
+
+        // Step 1 (ShoveVias): single leg moving a via and its follower track.
+        draft.adopt_path(vec![p0, p1], sizes.0, None);
+        draft.adopt_displacements(vec![follower.clone()], vec![via_move]);
+
+        // Step 2 (Shove): multi-segment adoption adding a track replacement.
+        let mut state = State { draft: Some(draft), mode: Mode::ShoveVias, ..Default::default() };
+        assert!(state.select_mode(Mode::Shove));
+        {
+            let active = state.draft.as_mut().unwrap();
+            active.adopt_path(vec![p0, p1, p2, p3], sizes.0, None);
+            active.adopt_displacements(vec![follower.clone(), rail.clone()], vec![via_move]);
+        }
+
+        // Backspace splits the multi-segment adoption: rolls back to Step 1's snapshot,
+        // marks the prefix dirty, and keeps prior via_moves in Planning::request.
+        {
+            let active = state.draft.as_mut().unwrap();
+            active.back_vertex();
+            active.rollback_displacements();
+            assert_eq!(active.points, vec![p0, p1, p2]);
+            assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&follower));
+            assert_eq!(active.via_moves, [via_move]);
+            assert!(active.shove_prefix_dirty);
+        }
+        state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), p2, Bend::default(), sizes, None);
+        let req = &state.planning.wanted.as_ref().unwrap().key.request;
+        assert_eq!(req.mode, Mode::Shove);
+        assert_eq!(req.replacements.as_slice(), std::slice::from_ref(&follower));
+        assert_eq!(req.via_moves, [via_move]);
+
+        // Switching to Walkaround while dirty must NOT clear `shove_prefix_dirty`.
+        assert!(state.select_mode(Mode::Walkaround));
+        let active = state.draft.as_mut().unwrap();
+        assert!(active.shove_prefix_dirty);
+        assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&follower));
+        assert_eq!(active.via_moves, [via_move]);
+
+        // Backspace again lands exactly on Step 1's adoption boundary -> clean again.
+        active.back_vertex();
+        active.rollback_displacements();
+        assert_eq!(active.points, vec![p0, p1]);
+        assert!(!active.shove_prefix_dirty);
+        assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&follower));
+        assert_eq!(active.via_moves, [via_move]);
+
+        // Backspace to the origin clears all displacements cleanly.
+        active.back_vertex();
+        active.rollback_displacements();
+        assert_eq!(active.points, vec![p0]);
+        assert!(!active.shove_prefix_dirty);
+        assert!(active.replacements.is_empty());
+        assert!(active.via_moves.is_empty());
     }
 }

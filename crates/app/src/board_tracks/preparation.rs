@@ -472,9 +472,7 @@ impl PcbApp {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
                             let original = matches!(action, planning::Action::CircleEntry).then(|| draft.clone());
                             draft.adopt_path(points, sizes.0, narrowed);
-                            draft.replacements = replacements;
-                            draft.via_moves = via_moves;
-                            draft.shove_prefix_dirty = false;
+                            draft.adopt_displacements(replacements, via_moves);
                             tracks.last_preview = None;
                             self.message = None;
                             match action {

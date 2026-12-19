@@ -78,6 +78,8 @@ struct Draft {
     merge_same_net: bool,
     replacements: Vec<Replacement>,
     via_moves: Vec<ViaMove>,
+    /// Per-adoption displacement snapshots `(points.len(), replacements, via_moves)` for Backspace rollback.
+    displacement_history: Vec<(usize, Vec<Replacement>, Vec<ViaMove>)>,
     /// Existing copper that stays emphasized until the draft ends.
     contact: Option<RouteContact>,
     /// The layer the first segment runs on.
@@ -161,6 +163,47 @@ impl Draft {
             self.narrowed_steps.push(points.len() - 1);
         }
         self.points = points;
+    }
+
+    /// Record the adopted displacements at the current prefix length for exact Backspace rollback.
+    fn adopt_displacements(&mut self, replacements: Vec<Replacement>, via_moves: Vec<ViaMove>) {
+        let len = self.points.len();
+        self.replacements = replacements.clone();
+        self.via_moves = via_moves.clone();
+        self.shove_prefix_dirty = false;
+        while self.displacement_history.last().is_some_and(|(at, _, _)| *at >= len) {
+            self.displacement_history.pop();
+        }
+        self.displacement_history.push((len, replacements, via_moves));
+    }
+
+    /// Roll displacements back to the latest snapshot at or before `self.points.len()`.
+    /// Landing on an exact adoption boundary restores its snapshot cleanly; splitting a
+    /// multi-segment adoption whose displacements changed rolls back to the prior snapshot
+    /// and marks the shortened prefix dirty so a shove replan recomputes it.
+    fn rollback_displacements(&mut self) {
+        let len = self.points.len();
+        if len <= 1 {
+            self.replacements.clear();
+            self.via_moves.clear();
+            self.displacement_history.clear();
+            self.displacement_history.push((1, Vec::new(), Vec::new()));
+            self.shove_prefix_dirty = false;
+            return;
+        }
+        while self.displacement_history.last().is_some_and(|(at, _, _)| *at > len) {
+            self.displacement_history.pop();
+        }
+        if let Some(&(at, ref replacements, ref via_moves)) = self.displacement_history.last() {
+            let changed = self.replacements != *replacements || self.via_moves != *via_moves;
+            self.replacements = replacements.clone();
+            self.via_moves = via_moves.clone();
+            self.shove_prefix_dirty = at < len && changed;
+        } else {
+            self.replacements.clear();
+            self.via_moves.clear();
+            self.shove_prefix_dirty = self.mode.shoves();
+        }
     }
 
     /// Remove a clicked vertex and its automatic split vertices as a single routing step.
@@ -575,8 +618,8 @@ impl State {
             if draft.points.len() <= 1 {
                 draft.replacements.clear();
                 draft.via_moves.clear();
-                draft.shove_prefix_dirty = false;
-            } else if !mode.shoves() {
+                draft.displacement_history.clear();
+                draft.displacement_history.push((1, Vec::new(), Vec::new()));
                 draft.shove_prefix_dirty = false;
             }
         }
@@ -594,6 +637,8 @@ impl State {
             draft.merge_same_net = merge;
             draft.replacements.clear();
             draft.via_moves.clear();
+            draft.displacement_history.clear();
+            draft.displacement_history.push((1, Vec::new(), Vec::new()));
         }
         true
     }
@@ -1922,13 +1967,7 @@ pub(super) fn interact(
                 }
             }
             if let Some(draft) = &mut state.draft {
-                if draft.points.len() <= 1 {
-                    draft.replacements.clear();
-                    draft.via_moves.clear();
-                    draft.shove_prefix_dirty = false;
-                } else {
-                    draft.shove_prefix_dirty = draft.mode.shoves();
-                }
+                draft.rollback_displacements();
             }
         }
         if (next_section || action == Some(RouteAction::NextSection)) && state.draft.is_some() {
@@ -2022,10 +2061,13 @@ pub(super) fn interact(
         }
 
         if finish || action == Some(RouteAction::Finish) {
-            if let Some(draft) = state.draft.take() {
+            if let Some(mut draft) = state.draft.take() {
                 if draft.shove_prefix_dirty
                     && let Some(&head) = draft.points.last()
                 {
+                    if !draft.mode.shoves() {
+                        draft.mode = Mode::Shove;
+                    }
                     state.planning.request(
                         &draft,
                         view.target,

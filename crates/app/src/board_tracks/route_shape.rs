@@ -94,6 +94,7 @@ impl State {
             merge_same_net: self.merge_same_net,
             via_moves: Vec::new(),
             replacements: Vec::new(),
+            displacement_history: vec![(1, Vec::new(), Vec::new())],
             contact,
             start: layer.to_owned(),
             layer: layer.to_owned(),
