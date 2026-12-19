@@ -85,12 +85,17 @@ fn left_pad(s: &Session, y_mm: i64) -> Point {
     footprint.pads.iter().find(|pad| pad.number == "2").unwrap().center
 }
 
-/// Route on front copper from left pad at `row_mm` through (8 mm, `row_mm`) and `points`.
-fn route(s: &mut Session, row_mm: i64, points: &[(i64, i64)]) {
+/// Route on front copper from left pad at `row_mm` through (`entry_x_nm`, `row_mm`) and `points`.
+fn route_via_x(s: &mut Session, row_mm: i64, entry_x_nm: i64, points: &[(i64, i64)]) {
     let layer = copper_layers(s)[0];
-    let start = [left_pad(s, row_mm), Point { x_nm: 8 * MM, y_nm: row_mm * MM }];
+    let start = [left_pad(s, row_mm), Point { x_nm: entry_x_nm, y_nm: row_mm * MM }];
     let points: Vec<_> = start.into_iter().chain(points.iter().map(|&(x_nm, y_nm)| Point { x_nm, y_nm })).collect();
     apply(s, ADD_TRACKS, json!({"layer":layer,"width_nm":WIDTH,"points":points}));
+}
+
+/// Route on front copper from left pad at `row_mm` through (8 mm, `row_mm`) and `points`.
+fn route(s: &mut Session, row_mm: i64, points: &[(i64, i64)]) {
+    route_via_x(s, row_mm, 8 * MM, points);
 }
 
 fn limit(classes: [Option<Uuid>; 2], layers: &str, gap_um: i64, length_mm: i64) -> Value {
@@ -250,8 +255,8 @@ fn blocked_side_falls_back_and_no_room_refuses_naming_blocker() {
     route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
     route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
     // Third net right above net 0 at y = 14.42 mm (edge gap 0.13 mm; moving net 0 up by 0.05 mm
-    // drops edge gap to 0.08 mm < 0.10 mm clearance).
-    route(&mut s, 1, &[(8 * MM, 14_420_000), (48 * MM, 14_420_000)]);
+    // drops edge gap to 0.08 mm < 0.10 mm clearance). Enter at x = 9 mm to clear net 0's stem.
+    route_via_x(&mut s, 1, 9 * MM, &[(9 * MM, 14_420_000), (48 * MM, 14_420_000)]);
     set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
 
     let net0 = net_target(&s, 0);
@@ -265,7 +270,7 @@ fn blocked_side_falls_back_and_no_room_refuses_naming_blocker() {
     assert_eq!(ok["propose_parallel_run_fix"]["proposal"]["after"]["passes"], true);
 
     // Block net 1's outer side too (y = 15.58 mm).
-    route(&mut s, 30, &[(8 * MM, 15_580_000), (48 * MM, 15_580_000)]);
+    route_via_x(&mut s, 30, 9 * MM, &[(9 * MM, 15_580_000), (48 * MM, 15_580_000)]);
     let err_both = propose(&mut s, json!({"nets": [net0, net1]})).unwrap_err().to_string();
     assert!(err_both.contains("track ") && err_both.contains("clearance"), "{err_both}");
 }
@@ -284,7 +289,8 @@ fn refuses_locked_neighboring_arc_pair_and_no_violation() {
     // 2. Locked tracks on both nets -> refused naming locked track.
     set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
     let all_tracks: Vec<Uuid> = view(&s).tracks().iter().map(|t| t.id).collect();
-    apply(&mut s, SET_COPPER_LOCKED, json!({"tracks": all_tracks, "locked": true}));
+    let board = view(&s).target.board;
+    apply(&mut s, SET_COPPER_LOCKED, json!({"board": board, "tracks": all_tracks, "locked": true}));
     let err = propose(&mut s, json!({"nets": nets})).unwrap_err().to_string();
     assert!(err.to_lowercase().contains("locked"), "{err}");
 
@@ -316,10 +322,12 @@ fn refuses_locked_neighboring_arc_pair_and_no_violation() {
     // Two concentric quarter-circle arcs, radius 20 mm and 19.6 mm (edge gap 0.15 mm, length > 30 mm).
     let arc_a = crate::fresh_id().unwrap();
     let arc_b = crate::fresh_id().unwrap();
+    let arc_board = view(&arc_s).target.board;
     apply(
         &mut arc_s,
         SET_ARCS,
         json!({
+            "board": arc_board,
             "arcs": [
                 {"id": arc_a, "layer": front, "width_nm": WIDTH, "center": {"x_nm": 20 * MM, "y_nm": 25 * MM}, "start": {"x_nm": 20 * MM, "y_nm": 5 * MM}, "end": {"x_nm": 40 * MM, "y_nm": 25 * MM}, "direction": "clockwise"},
                 {"id": arc_b, "layer": front, "width_nm": WIDTH, "center": {"x_nm": 20 * MM, "y_nm": 25 * MM}, "start": {"x_nm": 20 * MM, "y_nm": 5_400_000}, "end": {"x_nm": 39_600_000, "y_nm": 25 * MM}, "direction": "clockwise"}
@@ -335,15 +343,19 @@ fn refuses_locked_neighboring_arc_pair_and_no_violation() {
     // 5. Differential pair -> refused clearly.
     let mut pair_s = forty_mm_at_015();
     set_rules_with_limits(&mut pair_s, 100_000, &[limit([None, None], "same", 200, 20)]);
-    let mut persistent = Vec::new();
-    for i in [0, 1] {
-        let target = net_target(&pair_s, i);
-        let reply = pair_s.execute(PROMOTE, &json!({"target": target, "expected_revision": pair_s.revision()})).unwrap();
-        let id = reply["net"].as_str().unwrap().parse::<Uuid>().unwrap();
-        persistent.push(id);
+    let symbols: Vec<_> = pair_s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    for symbol in [symbols[0], symbols[2]] {
+        apply(&mut pair_s, PROMOTE, json!({"anchor":{"symbol":symbol,"terminal":"2"}}));
     }
-    apply(&mut pair_s, CREATE_PAIR, json!({"id": new_pair_id().unwrap(), "name": "DIFF0", "positive": persistent[0], "negative": persistent[1]}));
-    let pair_nets = json!([net_target(&pair_s, 0), net_target(&pair_s, 1)]);
+    let persistent: Vec<_> = pair_s.project().unwrap().net_registry.records.iter().map(|record| record.id).collect();
+    assert_eq!(persistent.len(), 2);
+    apply(&mut pair_s, CREATE_PAIR, json!({"pair": new_pair_id().unwrap(), "name": "DIFF0", "positive": persistent[0], "negative": persistent[1]}));
+    let project_id = pair_s.project().unwrap().id;
+    let scope = pair_s.project().unwrap().net_scope();
+    let pair_nets = json!([
+        ClassTarget::Persistent { project: project_id, scope, net: persistent[0] },
+        ClassTarget::Persistent { project: project_id, scope, net: persistent[1] },
+    ]);
     let err = propose(&mut pair_s, json!({"nets": pair_nets})).unwrap_err().to_string();
     assert!(err.contains("differential pair"), "{err}");
 }
@@ -405,7 +417,7 @@ fn stepped_copper_job_matches_direct_and_avoids_new_third_net_violation() {
     let mut s3 = fixture_with_pairs(2, &[(55, 5), (55, 25), (55, 1)]);
     route(&mut s3, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
     route(&mut s3, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
-    route(&mut s3, 1, &[(8 * MM, 14_320_000), (48 * MM, 14_320_000)]);
+    route_via_x(&mut s3, 1, 9 * MM, &[(9 * MM, 14_320_000), (48 * MM, 14_320_000)]);
     set_rules_with_limits(&mut s3, 100_000, &[limit([None, None], "same", 200, 10)]);
     assert_eq!(parallel_findings(&s3).len(), 1);
     let nets3 = json!([net_target(&s3, 0), net_target(&s3, 1)]);
