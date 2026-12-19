@@ -504,6 +504,7 @@ fn schematic_cases(coverage: &mut Coverage) {
     let sheet = &state["project"]["sheets"][0]["id"];
     let label = &state["project"]["schematic"]["net_labels"][0]["id"];
     let wire = &state["project"]["schematic"]["wires"][0]["id"];
+    let comment = seed(&mut s, "comment.add", json!({"object":{"symbol":a},"text":"Check the value","author":"Ada"}))["comment"].clone();
     let line = json!({"kind":"line","points":[{"x_nm":0,"y_nm":20_320_000},{"x_nm":5_080_000,"y_nm":20_320_000}]});
     let drawn = seed(&mut s, "schematic.place_graphic", json!({"shape":line}));
     let graphic = drawn["project"]["schematic"]["graphics"][0]["id"].clone();
@@ -636,6 +637,9 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("sheet.set_template", Edit, json!({"sheet":sheet,"template":null,"expected_revision":null})),
             ("simulation.set_setup", Edit, json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":null})),
             ("template.list", Read, json!({})),
+            ("comment.delete", EditReport("comment"), json!({"comment":comment,"expected_revision":null})),
+            ("comment.list", Payload("comments"), json!({"resolved":false})),
+            ("comment.set_resolved", EditReport("comment"), json!({"comment":comment,"resolved":true,"expected_revision":null})),
         ],
     );
     // Run history commands against history created by the adapters, not the fixture session.
@@ -878,6 +882,7 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
+            ("pcb.export_fabrication_drawing", Payload("file"), json!({})),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             (
@@ -1342,6 +1347,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.move_wire_segment",
         ],
     ),
+    ("each reply allocates its own ID and time", &["comment.add", "comment.reply"]),
     ("requires each adapter's own reviewed annotation plan", &["annotate.apply"]),
     ("no paired pin-table input and diagnostic expectations", &["library.preview_pin_table"]),
     ("no paired fixture with a net spanning sheets", &["nets.sheet_overview", "project.page_references"]),
