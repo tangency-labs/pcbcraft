@@ -472,11 +472,11 @@ impl PcbApp {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
                             let original = matches!(action, planning::Action::CircleEntry).then(|| draft.clone());
                             draft.adopt_path(points, sizes.0, narrowed);
-                            draft.adopt_displacements(replacements, via_moves);
                             tracks.last_preview = None;
                             self.message = None;
                             match action {
                                 planning::Action::Vertex { finish: true } | planning::Action::CircleEntry => {
+                                    draft.adopt_displacements(replacements, via_moves);
                                     let circle_entry = matches!(action, planning::Action::CircleEntry);
                                     let landing = draft.points.last().copied();
                                     let edit =
@@ -504,7 +504,10 @@ impl PcbApp {
                                         tracks.radius.placed(source, landing);
                                     }
                                 }
-                                planning::Action::Vertex { finish: false } | planning::Action::NextSection { .. } => tracks.draft = Some(draft),
+                                planning::Action::Vertex { finish: false } | planning::Action::NextSection { .. } => {
+                                    draft.adopt_displacements(replacements, via_moves);
+                                    tracks.draft = Some(draft);
+                                }
                                 planning::Action::Via(next) => {
                                     let index = draft.points.len() - 1;
                                     if index > 0 && !view.board.hidden_layers.contains(&next) && !draft.changes.iter().any(|(at, _)| *at == index) {
@@ -512,6 +515,7 @@ impl PcbApp {
                                         draft.layer = next.clone();
                                         view.board.active_layer = Some(next);
                                     }
+                                    draft.adopt_displacements(replacements, via_moves);
                                     tracks.draft = Some(draft);
                                 }
                             }

@@ -10338,10 +10338,7 @@ fn shove_to_walkaround_backspace_rolls_back_undone_displacement() {
     h.run_steps(200);
     click_route(&mut h, v2);
     h.run_steps(200);
-    assert!(
-        h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id),
-        "leg 2 should displace the obstacle rail"
-    );
+    assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id), "leg 2 should displace the obstacle rail");
 
     // Switch to Walkaround, Backspace all vertices back to leg 1, and Finish.
     right_click_route(&mut h, v2);
@@ -10351,13 +10348,137 @@ fn shove_to_walkaround_backspace_rolls_back_undone_displacement() {
         h.key_press(Key::Backspace);
         h.run();
     }
-    assert!(
-        h.state().views.active.board.tracks.displacements().0.is_empty(),
-        "rolling back to leg 1 must drop the undone leg's displacement"
-    );
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "rolling back to leg 1 must drop the undone leg's displacement");
     h.key_press(Key::Enter);
     h.run_steps(200);
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1);
     assert_eq!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "untouched neighbor rail must stay unmoved");
+}
+
+/// Splitting a multi-segment Shove adoption with Backspace, switching to Walkaround, and
+/// pressing Finish re-plans the shortened dirty prefix in Shove mode instead of committing
+/// stale or unvalidated displacements.
+#[test]
+fn shove_backspace_to_walkaround_finish_revalidates_split_prefix() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -6_350_000);
+    let v2 = p(6_350_000, -8_890_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    // Diagonal-first so segment 1 crosses the rail and segment 2 continues horizontally below it.
+    h.key_press(Key::Slash);
+    h.run();
+    click_route(&mut h, v0);
+    h.hover_at(at(&h, v2));
+    h.run_steps(200);
+    click_route(&mut h, v2);
+    h.run_steps(200);
+    let adopted = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert!(adopted.len() >= 3, "expected multi-segment shove adoption: {adopted:?}");
+    assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id), "adoption should displace the rail");
+
+    // Backspace once splits the multi-segment adoption, dropping stale displacements and marking dirty.
+    h.key_press(Key::Backspace);
+    h.run();
+    let shortened = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert_eq!(shortened.len(), adopted.len() - 1);
+
+    // Switch to Walkaround while dirty: stale displacements stay cleared and Finish must
+    // still replan the dirty prefix in Shove mode instead of committing an unshoved crossing.
+    right_click_route(&mut h, *shortened.last().unwrap());
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "split Backspace must not keep stale displacements");
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "shortened crossing prefix must displace the rail");
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Switching from ShoveVias to Shove and pressing Backspace on a subsequent clean leg preserves
+/// the earlier via move so Shove continues routing and commits without hitting the unmoved via.
+#[test]
+fn shove_vias_to_shove_backspace_preserves_prior_via_move() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let original = p(5_080_000, -7_920_000);
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at": original, "expected_revision": rev}));
+    h.run();
+    let id = vias(&h)[0].id;
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let start = p(2_540_000, -7_620_000);
+    let mid = p(7_620_000, -7_620_000);
+    let clean_leg = p(10_160_000, -6_350_000);
+    let final_end = p(10_160_000, -8_890_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, start);
+    click(&mut h, "Shove tracks and vias");
+    click_route(&mut h, start);
+    h.hover_at(at(&h, mid));
+    h.run_steps(200);
+    click_route(&mut h, mid);
+    h.run_steps(200);
+    let moved_at = {
+        let moves = h.state().views.active.board.tracks.displacements().1;
+        assert_eq!(moves.len(), 1, "leg 1 should shove the obstructing via");
+        assert_eq!(moves[0].via, id);
+        assert_ne!(moves[0].at, original);
+        moves[0].at
+    };
+
+    // Switch to Shove (tracks only), place a clean leg, then Backspace once.
+    right_click_route(&mut h, mid);
+    click(&mut h, "Shove tracks");
+    h.run();
+    h.hover_at(at(&h, clean_leg));
+    h.run_steps(200);
+    click_route(&mut h, clean_leg);
+    h.run_steps(200);
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(
+        h.state().views.active.board.tracks.displacements().1,
+        &[pcbcraft_engine::board::route::ViaMove { via: id, at: moved_at }],
+        "Backspace after switching to Shove must keep the prior via move"
+    );
+
+    // Continue routing in Shove mode and finish atomically with the preserved via move.
+    h.hover_at(at(&h, final_end));
+    h.run_steps(200);
+    click_route(&mut h, final_end);
+    h.run_steps(200);
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!((vias(&h)[0].id, vias(&h)[0].at), (id, moved_at));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }

@@ -67,19 +67,35 @@ const GRID_SNAP_PX: f32 = 8.;
 /// Minimum screen half-width used to pick a thin track or small via.
 const PICK_PX: f32 = 4.;
 
+/// Adopted displacements captured at one prefix shape `(points.len(), changes.len())`.
+#[derive(Clone, Debug)]
+struct DisplacementSnapshot {
+    points: usize,
+    changes: usize,
+    replacements: Vec<Replacement>,
+    via_moves: Vec<ViaMove>,
+}
+
+impl DisplacementSnapshot {
+    fn origin() -> Self {
+        Self { points: 1, changes: 0, replacements: Vec::new(), via_moves: Vec::new() }
+    }
+}
+
 /// An unfinished route captured with its input authority. Segment `i` runs from `points[i]` to
 /// `points[i + 1]` on the layer in effect after every change at or before vertex `i`.
 #[derive(Clone, Debug)]
 struct Draft {
     source: ViewInput,
     mode: Mode,
-    /// Backspace edits the fixed path without adopting a displacement for it.
-    shove_prefix_dirty: bool,
+    /// When Backspace splits a multi-segment shove adoption, stores the shove mode needed to
+    /// recompute displacements for the shortened prefix on Finish.
+    shove_prefix_dirty: Option<Mode>,
     merge_same_net: bool,
     replacements: Vec<Replacement>,
     via_moves: Vec<ViaMove>,
-    /// Per-adoption displacement snapshots `(points.len(), replacements, via_moves)` for Backspace rollback.
-    displacement_history: Vec<(usize, Vec<Replacement>, Vec<ViaMove>)>,
+    /// Per-adoption displacement snapshots for exact Backspace rollback.
+    displacement_history: Vec<DisplacementSnapshot>,
     /// Existing copper that stays emphasized until the draft ends.
     contact: Option<RouteContact>,
     /// The layer the first segment runs on.
@@ -165,44 +181,56 @@ impl Draft {
         self.points = points;
     }
 
-    /// Record the adopted displacements at the current prefix length for exact Backspace rollback.
+    /// Record the adopted displacements at the current prefix shape for exact Backspace rollback.
     fn adopt_displacements(&mut self, replacements: Vec<Replacement>, via_moves: Vec<ViaMove>) {
-        let len = self.points.len();
+        let shape = (self.points.len(), self.changes.len());
         self.replacements = replacements.clone();
         self.via_moves = via_moves.clone();
-        self.shove_prefix_dirty = false;
-        while self.displacement_history.last().is_some_and(|(at, _, _)| *at >= len) {
+        self.shove_prefix_dirty = None;
+        while self.displacement_history.last().is_some_and(|entry| (entry.points, entry.changes) >= shape) {
             self.displacement_history.pop();
         }
-        self.displacement_history.push((len, replacements, via_moves));
+        self.displacement_history.push(DisplacementSnapshot { points: shape.0, changes: shape.1, replacements, via_moves });
     }
 
-    /// Roll displacements back to the latest snapshot at or before `self.points.len()`.
+    /// Clear all adopted displacements and reset history to the origin vertex.
+    fn reset_displacements(&mut self) {
+        self.replacements.clear();
+        self.via_moves.clear();
+        self.displacement_history.clear();
+        self.displacement_history.push(DisplacementSnapshot::origin());
+        self.shove_prefix_dirty = None;
+    }
+
+    /// Roll displacements back to the latest snapshot at or before the current prefix shape.
     /// Landing on an exact adoption boundary restores its snapshot cleanly; splitting a
     /// multi-segment adoption whose displacements changed rolls back to the prior snapshot
-    /// and marks the shortened prefix dirty so a shove replan recomputes it.
+    /// and retains the shove mode required to recompute the shortened prefix on Finish.
     fn rollback_displacements(&mut self) {
-        let len = self.points.len();
-        if len <= 1 {
-            self.replacements.clear();
-            self.via_moves.clear();
-            self.displacement_history.clear();
-            self.displacement_history.push((1, Vec::new(), Vec::new()));
-            self.shove_prefix_dirty = false;
+        let shape = (self.points.len(), self.changes.len());
+        if shape.0 <= 1 {
+            self.reset_displacements();
             return;
         }
-        while self.displacement_history.last().is_some_and(|(at, _, _)| *at > len) {
+        while self.displacement_history.last().is_some_and(|entry| (entry.points, entry.changes) > shape) {
             self.displacement_history.pop();
         }
-        if let Some(&(at, ref replacements, ref via_moves)) = self.displacement_history.last() {
-            let changed = self.replacements != *replacements || self.via_moves != *via_moves;
-            self.replacements = replacements.clone();
-            self.via_moves = via_moves.clone();
-            self.shove_prefix_dirty = at < len && changed;
+        if let Some(snapshot) = self.displacement_history.last() {
+            let tracks_changed = self.replacements != snapshot.replacements;
+            let vias_changed = self.via_moves != snapshot.via_moves;
+            self.replacements = snapshot.replacements.clone();
+            self.via_moves = snapshot.via_moves.clone();
+            if (snapshot.points, snapshot.changes) == shape {
+                self.shove_prefix_dirty = None;
+            } else if vias_changed || self.shove_prefix_dirty == Some(Mode::ShoveVias) {
+                self.shove_prefix_dirty = Some(Mode::ShoveVias);
+            } else if tracks_changed || self.shove_prefix_dirty.is_some() {
+                self.shove_prefix_dirty = Some(Mode::Shove);
+            }
         } else {
             self.replacements.clear();
             self.via_moves.clear();
-            self.shove_prefix_dirty = self.mode.shoves();
+            self.shove_prefix_dirty = self.mode.shoves().then_some(self.mode);
         }
     }
 
@@ -616,11 +644,7 @@ impl State {
         if let Some(draft) = &mut self.draft {
             draft.mode = mode;
             if draft.points.len() <= 1 {
-                draft.replacements.clear();
-                draft.via_moves.clear();
-                draft.displacement_history.clear();
-                draft.displacement_history.push((1, Vec::new(), Vec::new()));
-                draft.shove_prefix_dirty = false;
+                draft.reset_displacements();
             }
         }
         true
@@ -635,10 +659,7 @@ impl State {
         self.preparation.cancel();
         if let Some(draft) = &mut self.draft {
             draft.merge_same_net = merge;
-            draft.replacements.clear();
-            draft.via_moves.clear();
-            draft.displacement_history.clear();
-            draft.displacement_history.push((1, Vec::new(), Vec::new()));
+            draft.reset_displacements();
         }
         true
     }
@@ -2062,11 +2083,11 @@ pub(super) fn interact(
 
         if finish || action == Some(RouteAction::Finish) {
             if let Some(mut draft) = state.draft.take() {
-                if draft.shove_prefix_dirty
+                if let Some(replan_mode) = draft.shove_prefix_dirty
                     && let Some(&head) = draft.points.last()
                 {
-                    if !draft.mode.shoves() {
-                        draft.mode = Mode::Shove;
+                    if !draft.mode.shoves() || (replan_mode == Mode::ShoveVias && draft.mode != Mode::ShoveVias) {
+                        draft.mode = replan_mode;
                     }
                     state.planning.request(
                         &draft,
