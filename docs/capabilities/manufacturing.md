@@ -38,6 +38,9 @@
   fabrication outline (or its courtyard, or else its pad bounding box), reference designators as
   searchable text and notes from one chosen User layer. The bottom page is mirrored and titled as the
   view from below.
+- [**DXF export**](../manufacturing/dxf-export.md) from PCB Layout's **Manufacture** tab and through
+  `pcb.export_dxf`: the Board Outline, copper, mask, silkscreen, courtyard and drawing layers and the
+  holes as DXF layers for mechanical CAD, in millimeters or inches, with exact arcs.
 - [`pcb.check_fabrication_connectivity`](../manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
   reads a fabrication package's copper plots, board profile and drill files and compares the
   pads they connect with the board's accepted nets. It reports opens, shorts and pads missing
