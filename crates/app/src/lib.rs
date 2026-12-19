@@ -28,6 +28,7 @@ mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
 mod board_drc;
+mod board_dxf;
 mod board_fills;
 mod board_measure;
 mod board_move;
@@ -47,6 +48,7 @@ mod board_select_matching;
 mod board_setup;
 mod board_statistics;
 mod board_straighten;
+mod board_test_points;
 mod board_tracks;
 mod board_update;
 mod board_view_presets;
@@ -61,6 +63,7 @@ mod canvas_scheme_files;
 mod circuit_flow;
 mod clipboard;
 mod command_search;
+mod comments;
 mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
@@ -114,6 +117,7 @@ mod net_labels;
 mod no_connect;
 #[cfg(not(target_arch = "wasm32"))]
 mod offscreen;
+mod output_fields;
 mod output_setup;
 mod pad_properties;
 mod page_references;
@@ -124,12 +128,15 @@ mod path_edit;
 #[cfg(feature = "performance-harness")]
 pub mod performance;
 mod placement_filters;
+mod precision;
 mod preferences;
 mod project_browser;
 mod project_files;
 #[cfg(not(target_arch = "wasm32"))]
 mod project_template;
 mod project_thumbnail;
+#[cfg(not(target_arch = "wasm32"))]
+mod project_versions;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
@@ -444,6 +451,9 @@ enum Dialog {
     /// The reason for accepting one design check finding.
     Waive(Box<board_waivers::Draft>),
     ViewPreset(board_view_presets::Edit),
+    /// The saved versions of the open project: its Local History and Git History tabs.
+    #[cfg(not(target_arch = "wasm32"))]
+    Versions(Box<project_versions::Edit>),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
     /// The length and corner change of each net before Straighten Tracks is applied.
@@ -454,6 +464,8 @@ enum Dialog {
     Code(Box<board_code::Edit>),
     /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
     ArtworkImport(Box<board_artwork_import::Edit>),
+    /// Probe limits and the pads and vias they would mark as test points.
+    TestPoints(Box<board_test_points::Edit>),
     /// Matching blocks to place and route like the selected one, before they change.
     CopyLayout(Box<copy_layout::Edit>),
     /// Places around a circle for the selected footprints, before they are applied.
@@ -461,6 +473,8 @@ enum Dialog {
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
+    /// The layers and units of a DXF export; nothing is stored in the project.
+    Dxf(Box<board_dxf::Draft>),
     /// Sheets and print colours of a schematic PDF.
     SchematicPdf(Box<schematic_pdf_export::Edit>),
     BoardProperties(Box<board_properties::Edit>),
@@ -598,6 +612,7 @@ pub struct PcbApp {
     /// The one profile check that may be running at a time.
     fabrication_run: Option<fabrication_check::Run>,
     net_inspector: net_inspector::NetInspector,
+    comments: comments::Comments,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
     browser: project_browser::ProjectBrowser,
@@ -607,6 +622,12 @@ pub struct PcbApp {
     /// What Cancel would restore while Preferences was open last frame: another dialog that took
     /// its place meanwhile cancels its draft instead of leaving it applied.
     preferences_cancel: Option<preferences::Rollback>,
+    /// The running workers of Version History, which can outlive its dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    version_workers: project_versions::Workers,
+    /// The running restore of a version and how the last one ended, for live clients.
+    #[cfg(not(target_arch = "wasm32"))]
+    version_restores: project_versions::Restores,
     /// The BOM table's last choices, restored when it opens again in this session.
     bom_table: assembly_export::Table,
     /// A BOM file being chosen for the table's comparison.
@@ -1344,6 +1365,10 @@ impl PcbApp {
             {
                 self.dialog = Dialog::ArchiveFolder { trash_source: false };
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if MenuItem::new("Version History…").named("file:versions").enabled(file_ready && self.can_show_versions()).show(ui) {
+                self.message = self.show_versions(ui.ctx()).err();
+            }
         }
         if MenuItem::new("Export Schematic PDF…").named("file:export_schematic_pdf").enabled(self.can_export_schematic_pdf()).show(ui) {
             self.open_schematic_pdf();
@@ -1644,6 +1669,7 @@ impl PcbApp {
             Dialog::Statistics(report) => self.views.owner(report.view),
             Dialog::FabricationCheck(edit) => self.views.owner(edit.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
+            Dialog::TestPoints(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::Waive(draft) => self.views.owner(draft.view),
@@ -2043,6 +2069,15 @@ impl PcbApp {
                 menu_check: Some(CheckKind::Toggle),
             },
             RibbonTool {
+                icon: ToolIcon::Shared("drawing_note"),
+                label: "Comments",
+                description: "Toggle Comments",
+                shortcut: "",
+                enabled: has_project && (schematic || board_nets),
+                active: has_project && self.comments.open,
+                menu_check: Some(CheckKind::Toggle),
+            },
+            RibbonTool {
                 icon: ToolIcon::Settings,
                 label: "Properties",
                 description: "Toggle Properties",
@@ -2070,38 +2105,25 @@ impl PcbApp {
                 menu_check: Some(CheckKind::Toggle),
             },
         ];
-        match workspace::ribbon_group(ui, "Panels", &panels) {
-            Some(0) => {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Browser, !self.panel_open(Panel::Browser)) {
-                    self.message = Some(error);
-                }
-            }
-            Some(1) => {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Parts, !self.panel_open(Panel::Parts)) {
-                    self.message = Some(error);
-                }
-            }
-            Some(2) => {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Nets, !self.panel_open(Panel::Nets)) {
-                    self.message = Some(error);
-                }
-            }
-            Some(3) => {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Properties, !self.panel_open(Panel::Properties)) {
-                    self.message = Some(error);
-                }
-            }
-            Some(4) => {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Filters, !self.panel_open(Panel::Filters)) {
-                    self.message = Some(error);
-                }
-            }
-            Some(5) => {
+        let toggled = match workspace::ribbon_group(ui, "Panels", &panels) {
+            Some(0) => Some(Panel::Browser),
+            Some(1) => Some(Panel::Parts),
+            Some(2) => Some(Panel::Nets),
+            Some(3) => Some(Panel::Comments),
+            Some(4) => Some(Panel::Properties),
+            Some(5) => Some(Panel::Filters),
+            Some(6) => {
                 let next = !self.views.active.board.pour_inspector.open;
                 self.views.active.board.pour_inspector.set_open(next);
                 self.repaint_editors(ui.ctx());
+                None
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(panel) = toggled
+            && let Err(error) = self.set_panel(ui.ctx(), panel, !self.panel_open(panel))
+        {
+            self.message = Some(error);
         }
         workspace::ribbon_separator(ui);
         // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
@@ -3918,6 +3940,8 @@ impl PcbApp {
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::Waive(draft) => self.waive_dialog(ctx, draft),
             Dialog::ViewPreset(edit) => self.view_preset_dialog(ctx, edit),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Versions(edit) => self.versions_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::StraightenTracks(edit) => self.straighten_tracks_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
@@ -3925,10 +3949,12 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Template(edit) => self.template_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
+            Dialog::TestPoints(edit) => self.test_points_dialog(ctx, edit),
             Dialog::CopyLayout(edit) => self.copy_layout_dialog(ctx, edit),
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
+            Dialog::Dxf(draft) => self.dxf_dialog(ctx, draft),
             Dialog::SchematicPdf(edit) => self.schematic_pdf_dialog(ctx, edit),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
@@ -4423,6 +4449,7 @@ impl PcbApp {
         self.poll_library_sources(ctx);
         self.poll_model_previews(ctx);
         self.poll_zone_fills(ctx);
+        self.poll_versions(ctx);
         self.poll_board_comparisons(ctx);
         self.poll_live_control_unpainted(ctx);
         self.assistant.poll_chat_events(ctx);
@@ -4515,6 +4542,8 @@ impl PcbApp {
         self.repaint_for_saved_fabrication(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_versions(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_board_comparisons(&ctx);
         for view in self.views.all_mut() {
