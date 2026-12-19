@@ -1122,6 +1122,16 @@ the proposed project even when the visible board still has an older header.
 Leave the journal intact and reopen the folder with a format-96-capable build
 to finish the save. To return to an older build, use a separate pre-upgrade backup.
 
+The separate [unsaved-work recovery store](#unsaved-work-recovery-store) uses
+the same split codec. When desktop **Recovery snapshots** is enabled, opening
+or editing a board whose encoded state selects format 96 can record a format-96
+snapshot or edit before the first Save. Restarting in an older build refuses to
+replay that entry even while the saved project and any backup remain readable.
+A decode refusal leaves the entry intact; choose **Keep for later** and reopen
+it with a format-96-capable build rather than confirming **Discard**, because
+discarding permanently deletes recorded unsaved edits that are not in the
+backup.
+
 The single-document diagnostic encoder still refuses relations. As with other
 non-teardrop board edits, relation edits are refused while teardrops exist.
 

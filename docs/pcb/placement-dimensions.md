@@ -271,5 +271,9 @@ Boards without dimensions keep their earlier format and bytes.
 If a board with reference dimensions predates format 59, save a copy in a
 release with reference dimensions but without format 96 before upgrading.
 If a format 96 folder save was interrupted, keep the journal and reopen with
-a build that reads format 96, even if the board file still looks older. See
+a build that reads format 96, even if the board file still looks older.
+Similarly, if desktop **Recovery snapshots** recorded a format 96 board before
+Save, keep the recovery entry and reopen it with a format-96-capable build
+rather than confirming **Discard**, because an older build cannot replay it and
+a project backup does not include those unsaved edits. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).
