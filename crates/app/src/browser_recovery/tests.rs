@@ -940,11 +940,8 @@ fn remove_entry_is_independent_of_mutable_key_walk_and_keeps_snapshot_on_failure
     let id = recorder.entry.as_ref().unwrap().id.clone();
     let before_records = recorder.entry.as_ref().unwrap().records;
     assert!(before_records >= 2);
-    let fail_on_zero = Base64Values(ShiftingKeys {
-        memory: memory.clone(),
-        omit_prefix: key(&id, ""),
-        fail_remove: Mutex::new(Some(record_key(&id, 0))),
-    });
+    let fail_on_zero =
+        Base64Values(ShiftingKeys { memory: memory.clone(), omit_prefix: key(&id, ""), fail_remove: Mutex::new(Some(record_key(&id, 0))) });
     assert!(recorder.entry.as_mut().unwrap().rebase(&fail_on_zero).is_err());
     assert_eq!(recorder.entry.as_ref().unwrap().records, 1);
     assert!(memory.keys().contains(&record_key(&id, 0)));
