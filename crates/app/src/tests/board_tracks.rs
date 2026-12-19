@@ -10374,13 +10374,13 @@ fn shove_backspace_to_walkaround_finish_revalidates_split_prefix() {
     let revision = h.state().session.revision();
 
     let v0 = p(1_270_000, -6_350_000);
-    let v2 = p(6_350_000, -8_890_000);
+    let v2 = p(5_080_000, -7_620_000);
 
     h.key_press(Key::X);
     h.run();
     right_click_route(&mut h, v0);
     click(&mut h, "Shove tracks");
-    // Diagonal-first so segment 1 crosses the rail and segment 2 continues horizontally below it.
+    // Diagonal-first so segment 1 lands on the rail and segment 2 continues horizontally along it.
     h.key_press(Key::Slash);
     h.run();
     click_route(&mut h, v0);
