@@ -326,8 +326,6 @@ pub(in crate::board) struct TrackStretch {
     pub(in crate::board) track_id: Option<Uuid>,
     /// Arc track UUID, or `None` when the piece is a straight track.
     pub(in crate::board) arc_id: Option<Uuid>,
-    /// Copper layer UUID of this piece.
-    pub(in crate::board) layer: Uuid,
     /// `[from_nm, to_nm]` along the track or arc centreline.
     pub(in crate::board) span: [f64; 2],
 }
@@ -339,11 +337,8 @@ pub(in crate::board) struct LimitEvaluation {
     pub(in crate::board) limit: ApplicableLimit,
     /// Copper layer UUIDs: `[layer, layer]` for `Same`, `[upper, lower]` for `Neighboring`.
     pub(in crate::board) layer_ids: [Uuid; 2],
-    /// The longer of the two nets' covered parallel lengths, and its float tolerance.
+    /// The longer of the two nets' covered parallel lengths.
     pub(in crate::board) length_nm: f64,
-    pub(in crate::board) noise_nm: f64,
-    /// Individual covered lengths for `[nets[0], nets[1]]`.
-    pub(in crate::board) net_lengths_nm: [f64; 2],
     /// Smallest copper-edge distance across the facing stretches.
     pub(in crate::board) gap_nm: f64,
     /// Whether this evaluation violates the limit (`length_nm > limit.length_nm + noise_nm`).
@@ -460,13 +455,13 @@ pub(in crate::board) fn analyze_pair(
         .filter_map(|((pos, upper, lower), runs)| {
             let (_, info, limit) = &applicable[pos];
             let layer_ids = [*order.get(upper)?, *order.get(lower)?];
-            let (_, length_nm, noise_nm, net_lengths_nm) = evaluate_runs(&pieces, &runs);
+            let (_, length_nm, noise_nm, _) = evaluate_runs(&pieces, &runs);
             let stretches = runs.stretches.map(|list| {
                 list.into_iter()
                     .filter_map(|(piece_idx, span)| {
                         let piece = pieces.get(piece_idx)?;
                         let &(track_id, arc_id) = sources.get(piece_idx)?;
-                        Some(TrackStretch { item: piece.item, track_id, arc_id, layer: *order.get(piece.layer)?, span })
+                        Some(TrackStretch { item: piece.item, track_id, arc_id, span })
                     })
                     .collect()
             });
@@ -474,8 +469,6 @@ pub(in crate::board) fn analyze_pair(
                 limit: *info,
                 layer_ids,
                 length_nm,
-                noise_nm,
-                net_lengths_nm,
                 gap_nm: runs.gap.unwrap_or_default(),
                 violated: length_nm > limit.length + noise_nm,
                 stretches,

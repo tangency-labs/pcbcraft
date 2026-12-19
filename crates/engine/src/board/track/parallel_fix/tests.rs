@@ -100,8 +100,7 @@ fn limit(classes: [Option<Uuid>; 2], layers: &str, gap_um: i64, length_mm: i64) 
 /// Save parallel-run limits with a 0.10 mm clearance so 0.15 mm parallel spacing is clearance-clean.
 fn set_rules_with_limits(s: &mut Session, clearance_nm: i64, runs: &[Value]) {
     let board = view(s).target.board;
-    let mut values = Values::default();
-    values.clearance_nm = clearance_nm;
+    let values = Values { clearance_nm, ..Values::default() };
     apply(s, SET_RULES, json!({"board":board,"rules":values,"parallel_runs":runs}));
 }
 

@@ -5364,8 +5364,7 @@ fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
             )
             .unwrap();
     }
-    let mut rules = pcbcraft_engine::board::rules::Values::default();
-    rules.clearance_nm = 100_000;
+    let rules = pcbcraft_engine::board::rules::Values { clearance_nm: 100_000, ..Default::default() };
     let rev = setup.revision();
     setup
         .apply(

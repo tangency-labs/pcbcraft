@@ -212,7 +212,11 @@ fn select_violated_layer(view: BoardView<'_>, analysis: &PairAnalysis, requested
             names.join(", ")
         )));
     }
-    Ok(*same_layers.iter().next().expect("checked non-empty"))
+    same_layers
+        .iter()
+        .next()
+        .copied()
+        .ok_or_else(|| CommandError::InvalidParams("these two nets do not violate any same-layer parallel-run limit".into()))
 }
 
 /// Ordered candidate target gaps (in nanometres) for `same` limits covering this pair, starting at
@@ -300,7 +304,7 @@ fn candidate_runs(
     // of uniform width, try replacing the whole chain first so collinear split segments work seamlessly.
     if first_locked.is_none() && unlocked.len() > 1 {
         let ids: Vec<Uuid> = unlocked.iter().map(|(t, ..)| t.id).collect();
-        if let Ok((order, (start, end), Some(width_nm))) = replace_path::resolve_chain(tracks, &ids) {
+        if let Ok(replace_path::ResolvedChain { order, ends: (start, end), width_nm: Some(width_nm) }) = replace_path::resolve_chain(tracks, &ids) {
             let collinear = order.iter().all(|id| {
                 tracks
                     .binary_search_by_key(id, |t| t.id)
@@ -524,15 +528,19 @@ enum VerifyOutcome {
     StillExceeds { excess_nm: f64, after_length_nm: f64 },
 }
 
+struct VerifyTarget<'a> {
+    nets: [usize; 2],
+    mover_side: usize,
+    layer: Uuid,
+    preexisting_others: &'a BTreeMap<(usize, usize, Uuid, Uuid), f64>,
+}
+
 fn verify_candidate(
     source: &crate::board::work::Source,
     view: BoardView<'_>,
     query: &ClearanceQuery,
     replace: &Value,
-    nets: [usize; 2],
-    mover_side: usize,
-    layer: Uuid,
-    preexisting_others: &BTreeMap<(usize, usize, Uuid, Uuid), f64>,
+    target: &VerifyTarget<'_>,
 ) -> Result<VerifyOutcome, CommandError> {
     let edit = edit_candidate(&source.snapshot, REPLACE_TRACK_PATH, replace, None)?;
     if let Some(mut contacts) = edit.contact_check {
@@ -543,9 +551,9 @@ fn verify_candidate(
     let cand_geom = BoardGeometry::try_with_arcs(cand_view).map_err(CommandError::Unavailable)?;
     let cand_net_rules = NetRules::new(cand_view, source.effective.clone())?;
     let cand_class_rules = cand_net_rules.as_ref().map(|r| r.capture(cand_view, &cand_geom)).transpose()?;
-    let after = drc::parallel::analyze_pair(cand_view, &cand_geom, cand_class_rules.as_ref(), &source.effective.parallel_runs, nets);
+    let after = drc::parallel::analyze_pair(cand_view, &cand_geom, cand_class_rules.as_ref(), &source.effective.parallel_runs, target.nets);
     let same_evals: Vec<&LimitEvaluation> =
-        after.evaluations.iter().filter(|eval| eval.limit.layers == ParallelLayers::Same && eval.layer_ids[0] == layer).collect();
+        after.evaluations.iter().filter(|eval| eval.limit.layers == ParallelLayers::Same && eval.layer_ids[0] == target.layer).collect();
     let max_excess = same_evals
         .iter()
         .filter(|eval| eval.violated)
@@ -556,8 +564,8 @@ fn verify_candidate(
     if let Some(excess_nm) = max_excess {
         return Ok(VerifyOutcome::StillExceeds { excess_nm, after_length_nm });
     }
-    let mover_net = nets[mover_side];
-    let other_net = nets[1 - mover_side];
+    let mover_net = target.nets[target.mover_side];
+    let other_net = target.nets[1 - target.mover_side];
     let after_others = drc::parallel::net_violations_excluding(
         cand_view,
         &cand_geom,
@@ -567,7 +575,7 @@ fn verify_candidate(
         other_net,
     );
     for (key, after_len) in after_others {
-        let before_len = preexisting_others.get(&key).copied().unwrap_or(0.);
+        let before_len = target.preexisting_others.get(&key).copied().unwrap_or(0.);
         if after_len > before_len + 1. {
             let third = view.net_membership_name(key.1).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("net #{}", key.1));
             return Err(CommandError::InvalidParams(format!(
@@ -720,7 +728,13 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                                     replace[key] = value.clone();
                                 }
                             }
-                            match verify_candidate(source, view, &query, &replace, req.nets, mover_side, layer, &preexisting_others) {
+                            let verify_target = VerifyTarget {
+                                nets: req.nets,
+                                mover_side,
+                                layer,
+                                preexisting_others: &preexisting_others,
+                            };
+                            match verify_candidate(source, view, &query, &replace, &verify_target) {
                                 Ok(VerifyOutcome::Pass { after_length_nm, after_gap_nm }) => {
                                     let moved_length_nm = (s1 - s0).round() as i64;
                                     let net_name = |net: usize| {
