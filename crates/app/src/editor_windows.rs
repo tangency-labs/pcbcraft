@@ -599,6 +599,9 @@ impl PcbApp {
             Dialog::BoardUpdate(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::BoardRenumber(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::SplitSheet(edit) => {
                 self.views.bind(edit.source.view());
             }

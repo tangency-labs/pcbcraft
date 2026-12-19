@@ -460,12 +460,25 @@ impl PcbApp {
             },
             self.output_setup_tool(),
         ];
-        match workspace::ribbon_group(ui, "Board", &tools) {
+        let menu = [RibbonTool {
+            icon: ToolIcon::Annotate,
+            label: "Renumber by position…",
+            description: "Preview and apply schematic reference renumbering in board order",
+            shortcut: "",
+            enabled: enabled
+                && self.views.active.input(&self.session).is_some()
+                && !self.views.active.board.editing_footprint()
+                && crate::board_renumber::source_available(&self.views.active),
+            active: matches!(self.dialog, Dialog::BoardRenumber(_)),
+            menu_check: None,
+        }];
+        match workspace::ribbon_group_with_menu(ui, "Board", &tools, &menu) {
             Some(0) => self.message = self.begin_board_update(self.views.active.id()).err(),
             Some(1) => self.begin_board_setup(self.views.active.id()),
             Some(2) => self.refill_zones(ui.ctx()),
             Some(3) => self.unfill_zones(ui.ctx()),
             Some(4) => self.begin_output_setup(),
+            Some(5) => self.message = self.begin_board_renumber(self.views.active.id()).err(),
             _ => {}
         }
     }
@@ -859,7 +872,8 @@ impl PcbApp {
         }
     }
 
-    /// Analysis keeps physical checks board-gated; voltage drop opens on the addressed PCB view.
+    /// Analysis keeps physical checks board-gated; Matching Groups opens on the board's project
+    /// and voltage drop on the addressed PCB view.
     fn board_analyze_tab(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
         let view = self.views.active.id();
@@ -879,6 +893,15 @@ impl PcbApp {
                 description: "Edit net classes, assignments and board defaults.",
                 shortcut: "",
                 enabled: self.session.project().is_some(),
+                active: false,
+                menu_check: None,
+            },
+            RibbonTool {
+                icon: ToolIcon::Measure,
+                label: "Matching Groups",
+                description: "Match routed lengths of nets and differential pairs",
+                shortcut: "",
+                enabled: self.matching_groups_available(),
                 active: false,
                 menu_check: None,
             },
@@ -905,9 +928,10 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
-            Some(2) => self.begin_voltage_drop(view),
+            Some(2) => self.begin_matching_groups(),
+            Some(3) => self.begin_voltage_drop(view),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(3) => {
+            Some(4) => {
                 self.views.active.board.drc.cancel();
                 self.views.active.board.drc.open = false;
                 self.views.active.board.compare.close();

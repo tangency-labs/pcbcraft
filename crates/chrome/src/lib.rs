@@ -37,6 +37,7 @@ pub mod net_label;
 pub mod paper;
 pub mod part_form;
 pub mod pcb_update;
+pub mod pour_inspector;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
 pub mod properties;
