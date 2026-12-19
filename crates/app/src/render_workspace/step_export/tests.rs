@@ -1,7 +1,11 @@
 use std::collections::BTreeSet;
 
 use pcbcraft_board_solid::assembly::AssemblyError;
-use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_SYMBOL_FIELDS, Session, board::view::BoardView};
+use pcbcraft_engine::{
+    INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_SYMBOL_FIELDS, Session,
+    board::view::BoardView,
+    persistence::{decode_documents, encode_documents, is_model_asset_path},
+};
 use serde_json::{Value, json};
 
 use super::{Export, Options, export};
@@ -72,6 +76,31 @@ fn example_board_exports_every_placed_part() {
     let distinct: BTreeSet<_> = footprints.iter().map(|(_, reference)| reference).collect();
     assert_eq!(distinct.len(), footprints.len(), "the example's references are unique");
     assert_eq!(export.summary()["components"].as_array().unwrap().len(), 14);
+}
+
+/// A bound model whose embedded bytes the project does not carry, or whose bytes differ from its
+/// record, is listed as unbound with that reason rather than as having no model; every other
+/// part is still written.
+#[test]
+fn damaged_embedded_models_are_reported_with_their_reason() {
+    let native = encode_documents(example().snapshot().unwrap()).unwrap();
+    let mut assets = native.keys().filter(|path| is_model_asset_path(path)).cloned();
+    let (path, other) = (assets.next().unwrap(), assets.next().unwrap());
+    let mut missing = native.clone();
+    missing.remove(&path);
+    let mut tampered = native.clone();
+    tampered.insert(path.clone(), native[&other].clone());
+    for (documents, reason) in [(missing, format!("the project does not carry {path}")), (tampered, format!("{path} differs from the record"))] {
+        let mut session = Session::default();
+        session.open_snapshot(decode_documents(&documents).unwrap());
+        let export = run(&session, Options::default()).unwrap();
+        assert!(!export.unbound.is_empty(), "{path} is bound by at least one part");
+        assert!(export.unbound.iter().all(|part| part.reason.as_deref() == Some(reason.as_str())), "{:?}", export.unbound);
+        assert_eq!(export.components.len() + export.unbound.len(), 14);
+        let names = occurrences(&export);
+        assert_eq!(names.len(), 1 + export.components.len());
+        assert!(export.unbound.iter().all(|part| !names.contains(&part.reference)), "{names:?}");
+    }
 }
 
 /// The same snapshot and options give the same bytes, from a fresh session too.
