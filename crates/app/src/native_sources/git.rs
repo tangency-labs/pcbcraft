@@ -254,6 +254,7 @@ impl Sources {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_git_worker(
         &mut self,
         ctx: &egui::Context,
@@ -261,6 +262,7 @@ impl Sources {
         source: String,
         selection: Selection,
         previous: Option<Snapshot>,
+        checked_locator: Option<String>,
         preview: bool,
     ) -> Result<(), String> {
         if !self.can_add() {
@@ -308,7 +310,17 @@ impl Sources {
         self.git.active = Some(state);
         self.git.worker_mode = if preview { WorkerMode::Preview } else { WorkerMode::Direct };
         let previous_status = if preview { None } else { self.statuses.insert(source.clone(), "Fetching Git library…".into()) };
-        self.job = Some(Job { generation, installing: false, source, previous_status, receive, picked: None, empty: None });
+        self.job = Some(Job {
+            generation,
+            installing: false,
+            source,
+            previous_status,
+            receive,
+            picked: None,
+            empty: None,
+            startup: false,
+            git_locator: checked_locator,
+        });
         Ok(())
     }
 
@@ -320,14 +332,14 @@ impl Sources {
         selection: Selection,
         previous: Option<Snapshot>,
     ) -> Result<(), String> {
-        self.spawn_git_worker(ctx, generation, source, selection, previous, false)
+        self.spawn_git_worker(ctx, generation, source, selection, previous, None, false)
     }
 
     pub(crate) fn start_git_preview(&mut self, ctx: &egui::Context, generation: u64, source: String, selection: Selection) -> Result<(), String> {
         self.git.preview_outcome = None;
         self.git.staged_preview = None;
         self.git.save_outcome = None;
-        self.spawn_git_worker(ctx, generation, source, selection, None, true)
+        self.spawn_git_worker(ctx, generation, source, selection, None, None, true)
     }
 
     /// Re-verify and reopen a staged Git preview snapshot on a background worker thread so
@@ -364,7 +376,17 @@ impl Sources {
         self.git.save_outcome = None;
         self.git.active = Some(state);
         self.git.worker_mode = WorkerMode::Save;
-        self.job = Some(Job { generation, installing: false, source: source_id, previous_status: None, receive, picked: None, empty: None });
+        self.job = Some(Job {
+            generation,
+            installing: false,
+            source: source_id,
+            previous_status: None,
+            receive,
+            picked: None,
+            empty: None,
+            startup: false,
+            git_locator: None,
+        });
         Ok(())
     }
 
@@ -444,7 +466,7 @@ impl Sources {
 
     pub(crate) fn refresh_git(&mut self, ctx: &egui::Context, generation: u64, source: String, text: &str) -> Result<(), String> {
         let snapshot: Snapshot = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        self.start_git(ctx, generation, source, snapshot.selection.clone(), Some(snapshot))
+        self.spawn_git_worker(ctx, generation, source, snapshot.selection.clone(), Some(snapshot), Some(format!("{PREFIX}{text}")), false)
     }
 }
 
@@ -452,6 +474,11 @@ impl PcbApp {
     /// Attach the lease taken before eframe read the saved registrations.
     pub fn set_git_cache_lease(&mut self, lease: Option<CacheLease>) {
         self.library_sources.git.lease = lease;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_git_test_cache(&mut self, path: std::path::PathBuf) {
+        self.library_sources.git.test_cache = Some(path);
     }
 
     pub(crate) fn connect_git(&mut self, ctx: &egui::Context, selection: Selection) -> Result<(), String> {
@@ -496,6 +523,7 @@ impl PcbApp {
             return Err(LIST_FULL_MESSAGE.into());
         }
         self.session.install_library_source(&source_id, source).map_err(|e| e.to_string())?;
+        self.library_sources.pending.retain(|r| r.source != source_id);
         self.library_sources.deferred.remove(&source_id);
         self.library_sources.git.cache_unverified.remove(&source_id);
         self.library_sources.failed_names.remove(&source_id);

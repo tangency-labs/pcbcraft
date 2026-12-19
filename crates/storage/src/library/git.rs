@@ -43,9 +43,10 @@ pub struct Selection {
 }
 
 /// Pre-validate a fully qualified `refs/heads/...` or `refs/tags/...` name separately from
-/// subfolder paths so valid Git refs (including `+`, e.g. `refs/heads/release+fix`) can reach
-/// `git check-ref-format`, while rejecting control bytes, whitespace, refspec metacharacters
-/// and malformed segments before spawning Git.
+/// subfolder paths so valid Git refs (including `+` and non-ASCII names such as
+/// `refs/heads/release+fix` or `refs/heads/café`) can reach `git check-ref-format`, while
+/// rejecting control characters, whitespace, refspec metacharacters and malformed segments before
+/// spawning Git.
 fn safe_ref(reference: &str) -> bool {
     let Some(rest) = reference.strip_prefix("refs/heads/").or_else(|| reference.strip_prefix("refs/tags/")) else {
         return false;
@@ -59,7 +60,7 @@ fn safe_ref(reference: &str) -> bool {
             !segment.is_empty()
                 && !segment.starts_with('.')
                 && !segment.ends_with(".lock")
-                && segment.bytes().all(|b| b.is_ascii_graphic() && !b"~^:?*[\\".contains(&b))
+                && segment.chars().all(|c| !c.is_control() && !c.is_whitespace() && !matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
         })
 }
 
@@ -276,7 +277,7 @@ impl Fetch<'_> {
                         let mut diag = Vec::new();
                         if err.rewind().is_ok() && err.take(8192).read_to_end(&mut diag).is_ok() {
                             let text = String::from_utf8_lossy(&diag).to_ascii_lowercase();
-                            if text.contains("mismatched algorithms") {
+                            if text.contains("mismatched algorithms") || text.contains("server does not support this repository's object format") {
                                 return Err("Unsupported Git object format (SHA-256 repositories are not supported)".into());
                             }
                         }
@@ -542,7 +543,14 @@ fn accept_valid_git_refs_with_plus_and_reject_unsafe_refs() -> Result<(), String
     let cancel = AtomicBool::new(false);
     let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
     git.run(&["-c", "init.defaultObjectFormat=sha1", "init", "--quiet", "--bare", "--template="], 1024)?;
-    for valid in ["refs/heads/release+fix", "refs/tags/v1.0.0+build.1", "refs/heads/team/release+1"] {
+    for valid in [
+        "refs/heads/release+fix",
+        "refs/tags/v1.0.0+build.1",
+        "refs/heads/team/release+1",
+        "refs/heads/café",
+        "refs/tags/v1.0-café",
+        "refs/heads/日本語/release+1",
+    ] {
         let selection = Selection { origin: "https://example.invalid/lib.git".into(), reference: valid.into(), folder: String::new() };
         selection.validate()?;
         git.run(&["check-ref-format", valid], 1024)?;
@@ -554,6 +562,9 @@ fn accept_valid_git_refs_with_plus_and_reject_unsafe_refs() -> Result<(), String
         "refs/heads/a:b",
         "refs/heads/a..b",
         "refs/heads/a b",
+        "refs/heads/a\u{00a0}b",
+        "refs/heads/a\u{0085}b",
+        "refs/heads/a\x7fb",
         "refs/heads/foo@{0}",
         "refs/heads/.hidden",
         "refs/heads/end.lock",
@@ -617,10 +628,48 @@ fn distinguish_sha256_object_format_mismatch_from_generic_fetch_errors() -> Resu
     let commit = run_git(&["hash-object", "-w", "-t", "commit", "--stdin"], &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInit\n"))?;
     run_git(&["update-ref", "refs/heads/main", &commit], "")?;
 
-    let selection = Selection { origin: remote.to_str().ok_or("utf8")?.into(), reference: "refs/heads/main".into(), folder: String::new() };
+    let origin = remote.to_str().ok_or("utf8")?.to_owned();
+    let selection = Selection { origin: origin.clone(), reference: "refs/heads/main".into(), folder: String::new() };
     let cancel = AtomicBool::new(false);
     let error = fetch(&cache, selection, None, &cancel, |_| {}).unwrap_err();
     assert!(error.contains("SHA-256"), "expected SHA-256 unsupported error, got: {error}");
+
+    // Exercise explicit client protocol versions 0, 1 and 2 so both protocol-2 ("mismatched
+    // algorithms") and protocol-0/1 ("Server does not support this repository's object format")
+    // diagnostics map to the unsupported object-format error regardless of host Git defaults.
+    for version in ["0", "1", "2"] {
+        let bare = tempfile::tempdir_in(&cache).map_err(|e| e.to_string())?;
+        let git = Fetch { root: bare.path(), cancel: &cancel, start: Instant::now() };
+        git.run(&["-c", "init.defaultObjectFormat=sha1", "init", "--quiet", "--bare", "--template="], 1024)?;
+        git.run(&["config", "--local", "protocol.version", version], 1024)?;
+        let err = git
+            .run(
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--no-recurse-submodules",
+                    "--depth=128",
+                    "--",
+                    &origin,
+                    "refs/heads/main:refs/pcbcraft/selected",
+                ],
+                1024,
+            )
+            .unwrap_err();
+        assert!(err.contains("SHA-256"), "expected SHA-256 error for protocol.version={version}, got: {err}");
+    }
+
+    // A generic fetch failure (missing repository) still reports the generic error.
+    let missing = Selection {
+        origin: root.path().join("does-not-exist").to_str().ok_or("utf8")?.into(),
+        reference: "refs/heads/main".into(),
+        folder: String::new(),
+    };
+    let generic = fetch(&cache, missing, None, &cancel, |_| {}).unwrap_err();
+    assert!(!generic.contains("SHA-256"), "expected generic fetch error, got: {generic}");
+    assert!(generic.contains("Git operation failed"), "unexpected generic error: {generic}");
     Ok(())
 }
 

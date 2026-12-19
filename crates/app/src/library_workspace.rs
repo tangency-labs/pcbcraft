@@ -1458,17 +1458,32 @@ impl PcbApp {
         let registration = self.library_sources.registered.iter().find(|r| r.source == source);
         chrome::title(ui, self.library_sources.display_name(source, data.and_then(|s| s["name"].as_str())));
         let builtin = data.is_some_and(|s| s["builtin"] == true);
+        let live_available = data.is_some_and(|s| s["available"] == true);
         #[cfg(not(target_arch = "wasm32"))]
         let git_snapshot = registration.and_then(|r| crate::native_sources::git::snapshot_details(&r.path));
         #[cfg(target_arch = "wasm32")]
         let git_snapshot: Option<()> = None;
         let loaded_git = data.and_then(|s| s.get("git")).filter(|v| v.is_object());
-        let is_git = git_snapshot.is_some() || loaded_git.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let snapshot_matches_loaded = git_snapshot.as_ref().is_some_and(|snapshot| {
+            loaded_git.is_some_and(|git| {
+                git["origin"].as_str() == Some(snapshot.selection.origin.as_str())
+                    && git["folder"].as_str() == Some(snapshot.selection.folder.as_str())
+                    && git["commit"].as_str() == Some(snapshot.commit.as_str())
+            })
+        });
+        #[cfg(target_arch = "wasm32")]
+        let snapshot_matches_loaded = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let live_occupies_saved_git = live_available && git_snapshot.is_some() && !snapshot_matches_loaded;
+        #[cfg(target_arch = "wasm32")]
+        let live_occupies_saved_git = false;
+        let is_git = if live_occupies_saved_git { loaded_git.is_some() } else { git_snapshot.is_some() || loaded_git.is_some() };
         let kind = if builtin {
             "Built-in"
         } else if is_git {
             "Git"
-        } else if registration.is_some_and(|r| !r.path.is_empty()) {
+        } else if !live_occupies_saved_git && registration.is_some_and(|r| !r.path.is_empty()) {
             "Folder"
         } else {
             "Local files"
@@ -1480,7 +1495,38 @@ impl PcbApp {
                 .small()
                 .color(pcbcraft_chrome::Tokens::get().text_dim),
         );
-        if is_git {
+        #[cfg(not(target_arch = "wasm32"))]
+        if live_occupies_saved_git {
+            if let Some(git) = loaded_git {
+                let origin = git["origin"].as_str().unwrap_or("");
+                let folder = git["folder"].as_str().unwrap_or("");
+                let commit = git["commit"].as_str().unwrap_or("");
+                if !origin.is_empty() {
+                    let location = if folder.is_empty() { origin.to_owned() } else { format!("{origin} · {folder}") };
+                    ui.add(egui::Label::new(egui::RichText::new(&location).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
+                        .on_hover_text(location);
+                }
+                let live_line = if commit.is_empty() { "Loaded in session".to_owned() } else { format!("Revision {commit} · Loaded in session") };
+                ui.add(egui::Label::new(egui::RichText::new(&live_line).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
+                    .on_hover_text(live_line);
+            } else {
+                ui.label(egui::RichText::new("Loaded in session").small().color(pcbcraft_chrome::Tokens::get().text_dim));
+            }
+            if let Some(snapshot) = &git_snapshot {
+                let saved_line = format!(
+                    "Saved Git connection: Revision {} ({}) · Superseded by live source",
+                    snapshot.commit, snapshot.selection.reference
+                );
+                let saved_hover = if snapshot.selection.folder.is_empty() {
+                    format!("{}\n{saved_line}", snapshot.selection.origin)
+                } else {
+                    format!("{} · {}\n{saved_line}", snapshot.selection.origin, snapshot.selection.folder)
+                };
+                ui.add(egui::Label::new(egui::RichText::new(&saved_line).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
+                    .on_hover_text(saved_hover);
+            }
+        }
+        if !live_occupies_saved_git && is_git {
             #[cfg(not(target_arch = "wasm32"))]
             let (origin, folder, reference, commit) = if let Some(snapshot) = &git_snapshot {
                 (
@@ -1509,7 +1555,7 @@ impl PcbApp {
                 ui.add(egui::Label::new(egui::RichText::new(&location).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
                     .on_hover_text(location);
             }
-            let available = data.is_some_and(|s| s["available"] == true);
+            let available = if git_snapshot.is_some() { live_available && snapshot_matches_loaded } else { live_available };
             #[cfg(not(target_arch = "wasm32"))]
             let cache_unverified = self.library_sources.is_git_cache_unverified(source);
             #[cfg(target_arch = "wasm32")]
@@ -1529,7 +1575,9 @@ impl PcbApp {
             };
             ui.add(egui::Label::new(egui::RichText::new(&revision_line).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
                 .on_hover_text(revision_line);
-        } else if let Some(path) = registration.map(|r| r.path.as_str()).filter(|s| !s.is_empty()) {
+        } else if !live_occupies_saved_git
+            && let Some(path) = registration.map(|r| r.path.as_str()).filter(|s| !s.is_empty())
+        {
             ui.add(egui::Label::new(egui::RichText::new(path).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate()).on_hover_text(path);
         }
         let previous_kind = state.kind;
