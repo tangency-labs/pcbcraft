@@ -155,6 +155,7 @@ fn unmeasured_findings_are_matched_by_position_and_one_at_a_time() {
         message: String::new(),
         at: Point { x_nm, y_nm: 0 },
         items: vec!["footprint-2".into(), "footprint-1".into()],
+        clearance: None,
         nets: Vec::new(),
         measure,
     };
@@ -246,8 +247,15 @@ fn the_tightest_covering_waiver_is_used() {
         at,
         reason: "Accepted".into(),
     };
-    let finding =
-        |value| Violation { kind: Kind::AnnularRing, message: String::new(), at, items: items.clone(), nets: Vec::new(), measure: measure(value) };
+    let finding = |value| Violation {
+        kind: Kind::AnnularRing,
+        message: String::new(),
+        at,
+        items: items.clone(),
+        clearance: None,
+        nets: Vec::new(),
+        measure: measure(value),
+    };
     // The lenient waiver comes first in ID order.
     let mut applied = Applied { open: vec![(waiver(1, 50_000), None), (waiver(2, 75_000), None)], waived: Vec::new() };
     assert!(applied.take(finding(75_000)).is_none());
@@ -265,8 +273,15 @@ fn a_parallel_run_waiver_follows_its_gap_limit() {
     let items = vec!["a".to_owned(), "b".to_owned()];
     let waiver =
         Waiver { id: Uuid::from_u128(1), kind: Kind::ParallelRun, items: items.clone(), measure: measure(300_000), at, reason: "Accepted".into() };
-    let finding =
-        |gap| Violation { kind: Kind::ParallelRun, message: String::new(), at, items: items.clone(), nets: Vec::new(), measure: measure(gap) };
+    let finding = |gap| Violation {
+        kind: Kind::ParallelRun,
+        message: String::new(),
+        at,
+        items: items.clone(),
+        clearance: None,
+        nets: Vec::new(),
+        measure: measure(gap),
+    };
     assert_eq!(waiver.covers(&finding(300_000)), Ok(()));
     assert_eq!(waiver.covers(&finding(400_000)), Err(Stale::LimitChanged));
 }
@@ -291,6 +306,7 @@ fn an_edge_contact_waiver_does_not_cover_a_crossing() {
         message: String::new(),
         at,
         items: items.clone(),
+        clearance: None,
         nets: Vec::new(),
         measure: measure(crosses),
     };
@@ -310,8 +326,15 @@ fn a_thermal_waiver_keeps_to_its_layer() {
     let items = vec!["footprint-1:1".to_owned(), Uuid::from_u128(20).to_string()];
     let waiver =
         Waiver { id: Uuid::from_u128(1), kind: Kind::ThermalSpokes, items: sorted(&items), measure: measure(inner), at, reason: "Accepted".into() };
-    let finding =
-        |layer| Violation { kind: Kind::ThermalSpokes, message: String::new(), at, items: items.clone(), nets: Vec::new(), measure: measure(layer) };
+    let finding = |layer| Violation {
+        kind: Kind::ThermalSpokes,
+        message: String::new(),
+        at,
+        items: items.clone(),
+        clearance: None,
+        nets: Vec::new(),
+        measure: measure(layer),
+    };
     let mut applied = Applied { open: vec![(waiver, None)], waived: Vec::new() };
     assert!(applied.take(finding(outer)).is_some(), "another layer's finding counts");
     assert!(applied.take(finding(inner)).is_none());

@@ -696,6 +696,7 @@ fn bridge_violation(view: BoardView<'_>, intent: &crate::board::via_nets::Member
         message: format!("{face} solder-mask opening exposes copper of different nets {}", labels.join(", ")),
         at,
         items,
+        clearance: None,
         nets,
         measure: None,
     }
@@ -707,6 +708,7 @@ fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
         message: format!("Solder-mask bridge could not be checked: {reason}"),
         at,
         items,
+        clearance: None,
         nets: Vec::new(),
         measure: None,
     }

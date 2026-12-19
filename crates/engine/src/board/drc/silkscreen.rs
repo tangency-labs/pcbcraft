@@ -264,6 +264,7 @@ fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
         message: format!("Silkscreen clearance could not be checked: {reason}"),
         at,
         items,
+        clearance: None,
         nets: Vec::new(),
         measure: None,
     }
@@ -381,6 +382,7 @@ fn compare(opening: &Shape, clearance: f64, side: usize, ink: &str, stroke: &Con
         message,
         at,
         items,
+        clearance: None,
         nets: Vec::new(),
         measure: Some(super::Measure::new(gap, clearance.round() as i64)),
     })

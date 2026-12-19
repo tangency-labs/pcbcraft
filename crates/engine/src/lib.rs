@@ -79,8 +79,9 @@ pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
-    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
+    ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH,
+    UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -338,6 +339,8 @@ enum ParamKind {
     PadAddress,
     /// Pads to fan out, each a footprint ID and a pad number.
     FanoutPads,
+    /// Ordered, distinct pad addresses for signal escape.
+    EscapePads,
     /// Which way a fan-out via may leave its pad.
     FanoutDirection,
     /// Text to find on schematic sheets: one line, not empty.
@@ -1199,6 +1202,7 @@ impl ParamKind {
             Self::PadNumber => json!({"type":"integer", "enum":[1, 2]}),
             Self::PadAddress => board::track::pad_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
+            Self::EscapePads => board::track::fanout::escape_pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
             Self::FindText => schematic::replace_text::text_schema(false),
             Self::ReplacementText => schematic::replace_text::text_schema(true),
@@ -2213,6 +2217,7 @@ impl ParamKind {
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
+            Self::EscapePads => board::track::fanout::validate_escape_pads(value),
             Self::SidewaysSteps => board::track::validate_sideways_steps(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
             Self::FindText => schematic::replace_text::validate_text(value, false),
@@ -2618,7 +2623,7 @@ const SYMBOL_FIELD_EDITS: [&str; 9] =
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
-pub use board::back_annotation::PREVIEW_REFERENCE_RENAME;
+pub use board::back_annotation::{APPLY_REFERENCE_RENAME, PREVIEW_REFERENCE_RENAME, PREVIEW_REFERENCE_RENUMBER};
 pub use board::near::PLACE_NEAR_PAD;
 pub use board::replication::layout::COPY_BLOCK_LAYOUT;
 pub use board::transform::circle::{self as footprint_circle, ARRANGE_ON_CIRCLE};
@@ -4073,6 +4078,22 @@ const CATALOG: &[Command] = &[
                 summary: "Preview-local change IDs to defer. Supplying the list, even [], consents to applying only the unblocked changes of a blocked preview; relation details then cover that subset",
                 kind: ParamKind::BoardUpdateChangeIds,
             },
+        ],
+    },
+    Command {
+        id: PREVIEW_REFERENCE_RENUMBER,
+        title: "Preview Board Renumbering",
+        summary: "Preview renumbering by board position. Review the changes and pass the returned token to Apply at this revision.",
+        params: &[Param { required: true, name: "board", summary: "UUID of the physical board", kind: ParamKind::BoardId }, EXPECTED_REVISION],
+    },
+    Command {
+        id: APPLY_REFERENCE_RENAME,
+        title: "Apply Board Renumbering",
+        summary: "Apply reviewed board renumbering. Rename shared parts in one undo step without moving board objects.",
+        params: &[
+            Param { required: true, name: "board", summary: "UUID of the physical board", kind: ParamKind::BoardId },
+            Param { required: true, name: "token", summary: "Exact proposal from pcb.preview_reference_renumber", kind: ParamKind::Text },
+            EXPECTED_REVISION,
         ],
     },
     Command {
@@ -6513,7 +6534,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::fill::INSPECT_FILL,
         title: "Inspect Zone Fill",
-        summary: "Inspect pending, ready, unfilled or unavailable fill for the current board source without starting calculation or editing. With geometry, a ready result also returns the retained fill boundaries in nanometres, optionally filtered by zone and region and bounded by max_points.",
+        summary: "Inspect pending, ready, unfilled or unavailable fill for the current board source without starting calculation or editing, including per-zone priority, island count, exact copper coverage percentage and stitching via count. With geometry, a ready result also returns the retained fill boundaries in nanometres, optionally filtered by zone and region and bounded by max_points.",
         params: &[
             BOARD,
             Param {
@@ -7177,6 +7198,38 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param { name: "from", required: true, summary: "Pad whose routed arm should be removed", kind: ParamKind::PadAddress },
             Param { name: "to", required: true, summary: "Pad on the retained side of the connection", kind: ParamKind::PadAddress },
             Param { name: "dry_run", required: false, summary: "Return the validated deletion without editing the board", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: ESCAPE_PADS,
+        title: "Escape Signal Pads",
+        summary: "Escape selected signal pads in order. Reach a free channel or another routing layer via a through via. Preview with dry_run, then apply at the reviewed revision in one Undo. Returns an exit_layer and endpoint per escape or a refusal reason per blocked pad.",
+        params: &[
+            Param { required: true, summary: "Required board UUID from inspection", ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "pads", required: true, summary: "Signal pads to escape in order", kind: ParamKind::EscapePads },
+            Param {
+                name: "direction",
+                required: false,
+                summary: "auto (default: outward, sideways, then outward diagonals), outward, left, right, up (-Y) or down (+Y)",
+                kind: ParamKind::FanoutDirection,
+            },
+            Param {
+                name: "max_reach_nm",
+                required: false,
+                summary: "Pad edge to array edge on the surface, or extra via distance past minimum clearance; 0 to 5000000, default 1000000",
+                kind: ParamKind::FanoutReach,
+            },
+            Param { name: "width_nm", required: false, summary: "Stub width; default from the net class or the board", kind: ParamKind::TrackWidth },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via pad diameter; default from the net class or the board",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param { name: "via_drill_nm", required: false, summary: "Via drill; default from the net class or the board", kind: ParamKind::ViaDrill },
+            Param { name: "all_or_nothing", required: false, summary: "Apply nothing if any pad is refused", kind: ParamKind::Flag },
+            Param { name: "dry_run", required: false, summary: "Report the planned stubs and vias without editing the board", kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -8777,6 +8830,8 @@ impl Session {
             | INITIALIZE_UPDATE_BASELINE
             | PREVIEW_UPDATE
             | PREVIEW_REFERENCE_RENAME
+            | PREVIEW_REFERENCE_RENUMBER
+            | APPLY_REFERENCE_RENAME
             | APPLY_UPDATE
             | APPLY_FOOTPRINT_REVISION
             | CANCEL_UPDATE
@@ -8884,6 +8939,7 @@ impl Session {
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | UNROUTE_CONNECTION
+            | ESCAPE_PADS
             | FANOUT_PADS
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
@@ -9197,6 +9253,10 @@ impl Session {
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_annotation(params);
+        }
+        if id == PREVIEW_REFERENCE_RENUMBER {
+            self.validate_project_command(id, params)?;
+            return self.reference_batch(params).map(|(report, _)| report);
         }
         if id == PREVIEW_REFERENCE_RENAME {
             self.validate_project_command(id, params)?;
@@ -9606,8 +9666,8 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
-        if id == FANOUT_PADS {
-            return self.fanout_pads(params);
+        if matches!(id, ESCAPE_PADS | FANOUT_PADS) {
+            return self.plan_pads(id, params);
         }
         if id == PREVIEW_BOARD_SETUP {
             return self.preview_board_setup_with_commit(params, || Ok(()));
@@ -10184,6 +10244,8 @@ impl Session {
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
+                    | PREVIEW_REFERENCE_RENUMBER
+                    | APPLY_REFERENCE_RENAME
                     | board::reference_check::CHECK
                     // Reads model bytes only, never copper, so arcs and teardrops never block it.
                     | board::model_states::INSPECT_MODEL_STATES
@@ -10232,6 +10294,8 @@ impl Session {
             INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
+                | PREVIEW_REFERENCE_RENUMBER
+                | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | PLACE_ASSIGNED_FOOTPRINT
@@ -10326,6 +10390,7 @@ impl Session {
                 | SET_VIA_SIZE
                 | DELETE_TRACKS
                 | UNROUTE_CONNECTION
+                | ESCAPE_PADS
                 | FANOUT_PADS
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
@@ -10461,6 +10526,8 @@ impl Session {
                 | INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
+                | PREVIEW_REFERENCE_RENUMBER
+                | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | CANCEL_UPDATE
@@ -10784,6 +10851,10 @@ impl Session {
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,
+            PREVIEW_REFERENCE_RENUMBER => {
+                self.reference_batch(params)?;
+            }
+            APPLY_REFERENCE_RENAME => self.apply_reference_batch(params)?,
             PREVIEW_REFERENCE_RENAME => {
                 self.preview_reference_rename(params)?;
             }
@@ -11032,8 +11103,8 @@ impl Session {
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
             }
-            FANOUT_PADS => {
-                self.fanout_pads(params)?;
+            ESCAPE_PADS | FANOUT_PADS => {
+                self.plan_pads(id, params)?;
             }
             ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?;

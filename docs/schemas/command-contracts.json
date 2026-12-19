@@ -10216,6 +10216,30 @@
         "type": "object"
       }
     },
+    "pcb.apply_reference_rename": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "token",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.apply_relation_preview": {
       "params": {
         "additionalProperties": false,
@@ -13896,6 +13920,89 @@
           "board",
           "expected_revision",
           "edits"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.escape_pads": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "all_or_nothing": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "direction": {
+            "enum": [
+              "auto",
+              "outward",
+              "left",
+              "right",
+              "up",
+              "down"
+            ],
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_reach_nm": {
+            "default": 1000000,
+            "maximum": 5000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pads": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "footprint": {
+                  "pattern": "^footprint-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "pad": {
+                  "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "footprint",
+                "pad"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1024,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "pads"
         ],
         "type": "object"
       }
@@ -18794,6 +18901,26 @@
           "board",
           "footprint",
           "reference",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.preview_reference_renumber": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "board",
           "expected_revision"
         ],
         "type": "object"

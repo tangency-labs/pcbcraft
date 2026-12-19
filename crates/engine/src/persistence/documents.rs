@@ -2765,7 +2765,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::FINISHED_HOLE_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::CASTELLATED_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -3649,7 +3649,7 @@ impl DocumentsEncoder {
         }
     }
 
-    fn size_preflight(project: Arc<Project>) -> Self {
+    pub(crate) fn size_preflight(project: Arc<Project>) -> Self {
         Self { registry_check: RegistryCheck::ReuseProof, borrow_assets: true, ..Self::new(project) }
     }
 
@@ -4934,7 +4934,89 @@ impl BoardSizeCheck {
             zone_units: std::sync::OnceLock::new(),
         }
     }
+}
 
+/// Native board and folder bytes available to an ordered sequence of signal escapes.
+pub(crate) struct RouteBudget {
+    bytes: BoardByteCounter,
+    remaining: usize,
+}
+
+/// Measure the source folder once per eligible native representation, not once per route.
+pub(crate) struct RouteProbe {
+    encoder: DocumentsEncoder,
+    expanded: Option<RouteBudget>,
+}
+
+impl RouteProbe {
+    pub(crate) fn new(project: Arc<Project>) -> Self {
+        Self { encoder: DocumentsEncoder::size_preflight(project), expanded: None }
+    }
+
+    /// If adding copper could trigger the writer's compact-membership fallback, count that
+    /// representation too. An unusable fallback does not invalidate an encodable original.
+    pub(crate) fn step(&mut self, records: usize) -> Result<Option<RouteBudget>, String> {
+        let documents = match self.encoder.step(records) {
+            Ok(None) => return Ok(None),
+            Ok(Some(documents)) => documents,
+            Err(_) if self.expanded.is_some() => return Ok(self.expanded.take()),
+            Err(error) => return Err(error),
+        };
+        let path = self.encoder.project.board_document_path().ok_or("missing board document path")?;
+        let board = documents.get(&path).ok_or("missing board document")?;
+        let mut budget = RouteBudget { bytes: BoardByteCounter(board.len()), remaining: MAX_DOCUMENTS_BYTES - self.encoder.folder_bytes };
+        if let Some(expanded) = self.expanded.take() {
+            budget.remaining = budget.remaining.max(expanded.remaining);
+        } else if budget.remaining < MAX_DOCUMENT_BYTES - board.len()
+            && !self.encoder.use_compact_memberships
+            && !self.encoder.project.part_group_memberships.is_empty()
+        {
+            self.expanded = Some(budget);
+            self.encoder = DocumentsEncoder::size_preflight(self.encoder.project.clone());
+            self.encoder.use_compact_memberships = true;
+            return Ok(None);
+        }
+        Ok(Some(budget))
+    }
+}
+
+impl RouteBudget {
+    /// Reserve plain routing additions after counting the original board once. Ordinary tracks
+    /// and unprotected through vias do not change the format or add test-point records. Commit
+    /// the byte count only if the entire pick fits, including newly opened optional lists.
+    pub(crate) fn reserve_route(
+        &mut self,
+        (tracks, vias): (usize, usize),
+        added: &[crate::board::track::Track],
+        via: Option<&crate::board::track::Via>,
+    ) -> Result<(), String> {
+        let mut bytes = BoardByteCounter(self.bytes.0);
+        let mut first = tracks == 0;
+        if first {
+            bytes.write_all(TRACKS_OPEN).map_err(|error| error.to_string())?;
+            bytes.write_all(LIST_END).map_err(|error| error.to_string())?;
+        }
+        for track in added {
+            record(&mut bytes, &mut first, track)?;
+        }
+        if let Some(via) = via {
+            if vias == 0 {
+                bytes.write_all(VIAS_OPEN).map_err(|error| error.to_string())?;
+                bytes.write_all(LIST_END).map_err(|error| error.to_string())?;
+            }
+            record(&mut bytes, &mut (vias == 0), via)?;
+        }
+        let added_bytes = bytes.0 - self.bytes.0;
+        if added_bytes > self.remaining {
+            return Err("route exceeds the project document total size limit".into());
+        }
+        self.remaining -= added_bytes;
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+impl BoardSizeCheck {
     /// Native board bytes counted so far; equals the saved board document once `step` returns true.
     #[cfg(test)]
     pub(crate) fn byte_count(&self) -> usize {
@@ -5966,8 +6048,8 @@ impl BoardRows {
             3 => self.optional_rows(bytes, b"  \"zones\": [\n", &board.zones)?,
             4 => self.optional_rows(bytes, b"  \"arcs\": [\n", &board.arcs)?,
             5 => self.optional_rows(bytes, b"  \"teardrops\": [\n", &board.teardrops)?,
-            6 => self.optional_rows(bytes, b"  \"tracks\": [\n", &board.tracks)?,
-            7 => self.optional_rows(bytes, b"  \"vias\": [\n", &board.vias)?,
+            6 => self.optional_rows(bytes, TRACKS_OPEN, &board.tracks)?,
+            7 => self.optional_rows(bytes, VIAS_OPEN, &board.vias)?,
             8 => {
                 use std::ops::Bound::{Excluded, Unbounded};
                 if let Some(footprint) = board.footprints().get(self.index) {
@@ -6059,7 +6141,7 @@ impl BoardRows {
 
     /// An optional list adds its native opening delimiter before doing any item work.
     fn optional_rows<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], values: &[T]) -> Result<(), String> {
-        self.optional_rows_with_end(bytes, prefix, b"  ],\n", values)
+        self.optional_rows_with_end(bytes, prefix, LIST_END, values)
     }
 
     /// Support both top-level and nested lists with the same per-row framing and metering.
@@ -6085,6 +6167,9 @@ impl BoardRows {
     }
 }
 
+const TRACKS_OPEN: &[u8] = b"  \"tracks\": [\n";
+const VIAS_OPEN: &[u8] = b"  \"vias\": [\n";
+const LIST_END: &[u8] = b"  ],\n";
 const RECORD_INDENT: &[u8] = b"    ";
 const RECORD_END: &[u8] = b"\n";
 const RECORD_SEPARATOR: &[u8] = b"\n    ,\n";

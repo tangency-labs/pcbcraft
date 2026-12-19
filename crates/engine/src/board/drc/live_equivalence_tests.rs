@@ -568,6 +568,7 @@ fn comparator_fails_on_every_kind_of_difference() {
         message: "Courtyards overlap".into(),
         at: point(1_000_000, 2_000_000),
         items: vec!["footprint-1".into(), "footprint-2".into()],
+        clearance: None,
         nets: Vec::new(),
         measure: None,
     };
@@ -585,6 +586,7 @@ fn comparator_fails_on_every_kind_of_difference() {
                 message: "extra".into(),
                 at: point(0, 0),
                 items: vec!["v1".into()],
+                clearance: None,
                 nets: Vec::new(),
                 measure: None,
             });

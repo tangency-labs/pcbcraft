@@ -335,6 +335,14 @@ pub struct ShortNet {
     pub terminals: Vec<TerminalKey>,
 }
 
+/// Unrounded clearance inputs for comparing findings across snapshots. Preserve the
+/// exact floating-point gap while retaining `Eq` and the existing wire format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClearanceMeasurement {
+    pub gap_nm_bits: u64,
+    pub required_nm: i64,
+}
+
 /// One finding: what, where (a representative point in board nanometers) and which items.
 /// Items are footprint IDs (`footprint-N`), pads (`footprint-N:pad`), mechanical
 /// openings (`footprint-N:npth:index`, 1-based in the pinned definition), or track/via UUIDs.
@@ -346,6 +354,8 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
+    #[serde(skip)]
+    pub(crate) clearance: Option<ClearanceMeasurement>,
     /// Conflicting memberships for short and solder-mask bridge findings, the one membership of an
     /// unconnected finding when it resolves, or the two nets of a parallel run; absent from other
     /// kinds. Copper item references above and logical terminals here belong to the checked board
@@ -539,6 +549,7 @@ fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest
                     message: format!("Unrouted connections were not checked: {reason}"),
                     at: Point { x_nm: 0, y_nm: 0 },
                     items: Vec::new(),
+                    clearance: None,
                     nets: Vec::new(),
                     measure: None,
                 });
@@ -573,6 +584,7 @@ fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation 
             format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
             format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
         ],
+        clearance: None,
         nets: vec![ShortNet { net: line.net, name: name.unwrap_or_default(), terminals }],
         measure: None,
     }
@@ -671,11 +683,13 @@ fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Op
     let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
     let mut names = vec![a.name.clone(), b.name.clone()];
     names.sort();
+    let clearance = Some(ClearanceMeasurement { gap_nm_bits: decision.gap_nm.to_bits(), required_nm: decision.clearance_nm });
     Some(Violation {
         kind: Kind::Clearance,
         message,
         at: clearance_marker(a, b),
         items: names,
+        clearance,
         nets: Vec::new(),
         measure: Some(Measure::new(decision.gap_nm, decision.clearance_nm)),
     })
@@ -705,6 +719,7 @@ fn capture_class_rules(
                 message: error.to_string(),
                 at: Point { x_nm: 0, y_nm: 0 },
                 items: Vec::new(),
+                clearance: None,
                 nets: Vec::new(),
                 measure: None,
             });
@@ -737,7 +752,7 @@ fn capture_class_rules(
     }
     for ((_, message), items) in conflicts {
         let at = geometry.items.iter().find(|item| items.contains(&item.name)).map_or(Point { x_nm: 0, y_nm: 0 }, |item| item.at);
-        found.push(Violation { kind: Kind::NetClassConflict, message, at, items, nets: Vec::new(), measure: None });
+        found.push(Violation { kind: Kind::NetClassConflict, message, at, items, clearance: None, nets: Vec::new(), measure: None });
     }
     Some(context)
 }
@@ -831,7 +846,15 @@ impl BoardView<'_> {
             };
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);
-            found.push(Violation { kind, message: problem.message, at: problem.at, items, nets: Vec::new(), measure: problem.measure });
+            found.push(Violation {
+                kind,
+                message: problem.message,
+                at: problem.at,
+                items,
+                clearance: None,
+                nets: Vec::new(),
+                measure: problem.measure,
+            });
         }
     }
 
@@ -912,6 +935,7 @@ impl BoardView<'_> {
                 .map(|arc| arc.id.to_string())
                 .chain(self.teardrops().iter().map(|record| record.id.to_string()))
                 .collect(),
+            clearance: None,
             nets: Vec::new(),
             measure: None,
         });
@@ -920,7 +944,7 @@ impl BoardView<'_> {
 
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
-    fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
+    pub(super) fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
         let rules = effective.values;
         let mut found = Findings::with_waivers(page.clone(), self);
         let geometry = match self
@@ -989,6 +1013,7 @@ impl BoardView<'_> {
                         message: format!("Restricted copper overlaps {}.", hit.text()),
                         at: item.at,
                         items: vec![hit.owner.into(), item.name.clone()],
+                        clearance: None,
                         nets: Vec::new(),
                         measure: None,
                     }),
@@ -1004,6 +1029,7 @@ impl BoardView<'_> {
             message,
             at: Point { x_nm: 0, y_nm: 0 },
             items: Vec::new(),
+            clearance: None,
             nets: Vec::new(),
             measure: None,
         });
@@ -1023,6 +1049,7 @@ impl BoardView<'_> {
                     message: format!("Track is {} wide, below the {} minimum", mm(width as f64), mm(rules.min_track_width_nm as f64)),
                     at,
                     items: vec![id.to_string()],
+                    clearance: None,
                     nets: Vec::new(),
                     measure: Some(Measure::new(width as f64, rules.min_track_width_nm)),
                 });
@@ -1039,6 +1066,7 @@ impl BoardView<'_> {
                 ),
                 at: zone.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 }),
                 items: vec![zone.id.to_string()],
+                clearance: None,
                 nets: Vec::new(),
                 measure: Some(Measure::new(hatch.line_width_nm as f64, rules.min_track_width_nm)),
             });
@@ -1055,6 +1083,7 @@ impl BoardView<'_> {
                         message: format!("{name} is {}, outside {} to {}", mm(value as f64), mm(min as f64), mm(max as f64)),
                         at: via.at,
                         items: vec![via.id.to_string()],
+                        clearance: None,
                         nets: Vec::new(),
                         measure: Some(Measure::new(value as f64, if value < min { min } else { max })),
                     });
@@ -1067,6 +1096,7 @@ impl BoardView<'_> {
                     message: format!("Via annular ring is {}, below the {} minimum", mm(ring as f64), mm(rules.min_annular_ring_nm as f64)),
                     at: via.at,
                     items: vec![via.id.to_string()],
+                    clearance: None,
                     nets: Vec::new(),
                     measure: Some(Measure::new(ring as f64, rules.min_annular_ring_nm)),
                 });
@@ -1087,6 +1117,7 @@ impl BoardView<'_> {
                         message: format!("Plated recess annular ring is {}, below the {} minimum", mm(mouth.ring_nm), mm(minimum as f64)),
                         at: mouth.center,
                         items: vec![key],
+                        clearance: None,
                         nets: Vec::new(),
                         measure: Some(Measure::new(mouth.ring_nm, minimum)),
                     });
@@ -1109,6 +1140,7 @@ impl BoardView<'_> {
                     message: format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
                     at: land.center,
                     items: vec![key],
+                    clearance: None,
                     nets: Vec::new(),
                     measure: Some(Measure::new(ring, minimum)),
                 });
@@ -1190,6 +1222,7 @@ impl BoardView<'_> {
                     ),
                     at: via.at,
                     items: vec![via.id.to_string()],
+                    clearance: None,
                     nets: Vec::new(),
                     measure: None,
                 });
@@ -1215,6 +1248,7 @@ impl BoardView<'_> {
                     message,
                     at: via.at,
                     items: island.iter().map(|n| items[*n].name.clone()).collect(),
+                    clearance: None,
                     nets: net.map(|net| ShortNet { net, name: name.unwrap_or_default(), terminals: Vec::new() }).into_iter().collect(),
                     measure: None,
                 });
@@ -1284,6 +1318,7 @@ impl BoardView<'_> {
                     message: format!("Copper island connects intended nets {}", names.join(", ")),
                     at,
                     items: names_of_items,
+                    clearance: None,
                     nets,
                     measure: None,
                 });
@@ -1305,6 +1340,7 @@ impl BoardView<'_> {
                 message: message.clone(),
                 at: *at,
                 items: ids.iter().map(Uuid::to_string).collect(),
+                clearance: None,
                 nets: Vec::new(),
                 measure: None,
             });
@@ -1316,6 +1352,7 @@ impl BoardView<'_> {
                     message: "The board has no closed Board Outline".into(),
                     at: Point { x_nm: 0, y_nm: 0 },
                     items: Vec::new(),
+                    clearance: None,
                     nets: Vec::new(),
                     measure: None,
                 });
@@ -1328,6 +1365,7 @@ impl BoardView<'_> {
                 message: "Closed Board Outline drawings meet; their nesting is ambiguous and they are treated as one union".into(),
                 at: *at,
                 items: drawings.iter().map(Uuid::to_string).collect(),
+                clearance: None,
                 nets: Vec::new(),
                 measure: None,
             });
@@ -1343,7 +1381,7 @@ impl BoardView<'_> {
                     names.extend(outline.blocking_edge(&item.contour, true).map(|(drawing, _, _)| drawing.to_string()));
                     format!("{subject} lies inside a board cut-out")
                 };
-                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, nets: Vec::new(), measure: None });
+                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, clearance: None, nets: Vec::new(), measure: None });
                 continue;
             }
             let (distance, crosses) = edge_gap(edges, &item.contour);
@@ -1363,6 +1401,7 @@ impl BoardView<'_> {
                     },
                     at: edge_marker(edges, &item.contour).unwrap_or(item.at),
                     items: vec![item.name.clone()],
+                    clearance: None,
                     nets: Vec::new(),
                     measure: Some(Measure { crosses, ..Measure::new(distance, rules.edge_clearance_nm) }),
                 });
@@ -2179,7 +2218,7 @@ mod parallel_tests;
 
 mod courtyard;
 mod holes;
-pub(in crate::board) use holes::drilled_holes;
+pub(in crate::board) use holes::{drilled_holes, same_net as same_drill_net, violates as violates_drill_spacing};
 mod mask;
 mod mask_bridge;
 mod parallel;
