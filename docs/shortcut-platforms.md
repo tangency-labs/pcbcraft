@@ -31,8 +31,15 @@ and View commands are inactive there. Assistant commands require desktop Assista
   cancelled for Via only outside text input. Even cancellation cannot reclaim a
   key intercepted before DOM delivery. **Off** means no app shortcut in that
   context, regardless of cancellation. Ctrl/Cmd+T and W are browser tabs, not
-  defaults. For global labels use L then Scope → Global; for Measure use Analyze → Measure.
-- **AltGr for every row:** no default requires Ctrl+Alt. Do not substitute Right Alt
+  defaults. For global labels use L then Scope → Global; for Measure use Analyze → Measure;
+  for Find and replace use Capture → Modify → Find and Replace…. Preferences → Shortcuts
+  marks a chord the page cannot receive as unavailable in browser; click it to record another.
+- **AltGr for every row:** only Find and replace (Ctrl+Alt+F) uses Ctrl+Alt by default.
+  F has no AltGr character on German, French or Polish Programmers layouts; on Windows
+  press left Ctrl+Alt+F, since Right Alt (AltGr) is text input. A browser on Windows or
+  Linux leaves every Ctrl+Alt letter, digit, punctuation or Space chord to text input.
+  Mac browsers can report Option as AltGraph, so no browser hint offers Cmd+Option with
+  such a key either (whether a Mac browser delivers it is unchecked). Do not substitute Right Alt
   for Ctrl or Alt. German Q → @ and E → €, French E → € and 0 → @, and Polish
   Programmers A/C/E/L/N/O/S/X/Z → ą/ć/ę/ł/ń/ó/ś/ź/ż can share physical keys with
   commands below. AltGraph text bypasses physical shortcut fallback, even for an
@@ -91,6 +98,7 @@ and View commands are inactive there. Assistant commands require desktop Assista
 | Open component datasheet | D | D | text |
 | Mark no connect | Q | Q | text |
 | Leave sheet | Alt+Backspace | Option+Backspace | cancel |
+| Find and replace | Ctrl+Alt+F | Cmd+Option+F | pass · Off · AltGr text input |
 
 ## PCB layout
 

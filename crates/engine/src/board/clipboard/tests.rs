@@ -62,6 +62,7 @@ fn paste_params(s: &Session, text: &str) -> Value {
 #[test]
 fn duplicated_footprints_and_circuit_are_one_atomic_edit() {
     let mut s = fixture();
+    crate::design_rules::tests::add_scoped_rules(&mut s);
     let before = s.snapshot().unwrap();
     let result = s.execute(COPY, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap();
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
@@ -69,6 +70,7 @@ fn duplicated_footprints_and_circuit_are_one_atomic_edit() {
     let fragment = BoardFragment::from_text(text).unwrap();
     assert_eq!(fragment.counts(), (2, 0, 0, 0));
     assert_eq!(fragment.circuits()[0].fragment.counts(), (2, 1, 0));
+    assert!(!text.contains("design_rules"));
     let params = paste_params(&s, text);
     s.apply(PASTE, &params).unwrap();
     let p = s.project().unwrap();

@@ -109,6 +109,11 @@ Readouts show the value at the chosen instant or sample. **Clear probes** remove
 expression syntax, including quoting, see the
 [Simulation library](../../libraries/simulation/README.md).
 
+Component references in expressions ignore ASCII case. If two participating parts are
+both named `R1` (or `R1` and `r1`), `I(R1)` and pin expressions for that reference
+show no sample. Pick the part or pin directly on the canvas, or give the parts distinct
+references and run again. A textual `.dc` directive likewise needs a unique source name.
+
 **Waveforms** opens a chart of one probe in a split pane, and **Detach waveforms** opens it in a
 separate window. Choose the probe from the list above the chart. For a transient result,
 **FFT** shows the spectrum instead. Outside the FFT view, a click or drag on the chart moves the

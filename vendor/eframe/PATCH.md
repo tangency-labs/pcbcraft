@@ -64,7 +64,7 @@ no immediate child exists; the public request documents this precondition.
 
 `web_shortcuts` separates browser-owned keys from cancellable app chords and
 leaves AltGraph text to the text input path before physical-key fallback. The
-app uses the same reserved-key predicate for its hints. Recheck these policies
+app uses `delivered` (reserved keys plus printable Ctrl+Alt text) for its hints. Recheck these policies
 against the registry test `platform_defaults_and_browser_policy_agree` on updates.
 
 ## Clipboard read completion

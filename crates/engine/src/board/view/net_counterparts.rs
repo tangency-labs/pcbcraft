@@ -54,6 +54,17 @@ impl BoardView<'_> {
         name.or_else(|| self.project.board_intent_memberships().names.remove(&index))
     }
 
+    /// Sorted, deduplicated net-class UUIDs currently bound to persistent net `net` in this
+    /// project's net registry, filtered to classes present in the project's net-class catalog.
+    pub fn net_class_ids(self, net: uuid::Uuid) -> Vec<uuid::Uuid> {
+        let Some(record) = self.project.net_registry.record(net) else {
+            return Vec::new();
+        };
+        let classes = self.project.net_classes();
+        let ids: BTreeSet<_> = record.class_bindings.iter().map(|binding| binding.class).filter(|class| classes.get(*class).is_some()).collect();
+        ids.into_iter().collect()
+    }
+
     /// Resolve both directions by complete physical-terminal membership. Names are presentation
     /// metadata. Legacy boards derive membership from the current schematic, so their indices
     /// coincide whenever a net has a board-eligible terminal.
