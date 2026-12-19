@@ -4359,13 +4359,6 @@ impl PcbApp {
             Some((_, Err(error))) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.warn_before_leaving();
-            // Every frame, so the entry holds each edit before the tab can be closed or killed.
-            let dirty = self.files.dirty(&self.session);
-            self.browser_recovery.tick(&mut self.session, dirty);
-        }
         self.views.sync(&self.session);
         self.sync_arrangements(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -4438,6 +4431,27 @@ impl PcbApp {
             let now =
                 if _native_framework { self.autosave.now() } else { std::time::Duration::from_secs_f64(ctx.input(|input| input.time).max(0.0)) };
             self.autosave_tick(&ctx, now);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.warn_before_leaving();
+            let had_notice = self.browser_recovery.notice().is_some();
+            // After UI and dialog actions in this frame, so edits, replacements and closes land
+            // in browser storage before the frame ends.
+            let dirty = self.files.dirty(&self.session);
+            let mut repaint = false;
+            if let Some(error) = self.browser_recovery.tick(&mut self.session, dirty)
+                && self.message.is_none()
+            {
+                self.message = Some(format!("Could not remove the previous recovery copy: {error}"));
+                repaint = true;
+            }
+            if (!had_notice && self.browser_recovery.notice().is_some()) || repaint {
+                self.repaint_editors(&ctx);
+            }
+            if self.browser_recovery.has_pending_cleanup() {
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
         }
         if self.frame_changed(&before) {
             self.repaint_editors(&ctx);

@@ -2784,12 +2784,18 @@ at once, so a torn record cannot replace the last usable snapshot. Saved
 projects and downloads are never touched.
 
 **Cleanup.** The entry is removed when the project equals its last real save,
-or when it is closed or replaced after **Don't Save**. A download is not a real
+or immediately when it is closed or replaced after **Don't Save** (before the
+close completes or the frame ends). A download is not a real
 save, because the browser cannot confirm the file was kept: the entry stays and
 keeps recording, like the page's leave warning. Closing or reloading the tab, a
 crash or a killed browser leave the entry for the next start. When storage
-refuses to remove an entry the tab no longer keeps, the tab tries again on each
-later frame, also after recording stopped, until the removal succeeds. When the
+refuses to remove an entry the tab no longer keeps, the status bar reports the
+failure and the tab tries again on later frames, also after recording stopped,
+until the removal succeeds. Entry deletion removes the known contiguous journal
+records from highest to lowest before the header, snapshot and timestamp by
+exact key name (plus any extra keys under the entry's prefix), so concurrent
+key changes by another tab cannot hide keys belonging to the locked entry, and
+a failed removal leaves the snapshot in place for retry. When the
 offer lists entries, it first removes entries no open tab holds that last
 changed more than 14 days ago, have no snapshot or have a damaged time, then all
 but the newest 8. It takes each such entry's lock first and removes the entry

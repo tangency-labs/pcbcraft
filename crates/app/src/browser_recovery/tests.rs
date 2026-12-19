@@ -775,3 +775,181 @@ fn adopted_source_is_removed_on_replacement_and_retries_failed_removal() {
     assert!(tab3.retiring.is_empty());
     assert!(memory.keys().is_empty());
 }
+
+/// An in-app Don't Save close (`discard_open`) removes both the tab's own entry and any adopted
+/// source synchronously before the close completes, so a reload or crash before the next frame
+/// does not offer the discarded project again. When storage refuses removal, `discard_open`
+/// returns the error and keeps pending cleanup queued for retry on later frames.
+#[test]
+fn discard_open_removes_before_close_and_reports_pending_cleanup() {
+    // Healthy storage, live entry: removed immediately without waiting for another frame.
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut session = new_project("CloseNow");
+    let mut recorder = other_tab(store.clone(), "0000beef");
+    recorder.tick(&mut session, true);
+    ten_edits(&mut session, &mut recorder);
+    assert!(!memory.keys().is_empty());
+    recorder.discard_open().unwrap();
+    assert!(!recorder.has_pending_cleanup());
+    assert!(memory.keys().is_empty());
+    // Page reloads or dies before any later frame can tick: nothing is offered on next start.
+    drop(recorder);
+    assert!(list(&store, None, NOBODY, ALL).unwrap().is_empty());
+
+    // Healthy storage, adopted source kept under tight quota: removed immediately on close.
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut first = new_project("AdoptedClose");
+    let mut writer = other_tab(store.clone(), "0000beef");
+    writer.tick(&mut first, true);
+    let source_id = writer.entry.as_ref().unwrap().id.clone();
+    drop(writer);
+    memory.fill_up(0);
+    let (claim, recovered) = recover(&store, &source_id, NOBODY).unwrap();
+    let mut second = Session::default();
+    second.open_snapshot(recovered.project);
+    let mut recorder = other_tab(store.clone(), "0000cafe");
+    recorder.adopt(second.project().unwrap().id(), second.history_root_revision(), claim);
+    recorder.tick(&mut second, true);
+    assert!(recorder.adopted.is_some());
+    recorder.discard_open().unwrap();
+    assert!(!recorder.has_pending_cleanup());
+    assert!(memory.keys().is_empty());
+    drop(recorder);
+    assert!(list(&store, None, NOBODY, ALL).unwrap().is_empty());
+
+    // Refused removal on Don't Save close: error returned, cleanup stays pending and retries.
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut session = new_project("CloseRefused");
+    let mut recorder = other_tab(store.clone(), "0000beef");
+    recorder.tick(&mut session, true);
+    memory.refuse_removal(true);
+    assert_eq!(recorder.discard_open().unwrap_err(), "browser storage is unavailable");
+    assert!(recorder.has_pending_cleanup());
+    assert_eq!(recorder.stored(), None);
+    assert!(!memory.keys().is_empty());
+    session.close_project();
+    assert_eq!(recorder.tick(&mut session, false), None);
+    assert!(recorder.has_pending_cleanup());
+    memory.refuse_removal(false);
+    assert_eq!(recorder.tick(&mut session, false), None);
+    assert!(!recorder.has_pending_cleanup());
+    assert!(memory.keys().is_empty());
+
+    // Replacement whose cleanup fails reports once from `tick` and retries silently until clear.
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut session = new_project("ReplaceRefused");
+    let mut recorder = other_tab(store.clone(), "0000beef");
+    recorder.tick(&mut session, true);
+    let old_id = recorder.entry.as_ref().unwrap().id.clone();
+    memory.refuse_removal(true);
+    session.apply("project.new", &json!({"name":"Next"})).unwrap();
+    assert_eq!(recorder.tick(&mut session, false).as_deref(), Some("browser storage is unavailable"));
+    assert!(recorder.has_pending_cleanup());
+    assert!(memory.keys().iter().any(|k| k.contains(&old_id)));
+    assert_eq!(recorder.tick(&mut session, false), None);
+    memory.refuse_removal(false);
+    assert_eq!(recorder.tick(&mut session, false), None);
+    assert!(!recorder.has_pending_cleanup());
+    assert!(memory.keys().is_empty());
+}
+
+/// A stand-in store whose `keys()` walk omits keys of one entry (modeling a live `localStorage`
+/// key index shifting while another tab adds or removes keys) and can fail removal of one key.
+#[derive(Debug)]
+struct ShiftingKeys {
+    memory: Memory,
+    omit_prefix: String,
+    fail_remove: Mutex<Option<String>>,
+}
+
+impl TextStore for ShiftingKeys {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.memory.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        self.memory.set(key, value)
+    }
+
+    fn remove(&self, key: &str) -> Result<(), String> {
+        if self.fail_remove.lock().unwrap().as_deref() == Some(key) {
+            return Err(format!("refused removing {key}"));
+        }
+        self.memory.remove(key)
+    }
+
+    fn keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+        Ok(self.memory.keys(prefix)?.into_iter().filter(|name| !name.starts_with(&self.omit_prefix)).collect())
+    }
+}
+
+/// Deleting an entry removes its contiguous `journal.<n>` records, `journal`, `pc` and `time`
+/// directly by key name even when `store.keys()` misses all of them due to concurrent key-index
+/// shifts by another tab. A failure mid-deletion leaves `.pc` and `.time` in place for retry,
+/// and rebase removes old records from highest to lowest so a failed rebase leaves no index gap.
+#[test]
+fn remove_entry_is_independent_of_mutable_key_walk_and_keeps_snapshot_on_failure() {
+    let memory = Memory::default();
+    let plain = shared(&memory);
+    let mut first = new_project("Target");
+    let mut second = new_project("Neighbor");
+    let mut a = other_tab(plain.clone(), "0000aaaa");
+    let mut b = other_tab(plain.clone(), "0000bbbb");
+    a.tick(&mut first, true);
+    b.tick(&mut second, true);
+    ten_edits(&mut first, &mut a);
+    let a_id = a.entry.as_ref().unwrap().id.clone();
+    let b_id = b.entry.as_ref().unwrap().id.clone();
+    assert!(a.entry.as_ref().unwrap().records >= 2);
+    drop((a, b));
+
+    // Even when `keys()` returns NONE of `a_id`'s keys, Discard removes every one of them.
+    let shifting = Arc::new(Base64Values(ShiftingKeys {
+        memory: memory.clone(),
+        omit_prefix: key(&a_id, ""),
+        fail_remove: Mutex::new(Some(record_key(&a_id, 0))),
+    }));
+    let shifting_store: Shared = shifting.clone();
+
+    // Fail removal on `journal.0`: Discard returns an error and leaves `.pc` and `.time` so the
+    // entry remains offered in the dialog for a direct retry.
+    assert!(discard(&shifting_store, &a_id, NOBODY).unwrap_err().contains("journal.0"));
+    assert!(memory.keys().contains(&key(&a_id, "pc")));
+    assert!(memory.keys().contains(&key(&a_id, "time")));
+    assert!(memory.keys().contains(&record_key(&a_id, 0)));
+    assert_eq!(list(&plain, None, NOBODY, ALL).unwrap().len(), 2);
+
+    // Once removal succeeds, Discard deletes every key of `a_id` despite the shifting `keys()`
+    // walk, without touching `b_id`.
+    *shifting.0.fail_remove.lock().unwrap() = None;
+    discard(&shifting_store, &a_id, NOBODY).unwrap();
+    assert!(memory.keys().iter().all(|name| !name.contains(&a_id)), "leftover keys: {:?}", memory.keys());
+    assert!(memory.keys().iter().any(|name| name.contains(&b_id)));
+
+    // Rebase removes old records from highest to lowest: failing on `journal.0` leaves `journal.0`
+    // intact (contiguous prefix) and removes higher records, so a later cleanup still finds it.
+    let memory = Memory::default();
+    let mut session = new_project("ReverseRebase");
+    let mut recorder = other_tab(shared(&memory), "0000cccc");
+    recorder.tick(&mut session, true);
+    ten_edits(&mut session, &mut recorder);
+    let id = recorder.entry.as_ref().unwrap().id.clone();
+    let before_records = recorder.entry.as_ref().unwrap().records;
+    assert!(before_records >= 2);
+    let fail_on_zero = Base64Values(ShiftingKeys {
+        memory: memory.clone(),
+        omit_prefix: key(&id, ""),
+        fail_remove: Mutex::new(Some(record_key(&id, 0))),
+    });
+    assert!(recorder.entry.as_mut().unwrap().rebase(&fail_on_zero).is_err());
+    assert_eq!(recorder.entry.as_ref().unwrap().records, 1);
+    assert!(memory.keys().contains(&record_key(&id, 0)));
+    assert!(!memory.keys().contains(&record_key(&id, before_records - 1)));
+    *fail_on_zero.0.fail_remove.lock().unwrap() = None;
+    remove_entry(&fail_on_zero, &id).unwrap();
+    assert!(memory.keys().is_empty());
+}

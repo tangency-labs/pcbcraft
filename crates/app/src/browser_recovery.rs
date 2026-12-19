@@ -234,16 +234,46 @@ fn scan(store: &dyn Store) -> Result<BTreeMap<String, Stored>, String> {
     Ok(entries)
 }
 
-/// Remove every key of entry `id`. Every key is tried; the first failure is returned.
+/// Remove every key of entry `id`.
+///
+/// The entry's known keys (contiguous `journal.<n>` records from highest to lowest, then
+/// `journal`, `pc`, and `time`) are discovered and removed directly by key name rather than
+/// relying on a single live `localStorage.key(index)` walk, which concurrent key additions or
+/// removals in another tab can shift. Any other keys under `<id>.` found by `store.keys()` are
+/// also removed first. Stopping on the first removal error keeps any surviving `journal.<n>`
+/// prefix contiguous and leaves `.pc` and `.time` in place so a failed Discard stays retryable.
 fn remove_entry(store: &dyn Store, id: &str) -> Result<(), String> {
     let start = key(id, "");
-    let mut failed = None;
-    for name in store.keys()?.iter().filter(|name| name.starts_with(&start)) {
-        if let Err(error) = store.remove(name) {
-            failed.get_or_insert(error);
-        }
+    let mut contiguous = 0;
+    while !matches!(store.read(&record_key(id, contiguous))?, Item::Missing) {
+        contiguous += 1;
     }
-    failed.map_or(Ok(()), Err)
+    let pc = key(id, "pc");
+    let time = key(id, "time");
+    let journal = key(id, "journal");
+    let journal_prefix = key(id, "journal.");
+    let mut extras: Vec<String> = store
+        .keys()?
+        .into_iter()
+        .filter(|name| {
+            let contiguous_record = name
+                .strip_prefix(&journal_prefix)
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < contiguous && record_key(id, n) == *name);
+            name.starts_with(&start) && *name != pc && *name != time && *name != journal && !contiguous_record
+        })
+        .collect();
+    extras.sort_unstable();
+    for name in extras.iter().rev() {
+        store.remove(name)?;
+    }
+    for index in (0..contiguous).rev() {
+        store.remove(&record_key(id, index))?;
+    }
+    store.remove(&journal)?;
+    store.remove(&pc)?;
+    store.remove(&time)?;
+    Ok(())
 }
 
 /// The entries retention removes now: entries no tab holds that are older than the retention
@@ -356,11 +386,13 @@ impl Live {
         }
         store.set(&key(&self.id, "pc"), &snapshot)?;
         // A record left behind would follow the new header, so a failed removal stops here: the
-        // old header names the old generation, and recovery reads the new snapshot alone.
-        for index in 0..self.records {
+        // old header names the old generation, and recovery reads the new snapshot alone. Removing
+        // from highest to lowest keeps any surviving record prefix contiguous for direct cleanup.
+        while self.records > 0 {
+            let index = self.records - 1;
             store.remove(&record_key(&self.id, index))?;
+            self.records = index;
         }
-        self.records = 0;
         let start = journal::journal_start(&header)?;
         store.set(&key(&self.id, "journal"), &start)?;
         self.snapshot_bytes = snapshot.len();
@@ -428,10 +460,14 @@ struct Adopted {
 
 /// Remove a claimed source entry that is no longer needed; keep the claim (and its entry lock)
 /// in `retiring` if storage refuses removal so later frames try again until it succeeds.
-fn retire_claim(claim: Claim, retiring: &mut Vec<Claim>, what: &str) {
-    if let Err(error) = claim.remove() {
-        log::warn!("recovery: could not remove {what}, trying again: {error}");
-        retiring.push(claim);
+fn retire_claim(claim: Claim, retiring: &mut Vec<Claim>, what: &str) -> Result<(), String> {
+    match claim.remove() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            log::warn!("recovery: could not remove {what}, trying again: {error}");
+            retiring.push(claim);
+            Err(error)
+        }
     }
 }
 
@@ -502,8 +538,43 @@ impl Recorder {
     /// tab's own entry holds the project or the project is closed, replaced or saved.
     pub(crate) fn adopt(&mut self, project_id: uuid::Uuid, root: u64, claim: Claim) {
         if let Some(previous) = self.adopted.replace(Adopted { project_id, root, claim }) {
-            retire_claim(previous.claim, &mut self.retiring, "the previous recovered entry");
+            let _ = retire_claim(previous.claim, &mut self.retiring, "the previous recovered entry");
         }
+    }
+
+    /// Remove the recovery entries held for the open project when the person closes it without
+    /// saving. Runs synchronously before the project unloads; if storage refuses removal, the
+    /// entries stay in `leftover` or `retiring` (keeping any adopted entry lock) so later frames
+    /// retry, and the first error is returned to show in the status bar.
+    pub(crate) fn discard_open(&mut self) -> Result<(), String> {
+        let _ = self.pending.take();
+        let mut failed = None;
+        if let Some(adopted) = self.adopted.take()
+            && let Err(error) = retire_claim(adopted.claim, &mut self.retiring, "the recovered entry of a closed project")
+        {
+            failed.get_or_insert(error);
+        }
+        if let Some(live) = self.entry.take() {
+            match &self.store {
+                Some(store) => {
+                    if let Err(error) = remove_entry(store.as_ref(), &live.id) {
+                        log::warn!("recovery: could not remove the entry of a closed project: {error}");
+                        self.leftover.push(live.id);
+                        failed.get_or_insert(error);
+                    }
+                }
+                None => {
+                    self.leftover.push(live.id);
+                    failed.get_or_insert_with(|| NO_STORAGE.to_owned());
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Whether a removed entry or retired claim is still waiting for storage to allow deletion.
+    pub(crate) fn has_pending_cleanup(&self) -> bool {
+        !self.leftover.is_empty() || !self.retiring.is_empty()
     }
 
     /// Advance a pending writer lock once the browser settles it.
@@ -518,8 +589,9 @@ impl Recorder {
     }
 
     /// Follow the session once per frame. `dirty` says whether the project differs from its last
-    /// real save; a download does not change it.
-    pub(crate) fn tick(&mut self, session: &mut Session, dirty: bool) {
+    /// real save; a download does not change it. Returns an error message if a departing project's
+    /// recovery copy could not be removed right away (it stays queued for retry).
+    pub(crate) fn tick(&mut self, session: &mut Session, dirty: bool) -> Option<String> {
         self.poll_lock();
         if let Some(store) = &self.store {
             self.leftover.retain(|id| remove_entry(store.as_ref(), id).is_err());
@@ -527,8 +599,11 @@ impl Recorder {
         self.retiring.retain(|claim| claim.remove().is_err());
         let current = session.snapshot().filter(|_| dirty);
         let target = current.as_ref().map(|project| (project.id(), session.history_root_revision()));
-        if let Some(adopted) = self.adopted.take_if(|adopted| target != Some((adopted.project_id, adopted.root))) {
-            retire_claim(adopted.claim, &mut self.retiring, "the recovered entry of a saved or closed project");
+        let mut cleanup_error = None;
+        if let Some(adopted) = self.adopted.take_if(|adopted| target != Some((adopted.project_id, adopted.root)))
+            && let Err(error) = retire_claim(adopted.claim, &mut self.retiring, "the recovered entry of a saved or closed project")
+        {
+            cleanup_error.get_or_insert(error);
         }
         let (Some(store), TabLock::Held(tab)) = (self.store.clone(), &self.lock) else {
             if let TabLock::Failed(Some(reason)) = self.lock
@@ -538,7 +613,7 @@ impl Recorder {
             {
                 self.notice = Some(format!("{OFF}: {reason}"));
             }
-            return;
+            return cleanup_error;
         };
         let tab = tab.clone();
         if !self.attached {
@@ -551,6 +626,7 @@ impl Recorder {
         {
             log::warn!("recovery: could not remove the entry of a saved or closed project: {error}");
             self.leftover.push(live.id);
+            cleanup_error.get_or_insert(error);
         }
         if let Some(project) = current.filter(|_| self.notice.is_none()) {
             let root = session.history_root_revision();
@@ -566,8 +642,9 @@ impl Recorder {
         }
         let replaced = self.entry.as_ref().map(|live| (live.project_id, live.root));
         if let Some(adopted) = self.adopted.take_if(|adopted| replaced == Some((adopted.project_id, adopted.root))) {
-            retire_claim(adopted.claim, &mut self.retiring, "the recovered entry");
+            let _ = retire_claim(adopted.claim, &mut self.retiring, "the recovered entry");
         }
+        cleanup_error
     }
 }
 
