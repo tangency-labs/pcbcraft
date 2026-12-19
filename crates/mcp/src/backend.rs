@@ -20,10 +20,8 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
-#[cfg(all(feature = "plugin-host", not(target_arch = "wasm32")))]
-use crate::timing::duration_ns;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::timing::{EditorTiming, elapsed_ns};
+use crate::timing::{EditorTiming, duration_ns, elapsed_ns};
 use crate::{
     Failure,
     timing::{PhaseDetails, StepTiming},
@@ -676,23 +674,23 @@ impl Backend for Headless {
     }
 
     fn supports_execute_batch(&self) -> bool {
-        cfg!(feature = "plugin-host")
+        cfg!(not(target_arch = "wasm32"))
     }
 
     fn execute_batch(&mut self, params: Value) -> Result<Value, Failure> {
         self.last_timing = None;
         self.last_step_timings.clear();
-        #[cfg(feature = "plugin-host")]
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            let map_result = |res: Result<pcbcraft_engine::plugin_host::BatchOutcome, pcbcraft_engine::plugin_host::BatchFailure>| match res {
+            use pcbcraft_engine::plugin_host::{self, BatchFailure, BatchOutcome, BatchTimings};
+            let map_result = |res: Result<BatchOutcome, BatchFailure>| match res {
                 Ok(outcome) => Ok(outcome.to_json()),
                 Err(err) => Err(Failure::new(err.code, err.message).with_details(err.details)),
             };
-            #[cfg(not(target_arch = "wasm32"))]
             if self.timing_enabled {
                 let total_start = Instant::now();
-                let mut batch_timings = pcbcraft_engine::plugin_host::BatchTimings::default();
-                let result = pcbcraft_engine::plugin_host::execute_batch_timed(&mut self.session, &params, &mut batch_timings);
+                let mut batch_timings = BatchTimings::default();
+                let result = plugin_host::execute_batch_timed(&mut self.session, &params, &mut batch_timings);
                 let total_ns = elapsed_ns(total_start);
                 let batch_begin_ns = duration_ns(batch_timings.begin);
                 let batch_steps_ns = duration_ns(batch_timings.steps_total);
@@ -712,12 +710,12 @@ impl Backend for Headless {
                     .collect();
                 return map_result(result);
             }
-            map_result(pcbcraft_engine::plugin_host::execute_batch(&mut self.session, &params))
+            map_result(plugin_host::execute_batch(&mut self.session, &params))
         }
-        #[cfg(not(feature = "plugin-host"))]
+        #[cfg(target_arch = "wasm32")]
         {
             let _ = params;
-            Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) require a headless build with `plugin-host` enabled"))
+            Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) run only in native headless sessions in this release"))
         }
     }
 

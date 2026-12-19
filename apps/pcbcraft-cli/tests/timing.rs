@@ -102,11 +102,11 @@ fn cli_mcp_timing_env_and_timing_summary_subcommand() {
 fn cli_mcp_execute_batch_lists_tool_and_commits_one_undo_step() {
     let dir = tempfile::tempdir().unwrap();
     let timing_file = dir.path().join("batch.jsonl");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors/project.json");
     let mut transcript = String::new();
     for line in [
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{"command":"project.new","params":{"name":"CliStart"}}}}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":pcbcraft_mcp::EXECUTE_BATCH,"arguments":{"steps":[
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":pcbcraft_mcp::EXECUTE_BATCH,"arguments":{"steps":[
             {"command":"project.rename","args":{"name":"CliBatch"}},
             {"command":"schematic.place_symbol","args":{"definition":"resistor","x_nm":0,"y_nm":0}}
         ]}}}),
@@ -117,7 +117,7 @@ fn cli_mcp_execute_batch_lists_tool_and_commits_one_undo_step() {
 
     let run = |timing: Option<&Path>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"));
-        cmd.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(["mcp", "--project"]).arg(&fixture).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         match timing {
             Some(path) => {
                 cmd.env(pcbcraft_mcp::TIMING_ENV, path);
@@ -139,12 +139,12 @@ fn cli_mcp_execute_batch_lists_tool_and_commits_one_undo_step() {
 
     let replies: Vec<Value> = std::str::from_utf8(&untimed).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert!(replies[0]["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == pcbcraft_mcp::EXECUTE_BATCH));
-    let batch: Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let batch: Value = serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(batch["committed"], true);
     assert_eq!(batch["steps"].as_array().unwrap().len(), 2);
 
     let records: Vec<Value> = std::fs::read_to_string(&timing_file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(records[2]["tool"], pcbcraft_mcp::EXECUTE_BATCH);
-    assert_eq!(records[2]["clamped_ns"], 0);
-    assert_eq!(records[2]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(records[1]["tool"], pcbcraft_mcp::EXECUTE_BATCH);
+    assert_eq!(records[1]["clamped_ns"], 0);
+    assert_eq!(records[1]["steps"].as_array().unwrap().len(), 2);
 }

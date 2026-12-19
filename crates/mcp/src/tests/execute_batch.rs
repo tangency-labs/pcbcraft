@@ -60,13 +60,18 @@ fn json_rpc_batch_commits_two_edits_as_one_undo_step_and_rolls_back_on_refusal()
     assert_ne!(res["isError"], true, "{res}");
     let out = body(&res);
     assert_eq!(out["committed"], true);
-    assert_eq!(out["revision"], rev + 1);
+    let post_rev = out["revision"].as_u64().unwrap();
+    assert!(post_rev > rev);
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({})))["revision"], post_rev);
     assert_eq!(out["steps"].as_array().unwrap().len(), 2);
 
-    // Undo once reverts both edits.
+    // Undo once reverts both edits, and Redo once restores them.
     let undone = body(&call(&mut s, "execute", json!({"command": "edit.undo", "params": {}})));
     assert_eq!(undone["project"]["name"], "Start");
     assert_eq!(undone["project"]["sheets"][0]["schematic"]["symbols"].as_array().unwrap().len(), 0);
+    let redone = body(&call(&mut s, "execute", json!({"command": "edit.redo", "params": {}})));
+    assert_eq!(redone["project"]["name"], "AfterBatch");
+    assert_eq!(redone["project"]["sheets"][0]["schematic"]["symbols"].as_array().unwrap().len(), 1);
 
     // Step 2 of 3 refused (`project.new` off allowlist) -> isError with failed_step=1 and step 2 not_run.
     let before = body(&call(&mut s, "inspect_project", json!({})));

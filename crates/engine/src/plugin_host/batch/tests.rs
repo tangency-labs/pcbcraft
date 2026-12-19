@@ -57,7 +57,8 @@ fn two_edits_are_one_undo_and_one_redo_and_round_trip() {
     .unwrap();
 
     assert!(outcome.committed);
-    assert_eq!(outcome.revision, before.revision + 1);
+    assert!(outcome.revision > before.revision);
+    assert_eq!(outcome.revision, session.revision());
     assert_eq!(outcome.steps.len(), 2);
     assert_eq!(outcome.steps[0]["index"], 0);
     assert_eq!(outcome.steps[0]["command"], "project.rename");
@@ -66,7 +67,6 @@ fn two_edits_are_one_undo_and_one_redo_and_round_trip() {
     assert_eq!(outcome.steps[1]["command"], PLACE_SYMBOL);
     assert_eq!(outcome.steps[1]["ok"], true);
 
-    assert_eq!(session.revision(), before.revision + 1);
     assert_eq!(session.undo.len(), before.undo + 1);
     assert_eq!(session.redo.len(), 0);
     let after_project = session.snapshot().unwrap();

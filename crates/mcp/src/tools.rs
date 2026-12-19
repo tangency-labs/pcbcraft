@@ -155,11 +155,7 @@ pub(crate) fn batch_tool_definition() -> Value {
 pub(crate) fn check_arguments(name: &str, args: &Value) -> Result<(), String> {
     let tools = tool_definitions();
     let batch_tool = (name == EXECUTE_BATCH).then(batch_tool_definition);
-    let tool = tools
-        .iter()
-        .find(|t| t["name"] == name)
-        .or(batch_tool.as_ref())
-        .ok_or_else(|| format!("unknown tool `{name}`"))?;
+    let tool = tools.iter().find(|t| t["name"] == name).or(batch_tool.as_ref()).ok_or_else(|| format!("unknown tool `{name}`"))?;
     let args = args.as_object().ok_or("arguments must be an object")?;
     let schema = &tool["inputSchema"];
     for (key, value) in args {
