@@ -21,7 +21,7 @@ pub(crate) struct Snap {
 
 /// Segment projection in screen coordinates. Calls with coincident pixels treat the segment
 /// as one point, which can happen when the canvas is zoomed out.
-fn projection(pointer: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
+pub(crate) fn projection(pointer: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
     let delta = b - a;
     let t = if delta.length_sq() > 0. { ((pointer - a).dot(delta) / delta.length_sq()).clamp(0., 1.) } else { 0. };
     (t, pointer.distance(a + t * delta))
@@ -277,6 +277,7 @@ impl Drag {
 #[derive(Clone, Debug)]
 pub(crate) struct VertexAction {
     label: &'static str,
+    handle: Handle,
     points: Option<Vec<Point>>,
 }
 
@@ -284,7 +285,8 @@ impl VertexAction {
     /// Split the addressed edge or remove the addressed corner. The host supplies its model limits.
     pub(crate) fn at(canvas: Canvas<'_>, pointer: Pos2, path: Path<'_>, max_points: usize, valid: impl FnOnce(&[Point]) -> bool) -> Option<Self> {
         let mut points = path.points.to_vec();
-        let (label, possible) = match canvas.handle(pointer, path)? {
+        let handle = canvas.handle(pointer, path)?;
+        let (label, possible) = match handle {
             Handle::Vertex(index) => {
                 points.remove(index);
                 ("Remove vertex", points.len() >= if path.closed { 3 } else { 2 })
@@ -302,11 +304,26 @@ impl VertexAction {
             }
         };
         let points = possible.then_some(points).filter(|points| valid(points));
-        Some(Self { label, points })
+        Some(Self { label, handle, points })
     }
 
-    /// Use the same full-width menu row in any canvas.
+    /// Return the 0-based vertex index when the menu opened on a corner handle.
+    pub(crate) fn vertex(&self) -> Option<usize> {
+        match self.handle {
+            Handle::Vertex(index) => Some(index),
+            Handle::Edge(_) => None,
+        }
+    }
+
+    /// Use the same full-width menu row in any canvas. Remove vertex is a destructive row with the
+    /// Delete glyph; Add vertex shows the shared add master.
     pub(crate) fn show(&self, ui: &mut egui::Ui) -> Option<Vec<Point>> {
-        if pcbcraft_chrome::menu::MenuItem::new(self.label).enabled(self.points.is_some()).show(ui) { self.points.clone() } else { None }
+        use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
+        let row = MenuItem::new(self.label).enabled(self.points.is_some());
+        let row = match self.handle {
+            Handle::Vertex(_) => row.tool_icon(ToolIcon::Delete).danger(),
+            Handle::Edge(_) => row.tool_icon(ToolIcon::Shared("plus")),
+        };
+        if row.show(ui) { self.points.clone() } else { None }
     }
 }

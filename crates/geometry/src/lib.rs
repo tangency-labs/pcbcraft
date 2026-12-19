@@ -81,12 +81,18 @@ impl fmt::Display for ErrorCode {
 pub struct GeometryError {
     code: ErrorCode,
     message: String,
+    size_limit: bool,
 }
 
 impl GeometryError {
     /// An error with its code and a message that names the reason.
-    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), size_limit: false }
+    }
+
+    /// An error caused by exceeding an internal planar segment or comparison limit.
+    pub(crate) fn size_limit(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), size_limit: true }
     }
 
     /// The stable code clients branch on.
@@ -97,6 +103,11 @@ impl GeometryError {
     /// The human-readable explanation. Its wording may change between releases.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Whether the operation stopped because an internal size or work limit was reached.
+    pub fn is_size_limit(&self) -> bool {
+        self.size_limit
     }
 }
 
@@ -232,6 +243,30 @@ impl Body {
         Ok(Body { name, solid })
     }
 
+    /// Planar material in the XY plane extruded straight up from `bottom_nm` to `top_nm`, with
+    /// its line and arc boundaries kept exact. Overlapping regions are united first.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidParams`] when the name has an ASCII control character, there is no
+    /// material, the heights are not increasing or one lies more than [`MAX_LENGTH_NM`] from
+    /// zero; [`ErrorCode::KernelUnavailable`] without a kernel; otherwise the kernel's failure,
+    /// for example for material pieces that touch at a single point.
+    pub fn extruded(name: impl Into<String>, regions: &planar::Regions, bottom_nm: i64, top_nm: i64) -> Result<Body> {
+        let name = name.into();
+        check_name("body name", &name)?;
+        if regions.is_empty() {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, "there is no material to extrude"));
+        }
+        if bottom_nm >= top_nm {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, "the extrusion top must lie above its bottom"));
+        }
+        let [_, _, bottom] = point_mm([0, 0, bottom_nm])?;
+        let [_, _, top] = point_mm([0, 0, top_nm])?;
+        let solid = kernel::extrude(regions, bottom, top)?;
+        Ok(Body { name, solid })
+    }
+
     /// The body's name: the STEP solid's own name, else its product's; empty when it has none.
     pub fn name(&self) -> &str {
         &self.name
@@ -360,8 +395,21 @@ impl StepRead {
 /// [`ErrorCode::KernelUnavailable`] without a kernel;
 /// [`ErrorCode::KernelInternal`] if a reader panic unwinds.
 pub fn read_step(bytes: &[u8]) -> Result<StepRead> {
+    read_step_impl(bytes, false)
+}
+
+/// Read display geometry, allowing fitted edge trims within the STEP reader's tolerance.
+///
+/// # Errors
+/// As for [`read_step`]. Use that exact reader for further modelling and export.
+pub fn read_step_preview(bytes: &[u8]) -> Result<StepRead> {
+    read_step_impl(bytes, true)
+}
+
+/// Keep assembly placement and error handling identical for both readers.
+fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
     let text = std::str::from_utf8(bytes).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, format!("STEP text is not UTF-8: {e}")))?;
-    let read = kernel::read(text)?;
+    let read = kernel::read(text, preview)?;
     let bodies = read.bodies.into_iter().map(|(name, solid)| Body { name, solid }).collect();
     let placements = read
         .placements

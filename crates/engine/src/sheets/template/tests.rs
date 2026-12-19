@@ -63,6 +63,21 @@ fn the_frame_fits_every_paper_with_zones_and_a_corner_title_block() {
     assert_eq!(markers, ["1", "1", "2", "2", "3", "3", "4", "4", "5", "5", "6", "6", "A", "A", "B", "B", "C", "C", "D", "D"]);
 }
 
+/// A point belongs to the zone whose markers stand beside and above it; a point outside the border
+/// or on a plain sheet has none.
+#[test]
+fn points_fall_in_the_zones_the_markers_show() {
+    let at = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    let a4 = Page::new(Paper::A4, Orientation::Landscape, at(0, 0)).unwrap();
+    let framed = a4.with_template(default_template());
+    let zone = |point| framed.zone(point).map(|zone| zone.to_string());
+    assert_eq!(zone(at(5, 5)).as_deref(), Some("A1"));
+    assert_eq!(zone(at(60, 20)).as_deref(), Some("A2"));
+    assert_eq!(zone(at(292, 205)).as_deref(), Some("D6"));
+    assert_eq!((zone(at(4, 5)), zone(at(293, 20))), (None, None));
+    assert_eq!(a4.zone(at(60, 20)), None);
+}
+
 #[test]
 fn zone_rows_skip_i_and_o_and_continue_with_two_letters() {
     let letters: String = (0..24).map(row_letter).collect();

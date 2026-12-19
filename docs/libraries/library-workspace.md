@@ -20,6 +20,75 @@ type, colors, spacing and interaction states define the visual treatment.
 | Browser lifecycle | One-time folder or bundle reads under native limits; remember names without disk handles or contents; reload shows Needs reopening and supplies no items until reopened. Remove forgets the entry; Delete is unavailable. |
 | Shared state | Per-pane browsing state and existing view placement/lifecycle. Live MCP can choose and inspect Library. Browsing and source changes preserve project bytes, revision, dirty state and undo history. |
 
+### Choosing a 3D model
+
+**Basic components** and individual project libraries containing generic parts
+open on **Generic part**. Choose **All** to see every record in the library.
+
+Each built-in 0402, 0603, 0805 and
+1206 resistor and capacitor includes a symbol, a mapped footprint and a STEP
+model. In the schematic's Parts Catalog, choose the size you need and enter
+the resistance or capacitance. You can still choose the plain symbol if the
+package is undecided.
+
+Set **Type** to **3D model** to browse the individual bodies. These models use nominal
+dimensions. For enclosure clearance, check the exact part height against its
+datasheet or import the manufacturer's STEP file.
+
+On desktop, right-click a footprint or generic part and choose **Edit 3D model…**.
+For a read-only item, **3D model on copy…** opens a separate draft. Selecting
+a generic part shows its package model in Preview. An embedded model remains
+available when the original source library is offline.
+
+In the Footprint Editor, select **Definition** and use **3D model › Browse…**
+to set a linked default, adjust its position and rotation, or choose **No default**.
+Apply records the change in the footprint's undo history. The board viewer
+uses that default when the package has neither its own model nor an explicit
+**No body** setting. A linked default requires its library and exact revision
+to remain available.
+
+### How to import a 3D model
+
+1. Open **Parts Library** and make sure a writable folder library is listed
+   (**New › Library** creates one). Without one, the tool is disabled.
+2. Click **New › 3D model** ("Import 3D model…") and pick a `.step` or `.stp`
+   file of at most 64 MiB.
+3. In **Import 3D model**, choose the **Library**, check the **Name** (it starts
+   as the file name), enter the **License**, choose **Redistribution**
+   (Allowed, Not allowed or Unknown; there is no default) and say where the file
+   came from in **Source**. Only the file name is recorded, never its folder.
+4. Click **Import**. The file is read and checked off the editor loop; the
+   library notice says "Saved <name> to the library." or why it was refused.
+   A refusal before the read starts stays in the form.
+5. The model is listed in the library with the type **3D model**, under the
+   library's **3D models** branch in the Browser, and with **Type › 3D model**.
+
+If a picked filename contains non-UTF-8 bytes, the form shows escaped bytes
+(such as `\xff`) and asks you to rename the file and pick it again on Import.
+
+Selecting a saved model on desktop displays its geometry in **Preview**, fitted
+to the pane. Drag with the left button to orbit, drag with the middle button to
+pan, and use the wheel or **− / +** to zoom. **Fit** frames the model again.
+Each pane keeps its own camera. The selected revision, license and provenance
+remain available alongside the preview.
+
+![Saved STEP box in the desktop Parts Library Preview.](../book/images/parts-library-step-preview.png)
+
+The preview reads the library's saved asset, verifies its recorded size and hash,
+and applies its source-frame correction. Moving the original import file does
+not break it. Missing, changed or unsupported geometry shows a reason in Preview;
+metadata and library navigation remain available. **Retry** reloads the selected
+asset after it has been restored. Geometry loads off the editor loop, with one
+load running at a time; obsolete selections cannot replace the current picture.
+Browser builds show a desktop-renderer notice instead of a STEP viewport.
+
+Package bindings are authored by the part model control described in the
+[3D model records contract](../design/3d-model-records.md#delivery-order).
+The [desktop board view](../pcb/board-3d-view.md#component-models) uses the
+project's pinned package and resolves linked or embedded STEP geometry.
+The form runs the same `app.library_import_model` command an agent uses; see
+[importing a 3D model](native-library-sources.md#importing-a-3d-model).
+
 The mockups also illustrate later work. New library, New symbol, New footprint,
 New generic part, Edit, Edit copy and the part form belong to #308/#309. Category/Package/Manufacturer/Value filtering and Compare to
 #311; update availability and adoption to #312. Descriptive part metadata
@@ -77,12 +146,13 @@ never a library record or project document. The pinned kit's workspace card supp
 Free positioning, independent height and full-host expansion are composed in the
 existing shared `Panel` adapter using the kit's accessible sash controls.
 
-An interactive 3D view is a later extension of this Preview host, contingent on
-[#86](https://github.com/tangency-labs/pcbcraft/issues/86)'s model records,
-package bindings and renderer. That future view should retain the same source
-and revision ownership while using its own 3D camera. The current work renders
-native 2D symbol and footprint geometry only.
-
+Desktop Preview renders saved STEP models with a separate 3D camera, alongside
+the existing 2D symbol and footprint previews. It shows STEP face colors
+over body colors and uses gray for surfaces without a supported color.
+When a package has a footprint, Preview generates a green sample board from
+its pads, holes and slots. The board and pad thicknesses are illustrative and
+do not affect saved alignment or fabrication output. Standalone STEP models
+appear without a board.
 
 Live clients use `app.library_browse` with `preview: "symbol"` or `"footprint"`
 and `fit`, `zoom_percent`, or paired `pan_x`/`pan_y` values in logical canvas
@@ -109,8 +179,7 @@ discarding the form. Choosing another source in Browser also returns to Browse.
 The mapping table and document controls compose the pinned Craft table, choices,
 fields and buttons through `crates/chrome`; correspondence highlights reuse
 original electronics geometry. This composition needs no new generic control or
-external asset. Package model bindings remain with #86; the descriptive fields
-of #314 are now part of the form and Preview, with the contract in
+external asset. The form and Preview follow the contract in
 [descriptive metadata](part-schema.md#descriptive-metadata-and-search). See the [part document workflow](native-library-sources.md#generic-and-orderable-part-documents)
 for publication, close protection and shared commands.
 
@@ -134,8 +203,30 @@ shows unsaved dots, keeps the selected document visible through overflow, and
 supports ordering and close protection. Selecting a draft returns compact hosts
 to Items; Browse and source-tree navigation retain the open session document.
 The part form keeps its primary Publish action in a fixed footer outside the
-scrolling fields. A single footprint needs no package selector; package naming
-and the reserved model slot are in Package details.
+scrolling fields. A single footprint needs no package selector. Package details holds its name,
+and **3D model** appears below the footprint. **Browse…** on the 3D model
+row chooses an exact [model record](../design/3d-model-records.md), **No body**
+marks a package that has no body on purpose, and **Clear** leaves it unbound.
+On desktop, **Import STEP…** saves a new model to a writable folder library
+and links it to the selected package if the draft is unchanged. Preview shows the model against the footprint pads as you
+edit the alignment. Rotate the model about X and Y to seat it, then about Z
+to match pin 1. Adjust the offsets in millimetres and click **Apply alignment**
+to keep the changes in the draft.
+
+Right-click a Parts Library row to copy its reference or edit a copy of a part,
+symbol, or footprint. Writable sources also offer Edit and Delete. A copy of a
+project part can preview embedded models and choose pinned definitions while
+the project is open. Publishing still requires the original dependencies to
+be available in the library catalog.
+
+From a placed symbol or footprint, **Edit package 3D model…** opens the part
+draft or starts an independent copy when the original is read-only. Publishing
+a revision leaves existing placements pinned until you update them.
+
+A bound model shows its alignment: offsets in millimetres and rotations in
+degrees, which stay pending until **Apply alignment**, like supply ranges.
+Pending alignment stays with its package while another package is shown, and
+is dropped only when that package is removed or loses its model.
 
 The docked Preview width is limited by the available workspace rather than a
 fixed 640-point cap. Its sash leaves at least 360 logical points for Items and
@@ -145,7 +236,11 @@ preferred width from 240 through 65535 logical points, clamped to the current
 viewport during rendering. Browser width and project contents are unaffected.
 
 **Item › Delete part** removes the selected generic/orderable identity's revisions
-from a writable external folder, after review and dependency checks. **Delete
+from a writable external folder, after review and dependency checks.
+**Item › Delete symbol** does the same for a selected symbol, and **Item › Delete
+footprint** for a selected footprint; parts in loaded libraries that use the
+symbol, or have a package using the footprint, block removal (#707). When a
+delete tool is disabled, its tooltip names the reason. **Delete
 library** remains a separate source action. See the [source guide](native-library-sources.md)
 for trash recovery and platform limits.
 

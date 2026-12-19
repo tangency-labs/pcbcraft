@@ -72,15 +72,27 @@ altering history or consuming an update preview token.
 
 `pcb.preview_update` takes `board` and `expected_revision`. It freezes the
 current authored input and returns `board_update_preview` with an opaque
-`plan_token`, captured source identity, complete component/connectivity changes
-and package blockers. It changes no project bytes, revision, dirty state or undo
-history. This query returns its requested data even when MCP uses `inspect:false`.
+`plan_token`, captured source identity, complete component/connectivity changes,
+and package or pad-override blockers. It changes no project bytes, revision,
+dirty state or undo history. This query returns its requested data even when MCP
+uses `inspect:false`.
 Ordinary project inspection includes a smaller cached-preview summary.
 `can_apply` means the blocker list is empty, including for a no-op; native views
 use `changes.is_noop()` separately when showing whether anything needs acceptance.
 Nets compare by membership, authored names, origin and the name the board shows.
 A baseline saved before `/4` shows each net under its smallest authored name, so a
 named net whose membership is unchanged is not proposed again after reopening.
+
+Boards saved before `/4` store no generated names, and before `/5` no origin for
+an unnamed net with one terminal. When nothing else differs, the preview lists such
+a net in `changes.promoted_nets` instead of as a removed and an added net. The list is
+left out when it is empty. Each
+entry has the `terminals`, the name shown now (`from`) and after Apply (`to`), for
+example `R1.1` → `Net-0001`. `records_origin` is present when the accepted origin of
+a one-terminal net is unknown: it is the origin in the current schematic, and it is
+recorded only by Apply. The dialog shows these as **Rename net** rows. Net identity
+and routing stay as they are. A changed connection or authored name is still listed
+under `removed_nets` and `added_nets`.
 
 `pcb.apply_update` takes the same board, current `expected_revision` and the
 preview's `plan_token`. It revalidates the immutable input, constructs the complete
@@ -90,6 +102,14 @@ rotations, setup and board graphics survive. Added parts remain unplaced with
 accepted assignments. Missing choices and unsupported mappings prevent Apply
 without partial changes. A no-op consumes the token without changing bytes,
 history, accepted capture identity or revision.
+
+Update PCB keeps a placed-pad override when a newer revision of the same
+footprint leaves the pad definition, its terminal assignment, and footprint
+process defaults unchanged. The preview lists overrides that cannot carry
+forward and disables **Update PCB**. Reset the listed overrides in **Pad Properties**
+and preview again. MCP clients receive the same conflicts in
+`changes.blockers` as `pad_override_conflict` entries with the component and
+footprint IDs and the affected pad numbers.
 
 `pcb.cancel_update` takes `plan_token` and revokes only that runtime preview.
 There is one cached plan per session. A new preview replaces its predecessor;
@@ -228,6 +248,30 @@ UUID distinguishes byte-identical sources captured from different allocation
 histories. The source address does not promise that a full historical schematic
 snapshot remains available; the retained baseline supplies the information needed
 to inspect the accepted physical state.
+
+## Preview a reference rename from the board
+
+Select a placed reference on the PCB and choose **Rename… → Preview rename** in
+Properties. The preview shows the current shared reference and the proposed
+replacement without changing the design. **Cancel rename** discards the proposal;
+**Rename part** remains the existing direct shared-field edit, not an Apply
+operation for this preview.
+
+`pcb.preview_reference_rename` takes an explicit `board` UUID, placed `footprint`
+ID, proposed `reference`, and `expected_revision`. It returns `revision` and
+`back_annotation_preview` with `board` and `changes`. An unchanged reference
+returns no rows. A change returns one `kind: "reference"` row with `part_instance`,
+`footprint`, `before` and `after`. The placement's stable part-instance identity
+is the link to the schematic. Printed silkscreen words and historical display
+labels are not alternate references. The command refuses unknown targets, stale
+revisions, board-only footprints, footprints pending removal, and invalid or
+already occupied references.
+
+The preview does not replace the cached forward review, consume an Apply token,
+or change saved bytes or undo. It is available through live and headless MCP,
+even with `inspect: false`. It handles one explicit reference proposal; bulk
+renumbering, selectable Apply, value/field/package/population proposals and
+connectivity changes are not part of this preview.
 
 ## Following slices
 

@@ -5,8 +5,10 @@
 //! for the person. Agents come from `craft-agents` (see `ATTRIBUTION.md`).
 
 mod chat;
+mod edit_menu;
 mod host;
 mod settings;
+mod transcript;
 
 pub(crate) use chat::{Answer, Approval, Source, Verdict, gate};
 pub(super) use settings::{Form as AgentForm, Request as SettingsRequest};
@@ -33,8 +35,12 @@ use serde::{Deserialize, Serialize};
 use chat::{Chat, Item, State};
 use settings::Settings;
 
-pub(super) const TOGGLE: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::A);
-const NEW_CHAT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::L);
+/// The main workspace supplies the panel bounds and the desktop decoration policy.
+pub(super) struct Workspace {
+    pub bounds: Rect,
+    pub integrated_titlebar: bool,
+}
+
 /// Longest tool input or output shown on its card.
 const MAX_TOOL_DETAIL: usize = 2000;
 
@@ -143,18 +149,19 @@ impl Assistant {
     }
 
     /// Report whether the view is open and whether an agent is connected and answering.
-    pub(super) fn toolbar_state(&self) -> (bool, bool) {
-        (self.visibility == Visibility::Open, matches!(self.chat.state, State::Ready | State::Running))
+    pub(super) fn toolbar_state(&self) -> (bool, chrome::Status) {
+        (self.visibility == Visibility::Open, self.connection_status())
     }
 
-    /// Handle chat shortcuts and return whether the conversation owns the editing keys.
-    pub(super) fn shortcuts(&mut self, ctx: &Context) -> bool {
+    /// Handle chat shortcuts and return whether the conversation owns the editing keys. Exact
+    /// bindings on the actions in `ignore` do not block modifier-tolerant matching of New Chat.
+    pub(super) fn shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap, ignore: &[&str]) -> bool {
         if ctx.input(|input| input.pointer.any_pressed()) {
             self.keyboard_active = self.panel_rect.zip(ctx.pointer_interact_pos()).is_some_and(|(rect, point)| rect.contains(point));
         }
         let owns_keys = self.keyboard_active || ctx.memory(|memory| memory.has_focus(egui::Id::unique("assistant_draft_input")));
         if owns_keys {
-            self.chat_shortcuts(ctx);
+            self.chat_shortcuts(ctx, keymap, ignore);
         }
         owns_keys
     }
@@ -207,11 +214,31 @@ impl Assistant {
         self.panel_rect = None;
     }
 
+    /// Receive backend events and retire expired approvals without dispatching editor work.
+    /// Logic-only passes also use this when the native window does not paint.
+    pub(super) fn poll_chat_events(&mut self, ctx: &Context) {
+        if !self.settings.show_features {
+            return;
+        }
+        self.chat.poll(self.mode(), self.settings.agents.auto_approve_bridge);
+        if let Some(due) = self.chat.next_expiry() {
+            ctx.request_repaint_after(due);
+        }
+    }
+
     /// Advance the agent and render the conversation. Home passes no workspace and suspends its
     /// view. Held tool calls the person answers are handed to the editor through
     /// [`Self::take_answers`]; the conversation itself never edits the session.
     /// `has_document` also admits independent library workspaces without a project.
-    pub(super) fn show(&mut self, ctx: &Context, workspace: Option<Rect>, session: &Session, can_edit: bool, has_document: bool) {
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        workspace: Option<Workspace>,
+        session: &Session,
+        can_edit: bool,
+        has_document: bool,
+        keymap: &crate::keymap::Keymap,
+    ) {
         self.sync_project(session);
         if !self.settings.show_features {
             return;
@@ -220,16 +247,13 @@ impl Assistant {
             self.ensure_detection(ctx);
         }
         self.poll_jobs();
-        self.chat.poll(self.mode(), self.settings.agents.auto_approve_bridge);
-        if let Some(due) = self.chat.next_expiry() {
-            ctx.request_repaint_after(due);
-        }
+        self.poll_chat_events(ctx);
         self.restore_model();
         if self.connect_on_first_frame && self.detection.is_some() {
             self.connect_on_first_frame = false;
             self.connect(ctx);
         }
-        let Some(workspace) = workspace else {
+        let Some(Workspace { bounds: workspace, integrated_titlebar }) = workspace else {
             self.release_focus(ctx);
             self.window_placed = false;
             return;
@@ -237,17 +261,16 @@ impl Assistant {
         let action = match self.visibility {
             Visibility::Hidden => None,
             Visibility::Minimized => {
-                if chrome::minimized(ctx, workspace) {
+                if chrome::minimized(ctx, workspace, self.connection_status()) {
                     self.visibility = Visibility::Open;
                     ctx.request_repaint();
                 }
                 None
             }
-            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document),
+            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document, keymap, integrated_titlebar),
             Visibility::Open => {
                 let mut dock = self.dock;
-                let ready = matches!(self.chat.state, State::Ready | State::Running);
-                let (action, rect) = chrome::drawer(ctx, workspace, &mut dock, self.connection_status(), ready, |ui| {
+                let (action, rect) = chrome::drawer(ctx, workspace, &mut dock, self.connection_status(), |ui| {
                     self.panel(ui, session, can_edit, has_document);
                 });
                 self.dock = dock;
@@ -262,9 +285,25 @@ impl Assistant {
     }
 
     /// Move the conversation into a native viewport and remember where it was on this run.
-    fn show_window(&mut self, ctx: &Context, session: &Session, can_edit: bool, has_document: bool) -> Option<chrome::Action> {
+    fn show_window(
+        &mut self,
+        ctx: &Context,
+        session: &Session,
+        can_edit: bool,
+        has_document: bool,
+        keymap: &crate::keymap::Keymap,
+        integrated_titlebar: bool,
+    ) -> Option<chrome::Action> {
         let title = session.project().map_or_else(|| "Assistant".to_owned(), |p| format!("{} — Assistant", p.name));
-        let mut builder = egui::ViewportBuilder::default().with_title(title).with_min_inner_size([320.0, 320.0]);
+        let builder = egui::ViewportBuilder::default().with_title(title).with_app_id(crate::APP_ID).with_min_inner_size([320.0, 320.0]);
+        // Embedded egui windows use the default title bar as their drag handle.
+        let mut builder = if ctx.embed_viewports() {
+            builder
+        } else if integrated_titlebar {
+            crate::desktop_window_chrome(builder)
+        } else {
+            builder.with_decorations(true)
+        };
         if !self.window_placed {
             builder = match self.window_place {
                 Some((position, size)) => builder.with_position(position).with_inner_size(size),
@@ -284,22 +323,27 @@ impl Assistant {
                 {
                     self.window_place = Some((outer.min, inner.size()));
                 }
-                if close || ui.ctx().input_mut(|input| input.consume_shortcut(&TOGGLE)) {
+                // A plain-key toggle stays with a focused text field; command chords still close.
+                let typing = ui.ctx().egui_wants_keyboard_input();
+                if close || keymap.consume_unless_typing(ui.ctx(), crate::keymap::ASSISTANT_TOGGLE, typing) {
                     return Some(chrome::Action::Close);
                 }
-                self.chat_shortcuts(ui.ctx());
+                self.chat_shortcuts(ui.ctx(), keymap, &[]);
             } else {
                 self.panel_rect = Some(ui.max_rect());
             }
             let status = self.connection_status();
-            let ready = matches!(self.chat.state, State::Ready | State::Running);
-            chrome::window(ui, status, ready, |ui| self.panel(ui, session, can_edit, has_document))
+            chrome::window(ui, status, integrated_titlebar && class != egui::ViewportClass::EmbeddedWindow, |ui| {
+                self.panel(ui, session, can_edit, has_document)
+            })
         })
     }
 
     /// Keep new-chat and stop shortcuts inside the conversation when it owns the keyboard.
-    fn chat_shortcuts(&mut self, ctx: &Context) {
-        if ctx.input_mut(|input| input.consume_shortcut(&NEW_CHAT)) {
+    /// While the draft (or another text field) has focus, only command chords start a new chat;
+    /// a plain-key binding keeps typing in the draft.
+    fn chat_shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap, ignore: &[&str]) {
+        if keymap.consume_unless_typing_ignoring(ctx, crate::keymap::ASSISTANT_NEW_CHAT, ctx.egui_wants_keyboard_input(), ignore) {
             self.request_new_chat();
         }
         if self.chat.state == State::Running && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -533,6 +577,11 @@ impl Assistant {
         self.chat.turn_open()
     }
 
+    /// Chat can connect even when the local endpoint fails to start.
+    pub(crate) fn connected(&self) -> bool {
+        self.chat.connected()
+    }
+
     /// The chat endpoint's current request generation, if it is running.
     pub(crate) fn generation(&self) -> Option<u64> {
         self.chat.generation()
@@ -573,7 +622,7 @@ impl Assistant {
 
     /// Note an edit the agent made, in the conversation.
     pub(super) fn note(&mut self, text: String) {
-        self.chat.push(Item::Notice(text));
+        self.chat.push(Item::Edit(text));
     }
 
     /// Draw the agent row, conversation and questions for the active document context.
@@ -611,10 +660,7 @@ impl Assistant {
             ScrollArea::vertical().id_salt("assistant_messages").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                 ui.vertical(|ui| {
                     let agent = self.chat.agent.as_ref().map_or("Agent", |agent| agent.name.as_str()).to_owned();
-                    for item in &self.chat.items {
-                        conversation_item(ui, item, &agent);
-                        ui.add_space(t.space_6);
-                    }
+                    transcript::show(ui, &self.chat.items, &agent, self.chat.turn_open());
                 });
             });
         });
@@ -664,15 +710,19 @@ impl Assistant {
         }
     }
 
-    /// The header's status text.
-    fn connection_status(&self) -> &'static str {
+    /// Show outstanding approvals and pending cancellation ahead of ordinary activity.
+    fn connection_status(&self) -> chrome::Status {
+        if !self.chat.approvals.is_empty() {
+            return chrome::Status::Waiting;
+        }
         match self.chat.state {
-            State::Disconnected => "Not connected",
-            State::Connecting => "Connecting…",
-            State::Ready => "Ready",
-            State::Running => "Working…",
-            State::SignIn(_) => "Sign-in required",
-            State::Failed(_) => "Connection failed",
+            State::Disconnected => chrome::Status::Disconnected,
+            State::Connecting => chrome::Status::Connecting,
+            State::Ready => chrome::Status::Ready,
+            State::Running if !self.chat.turn_open() => chrome::Status::Stopping,
+            State::Running => chrome::Status::Working,
+            State::SignIn(_) => chrome::Status::SignIn,
+            State::Failed(_) => chrome::Status::Failed,
         }
     }
 
@@ -855,10 +905,11 @@ impl Assistant {
             && ui.memory(|memory| memory.has_focus(draft_id))
             && ui.input_mut(|input| input.modifiers == egui::Modifiers::NONE && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         ScrollArea::vertical().id_salt("assistant_draft").max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
-            ui.add_enabled(
+            edit_menu::draft(
+                ui,
+                draft_id,
                 has_document,
                 TextEdit::multiline(&mut self.draft)
-                    .id(draft_id)
                     .interactive(human)
                     .hint_text("Ask about the document or request a change…")
                     .desired_rows(2)
@@ -903,12 +954,16 @@ fn test_endpoint(entry: &Entry, protocol: craft_agents::agents::Protocol) -> Res
 
 /// One conversation item: the person's message, the agent's reply or thought, a tool call card,
 /// its plan, or a notice.
-fn conversation_item(ui: &mut Ui, item: &Item, agent: &str) {
+fn conversation_item(ui: &mut Ui, item: &Item, agent: &str, active: bool) {
     match item {
-        Item::User(text) => chrome::user_bubble(ui, text),
+        Item::User(text) => {
+            let bubble = ui.scope(|ui| chrome::user_bubble(ui, text));
+            edit_menu::message(ui, &bubble.response, "Copy message", text);
+        }
         Item::Agent { thought: false, text, parsed, cut } => {
             ui.strong(agent);
-            markdown_view(ui, parsed.get_or_init(|| markdown::parse(text)));
+            let reply = ui.scope(|ui| chrome::prose(ui, |ui| markdown_view(ui, parsed.get_or_init(|| markdown::parse(text)))));
+            edit_menu::message(ui, &reply.response, "Copy reply", text);
             if *cut {
                 ui.label(dim("The rest of this reply was dropped: it passed 64 KiB."));
             }
@@ -917,20 +972,7 @@ fn conversation_item(ui: &mut Ui, item: &Item, agent: &str) {
             ui.label(dim(text.chars().take(MAX_TOOL_DETAIL).collect::<String>()));
         }
         Item::Tool { id, title, status, input, output } => {
-            let status = match status {
-                Some(craft_agents::acp::ToolStatus::Completed) => "Done",
-                Some(craft_agents::acp::ToolStatus::Failed) => "Failed",
-                Some(craft_agents::acp::ToolStatus::InProgress) => "Running",
-                Some(craft_agents::acp::ToolStatus::Pending) | None => "Waiting",
-            };
-            pcbcraft_chrome::controls::collapsing(ui, ("assistant_tool", id), &format!("{title} · {status}"), false, None, |ui| {
-                if let Some(input) = input {
-                    ui.monospace(input.to_string().chars().take(MAX_TOOL_DETAIL).collect::<String>());
-                }
-                if let Some(output) = output {
-                    ui.label(dim(output.chars().take(MAX_TOOL_DETAIL).collect::<String>()));
-                }
-            });
+            transcript::tool(ui, id, title, *status, input.as_ref(), output.as_deref(), active);
         }
         Item::Plan(entries) => {
             ui.strong("Plan");
@@ -943,7 +985,7 @@ fn conversation_item(ui: &mut Ui, item: &Item, agent: &str) {
                 ui.label(format!("{mark} {text}"));
             }
         }
-        Item::Notice(text) => {
+        Item::Notice(text) | Item::Edit(text) => {
             ui.label(dim(text));
         }
     }
@@ -1009,7 +1051,8 @@ mod tests {
     fn assistant_window_actions_keep_the_conversation() -> Result<(), Box<dyn std::error::Error>> {
         let mut app = PcbApp::default().with_integrated_titlebar(true);
         app.session.apply("project.new", &json!({"name": "Assistant fixture"}))?;
-        let mut harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        // Going through Home can need several preview frames before the editor settles.
+        let mut harness = Harness::builder().with_max_steps(16).with_size(egui::vec2(1280.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
         assert!(harness.query_by_label("Pop out Assistant").is_none());
 
@@ -1052,7 +1095,7 @@ mod tests {
         click(&mut harness, "Minimize Assistant");
         click(&mut harness, "Expand Assistant");
         click(&mut harness, "Close Assistant");
-        harness.key_press_modifiers(TOGGLE.modifiers, TOGGLE.logical_key);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::A);
         harness.run();
         assert_eq!(harness.state().assistant.draft, "Explain this schematic");
         assert!(!harness.state().assistant.chat.connected());
@@ -1230,6 +1273,40 @@ mod chat_tests {
         PermissionOption { id: id.to_owned(), name: id.to_owned(), kind: kind.to_owned() }
     }
 
+    // Isolate the process-wide logger and force tempdir creation to fail before bind.
+    #[cfg(unix)]
+    #[test]
+    fn diagnostics_revoke_preview_before_assistant_workdir_failure() {
+        const CHILD: &str = "PCBCRAFT_TEST_ASSISTANT_WORKDIR_FAILURE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("TMPDIR", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let _guard = crate::diagnostics::start(None, None, None);
+        let valid = crate::diagnostics::preview_validity();
+        assert!(valid());
+        let mut chat = Chat::default();
+        chat.connect(&egui::Context::default(), entry());
+        assert!(matches!(chat.state, State::Failed(ref msg) if msg.contains("working folder")));
+        assert!(!valid());
+    }
+
+    #[test]
+    fn diagnostics_restrict_history_for_chat_without_endpoint() {
+        let mut app = PcbApp::default();
+        app.assistant.chat.attach(Box::new(Fake(Arc::default())), entry());
+        assert!(app.assistant.generation().is_none());
+        assert!(app.assistant.connected());
+        app.assistant.chat.disconnect();
+        assert!(!app.assistant.connected());
+    }
+
     /// The window, the scripted agent and the chat endpoint's port and token file.
     type Fixture = (Harness<'static, PcbApp>, Arc<Mutex<Script>>, (u16, std::path::PathBuf));
 
@@ -1302,6 +1379,68 @@ mod chat_tests {
             harness.run_steps(2);
             worker.join().unwrap_or_else(|_| Err("worker panicked".into()))
         })
+    }
+
+    #[test]
+    fn minimized_assistant_tracks_the_turn() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        h.get_by_label("Minimize Assistant").click();
+        h.run_steps(4);
+        h.get_by_label("Expand Assistant");
+        h.get_by_label("Working…");
+        h.state_mut().assistant.chat.stop();
+        h.run_steps(3);
+        h.get_by_label("Stopping…");
+        push(&script, Event::TurnEnded { reason: "cancelled".into() });
+        h.run();
+        h.get_by_label("Ready");
+        assert!(h.query_by_label("Working…").is_none());
+        click(&mut h, "Expand Assistant");
+        h.get_by_label("Minimize Assistant");
+        Ok(())
+    }
+
+    #[test]
+    fn minimized_assistant_shows_an_approval_after_the_turn_ends() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        click(&mut h, "Minimize Assistant");
+        push(
+            &script,
+            Event::Permission {
+                key: 8,
+                title: "Read agent notes".to_owned(),
+                kind: Some("read".to_owned()),
+                options: vec![option("yes", "allow_once"), option("no", "reject_once")],
+            },
+        );
+        push(&script, Event::TurnEnded { reason: "end_turn".into() });
+        h.run_steps(4);
+        assert_eq!(h.state().assistant.chat.state, State::Ready);
+        h.get_by_label("Needs approval");
+        click(&mut h, "Expand Assistant");
+        click(&mut h, "no");
+        h.get_by_label("Ready");
+        assert!(h.query_by_label("Needs approval").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_accepts_a_follow_up_while_the_render_pane_has_focus() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside)?;
+        h.run_steps(3);
+        push(&script, Event::TurnEnded { reason: "end_turn".into() });
+        h.state_mut().assistant.draft = "Show the bottom side".into();
+        h.run_steps(4);
+        assert!(h.state().views.active.render.is_some());
+        click(&mut h, "Send");
+        assert_eq!(script.lock().map_err(|_| "poisoned")?.prompts, ["Go ahead", "Show the bottom side"]);
+        assert!(h.state().views.active.render.is_some());
+        Ok(())
     }
 
     /// Replies stream into the conversation as Markdown; the agent's questions about PCBCraft's

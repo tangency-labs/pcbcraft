@@ -1,0 +1,51 @@
+(kicad_sch
+	(version 20231120)
+	(generator "eeschema")
+	(generator_version "8.0")
+	(uuid "0d1e0000-0000-4000-8000-000000000101")
+	(paper "A4")
+	(lib_symbols)
+	(text_box "Corners in order"
+		(exclude_from_sim no)
+		(start 20 20)
+		(end 50 30)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(fill
+			(type none)
+		)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left top)
+		)
+		(uuid "0d1e0000-0000-4000-8000-000000000102")
+	)
+	(text_box "Corners reversed"
+		(exclude_from_sim no)
+		(start 50 60)
+		(end 20 50)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(fill
+			(type none)
+		)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left top)
+		)
+		(uuid "0d1e0000-0000-4000-8000-000000000103")
+	)
+	(sheet_instances
+		(path "/"
+			(page "1")
+		)
+	)
+)

@@ -1,0 +1,78 @@
+//! File › Export STEP…: the form gives the board assembly of `pcb.export_step` to the export
+//! slot, and a board it cannot export keeps the form open with the reason.
+
+use super::*;
+use crate::render_workspace::step_export;
+
+/// Resolve a live handle to its displayed position and send an ordinary pointer click.
+fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    let ctx = h.ctx.clone();
+    let point = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":handle})).unwrap();
+    let at = egui::pos2(point["x"].as_f64().unwrap() as f32, point["y"].as_f64().unwrap() as f32);
+    h.hover_at(at);
+    h.run_steps(1);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.run_steps(2);
+    h.run();
+}
+
+/// Run one engine command at the current revision.
+fn apply(h: &mut Harness<'_, PcbApp>, id: &str, mut params: Value) {
+    params["expected_revision"] = json!(h.state().session.revision());
+    h.state_mut().run(id, &params);
+    h.run();
+}
+
+/// The assembly the command writes for the open project.
+fn expected(h: &Harness<'_, PcbApp>, options: step_export::Options) -> Vec<u8> {
+    let session = &h.state().session;
+    let project = session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    step_export::export(project, board, Some(&*session.model_catalog()), options).unwrap().step
+}
+
+/// Without an outline the form stays open with the reason and saves nothing. Once the board
+/// has one and a finished thickness, Export saves the command's bytes as `<project>.step`.
+#[test]
+fn the_file_menu_exports_the_board_assembly() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    h.run();
+    apply(&mut h, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
+
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_step");
+    assert!(matches!(h.state().dialog, Dialog::StepExport(_)), "{:?}", h.state().dialog);
+    click_handle(&mut h, "dialog:step_export:ok");
+    let Dialog::StepExport(edit) = &h.state().dialog else { panic!("the form stays open") };
+    assert!(format!("{edit:?}").contains("draw a closed Board Outline"), "{edit:?}");
+    assert!(h.state().fabrication_exports.captured_file.is_none());
+    click_handle(&mut h, "dialog:step_export:cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let mut setup = h.state().session.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    apply(&mut h, pcbcraft_engine::SET_BOARD_SETUP, json!({"setup": setup}));
+    let outline = {
+        let session = &h.state().session;
+        let project = session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        board.layers().iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id
+    };
+    let points: Vec<_> = [(0, 0), (20, 0), (20, 10), (0, 10)].iter().map(|(x, y)| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000})).collect();
+    apply(&mut h, pcbcraft_engine::board::drawing::ADD_DRAWING, json!({"layer": outline, "points": points, "closed": true, "stroke_nm": 250_000}));
+    let bytes = expected(&h, step_export::Options::default());
+
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_step");
+    click_handle(&mut h, "dialog:step_export:ok");
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    let (name, saved) = h.state_mut().fabrication_exports.captured_file.take().expect("the STEP file was handed to the save worker");
+    assert!(name.ends_with(".step"), "{name}");
+    assert_eq!(saved, bytes);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+    assert!(h.query_by_label("Saved STEP assembly").is_some(), "the status bar names the saved file");
+}

@@ -180,7 +180,7 @@ impl Project {
                 if !numbers.contains(&target.pad.number) {
                     return result;
                 }
-                result.component = Some(format!("component-{}", footprint.component));
+                result.component = footprint.schematic_owner().map(|owner| format!("component-{owner}"));
                 result.pads.push(PadTarget { board, pad: target.pad.on_board(board.board) });
                 if footprint.unconnected_pads.iter().any(|number| number == target.pad.number.as_str()) {
                     result.status = Status::UnconnectedPad;
