@@ -6444,7 +6444,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::impedance::SOLVE_ROUTED_NET,
         title: "Solve Routed Net Impedance",
-        summary: "Group one routed net's straight and circular-arc tracks by copper layer and width, then estimate each group's characteristic impedance through the shared closed-form microstrip (outer layers) and stripline (inner layers with bracketing reference planes) solvers. Nearest other-net copper separation on each layer is reported strictly as geometry only, never as coupled impedance. Edits nothing and never marks results field-solved or qualified.",
+        summary: "Estimate per-segment impedance along one routed net. Groups straight and circular-arc tracks by copper layer and width, then delegates each group to the shared closed-form microstrip (outer layers) or stripline (inner layers with bracketing reference planes) solver. Nearest copper separation on each layer is reported strictly as geometry only, separating identified other-net copper from unknown and conflicting copper. Edits nothing and never marks results field-solved or qualified.",
         params: &[
             BOARD,
             Param {

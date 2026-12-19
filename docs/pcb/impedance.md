@@ -175,9 +175,10 @@ headless MCP (`inspect: false`) and the live editor.
   width_nm)`. Each group lists its member track and arc UUIDs and total copper
   length (matching `pcb.measure_routes`).
 - **Per-group model dispatch:**
-  - Outer copper layers delegate to the same Hammerstad–Jensen coated/uncoated
-    microstrip solver as `pcb.estimate_impedance` (including hatched reference
-    plane checks).
+  - Outer copper layers with an adjacent reference plane (from an explicit
+    board-local `profile` or an inward non-`signal` stackup copper stratum,
+    excluding hatched zones) delegate to the same Hammerstad–Jensen
+    coated/uncoated microstrip solver as `pcb.estimate_impedance`.
   - Inner copper layers with bracketing reference planes (from an explicit
     board-local `profile` or adjacent non-`signal` stackup copper strata,
     excluding hatched zones) delegate to the same Cohn symmetric/asymmetric
@@ -191,11 +192,14 @@ headless MCP (`inspect: false`) and the live editor.
   `"unsupported"` or `"empty"` with `unverified: true`). They are never
   labeled `field-solved` or `qualified`.
 - **Geometry-only neighbour proximity:** Each group's `coupling` object reports
-  the nearest edge-to-edge distance (`nearest_gap_nm`) to other-net copper on
-  the same layer within `search_nm` (default 1 mm, max 100 mm, bounded by an
-  internal evaluation cap with `truncated: true` if hit). It always sets
-  `basis: "geometry_only"` and `coupled_impedance_calculated: false`; no
-  coupled or crosstalk impedance is computed.
+  nearest edge-to-edge distances on the same layer within `search_nm` (default
+  1 mm, max 100 mm, bounded by an internal evaluation cap with `truncated: true`
+  if hit), separating copper with an identified single foreign net
+  (`nearest_gap_nm`) from copper with unknown net membership
+  (`nearest_unknown_gap_nm`) and conflicting-net islands
+  (`nearest_conflicting_gap_nm`). It always sets `basis: "geometry_only"` and
+  `coupled_impedance_calculated: false`; no coupled or crosstalk impedance is
+  computed.
 - **Not checked:** Differential impedance, via/pad discontinuities, reference
   plane fill coverage and return-path continuity, dispersion/loss and coupled
   impedance remain explicitly listed in `not_checked`.

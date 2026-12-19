@@ -273,13 +273,13 @@ fn same_width_segments_merge_into_one_group_including_arcs() {
     assert!((report["total_length_nm"].as_i64().unwrap() - measured_nm).abs() <= 1);
 }
 
-/// An inner copper layer adjacent to a signal layer (no bracketing reference planes) reports
-/// explicit `unsupported` with a reason and no Z0, keeping the unverified segment visible.
+/// Changing L2 to `signal` removes the automatic reference plane for both L1 (front microstrip)
+/// and L3 (inner stripline), so both groups report explicit `unsupported` with reasons and no Z0.
 #[test]
-fn inner_layer_without_reference_planes_reports_unsupported() {
+fn signal_role_neighbor_rejects_both_outer_and_inner_groups() {
     let mut f = four_layer_fixture();
     let mut setup_json = serde_json::to_value(f.session.project().unwrap().board_setup().unwrap()).unwrap();
-    // Change L2 from plane to signal so L3 has no reference plane above it.
+    // Change L2 from plane to signal so neither L1 nor L3 has an adjacent reference plane on L2.
     setup_json["stackup"]["strata"][2]["role"] = json!(CopperRole::Signal);
     apply_setup(&mut f.session, setup_json);
 
@@ -291,18 +291,62 @@ fn inner_layer_without_reference_planes_reports_unsupported() {
 
     let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
     let report = &reply["routed_impedance"];
-    assert_eq!(report["status"], "partial");
-    assert_eq!(report["solved_groups"], 1);
-    assert_eq!(report["unsolved_groups"], 1);
-    assert_eq!(report["not_solved"].as_array().unwrap().len(), 1);
+    assert_eq!(report["status"], "unsupported");
+    assert_eq!(report["solved_groups"], 0);
+    assert_eq!(report["unsolved_groups"], 2);
+    assert_eq!(report["not_solved"].as_array().unwrap().len(), 2);
 
     let groups = report["groups"].as_array().unwrap();
+    for group in groups {
+        assert_eq!(group["status"], "unsupported");
+        assert!(group["topology"].is_null());
+        assert!(group["result"].get("estimate").is_none());
+        let reason = group["result"]["reasons"][0].as_str().unwrap();
+        assert!(reason.contains("role signal") && reason.contains("no registered model"), "{reason}");
+    }
+}
+
+/// A net with a genuinely supported front outer layer (L1 over plane L2), an inner layer missing
+/// its lower reference plane (L3 above signal L4), and a back outer layer whose inward neighbor
+/// L3 has role `signal` reports `partial`, estimating only L1 and explicitly rejecting L3 and L4.
+#[test]
+fn partial_coverage_with_supported_front_and_rejected_inner_and_back_groups() {
+    let mut f = four_layer_fixture();
+    let mut setup_json = serde_json::to_value(f.session.project().unwrap().board_setup().unwrap()).unwrap();
+    // Keep L2 as Plane (valid reference for L1), change L4 to Signal (breaks L3's lower reference;
+    // L4 itself also sees L3 with role Signal as its inward neighbor).
+    setup_json["stackup"]["strata"][6]["role"] = json!(CopperRole::Signal);
+    apply_setup(&mut f.session, setup_json);
+
+    let via1 = Point { x_nm: f.pad_a0.x_nm + 5_000_000, y_nm: f.pad_a0.y_nm };
+    let via2 = Point { x_nm: via1.x_nm, y_nm: via1.y_nm + 5_000_000 };
+    let back_end = Point { x_nm: via2.x_nm + 4_000_000, y_nm: via2.y_nm };
+    add_via(&mut f.session, f.board, via1);
+    add_via(&mut f.session, f.board, via2);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, via1]);
+    add_tracks(&mut f.session, f.board, f.l3, 150_000, &[via1, via2]);
+    add_tracks(&mut f.session, f.board, f.l4, 200_000, &[via2, back_end]);
+
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let report = &reply["routed_impedance"];
+    assert_eq!(report["status"], "partial");
+    assert_eq!(report["group_count"], 3);
+    assert_eq!(report["solved_groups"], 1);
+    assert_eq!(report["unsolved_groups"], 2);
+    assert_eq!(report["not_solved"].as_array().unwrap().len(), 2);
+
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups[0]["layer"], json!(f.l1));
     assert_eq!(groups[0]["status"], "estimated");
-    assert_eq!(groups[1]["status"], "unsupported");
-    assert!(groups[1]["topology"].is_null());
-    assert!(groups[1]["result"].get("estimate").is_none());
-    let reason = groups[1]["result"]["reasons"][0].as_str().unwrap();
-    assert!(reason.contains("role signal") && reason.contains("no registered model"), "{reason}");
+    assert!(groups[0]["result"]["estimate"]["z0_ohms"].as_f64().is_some_and(|z| z > 0.0));
+
+    for (idx, expected_dir) in [(1, "below"), (2, "above")] {
+        assert_eq!(groups[idx]["status"], "unsupported");
+        assert!(groups[idx]["topology"].is_null());
+        assert!(groups[idx]["result"].get("estimate").is_none());
+        let reason = groups[idx]["result"]["reasons"][0].as_str().unwrap();
+        assert!(reason.contains(expected_dir) && reason.contains("role signal") && reason.contains("no registered model"), "group {idx}: {reason}");
+    }
 }
 
 /// A board without an initialized stackup reports `missing_input` with an explicit reason and
@@ -376,6 +420,8 @@ fn coupling_is_geometry_only_and_bounded() {
     assert_eq!(coupling["coupled_impedance_calculated"], false);
     assert_eq!(coupling["search_nm"], super::super::routed::DEFAULT_COUPLING_SEARCH_NM);
     assert_eq!(coupling["nearest_gap_nm"], 150_000);
+    assert!(coupling["nearest_unknown_gap_nm"].is_null());
+    assert!(coupling["nearest_conflicting_gap_nm"].is_null());
     assert_eq!(coupling["truncated"], false);
 
     // Narrow search radius below 150_000 nm excludes the neighbour cleanly.
@@ -389,6 +435,88 @@ fn coupling_is_geometry_only_and_bounded() {
         let err = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "search_nm": bad})).unwrap_err();
         assert!(matches!(err, CommandError::InvalidParams(_)), "{bad}: {err:?}");
     }
+}
+
+/// Unassigned (unknown-membership) and conflicting-net copper never pollute `nearest_gap_nm`
+/// (the advertised other-net metric): a nearer unassigned trace produces `nearest_gap_nm: null`
+/// when alone, does not replace a farther identified foreign-net trace when both are present, and
+/// a conflicting-net island is reported separately in `nearest_conflicting_gap_nm`.
+#[test]
+fn coupling_distinguishes_other_net_from_unknown_and_conflicting_copper() {
+    let mut f = four_layer_fixture();
+    // Create a third persistent net so we can form a conflicting-net island without touching net_a.
+    for x in [60_000_000, 80_000_000] {
+        f.session
+            .apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": x, "y_nm": 20_000_000, "expected_revision": f.session.revision()}))
+            .unwrap();
+    }
+    let extra_syms: Vec<_> = f.session.project().unwrap().symbols.iter().rev().take(2).map(|symbol| symbol.id()).collect();
+    f.session
+        .apply(
+            CONNECT_PINS,
+            &json!({
+                "from": {"symbol": extra_syms[0], "terminal": "1"},
+                "to": {"symbol": extra_syms[1], "terminal": "1"},
+                "expected_revision": f.session.revision(),
+            }),
+        )
+        .unwrap();
+    let promote = json!({"anchor": {"symbol": extra_syms[0], "terminal": "1"}, "expected_revision": f.session.revision()});
+    f.session.apply(crate::nets::PROMOTE, &promote).unwrap();
+    let project = f.session.project().unwrap();
+    let net_c_record = project
+        .net_registry
+        .records
+        .iter()
+        .find(|record| json!(record.id) != f.net_a["net"] && json!(record.id) != f.net_b["net"])
+        .expect("third persistent net");
+    let net_c = json!({"kind": "persistent", "project": project.id, "scope": project.net_scope(), "net": net_c_record.id});
+
+    // Place net A trace far from footprints.
+    let a_start = Point { x_nm: 50_000_000, y_nm: 50_000_000 };
+    let a_end = Point { x_nm: 60_000_000, y_nm: 50_000_000 };
+    add_net_via(&mut f.session, f.board, &f.net_a, a_start);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[a_start, a_end]);
+
+    // 1. Nearer isolated unassigned trace (no net) at center-to-center 280_000 nm (edge gap = 80_000 nm).
+    let u_start = Point { x_nm: 52_000_000, y_nm: 50_280_000 };
+    let u_end = Point { x_nm: 58_000_000, y_nm: 50_280_000 };
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[u_start, u_end]);
+
+    let unassigned_only = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let c1 = &unassigned_only["routed_impedance"]["groups"][0]["coupling"];
+    assert!(c1["nearest_gap_nm"].is_null(), "unassigned trace must not count as other-net: {c1}");
+    assert_eq!(c1["nearest_unknown_gap_nm"], 80_000);
+    assert!(c1["nearest_conflicting_gap_nm"].is_null());
+
+    // 2. Add a farther identified foreign-net trace (net B) at center-to-center 600_000 nm (edge gap = 400_000 nm).
+    let b_via = Point { x_nm: 52_000_000, y_nm: 55_000_000 };
+    let b_start = Point { x_nm: 52_000_000, y_nm: 50_600_000 };
+    let b_end = Point { x_nm: 58_000_000, y_nm: 50_600_000 };
+    add_net_via(&mut f.session, f.board, &f.net_b, b_via);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[b_via, b_start, b_end]);
+
+    let with_foreign = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let c2 = &with_foreign["routed_impedance"]["groups"][0]["coupling"];
+    assert_eq!(c2["nearest_gap_nm"], 400_000, "farther foreign net must not be masked by nearer unassigned trace: {c2}");
+    assert_eq!(c2["nearest_unknown_gap_nm"], 80_000);
+    assert!(c2["nearest_conflicting_gap_nm"].is_null());
+
+    // 3. Add a conflicting-net island (net B + net C shorted together) on the opposite side of net A
+    //    at center-to-center 450_000 nm (edge gap = 250_000 nm).
+    let conf_b_via = Point { x_nm: 53_000_000, y_nm: 45_000_000 };
+    let conf_c_via = Point { x_nm: 57_000_000, y_nm: 45_000_000 };
+    let conf_start = Point { x_nm: 53_000_000, y_nm: 49_550_000 };
+    let conf_end = Point { x_nm: 57_000_000, y_nm: 49_550_000 };
+    add_net_via(&mut f.session, f.board, &f.net_b, conf_b_via);
+    add_net_via(&mut f.session, f.board, &net_c, conf_c_via);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[conf_b_via, conf_start, conf_end, conf_c_via]);
+
+    let with_conflict = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let c3 = &with_conflict["routed_impedance"]["groups"][0]["coupling"];
+    assert_eq!(c3["nearest_gap_nm"], 400_000);
+    assert_eq!(c3["nearest_unknown_gap_nm"], 80_000);
+    assert_eq!(c3["nearest_conflicting_gap_nm"], 250_000);
 }
 
 /// Hatched zones on a reference plane make both outer microstrip above it and inner stripline

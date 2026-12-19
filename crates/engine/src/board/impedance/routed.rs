@@ -12,7 +12,8 @@
 //!   stackup inputs -> explicit `unsupported` or `missing_input` status with reasons and no Z0.
 //!
 //! Nearest-neighbour proximity on each layer is reported strictly as geometry only (edge-to-edge
-//! distance to other-net copper within a bounded search radius); no coupled impedance is computed.
+//! distance within a bounded search radius, keeping identified other-net copper separate from
+//! unknown-membership and conflicting-net copper); no coupled impedance is computed.
 //! No result is ever marked `qualified` or `field-solved`.
 
 use std::collections::BTreeMap;
@@ -105,10 +106,21 @@ struct GroupOutcome {
     result: Value,
 }
 
-/// Geometry-only nearest other-net copper edge distance summary for one group.
+/// Classification of another copper object's net membership relative to the solved net.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NeighbourKind {
+    OtherNet,
+    UnknownNet,
+    ConflictingNet,
+}
+
+/// Geometry-only nearest copper edge distance summary for one group, keeping identified other-net
+/// copper separate from unknown-membership and conflicting-net copper.
 struct CouplingSummary {
     search_nm: i64,
     nearest_gap_nm: Option<i64>,
+    nearest_unknown_gap_nm: Option<i64>,
+    nearest_conflicting_gap_nm: Option<i64>,
     truncated: bool,
 }
 
@@ -192,6 +204,30 @@ fn validate_outer_profile(setup: &BoardSetup, side: Side, layer: Uuid, profile: 
     }
 }
 
+/// Validate the adjacent reference copper layer for an outer copper stratum, either from an
+/// explicit board-local reference profile or from the stackup's inward copper stratum (refusing
+/// an explicit `signal` copper role).
+fn validate_outer_reference(setup: &BoardSetup, side: Side, layer: Uuid, profile: Option<&ReferenceProfile>) -> Result<(), String> {
+    if let Some(profile) = profile {
+        return validate_outer_profile(setup, side, layer, profile);
+    }
+    let strata = &setup.stackup().strata;
+    let (direction, inward) = match side {
+        Side::Front => ("below", strata.get(2)),
+        Side::Back => ("above", strata.len().checked_sub(3).and_then(|idx| strata.get(idx))),
+    };
+    let Some(Stratum::Copper { layer: ref_layer, role, .. }) = inward else {
+        return Err("outer copper layer lacks an adjacent reference copper layer; no registered model".to_owned());
+    };
+    if *role == Some(CopperRole::Signal) {
+        return Err(format!(
+            "outer copper layer lacks an adjacent reference plane ({direction} layer '{}' has role signal); no registered model",
+            setup_layer_name(setup, *ref_layer)
+        ));
+    }
+    Ok(())
+}
+
 /// Extract the wire-level status label from a serialized report value.
 fn report_status(value: &Value) -> &'static str {
     match value.get("status").and_then(Value::as_str) {
@@ -238,9 +274,7 @@ fn solve_group(
     // Outer copper layers -> Hammerstad-Jensen microstrip via the shared estimate_outer_report helper.
     if signal_idx == 0 || signal_idx + 1 == strata.len() {
         let side = if signal_idx == 0 { Side::Front } else { Side::Back };
-        if let Some(profile) = profile
-            && let Err(reason) = validate_outer_profile(setup, side, group.layer, profile)
-        {
+        if let Err(reason) = validate_outer_reference(setup, side, group.layer, profile) {
             let reasons = vec![reason];
             return Ok(GroupOutcome {
                 topology: None,
@@ -334,8 +368,10 @@ fn solve_group(
 }
 
 /// Find the smallest edge-to-edge copper separation (in nm) from any segment in `group` to
-/// copper belonging to another net/island on the same layer within `search_nm`, consuming from
-/// the shared per-request evaluation budget. Geometry only; no coupled impedance is computed.
+/// non-same-net copper on the same layer within `search_nm`, keeping identified foreign-net
+/// copper (`intended_nets = [other_net]`) distinct from unknown-membership (`intended_nets = []`)
+/// and conflicting-net (`intended_nets.len() > 1`) copper while consuming from the shared
+/// per-request evaluation budget. Geometry only; no coupled impedance is computed.
 fn nearest_other_net_gap(
     geometry: &BoardGeometry,
     membership: usize,
@@ -344,25 +380,41 @@ fn nearest_other_net_gap(
     search_nm: i64,
     remaining_budget: &mut usize,
 ) -> CouplingSummary {
-    let mut best_gap: Option<f64> = None;
+    let mut best_other: Option<f64> = None;
+    let mut best_unknown: Option<f64> = None;
+    let mut best_conflicting: Option<f64> = None;
     let mut truncated = false;
     let search_f64 = search_nm as f64;
     'group_items: for &item_idx in item_indices {
         let item = &geometry.items[item_idx];
         let bounds = item.contour.bounds();
-        let reach = best_gap.map_or(search_f64, |best| best.min(search_f64));
+        let reach = [best_other, best_unknown, best_conflicting]
+            .into_iter()
+            .map(|best| best.map_or(search_f64, |gap| gap.min(search_f64)))
+            .fold(0.0_f64, f64::max);
         for other_idx in geometry.candidates_in(bounds, reach, &[layer]) {
             if other_idx == item_idx {
                 continue;
             }
             let other = &geometry.items[other_idx];
-            if other.mechanical || !other.layers.contains(&layer) {
+            if other.mechanical || !other.layers.contains(&layer) || other.island == item.island {
                 continue;
             }
-            if other.island == item.island || other.intended_nets.as_slice() == [membership] {
+            let kind = match other.intended_nets.as_slice() {
+                [net] if *net == membership => continue,
+                [_] => NeighbourKind::OtherNet,
+                [] => NeighbourKind::UnknownNet,
+                _ => NeighbourKind::ConflictingNet,
+            };
+            let target = match kind {
+                NeighbourKind::OtherNet => &mut best_other,
+                NeighbourKind::UnknownNet => &mut best_unknown,
+                NeighbourKind::ConflictingNet => &mut best_conflicting,
+            };
+            if *target == Some(0.0) {
                 continue;
             }
-            let limit = best_gap.map_or(search_f64, |best| best.min(search_f64));
+            let limit = target.map_or(search_f64, |best| best.min(search_f64));
             let ob = other.contour.bounds();
             if bounds[0] > ob[2] + limit || ob[0] > bounds[2] + limit || bounds[1] > ob[3] + limit || ob[1] > bounds[3] + limit {
                 continue;
@@ -373,15 +425,22 @@ fn nearest_other_net_gap(
             }
             *remaining_budget -= 1;
             let gap = item.contour.gap(&other.contour).max(0.0);
-            if gap <= search_f64 && best_gap.is_none_or(|best| gap < best) {
-                best_gap = Some(gap);
-                if gap == 0.0 {
+            if gap <= search_f64 && target.is_none_or(|best| gap < best) {
+                *target = Some(gap);
+                if best_other == Some(0.0) && best_unknown == Some(0.0) && best_conflicting == Some(0.0) {
                     break 'group_items;
                 }
             }
         }
     }
-    CouplingSummary { search_nm, nearest_gap_nm: best_gap.map(|gap| gap.round() as i64), truncated }
+    let round_nm = |gap: Option<f64>| gap.map(|value| value.round() as i64);
+    CouplingSummary {
+        search_nm,
+        nearest_gap_nm: round_nm(best_other),
+        nearest_unknown_gap_nm: round_nm(best_unknown),
+        nearest_conflicting_gap_nm: round_nm(best_conflicting),
+        truncated,
+    }
 }
 
 impl Session {
@@ -549,8 +608,10 @@ pub(crate) fn solve_routed_net(project: &Project, params: &Value) -> Result<Valu
                 "coupled_impedance_calculated": false,
                 "search_nm": coupling.search_nm,
                 "nearest_gap_nm": coupling.nearest_gap_nm,
+                "nearest_unknown_gap_nm": coupling.nearest_unknown_gap_nm,
+                "nearest_conflicting_gap_nm": coupling.nearest_conflicting_gap_nm,
                 "truncated": coupling.truncated,
-                "note": "Nearest other-net copper edge distance on this layer within search_nm; geometry only, no coupled impedance is calculated."
+                "note": "Nearest copper edge distances on this layer within search_nm, separating identified other-net copper (nearest_gap_nm) from unknown-membership (nearest_unknown_gap_nm) and conflicting-net (nearest_conflicting_gap_nm) copper; geometry only, no coupled impedance is calculated."
             }
         }));
     }
