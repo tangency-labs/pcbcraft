@@ -1118,8 +1118,11 @@ In live MCP, run `app.part_pin_map` with `document`, `expected_revision`,
 delta in that part document's editor inspection. Use `action: "apply"` with the
 same edit and revision, or `action: "cancel"` without `edit`. Preview refuses to
 overwrite pending remap input or a retained review for another edit (including a
-different package); apply or cancel the pending remap first, or re-preview the
-same edit if the draft or loaded definitions change.
+different package); apply or cancel the pending remap first. Previewing an edit
+that matches the current pending input is allowed without cancelling and
+replaces any retained review in the same package (for example after editing the
+replacement pad, or if the draft or loaded definitions change); when no pending
+input is present, re-previewing the same retained review edit is also allowed.
 
 Categories are optional typed specification definitions. The bundled starter
 collections do not contain categories; an empty chooser reports that none are
