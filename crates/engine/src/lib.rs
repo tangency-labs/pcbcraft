@@ -605,6 +605,8 @@ enum ParamKind {
     ClassTarget,
     /// The authored fields of a design rule.
     DesignRuleDraft,
+    /// A unary rule lookup on one board object.
+    DesignRuleQuery,
     /// A design rule UUID from inspection.
     DesignRuleId,
     IntentVersion,
@@ -1062,6 +1064,7 @@ impl ParamKind {
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::DesignRuleDraft => design_rules::draft_schema(),
+            Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
@@ -1834,6 +1837,7 @@ impl ParamKind {
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
             Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
+            Self::DesignRuleQuery => design_rules::parse_query(value).map(|_| ()).map_err(|_| "must identify a board, optional net, kind and mode"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
                 .ok()
                 .filter(|id| !id.is_nil())
@@ -6091,8 +6095,13 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
-        summary: "List the project's design rules. Returns the revision without changing history.",
-        params: &[],
+        summary: "List or resolve project design rules. Returns the revision and either all rules or the winning rule and level without changing history.",
+        params: &[Param {
+            name: "resolve",
+            kind: ParamKind::DesignRuleQuery,
+            required: false,
+            summary: "Board UUID, optional persistent net UUID, kind and live/full mode",
+        }],
     },
     Command {
         id: SET_PLACEMENT_ORIGIN,
@@ -9576,7 +9585,7 @@ impl Session {
         }
         if id == design_rules::INSPECT {
             self.validate_project_command(id, params)?;
-            return self.design_rule_query();
+            return self.design_rule_query(params);
         }
         if id == board::census::CENSUS {
             self.validate_project_command(id, params)?;
@@ -10923,7 +10932,7 @@ impl Session {
                 self.open_project()?;
             }
             design_rules::INSPECT => {
-                self.design_rule_query()?;
+                self.design_rule_query(params)?;
             }
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
