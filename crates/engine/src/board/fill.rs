@@ -819,13 +819,8 @@ pub(in crate::board) fn compute_cancellable(
     for priority in zones.chunk_by(|a, b| a.options.priority == b.options.priority) {
         for group in batch::zone_groups(priority) {
             // A group sees the hatched outlines of the groups before it, like their fills.
-            let sources = ZoneSources {
-                objects: &objects,
-                footprint_keepouts: &footprint_keepouts,
-                pairs: &pairs,
-                zone_rules: &zone_rules,
-                solids: &solids,
-            };
+            let sources =
+                ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, pairs: &pairs, zone_rules: &zone_rules, solids: &solids };
             let results = batch::ordered(group, |&zone| {
                 check_cancel(canceled)?;
                 if view.project().zone_net_state(zone.net) != "active" {
