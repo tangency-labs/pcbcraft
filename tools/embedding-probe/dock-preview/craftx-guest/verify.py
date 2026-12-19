@@ -45,7 +45,8 @@ def setup_views():
     _, parts = bridge.read_exchange(exchange)
     bounds = json.loads(parts[bridge.BOARD])["bounds_mm"]
     target = [(lo + hi) / 2 for lo, hi in zip(bounds["min"], bounds["max"], strict=True)]
-    control.host("ui.camera", {"target": target})
+    # Keep the tops of the headers visible without hiding their references behind the pins.
+    control.host("ui.camera", {"target": target, "yaw": -0.12, "pitch": 1.47, "distance": 65.0})
     control.command("tab.view.activate", {"id": electronics})
     control.wait(snapshot.is_file, "initial guest snapshot")
     if open_copy := os.environ.get("PCBCRAFT_PREVIEW_OPEN_COPY"):
@@ -58,6 +59,18 @@ def setup_views():
 
 def measured_board():
     return {body["name"]: body for body in control.command("document.inspect", {"measure": True})["bodies"]}
+
+
+def checked_substrate(bodies):
+    """Check the displayed layer order on the temporary mesh and the exact linked board."""
+    ink = bodies[assembly.SILK_BODY]
+    copper = bodies[assembly.COPPER_BODY]
+    stock, = [bodies[name] for name in (assembly.STOCK_BODY, "Board substrate")
+              if name in bodies and bodies[name]["visible"]]
+    assert ink["visible"] and copper["visible"]
+    for surface in (stock, copper):
+        assert ink["bbox"]["min"][2] > surface["bbox"]["max"][2], (ink["bbox"], surface["bbox"])
+    return stock
 
 
 def check_dimension_ribbon(relay):
@@ -150,6 +163,7 @@ def check_silk(relay, footprint):
     def ink():
         measured = measured_board()
         assert not any(assembly.display_ink(name) for name in measured)
+        checked_substrate(measured)
         return measured[assembly.SILK_BODY]
 
     original = ink()
@@ -248,7 +262,7 @@ def check(relay):
         return revision
 
     outline_samples = verify_outline.check_fast_outline(
-        control, pump_outline, proof=proof, leave_resized=True,
+        control, pump_outline, inspect_board=lambda: checked_substrate(measured_board()), proof=proof, leave_resized=True,
         use_dimensions=dimensions,
     )
 
@@ -278,7 +292,7 @@ def check(relay):
     for name, body in final.items():
         if name.startswith("J1 illustrative pin"):
             assert math.isclose(body["center_of_mass"][0], original[name]["center_of_mass"][0] + 1, abs_tol=1e-6)
-    assert final[assembly.SILK_BODY]["visible"]
+    checked_substrate(final)
     assert not any(assembly.display_ink(name) for name in final)
     assert not math.isclose(final["Board substrate"]["center_of_mass"][0],
                             original["Board substrate"]["center_of_mass"][0], abs_tol=1e-6)
@@ -291,6 +305,10 @@ def check(relay):
               "visible_silkscreen_references": len(footprint_ink), "dimension_ribbon_samples": dimension_samples}
     (proof / "native-refresh.json").write_text(json.dumps(report, indent=2) + "\n")
     control.host("ui.screenshot", {"path": str(proof / "fast-placement-preview.png")})
+    model, = [view["id"] for view in control.command("tab.view.list")["views"] if view["kind"] == "model"]
+    control.command("tab.view.activate", {"id": model})
+    control.host("ui.camera", {"yaw": 0.0, "pitch": math.pi / 2})
+    control.host("ui.screenshot", {"path": str(proof / "silkscreen-top.png")})
     print("CraftX restored the exact resized, drilled substrate without moving J1 a second time.", flush=True)
     print(f"The native preview used one visible mesh for {len(footprint_ink)} front silkscreen references.", flush=True)
 
