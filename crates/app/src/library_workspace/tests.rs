@@ -1525,10 +1525,7 @@ fn add_connection_selects_saved_source_in_initiating_library_pane_only() {
     })));
     flow.begin_save_for_test();
     h.state_mut().dialog = Dialog::AddConnection(Box::new(flow));
-    h.state_mut().finish_connection_save(
-        &ctx,
-        SaveOutcome::Ready { source_id: "git-pane-2".into(), source, locator, generation },
-    );
+    h.state_mut().finish_connection_save(&ctx, SaveOutcome::Ready { source_id: "git-pane-2".into(), source, locator, generation });
     assert!(h.state().library_sources.registered.iter().any(|r| r.source == "git-pane-2"));
     assert_eq!(
         h.state().views.view(other_view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.as_deref()),
