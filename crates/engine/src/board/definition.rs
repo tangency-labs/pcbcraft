@@ -804,6 +804,18 @@ pub struct ResolvedAssemblyLabel {
     pub size: super::reference::Size,
 }
 
+/// Where a footprint's body comes from, in order of preference: the first one with geometry
+/// bounds the body, centres the default assembly label and outlines the part on assembly drawings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodySource {
+    /// Fabrication graphics and artwork, including shapes on either fabrication layer.
+    Fabrication,
+    /// Courtyard graphics and artwork, for a footprint without fabrication geometry.
+    Courtyard,
+    /// The bounding box of the pads, holes and non-plated slots, for a footprint with neither.
+    Bounds,
+}
+
 impl AssemblyLabel {
     /// The default size matches the default silkscreen reference.
     pub const DEFAULT_SIZE: super::reference::Size = super::reference::Size { height_nm: 1_000_000, stroke_width_nm: 150_000 };
@@ -1296,14 +1308,25 @@ impl FootprintDefinition {
         super::valid_reference_offset(offset).then_some(offset)
     }
 
-    /// The centre of the footprint body: the bounding box of its fabrication graphics and artwork,
-    /// including shapes on either fabrication layer, or of its pads, holes and non-plated slots
-    /// when it has none, or the origin of an empty draft. Pads are bounded
-    /// by the copper contour they have on the mounting face (a mounting-face override when they
-    /// have one, the base land otherwise, nothing when that copper is omitted), so rounded ends
-    /// and corners of rotated pads are taken into account.
-    /// The result is clamped to the definition offset limit so defaults stay valid explicit values.
+    /// The centre of the footprint body: the middle of the [`body`](Self::body) bounds, or the
+    /// origin of an empty draft. The result is clamped to the definition offset limit so defaults
+    /// stay valid explicit values.
     pub fn body_centre(&self) -> Point {
+        let Some((_, [min, max])) = self.body() else { return Point { x_nm: 0, y_nm: 0 } };
+        Point {
+            x_nm: (min.x_nm + (max.x_nm - min.x_nm) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
+            y_nm: (min.y_nm + (max.y_nm - min.y_nm) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
+        }
+    }
+
+    /// The footprint body as the first [`BodySource`] that has geometry, with the local bounding
+    /// box of that geometry as its least and greatest corners: the fabrication graphics and
+    /// artwork, including shapes on either fabrication layer; else the courtyard graphics and
+    /// artwork; else the pads, holes and non-plated slots. An empty draft has no body. Pads are
+    /// bounded by the copper contour they have on the mounting face (a mounting-face override when
+    /// they have one, the base land otherwise, nothing when that copper is omitted), so rounded
+    /// ends and corners of rotated pads are taken into account.
+    pub fn body(&self) -> Option<(BodySource, [Point; 2])> {
         let corners = |center: Point, width: i64, height: i64, rotation: u16| {
             let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
             [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(rx, ry)| {
@@ -1335,7 +1358,20 @@ impl FootprintDefinition {
                     .flat_map(|shape| shape.paths().into_iter().flatten()),
             )
             .collect();
-        let body = if body.is_empty() {
+        let courtyard = || -> Vec<Point> {
+            self.graphics
+                .iter()
+                .filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard)
+                .flat_map(|graphic| corners(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation))
+                .chain(
+                    self.artwork
+                        .iter()
+                        .filter(|artwork| artwork.purpose == GraphicPurpose::Courtyard)
+                        .flat_map(|artwork| artwork.graphic.paths().into_iter().flatten()),
+                )
+                .collect()
+        };
+        let bounds = || -> Vec<Point> {
             self.pads
                 .iter()
                 .filter_map(|pad| pad.mounting_land()?.place(pad.center, &|point| point))
@@ -1351,19 +1387,16 @@ impl FootprintDefinition {
                     })
                 }))
                 .collect()
+        };
+        let (source, body) = if !body.is_empty() {
+            (BodySource::Fabrication, body)
         } else {
-            body
+            let courtyard = courtyard();
+            if courtyard.is_empty() { (BodySource::Bounds, bounds()) } else { (BodySource::Courtyard, courtyard) }
         };
-        let (Some(left), Some(right)) = (body.iter().map(|p| p.x_nm).min(), body.iter().map(|p| p.x_nm).max()) else {
-            return Point { x_nm: 0, y_nm: 0 };
-        };
-        let (Some(top), Some(bottom)) = (body.iter().map(|p| p.y_nm).min(), body.iter().map(|p| p.y_nm).max()) else {
-            return Point { x_nm: 0, y_nm: 0 };
-        };
-        Point {
-            x_nm: (left + (right - left) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
-            y_nm: (top + (bottom - top) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
-        }
+        let (left, right) = (body.iter().map(|p| p.x_nm).min()?, body.iter().map(|p| p.x_nm).max()?);
+        let (top, bottom) = (body.iter().map(|p| p.y_nm).min()?, body.iter().map(|p| p.y_nm).max()?);
+        Some((source, [Point { x_nm: left, y_nm: top }, Point { x_nm: right, y_nm: bottom }]))
     }
 
     /// Apply the defaults to the stored assembly label settings.

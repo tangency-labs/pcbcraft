@@ -331,7 +331,9 @@ every setting is the default, and an empty record is refused.
 
 The body centre is the centre of the bounding box of the definition's fabrication
 graphics and artwork, including shapes on the fabrication technical layers. Without
-fabrication geometry it is the centre of the pads, holes and non-plated slots, and otherwise the footprint origin, clamped within ±100 mm. A pad
+fabrication geometry it is the centre of the courtyard graphics and artwork. Without
+either it is the centre of the pads, holes and non-plated slots, and otherwise the
+footprint origin, clamped within ±100 mm. A pad
 counts with its copper outline, including the rounded ends of an oval and the
 rounded corners of a rounded rectangle at any rotation. The Footprint Editor
 canvas previews `REF` with the resolved settings on the fabrication layer. This

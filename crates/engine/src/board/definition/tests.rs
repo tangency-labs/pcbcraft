@@ -1950,3 +1950,51 @@ fn footprint_fill_refusals_name_the_actual_reason() {
         }
     }
 }
+
+/// The body comes from the first source with geometry: the fabrication outline, else the
+/// courtyard graphics or artwork, else the pads, holes and slots. The default assembly label
+/// follows it, and an empty draft has no body and keeps its label at the origin.
+#[test]
+fn body_source_order_is_fabrication_then_courtyard_then_bounds() {
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let rect = |purpose, center| GraphicRect {
+        purpose,
+        center,
+        width_nm: 2_000_000,
+        height_nm: 1_000_000,
+        rotation: 0,
+        height_min_nm: None,
+        height_max_nm: None,
+    };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.graphics =
+        vec![rect(GraphicPurpose::Courtyard, point(-3_000_000, 2_000_000)), rect(GraphicPurpose::Fabrication, point(1_000_000, -1_000_000))];
+    definition.artwork.clear();
+    assert_eq!(definition.body(), Some((BodySource::Fabrication, [point(0, -1_500_000), point(2_000_000, -500_000)])));
+    assert_eq!(definition.body_centre(), point(1_000_000, -1_000_000), "the fabrication outline beats the courtyard");
+
+    definition.graphics.retain(|graphic| graphic.purpose == GraphicPurpose::Courtyard);
+    assert_eq!(definition.body(), Some((BodySource::Courtyard, [point(-4_000_000, 1_500_000), point(-2_000_000, 2_500_000)])));
+    assert_eq!(definition.body_centre(), point(-3_000_000, 2_000_000), "the courtyard beats the pads");
+    assert_eq!(definition.assembly_label().position, point(-3_000_000, 2_000_000), "an unset label sits on the courtyard");
+
+    definition.graphics.clear();
+    let shape =
+        Graphic { geometry: Geometry::Rectangle { min: point(4_000_000, 0), max: point(6_000_000, 4_000_000) }, stroke_nm: 50_000, fill: Fill::None };
+    definition.artwork.push(Artwork::new(GraphicPurpose::Courtyard, shape));
+    assert_eq!(definition.body(), Some((BodySource::Courtyard, [point(4_000_000, 0), point(6_000_000, 4_000_000)])));
+    assert_eq!(definition.body_centre(), point(5_000_000, 2_000_000), "courtyard artwork counts too");
+
+    definition.artwork.clear();
+    let Some((BodySource::Bounds, [min, max])) = definition.body() else { panic!("the pads bound the body: {:?}", definition.body()) };
+    // Two 0.6 mm square lands 1.05 mm apart.
+    for (got, want) in [min.x_nm, min.y_nm, max.x_nm, max.y_nm].into_iter().zip([-825_000, -300_000, 825_000, 300_000]) {
+        assert!((got - want).abs() <= 2, "{min:?} {max:?}");
+    }
+    assert!(definition.body_centre().x_nm.abs() <= 2 && definition.body_centre().y_nm.abs() <= 2);
+
+    definition.pads.clear();
+    assert_eq!(definition.body(), None, "an empty draft has no body");
+    assert_eq!(definition.body_centre(), point(0, 0));
+    assert_eq!(definition.assembly_label().position, point(0, 0));
+}

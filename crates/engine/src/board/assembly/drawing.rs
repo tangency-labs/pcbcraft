@@ -1,6 +1,7 @@
 //! Assembly drawings: one vector PDF page per board side with placed parts, top first, drawn from
 //! one board snapshot with the schematic PDF writer. A page carries the closed Board Outline, that
-//! side's footprint fabrication outlines, each part's reference designator at its footprint's
+//! side's footprint fabrication outlines (a part without one shows its courtyard, or else the
+//! bounding box of its pads and holes), each part's reference designator at its footprint's
 //! assembly label position as searchable text, and the paths of one chosen User layer. The bottom
 //! page is the view from below, mirrored left to right, and its title says so. Ink, line weights
 //! and paper are fixed, so the editor theme, selection and view never change the document.
@@ -31,7 +32,7 @@ pub const EXPORT_ASSEMBLY_DRAWING: &str = "pcb.export_assembly_drawing";
 pub(crate) const COMMAND: Command = Command {
     id: EXPORT_ASSEMBLY_DRAWING,
     title: "Generate Assembly Drawing",
-    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline, without placed parts, or when placed parts have duplicate references. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
+    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines (for a part without one, its courtyard, or else the bounding box of its pads and holes, around which an unset assembly label is centred), each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline, without placed parts, or when placed parts have duplicate references. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param {
@@ -69,7 +70,8 @@ pub struct AssemblyDrawing {
 /// One placement as the drawing prints it, in board coordinates.
 struct Part {
     side: Side,
-    /// Fabrication outlines and whether each is closed.
+    /// Body outlines and whether each is closed: the fabrication outlines, then the courtyard or
+    /// the bounding box when the footprint's body comes from one.
     outlines: Vec<(Vec<Point>, bool)>,
     label: Option<Label>,
 }
@@ -104,26 +106,45 @@ impl Label {
 }
 
 impl Part {
-    /// Resolve the side, the fabrication outlines (definition graphics and layer artwork on the
-    /// part's own Fabrication layer, `fabrication` by side) and, for a part with a reference, the
-    /// reference at the pinned definition's assembly label position and rotation. A legacy
-    /// placement without a pinned definition prints it at its origin along the part's rotation, at
-    /// the default size, as a pinned label at rotation 0 would.
+    /// Resolve the side, the body outlines and, for a part with a reference, the reference at the
+    /// pinned definition's assembly label position and rotation.
+    ///
+    /// The fabrication outlines (definition graphics and layer artwork on the part's own
+    /// Fabrication layer, `fabrication` by side) always print. When the definition's body comes
+    /// from its courtyard instead, the courtyard graphics print too; when it comes from its pads
+    /// and holes, their local bounding box prints as one closed rectangle that turns and mirrors
+    /// with the part. An unset assembly label is centred on that same body.
+    ///
+    /// A legacy placement without a pinned definition has no body outline and prints its
+    /// reference at its origin along the part's rotation, at the default size, as a pinned label
+    /// at rotation 0 would.
     fn new(view: BoardView<'_>, footprint: &FootprintView<'_>, fabrication: [Option<Uuid>; 2]) -> Self {
-        use super::super::definition::{AssemblyLabel, GraphicPurpose, ResolvedAssemblyLabel};
+        use super::super::definition::{AssemblyLabel, BodySource, GraphicPurpose, ResolvedAssemblyLabel};
         let side = if footprint.bottom { Side::Back } else { Side::Front };
         let layer = fabrication[usize::from(footprint.bottom)];
-        let outlines = footprint
-            .graphics
-            .iter()
-            .filter(|graphic| graphic.purpose == GraphicPurpose::Fabrication && !graphic.reference)
-            .map(|graphic| (graphic.points.clone(), graphic.closed))
+        let definition = view.footprint_definition(&footprint.id);
+        let place = |local| placed_point(footprint.position, footprint.rotation, footprint.bottom, local);
+        let drawn = |purpose: GraphicPurpose| {
+            footprint
+                .graphics
+                .iter()
+                .filter(move |graphic| graphic.purpose == purpose && !graphic.reference)
+                .map(|graphic| (graphic.points.clone(), graphic.closed))
+        };
+        let mut outlines: Vec<_> = drawn(GraphicPurpose::Fabrication)
             .chain(footprint.user_graphics.iter().filter(|path| layer == Some(path.layer)).map(|path| (path.points.clone(), path.closed)))
             .collect();
+        match definition.and_then(|definition| definition.body()) {
+            Some((BodySource::Courtyard, _)) => outlines.extend(drawn(GraphicPurpose::Courtyard)),
+            Some((BodySource::Bounds, [min, max])) => {
+                let corners = [(min.x_nm, min.y_nm), (max.x_nm, min.y_nm), (max.x_nm, max.y_nm), (min.x_nm, max.y_nm)];
+                outlines.push((corners.map(|(x_nm, y_nm)| place(Point { x_nm, y_nm })).to_vec(), true));
+            }
+            Some((BodySource::Fabrication, _)) | None => {}
+        }
         let legacy = ResolvedAssemblyLabel { position: Point { x_nm: 0, y_nm: 0 }, rotation: 0, size: AssemblyLabel::DEFAULT_SIZE };
         let label = (!footprint.reference.is_empty()).then(|| {
-            let label = view.footprint_definition(&footprint.id).map_or(legacy, |definition| definition.assembly_label());
-            let place = |local| placed_point(footprint.position, footprint.rotation, footprint.bottom, local);
+            let label = definition.map_or(legacy, |definition| definition.assembly_label());
             // Counterclockwise on screen; board Y grows downward.
             let rotation = if view.silkscreen().text_readability.flips_footprint_text(footprint.rotation, footprint.bottom, label.rotation) {
                 (label.rotation + 180) % 360
@@ -213,6 +234,14 @@ fn check_labels(project: &crate::Project) -> Result<(), CommandError> {
 }
 
 impl BoardView<'_> {
+    /// Every placement as the assembly drawing prints it, in placement order.
+    fn assembly_parts(self) -> Vec<Part> {
+        let layers = self.layers();
+        let fabrication = [Side::Front, Side::Back]
+            .map(|side| layers.iter().find(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(side)).map(|layer| layer.id));
+        self.footprints().map(|footprint| Part::new(self, &footprint, fabrication)).collect()
+    }
+
     /// Draw this board's assembly drawing as one PDF, as [`EXPORT_ASSEMBLY_DRAWING`] describes.
     /// `notes_layer` must be a User layer of this board; its drawings print on every page.
     /// Refuses a board without a closed Board Outline, without placed parts, or with
@@ -229,10 +258,7 @@ impl BoardView<'_> {
         if outline.is_empty() {
             return Err(CommandError::Unavailable("Draw a closed Board Outline before generating an assembly drawing.".into()));
         }
-        let layers = self.layers();
-        let fabrication = [Side::Front, Side::Back]
-            .map(|side| layers.iter().find(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(side)).map(|layer| layer.id));
-        let parts: Vec<_> = self.footprints().map(|footprint| Part::new(self, &footprint, fabrication)).collect();
+        let parts = self.assembly_parts();
         if parts.is_empty() {
             return Err(CommandError::Unavailable("Place a part on the board before generating an assembly drawing.".into()));
         }
