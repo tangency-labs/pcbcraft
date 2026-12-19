@@ -213,6 +213,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
         Dialog::Footprint(_) => ("footprint_assignment", Some("Assign Footprint"), fixed("footprint_assignment:close")),
         Dialog::BoardUpdate(_) => ("board_update", None, fixed("board_update:close")),
+        Dialog::BoardRenumber(edit) => ("board_renumber", Some("Renumber by Position"), owned(edit.dismiss_target())),
         Dialog::Annotate(_) => ("annotate", Some("Annotate Schematic"), fixed("annotation_review:close")),
         Dialog::BoardColor(edit) => ("board_color", None, owned(edit.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
@@ -422,6 +423,7 @@ mod tests {
             | Dialog::MatchingGroups(_)
             | Dialog::Annotate(_)
             | Dialog::BoardUpdate(_)
+            | Dialog::BoardRenumber(_)
             | Dialog::BoardSetup(_) => Checked::Harness,
             Dialog::DeleteLibrary(_)
             | Dialog::NativePart(_)

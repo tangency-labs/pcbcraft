@@ -93,6 +93,12 @@ report without changing copper, revision or undo. A stale revision returns `stal
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
+`pcb.escape_pads` takes `board`, `expected_revision` and an ordered list of
+`pads`. It returns `escape.escaped` with `exit_layer`, `endpoint` and track
+geometry, and `escape.refused` with reasons, even with inspection disabled.
+[Preview and apply signal escapes](../pcb/fanout.md#escape-picked-signal-pads)
+without targeting a plane.
+
 `pcb.fanout_pads` takes `board`, `expected_revision`, and either `pads` (pad
 addresses) or `footprint` with optional `nets`. It adds a stub and a through via
 from each pad to its net's inner-layer zone in one undo step. `execute` returns

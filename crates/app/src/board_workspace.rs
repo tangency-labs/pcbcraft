@@ -460,12 +460,25 @@ impl PcbApp {
             },
             self.output_setup_tool(),
         ];
-        match workspace::ribbon_group(ui, "Board", &tools) {
+        let menu = [RibbonTool {
+            icon: ToolIcon::Annotate,
+            label: "Renumber by position…",
+            description: "Preview and apply schematic reference renumbering in board order",
+            shortcut: "",
+            enabled: enabled
+                && self.views.active.input(&self.session).is_some()
+                && !self.views.active.board.editing_footprint()
+                && crate::board_renumber::source_available(&self.views.active),
+            active: matches!(self.dialog, Dialog::BoardRenumber(_)),
+            menu_check: None,
+        }];
+        match workspace::ribbon_group_with_menu(ui, "Board", &tools, &menu) {
             Some(0) => self.message = self.begin_board_update(self.views.active.id()).err(),
             Some(1) => self.begin_board_setup(self.views.active.id()),
             Some(2) => self.refill_zones(ui.ctx()),
             Some(3) => self.unfill_zones(ui.ctx()),
             Some(4) => self.begin_output_setup(),
+            Some(5) => self.message = self.begin_board_renumber(self.views.active.id()).err(),
             _ => {}
         }
     }
