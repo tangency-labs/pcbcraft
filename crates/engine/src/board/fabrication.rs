@@ -1462,7 +1462,9 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// The plated and non-plated holes exactly as the drill files list them.
+    /// The plated and non-plated holes exactly as the drill files list them. Refused, as the drill
+    /// export refuses them, when a drill or slot width rounds to zero at the 0.001 mm output
+    /// resolution or a slot's endpoints coincide on the board grid.
     pub(super) fn drill_census(self) -> Result<[DrillHits; 2], String> {
         Ok([self.plated_drill_hits()?, self.non_plated_drill_hits()?])
     }
