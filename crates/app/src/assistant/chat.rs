@@ -516,11 +516,7 @@ impl Chat {
     pub(super) fn hold(&mut self, request: Request, command: String, scope: String, detail: String) {
         let id = self.next_id();
         let since = Instant::now();
-        let title = if scope == PART_GROUP_REBIND_APPROVAL {
-            format!("Allow `{command}` (rebind members)?")
-        } else {
-            format!("Allow `{command}`?")
-        };
+        let title = if scope == PART_GROUP_REBIND_APPROVAL { format!("Allow `{command}` (rebind members)?") } else { format!("Allow `{command}`?") };
         self.approvals.push(Approval { id, title, detail, source: Source::Tool { request, command, scope }, since });
     }
 

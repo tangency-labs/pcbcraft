@@ -10,7 +10,7 @@ mod host;
 mod settings;
 mod transcript;
 
-pub(crate) use chat::{Answer, Approval, PART_GROUP_REBIND_APPROVAL, Source, Verdict, approval_scope, gate};
+pub(crate) use chat::{Answer, Approval, Source, Verdict, approval_scope, gate};
 pub(super) use settings::{Form as AgentForm, Request as SettingsRequest};
 
 use std::{
@@ -1705,6 +1705,7 @@ mod chat_tests {
     /// on rebind remembers the distinct rebind scope without auto-allowing plain removal.
     #[test]
     fn remembered_part_group_removal_still_asks_before_rebinding() -> Result<(), Box<dyn std::error::Error>> {
+        use chat::PART_GROUP_REBIND_APPROVAL;
         use pcbcraft_engine::part_groups::{CREATE, INSPECT, INSPECT_GROUPS, REMOVE, SET_GROUPS};
 
         let (mut harness, _script, endpoint) = harness_with_agent()?;
@@ -1713,7 +1714,7 @@ mod chat_tests {
         let create_group = |harness: &mut Harness<'_, PcbApp>, name: &str| -> Result<String, Box<dyn std::error::Error>> {
             let rev = harness.state().session.revision();
             harness.state_mut().session.apply(CREATE, &json!({"name": name, "expected_revision": rev}))?;
-            let report = harness.state().session.execute(INSPECT, &json!({}))?;
+            let report = harness.state_mut().session.execute(INSPECT, &json!({}))?;
             let id = report["part_groups"]["groups"]
                 .as_array()
                 .and_then(|groups| groups.iter().rev().find(|g| g["name"] == name))
@@ -1732,10 +1733,10 @@ mod chat_tests {
 
         let part = harness.state().session.project().ok_or("project")?.part_instance_addresses().next().ok_or("part instance")?;
         let rev = harness.state().session.revision();
-        harness.state_mut().session.apply(
-            SET_GROUPS,
-            &json!({"part_instance": part, "groups": [source_a, source_b, source_c], "expected_revision": rev}),
-        )?;
+        harness
+            .state_mut()
+            .session
+            .apply(SET_GROUPS, &json!({"part_instance": part, "groups": [source_a, source_b, source_c], "expected_revision": rev}))?;
         harness.run_steps(2);
 
         harness.state_mut().assistant.settings.agents.ai_permissions = craft_agents::agents::Mode::Ask;
@@ -1748,13 +1749,8 @@ mod chat_tests {
 
         // A read-only dry_run preview (even with `rebind`) stays covered by plain removal and does not edit.
         let rev = harness.state().session.revision();
-        let preview = call(
-            &mut harness,
-            &endpoint,
-            REMOVE,
-            json!({"group": source_a, "rebind": dest, "dry_run": true, "expected_revision": rev}),
-            None,
-        )?;
+        let preview_params = json!({"group": source_a, "rebind": dest, "dry_run": true, "expected_revision": rev});
+        let preview = call(&mut harness, &endpoint, REMOVE, preview_params, None)?;
         assert_eq!(preview["revision"], rev);
         assert_eq!(harness.state().session.revision(), rev);
 
@@ -1762,6 +1758,7 @@ mod chat_tests {
         let before = harness.state().session.inspect();
         let denied = thread::scope(|scope| {
             let request = json!({"command": REMOVE, "params": {"group": source_a, "rebind": dest, "expected_revision": rev}, "inspect": false});
+            let endpoint = &endpoint;
             let worker = scope.spawn(move || {
                 let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(30);
                 remote.call("engine.execute", request)
@@ -1794,8 +1791,8 @@ mod chat_tests {
 
         // Because Allow was one-time, the next rebind still prompts; "Always allow" remembers only the rebind scope.
         let rev = harness.state().session.revision();
-        let rebound_b =
-            call(&mut harness, &endpoint, REMOVE, json!({"group": source_b, "rebind": dest, "expected_revision": rev}), Some("Always allow"))?;
+        let rebind_b = json!({"group": source_b, "rebind": dest, "expected_revision": rev});
+        let rebound_b = call(&mut harness, &endpoint, REMOVE, rebind_b, Some("Always allow"))?;
         assert_eq!(rebound_b["revision"], rev + 1);
         assert!(harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
 
@@ -1805,7 +1802,7 @@ mod chat_tests {
         assert_eq!(rebound_c["revision"], rev + 1);
 
         // All three source groups were removed and every membership moved to `dest`.
-        let groups_report = harness.state().session.execute(INSPECT_GROUPS, &json!({"part_instance": part}))?;
+        let groups_report = harness.state_mut().session.execute(INSPECT_GROUPS, &json!({"part_instance": part}))?;
         assert_eq!(groups_report["part_instance_memberships"], json!([{"part_instance": part, "groups": [dest]}]));
 
         // Saved settings round-trip both remembered scopes.
