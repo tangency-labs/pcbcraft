@@ -74,7 +74,8 @@ disposable placement without changing authored geometry.
 `pcb.place_assigned_footprints` exposes the same atomic placement to live/headless
 MCP. Pass explicit `components` (unique canonical IDs in placement order), `board`,
 `x_nm`, `y_nm`, optional quarter-turn `rotation` and `expected_revision`. The engine
-resolves pinned geometry, spaces conservative cells by 2 mm and validates every
+resolves pinned geometry, sizes each grid column and row by its own largest footprint
+with a 2 mm gap and validates every
 assignment and final origin before committing. Already placed, excluded, pending,
 unknown or duplicate components refuse the whole group. The engine's disposable
 `Session::preview_footprint_placement` uses that same candidate builder without

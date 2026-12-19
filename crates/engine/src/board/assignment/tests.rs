@@ -442,3 +442,39 @@ fn named_pin_defaults_use_revision_qualified_library_mappings() {
         assert!(project.footprint_assignments().is_empty());
     }
 }
+
+/// Identical symmetric footprints keep the uniform grid pitch (twice the extent plus the gap),
+/// while one large footprint widens only its own column and row instead of every cell.
+#[test]
+fn group_grid_sizes_each_column_and_row_by_its_own_footprints() {
+    let square = |half: i64| Bounds { min_x: -half, max_x: half, min_y: -half, max_y: half };
+    let uniform = grid_offsets(&[square(1_000_000); 5]);
+    assert_eq!(uniform, vec![(0, 0), (4_000_000, 0), (8_000_000, 0), (0, 4_000_000), (4_000_000, 4_000_000)]);
+    // Nine parts in three columns; the first is 100 mm wide and 20 mm tall, off-center to the right.
+    let mut bounds = vec![square(500_000); 9];
+    bounds[0] = Bounds { min_x: -10_000_000, max_x: 90_000_000, min_y: -10_000_000, max_y: 10_000_000 };
+    let offsets = grid_offsets(&bounds);
+    assert_eq!(offsets[1], (90_000_000 + GROUP_GAP_NM + 500_000, 0));
+    assert_eq!(offsets[2].0 - offsets[1].0, 500_000 + GROUP_GAP_NM + 500_000);
+    assert_eq!(offsets[3], (0, 10_000_000 + GROUP_GAP_NM + 500_000));
+    assert_eq!(offsets[6].1 - offsets[3].1, 500_000 + GROUP_GAP_NM + 500_000);
+    // A uniform cell sized by the largest extent would put the third column 2 * 182 mm out.
+    assert!(offsets[2].0 < 100_000_000);
+}
+
+/// A group that runs past the coordinate range names its size, its anchor and the side it crossed.
+#[test]
+fn group_placement_out_of_range_names_size_and_direction() {
+    let (session, components) = group_fixture();
+    for (x, y, rotation, side) in [
+        (crate::MAX_CENTER_NM, 0, 0, "+X (right)"),
+        // A counterclockwise quarter turn sends the second column up (-Y), a half turn left.
+        (0, -crate::MAX_CENTER_NM, 90, "-Y (up)"),
+        (-crate::MAX_CENTER_NM, 0, 180, "-X (left)"),
+        (0, crate::MAX_CENTER_NM, 270, "+Y (down)"),
+    ] {
+        let params = json!({"components":components[1..],"x_nm":x,"y_nm":y,"rotation":rotation,"expected_revision":session.revision()});
+        let error = session.preview_footprint_placement(&params).unwrap_err().to_string();
+        assert!(error.contains("2 footprints from anchor") && error.contains(" mm span ") && error.contains(side), "{rotation}: {error}");
+    }
+}

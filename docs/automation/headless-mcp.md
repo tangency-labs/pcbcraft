@@ -985,7 +985,11 @@ Other commands that take `items` still require `symbols` and `wires`.
 `pcb.place_assigned_footprints` places a specified list of assigned, accepted
 `components` at `x_nm`/`y_nm`, with optional quarter-turn `rotation`, explicit
 `board` and the current `expected_revision`. Packages use pinned definitions and
-mappings; initial spacing follows their resolved geometry. Existing placements
+mappings; initial spacing follows their resolved geometry: the first footprint's
+origin sits on the anchor, the group fills a near-square grid in `components`
+order, and each column and row is as wide as its own largest footprint plus 2 mm,
+so one large part does not widen every cell. A group that would run past the
+board coordinate range is refused with its size and the side it crossed. Existing placements
 stay fixed, and the entire group is one undo step. Duplicate/unknown, already
 placed, excluded or pending assignments refuse the whole command, as does a group
 whose new pads would join two nets through existing copper or each other (the

@@ -488,6 +488,103 @@ pub(crate) fn refuse_placement_short(candidate: &Project, placed: &std::collecti
 #[cfg(test)]
 mod tests;
 
+/// The free space between neighbouring footprints' bounds in a group placement.
+const GROUP_GAP_NM: i64 = 2_000_000;
+
+/// A footprint's local extent around its origin, which it always contains.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Bounds {
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+}
+
+impl Bounds {
+    /// Grow the bounds to contain `point`.
+    fn include(self, point: Point) -> Self {
+        Self {
+            min_x: self.min_x.min(point.x_nm),
+            max_x: self.max_x.max(point.x_nm),
+            min_y: self.min_y.min(point.y_nm),
+            max_y: self.max_y.max(point.y_nm),
+        }
+    }
+}
+
+/// Origin offsets from the anchor, before group rotation, for footprints with local `bounds`
+/// placed in order into a near-square grid (`ceil(sqrt(n))` columns). Each column is as wide
+/// and each row as tall as its own largest footprint, with [`GROUP_GAP_NM`] between bounds, so
+/// one large part widens only its own column and row. The first footprint sits on the anchor.
+/// Identical symmetric footprints get the same pitch as a uniform grid.
+fn grid_offsets(bounds: &[Bounds]) -> Vec<(i64, i64)> {
+    let mut columns = 1usize;
+    while columns * columns < bounds.len() {
+        columns += 1;
+    }
+    let rows = bounds.len().div_ceil(columns);
+    // Per column: extent left of and right of the origin; per row: above and below it.
+    let (mut left, mut right) = (vec![0i64; columns], vec![0i64; columns]);
+    let (mut above, mut below) = (vec![0i64; rows], vec![0i64; rows]);
+    for (index, b) in bounds.iter().enumerate() {
+        let (column, row) = (index % columns, index / columns);
+        left[column] = left[column].max(b.min_x.saturating_neg());
+        right[column] = right[column].max(b.max_x);
+        above[row] = above[row].max(b.min_y.saturating_neg());
+        below[row] = below[row].max(b.max_y);
+    }
+    let starts = |before: &[i64], after: &[i64]| {
+        let mut at = vec![0i64; before.len()];
+        for i in 1..at.len() {
+            at[i] = at[i - 1].saturating_add(after[i - 1]).saturating_add(GROUP_GAP_NM).saturating_add(before[i]);
+        }
+        at
+    };
+    let (x, y) = (starts(&left, &right), starts(&above, &below));
+    (0..bounds.len()).map(|index| (x[index % columns], y[index / columns])).collect()
+}
+
+/// Explain a group placement whose footprint origin `origin` fell outside the board coordinate
+/// range: the group's size and anchor, and the side or sides it crossed. An origin inside the
+/// range means another placement check failed, which keeps the general message.
+fn group_overflow_message(offsets: &[(i64, i64)], rotation: u16, anchor: Point, origin: (i64, i64)) -> String {
+    let limit = crate::MAX_CENTER_NM;
+    let mm = |nm: i64| format!("{:.1}", nm as f64 / 1e6);
+    let mut sides = Vec::new();
+    if origin.0 > limit {
+        sides.push("+X (right)");
+    }
+    if origin.0 < -limit {
+        sides.push("-X (left)");
+    }
+    if origin.1 > limit {
+        sides.push("+Y (down)");
+    }
+    if origin.1 < -limit {
+        sides.push("-Y (up)");
+    }
+    if sides.is_empty() {
+        return "footprint group exceeds the board coordinate range".into();
+    }
+    let rotated: Vec<_> = offsets.iter().map(|&(x, y)| super::rotate(x, y, rotation)).collect();
+    let span = |axis: fn(&(i64, i64)) -> i64| {
+        rotated.iter().map(axis).max().unwrap_or_default().saturating_sub(rotated.iter().map(axis).min().unwrap_or_default())
+    };
+    format!(
+        "footprint group exceeds the board coordinate range: {} footprints from anchor ({}, {}) mm span {} x {} mm between footprint origins, \
+         reaching ({}, {}) mm past the {} limit of ±{} mm. Choose an anchor farther from that side, another rotation, or place fewer components at once.",
+        offsets.len(),
+        mm(anchor.x_nm),
+        mm(anchor.y_nm),
+        mm(span(|p| p.0)),
+        mm(span(|p| p.1)),
+        mm(origin.0),
+        mm(origin.1),
+        sides.join(" and "),
+        mm(limit),
+    )
+}
+
 /// Parse a bounded ordered set of canonical component addresses without using reference text.
 pub(crate) fn component_ids(value: &Value) -> Option<Vec<u64>> {
     let values = value.as_array()?;
@@ -536,9 +633,9 @@ impl Session {
                 .append(assignment.footprint(id, Point { x_nm: 0, y_nm: 0 }))
                 .map_err(|error| CommandError::InvalidParams(error.into()))?;
         }
-        // Conservative centered cells cover every resolved pad and technical graphic, including
+        // Each footprint's local bounds cover every resolved pad and technical graphic, including
         // off-center origins. This is an initial arrangement, not an electrical clearance check.
-        let mut extent = [0i64; 2];
+        let mut bounds = Vec::with_capacity(components.len());
         if let Some(board) = next.board_view(target) {
             for footprint in board.footprints().skip(start) {
                 let points = footprint
@@ -546,27 +643,26 @@ impl Session {
                     .iter()
                     .flat_map(|pad| pad.copper_lands().flat_map(|land| land.corners).chain(std::iter::once(pad.center)))
                     .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
-                for point in points {
-                    extent[0] = extent[0].max(point.x_nm.abs());
-                    extent[1] = extent[1].max(point.y_nm.abs());
-                }
+                bounds.push(points.fold(Bounds::default(), Bounds::include));
             }
         }
-        let cell = [extent[0] * 2 + 2_000_000, extent[1] * 2 + 2_000_000];
-        let mut columns = 1usize;
-        while columns * columns < components.len() {
-            columns += 1;
-        }
+        bounds.resize(components.len(), Bounds::default());
+        let offsets = grid_offsets(&bounds);
         let rotation = params["rotation"].as_u64().unwrap_or(0) as u16;
         let anchor = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        for (index, footprint) in Arc::make_mut(&mut next.board).footprints.iter_mut().skip(start).enumerate() {
-            let (x, y) = super::rotate((index % columns) as i64 * cell[0], (index / columns) as i64 * cell[1], rotation);
-            footprint.x_nm = anchor.x_nm + x;
-            footprint.y_nm = anchor.y_nm + y;
+        let mut overflow = None;
+        for (footprint, (x, y)) in Arc::make_mut(&mut next.board).footprints.iter_mut().skip(start).zip(&offsets) {
+            let (x, y) = super::rotate(*x, *y, rotation);
+            footprint.x_nm = anchor.x_nm.saturating_add(x);
+            footprint.y_nm = anchor.y_nm.saturating_add(y);
             footprint.rotation = rotation;
             if !footprint.valid() {
-                return Err(CommandError::InvalidParams("footprint group exceeds the board coordinate range".into()));
+                overflow = Some((footprint.x_nm, footprint.y_nm));
+                break;
             }
+        }
+        if let Some(origin) = overflow {
+            return Err(CommandError::InvalidParams(group_overflow_message(&offsets, rotation, anchor, origin)));
         }
         if next.numeric_id_high_water.is_some() {
             next.numeric_id_high_water = Some(next.allocation_high_water());
