@@ -540,6 +540,29 @@ fn output_setup_generates_the_assembly_drawing_with_the_chosen_notes_layer() {
     assert!(h.query_by_label("Saved assembly drawing").is_some(), "the status bar names the saved PDF");
 }
 
+/// The fabrication drawing in Output Setup is the PDF of `pcb.export_fabrication_drawing`.
+#[test]
+fn output_setup_generates_the_fabrication_drawing() {
+    use base64::Engine as _;
+    let mut h = board_harness();
+    assembly_drawing_board(&mut h, true);
+    let command = pcbcraft_engine::board::fabrication::drawing::EXPORT_FABRICATION_DRAWING;
+    let reply = h.state_mut().session.execute(command, &json!({})).unwrap();
+    let expected = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate fabrication drawing");
+    assert_eq!(h.state().message, None);
+    let (name, bytes) = h.state().fabrication_exports.captured_file.clone().expect("the PDF was handed to the save worker");
+    assert!(name.ends_with("-Fabrication_Drawing.pdf"), "{name}");
+    assert_eq!(bytes, expected);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+    assert!(h.query_by_label("Saved fabrication drawing").is_some(), "the status bar names the saved PDF");
+}
+
 /// A board the engine refuses to draw keeps Output Setup open, saves nothing and shows the
 /// engine's reason in the bottom status bar of the Manufacturing workspace.
 #[test]

@@ -295,6 +295,14 @@
   in PCB Properties or live/headless MCP, without changing the schematic or printed text.
   Selectable Apply, positional renumbering, other fields and board-driven pin or gate swapping
   remain outside this preview's scope ([#148](https://github.com/tangency-labs/pcbcraft/issues/148)).
+- With one unlocked footprint selected, enter a polar radius (for example `100mil`)
+  and angle in degrees in Properties. Apply polar moves its anchor from the saved
+  placement origin or board zero. Zero degrees points along +X; 90° points along +Y.
+  The footprint keeps its rotation and side. Cancel polar discards both inputs.
+- In PCB Properties, type a reference (`U1`) or reference and pad (`U1-6`) in
+  Go to part or pin and press Enter. `view.go_to_part_or_pin` takes `view` and `query`
+  for the same read-only navigation. Enable Pads in Selection Filters for pin inspection;
+  hidden or filtered pads aren't selected.
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
@@ -390,12 +398,13 @@
 - [Shared command](../automation/board-commands.md#test-point-marks) to mark placed pads and vias
   for assembly or bare-board testing, independently by board face, with undo/redo and native
   save/reopen.
-- [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias,
-  with limits for probe spacing, land size, parts and the board edge. MCP only.
+- [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias
+  (Manufacture › **Test Points** or `pcb.choose_test_points`),
+  with limits for probe spacing, land size, parts and the board edge.
 
 ### Remaining scope
 
-- No fixture report, check of hand-marked points, variant filtering or editor controls yet.
+- No fixture report, check of hand-marked points, variant filtering, or editor controls to mark or clear a single pad or via yet.
 
 ## Footprint locks
 

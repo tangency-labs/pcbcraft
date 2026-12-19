@@ -30,6 +30,9 @@
 - **Fabrication profile check** from **Analyze → Reports → Fab Check** in PCB Layout and through
   [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
   a board against one fabricator's limits, without using or changing the board's rules.
+- **Fabrication drawing** from **Output Setup** and through [`pcb.export_fabrication_drawing`](../manufacturing/fabrication-drawing.md):
+  one vector PDF with the outline at a stated scale, its overall size, a symbol at every hole, the
+  drill table and the stackup from Board Setup.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
   outlines, reference designators as searchable text and notes from one chosen User layer. The bottom

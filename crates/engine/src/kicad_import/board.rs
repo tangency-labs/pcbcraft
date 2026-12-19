@@ -1996,6 +1996,7 @@ fn convert_pad(
         opposite_copper: None,
         pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
         process: convert_pad_process(pad.pad_process, bottom, version),
+        castellated: false,
         finished_hole: None,
     };
     if !native.valid() {
