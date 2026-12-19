@@ -5349,9 +5349,9 @@ fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
             .unwrap();
         f.pads.iter().find(|p| p.number == "2").unwrap().center
     };
-    for (row_mm, y_nm) in [(5, 14_800_000_i64), (25, 15_200_000_i64)] {
+    let pads = [(5, 14_800_000_i64, pad(5)), (25, 15_200_000_i64, pad(25))];
+    for (row_mm, y_nm, p) in pads {
         let rev = setup.revision();
-        let p = pad(row_mm);
         setup
             .apply(
                 pcbcraft_engine::ADD_TRACKS,
@@ -5404,7 +5404,7 @@ fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
     assert!(h_app.get("project").is_none(), "inspect: false returns the report alone");
 
     let drc = headless.call("engine.execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{},"inspect":false})).unwrap();
-    assert!(!drc["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "parallel_run"), "{drc}");
+    assert!(!drc["design_check"]["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "parallel_run"), "{drc}");
 
     let undone = headless.call("engine.execute", json!({"command":"edit.undo","params":{}})).unwrap();
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
