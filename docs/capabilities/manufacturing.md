@@ -27,7 +27,8 @@
 - **IPC-2581 revision C** through [`pcb.export_ipc2581`](../manufacturing/ipc-2581.md): one XML file
   with the board's layers, drilling, nets, placements and bill of materials, for Base or one
   assembly variant. There is no Output Setup entry for it yet.
-- **Fabrication profile check** through [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
+- **Fabrication profile check** from **Analyze → Reports → Fab Check** in PCB Layout and through
+  [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
   a board against one fabricator's limits, without using or changing the board's rules.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication

@@ -1273,3 +1273,69 @@ fn title_strip_drag_detaches_the_chosen_view() {
     assert_eq!(h.state().views.owner(id), Some(HostId(1)));
     assert!(!h.state().views.is_split());
 }
+
+/// Automatic Manufacturing review must wait out an in-progress pane drag across hosts, letting
+/// detach, dock-back or Escape finish before opening the saved ZIP once.
+#[test]
+fn automatic_review_waits_for_a_pane_drag_to_finish_or_cancel() {
+    for mode in ["detach", "dock_back", "escape"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, peers) = many_windows();
+        manufacturing::prepare_resistor_board_for_export(&mut h);
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
+        let ctx = h.ctx.clone();
+        h.state_mut().split_editors(&ctx, true);
+        h.run();
+        if mode == "dock_back" {
+            let moved = root_drag(&mut h, 1);
+            h.drop_at(pos2(1450.0, 450.0));
+            h.run();
+            assert_eq!(h.state().views.owner(moved), Some(HostId(1)));
+            manufacturing::queue_canvas_export(&mut h);
+            let root = h.state().views.hosts[&HostId::ROOT].focused;
+            let peer = peers.borrow()[&editor_windows::viewport(HostId(1))].clone();
+            child_drag(&mut h, &peer);
+            assert!(h.state().windows.has_active_drag());
+            manufacturing::finish_canvas_export(&mut h, dir.path());
+            assert!(h.state().windows.has_active_drag(), "review must not cancel a child pane drag");
+            assert_eq!(h.state().views.hosts.len(), 2);
+            let target_label = format!("Dock in main window · {}", h.state().view_title(root));
+            let at = child_rect(&peer, &target_label).center();
+            peer.borrow_mut().events.push(Event::PointerMoved(at));
+            h.run();
+            let release = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+            peer.borrow_mut().events.push(release);
+            h.run();
+            assert_eq!(h.state().views.owner(moved), Some(HostId::ROOT));
+            assert_eq!(h.state().views.hosts.len(), 1);
+            manufacturing::assert_canvas_review(&mut h, root);
+            continue;
+        }
+        manufacturing::queue_canvas_export(&mut h);
+        let kept = h.state().views.hosts[&HostId::ROOT].layout.visible_views()[0];
+        let moved = root_drag(&mut h, 1);
+        assert!(h.state().windows.has_active_drag());
+        manufacturing::finish_canvas_export(&mut h, dir.path());
+        assert!(h.state().windows.has_active_drag(), "{mode}: review must not invalidate pane drag");
+        assert_eq!(h.state().views.hosts.len(), 1, "{mode}");
+        if mode == "detach" {
+            h.drop_at(pos2(1450.0, 450.0));
+            h.run();
+            assert_eq!(h.state().views.owner(moved), Some(HostId(1)));
+            assert_eq!(h.state().views.hosts.len(), 2);
+        } else {
+            h.key_press(Key::Escape);
+            h.run();
+            assert!(!h.state().windows.has_active_drag());
+            assert!(h.state().fabrication_exports.auto_open_pending());
+            assert_eq!(h.state().views.owner(moved), Some(HostId::ROOT));
+            assert_eq!(h.state().views.hosts.len(), 1);
+            h.drop_at(pos2(1450.0, 450.0));
+            h.run();
+            assert_eq!(h.state().views.owner(moved), Some(HostId::ROOT));
+            assert_eq!(h.state().views.hosts.len(), 1);
+        }
+        manufacturing::assert_canvas_review(&mut h, kept);
+    }
+}

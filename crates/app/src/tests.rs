@@ -59,6 +59,7 @@ mod display_units;
 mod editor_views;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
+mod fabrication_check;
 mod footprint_assignment;
 #[cfg(not(target_arch = "wasm32"))]
 mod frame_rate;
@@ -73,7 +74,7 @@ mod issue_report;
 mod kicad_import;
 mod label_pins;
 #[cfg(not(target_arch = "wasm32"))]
-mod manufacturing;
+pub(super) mod manufacturing;
 mod mirror;
 mod multiple_sheets;
 mod multiunit;

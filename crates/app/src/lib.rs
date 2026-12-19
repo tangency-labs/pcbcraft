@@ -72,6 +72,7 @@ mod editor_windows;
 mod editor_workspace;
 mod example_projects;
 mod external_clipboard;
+mod fabrication_check;
 mod field_actions;
 mod footprint_assignment;
 mod hierarchy;
@@ -92,11 +93,14 @@ mod library_workspace;
 mod live_control;
 mod live_editor;
 mod manufacturing;
+mod matching_group_editor;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cache;
 mod native_part_properties;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_picker;
 mod native_sources;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_viewport;
@@ -383,6 +387,8 @@ enum Dialog {
     Bom(Box<assembly_export::Table>),
     /// Board size, counts and smallest features, captured when the window opened.
     Statistics(Box<board_statistics::Report>),
+    /// The board's results against fabrication profiles opened from files.
+    FabricationCheck(Box<fabrication_check::Edit>),
     /// Lists a junction's branches and previews detaching the chosen one, for its opening view and revision.
     DetachBranch(Box<junction_detach::Edit>),
     AddLibrary(Option<String>),
@@ -455,6 +461,8 @@ enum Dialog {
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     Pairs(Box<pair_editor::Edit>),
+    /// A board's length-matching groups with their routed-length report, bound to its source view.
+    MatchingGroups(Box<matching_group_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
     /// Expanded selection properties retain their originating view and revision.
     EditFields(Box<properties::Edit>),
@@ -579,6 +587,10 @@ pub struct PcbApp {
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    /// Fabrication profiles the fabrication check window last had open, kept until the app closes.
+    fabrication_profiles: Vec<Arc<pcbcraft_engine::board::fabrication_profile::FabricationProfile>>,
+    /// The one profile check that may be running at a time.
+    fabrication_run: Option<fabrication_check::Run>,
     net_inspector: net_inspector::NetInspector,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
@@ -1624,6 +1636,7 @@ impl PcbApp {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
             Dialog::Statistics(report) => self.views.owner(report.view),
+            Dialog::FabricationCheck(edit) => self.views.owner(edit.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
@@ -3772,6 +3785,7 @@ impl PcbApp {
             Dialog::Variants(table) => self.variants_dialog(ctx, table),
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
             Dialog::Statistics(report) => self.statistics_dialog(ctx, report),
+            Dialog::FabricationCheck(edit) => self.fabrication_check_dialog(ctx, edit),
             Dialog::DetachBranch(edit) => self.detach_branch_dialog(ctx, *edit),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
@@ -3871,6 +3885,7 @@ impl PcbApp {
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Pairs(edit) => self.pair_dialog(ctx, edit),
+            Dialog::MatchingGroups(edit) => self.matching_groups_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
@@ -4260,13 +4275,15 @@ impl PcbApp {
     /// a logic-only native pass. Repaint hosts when adoption or finishing a job changes them.
     fn project_file_tick(&mut self, ctx: &egui::Context) {
         self.handle_close_request(ctx);
-        self.poll_manufacturing(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_render(ctx);
         // The desktop command line's open starts once, before this frame's poll can report it.
         #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_open(ctx);
         let update = self.files.poll(&mut self.session, ctx);
+        // Validate automatic ZIP reads against the project adopted this tick, even when
+        // both workers finish before the same frame and the review pane survives the switch.
+        self.poll_manufacturing(ctx);
         // A command-line startup open that failed also prints its error once to the launching
         // terminal, the same line the status bar shows; result-free frames leave the arming
         // intact. Only begin_startup_open arms it, so picker and recents opens never print.
@@ -4401,13 +4418,17 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
-            Some((kind, Ok(board_outputs::Outcome::Saved(_)))) => self.file_notice = Some(format!("Saved {}", kind.label())),
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
+                // A later save replaces the previous review status, not unrelated errors.
+                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+                self.file_notice = Some(format!("Saved {}", kind.label()));
+            }
             #[cfg(any(test, target_arch = "wasm32"))]
-            Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {
                 self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
-            Some((_, Ok(board_outputs::Outcome::Cancelled))) | None => {}
-            Some((_, Err(error))) => self.message = Some(error),
+            Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
+            Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]
@@ -4440,6 +4461,9 @@ impl PcbApp {
         self.detached_editor(&ctx);
         self.finish_editor_drag(&ctx);
         self.finish_view_actions(&ctx);
+        // Immediate child viewports publish this frame's input only during detached_editor.
+        self.open_saved_fabrication_when_ready(&ctx);
+        self.repaint_for_saved_fabrication(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
         #[cfg(not(target_arch = "wasm32"))]

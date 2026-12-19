@@ -40,7 +40,7 @@
   shared commands and undo/save/reopen.
 - [Split, subtract from, merge and copy zones](../pcb/copper-zone-outlines.md#splitting-merging-and-copying)
   from the canvas menu or shared commands, keeping net and settings.
-- Cancellable derived copper pours and personal net colors shared by zones, connected tracks and SMD
+- Cancellable derived copper pours, solid or [hatched](../pcb/copper-zone-outlines.md#hatched-fill), and personal net colors shared by zones, connected tracks and SMD
   pads across layers.
 - Closer initial empty-board drawing scale with independent saved navigation.
 - Schematic-only projects and explicit creation of the first board, with optional board targets and
@@ -507,7 +507,9 @@ suffix suggestions and skipped nets without creating pairs. Route › Pair and
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
 persistent nets, signal paths through series parts or differential pairs, with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
-named refusals. They are saved in `board.json`. Groups of nets leave the format unchanged;
+named refusals, or in the PCB editor's
+[Matching groups window](../pcb/net-class-editor.md#matching-groups), which shows the
+report beside each member. They are saved in `board.json`. Groups of nets leave the format unchanged;
 a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a pair skew
 limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
