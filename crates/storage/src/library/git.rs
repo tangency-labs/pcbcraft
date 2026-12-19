@@ -85,7 +85,7 @@ impl Snapshot {
     /// Read, hash-verify, decode and history-check a cached snapshot file, optionally aborting on
     /// `cancel` between bounded read chunks and decode stages.
     fn read_cache_checked(&self, cache: &Path, cancel: Option<&AtomicBool>) -> Result<(NativeSource, GitHistory), String> {
-        let check_cancel = || {
+        let check_cancel = || -> Result<(), String> {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return Err("Git operation cancelled".into());
             }
