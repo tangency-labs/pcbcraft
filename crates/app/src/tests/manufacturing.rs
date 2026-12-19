@@ -850,13 +850,8 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     //    stays discarded even after closing the modal or undoing `project.new`.
     let (mut h, view, opening, run) = setup_captured();
     h.state_mut().dialog = Dialog::About;
-    let collision = crate::board_outputs::Outcome::PackageExists {
-        view,
-        opening,
-        destination: destination.clone(),
-        run: Box::new(run),
-        error: error.into(),
-    };
+    let collision =
+        crate::board_outputs::Outcome::PackageExists { view, opening, destination: destination.clone(), run: Box::new(run), error: error.into() };
     h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::About));
@@ -884,13 +879,8 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     h.state_mut().run("project.new", &json!({"name": "Replacement", "create_board": true}));
     assert_eq!(h.state().session.history_root_revision(), opening);
     assert_eq!(h.state().views.active.id(), view);
-    let collision = crate::board_outputs::Outcome::PackageExists {
-        view,
-        opening,
-        destination: destination.clone(),
-        run: Box::new(run),
-        error: error.into(),
-    };
+    let collision =
+        crate::board_outputs::Outcome::PackageExists { view, opening, destination: destination.clone(), run: Box::new(run), error: error.into() };
     h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
