@@ -85,6 +85,17 @@ impl Draft {
         self.feedback = None;
     }
 
+    /// Resolve the displayed output name into a valid file stem. Preserve a loaded saved recipe's
+    /// stored stem verbatim while the field still holds that exact text; normalize only edited input.
+    fn resolved_file_stem(&self) -> Result<String, String> {
+        if let Some(saved) = self.recipe.and_then(|id| self.recipes.iter().find(|entry| entry.id == id))
+            && self.output_name == saved.content.file_stem
+        {
+            return Ok(saved.content.file_stem.clone());
+        }
+        output_stem(&self.output_name)
+    }
+
     /// Return the selected recipe ID only when the draft matches that saved recipe unmodified.
     fn saved_recipe(&self, content: &Content) -> Option<Uuid> {
         self.recipe.filter(|id| self.recipes.iter().any(|entry| entry.id == *id && entry.content == *content))
@@ -96,7 +107,7 @@ impl Draft {
             return Err("Initialize this board in PCB Layout → Setup before configuring outputs.".into());
         }
         let mut content = self.content.clone();
-        content.file_stem = output_stem(&self.output_name)?;
+        content.file_stem = self.resolved_file_stem()?;
         content.origin = match self.origin {
             Origin::Board => None,
             Origin::Zero => Some(Anchor::BoardZero),
@@ -152,7 +163,7 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
     ui.separator();
     ui.label(egui::RichText::new("Package").strong());
     changed |= properties::named_text(ui, "Output name", &mut draft.output_name, format!("{scope}:output_name")).changed();
-    if let Ok(stem) = output_stem(&draft.output_name) {
+    if let Ok(stem) = draft.resolved_file_stem() {
         properties::field(ui, "ZIP filename", |ui| ui.add(egui::Label::new(shell::dim(archive_name(&stem))).wrap()));
     }
     changed |= settings::named_choice(
@@ -448,7 +459,7 @@ impl PcbApp {
                                 board_outputs::package::FOLDER_PUBLICATION_SUPPORTED,
                                 valid,
                                 supported,
-                                self.fabrication_exports.busy(),
+                                self.fabrication_exports.busy() || self.files.busy(),
                                 saved_unmodified,
                             );
                             let mut folder = controls::form_button(ui, can_publish, "Publish as folder…", format!("{scope}:publish_folder"));
@@ -509,14 +520,20 @@ impl PcbApp {
             && self.session.project().is_some_and(|project| project.board_view(replace.run.record().target).is_some())
     }
 
+    /// Discard a deferred replacement prompt once its view, project opening or target board is
+    /// no longer current, without presenting the modal. Safe to call during logic-only passes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn discard_stale_package_replacement(&mut self) {
+        if self.pending_package.as_ref().is_some_and(|replace| !self.package_replacement_current(replace)) {
+            self.pending_package = None;
+        }
+    }
+
     /// A different modal may have opened while the folder picker or worker was running.
     /// Discard a stale prompt even while another modal is open so a later Undo cannot revive it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn offer_package_replacement(&mut self) {
-        if self.pending_package.as_ref().is_some_and(|replace| !self.package_replacement_current(replace)) {
-            self.pending_package = None;
-            return;
-        }
+        self.discard_stale_package_replacement();
         if !matches!(self.dialog, Dialog::None) {
             return;
         }
@@ -535,7 +552,7 @@ impl PcbApp {
             return;
         }
         let scope = format!("replace_package:{}", replace.view.0);
-        let idle = !self.fabrication_exports.busy();
+        let idle = !self.fabrication_exports.busy() && !self.files.busy();
         let mut confirm = false;
         let mut cancel = false;
         let closing = shell::dialog_width(ctx, "replace_package", "Replace fabrication package", 460.0, |ui| {
@@ -560,12 +577,25 @@ impl PcbApp {
             );
         });
         if closing || cancel {
+            self.message.take_if(|message| message == &replace.error);
             return;
         }
         if confirm {
+            if self.files.busy() {
+                self.message = Some("Finish the current project file operation first.".into());
+                return;
+            }
             self.file_notice = None;
             let root = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
-            match self.fabrication_exports.start_package_replace(ctx, replace.view, replace.opening, replace.destination, replace.run, root) {
+            match self.fabrication_exports.start_package_replace(
+                ctx,
+                replace.view,
+                replace.opening,
+                replace.destination,
+                replace.generation,
+                replace.run,
+                root,
+            ) {
                 Ok(()) => self.message = None,
                 Err(error) => self.message = Some(error),
             }
@@ -627,6 +657,9 @@ impl PcbApp {
         if self.fabrication_exports.busy() {
             return Err("Finish the current fabrication export first.".into());
         }
+        if self.files.busy() {
+            return Err("Finish the current project file operation first.".into());
+        }
         let recipe = draft.saved_recipe(content).ok_or_else(|| "Save the recipe first.".to_owned())?;
         self.file_notice = None;
         let params = json!({"board": draft.board.board, "recipe": recipe});
@@ -683,6 +716,7 @@ pub(super) struct ReplacePackage {
     view: ViewId,
     opening: u64,
     destination: std::path::PathBuf,
+    generation: board_outputs::package::PackageGeneration,
     run: pcbcraft_engine::board::fabrication::GeneratedRun,
     error: String,
 }
@@ -693,10 +727,11 @@ impl ReplacePackage {
         view: ViewId,
         opening: u64,
         destination: std::path::PathBuf,
+        generation: board_outputs::package::PackageGeneration,
         run: pcbcraft_engine::board::fabrication::GeneratedRun,
         error: String,
     ) -> Self {
-        Self { view, opening, destination, run, error }
+        Self { view, opening, destination, generation, run, error }
     }
 
     /// The dialog's Cancel target, reported by `editor.inspect`.

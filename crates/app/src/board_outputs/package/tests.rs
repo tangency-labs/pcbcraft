@@ -7,21 +7,23 @@ use uuid::Uuid;
 #[cfg(target_os = "linux")]
 use {
     super::{
-        native::{MANIFEST, populate, publish_with, rename_package, xattr_requires_preservation},
+        native::{MANIFEST, populate, publish_with, rename_package_at, xattr_requires_preservation},
         staging::Stage,
     },
-    crate::board_outputs::sync_directory,
     pcbcraft_engine::{
         ADD_TRACKS,
         board::{drc::CompletedCheck, fabrication::DrcFreshness},
     },
     rustix::{
-        fs::{XattrFlags, lsetxattr},
+        fs::{XattrFlags, fstat, llistxattr, llistxattr_query, lremovexattr, lsetxattr},
         io::Errno,
     },
     std::{
-        env, io,
-        os::unix::fs::{FileTypeExt, PermissionsExt},
+        env,
+        ffi::OsStr,
+        fs::File,
+        io,
+        os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
         process::{Command, Stdio},
         thread,
         time::{Duration, Instant},
@@ -115,16 +117,19 @@ fn handled_faults_at_every_write_boundary_preserve_the_previous_complete_package
             &destination,
             &new,
             PackageMode::Replace,
+            None,
+            None,
             |written, staged| {
                 assert_eq!(read_package(&destination), expected(&old));
                 assert_eq!(read_package(staged).len(), written);
                 checkpoints.push(written);
                 if written == stop { Err(io::Error::other("injected stop after staged write")) } else { Ok(()) }
             },
-            |_, _, _| panic!("an interrupted stage must not reach rename"),
+            |_, _, _, _| panic!("an interrupted stage must not reach rename"),
             |_| panic!("an interrupted stage must not sync the destination parent"),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .into_message();
         assert!(error.contains("injected stop after staged write"), "{error}");
         assert_eq!(checkpoints, (0..=stop).collect::<Vec<_>>());
         assert_eq!(read_package(&destination), expected(&old));
@@ -149,6 +154,8 @@ fn staged_verification_failure_never_reaches_rename() {
             &destination,
             &new,
             PackageMode::Replace,
+            None,
+            None,
             |written, staged| {
                 if written == new.files().len() + 1 {
                     if corrupt_manifest {
@@ -162,10 +169,11 @@ fn staged_verification_failure_never_reaches_rename() {
                 }
                 Ok(())
             },
-            |_, _, _| panic!("a corrupt stage must not reach rename"),
+            |_, _, _, _| panic!("a corrupt stage must not reach rename"),
             |_| panic!("a corrupt stage must not sync the destination parent"),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .into_message();
         let reason = if corrupt_manifest { "Staged manifest differs" } else { "does not match the recorded bytes" };
         assert!(error.contains(reason), "{error}");
         assert_eq!(read_package(&destination), expected(&old));
@@ -205,14 +213,16 @@ fn publish_accepts_user_attributes_on_staged_and_prior_packages() -> io::Result<
         &destination,
         &old,
         PackageMode::Create,
+        None,
+        None,
         |written, staged| {
             if written == old.files().len() + 1 {
                 lsetxattr(staged.join(MANIFEST), attribute, b"metadata", XattrFlags::CREATE)?;
             }
             Ok(())
         },
-        rename_package,
-        sync_directory,
+        rename_package_at,
+        File::sync_all,
     );
     assert_eq!(result, Ok(PackagePublication::Published));
     assert_eq!(read_package(&destination), expected(&old));
@@ -258,17 +268,20 @@ fn publish_refuses_posix_acl_on_staged_or_prior_package() -> io::Result<()> {
         &fresh,
         &new,
         PackageMode::Create,
+        None,
+        None,
         |written, path| {
             if written == new.files().len() + 1 {
                 lsetxattr(path, ACL, &OWNER_ONLY_DEFAULT, XattrFlags::CREATE)?;
             }
             Ok(())
         },
-        |_, _, _| panic!("a stage with a POSIX ACL must not reach rename"),
+        |_, _, _, _| panic!("a stage with a POSIX ACL must not reach rename"),
         |_| panic!("a rejected stage must not sync the destination parent"),
     ) else {
         panic!("creation accepted a staged package with a POSIX ACL");
     };
+    let staged = staged.into_message();
     assert!(staged.contains("publication cannot preserve"), "{staged}");
     assert!(!fresh.exists());
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);
@@ -319,16 +332,22 @@ fn publish_distinguishes_rename_refusal_from_post_commit_sync_failure() {
         &destination,
         &new,
         PackageMode::Replace,
+        None,
+        None,
         |_, _| Ok(()),
-        |staged, path, mode| {
+        |_slot_fd, parent_fd, name, mode| {
             assert_eq!(mode, PackageMode::Replace);
-            assert_eq!(read_package(staged), expected(&new));
-            assert_eq!(read_package(path), expected(&old));
+            assert_eq!(name, OsStr::new("fab"));
+            let parent_stat = fstat(parent_fd)?;
+            let dir_meta = fs::metadata(dir.path())?;
+            assert_eq!((parent_stat.st_dev, parent_stat.st_ino), (dir_meta.dev(), dir_meta.ino()));
+            assert_eq!(read_package(&destination), expected(&old));
             Err(io::Error::new(io::ErrorKind::Unsupported, "injected exchange refusal"))
         },
-        sync_directory,
+        File::sync_all,
     )
-    .unwrap_err();
+    .unwrap_err()
+    .into_message();
     assert!(err.contains("not published") && err.contains("injected exchange refusal"), "{err}");
     assert_eq!(read_package(&destination), expected(&old));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -337,10 +356,14 @@ fn publish_distinguishes_rename_refusal_from_post_commit_sync_failure() {
         &destination,
         &new,
         PackageMode::Replace,
+        None,
+        None,
         |_, _| Ok(()),
-        rename_package,
-        |parent| {
-            assert_eq!(parent, dir.path());
+        rename_package_at,
+        |parent_fd| {
+            let parent_stat = fstat(parent_fd)?;
+            let dir_meta = fs::metadata(dir.path())?;
+            assert_eq!((parent_stat.st_dev, parent_stat.st_ino), (dir_meta.dev(), dir_meta.ino()));
             assert_eq!(read_package(&destination), expected(&new));
             Err(io::Error::other("injected directory sync failure"))
         },
@@ -363,14 +386,15 @@ fn retry_reclaims_only_its_own_interrupted_stage() {
     let destination = dir.path().join("fab");
     publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
     let other = Stage::begin(dir.path(), &dir.path().join("other-package")).unwrap();
-    let other_slot = other.package().parent().unwrap().to_owned();
+    let other_slot = other.package_display_path().parent().unwrap().to_owned();
     drop(other);
     for stop in 0..=new.files().len() + 1 {
         let stage = Stage::begin(dir.path(), &destination).unwrap();
-        let staged = stage.package();
-        let failure =
-            populate(&staged, &new, 0o600, |written, _| if written == stop { Err(io::Error::other("injected interruption")) } else { Ok(()) })
-                .unwrap_err();
+        let staged = stage.package_display_path();
+        let failure = populate(stage.slot_fd(), &staged, &new, 0o600, |written, _| {
+            if written == stop { Err(io::Error::other("injected interruption")) } else { Ok(()) }
+        })
+        .unwrap_err();
         assert_eq!(failure.to_string(), "injected interruption");
         assert_eq!(read_package(&staged).len(), stop);
         let busy = publish_package_folder(&destination, &new, PackageMode::Replace).unwrap_err();
@@ -396,16 +420,16 @@ fn retry_recovers_marker_only_and_post_exchange_slots() {
     let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
     let stage = Stage::begin(dir.path(), &destination).unwrap();
-    let slot = stage.package().parent().unwrap().to_owned();
+    let slot = stage.package_display_path().parent().unwrap().to_owned();
     fs::remove_dir(&slot).unwrap();
     drop(stage);
     publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 
     let stage = Stage::begin(dir.path(), &destination).unwrap();
-    let staged = stage.package();
-    populate(&staged, &new, 0o600, |_, _| Ok(())).unwrap();
-    rename_package(&staged, &destination, PackageMode::Replace).unwrap();
+    let staged = stage.package_display_path();
+    populate(stage.slot_fd(), &staged, &new, 0o600, |_, _| Ok(())).unwrap();
+    rename_package_at(stage.slot_fd(), stage.parent_fd(), OsStr::new("fab"), PackageMode::Replace).unwrap();
     assert_eq!(read_package(&staged), expected(&old));
     assert_eq!(read_package(&destination), expected(&new));
     drop(stage);
@@ -443,7 +467,7 @@ fn retry_recovers_empty_setup_directories_without_owner_access() {
         let destination = dir.path().join("fab");
         publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
         let stage = Stage::begin(dir.path(), &destination).unwrap();
-        let package = stage.package();
+        let package = stage.package_display_path();
         let slot = package.parent().unwrap();
         let interrupted = if inner {
             fs::create_dir(&package).unwrap();
@@ -472,7 +496,7 @@ fn retry_preserves_inaccessible_nonempty_setup_directories() {
         let destination = dir.path().join("fab");
         publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
         let stage = Stage::begin(dir.path(), &destination).unwrap();
-        let package = stage.package();
+        let package = stage.package_display_path();
         let slot = package.parent().unwrap();
         let interrupted = if inner {
             fs::create_dir(&package).unwrap();
@@ -515,8 +539,8 @@ fn an_unmarked_slot_is_not_recovered() {
     let (old, _) = runs();
     let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
-    let stage = Stage::begin(dir.path(), &destination).unwrap();
-    let slot = stage.package().parent().unwrap().to_owned();
+    let mut stage = Stage::begin(dir.path(), &destination).unwrap();
+    let slot = stage.package_display_path().parent().unwrap().to_owned();
     stage.clean().unwrap();
     drop(stage);
     fs::create_dir(&slot).unwrap();
@@ -650,12 +674,14 @@ fn prior_variant_manifest_is_replaceable_and_validated() {
     let destination = dir.path().join("fab");
     publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
     let mut record = serde_json::to_value(old.record()).unwrap();
-    record["variant"] = json!("not-a-build-id");
-    fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
-    let before = read_package(&destination);
-    let failure = publish_package_folder(&destination, &new, PackageMode::Replace).unwrap_err();
-    assert!(failure.contains("Incomplete or invalid fabrication provenance"), "{failure}");
-    assert_eq!(read_package(&destination), before);
+    for bad_variant in [json!("not-a-build-id"), json!(Uuid::nil())] {
+        record["variant"] = bad_variant;
+        fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+        let before = read_package(&destination);
+        let failure = publish_package_folder(&destination, &new, PackageMode::Replace).unwrap_err();
+        assert!(failure.contains("Incomplete or invalid fabrication provenance"), "{failure}");
+        assert_eq!(read_package(&destination), before);
+    }
     record["variant"] = json!(Uuid::from_u128(0x5a));
     fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
     assert_eq!(publish_package_folder(&destination, &new, PackageMode::Replace), Ok(PackagePublication::Published));
@@ -794,6 +820,125 @@ fn package_tests_hold_under_collaborative_umask() {
     );
 }
 
+/// Only an exclusive-rename collision (`AlreadyExists`) with a regular `manifest.json`
+/// classifies as `PublishError::DestinationExists`. Any other rename error reports directly
+/// as `PublishError::Failed`, even when the destination already holds a manifest.
+#[cfg(target_os = "linux")]
+#[test]
+fn create_non_collision_rename_error_does_not_classify_as_destination_exists() {
+    let (old, new) = runs();
+    let dir = private_parent().unwrap();
+    let destination = dir.path().join("fab");
+    assert_eq!(publish_package_folder(&destination, &old, PackageMode::Create).unwrap(), PackagePublication::Published);
+
+    let non_collision = publish_with(
+        &destination,
+        &new,
+        PackageMode::Create,
+        None,
+        None,
+        |_, _| Ok(()),
+        |_, _, _, mode| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Atomic directory rename ({mode:?}) failed on this destination: EPERM"),
+            ))
+        },
+        File::sync_all,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(non_collision, PublishError::Failed(ref msg) if msg.contains("EPERM")),
+        "expected Failed for non-collision rename error, got {non_collision:?}"
+    );
+
+    let collision = publish_package_folder_checked(&destination, &new, PackageMode::Create, None, None).unwrap_err();
+    let expected_gen = inspect_package_generation(&destination).unwrap();
+    assert!(
+        matches!(collision, PublishError::DestinationExists { ref generation, .. } if generation == &expected_gen),
+        "expected DestinationExists with observed generation, got {collision:?}"
+    );
+}
+
+/// All staging, cleanup, commit and sync operations stay bound to the validated, locked
+/// parent directory descriptor even if an ancestor directory is swapped after open.
+#[cfg(target_os = "linux")]
+#[test]
+fn bound_parent_handle_ignores_ancestor_swap_after_open() {
+    let (old, new) = runs();
+    let root = private_parent().unwrap();
+    let tree_a = root.path().join("tree_a");
+    let tree_a_moved = root.path().join("tree_a_moved");
+    let tree_b = root.path().join("tree_b");
+    let valid_parent = tree_a.join("exports");
+    let swapped_parent = tree_b.join("exports");
+    fs::create_dir_all(&valid_parent).unwrap();
+    fs::set_permissions(&valid_parent, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&swapped_parent).unwrap();
+    fs::set_permissions(&swapped_parent, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let original_dest = valid_parent.join("fab");
+    assert_eq!(publish_package_folder(&original_dest, &old, PackageMode::Create).unwrap(), PackagePublication::Published);
+
+    let mut swapped = false;
+    let result = publish_with(
+        &original_dest,
+        &new,
+        PackageMode::Replace,
+        None,
+        None,
+        |written, _| {
+            if written == 1 && !swapped {
+                fs::rename(&tree_a, &tree_a_moved).unwrap();
+                fs::rename(&tree_b, &tree_a).unwrap();
+                swapped = true;
+            }
+            Ok(())
+        },
+        rename_package_at,
+        File::sync_all,
+    );
+    assert!(swapped);
+    assert_eq!(result, Ok(PackagePublication::Published));
+    let moved_parent = tree_a_moved.join("exports");
+    assert_eq!(read_package(&moved_parent.join("fab")), expected(&new));
+    assert_eq!(fs::read_dir(&moved_parent).unwrap().count(), 1, "staging cleaned in the originally locked parent");
+    assert_eq!(fs::read_dir(&valid_parent).unwrap().count(), 0, "swapped-in unvalidated directory must remain untouched");
+}
+
+/// Carrying the generation observed on `Create` collision into `Replace` refuses to retire a
+/// different package published in the unlocked confirmation interval.
+#[cfg(target_os = "linux")]
+#[test]
+fn replace_refuses_stale_observed_generation() {
+    let (old, new) = runs();
+    let dir = private_parent().unwrap();
+    let destination = dir.path().join("fab");
+    assert_eq!(publish_package_folder(&destination, &old, PackageMode::Create).unwrap(), PackagePublication::Published);
+
+    let observed_old = match publish_package_folder_checked(&destination, &new, PackageMode::Create, None, None).unwrap_err() {
+        PublishError::DestinationExists { generation, .. } => generation,
+        other => panic!("expected DestinationExists, got {other:?}"),
+    };
+
+    // Another cooperating publisher replaces the package while the first operator is deciding.
+    assert_eq!(publish_package_folder(&destination, &new, PackageMode::Replace).unwrap(), PackagePublication::Published);
+    assert_eq!(read_package(&destination), expected(&new));
+
+    // Stale confirmation bound to `observed_old` must refuse without touching the newer package.
+    let refused = publish_package_folder_checked(&destination, &old, PackageMode::Replace, Some(&observed_old), None).unwrap_err();
+    let msg = refused.into_message();
+    assert!(msg.contains("changed after confirmation was requested"), "{msg}");
+    assert_eq!(read_package(&destination), expected(&new));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    // Re-observing the current generation allows explicit replacement to succeed.
+    let fresh = inspect_package_generation(&destination).unwrap();
+    assert_ne!(fresh, observed_old);
+    assert_eq!(publish_package_folder_checked(&destination, &old, PackageMode::Replace, Some(&fresh), None), Ok(PackagePublication::Published));
+    assert_eq!(read_package(&destination), expected(&old));
+}
+
 /// Child entry point for a shell-scoped `0002` umask; never mutates the test runner's umask.
 #[cfg(target_os = "linux")]
 #[test]
@@ -802,7 +947,23 @@ fn collaborative_umask_probe() {
     if env::var_os(COLLABORATIVE_UMASK_PROBE).is_none() {
         return;
     }
-    let default_dir = tempfile::tempdir().unwrap();
+    // Isolate the umask probe from any owner-only default POSIX ACL inherited from TMPDIR.
+    let acl_free = tempfile::tempdir().unwrap();
+    match lremovexattr(acl_free.path(), "system.posix_acl_default") {
+        Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
+        Err(error) => panic!("Could not remove default POSIX ACL from scratch parent: {error}"),
+    }
+    if let Ok(len) = llistxattr_query(acl_free.path())
+        && len != 0
+    {
+        let mut names = vec![0_u8; len];
+        let used = llistxattr(acl_free.path(), names.as_mut_slice()).unwrap();
+        assert!(
+            !names[..used].split(|byte| *byte == 0).any(|name| name == b"system.posix_acl_default"),
+            "scratch parent unexpectedly retained a default POSIX ACL"
+        );
+    }
+    let default_dir = tempfile::tempdir_in(acl_free.path()).unwrap();
     let default_mode = fs::metadata(default_dir.path()).unwrap().permissions().mode() & 0o777;
     assert_ne!(default_mode & 0o022, 0, "expected collaborative umask to leave group/other write bits on default tempdir, got {default_mode:#o}");
     let (old, _) = runs();
@@ -827,6 +988,10 @@ fn collaborative_umask_probe() {
     shared_writable_parent_is_refused_without_staging();
     an_unmarked_slot_is_not_recovered();
     corrupt_prior_provenance_refuses_replacement();
+    prior_variant_manifest_is_replaceable_and_validated();
+    create_non_collision_rename_error_does_not_classify_as_destination_exists();
+    bound_parent_handle_ignores_ancestor_swap_after_open();
+    replace_refuses_stale_observed_generation();
     publish_and_replace_packages_across_clean_failed_and_stale_drc();
     exchange_never_widens_the_prior_posix_modes();
     live_writer::terminated_writer_leaves_the_previous_package_and_retry_cleans_staging();

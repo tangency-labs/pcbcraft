@@ -3219,6 +3219,9 @@ mod live {
                     if self.session.project().is_none() {
                         return Err("No project is open.".to_owned());
                     }
+                    if self.fabrication_exports.package_busy() {
+                        return Err("Finish the current fabrication export first.".to_owned());
+                    }
                     let format = if id == "file.archive_folder" {
                         if self.files.archive_source(&self.session).is_none() {
                             return Err("Open a project folder to archive it.".to_owned());
