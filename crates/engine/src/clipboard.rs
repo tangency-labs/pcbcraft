@@ -217,6 +217,7 @@ impl Fragment {
         fragment.local_library = Arc::default();
         fragment.linked_steps = Arc::default();
         fragment.net_registry = Arc::default();
+        fragment.design_rules = Arc::default();
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();

@@ -28,6 +28,13 @@ pub(super) struct EditorWindows {
     root_title: Option<String>,
 }
 
+impl EditorWindows {
+    /// Whether an in-process pane drag or queued view-layout transition is still active.
+    pub(super) fn has_active_drag(&self) -> bool {
+        self.drag.is_some() || !self.pending.is_empty()
+    }
+}
+
 /// The application name in native window titles, shown alone or after the window's document.
 pub const APP_TITLE: &str = "PCBCraft";
 
@@ -196,6 +203,17 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         return self.windows.panels.get(&host).is_some_and(|panels| panels.parts.is_modal());
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Whether the addressed host's compact catalog header is currently being dragged.
+    pub(super) fn host_catalog_is_dragging(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            return self.parts.is_dragging();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.windows.panels.get(&host).is_some_and(|panels| panels.parts.is_dragging());
         #[cfg(target_arch = "wasm32")]
         false
     }
@@ -566,6 +584,9 @@ impl PcbApp {
             Dialog::BoardUpdate(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::BoardRenumber(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::SplitSheet(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -576,6 +597,9 @@ impl PcbApp {
                 if let Some(view) = search.view {
                     self.views.bind(view);
                 }
+            }
+            Dialog::ReplaceText(edit) => {
+                self.views.bind(edit.source.view());
             }
             Dialog::LabelPins(edit) => {
                 self.views.bind(edit.source.view());
@@ -599,6 +623,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::ArtworkImport(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::CopyLayout(edit) => {
                 self.views.bind(edit.view);
             }
             Dialog::SchematicPdf(edit) => {
@@ -747,8 +774,8 @@ impl PcbApp {
         self.sync_library_focus();
     }
 
-    /// Close just the addressed native window and discard its unfinished arrangement form while
-    /// another survives. An open report moves to the surviving main window.
+    /// Close just the addressed native window and discard its unfinished arrangement form or its
+    /// board report while another survives. An open problem report moves to the surviving main window.
     /// The final window uses the shared unsaved-changes controller; neither
     /// dismissal nor promotion changes the project.
     #[cfg(not(target_arch = "wasm32"))]
@@ -760,7 +787,13 @@ impl PcbApp {
             self.begin_project_close(ctx);
             return;
         }
-        let close_dialog = self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
+        let report = match &self.dialog {
+            Dialog::Statistics(report) => Some(report.view),
+            Dialog::FabricationCheck(edit) => Some(edit.view),
+            _ => None,
+        };
+        let report = report.is_some_and(|view| self.views.owner(view) == Some(host));
+        let close_dialog = report || self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
         let next = if host == self.views.main { self.views.hosts.keys().copied().find(|id| *id != host) } else { Some(self.views.main) };
         if let Some(next) = next {
             self.bind_editor_host(next);

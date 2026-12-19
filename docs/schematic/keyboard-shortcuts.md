@@ -11,7 +11,9 @@ the host platform; this page is the fuller inventory.
 schematic workspace: each placement key below was pressed in a live session and
 the resulting tool, dialog or status-bar hint was observed, and M/G/X/R/E/Q/
 Delete/Undo/unit-switching were exercised on a placed symbol. The in-app
-Shortcuts page reads "The keys PCBCraft answers to. They can't be changed yet."
+Shortcuts page lets you click a key to rebind it (**Esc** cancels recording);
+modal, gesture and navigation keys that cannot be rebound are listed below the
+editable table as fixed keys.
 For command chords, macOS uses **⌘** where **Ctrl** is shown below. Wire grid
 bypass still uses physical **Ctrl**, as noted in its row. The browser build omits the
 desktop-only project keys noted in the table and has not been separately
@@ -31,6 +33,12 @@ Keyboard input reaches a canvas key binding only when all of these hold:
   **M**, **R**, **E**, **X**, **Y**, **D**, **Delete**), the pointer must be over
   the canvas, and the binding acts on what is under the pointer or on the
   current selection.
+
+On an idle sheet, an exact schematic or application shortcut on modified
+**Delete** or **Backspace** takes priority over deleting the selection or a
+hovered item. For example, if you assign **Shift+Backspace** to Draw wire,
+it starts a wire even with a symbol selected. Plain **Delete** and
+**Backspace** still delete. On Windows **Shift+Delete** remains Cut.
 
 **Esc** is layered rather than a single cancel. In order, it dismisses any open
 popup or card drag, closes the parts chooser or releases its search focus,
@@ -57,6 +65,7 @@ here.
 | Ctrl+Shift+Z | Redo | Same as Ctrl+Y; never undoes |
 | Ctrl+A | Select all | Idle focused canvas; selects supported items on the current sheet and respects Selection filters |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste | Canvas owns input; uses the OS clipboard, so fields keep normal editing |
+| Ctrl+Alt+F | Find and replace | Idle focused schematic canvas; opens [Find and Replace](find-and-replace.md) |
 | Ctrl+Shift+V | Paste with options | Reference, named-net and original-position choices |
 | Ctrl+D | Duplicate | Duplicates the selection without replacing the clipboard |
 | N / Shift+N | Finer / coarser grid | Applies to the focused pane's snap spacing |
@@ -142,7 +151,7 @@ listed beside it.
 | E | `PcbApp::shortcuts` → `edit_requested`; labels/sheets route through `net_labels.rs`/`hierarchy.rs` `Action::Properties`/`Edit` | `tests/net_labels.rs`, `tests/hierarchy.rs` |
 | D | `PcbApp::shortcuts` → `datasheet_requested` → `open_datasheet` | — |
 | Q | `schematic_canvas.rs` → `Click::BeginNoConnect`/`NoConnect` | `tests/no_connect.rs` |
-| Delete/Backspace | `PcbApp::shortcuts` → `delete_selection`; labels/sheets route through `net_labels.rs`/`hierarchy.rs` `Action::Delete` | — |
+| Delete/Backspace | `Keymap::consume_schematic_delete` guards selection, bus, net label, text and hierarchy deletion | `clipboard/tests.rs` (recorded shortcuts and unbound deletion) |
 | Esc layers | `workspace_panels.rs` `take_panel_escape` → `parts_browser.rs` `take_escape` → `PcbApp::shortcuts` tool cancel → `select` clear | `tests/selection_move.rs` (`group_m_cancels_on_escape_…`) |
 | Alt+Backspace | `PcbApp::shortcuts` → `leave_sheet` (`hierarchy.rs`) | `tests/hierarchy.rs` |
 | Wire Space/Backspace/Enter | `PcbApp::shortcuts` toggles `wire_draft.horizontal_first` for Space, calls `Draft::back` for Backspace, and sets `finish_requested` for Enter; [schematic_canvas/wires.rs](../../crates/app/src/schematic_canvas/wires.rs) `pick` consumes the finish request using the pointer's in-canvas target | `tests/tool_modes.rs` (Enter finish, right-click cancel) |

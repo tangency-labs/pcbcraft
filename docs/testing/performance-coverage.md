@@ -15,6 +15,24 @@ development activity and unmeasured AC/thermal conditions. They are not a contro
 before/after optimization experiment. Follow the [guide](performance-testing.md)
 to collect matched evidence for a change.
 
+### Add-only routing proposal diagnostics (#258)
+
+`board_perf run tools/performance/fixtures/reference-v1.json ENVIRONMENT_JSON 20 REPORT`
+adds five CPU metrics **after** the common replay on the saved project (not a newly
+regenerated recipe). Setup adds a closed outline by command. Each iteration starts
+from that snapshot and checks a fixed R2.1–R3.1 route with five tracks and two
+through vias. `proposal.overlay` probes all seven additions on the completed overlay,
+`proposal.drc` compares baseline and candidate, and `proposal.apply` includes live
+revalidation and publication. Untimed checks require unchanged preview authority,
+no new findings, one revision, the exact additions alongside the original tracks,
+and byte-equivalent documents after one Undo. On a separate classified snapshot,
+`proposal.assigned_overlay` and `proposal.assigned_drc` must flag an assigned via
+0.3 mm from R8.2 under a 0.5 mm class rule.
+
+Report these new boundaries separately from common metrics on older revisions;
+the full reports have different metric sets and are not directly comparable.
+These samples measure neither routing search nor visible interaction latency.
+
 ## Acceptance and remaining measurements
 
 | Requirement | Implemented and exercised | Limit or follow-on owner |

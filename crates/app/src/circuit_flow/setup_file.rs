@@ -42,20 +42,33 @@ pub(super) enum Outcome {
     Imported(Box<Saved>),
 }
 
+/// Keep the native picker alive independently of the panel's result receiver. Both open
+/// and save release focus on worker exit, even if the panel has stopped polling.
+pub(super) struct Picker {
+    _guard: crate::native_picker::NativePicker,
+    save: Option<Saved>,
+}
+
+impl Picker {
+    /// Acquire the picker guard before spawning the worker, including while it waits to start.
+    pub(super) fn new(ctx: &egui::Context, save: Option<Saved>) -> Self {
+        Self { _guard: crate::native_picker::NativePicker::start(ctx), save }
+    }
+
+    /// Export a supplied setup or import otherwise. Ignore a disconnected receiver and drop
+    /// the guard when the worker returns, whether or not the result was delivered.
+    fn run(self, sender: mpsc::Sender<Result<Outcome, String>>) {
+        let result = if let Some(setup) = self.save { export(setup) } else { import() };
+        let _ = sender.send(result);
+    }
+}
+
 /// Run the dialog and versioned, 64 KiB file operation independently of the editor.
 /// Cancellation returns its own outcome. Dropping the receiver does not interrupt native I/O.
 pub(super) fn pick(ctx: &egui::Context, save: Option<Saved>) -> Result<mpsc::Receiver<Result<Outcome, String>>, String> {
     let (sender, receiver) = mpsc::channel();
-    let repaint = ctx.clone();
-    let viewport = ctx.viewport_id();
-    std::thread::Builder::new()
-        .name("simulation-setup-file".into())
-        .spawn(move || {
-            let result = if let Some(setup) = save { export(setup) } else { import() };
-            let _ = sender.send(result);
-            repaint.request_repaint_of(viewport);
-        })
-        .map_err(|error| error.to_string())?;
+    let picker = Picker::new(ctx, save);
+    std::thread::Builder::new().name("simulation-setup-file".into()).spawn(move || picker.run(sender)).map_err(|error| error.to_string())?;
     Ok(receiver)
 }
 
