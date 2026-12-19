@@ -72,6 +72,31 @@ fn export_step_writes_the_assembly_through_mcp() {
     assert_eq!(occurrences(&std::fs::read(&board).unwrap()), 3);
 }
 
+/// Discovery marks `pcb.export_step` `"allowed": false` exactly where `execute` refuses it with
+/// `out_of_scope`: in a read-only session, in the detailed list and in `describe_command`, and
+/// `allowed_only` leaves it out there. An edit session lists it unmarked.
+#[test]
+fn discovery_marks_export_step_refused_in_a_read_only_session() {
+    for scope in [SessionScope::ReadOnly, SessionScope::Edit] {
+        let refused = scope == SessionScope::ReadOnly;
+        let not_allowed = json!(false);
+        let mark = refused.then_some(&not_allowed);
+        let mut cli = cli(scope);
+        let listed = pcbcraft_mcp::call_tool(&mut cli, "list_commands", &json!({"detail": true}), None);
+        let commands = listed["structuredContent"]["commands"].as_array().unwrap();
+        let step = commands.iter().find(|command| command["id"] == EXPORT_STEP_COMMAND).unwrap();
+        assert_eq!(step.get("allowed"), mark, "{scope:?}: {step}");
+        let allowed = pcbcraft_mcp::call_tool(&mut cli, "list_commands", &json!({"detail": true, "allowed_only": true}), None);
+        let allowed = allowed["structuredContent"]["commands"].as_array().unwrap();
+        assert_eq!(allowed.iter().any(|command| command["id"] == EXPORT_STEP_COMMAND), !refused, "{scope:?}");
+        let described = pcbcraft_mcp::call_tool(&mut cli, "describe_command", &json!({"command": EXPORT_STEP_COMMAND}), None);
+        assert_eq!(described["structuredContent"]["command"].get("allowed"), mark, "{scope:?}: {described}");
+        for picture in [RENDER_SNAPSHOT_COMMAND, RENDER_SHEET_COMMAND, RENDER_LAYOUT_COMMAND] {
+            assert!(commands.iter().find(|command| command["id"] == picture).unwrap().get("allowed").is_none(), "{picture}");
+        }
+    }
+}
+
 /// Refusals are coded and write nothing: a read-only session, bad parameters, an existing file
 /// and a destination inside the opened project folder.
 #[test]

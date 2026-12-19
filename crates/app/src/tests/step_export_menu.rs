@@ -1,5 +1,6 @@
-//! File › Export STEP…: the form gives the board assembly of `pcb.export_step` to the export
-//! slot, and a board it cannot export keeps the form open with the reason.
+//! File › Export STEP…: the form runs the export of `pcb.export_step` on a worker, then gives
+//! the board assembly to the export slot, and a board it cannot export keeps the form open with
+//! the reason.
 
 use super::*;
 use crate::render_workspace::step_export;
@@ -24,6 +25,20 @@ fn apply(h: &mut Harness<'_, PcbApp>, id: &str, mut params: Value) {
     h.run();
 }
 
+/// Draw frames until the form's export worker has reported, for at most a minute. The worker
+/// asks for a repaint when it reports; the next frame takes its result.
+fn finish_export(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..6000 {
+        if !matches!(&h.state().dialog, Dialog::StepExport(edit) if edit.running()) {
+            h.run();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run_steps(1);
+    }
+    panic!("the STEP export worker did not report within a minute");
+}
+
 /// The assembly the command writes for the open project.
 fn expected(h: &Harness<'_, PcbApp>, options: step_export::Options) -> Vec<u8> {
     let session = &h.state().session;
@@ -33,7 +48,8 @@ fn expected(h: &Harness<'_, PcbApp>, options: step_export::Options) -> Vec<u8> {
 }
 
 /// Without an outline the form stays open with the reason and saves nothing. Once the board
-/// has one and a finished thickness, Export saves the command's bytes as `<project>.step`.
+/// has one and a finished thickness, Export runs on the worker and saves the command's bytes as
+/// `<project>.step`.
 #[test]
 fn the_file_menu_exports_the_board_assembly() {
     let mut h = harness();
@@ -46,6 +62,7 @@ fn the_file_menu_exports_the_board_assembly() {
     click_handle(&mut h, "file:export_step");
     assert!(matches!(h.state().dialog, Dialog::StepExport(_)), "{:?}", h.state().dialog);
     click_handle(&mut h, "dialog:step_export:ok");
+    finish_export(&mut h);
     let Dialog::StepExport(edit) = &h.state().dialog else { panic!("the form stays open") };
     assert!(format!("{edit:?}").contains("draw a closed Board Outline"), "{edit:?}");
     assert!(h.state().fabrication_exports.captured_file.is_none());
@@ -68,6 +85,7 @@ fn the_file_menu_exports_the_board_assembly() {
     click(&mut h, "File");
     click_handle(&mut h, "file:export_step");
     click_handle(&mut h, "dialog:step_export:ok");
+    finish_export(&mut h);
     assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
     let (name, saved) = h.state_mut().fabrication_exports.captured_file.take().expect("the STEP file was handed to the save worker");
     assert!(name.ends_with(".step"), "{name}");

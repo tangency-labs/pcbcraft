@@ -639,11 +639,14 @@ impl Backend for CliHeadless {
         self.inner.scope()
     }
 
+    /// The picture and inspection commands run in every scope; `pcb.export_step` writes a file,
+    /// so only an edit-scope session admits it, the same check `execute_export_step` applies.
     fn admits_command(&self, id: &str) -> bool {
-        matches!(
-            id,
-            RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND | EXPORT_STEP_COMMAND | inspection::MEASURE | inspection::SECTION
-        ) || self.inner.admits_command(id)
+        match id {
+            EXPORT_STEP_COMMAND => self.scope() == Some(SessionScope::Edit),
+            RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND | inspection::MEASURE | inspection::SECTION => true,
+            _ => self.inner.admits_command(id),
+        }
     }
 
     fn describe(&self) -> String {

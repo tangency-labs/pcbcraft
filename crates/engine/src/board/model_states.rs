@@ -285,6 +285,16 @@ impl Project {
         self.model_rows(Some(catalog), true).1
     }
 
+    /// The placed models of [`Project::placed_models_with_catalog`] (or of
+    /// [`Project::placed_models`] without a catalog), with every placed footprint's row as far
+    /// as the snapshot can classify it. A footprint with no placed model keeps the state and
+    /// reason that leave it without one: `no_body`, `unbound`, `record_missing`,
+    /// `geometry_unavailable` or `hash_mismatch`. A row whose model is placed stays `unbound`
+    /// until its bytes are read, so its state says nothing about the model yet.
+    pub fn placed_models_and_rows(&self, catalog: Option<&Catalog>) -> (Vec<Row>, Vec<PlacedModel>) {
+        self.model_rows(catalog, true)
+    }
+
     /// Remember embedded model assets an open found with bytes that differ from the record.
     pub(crate) fn reject_model_assets(&mut self, paths: BTreeSet<String>) {
         Arc::make_mut(&mut self.rejected_model_assets).extend(paths);

@@ -18,7 +18,7 @@ use pcbcraft_board_solid::{
 use pcbcraft_engine::{
     Project,
     board::{
-        model_states::{ModelPlacement, PlacedModel},
+        model_states::{ModelPlacement, PlacedModel, Row, State},
         setup::{Side, Stratum},
         view::{BoardTarget, BoardView, CopperLayers, PadLand},
     },
@@ -136,7 +136,13 @@ pub fn export(project: &Project, board: BoardView<'_>, catalog: Option<&Catalog>
     let mut failed = BTreeMap::new();
     if options.include_components {
         let fallback = Catalog::default();
-        let placed = catalog.map_or_else(|| project.placed_models(), |catalog| project.placed_models_with_catalog(catalog));
+        let (rows, placed) = project.placed_models_and_rows(catalog);
+        // Why a footprint has no placed model, as the model states report it.
+        for row in rows {
+            if let Some(reason) = missing_model(&row) {
+                failed.insert(row.footprint, reason);
+            }
+        }
         let catalog = catalog.unwrap_or(&fallback);
         // Each footprint's placements; an imported footprint can carry several bodies.
         let mut uses: BTreeMap<String, Vec<(usize, ModelPlacement)>> = BTreeMap::new();
@@ -196,6 +202,19 @@ pub fn export(project: &Project, board: BoardView<'_>, catalog: Option<&Catalog>
         unbound,
         copper_layers: copper.into_iter().map(|(layer, _)| layer).collect(),
         step: built.step,
+    })
+}
+
+/// Why a footprint's row leaves it with no model to place, or `None` for a row whose model is
+/// placed and read by the export (those rows stay `unbound` until their bytes are read).
+fn missing_model(row: &Row) -> Option<String> {
+    let reason = |fallback: &str| row.reason.clone().unwrap_or_else(|| fallback.to_owned());
+    Some(match row.state {
+        State::NoBody => "the package has no 3D body".to_owned(),
+        State::RecordMissing => reason("the project does not pin this model record"),
+        State::GeometryUnavailable => reason("the project does not carry the model bytes"),
+        State::HashMismatch => reason("the model bytes differ from the record"),
+        State::Unbound | State::KernelUnavailable | State::Unreadable | State::Bound => return None,
     })
 }
 

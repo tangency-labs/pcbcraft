@@ -15,9 +15,10 @@ never change the project.
   [geometry kernel](../design/geometry-kernel.md#board-assembly). Its occurrence
   is named `board`.
 - **One occurrence per placed footprint with a readable model**, named by its
-  reference designator (`R1`, `U3`). A reference that is empty or that another
+  reference designator (`R1`, `U3`). A reference that another written
   placement also has is followed by the placement ID, as in
-  `R? (footprint-12)`, so each name still means one part. Each model is
+  `R? (footprint-12)`, and an empty reference is replaced by the placement ID,
+  so each name still means one part. Each model is
   written once however often it is placed at the same scale, and is posed as
   the [3D board view](board-3d-view.md#component-models) shows it: the record's
   source frame, the binding's scale, alignment and KiCad angle convention,
@@ -42,10 +43,17 @@ never change the project.
 
 Every route reports the parts written, the parts left out by the
 do-not-populate option (with `do_not_populate` or `pending_removal`), and the
-placed footprints that got no body (`unbound`) with the reason: no model is
-bound, the model bytes are missing or differ from the record, or the STEP
-reader refused one of its solids. An unbound part never fails the export; a
-model with a refused solid is left out whole rather than written in part.
+placed footprints that got no body (`unbound`) with the reason, in the words
+of the [model states](../design/3d-model-records.md#model-states) where they
+apply: no model is bound, the package has no 3D body, the project does not pin
+the model record, the project does not carry the model bytes, the bytes differ
+from the record, or the STEP reader refused one of its solids. An unbound part
+never fails the export; a model with a refused solid is left out whole rather
+than written in part.
+
+In the editor the export runs in the background: the form shows a progress
+line until the file is ready, then the system Save dialog asks where to put it.
+**Cancel** closes the form and drops an export still running.
 
 ## Refusals
 
@@ -56,8 +64,9 @@ model with a refused solid is left out whole rather than written in part.
   rather than approximated.
 - A board whose Board Setup declares no finished thickness; bottom parts sit on
   the bottom surface, so no nominal value stands in for it.
-- An existing output file is never replaced. The CLI and MCP also refuse a
-  destination inside the opened split project folder.
+- The CLI and MCP never replace an existing file, and refuse a destination
+  inside the opened split project folder. In the editor the system Save dialog
+  chooses the file and asks before replacing one.
 - `pcb.export_step` runs only in edit-scope sessions; a `--read-only` session
   refuses it with `out_of_scope`.
 

@@ -129,9 +129,9 @@ opens as a component per part. The caller supplies the models and binds each to
 a placed footprint with an alignment in the model frame. The board is one
 product at the identity, each used model one product written once, and each bound
 footprint one occurrence named by its reference designator at the component pose
-in the board/1 frame. A reference that is empty or shared by another bound
-footprint is followed by the footprint ID (`R? (footprint-12)`); an empty one is
-the footprint ID alone. `BoardAssembly::build_parts` takes models of several
+in the board/1 frame. A reference shared by another bound footprint is
+followed by the footprint ID (`R? (footprint-12)`); an empty reference is
+replaced by the footprint ID. `BoardAssembly::build_parts` takes models of several
 bodies each, and fixed parts (such as copper) placed once at the identity after
 the board:
 
