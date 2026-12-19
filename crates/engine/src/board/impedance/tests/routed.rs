@@ -127,6 +127,19 @@ fn add_via(session: &mut Session, board: Uuid, at: Point) {
         .unwrap();
 }
 
+/// Add a through via at `at` assigned explicitly to `target`.
+fn add_net_via(session: &mut Session, board: Uuid, target: &Value, at: Point) {
+    let params = json!({
+        "board": board,
+        "target": target,
+        "at": at,
+        "via_diameter_nm": 500_000,
+        "via_drill_nm": 300_000,
+        "expected_revision": session.revision(),
+    });
+    session.apply(ADD_VIA, &params).unwrap();
+}
+
 /// Route a two-layer net (L1 microstrip 0.2 mm + via + L3 symmetric stripline 0.15 mm) and verify
 /// each group's impedance matches direct single-section solves byte-for-byte (0 ppm difference).
 #[test]
@@ -135,19 +148,15 @@ fn two_layer_net_reports_two_groups_matching_direct_solves() {
     let start = Point { x_nm: 40_000_000, y_nm: 40_000_000 };
     let via = Point { x_nm: 50_000_000, y_nm: 40_000_000 };
     let inner_end = Point { x_nm: 50_000_000, y_nm: 48_000_000 };
-    f.session
-        .apply(
-            ADD_VIA,
-            &json!({"board": f.board, "target": f.net_a, "at": start, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": f.session.revision()}),
-        )
-        .unwrap();
+    add_net_via(&mut f.session, f.board, &f.net_a, start);
     add_via(&mut f.session, f.board, via);
     let front_ids = add_tracks(&mut f.session, f.board, f.l1, 200_000, &[start, via]);
     let inner_ids = add_tracks(&mut f.session, f.board, f.l3, 150_000, &[via, inner_end]);
     assert_eq!(front_ids.len(), 1);
     assert_eq!(inner_ids.len(), 1);
 
-    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let selector = json!({"frequency_hz": 1_000_000_000});
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "selector": selector})).unwrap();
     let report = &reply["routed_impedance"];
     assert_eq!(report["version"], REPORT_VERSION);
     assert_eq!(report["board"]["board"], json!(f.board));
@@ -201,6 +210,7 @@ fn two_layer_net_reports_two_groups_matching_direct_solves() {
                 "topology": "symmetric_stripline",
                 "mode": "forward",
                 "width_nm": 150_000,
+                "selector": selector,
             }),
         )
         .unwrap();
@@ -227,12 +237,7 @@ fn same_width_segments_merge_into_one_group_including_arcs() {
     let tail = Point { x_nm: 49_000_000, y_nm: 42_000_000 };
     let wide_end = Point { x_nm: 54_000_000, y_nm: 42_000_000 };
 
-    f.session
-        .apply(
-            ADD_VIA,
-            &json!({"board": f.board, "target": f.net_a, "at": start, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": f.session.revision()}),
-        )
-        .unwrap();
+    add_net_via(&mut f.session, f.board, &f.net_a, start);
     let t1 = add_tracks(&mut f.session, f.board, f.l1, 200_000, &[start, mid]);
     let arc_id = Uuid::from_u128(0x736f6c76_0000_4000_8000_000000000001);
     f.session
@@ -370,24 +375,14 @@ fn coupling_is_geometry_only_and_bounded() {
     // Place isolated via anchors far from all footprints so pad geometry cannot interfere.
     let a_start = Point { x_nm: 50_000_000, y_nm: 50_000_000 };
     let a_end = Point { x_nm: 60_000_000, y_nm: 50_000_000 };
-    f.session
-        .apply(
-            ADD_VIA,
-            &json!({"board": f.board, "target": f.net_a, "at": a_start, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": f.session.revision()}),
-        )
-        .unwrap();
+    add_net_via(&mut f.session, f.board, &f.net_a, a_start);
     add_tracks(&mut f.session, f.board, f.l1, 200_000, &[a_start, a_end]);
 
     // Route net B on L1 parallel to net A at center-to-center 350_000 nm (edge-to-edge = 150_000 nm).
     let b_via = Point { x_nm: 52_000_000, y_nm: 55_000_000 };
     let b_start = Point { x_nm: 52_000_000, y_nm: 50_350_000 };
     let b_end = Point { x_nm: 58_000_000, y_nm: 50_350_000 };
-    f.session
-        .apply(
-            ADD_VIA,
-            &json!({"board": f.board, "target": f.net_b, "at": b_via, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": f.session.revision()}),
-        )
-        .unwrap();
+    add_net_via(&mut f.session, f.board, &f.net_b, b_via);
     add_tracks(&mut f.session, f.board, f.l1, 200_000, &[b_via, b_start, b_end]);
 
     let default_reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
@@ -429,12 +424,15 @@ fn hatched_reference_plane_reports_unsupported() {
     let max_y = f.pad_a0.y_nm + 2_000_000;
     let points = [(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y)].map(|(x_nm, y_nm)| json!({"x_nm": x_nm, "y_nm": y_nm}));
     let hatched = ZoneOptions { hatch: Some(Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..ZoneOptions::default() };
-    f.session
-        .apply(
-            ADD_ZONE,
-            &json!({"board": f.board, "layer": f.l2, "target": f.net_b, "points": points, "options": hatched, "expected_revision": f.session.revision()}),
-        )
-        .unwrap();
+    let zone_params = json!({
+        "board": f.board,
+        "layer": f.l2,
+        "target": f.net_b,
+        "points": points,
+        "options": hatched,
+        "expected_revision": f.session.revision(),
+    });
+    f.session.apply(ADD_ZONE, &zone_params).unwrap();
 
     let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
     let report = &reply["routed_impedance"];

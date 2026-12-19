@@ -23,7 +23,10 @@ use uuid::Uuid;
 use super::{
     CalculationMode, CalculationStatus, DielectricSelector, ImpedanceRequest, ImpedanceSolver, REPORT_VERSION, Topology, UNVERIFIED_LABEL,
     UnimplementedModelSolver, calculate_impedance, check_selector_shape,
-    command::{CoverRequest, OuterEstimateOptions, SectionOverrides, estimate_outer_report, outer_reference_is_hatched, parse_cover, segments_hit_hatched_zone},
+    command::{
+        CoverRequest, OuterEstimateOptions, SectionOverrides, estimate_outer_report, outer_reference_is_hatched, parse_cover,
+        segments_hit_hatched_zone,
+    },
     command_solver, copper_stratum_index,
 };
 use crate::{
@@ -308,7 +311,10 @@ fn solve_group(
         });
     }
 
-    let front_adjacent = signal_idx.checked_sub(2).and_then(|idx| strata.get(idx)).is_some_and(|s| matches!(s, Stratum::Copper { layer, .. } if *layer == front_ref));
+    let front_adjacent = signal_idx
+        .checked_sub(2)
+        .and_then(|idx| strata.get(idx))
+        .is_some_and(|s| matches!(s, Stratum::Copper { layer, .. } if *layer == front_ref));
     let back_adjacent = strata.get(signal_idx + 2).is_some_and(|s| matches!(s, Stratum::Copper { layer, .. } if *layer == back_ref));
     let topology = if front_adjacent && back_adjacent {
         let front_h = strata.get(signal_idx - 1).and_then(Stratum::thickness_nm);
