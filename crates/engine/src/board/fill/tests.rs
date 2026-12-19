@@ -1647,8 +1647,8 @@ fn unconnected_island_area_limit_selects_its_board_format() {
     // on its own gate, so the newer-release probe moves above the reader ceiling at 85.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/83")).err().unwrap();
     assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"), "{error}");
-    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/96")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/96"), "{error}");
+    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/97")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/97"), "{error}");
     // Format 81 also requires a multi-layer zone, which this board lacks.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/81")).err().unwrap();
     assert!(error.contains("board format 81 requires a zone on several copper layers"), "{error}");
@@ -1713,8 +1713,8 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
     // newer-release probe sits above the reader ceiling at 85.
     let error = decode_documents(&with_header("pcbcraft-board/83")).err().unwrap();
     assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"), "{error}");
-    let error = decode_documents(&with_header("pcbcraft-board/96")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/96; this version reads formats up to pcbcraft-board/95"), "{error}");
+    let error = decode_documents(&with_header("pcbcraft-board/97")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/97; this version reads formats up to pcbcraft-board/96"), "{error}");
 
     // Back to one layer: format 73 and its earlier bytes.
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"layers":[copper_layers(&s)[0]],"expected_revision":s.revision()})).unwrap();
@@ -1801,8 +1801,8 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     // newer-release probe sits above the reader ceiling at 85.
     let error = with_header(&both, "pcbcraft-board/83");
     assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"), "{error}");
-    let error = with_header(&both, "pcbcraft-board/96");
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/96; this version reads formats up to pcbcraft-board/95"), "{error}");
+    let error = with_header(&both, "pcbcraft-board/97");
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/97; this version reads formats up to pcbcraft-board/96"), "{error}");
 
     // A multi-layer zone keeps format 82; without the width it is format 81.
     let zone = view(&s).zones()[0].id;
@@ -2704,6 +2704,15 @@ fn a_hatched_zone_connects_and_checks_like_a_solid_one() {
         let mut older = saved.clone();
         older.insert(path.clone(), String::from_utf8_lossy(&saved[&path]).replacen("pcbcraft-board/95", "pcbcraft-board/88", 1).into_bytes());
         assert!(crate::persistence::decode_documents(&older).unwrap_err().contains("board format"));
+        // Hatched zones coexist with drill and slot limits under format 96 and return to 95 on reset.
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let with_limits = crate::board::rules::Values { min_non_plated_drill_nm: 300_000, ..Default::default() };
+        s.apply(crate::board::rules::SET_RULES, &crate::board::rules::set_rules_params(board, s.revision(), Some(with_limits))).unwrap();
+        let combined = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+        assert!(String::from_utf8_lossy(&combined[&path]).contains("pcbcraft-board/96"));
+        assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&combined).unwrap()).unwrap(), combined);
+        s.apply("edit.undo", &serde_json::Value::Null).unwrap();
+        assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), saved);
         set_hatch(&mut s, serde_json::Value::Null).unwrap();
         assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), plain);
     }

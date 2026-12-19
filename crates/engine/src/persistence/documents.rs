@@ -85,6 +85,9 @@ pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
 /// comment on, also after the last one is deleted, because the project then still owns its
 /// `comments` folder. Earlier readers report a newer file instead of dropping the comments.
 pub(crate) const COMMENT_PROJECT_FORMAT: &str = "pcbcraft-project/79";
+/// Project/79 (with `comments` optional through the `"comments": true` flag) plus at least one
+/// plated drill or slot override on a net class.
+pub(crate) const CLASS_HOLE_PROJECT_FORMAT: &str = "pcbcraft-project/80";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -353,6 +356,8 @@ pub(crate) const READABLE_TEXT_BOARD_FORMAT: &str = "pcbcraft-board/94";
 /// setting in a zone's options. Written whenever a zone is hatched, and requires one, so a release
 /// that reads formats up to 94 reports the board as newer instead of refusing an unknown option.
 pub(crate) const HATCHED_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/95";
+/// Format 95 vocabulary, all optional, plus at least one non-default drill or slot limit.
+pub(crate) const HOLE_LIMIT_BOARD_FORMAT: &str = "pcbcraft-board/96";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -435,13 +440,14 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
                     | COMMENT_PROJECT_FORMAT
+                    | CLASS_HOLE_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78` and `/79` do when their `simulation_setup`
-/// field is true.
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79` and `/80` do when their
+/// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
@@ -453,15 +459,27 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
         header.format == SIMULATION_SETUP_PROJECT_FORMAT
             || (matches!(
                 header.format.as_str(),
-                CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT
+                CLASS_THERMAL_PROJECT_FORMAT
+                    | ALTERNATES_PROJECT_FORMAT
+                    | PAGE_REFERENCE_PROJECT_FORMAT
+                    | COMMENT_PROJECT_FORMAT
+                    | CLASS_HOLE_PROJECT_FORMAT
             ) && header.simulation_setup == Some(true))
     })
 }
 
-/// Whether this entry point owns the top-level `comments` folder, as every `pcbcraft-project/79`
-/// does. In other projects that folder belongs to the user.
+/// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
+/// does, and `/80` does when its `comments` field is true. In other projects that folder belongs
+/// to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
-    document_format(entry).as_deref() == Some(COMMENT_PROJECT_FORMAT)
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        #[serde(default)]
+        comments: Option<bool>,
+    }
+    serde_json::from_slice::<Header>(entry)
+        .is_ok_and(|header| header.format == COMMENT_PROJECT_FORMAT || (header.format == CLASS_HOLE_PROJECT_FORMAT && header.comments == Some(true)))
 }
 
 /// Whether any placed part in the project pins a 3D model record.
@@ -487,11 +505,14 @@ struct EnvelopeNeeds {
     alternates: bool,
     page_references: bool,
     comments: bool,
+    class_hole_limits: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.comments {
+    if needs.class_hole_limits {
+        CLASS_HOLE_PROJECT_FORMAT
+    } else if needs.comments {
         COMMENT_PROJECT_FORMAT
     } else if needs.page_references {
         PAGE_REFERENCE_PROJECT_FORMAT
@@ -536,6 +557,7 @@ fn project_write_format(project: &Project) -> &'static str {
         variable_names: has_variable_net_names(project),
         simulation_setup: !project.simulation_setups.is_empty(),
         class_thermal: project.net_classes.has_thermal(),
+        class_hole_limits: project.net_classes.has_hole_limits(),
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
         comments: project.owns_comments,
@@ -640,9 +662,12 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/78, which requires it, and /79: how page references are shown.
+    /// Project/78, which requires it, and /79 or /80: how page references are shown.
     #[serde(default, deserialize_with = "present")]
     page_references: Option<crate::page_references::Settings>,
+    /// Project/80 and later: true when the project owns the `comments` folder, otherwise omitted.
+    #[serde(default, deserialize_with = "present")]
+    comments: Option<bool>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
@@ -747,7 +772,8 @@ impl ProjectDocument {
             | CLASS_THERMAL_PROJECT_FORMAT
             | ALTERNATES_PROJECT_FORMAT
             | PAGE_REFERENCE_PROJECT_FORMAT
-            | COMMENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | COMMENT_PROJECT_FORMAT
+            | CLASS_HOLE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1029,7 +1055,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
     let mut comments = crate::review_comments::Comments::new();
     for (path, bytes) in documents.iter().filter(|(path, _)| path.strip_prefix("comments/").is_some_and(|name| !name.contains('/'))) {
         if !owned {
-            return Err(format!("{path}: review comments require {COMMENT_PROJECT_FORMAT}."));
+            return Err(format!("{path}: review comments require {COMMENT_PROJECT_FORMAT} or comments in {CLASS_HOLE_PROJECT_FORMAT}."));
         }
         refuse_newer_tag(path, bytes, crate::review_comments::FORMAT)?;
         let comment = crate::review_comments::Comment::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
@@ -1075,7 +1101,9 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// Project/79 accepts every project/75 record, class thermal settings included, each optional, and
 /// reads each `comments/<id>.json` as one review comment. A header without any comment document is
 /// accepted as a project without comments. It is also written after the last comment is deleted,
-/// so a comment that another branch adds is still read after a merge.
+/// so a comment that another branch adds is still read after a merge. Project/80 accepts every
+/// project/79 record (owning `comments` only when `"comments": true` is present) and requires at
+/// least one plated drill or slot override on a net class.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
@@ -1104,9 +1132,10 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// formats 92 to 95 accept. Format 93 accepts every format 92 record, each optional, and requires
 /// a matching-group pair member or pair skew limit, which earlier formats refuse. Format 94 adds required
 /// non-default text readability to the optional format 93 vocabulary. Format 95 accepts every
-/// format 94 record, each optional, and requires a hatched zone. Only formats
-/// 88 to 95 accept the solder mask rule, only formats 89 to 95 accept path members, and only
-/// formats 87 to 95 accept slanted witnesses.
+/// format 94 record, each optional, and requires a hatched zone. Format 96 accepts every format 95
+/// record, each optional, and requires at least one non-default drill or slot limit. Only formats
+/// 88 to 96 accept the solder mask rule, only formats 89 to 96 accept path members, and only
+/// formats 87 to 96 accept slanted witnesses.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1118,23 +1147,47 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
     // a component with alternate parts. Project/78 makes those optional as well and requires
     // `page_references`. Project/79 makes that optional too, and owns the review comments.
-    let comment_format = project.format == COMMENT_PROJECT_FORMAT;
+    // Project/80 makes comments optional through `"comments": true` and requires class drill or slot limits.
+    let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
+    let comment_header = project.format == COMMENT_PROJECT_FORMAT;
+    let comment_format = match (project.format.as_str(), project.comments) {
+        (COMMENT_PROJECT_FORMAT, None) | (CLASS_HOLE_PROJECT_FORMAT, Some(true)) => true,
+        (CLASS_HOLE_PROJECT_FORMAT, Some(false)) => {
+            return Err(format!("{ENTRY_POINT}: comments is true or omitted."));
+        }
+        (format, Some(_)) => return Err(format!("{ENTRY_POINT}: comments not allowed in {format}.")),
+        (_, None) => false,
+    };
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
-    let page_references = match (page_reference_format || comment_format, project.page_references.take()) {
+    let page_references = match (page_reference_format || comment_header || class_hole_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
         (false, None) => None,
-        (true, None) if comment_format => None,
+        (true, None) if comment_header || class_hole_format => None,
         (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
     };
     let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
     let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
     // The formats that accept every earlier record, each of them optional.
-    let open_format = page_reference_format || comment_format;
+    let open_format = page_reference_format || comment_header || class_hole_format;
     let variable_format = open_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
         (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(false)) => {
+        | (
+            CLASS_THERMAL_PROJECT_FORMAT
+            | ALTERNATES_PROJECT_FORMAT
+            | PAGE_REFERENCE_PROJECT_FORMAT
+            | COMMENT_PROJECT_FORMAT
+            | CLASS_HOLE_PROJECT_FORMAT,
+            Some(true),
+        ) => true,
+        (
+            CLASS_THERMAL_PROJECT_FORMAT
+            | ALTERNATES_PROJECT_FORMAT
+            | PAGE_REFERENCE_PROJECT_FORMAT
+            | COMMENT_PROJECT_FORMAT
+            | CLASS_HOLE_PROJECT_FORMAT,
+            Some(false),
+        ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
@@ -1161,7 +1214,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT} or {COMMENT_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT} or {CLASS_HOLE_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1602,6 +1655,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
+    if class_hole_format != net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits) {
+        return Err(format!("Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, and that format requires at least one limit."));
+    }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
     if has_thermal && !class_thermal_format && !alternates_format && !open_format {
         return Err(format!(
@@ -2007,7 +2063,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Format 93 accepts every format 92 record, each optional, and requires a matching-group pair
     // member or pair skew limit. Format 94 adds required non-default text readability to the
     // optional format 93 vocabulary. Format 95 accepts every format 94 record, each optional, and
-    // requires a hatched zone.
+    // requires a hatched zone. Format 96 accepts every format 95 record, each optional, and
+    // requires at least one non-default drill or slot limit.
     let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
     let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
     let slanted_format = board.format == SLANTED_RELATION_BOARD_FORMAT;
@@ -2017,17 +2074,23 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let code_format = board.format == CODE_DRAWING_BOARD_FORMAT;
     let parallel_run_format = board.format == PARALLEL_RUN_BOARD_FORMAT;
     let pair_member_format = board.format == PAIR_MEMBER_BOARD_FORMAT;
+    let hole_limit_format = board.format == HOLE_LIMIT_BOARD_FORMAT;
+    if hole_limit_format != board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits()) {
+        return Err(format!("board.json: drill and slot limits require {HOLE_LIMIT_BOARD_FORMAT}, and that format requires at least one limit."));
+    }
     let readable_text_format = board.format == READABLE_TEXT_BOARD_FORMAT;
     let hatch_format = board.format == HATCHED_ZONE_BOARD_FORMAT;
+    let hatch_vocabulary = hatch_format || hole_limit_format;
+    let readable_text_vocabulary = readable_text_format || hatch_vocabulary;
     let silkscreen = board
         .silkscreen
         .as_ref()
         .map(|raw| {
             let text_readability = match raw.text_readability {
                 Some(mode) => {
-                    if !readable_text_format && !hatch_format {
+                    if !readable_text_vocabulary {
                         return Err(format!(
-                            "board.json: silkscreen text_readability requires board format {READABLE_TEXT_BOARD_FORMAT} or {HATCHED_ZONE_BOARD_FORMAT} and must be omitted when off"
+                            "board.json: silkscreen text_readability requires board format {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT} or {HOLE_LIMIT_BOARD_FORMAT} and must be omitted when off"
                         ));
                     }
                     if mode.is_default() {
@@ -2044,7 +2107,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if readable_text_format && silkscreen.is_none_or(|settings| settings.text_readability.is_default()) {
         return Err(format!("board.json: board format {READABLE_TEXT_BOARD_FORMAT} requires a non-default silkscreen text_readability"));
     }
-    let parallel_run_vocabulary = parallel_run_format || pair_member_format || readable_text_format || hatch_format;
+    let parallel_run_vocabulary = parallel_run_format || pair_member_format || readable_text_vocabulary;
     let path_member_vocabulary = path_member_format || follow_format || code_format || parallel_run_vocabulary;
     let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format || mask_rule_format || path_member_vocabulary;
     let has_code = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| item.code.is_some()));
@@ -2102,9 +2165,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if pair_member_format && !has_pair_matching {
         return Err(format!("board.json: missing pair member or pair skew limit in {PAIR_MEMBER_BOARD_FORMAT}; that format requires one."));
     }
-    if has_pair_matching && !pair_member_format && !readable_text_format && !hatch_format {
+    if has_pair_matching && !pair_member_format && !readable_text_vocabulary {
         return Err(format!(
-            "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT} or {HATCHED_ZONE_BOARD_FORMAT}."
+            "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT} or {HOLE_LIMIT_BOARD_FORMAT}."
         ));
     }
     if board.setup.is_none() && has_stitch_groups {
@@ -2565,7 +2628,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            DIMENSION_FOLLOW_BOARD_FORMAT
+            HOLE_LIMIT_BOARD_FORMAT
+            | DIMENSION_FOLLOW_BOARD_FORMAT
             | PARALLEL_RUN_BOARD_FORMAT
             | HATCHED_ZONE_BOARD_FORMAT
             | PAIR_MEMBER_BOARD_FORMAT
@@ -2604,7 +2668,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            DIMENSION_FOLLOW_BOARD_FORMAT
+            HOLE_LIMIT_BOARD_FORMAT
+            | DIMENSION_FOLLOW_BOARD_FORMAT
             | PARALLEL_RUN_BOARD_FORMAT
             | HATCHED_ZONE_BOARD_FORMAT
             | PAIR_MEMBER_BOARD_FORMAT
@@ -3154,8 +3219,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if combined_island_area_format && !has_driving && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
         return Err("board.json: board format 82 requires a zone minimum width or a driving relation".into());
     }
-    if hatch_format != zones.iter().any(|zone| zone.options.hatch.is_some()) {
-        return Err(format!("board.json: hatched zones require board format {HATCHED_ZONE_BOARD_FORMAT}, and that format requires one."));
+    let has_hatched = zones.iter().any(|zone| zone.options.hatch.is_some());
+    if (hatch_format && !has_hatched) || (has_hatched && !hatch_vocabulary) {
+        return Err(format!(
+            "board.json: hatched zones require board format {HATCHED_ZONE_BOARD_FORMAT} or {HOLE_LIMIT_BOARD_FORMAT}, and {HATCHED_ZONE_BOARD_FORMAT} requires one."
+        ));
     }
     if zone_min_width_format && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
         return Err(format!("board.json: board format {format_number} requires a zone minimum width"));
@@ -3341,7 +3409,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = COMMENT_PROJECT_FORMAT;
+    const NEWEST: &'static str = CLASS_HOLE_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3363,7 +3431,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = HATCHED_ZONE_BOARD_FORMAT;
+    const NEWEST: &'static str = HOLE_LIMIT_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3969,6 +4037,7 @@ impl DocumentsEncoder {
                         variable_names: self.header.has_variable_names,
                         simulation_setup: !p.simulation_setups.is_empty(),
                         class_thermal: p.net_classes.has_thermal(),
+                        class_hole_limits: p.net_classes.has_hole_limits(),
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
                         comments: p.owns_comments,
@@ -4051,8 +4120,16 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /75, /76, /78 and /79 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some() || p.owns_comments)
+                    // /80 owns the comments folder only through this flag; /79 owns it implicitly.
+                    if p.net_classes.has_hole_limits() && p.owns_comments {
+                        self.bytes.extend_from_slice(b"  \"comments\": true,\n");
+                    }
+                    // /75, /76, /78, /79 and /80 own the setup document only through this flag; /74 owns it implicitly.
+                    if (p.net_classes.has_hole_limits()
+                        || p.net_classes.has_thermal()
+                        || self.header.has_alternates
+                        || p.page_reference_settings.is_some()
+                        || p.owns_comments)
                         && !p.simulation_setups.is_empty()
                     {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
@@ -5454,7 +5531,7 @@ impl BoardHeaderSteps {
 /// The pad-override marker preserves the format-60 flag when a newer feature (reference intent,
 /// a drawing arc, a via stitch group, a slanted dimension, a solder mask rule, a matching-group
 /// path member, Keep layout, a code, a parallel run limit, or a matching-group pair member or pair
-/// skew limit, readable text, or a hatched zone) takes precedence and there are no remaining pad overrides to recover it from.
+/// skew limit, readable text, a hatched zone, or a drill or slot limit) takes precedence and there are no remaining pad overrides to recover it from.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
     let board = &project.board;
     if board.pad_override_format
@@ -5469,7 +5546,8 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
             || board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty())
             || crate::board::matching_groups::has_pair_matching(&board.matching_groups)
             || board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default())
-            || board.zones.iter().any(|zone| zone.options.hatch.is_some()))
+            || board.zones.iter().any(|zone| zone.options.hatch.is_some())
+            || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits()))
         && !checks.placement_format.has_pad_overrides
     {
         bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
@@ -5610,7 +5688,8 @@ impl BoardDrawingFormat {
     }
 }
 
-/// Select the native writer's generation from the board's features. A hatched zone needs format 95.
+/// Select the native writer's generation from the board's features. A non-default drill or slot
+/// limit needs format 96. Otherwise a hatched zone needs format 95.
 /// Otherwise readable text needs format 94. Otherwise a matching-group pair
 /// member or pair skew limit needs format 93, otherwise a parallel run limit needs format 92, otherwise a code drawing needs format 91, otherwise Keep layout needs format 90, and each carries every lower record optionally. Otherwise
 /// a matching-group path member needs format 89, then a solder mask rule needs format 88. A relation witness on a slanted edge
@@ -5655,7 +5734,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if board.zones.iter().any(|zone| zone.options.hatch.is_some()) {
+    if board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits()) {
+        HOLE_LIMIT_BOARD_FORMAT
+    } else if board.zones.iter().any(|zone| zone.options.hatch.is_some()) {
         HATCHED_ZONE_BOARD_FORMAT
     } else if board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default()) {
         READABLE_TEXT_BOARD_FORMAT

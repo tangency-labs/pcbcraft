@@ -1946,17 +1946,27 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(definitions.pop(), Some(json!("capacitor-1206")));
                 assert_eq!(definitions.pop(), Some(json!("capacitor-0805")));
             }
-            // Optional report paging (#276), drill-spacing (#906) and solder mask sliver (#1217)
-            // inputs; every other check field is unchanged.
+            // Optional report paging (#276), drill-spacing (#906), solder mask sliver (#1217)
+            // and per-hole-kind drill range inputs; every other check field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
                 for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {
                     assert!(props.remove(field).is_some(), "{field}");
+                }
+                // Each request-local drill and slot limit has the saved limit's bounds.
+                let saved = &current["commands"][crate::board::rules::SET_RULES]["params"]["properties"];
+                for field in board::rules::HOLE_DRILL_LIMIT_FIELDS {
+                    assert_eq!(props.remove(*field).as_ref(), Some(&saved[*field]), "{field}");
                 }
             }
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
                 assert!(props.remove("solder_mask").is_some());
                 assert!(props.remove("parallel_runs").is_some());
+                for field in board::rules::HOLE_DRILL_LIMIT_FIELDS {
+                    let limit = props.remove(*field).unwrap();
+                    let nested = props["rules"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                    assert_eq!(nested.remove(*field), Some(limit), "{field}");
+                }
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("variant").is_some());
@@ -2071,7 +2081,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::SET_SYMBOL_FIELDS => {
                 assert_eq!(props.remove("simulation_source"), Some(crate::schematic::source::schema()));
             }
-            // Optional zone connection settings of a net class (#304).
+            // Optional zone connection settings of a net class (#304) and per-hole-kind plated
+            // drill/slot rules.
             crate::net_classes::CREATE | crate::net_classes::UPDATE => {
                 assert!(props.remove("clearance_to").is_some());
                 let length = json!({"type": "integer", "minimum": 10_000, "maximum": 10_000_000});
@@ -2085,6 +2096,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                     },
                 });
                 assert_eq!(props.remove("thermal"), Some(thermal), "{name}");
+                let rules = props["rules"]["properties"].as_object_mut().unwrap();
+                for field in ["min_plated_drill_nm", "max_plated_drill_nm", "min_plated_slot_width_nm", "max_plated_slot_width_nm"] {
+                    assert!(rules.remove(field).is_some(), "{name}:{field}");
+                }
             }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {

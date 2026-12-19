@@ -667,6 +667,21 @@ fn newer(path: &str, found: &str, newest: &str) -> String {
     format!("{path}: saved by a newer PCBCraft in format {found}; this version reads formats up to {newest}.")
 }
 
+/// A reader that supports review comments but not class hole limits must refuse the saved entry.
+#[test]
+fn a_format_80_project_with_class_hole_limits_is_refused_by_a_format_79_reader() {
+    use super::documents::{COMMENT_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":500_000}}));
+    let saved = documents(&s);
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    let format = entry["format"].as_str().unwrap();
+    assert_eq!(format, "pcbcraft-project/80");
+    let refused = refuse_newer_format(ENTRY_POINT, format, COMMENT_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/80", "pcbcraft-project/79"));
+}
+
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
@@ -681,9 +696,9 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::COMMENT_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::CLASS_HOLE_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::HATCHED_ZONE_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::HOLE_LIMIT_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -718,7 +733,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::HATCHED_ZONE_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::HOLE_LIMIT_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
