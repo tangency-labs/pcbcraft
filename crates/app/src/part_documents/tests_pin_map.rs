@@ -653,15 +653,7 @@ fn save_to_project_preserves_pending_remap_until_applied_or_cancelled() {
 
     let mut app = PcbApp::default();
     app.session.open_snapshot(project);
-    let base = app
-        .project_library_inventory()
-        .unwrap()
-        .entries()
-        .find(|entry| entry.item.key.kind == Kind::Part)
-        .unwrap()
-        .item
-        .key
-        .clone();
+    let base = app.project_library_inventory().unwrap().entries().find(|entry| entry.item.key.kind == Kind::Part).unwrap().item.key.clone();
     let open_local = |app: &mut PcbApp, key: &Key| -> (u64, String) {
         let local = app.import_draft(Some(project_id), key, false).unwrap().unwrap();
         let inv = app.project_library_inventory().unwrap();

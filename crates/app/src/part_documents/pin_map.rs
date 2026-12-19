@@ -147,9 +147,8 @@ pub(super) fn form(
             .map(|(row, text)| [row.terminal.as_str(), row.name.as_deref().unwrap_or("—"), row.electrical_type.as_str(), text.as_str()])
             .collect();
         let row_handle = format!("{scope}:terminal");
-        if let Some(row) =
-            pcbcraft_chrome::part_form::terminal_map(ui, &rows, doc.selected_pin_map_terminal(package), &row_handle)
-                .and_then(|index| map.rows.get(index))
+        if let Some(row) = pcbcraft_chrome::part_form::terminal_map(ui, &rows, doc.selected_pin_map_terminal(package), &row_handle)
+            .and_then(|index| map.rows.get(index))
         {
             doc.pin_map_selection = Some((package.into(), row.terminal.clone()));
         }
