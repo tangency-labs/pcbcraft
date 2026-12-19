@@ -613,6 +613,12 @@ region narrow it, and `limit` bounds the findings and net rows with totals
 reported. The read-only report is identical headless and live and kept with
 `inspect: false`; see [Route quality report](pcb/route-quality.md).
 
+`pcb.board_statistics` reports what a fabrication quote asks for: board size
+and area, thickness, holes by size, parts per side, object counts and the
+smallest track, drill, annular ring and clearance with their location and
+objects. `format` (`csv` or `json`) adds the report as file text; see
+[Board statistics](pcb/board-statistics.md).
+
 `pcb.measure_routes` reports one addressed net's routed length: total and per
 copper layer, track, arc and via counts, and via barrel lengths per layer pair
 from the stackup. Given `from` and `to` pads of the net, it also reports the

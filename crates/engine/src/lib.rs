@@ -566,6 +566,8 @@ enum ParamKind {
     VariantSelection,
     /// A BOM file format.
     BomFormat,
+    /// A board statistics file format: csv or json.
+    StatisticsFormat,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
     VariantPopulation,
     /// Field overrides by component ID: an object of field ID to text or null, or null to clear.
@@ -1000,6 +1002,7 @@ impl ParamKind {
             Self::VariantId => non_nil_uuid_schema(),
             Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
             Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
+            Self::StatisticsFormat => json!({"type":"string","enum":board::statistics::FORMATS}),
             Self::ModelStorageMode => json!({"type":"string","enum":["link","embed"]}),
             Self::ModelStorageChoices => json!({"type":"array","minItems":1,"maxItems":part_instances::model_storage::MAX_MODEL_CHOICES,
                 "items":{"type":"object","additionalProperties":false,"required":["model","mode"],"properties":{
@@ -1887,6 +1890,8 @@ impl ParamKind {
             Self::VariantSelection => Err("must be an assembly variant UUID, or null for Base"),
             Self::BomFormat if value.as_str().is_some_and(|format| board::assembly::bom::FORMATS.contains(&format)) => Ok(()),
             Self::BomFormat => Err("must be csv, tsv, xlsx or html"),
+            Self::StatisticsFormat if value.as_str().is_some_and(|format| board::statistics::FORMATS.contains(&format)) => Ok(()),
+            Self::StatisticsFormat => Err("must be csv or json"),
             Self::VariantPopulation
                 if value.as_object().is_some_and(|choices| {
                     !choices.is_empty()
@@ -4670,6 +4675,8 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[20],
     library::sources::COMMANDS[21],
     library::sources::COMMANDS[22],
+    library::sources::COMMANDS[23],
+    library::sources::COMMANDS[24],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -6369,6 +6376,15 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::FootprintIds,
             },
             Param { name: "limit", required: false, summary: "Rows per ranked list, 1 to 1000; default 20", kind: ParamKind::PlacementReportLimit },
+        ],
+    },
+    Command {
+        id: board::statistics::STATISTICS,
+        title: "Board Statistics",
+        summary: "Report the board's numbers for a quote without editing: outline size and area, copper layers and thickness, holes by finished size with slots apart, parts per side, pads, vias, test points, and the smallest track width, drill, annular ring and copper clearance with positions. A figure that cannot be derived gives its reason. With format, also returns the report as a CSV or JSON file.",
+        params: &[
+            BOARD,
+            Param { name: "format", required: false, summary: "Also return the report as a file: csv or json", kind: ParamKind::StatisticsFormat },
         ],
     },
     Command {
@@ -8679,6 +8695,8 @@ impl Session {
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT
             | library::sources::lifecycle::INSPECT
+            | library::sources::PREVIEW_LOCAL_FOOTPRINT
+            | library::sources::APPLY_LOCAL_FOOTPRINT
             | pin_functions::SET
             | no_connect::SET
             | no_connect::CHECK
@@ -8822,6 +8840,7 @@ impl Session {
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
+            | board::statistics::STATISTICS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
@@ -9396,6 +9415,10 @@ impl Session {
         if id == board::placement_report::PLACEMENT_REPORT {
             self.validate_project_command(id, params)?;
             return self.placement_report_query(params);
+        }
+        if id == board::statistics::STATISTICS {
+            self.validate_project_command(id, params)?;
+            return self.statistics_query(params);
         }
         // Returns its own report; running it through apply too would read every model twice.
         if id == board::model_states::INSPECT_MODEL_STATES {
@@ -10178,7 +10201,8 @@ impl Session {
             // referenced by an intent without reporting its loss in preview. Refuse them before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
             // edits no copper and stays available, while creation refuses in its own branch.
-            && !matches!(id, board::plane_zone::PREVIEW_PLANE_ZONE | board::plane_zone::APPLY_PLANE_ZONE)
+            // Statistics edits nothing and gives a reason for each figure teardrops rule out.
+            && !matches!(id, board::plane_zone::PREVIEW_PLANE_ZONE | board::plane_zone::APPLY_PLANE_ZONE | board::statistics::STATISTICS)
             && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
@@ -10254,6 +10278,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
+                | board::statistics::STATISTICS
                 | board::model_states::INSPECT_MODEL_STATES
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
@@ -10889,6 +10914,9 @@ impl Session {
             }
             board::placement_report::PLACEMENT_REPORT => {
                 self.placement_report_query(params)?;
+            }
+            board::statistics::STATISTICS => {
+                self.statistics_query(params)?;
             }
             board::model_states::INSPECT_MODEL_STATES => {
                 self.inspect_model_states(params)?;

@@ -91,7 +91,7 @@ pub(super) struct Edit {
     applied: Option<usize>,
     error: Option<String>,
     stale: bool,
-    filters: form::Filters,
+    groups: form::Groups,
 }
 
 impl Edit {
@@ -232,7 +232,7 @@ impl PcbApp {
             applied: None,
             error: None,
             stale: false,
-            filters: form::Filters::default(),
+            groups: form::Groups::default(),
         };
         edit.sync_sheets(project);
         self.preview_annotation(&mut edit);
@@ -410,7 +410,7 @@ impl PcbApp {
             ui.add_space(space);
             if let Some(review) = &edit.review {
                 let messages: Vec<_> = review.report.iter().collect();
-                if form::report(ui, &messages, &mut edit.filters, false, true, None, "annotation_review:report").copy {
+                if form::report(ui, &messages, &mut edit.groups, false, true, None, "annotation_review:report").copy {
                     ui.ctx().copy_text(review.report.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n"));
                 }
             }

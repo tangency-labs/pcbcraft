@@ -71,6 +71,7 @@ before treating an older plan as implemented behavior.
 | Route both tracks of a differential pair along one centerline | [Differential pairs](pcb/route-planning.md#differential-pairs) |
 | Outer-layer trace impedance, effective Dk and delay | [Impedance estimate](pcb/impedance.md) · [Solder mask entries](pcb/board-materials.md#solder-mask-entries) |
 | Review routed copper for detours, loops and avoidable vias | [Route quality report](pcb/route-quality.md) |
+| Read board size, hole and part counts and smallest features for a quote | [Board statistics](pcb/board-statistics.md) |
 | Round track and differential-pair corners into arcs | [Round track corners](pcb/round-corners.md) |
 | Select every object like one, such as vias of one size | [Select objects that match](pcb/select-matching.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |

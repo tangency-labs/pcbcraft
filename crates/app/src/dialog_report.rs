@@ -174,6 +174,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
+        Dialog::Statistics(_) => ("statistics", Some("Board statistics"), fixed(dialog_target!("statistics", "close"))),
+        Dialog::FabricationCheck(_) => ("fabrication_check", Some("Fabrication check"), fixed(dialog_target!("fabrication_check", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
@@ -236,6 +238,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
         Dialog::Pairs(_) => ("differential_pairs", Some("Differential pairs"), fixed(dialog_target!("differential_pairs", "cancel"))),
         Dialog::EditFields(_) => ("symbol_properties", None, fixed("edit_fields:cancel")),
+        Dialog::LocalFootprint(_) => ("local_footprint", Some("Review loose ends"), fixed(dialog_target!("local_footprint", "cancel"))),
         Dialog::LibraryClose(id) => (
             "library_close",
             Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }),
@@ -402,6 +405,8 @@ mod tests {
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)
             | Dialog::Bom(_)
+            | Dialog::Statistics(_)
+            | Dialog::FabricationCheck(_)
             | Dialog::NoConnects(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)
@@ -445,6 +450,7 @@ mod tests {
             | Dialog::EditFields(_)
             | Dialog::LibraryArray(_)
             | Dialog::LibraryCourtyard(_)
+            | Dialog::LocalFootprint(_)
             | Dialog::LibraryPinRemap(_)
             | Dialog::LibraryPinTable(_)
             | Dialog::LibraryPinList(_)

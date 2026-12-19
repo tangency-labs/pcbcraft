@@ -456,6 +456,29 @@
         "type": "object"
       }
     },
+    "library.apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item": {
+            "type": "object"
+          },
+          "part_instance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_instance",
+          "item",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "library.available_revisions": {
       "params": {
         "additionalProperties": false,
@@ -1640,6 +1663,28 @@
         "required": [
           "board",
           "part_instance"
+        ],
+        "type": "object"
+      }
+    },
+    "library.preview_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item": {
+            "type": "object"
+          },
+          "part_instance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_instance",
+          "item"
         ],
         "type": "object"
       }
@@ -9222,6 +9267,31 @@
                   "none"
                 ]
               },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
+              },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
@@ -10061,6 +10131,31 @@
                   "none"
                 ]
               },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
+              },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
@@ -10388,6 +10483,26 @@
           "mapping",
           "expected_revision"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.board_statistics": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "csv",
+              "json"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -18573,6 +18688,31 @@
                   "solid",
                   "none"
                 ]
+              },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
               },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
@@ -29100,6 +29240,31 @@
                   "none"
                 ]
               },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
+              },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
@@ -37810,6 +37975,27 @@
         "required": [
           "path",
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "document": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document",
+          "expected_revision"
         ],
         "type": "object"
       },

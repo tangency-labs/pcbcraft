@@ -352,7 +352,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("local_mcp", |h| h.state_mut().dialog = crate::Dialog::LocalMcp { error: None, copied: false }),
     ("preferences", |h| {
         let app = h.state_mut();
-        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone()));
+        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone(), &app.keymap));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
@@ -2988,6 +2988,7 @@ fn named_definition_library_menu_reaches_pin_table_and_publish() {
 /// automation handles for its inputs, presets and close action.
 #[test]
 fn named_definition_library_menu_reaches_land_pattern_checker() {
+    use egui_kittest::kittest::NodeT as _;
     let mut h = ready();
     let ctx = h.ctx.clone();
     h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
@@ -2995,6 +2996,14 @@ fn named_definition_library_menu_reaches_land_pattern_checker() {
     click_handle(&mut h, "menu:Library");
     click_handle(&mut h, "definition_library:land_pattern");
     assert!(matches!(h.state().dialog, crate::Dialog::LibraryLandPattern(_)));
+    // The first check runs on a worker and its report resizes the dialog; settle before naming targets.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.get_by_label("Run check").accesskit_node().is_disabled() {
+        assert!(std::time::Instant::now() < until, "no checker reply");
+        std::thread::yield_now();
+        h.step();
+    }
+    h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"land_pattern:"})).unwrap();
     let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
     let close = names.iter().copied().find(|name| name.ends_with(":close")).expect("close handle");
@@ -3204,8 +3213,13 @@ fn named_update_pcb_selective_choices_toggle_and_respect_blockers() {
         .filter_map(|row| row["name"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(enabled_choices.len(), 2, "{handles}");
-    assert_eq!(blocked_choices.len(), 1, "{handles}");
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":blocked_choices[0]})).unwrap_err().contains("disabled"));
+    assert!(blocked_choices.is_empty(), "{handles}");
+    let probe = |index: usize| enabled_choices[index].replace(":choice", ":probe");
+    click_handle(&mut h, &probe(0));
+    h.get_by_label_contains("R1   ·   ");
+    click_handle(&mut h, &probe(1));
+    h.get_by_label_contains("R2   ·   ");
+    assert!(h.query_by_label_contains("R1   ·   ").is_none());
 
     click_handle(&mut h, &enabled_choices[1]);
     click_handle(&mut h, "board_update:place_new");
@@ -3917,6 +3931,7 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
 #[test]
 fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
     let mut h = ready_board();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     let revision = h.state().session.revision();
     h.state_mut()
         .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
@@ -3997,7 +4012,7 @@ fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
 fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     pcbcraft_chrome::theme::install_themes();
     let mut h = ready();
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:theme"})).unwrap();
     let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
@@ -4033,7 +4048,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(pcbcraft_chrome::Tokens::get(), plain);
 
     // A dark-based built-in theme, kept with Apply.
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     click_handle(&mut h, &dark_card);
     click_handle(&mut h, "preferences:apply");
@@ -4092,7 +4107,7 @@ fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
         }
         panic!("{name} never came into view");
     };
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     reveal(&mut h, "preferences:canvas_scheme:dark");
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:canvas_scheme"})).unwrap();
@@ -4118,7 +4133,7 @@ fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
     assert_eq!(h.state().preferences.canvas_scheme_id(), "realistic");
     assert!(shows(&h, &realistic, &dark));
 
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     reveal(&mut h, "preferences:canvas_scheme:follow");
     click_handle(&mut h, "preferences:canvas_scheme:follow");

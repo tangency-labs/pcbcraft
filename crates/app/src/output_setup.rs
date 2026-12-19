@@ -49,6 +49,9 @@ pub(super) struct Draft {
     user_layers: Vec<Layer>,
     /// The chosen notes layer; never saved in a recipe.
     notes: Option<Uuid>,
+    /// Whether to open the Manufacturing workspace once the ZIP finishes saving; saved per user,
+    /// never in a recipe or project.
+    open_in_viewer: bool,
 }
 
 impl Draft {
@@ -200,6 +203,11 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
         ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
     });
     ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
+    if !crate::IN_BROWSER {
+        ui.horizontal_wrapped(|ui| {
+            controls::named_checkbox(ui, &mut draft.open_in_viewer, "Open in Manufacturing after an output run", format!("{scope}:open_in_viewer"));
+        });
+    }
     if changed {
         draft.feedback = None;
     }
@@ -350,6 +358,7 @@ impl PcbApp {
             feedback: None,
             user_layers,
             notes: None,
+            open_in_viewer: self.preferences.open_manufacturing_after_export,
         }));
     }
 
@@ -441,7 +450,9 @@ impl PcbApp {
 
     /// Capture the complete ZIP before handing it to the existing single export slot.
     /// An unmodified saved recipe runs through the captured recipe path; unsaved drafts use
-    /// their inline configuration directly.
+    /// their inline configuration directly. Once the export is queued, the "Open in Manufacturing
+    /// after an output run" checkbox value is remembered in the per-user preference, even if the
+    /// later save is cancelled or fails; a refused start leaves the preference unchanged.
     fn generate_output_zip(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
         if self.fabrication_exports.busy() {
             return Err("Finish the current fabrication export first.".into());
@@ -455,7 +466,8 @@ impl PcbApp {
         let archive = self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?;
         let source = board_outputs::Source { board: draft.board, opening: draft.opening, kind: board_outputs::Kind::Fabrication };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-        self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory)?;
+        self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory, draft.open_in_viewer)?;
+        self.preferences.open_manufacturing_after_export = draft.open_in_viewer;
         self.message = None;
         Ok(())
     }
