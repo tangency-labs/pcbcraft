@@ -188,7 +188,8 @@ fn capacitor_fields(ui: &mut Ui, project: &Project, facts: &Facts, capacitor: &C
     let before = value.clone();
     let shown: Vec<(&str, String)> = options.iter().map(|(key, text)| (key.as_str(), text.clone())).collect();
     // A long pin name is cut in the picker, which would otherwise widen the panel. The list shows it whole.
-    let picker = ui.scope(|ui| {
+    // With no choices the picker only says why, as its list would open empty.
+    let picker = ui.add_enabled_ui(!options.is_empty(), |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         properties::named_choice(ui, "Pin", (scope, "pin"), &mut value, &shown, &format!("{scope}:pin"))
     });

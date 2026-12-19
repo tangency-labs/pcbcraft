@@ -309,7 +309,8 @@ fn schematic_properties_edit_the_tie_one_step_at_a_time() {
 }
 
 /// The part a capacitor serves lists it, an unrelated part has no section, and the section is
-/// read-only while the panel holds changes that are not applied.
+/// read-only while the panel holds changes that are not applied. The pin picker of a capacitor
+/// that shares no net with a part is disabled, as it has nothing to list.
 #[test]
 fn schematic_properties_follow_the_selected_part() {
     let (mut h, symbols, parts, _) = schematic(false);
@@ -330,6 +331,16 @@ fn schematic_properties_follow_the_selected_part() {
     assert!(h.get_by_label("Clear tie").accesskit_node().is_disabled());
     click(&mut h, "Reset changes");
     assert!(!h.get_by_label("Clear tie").accesskit_node().is_disabled());
+
+    let pin = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pin").accesskit_node().is_disabled();
+    assert!(!pin(&h));
+    let revision = h.state().session.revision();
+    let place = json!({"definition":"capacitor","x_nm":40_640_000,"y_nm":0,"expected_revision":revision});
+    h.state_mut().run(PLACE_SYMBOL, &place);
+    let unwired = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    select_symbol_id(&mut h, &unwired);
+    h.get_by_label("Not set");
+    assert!(pin(&h), "an unwired capacitor has no pin to choose");
 }
 
 /// Once both parts are placed the schematic shows the distance measured on the board, for the
