@@ -4107,6 +4107,55 @@ fn assembly_files_match_through_headless_and_live_mcp() {
     assert!(!lite["files"][2]["contents"].as_str().unwrap().contains("R1,"), "{lite}");
     let request = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":{"variant":variant},"inspect":false}});
     assert_eq!(call_editor(&mut editor, &request).unwrap()["assembly"], lite);
+
+    // A saved recipe with custom JLC placement columns gives identical bytes through headless MCP
+    // and live MCP, and dry_run's placement_preview matches the written placement file byte for byte.
+    let board_id = setup.project().unwrap().board_target().unwrap().board;
+    let recipe_id = "00000000-0000-0000-0000-000000001272";
+    let recipe_content = json!({
+        "name": "JLC Assembly",
+        "board": board_id,
+        "units": "mm",
+        "file_stem": "jlc-demo",
+        "gerber_layers": [],
+        "drill": true,
+        "placement_columns": [
+            {"field": "reference", "title": "Designator"},
+            {"field": "x_mm", "title": "Mid X"},
+            {"field": "y_mm", "title": "Mid Y"},
+            {"field": "side", "title": "Layer"},
+            {"field": "rotation_deg", "title": "Rotation"},
+        ],
+    });
+    let revision = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+    let set_cmd = pcbcraft_engine::board::output_recipe::SET_OUTPUT_RECIPE;
+    let set_params = json!({"recipe":recipe_id,"content":recipe_content,"expected_revision":revision});
+    let set_response = call(&mut server, "execute", json!({"command":set_cmd,"params":set_params.clone(),"inspect":false}));
+    assert_ne!(set_response["isError"], true, "{set_response}");
+    let live_set = json!({"method":"engine.execute","params":{"command":set_cmd,"params":set_params,"inspect":false}});
+    call_editor(&mut editor, &live_set).unwrap();
+
+    let dry_params = json!({"recipe":recipe_id,"dry_run":true});
+    let dry_response = call(&mut server, "execute", json!({"command":EXPORT_ASSEMBLY,"params":dry_params.clone(),"inspect":false}));
+    assert_ne!(dry_response["isError"], true, "{dry_response}");
+    let dry_headless = body(&dry_response)["assembly"].clone();
+    assert_eq!(dry_headless["dry_run"], json!(true));
+    assert!(dry_headless["files"].as_array().unwrap().iter().all(|file| file.get("contents").is_none()));
+    let live_dry = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":dry_params,"inspect":false}});
+    let dry_live = call_editor(&mut editor, &live_dry).unwrap()["assembly"].clone();
+    assert_eq!(dry_live, dry_headless);
+
+    let full_params = json!({"recipe":recipe_id});
+    let full_response = call(&mut server, "execute", json!({"command":EXPORT_ASSEMBLY,"params":full_params.clone(),"inspect":false}));
+    assert_ne!(full_response["isError"], true, "{full_response}");
+    let full_headless = body(&full_response)["assembly"].clone();
+    let live_full = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":full_params,"inspect":false}});
+    let full_live = call_editor(&mut editor, &live_full).unwrap()["assembly"].clone();
+    assert_eq!(full_live, full_headless);
+    let written = full_headless["files"][2]["contents"].as_str().unwrap();
+    let preview = dry_headless["placement_preview"]["contents"].as_str().unwrap();
+    assert!(preview.starts_with("Designator,Mid X,Mid Y,Layer,Rotation\r\nR1,2.0000,1.0000,top,0\r\n"), "{preview:?}");
+    assert!(written.as_bytes().starts_with(preview.as_bytes()));
 }
 
 /// The assembly drawing PDF survives inspect:false and is the same through headless and live

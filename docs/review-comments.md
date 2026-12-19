@@ -66,7 +66,9 @@ Each comment is a file of its own, `comments/<comment-uuid>.json`, with its repl
 `format` is `pcbcraft-comment/1`. Adding a comment changes no sheet or board file, and
 moving an object changes no comment.
 
-`project.json` uses `pcbcraft-project/79` from the first saved comment on, and does not list the
+`project.json` uses `pcbcraft-project/79` from the first saved comment on (or sets
+`"comments": true` in `pcbcraft-project/80` when an output recipe stores custom placement
+columns), and does not list the
 comments. Two branches that each add a comment therefore change `project.json` in the same way
 and add two different files, so Git merges them. Two branches that reply to the same comment
 can still conflict in that comment's file. Deleting the last comment keeps the format, so a

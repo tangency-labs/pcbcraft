@@ -85,6 +85,9 @@ pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
 /// comment on, also after the last one is deleted, because the project then still owns its
 /// `comments` folder. Earlier readers report a newer file instead of dropping the comments.
 pub(crate) const COMMENT_PROJECT_FORMAT: &str = "pcbcraft-project/79";
+/// Project/79 with every earlier record optional, `comments: true` when the project owns its
+/// `comments` folder, and at least one custom placement layout in an output recipe.
+pub const PLACEMENT_COLUMNS_PROJECT_FORMAT: &str = "pcbcraft-project/80";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -435,13 +438,25 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
                     | COMMENT_PROJECT_FORMAT
+                    | PLACEMENT_COLUMNS_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
+fn supports_setup_flag(format: &str) -> bool {
+    matches!(
+        format,
+        CLASS_THERMAL_PROJECT_FORMAT
+            | ALTERNATES_PROJECT_FORMAT
+            | PAGE_REFERENCE_PROJECT_FORMAT
+            | COMMENT_PROJECT_FORMAT
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
+    )
+}
+
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78` and `/79` do when their `simulation_setup`
-/// field is true.
+/// `pcbcraft-project/74` always does, and later formats (`/75`, `/76`, `/78`, `/79` and `/80`) do
+/// when their `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
@@ -450,18 +465,23 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
         simulation_setup: Option<bool>,
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
-        header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (matches!(
-                header.format.as_str(),
-                CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT
-            ) && header.simulation_setup == Some(true))
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT || (supports_setup_flag(&header.format) && header.simulation_setup == Some(true))
     })
 }
 
-/// Whether this entry point owns the top-level `comments` folder, as every `pcbcraft-project/79`
-/// does. In other projects that folder belongs to the user.
+/// Whether this entry point owns the top-level `comments` folder:
+/// `pcbcraft-project/79` always does, and `/80` does when its `comments` field is true.
+/// In other projects that folder belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
-    document_format(entry).as_deref() == Some(COMMENT_PROJECT_FORMAT)
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        #[serde(default)]
+        comments: Option<bool>,
+    }
+    serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
+        header.format == COMMENT_PROJECT_FORMAT || (header.format == PLACEMENT_COLUMNS_PROJECT_FORMAT && header.comments == Some(true))
+    })
 }
 
 /// Whether any placed part in the project pins a 3D model record.
@@ -487,11 +507,14 @@ struct EnvelopeNeeds {
     alternates: bool,
     page_references: bool,
     comments: bool,
+    placement_columns: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.comments {
+    if needs.placement_columns {
+        PLACEMENT_COLUMNS_PROJECT_FORMAT
+    } else if needs.comments {
         COMMENT_PROJECT_FORMAT
     } else if needs.page_references {
         PAGE_REFERENCE_PROJECT_FORMAT
@@ -526,6 +549,10 @@ fn has_variable_net_names(project: &Project) -> bool {
         })
 }
 
+fn has_placement_columns(project: &Project) -> bool {
+    project.output_recipes().iter().any(|recipe| recipe.content.placement_columns.is_some())
+}
+
 /// Select the entry-point writer generation for a snapshot.
 fn project_write_format(project: &Project) -> &'static str {
     project_write_format_for(&EnvelopeNeeds {
@@ -539,6 +566,7 @@ fn project_write_format(project: &Project) -> &'static str {
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
         comments: project.owns_comments,
+        placement_columns: has_placement_columns(project),
     })
 }
 
@@ -640,12 +668,15 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/78, which requires it, and /79: how page references are shown.
+    /// Project/78 (which requires it), /79 and /80: how page references are shown.
     #[serde(default, deserialize_with = "present")]
     page_references: Option<crate::page_references::Settings>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
+    /// Project/80: true when this project owns the `comments` folder, otherwise omitted.
+    #[serde(default, deserialize_with = "present")]
+    comments: Option<bool>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
 }
@@ -747,7 +778,8 @@ impl ProjectDocument {
             | CLASS_THERMAL_PROJECT_FORMAT
             | ALTERNATES_PROJECT_FORMAT
             | PAGE_REFERENCE_PROJECT_FORMAT
-            | COMMENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | COMMENT_PROJECT_FORMAT
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1023,13 +1055,14 @@ pub fn is_document_path(path: &str) -> bool {
     }
 }
 
-/// Read the project's comment documents. Only the comment header owns them; another header with
-/// one is refused rather than opened without it. A board layout stored below `comments` is not one.
+/// Read the project's comment documents. Only a comment-owning header owns them; another header
+/// with one is refused rather than opened without it. A board layout stored below `comments` is
+/// not one.
 fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_comments::Comments, String> {
     let mut comments = crate::review_comments::Comments::new();
     for (path, bytes) in documents.iter().filter(|(path, _)| path.strip_prefix("comments/").is_some_and(|name| !name.contains('/'))) {
         if !owned {
-            return Err(format!("{path}: review comments require {COMMENT_PROJECT_FORMAT}."));
+            return Err(format!("{path}: review comments require {COMMENT_PROJECT_FORMAT} or comments: true in {PLACEMENT_COLUMNS_PROJECT_FORMAT}."));
         }
         refuse_newer_tag(path, bytes, crate::review_comments::FORMAT)?;
         let comment = crate::review_comments::Comment::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
@@ -1076,6 +1109,9 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// reads each `comments/<id>.json` as one review comment. A header without any comment document is
 /// accepted as a project without comments. It is also written after the last comment is deleted,
 /// so a comment that another branch adds is still read after a merge.
+/// Project/80 accepts every project/79 record, each optional (with `comments: true` when the
+/// project owns its `comments` folder), and requires at least one recipe with custom
+/// `placement_columns`.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
@@ -1118,29 +1154,41 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
     // a component with alternate parts. Project/78 makes those optional as well and requires
     // `page_references`. Project/79 makes that optional too, and owns the review comments.
+    // Project/80 makes every earlier record optional (with `comments: true` when it owns the
+    // `comments` folder) and requires custom placement columns.
+    let placement_format = project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
     let comment_format = project.format == COMMENT_PROJECT_FORMAT;
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
-    let page_references = match (page_reference_format || comment_format, project.page_references.take()) {
+    let page_references = match (page_reference_format || comment_format || placement_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
         (false, None) => None,
-        (true, None) if comment_format => None,
+        (true, None) if comment_format || placement_format => None,
         (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
     };
     let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
     let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
     // The formats that accept every earlier record, each of them optional.
-    let open_format = page_reference_format || comment_format;
+    let open_format = page_reference_format || comment_format || placement_format;
     let variable_format = open_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
-        (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(false)) => {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None) => true,
+        (format, Some(true)) if supports_setup_flag(format) => true,
+        (format, Some(false)) if supports_setup_flag(format) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
         (_, None) => false,
     };
-    let review_comments = decode_comments(documents, comment_format)?;
+    let owns_comments = match (project.format.as_str(), project.comments) {
+        (COMMENT_PROJECT_FORMAT, None) => true,
+        (PLACEMENT_COLUMNS_PROJECT_FORMAT, Some(true)) => true,
+        (PLACEMENT_COLUMNS_PROJECT_FORMAT, Some(false)) => {
+            return Err(format!("{ENTRY_POINT}: comments is true or omitted."));
+        }
+        (format, Some(_)) => return Err(format!("{ENTRY_POINT}: comments not allowed in {format}.")),
+        (_, None) => false,
+    };
+    let review_comments = decode_comments(documents, owns_comments)?;
     // Checked first, so an earlier header names the alternates rather than a later rule.
     match (alternates_format, project.components.iter().any(|part| part.alternates.is_some())) {
         (false, true) if !open_format => return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}.")),
@@ -1161,7 +1209,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT} or {COMMENT_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and a setup declaration ({SIMULATION_SETUP_PROJECT_FORMAT} or simulation_setup: true in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT} or {PLACEMENT_COLUMNS_PROJECT_FORMAT}) require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1248,6 +1296,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
+    let mut has_columns = false;
+    for columns in output_recipes.iter().filter_map(|recipe| recipe.content.placement_columns.as_deref()) {
+        if !placement_format {
+            return Err(format!("{ENTRY_POINT}: placement_columns requires {PLACEMENT_COLUMNS_PROJECT_FORMAT}."));
+        }
+        if crate::board::output_recipe::is_standard_layout(columns) {
+            return Err(format!("{ENTRY_POINT}: omit placement_columns for the standard layout."));
+        }
+        has_columns = true;
+    }
+    if placement_format && !has_columns {
+        return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
+    }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
     let layout_format = project.layout_format().to_owned();
     let incoming_format = std::mem::replace(&mut project.format, layout_format);
@@ -2983,7 +3044,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.review_comments = Arc::new(review_comments);
-    project_data.owns_comments = comment_format;
+    project_data.owns_comments = owns_comments;
     project_data.page_reference_settings = page_references;
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
@@ -3341,7 +3402,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = COMMENT_PROJECT_FORMAT;
+    const NEWEST: &'static str = PLACEMENT_COLUMNS_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3972,6 +4033,7 @@ impl DocumentsEncoder {
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
                         comments: p.owns_comments,
+                        placement_columns: has_placement_columns(p),
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
                         self.documents.insert(comment_path(id), bytes);
@@ -4051,11 +4113,19 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /75, /76, /78 and /79 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some() || p.owns_comments)
-                        && !p.simulation_setups.is_empty()
+                    // /74 owns the setup document implicitly; later formats use an explicit flag.
+                    if !p.simulation_setups.is_empty()
+                        && (p.net_classes.has_thermal()
+                            || self.header.has_alternates
+                            || p.page_reference_settings.is_some()
+                            || p.owns_comments
+                            || has_placement_columns(p))
                     {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
+                    }
+                    // /79 owns the comments folder implicitly; /80 uses an explicit flag.
+                    if p.owns_comments && has_placement_columns(p) {
+                        self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;
                     write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
