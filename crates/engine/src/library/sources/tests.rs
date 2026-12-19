@@ -414,8 +414,14 @@ fn offline_restore_keeps_a_dependent_pair_blocked_by_a_disputing_library_until_r
     for id in ["bad", "left", "right"] {
         assert!(errors[id].contains("Unavailable"), "{errors:?}");
     }
-    assert!(errors["left"].contains("Conflicting") && errors["left"].contains("parts-demo/resistor r1") && errors["left"].contains("bad"), "{errors:?}");
-    assert!(errors["bad"].contains("Conflicting") && errors["bad"].contains("parts-demo/resistor r1") && errors["bad"].contains("left"), "{errors:?}");
+    assert!(
+        errors["left"].contains("Conflicting") && errors["left"].contains("parts-demo/resistor r1") && errors["left"].contains("bad"),
+        "{errors:?}"
+    );
+    assert!(
+        errors["bad"].contains("Conflicting") && errors["bad"].contains("parts-demo/resistor r1") && errors["bad"].contains("left"),
+        "{errors:?}"
+    );
     assert_eq!(session.libraries().generation(), generation);
     for id in ["resistor", "additional"] {
         assert!(session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":id,"definition_revision":1})).is_err());
@@ -1300,7 +1306,10 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     let generation = catalog.generation();
     let snapshot = catalog.sources["personal"].clone();
     let mut extra_history = GitHistory::default();
-    extra_history.items.push((Key { library: "local-demo".into(), kind: Kind::Model, id: "sot-23".into(), revision: (MAX_FILES + 1) as u32 }, existing_hex));
+    extra_history.items.push((
+        Key { library: "local-demo".into(), kind: Kind::Model, id: "sot-23".into(), revision: (MAX_FILES + 1) as u32 },
+        existing_hex,
+    ));
     let mut over_cap = NativeSource::load(&manifest_only).unwrap();
     over_cap.set_git_origin(GitOrigin {
         origin: "https://example.invalid/lib.git".into(),
