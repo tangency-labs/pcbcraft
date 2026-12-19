@@ -2127,11 +2127,13 @@ impl Session {
         let mut errors = BTreeMap::new();
         let mut passes = 0;
         let mut busiest = RestoreWork::default();
-        for _ in 0..deferred.len() {
+        let libraries = deferred.len();
+        for _ in 0..libraries {
             passes += 1;
             let mut work = RestoreWork::default();
             let batch = self.restore_git_batch(deferred, &mut errors, &mut work);
             let alone = self.restore_git_alone(deferred, &mut errors, &mut work);
+            debug_assert!(work.stagings.max(work.validations) <= GIT_RESTORE_CHECKS * libraries, "{work:?}");
             busiest.stagings = busiest.stagings.max(work.stagings);
             busiest.validations = busiest.validations.max(work.validations);
             if !(batch || alone) || deferred.is_empty() {
