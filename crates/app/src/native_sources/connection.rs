@@ -106,6 +106,10 @@ impl Flow {
         Self { step: Step::Configure { form: provider.default_form(), testing: false, error: None } }
     }
 
+    pub(crate) fn has_staged_preview(&self) -> bool {
+        matches!(self.step, Step::Preview { .. })
+    }
+
     pub(crate) fn on_preview_outcome(&mut self, outcome: PreviewOutcome) {
         let Step::Configure { form, testing, error } = &mut self.step else {
             return;
@@ -132,6 +136,7 @@ impl PcbApp {
             self.message = Some("Finish the current library operation first".into());
             return;
         }
+        self.library_sources.clear_staged_git_preview();
         let flow = provider.map_or_else(Flow::choose_provider, Flow::for_provider);
         self.dialog = Dialog::AddConnection(Box::new(flow));
     }
@@ -266,11 +271,14 @@ impl PcbApp {
             if matches!(flow.step, Step::Configure { testing: true, .. }) {
                 let _ = self.library_sources.cancel_git();
             }
+            self.library_sources.clear_staged_git_preview();
             return;
         }
         if let Some(provider) = actions.picked {
+            self.library_sources.clear_staged_git_preview();
             flow = Flow::for_provider(provider);
         } else if actions.back {
+            self.library_sources.clear_staged_git_preview();
             flow.step = match flow.step {
                 Step::ChooseProvider | Step::Configure { .. } => Step::ChooseProvider,
                 Step::Preview { form, .. } => Step::Configure { form, testing: false, error: None },

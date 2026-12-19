@@ -898,6 +898,7 @@ impl PcbApp {
                     if self.library_sources.busy() || self.library_mutation_busy() {
                         return Err("Finish the current library operation first.".into());
                     }
+                    self.library_sources.clear_staged_git_preview();
                     self.dialog = Dialog::AddConnection(Box::new(crate::native_sources::connection::Flow::choose_provider()));
                     Ok(())
                 }
