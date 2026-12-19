@@ -230,6 +230,23 @@ impl Memberships {
         true
     }
 
+    /// Bytes this index retains that `next` does not share: the index allocation (24 bytes per
+    /// allocated entry) plus the UUID payload of every per-instance set whose allocation is not
+    /// the one `next` keeps for the same part instance. A set shared under another key counts
+    /// again, so the sum never undercounts. One merge walk over both sorted indexes, at most
+    /// 4,096 + 4,096 steps; allocator and Arc headers are not counted.
+    pub(crate) fn unshared_bytes(&self, next: &Self) -> usize {
+        let mut bytes = self.by_part_instance.capacity() * size_of::<(PartInstanceKey, Arc<[Uuid]>)>();
+        let mut later = next.by_part_instance.iter().peekable();
+        for (key, groups) in &self.by_part_instance {
+            while later.next_if(|(other, _)| other < key).is_some() {}
+            if !later.peek().is_some_and(|(other, shared)| other == key && Arc::ptr_eq(shared, groups)) {
+                bytes += groups.len() * size_of::<Uuid>();
+            }
+        }
+        bytes
+    }
+
     /// The shared set of one part instance, if it is grouped.
     #[cfg(test)]
     fn shared_set(&self, part_instance: PartInstanceKey) -> Option<&Arc<[Uuid]>> {

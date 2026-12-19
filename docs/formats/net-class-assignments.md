@@ -202,7 +202,10 @@ how many distinct copies exist. Catalog allocations can also differ per edit.
 Temporary candidate/rederivation/validation allocations are additional, rather
 than part of that retained-history sum. Part groups similarly retain copied
 membership-index allocations and catalog allocations, while untouched per-part
-sets remain shared and each distinct changed UUID set adds its own payload.
+sets remain shared and each distinct changed UUID set adds its own payload;
+Undo bounds those membership bytes with its own
+[byte budget](part-groups.md#rebind-copies-and-history), which does not cover
+net registries.
 Multiplying one current set or registry size by the history limit without
 accounting for this sharing and these copies is not a heap estimate.
 

@@ -900,6 +900,104 @@ fn membership_edits_share_untouched_sets_with_history() {
     assert_eq!(memberships(&undone), memberships(&before));
 }
 
+/// Ground truth for the history budget: every distinct membership index and per-instance set
+/// allocation that Undo or Redo keeps and the current state does not, counted once by address.
+fn history_only_membership_bytes(s: &Session) -> usize {
+    let current = s.snapshot().unwrap();
+    let current_sets: BTreeSet<*const Uuid> = current.part_group_memberships.by_part_instance.iter().map(|(_, set)| set.as_ptr()).collect();
+    let mut indexes = std::collections::BTreeMap::new();
+    let mut sets = std::collections::BTreeMap::new();
+    for project in s.undo.iter().chain(&s.redo).filter_map(crate::HistoryEntry::project) {
+        let index = &project.part_group_memberships;
+        if !Arc::ptr_eq(index, &current.part_group_memberships) {
+            indexes.insert(Arc::as_ptr(index), index.by_part_instance.capacity() * size_of::<(PartInstanceKey, Arc<[Uuid]>)>());
+        }
+        for (_, set) in &index.by_part_instance {
+            if !current_sets.contains(&set.as_ptr()) {
+                sets.insert(set.as_ptr(), set.len() * size_of::<Uuid>());
+            }
+        }
+    }
+    indexes.values().sum::<usize>() + sets.values().sum::<usize>()
+}
+
+/// The bytes each Undo and Redo entry records, summed as the history budget sees them.
+fn recorded_membership_bytes(s: &Session) -> usize {
+    s.undo.iter().chain(&s.redo).map(crate::HistoryEntry::retained_bytes).sum()
+}
+
+/// Repeated rebinds each allocate a new set for every grouped part instance, even into an empty
+/// destination. Undo records exactly the membership bytes that only history keeps, through
+/// catalog edits, local entries, Undo and Redo, and drops its oldest steps once a new edit takes
+/// that sum over the byte budget (here two and a half rebinds); the newest rebinds stay
+/// undoable. The default budget drops nothing for the same small workflow, so only the byte
+/// limit changed the step count.
+#[test]
+fn rebind_history_is_bounded_by_retained_membership_bytes() {
+    for limited in [false, true] {
+        crate::HISTORY_MEMBERSHIP_BUDGET.set(None);
+        let (mut s, addresses) = parts(16, false);
+        let keep: Vec<_> = (0..3).map(|index| create(&mut s, &format!("Keep {index}"))).collect();
+        let mut current = create(&mut s, "Generation 0");
+        for address in &addresses {
+            apply(&mut s, SET_GROUPS, json!({"part_instance":address,"groups":[keep[0], keep[1], keep[2], current]}));
+        }
+        let mut edits = s.undo.len();
+        let mut last = None;
+        for generation in 1..=12 {
+            let next = create(&mut s, &format!("Generation {generation}"));
+            if generation == 6 {
+                s.record_local_edit(generation);
+                edits += 1;
+            }
+            let before = s.snapshot().unwrap();
+            apply(&mut s, REMOVE, json!({"group":current,"rebind":next}));
+            edits += 2;
+            let after = s.snapshot().unwrap();
+            let mut expected = vec![keep[0], keep[1], keep[2], next];
+            expected.sort();
+            for address in &addresses {
+                assert_eq!(after.groups_of_part_instance(part_instance_key(address).unwrap()).collect::<Vec<_>>(), expected, "{address}");
+            }
+            // From the second rebind on, each step holds one rebind's copied index and sets.
+            if generation == 2 {
+                let rebind = s.undo.last().unwrap().retained_bytes();
+                assert!(rebind >= addresses.len() * expected.len() * size_of::<Uuid>(), "every rewritten set counts: {rebind}");
+                if limited {
+                    crate::HISTORY_MEMBERSHIP_BUDGET.set(Some(rebind * 5 / 2));
+                }
+            }
+            assert_eq!(recorded_membership_bytes(&s), history_only_membership_bytes(&s), "generation {generation}");
+            if generation > 2 {
+                assert!(recorded_membership_bytes(&s) <= crate::history_membership_budget(), "generation {generation}");
+            }
+            last = Some((before, after));
+            current = next;
+        }
+        if limited {
+            assert!(s.undo.len() < edits, "the byte budget dropped the oldest steps");
+            assert_eq!(s.undo.len(), 4, "two rebinds and their catalog edits fit the budget");
+        } else {
+            assert_eq!(s.undo.len(), edits, "the default budget keeps this small history");
+        }
+        let (before, after) = last.unwrap();
+        apply(&mut s, "edit.undo", json!({}));
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap().part_group_memberships, &before.part_group_memberships));
+        assert_eq!(memberships(&s.snapshot().unwrap()), memberships(&before));
+        for _ in 0..3 {
+            apply(&mut s, "edit.undo", json!({}));
+            assert_eq!(recorded_membership_bytes(&s), history_only_membership_bytes(&s));
+        }
+        for _ in 0..4 {
+            apply(&mut s, "edit.redo", json!({}));
+            assert_eq!(recorded_membership_bytes(&s), history_only_membership_bytes(&s));
+        }
+        assert!(s.redo.is_empty());
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap().part_group_memberships, &after.part_group_memberships));
+    }
+    crate::HISTORY_MEMBERSHIP_BUDGET.set(None);
+}
+
 /// Removal restores expanded/compact membership in both homes, with and without a pinned
 /// assembly profile on a physical board.
 #[test]

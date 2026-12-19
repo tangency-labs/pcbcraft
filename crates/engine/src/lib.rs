@@ -103,6 +103,28 @@ use serde_json::{Map, Value, json};
 
 /// Undo steps kept. The oldest is dropped past this.
 const MAX_HISTORY: usize = 1000;
+/// Part-group membership bytes (index entries and UUID set payload) that Undo may keep beyond
+/// what the current state shares. A dense rebind can allocate 16 MiB of sets in one step, so
+/// the step count alone does not bound retained memory; the oldest steps are dropped past this.
+const MAX_HISTORY_MEMBERSHIP_BYTES: usize = 256 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller membership budget for history tests on this thread.
+    static HISTORY_MEMBERSHIP_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The membership byte budget for Undo.
+#[cfg(not(test))]
+fn history_membership_budget() -> usize {
+    MAX_HISTORY_MEMBERSHIP_BYTES
+}
+
+/// The membership byte budget for Undo, reduced only in tests that exercise eviction.
+#[cfg(test)]
+fn history_membership_budget() -> usize {
+    HISTORY_MEMBERSHIP_BUDGET.get().unwrap_or(MAX_HISTORY_MEMBERSHIP_BYTES)
+}
 const MAX_REFERENCE_NUMBER: usize = 1_000_000;
 const MAX_OBJECT_ID: u64 = i64::MAX as u64;
 /// Longest project name, in characters.
@@ -8220,10 +8242,12 @@ impl Project {
 }
 
 /// A history entry either exchanges an authored snapshot or asks the host to restore local state.
+/// An authored snapshot carries the part-group membership bytes it retains that the next
+/// snapshot toward the current state does not share ([`retained_membership_bytes`]).
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 enum HistoryEntry {
-    Project(Option<Arc<Project>>),
+    Project(Option<Arc<Project>>, usize),
     Local(Arc<dyn std::any::Any + Send + Sync>),
 }
 
@@ -8231,9 +8255,29 @@ impl HistoryEntry {
     /// Save metadata adoption touches authored snapshots only.
     fn project_mut(&mut self) -> Option<&mut Option<Arc<Project>>> {
         match self {
-            Self::Project(project) => Some(project),
+            Self::Project(project, _) => Some(project),
             Self::Local(_) => None,
         }
+    }
+
+    /// Membership bytes only this entry keeps alive; local entries keep none.
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Project(_, bytes) => *bytes,
+            Self::Local(_) => 0,
+        }
+    }
+}
+
+/// Part-group membership bytes `previous` keeps that `next` does not share. Snapshots that share
+/// the membership index cost nothing and need no walk; otherwise one merge walk counts the copied
+/// index and every per-instance set allocation that `next` does not reuse.
+fn retained_membership_bytes(previous: Option<&Project>, next: Option<&Project>) -> usize {
+    let Some(previous) = previous else { return 0 };
+    match next {
+        Some(next) if Arc::ptr_eq(&previous.part_group_memberships, &next.part_group_memberships) => 0,
+        Some(next) => previous.part_group_memberships.unshared_bytes(&next.part_group_memberships),
+        None => previous.part_group_memberships.unshared_bytes(&part_groups::Memberships::default()),
     }
 }
 
@@ -8242,7 +8286,7 @@ impl HistoryEntry {
     /// Access authored snapshots in tests that exercise only the document history.
     fn project(&self) -> Option<&Arc<Project>> {
         match self {
-            Self::Project(project) => project.as_ref(),
+            Self::Project(project, _) => project.as_ref(),
             Self::Local(_) => None,
         }
     }
@@ -8250,8 +8294,8 @@ impl HistoryEntry {
     /// Refused commands must preserve the exact allocations and the kind of every history entry.
     fn same_entry(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Project(Some(a)), Self::Project(Some(b))) => Arc::ptr_eq(a, b),
-            (Self::Project(None), Self::Project(None)) => true,
+            (Self::Project(Some(a), _), Self::Project(Some(b), _)) => Arc::ptr_eq(a, b),
+            (Self::Project(None, _), Self::Project(None, _)) => true,
             (Self::Local(a), Self::Local(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -8524,6 +8568,7 @@ impl Session {
             }
         }
         if changed {
+            self.recount_history_bytes();
             if prior
                 .as_ref()
                 .zip(self.project.as_ref())
@@ -8557,7 +8602,7 @@ impl Session {
     /// Local edits do not change the revision, so a host offering Undo for one authored edit
     /// checks both this and the revision.
     pub fn next_undo_is_authored(&self) -> bool {
-        matches!(self.undo.last(), Some(HistoryEntry::Project(_)))
+        matches!(self.undo.last(), Some(HistoryEntry::Project(..)))
     }
 
     /// Whether the command can run now, for greying out a menu item. Setup initialization
@@ -11983,10 +12028,11 @@ impl Session {
         let redo = std::mem::take(&mut self.redo);
         let revision = self.revision;
         let previous = self.project.replace(project);
-        self.undo.push(HistoryEntry::Project(previous));
+        let retained = retained_membership_bytes(previous.as_deref(), self.project.as_deref());
+        self.undo.push(HistoryEntry::Project(previous, retained));
         self.revision = (revision + 1).max(highest);
         if let Err(error) = check(self) {
-            if let Some(HistoryEntry::Project(previous)) = self.undo.pop() {
+            if let Some(HistoryEntry::Project(previous, _)) = self.undo.pop() {
                 self.project = previous;
             }
             self.revision = revision;
@@ -11997,14 +12043,12 @@ impl Session {
         }
         let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let previous = match self.undo.last() {
-            Some(HistoryEntry::Project(previous)) => previous.as_deref(),
+            Some(HistoryEntry::Project(previous, _)) => previous.as_deref(),
             _ => None,
         };
         let notices = part_instances::model_storage::notices(previous, self.project.as_deref(), &refused);
         self.model_notices = (self.revision, notices);
-        if self.undo.len() > MAX_HISTORY {
-            self.undo.remove(0);
-        }
+        self.trim_history();
         Ok(())
     }
 
@@ -12024,10 +12068,36 @@ impl Session {
     /// Both kinds of new edits share the history bound and clear the same redo stack.
     fn new_history_entry(&mut self, entry: HistoryEntry) {
         self.undo.push(entry);
-        if self.undo.len() > MAX_HISTORY {
-            self.undo.remove(0);
-        }
+        self.trim_history();
         self.redo.clear();
+    }
+
+    /// Drop the oldest Undo entries while more than [`MAX_HISTORY`] remain or the membership
+    /// bytes that only history keeps exceed [`MAX_HISTORY_MEMBERSHIP_BYTES`]. The newest entry
+    /// always stays, so the edit just made can be undone. Undo and Redo only move existing
+    /// snapshots and never add retained bytes, so only new entries need this.
+    fn trim_history(&mut self) {
+        let budget = history_membership_budget();
+        let mut retained = self.undo.iter().map(HistoryEntry::retained_bytes).fold(0usize, usize::saturating_add);
+        let mut dropped = 0;
+        while self.undo.len() - dropped > 1 && (self.undo.len() - dropped > MAX_HISTORY || retained > budget) {
+            retained -= self.undo[dropped].retained_bytes();
+            dropped += 1;
+        }
+        self.undo.drain(..dropped);
+    }
+
+    /// Recount what each Undo and Redo snapshot retains after snapshots were replaced in place.
+    fn recount_history_bytes(&mut self) {
+        for stack in [&mut self.undo, &mut self.redo] {
+            let mut next = self.project.clone();
+            for entry in stack.iter_mut().rev() {
+                if let HistoryEntry::Project(project, retained) = entry {
+                    *retained = retained_membership_bytes(project.as_deref(), next.as_deref());
+                    next = project.clone();
+                }
+            }
+        }
     }
 
     /// Move through authored snapshots and local changes in order. Only authored changes advance
@@ -12040,7 +12110,7 @@ impl Session {
                 self.local_history_step = Some(edits::LocalHistoryStep { edit: edit.clone(), forward });
                 to.push(HistoryEntry::Local(edit));
             }
-            Some(HistoryEntry::Project(state)) => {
+            Some(HistoryEntry::Project(state, _)) => {
                 self.update_plan = None;
                 self.setup_preview = None;
                 let prior = std::mem::replace(&mut self.project, state);
@@ -12050,7 +12120,8 @@ impl Session {
                     let project = Project::with_allocation_watermark(project.clone(), previous.numeric_id_high_water);
                     self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
                 }
-                to.push(HistoryEntry::Project(prior));
+                let retained = retained_membership_bytes(prior.as_deref(), self.project.as_deref());
+                to.push(HistoryEntry::Project(prior, retained));
                 self.revision += 1;
             }
             None => {}
