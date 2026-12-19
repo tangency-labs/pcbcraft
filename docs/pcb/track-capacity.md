@@ -10,8 +10,9 @@ The analysis is request-local: the current and temperature rise are the
 caller's hypothesis for that run, carried with `request` provenance like the
 [request-local diagnostic baselines](../formats/net-class-consumers.md), and
 never presented as authored intent. Authored declarations from
-[#305](https://github.com/tangency-labs/pcbcraft/issues/305) will join as a
-later input mode.
+[#305](https://github.com/tangency-labs/pcbcraft/issues/305) drive the
+separate [current-neck report](#current-necks), which scans every net with
+authored current intent instead of one requested current.
 
 ## Method
 
@@ -43,6 +44,72 @@ Coverage limits are explicit, never silent:
   assumption in the method block.
 - A request exactly equal to the calculated capacity is within it, matching the
   clearance convention that an exact match passes.
+
+## Current necks
+
+`pcb.analyze_current_necks` scans every active net whose authored intent gives
+a maximum continuous current and an allowed temperature rise. It takes only an
+optional `board`; there is no request-local current. For each such net it
+derives the IPC-2221A minimum width on every copper layer, inverting the
+[relationship above](#method), and reports routed copper narrower than that
+width.
+
+The requirement follows the same single-owner rule as the
+`min_track_width_nm` resolution in `rules.inspect`: the net's own intent wins
+over its classes' intent, equal class targets agree, and different class
+targets are reported as `conflicting_classes`, never tie-broken. The thickness
+is the layer's finished copper, else its stated base foil, and each layer row
+names which one was used. The authored `min_track_width_nm` design rule is not
+mixed in, so each finding names one method.
+
+The board's straight and arc tracks are walked once:
+
+- A segment of a scanned net narrower than its layer's requirement is a
+  `current_neck` finding. It reports `actual_width_nm`, `required_width_nm`,
+  the segment identifier, its layer and class, and its location (`start` and
+  `end`, plus `center` for an arc). A segment exactly as wide as the
+  requirement passes.
+- A pad on a copper island the net is routed on is compared on the layers
+  that island is routed on. A land whose narrowest dimension is below the
+  requirement is a `pad_entry` finding. This compares the land only; it does
+  not model the track-to-pad junction. Center-only legacy markers have no
+  manufactured copper and are counted in `pads_unchecked`, never passed.
+
+Each listed net row has a `status`:
+
+| Status | Meaning |
+|---|---|
+| `ok` | Every routed segment and entered pad was compared, and none is narrower. |
+| `necks` | At least one `current_neck` or `pad_entry` finding. |
+| `unknown_thickness`, `out_of_range` | A routed segment sits on a layer without a usable requirement. |
+| `pads_unchecked` | An entered pad has no manufactured copper to compare. |
+| `unrouted` | The net has intent but no routed segments. |
+| `conflicting_classes`, `incomplete_intent`, `needs_review` | The intent gives no single usable requirement: classes disagree, only the current or only the rise is authored, or the net was split since its intent was reviewed. Its copper is not compared. |
+| `no_board_counterpart`, `pending_update` | The net has no board copper to compare, or a board update must be reviewed first; `reason` explains. |
+
+Two nets with intent that resolve to the same board copper are both reported
+as `needs_review` with a reason, since one copper island cannot be sized for
+two owners. Nets without any current intent are counted in
+`totals.nets_without_intent` and not listed.
+
+The method block names the formula, constants and sources. It lists tracks,
+arc tracks and pad entry as checked, and vias and zones as not checked. It
+states the assumption that every segment carries the net's full authored
+current. A width or current target does not establish ampacity: the report is
+an estimate for review, not a thermal or compliance certification. Findings
+are listed first from half of the shared listing budget and net rows fill the
+rest, with totals and omitted counts as in the capacity report.
+
+```json
+{
+  "command": "pcb.analyze_current_necks",
+  "params": {}
+}
+```
+
+The command is read-only, returns the same result headless and live, keeps
+its report when MCP suppresses ordinary project inspection, and refuses boards
+with teardrops like the capacity check.
 
 ## Using your own IPC-2152 chart
 

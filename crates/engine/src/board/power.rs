@@ -793,7 +793,10 @@ pub(crate) fn pad_name(params: &Value, name: &str) -> Result<String, CommandErro
 }
 
 mod context;
+mod necks;
 pub(crate) mod voltage_drop;
+
+pub use necks::CURRENT_NECKS;
 
 #[cfg(test)]
 pub(crate) mod tests;

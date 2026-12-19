@@ -6294,6 +6294,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::power::CURRENT_NECKS,
+        title: "Analyze Current Necks",
+        summary: "Report routed tracks, arcs and entered pads narrower than the IPC-2221A width each net's authored current and temperature rise require. Net intent wins over class intent; conflicts, split nets and unknown copper thickness are statuses, never passes. Edits nothing. Vias and zones are not checked, and the estimate does not establish ampacity.",
+        params: &[BOARD],
+    },
+    Command {
         id: board::power::VOLTAGE_DROP_CONTEXT,
         title: "Inspect Voltage Drop Context",
         summary: "Resolve one straight track to its scoped net and up to 512 distinct physical pad candidates, without inferring roles. Refuses competing net intent, placed net ties, resolved pad regions and authored zones on that net; does not check pad reachability or solve a voltage drop.",
@@ -8829,6 +8835,7 @@ impl Session {
             | board::region::INSPECT_REGION
             | board::matching_objects::FIND_MATCHING
             | board::power::TRACK_CAPACITY
+            | board::power::CURRENT_NECKS
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
@@ -9395,6 +9402,10 @@ impl Session {
         if id == board::power::TRACK_CAPACITY {
             self.validate_project_command(id, params)?;
             return self.track_capacity_query(params);
+        }
+        if id == board::power::CURRENT_NECKS {
+            self.validate_project_command(id, params)?;
+            return self.current_necks_query(params);
         }
         if id == board::power::VOLTAGE_DROP {
             self.validate_project_command(id, params)?;
@@ -10266,6 +10277,7 @@ impl Session {
                 | board::region::INSPECT_REGION
                 | board::matching_objects::FIND_MATCHING
                 | board::power::TRACK_CAPACITY
+                | board::power::CURRENT_NECKS
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
@@ -10885,6 +10897,9 @@ impl Session {
             }
             board::power::TRACK_CAPACITY => {
                 self.track_capacity_query(params)?;
+            }
+            board::power::CURRENT_NECKS => {
+                self.current_necks_query(params)?;
             }
             board::region::INSPECT_REGION => {
                 self.region_query(params)?;

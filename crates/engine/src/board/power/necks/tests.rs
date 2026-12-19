@@ -1,0 +1,443 @@
+//! Current-neck acceptance through the shared commands. Intent values are made up for the
+//! tests; required widths come from the shared estimate rather than from any table.
+
+use super::{CURRENT_NECKS, is_neck};
+use crate::{
+    ADD_TRACKS, SET_BOARD_SETUP, Session,
+    board::{
+        power::{CopperClass, ipc2221_capacity_a, resolve_net_membership, width_estimate},
+        track::tests::{copper_layers, routed_fixture, view},
+        view::PadView,
+    },
+    net_classes,
+    nets::{ClassTarget, SET_CLASSES, State, intent},
+    schematic::Point,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// Route one 0.2 mm front track from the first connected pad 3 mm into free space. With
+/// `thickness`, both copper strata first get a finished 35 µm nominal thickness. Returns the
+/// session, the routed pad's persistent net and the front copper layer.
+fn routed(thickness: bool) -> (Session, Uuid, Uuid) {
+    let mut session = routed_fixture();
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    if thickness {
+        let project = session.project().unwrap();
+        let mut setup = serde_json::to_value(project.board.setup.as_ref().unwrap()).unwrap();
+        for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+            if stratum["kind"] == "copper" {
+                stratum["thickness_nm"] = json!(35_000);
+                stratum["thickness_basis"] = json!("nominal");
+            }
+        }
+        if setup["stackup"].get("layer_groups").is_none() {
+            setup["stackup"]["layer_groups"] = json!([]);
+        }
+        session.apply(SET_BOARD_SETUP, &json!({"board":board,"setup":setup,"expected_revision":session.revision()})).unwrap();
+    }
+    let start = routed_pad(&session).center;
+    let end = Point { x_nm: start.x_nm, y_nm: start.y_nm - 3_000_000 };
+    session
+        .apply(ADD_TRACKS, &json!({"board":board,"layer":layer,"points":[start,end],"width_nm":200_000,"expected_revision":session.revision()}))
+        .unwrap();
+    let net = net_of(&session, routed_pad(&session).net_membership.unwrap());
+    (session, net, layer)
+}
+
+/// The pad the fixture routes from: the first pad on a connected net.
+fn routed_pad(session: &Session) -> PadView {
+    view(session).footprints().flat_map(|footprint| footprint.pads.into_iter()).find(|pad| pad.net_membership.is_some()).unwrap()
+}
+
+/// The active registry net that resolves to one board membership.
+fn net_of(session: &Session, membership: usize) -> Uuid {
+    let project = session.project().unwrap();
+    let board_view = view(session);
+    project
+        .net_registry
+        .records
+        .iter()
+        .filter(|record| matches!(record.state, State::Active {}))
+        .find(|record| {
+            let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: record.id };
+            matches!(resolve_net_membership(project, board_view, &target), Ok((resolved, _)) if resolved == membership)
+        })
+        .expect("the routed pad belongs to an active net")
+        .id
+}
+
+/// Made-up current and rise inputs in their canonical spelling.
+fn inputs(current: &str, rise: &str) -> Value {
+    json!({"maximum_continuous_current":{"value":current,"unit":"A"},"allowed_temperature_rise":{"value":rise,"unit":"K"}})
+}
+
+/// Author intent on one target through the shared command.
+fn set_intent(session: &mut Session, target: Value, values: Value) {
+    session.apply(intent::SET, &json!({"version":1,"target":target,"intent":values,"expected_revision":session.revision()})).unwrap();
+}
+
+fn net_target(session: &Session, net: Uuid) -> Value {
+    let project = session.project().unwrap();
+    json!({"kind":"net","address":{"project":project.id,"scope":project.net_scope(),"net":net}})
+}
+
+fn class_target(session: &Session, class: Uuid) -> Value {
+    json!({"kind":"net_class","project":session.project().unwrap().id,"class":class})
+}
+
+/// Create a class and return its identity.
+fn class(session: &mut Session, name: &str) -> Uuid {
+    session.apply(net_classes::CREATE, &json!({"name":name,"rules":{},"expected_revision":session.revision()})).unwrap();
+    session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id
+}
+
+/// Bind classes to the net through its persistent address.
+fn bind(session: &mut Session, net: Uuid, classes: &[Uuid]) {
+    let target = {
+        let project = session.project().unwrap();
+        json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net})
+    };
+    session.apply(SET_CLASSES, &json!({"target":target,"classes":classes,"expected_revision":session.revision()})).unwrap();
+}
+
+fn necks(session: &mut Session) -> Value {
+    session.execute(CURRENT_NECKS, &json!({})).unwrap()["current_necks"].clone()
+}
+
+/// The report row of one net.
+fn row(report: &Value, net: Uuid) -> Value {
+    report["nets"].as_array().unwrap().iter().find(|row| row["net"] == json!(net)).cloned().expect("the net is listed")
+}
+
+/// The width the shared estimate requires on one layer at a 10 K rise.
+fn required(session: &Session, layer: Uuid, current: &str) -> i64 {
+    width_estimate(session.project().unwrap().board_setup(), layer, current, "10").0.expect("finished copper gives a requirement")
+}
+
+/// The routed pad's narrowest land dimension on one layer.
+fn pad_min(session: &Session, layer: Uuid) -> i64 {
+    let land = routed_pad(session).copper_land_on(layer).expect("the routed pad has copper on the routed layer");
+    land.size_nm.0.min(land.size_nm.1)
+}
+
+fn active_nets(session: &Session) -> usize {
+    session.project().unwrap().net_registry.records.iter().filter(|record| matches!(record.state, State::Active {})).count()
+}
+
+/// Strictly narrower is a neck; an exact match passes.
+#[test]
+fn only_strictly_narrower_copper_is_a_neck() {
+    assert!(is_neck(99_999, 100_000));
+    assert!(!is_neck(100_000, 100_000));
+    assert!(!is_neck(100_001, 100_000));
+}
+
+/// A track narrower than the width its net's authored current needs is a neck with both
+/// widths, the segment and its ends. The query edits nothing and an explicit board matches
+/// the default.
+#[test]
+fn tracks_narrower_than_net_intent_are_necks() {
+    let (mut session, net, layer) = routed(true);
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("1", "10"));
+    let revision = session.revision();
+    let before = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let reply = session.execute(CURRENT_NECKS, &json!({})).unwrap();
+    assert_eq!(before, crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap());
+    assert_eq!(session.revision(), revision);
+    assert_eq!(reply["revision"], json!(revision));
+    let board = view(&session).target.board;
+    assert_eq!(session.execute(CURRENT_NECKS, &json!({"board":board})).unwrap(), reply);
+    assert!(session.execute(CURRENT_NECKS, &json!({"board":Uuid::from_u128(0x6e65636b)})).is_err());
+
+    let report = &reply["current_necks"];
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["method"]["name"], "ipc2221a_fig6_4_v1");
+    assert_eq!(report["method"]["not_checked"], json!(["vias", "zones"]));
+    let need = required(&session, layer, "1");
+    assert!(need > 200_000, "1 A needs more than the routed 0.2 mm, got {need} nm");
+    let row = row(report, net);
+    assert_eq!(row["status"], "necks");
+    assert_eq!(row["source"], json!({"net": net}));
+    assert_eq!(row["current"], json!({"value":"1","unit":"A","provenance":"authored"}));
+    assert_eq!(row["temperature_rise"], json!({"value":"10","unit":"K","provenance":"authored"}));
+    assert_eq!(row["segments_checked"], 1);
+    assert_eq!(row["segments_unknown"], 0);
+    assert_eq!(row["necks"], 1);
+    let layers = row["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 2, "one requirement per copper layer");
+    let front = layers.iter().find(|row| row["layer"] == json!(layer)).unwrap();
+    assert_eq!(front["required_width_nm"], need);
+    assert_eq!(front["layer_class"], "outer");
+    assert_eq!(front["thickness_source"], "finished");
+    assert_eq!(front["thickness_nm"], 35_000);
+    assert_eq!(front["status"], "unverified");
+
+    let track = view(&session).tracks()[0].clone();
+    let findings = report["findings"].as_array().unwrap();
+    let neck = findings.iter().find(|finding| finding["kind"] == "current_neck").unwrap();
+    assert_eq!(neck["items"], json!([track.id.to_string()]));
+    let detail = &neck["detail"];
+    assert_eq!(detail["actual_width_nm"], 200_000);
+    assert_eq!(detail["required_width_nm"], need);
+    assert_eq!(detail["segment"], "track");
+    assert_eq!(detail["layer"], json!(layer));
+    assert_eq!(detail["layer_class"], "outer");
+    assert_eq!(detail["net"], json!(net));
+    assert_eq!(detail["basis"], "current_intent");
+    assert_eq!(detail["location"], json!({"start": track.start, "end": track.end}));
+    assert!(neck["message"].as_str().unwrap().contains(&format!("{need} nm")));
+
+    // The routed pad is the only pad entered; it is a finding only when its land is narrower.
+    let pad_entries = usize::from(pad_min(&session, layer) < need);
+    assert_eq!(row["pads_checked"], 1);
+    assert_eq!(row["pad_entries"], pad_entries);
+    assert_eq!(findings.len(), 1 + pad_entries);
+    let totals = &report["totals"];
+    assert_eq!(totals["nets_with_intent"], 1);
+    assert_eq!(totals["nets_scanned"], 1);
+    assert_eq!(totals["necks"], 1);
+    assert_eq!(totals["nets_without_intent"], active_nets(&session) - 1);
+    assert_eq!(report["net_total"], 1);
+    assert_eq!(report["nets_omitted"], 0);
+    assert_eq!(report["finding_total"], 1 + pad_entries);
+    assert_eq!(report["findings_omitted"], 0);
+}
+
+/// A requirement at or below the routed width passes, and so does a track exactly as wide as
+/// the requirement.
+#[test]
+fn wide_enough_and_exactly_required_tracks_pass() {
+    let (mut session, net, layer) = routed(true);
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("0.5", "10"));
+    let need = required(&session, layer, "0.5");
+    assert!(need < 200_000, "0.5 A needs less than the routed 0.2 mm, got {need} nm");
+    assert!(pad_min(&session, layer) >= need);
+    let report = necks(&mut session);
+    assert_eq!(row(&report, net)["status"], "ok");
+    assert_eq!(report["findings"], json!([]));
+
+    let board = view(&session).target.board;
+    let start = routed_pad(&session).center;
+    let end = Point { x_nm: start.x_nm + 254_000, y_nm: start.y_nm - 3_000_000 };
+    session
+        .apply(ADD_TRACKS, &json!({"board":board,"layer":layer,"points":[start,end],"width_nm":need,"expected_revision":session.revision()}))
+        .unwrap();
+    let report = necks(&mut session);
+    let row = row(&report, net);
+    assert_eq!(row["segments_checked"], 2);
+    assert_eq!(row["necks"], 0);
+    assert_eq!(row["status"], "ok");
+    assert_eq!(report["findings"], json!([]));
+}
+
+/// Class intent applies to a net without its own, and the net's own intent wins over it.
+#[test]
+fn class_intent_applies_and_net_intent_overrides() {
+    let (mut session, net, _) = routed(true);
+    let power = class(&mut session, "Power");
+    bind(&mut session, net, &[power]);
+    let target = class_target(&session, power);
+    set_intent(&mut session, target, inputs("1", "10"));
+    let report = necks(&mut session);
+    let by_class = row(&report, net);
+    assert_eq!(by_class["status"], "necks");
+    assert_eq!(by_class["source"], json!({"net_classes": [power]}));
+
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("0.5", "10"));
+    let report = necks(&mut session);
+    let by_net = row(&report, net);
+    assert_eq!(by_net["status"], "ok");
+    assert_eq!(by_net["source"], json!({"net": net}));
+    assert_eq!(report["findings"], json!([]));
+}
+
+/// Conflicting class targets and incomplete intent are reported, never tie-broken, guessed or
+/// passed; their copper is not compared.
+#[test]
+fn conflicting_and_incomplete_intent_are_statuses() {
+    let (mut session, net, _) = routed(true);
+    let first = class(&mut session, "First");
+    let second = class(&mut session, "Second");
+    bind(&mut session, net, &[first, second]);
+    let target = class_target(&session, first);
+    set_intent(&mut session, target, inputs("1", "10"));
+    let target = class_target(&session, second);
+    set_intent(&mut session, target, inputs("2", "10"));
+    let report = necks(&mut session);
+    let conflicting = row(&report, net);
+    assert_eq!(conflicting["status"], "conflicting_classes");
+    assert_eq!(conflicting["segments_checked"], 0);
+    assert_eq!(conflicting["layers"], json!([]));
+    assert_eq!(report["findings"], json!([]));
+    assert_eq!(report["totals"]["nets_scanned"], 0);
+
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, json!({"maximum_continuous_current":{"value":"1","unit":"A"}}));
+    let report = necks(&mut session);
+    let incomplete = row(&report, net);
+    assert_eq!(incomplete["status"], "incomplete_intent");
+    assert_eq!(incomplete["current"]["value"], "1");
+    assert!(incomplete["temperature_rise"].is_null());
+    assert_eq!(report["findings"], json!([]));
+}
+
+/// A layer without usable copper thickness has no requirement, so its segments are counted as
+/// unknown and the net never passes.
+#[test]
+fn unknown_thickness_never_passes() {
+    let (mut session, net, layer) = routed(false);
+    assert_eq!(width_estimate(session.project().unwrap().board_setup(), layer, "1", "10").1["status"], "unknown_thickness");
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("1", "10"));
+    let report = necks(&mut session);
+    let row = row(&report, net);
+    assert_eq!(row["status"], "unknown_thickness");
+    assert_eq!(row["segments_checked"], 1);
+    assert_eq!(row["segments_unknown"], 1);
+    assert!(row["layers"].as_array().unwrap().iter().all(|layer| layer["required_width_nm"].is_null()));
+    assert_eq!(report["findings"], json!([]));
+}
+
+/// Arc tracks are walked too, and their neck findings locate the arc by its center as well.
+#[test]
+fn arc_necks_report_their_center() {
+    let (mut session, net, layer) = routed(true);
+    let board = view(&session).target.board;
+    let pad = routed_pad(&session).center;
+    let id = Uuid::from_u128(0x6e65636b_0000_4000_8000_000000000001);
+    let center = Point { x_nm: pad.x_nm + 1_000_000, y_nm: pad.y_nm };
+    let arc = json!({
+        "id": id, "layer": layer, "width_nm": 300_000, "center": center,
+        "start": {"x_nm": pad.x_nm, "y_nm": pad.y_nm}, "end": {"x_nm": pad.x_nm + 2_000_000, "y_nm": pad.y_nm},
+        "direction": "clockwise"
+    });
+    session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("2", "10"));
+    let need = required(&session, layer, "2");
+    assert!(need > 300_000, "2 A needs more than the 0.3 mm arc, got {need} nm");
+    let report = necks(&mut session);
+    let row = row(&report, net);
+    assert_eq!(row["segments_checked"], 2);
+    assert_eq!(row["necks"], 2);
+    let findings = report["findings"].as_array().unwrap();
+    let neck = findings.iter().find(|finding| finding["items"] == json!([id.to_string()])).expect("the arc is a neck");
+    assert_eq!(neck["detail"]["segment"], "arc");
+    assert_eq!(neck["detail"]["actual_width_nm"], 300_000);
+    assert_eq!(neck["detail"]["required_width_nm"], need);
+    assert_eq!(neck["detail"]["location"]["center"], json!(center));
+    assert_eq!(neck["detail"]["location"]["start"], json!(pad));
+}
+
+/// A pad entered by routed copper is a finding when its land is narrower than the requirement on
+/// the routed layer.
+#[test]
+fn narrow_entered_pads_are_pad_entry_findings() {
+    let (mut session, net, layer) = routed(true);
+    let narrowest = pad_min(&session, layer);
+    // A whole-ampere current whose requirement is wider than the pad, from the forward formula.
+    let capacity = ipc2221_capacity_a(narrowest * 2, 35_000, 10., CopperClass::Outer);
+    let current = format!("{}", capacity.ceil() as i64);
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs(&current, "10"));
+    let need = required(&session, layer, &current);
+    assert!(need > narrowest, "{current} A needs {need} nm, not more than the {narrowest} nm pad");
+    let report = necks(&mut session);
+    let row = row(&report, net);
+    assert_eq!(row["pad_entries"], 1);
+    assert_eq!(row["status"], "necks");
+    let entry = report["findings"].as_array().unwrap().iter().find(|finding| finding["kind"] == "pad_entry").unwrap().clone();
+    let footprint = view(&session).footprints().find(|footprint| footprint.pads.iter().any(|pad| pad.net_membership.is_some())).unwrap();
+    let pad = routed_pad(&session);
+    assert_eq!(entry["items"], json!([format!("{}:{}", footprint.id, pad.number)]));
+    assert_eq!(entry["detail"]["pad_min_dimension_nm"], narrowest);
+    assert_eq!(entry["detail"]["required_width_nm"], need);
+    assert_eq!(entry["detail"]["layer"], json!(layer));
+    assert_eq!(report["totals"]["pads_unchecked"], 0);
+}
+
+/// Nets without any current intent are counted, not listed, and nothing is a finding.
+#[test]
+fn nets_without_intent_are_counted_not_listed() {
+    let (mut session, _, _) = routed(true);
+    let report = necks(&mut session);
+    assert_eq!(report["nets"], json!([]));
+    assert_eq!(report["net_total"], 0);
+    assert_eq!(report["findings"], json!([]));
+    assert_eq!(report["totals"]["nets_without_intent"], active_nets(&session));
+    assert_eq!(report["totals"]["nets_scanned"], 0);
+}
+
+/// A board with active teardrops refuses, as the other copper analyses do: the copper
+/// presentation cannot resolve them.
+#[test]
+fn teardrop_boards_are_refused() {
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+    let (mut session, _, layer) = routed(true);
+    let board = view(&session).target.board;
+    let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"layer":edge,"points":[
+                {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},
+                {"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                "closed":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let at = Point { x_nm: 0, y_nm: 10_000_000 };
+    let end = Point { x_nm: 600_000, y_nm: 10_000_000 };
+    session.apply(crate::ADD_VIA, &json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"points":[at,end],"width_nm":100_000,"expected_revision":session.revision()})).unwrap();
+    let (via, track) = {
+        let board_view = view(&session);
+        let via = board_view.vias().iter().find(|via| via.at == at).unwrap().id;
+        let track = board_view.tracks().iter().find(|track| track.start == at).unwrap().id;
+        (via, track)
+    };
+    let record = Record {
+        id: Uuid::from_u128(0x74656172_0000_4000_8000_000000000002),
+        via,
+        track,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    session
+        .apply(
+            EDIT_TEARDROPS,
+            &json!({"board":board,"expected_revision":session.revision(),"edits":{"add":[serde_json::to_value(record).unwrap()],"remove":[]}}),
+        )
+        .unwrap();
+    let error = session.execute(CURRENT_NECKS, &json!({})).unwrap_err();
+    assert!(error.to_string().contains("teardrops are stored but unsupported"), "error was {error}");
+}
+
+/// More findings than the shared listing budget report totals and omitted counts instead of an
+/// oversized reply.
+#[test]
+fn oversized_reports_totals_and_omissions() {
+    let (mut session, net, layer) = routed(true);
+    let board = view(&session).target.board;
+    let pad = routed_pad(&session).center;
+    for index in 0..501 {
+        let end = Point { x_nm: pad.x_nm + (index % 3) as i64 * 254_000 - 254_000, y_nm: pad.y_nm - 3_000_000 - index as i64 * 300 };
+        session
+            .apply(ADD_TRACKS, &json!({"board":board,"layer":layer,"points":[pad,end],"width_nm":200_000,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("1", "10"));
+    let report = necks(&mut session);
+    assert_eq!(report["totals"]["necks"], 502);
+    let total = report["finding_total"].as_u64().unwrap();
+    assert!(total >= 502);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 500);
+    assert_eq!(report["findings_omitted"], total - 500);
+    assert_eq!(report["net_total"], 1);
+    assert_eq!(report["nets_omitted"], 0);
+    assert_eq!(row(&report, net)["segments_checked"], 502);
+}

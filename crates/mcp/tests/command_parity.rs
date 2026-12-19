@@ -1359,6 +1359,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "part.inspect_fields",
             "part_instances.set_pin_function",
             "pcb.add_relation",
+            "pcb.analyze_current_necks",
             "pcb.analyze_track_capacity",
             "pcb.analyze_voltage_drop",
             "pcb.apply_footprint_revision",

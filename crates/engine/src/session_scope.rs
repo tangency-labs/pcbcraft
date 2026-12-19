@@ -113,6 +113,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::matching_objects::FIND_MATCHING
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
+            | board::power::CURRENT_NECKS
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
