@@ -53,7 +53,9 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     {
         let worker_count = active_workers(workers, items.len());
-        if worker_count > 1 && let Some(pool) = pool() {
+        if worker_count > 1
+            && let Some(pool) = pool()
+        {
             let next = AtomicUsize::new(0);
             let mut per_worker: Vec<Vec<(usize, U)>> = (0..worker_count).map(|_| Vec::new()).collect();
             let next_ref = &next;
