@@ -122,9 +122,12 @@ the claim by commenting on the issue. Someone else can claim the work once the
 release is recorded. If you stop working on a claimed issue, leave a comment
 releasing it so someone else can pick it up.
 
-Check your open PRs for `review: needs follow-up` before claiming new work.
-Follow the [re-review instructions](AGENTS.md#re-review-flagged-prs) on any PR a
-maintainer has labeled.
+Before claiming new work, [check your open PRs](AGENTS.md#re-review-flagged-prs)
+for outstanding feedback even if `review: needs follow-up` is absent. Convert
+your PR to Draft as you start fixes, then mark it Ready for review after
+verification. Automation clears the earlier label so you can request another
+look without label permissions. Maintainers still decide whether the feedback
+has been addressed.
 
 ### Keep the change focused
 
