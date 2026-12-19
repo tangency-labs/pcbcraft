@@ -28,6 +28,13 @@ pub(super) struct EditorWindows {
     root_title: Option<String>,
 }
 
+impl EditorWindows {
+    /// Whether an in-process pane drag or queued view-layout transition is still active.
+    pub(super) fn has_active_drag(&self) -> bool {
+        self.drag.is_some() || !self.pending.is_empty()
+    }
+}
+
 /// The application name in native window titles, shown alone or after the window's document.
 pub const APP_TITLE: &str = "PCBCraft";
 
@@ -196,6 +203,17 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         return self.windows.panels.get(&host).is_some_and(|panels| panels.parts.is_modal());
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Whether the addressed host's compact catalog header is currently being dragged.
+    pub(super) fn host_catalog_is_dragging(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            return self.parts.is_dragging();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.windows.panels.get(&host).is_some_and(|panels| panels.parts.is_dragging());
         #[cfg(target_arch = "wasm32")]
         false
     }
@@ -577,6 +595,9 @@ impl PcbApp {
                     self.views.bind(view);
                 }
             }
+            Dialog::ReplaceText(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::LabelPins(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -599,6 +620,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::ArtworkImport(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::CopyLayout(edit) => {
                 self.views.bind(edit.view);
             }
             Dialog::SchematicPdf(edit) => {
@@ -748,7 +772,7 @@ impl PcbApp {
     }
 
     /// Close just the addressed native window and discard its unfinished arrangement form or its
-    /// board statistics while another survives. An open problem report moves to the surviving main window.
+    /// board report while another survives. An open problem report moves to the surviving main window.
     /// The final window uses the shared unsaved-changes controller; neither
     /// dismissal nor promotion changes the project.
     #[cfg(not(target_arch = "wasm32"))]
@@ -763,6 +787,7 @@ impl PcbApp {
         let report = match &self.dialog {
             Dialog::Statistics(report) => Some(report.view),
             Dialog::Mass(report) => Some(report.view),
+            Dialog::FabricationCheck(edit) => Some(edit.view),
             _ => None,
         };
         let report = report.is_some_and(|view| self.views.owner(view) == Some(host));

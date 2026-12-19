@@ -420,7 +420,7 @@ impl BoardView<'_> {
             return Err("Choose at least one layer or the holes to export.".into());
         }
         let origin = match options.origin {
-            Some(anchor) => self.resolve_output_origin(anchor, Source::OutputSetup)?,
+            Some(anchor) => self.resolve_output_origin(Some((anchor, Source::OutputSetup)), None)?,
             None => self.placement_origin()?,
         };
         let sources =
