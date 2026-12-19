@@ -107,6 +107,7 @@ pub(crate) struct State {
     /// The immutable project snapshot and presentation request that produced the displayed mesh
     /// (including partial frames while component loading or replacement work is under way).
     frame_source: Option<(Arc<Project>, Request)>,
+    copper_pass: pick::CopperPass,
     target: Option<BoardTarget>,
     layers: Option<BTreeSet<Uuid>>,
     surface_layers: BTreeSet<Uuid>,
@@ -360,7 +361,7 @@ impl State {
         let bodied = self.bodies.as_deref().map(Bodies::footprints).unwrap_or_default();
         let unbodied: BTreeSet<String> =
             board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
-        let pads = pick::pad_faces(board, &self.stock, frame.visible_layers, frame.visibility, &unbodied);
+        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &unbodied);
         pick::pick(origin, direction, self.bodies.as_deref(), &pads, frame.visibility.substrate.then_some(&substrate))
     }
 
@@ -386,7 +387,7 @@ impl State {
             return boxes;
         }
         let Some((board, frame)) = self.displayed_frame() else { return boxes };
-        let pads = pick::pad_faces(board, &self.stock, frame.visible_layers, frame.visibility, &missing);
+        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &missing);
         pick::footprint_boxes(self.bodies.as_deref(), &pads, footprints)
     }
 
@@ -750,6 +751,7 @@ impl PcbApp {
                     state.empty = mesh.scene.tris.is_empty();
                     state.stock = mesh.stock;
                     state.frame_source = Some((mesh.project, mesh.request));
+                    state.copper_pass = pick::CopperPass::Raster;
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
                     state.error = None;
                     if let Some(pipeline) = pipeline {
@@ -1120,14 +1122,16 @@ impl PcbApp {
                 state.partial_fit = None;
             }
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
-            if !navigating
+            state.copper_pass = if !navigating
                 && state.trace.submitted == Some(pose)
                 && let Some(texture) = &state.trace.texture
             {
                 painter.image(texture.id(), image_rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                pick::CopperPass::Traced
             } else {
                 gpu::paint(ui, canvas, &state.camera, bounds, state.key, scene, pipeline);
-            }
+                pick::CopperPass::Raster
+            };
             let boxes = state.selection_boxes(&highlight);
             for outline in selection_outlines(canvas, &state.camera, &scene_bounds, &boxes) {
                 painter.add(egui::Shape::convex_polygon(outline, tokens.accent.gamma_multiply(0.2), egui::Stroke::new(1.5, tokens.accent)));

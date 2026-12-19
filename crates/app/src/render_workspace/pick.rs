@@ -171,23 +171,42 @@ std::thread_local! {
     pub(super) static PAD_FACE_FOOTPRINTS_RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The pass that painted the frame, not the user's ray-tracing preference.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum CopperPass {
+    #[default]
+    Raster,
+    Traced,
+}
+
 /// The visible copper pad lands of the canonical footprints in `ids`, resolved per copper layer
 /// with the same visibility filters, copper-layer bitmask and padstack overrides as the 3D
 /// copper renderer. `stock` is the substrate's box in board/1 millimetres before centring: its
 /// top is the front face and its bottom the back face. Only `ids` are resolved from `board`; an
 /// empty set or hidden pad filters do no geometry work.
-pub(super) fn pad_faces(board: BoardView<'_>, stock: &Bounds, visible_layers: u128, visibility: Visibility, ids: &BTreeSet<String>) -> Vec<PadFace> {
+pub(super) fn pad_faces(
+    board: BoardView<'_>,
+    stock: &Bounds,
+    pass: CopperPass,
+    visible_layers: u128,
+    visibility: Visibility,
+    ids: &BTreeSet<String>,
+) -> Vec<PadFace> {
     if stock.is_empty() || ids.is_empty() || (!visibility.smd && !visibility.through_hole) {
         return Vec::new();
     }
     let stack = super::copper::layers(board);
     let thickness_nm = ((stock.max.z - stock.min.z) / super::copper::MM_PER_NM).round() as i64;
-    let visible = super::copper::visible_faces(&stack, thickness_nm, 0.0, visible_layers);
+    let offset = match pass {
+        CopperPass::Raster => super::copper::RASTER_OFFSET_MM,
+        CopperPass::Traced => super::copper::RAYTRACE_OFFSET_MM,
+    };
+    let visible = super::copper::visible_faces(&stack, thickness_nm, offset, visible_layers);
     if !stack.is_empty() && visible.is_empty() {
         return Vec::new();
     }
     let center = stock.center();
-    let (front, back) = (stock.max.z - center.z, stock.min.z - center.z);
+    let (front, back) = (stock.max.z - center.z + offset, stock.min.z - center.z - offset);
     let mut faces = Vec::new();
     let push_face = |faces: &mut Vec<PadFace>,
                      footprint: u64,

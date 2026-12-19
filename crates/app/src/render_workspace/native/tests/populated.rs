@@ -154,7 +154,7 @@ fn progressive_preview_picks_and_frames_visible_bodies() {
     fit_clear(&mut state.camera, &part, canvas, canvas);
     let board = app.session.project().unwrap().board_view(request.target).unwrap();
     let all_ids: BTreeSet<String> = board.footprint_ids().collect();
-    let pads = pick::pad_faces(board, &state.stock, request.visible_layers, request.visibility, &all_ids);
+    let pads = pick::pad_faces(board, &state.stock, state.copper_pass, request.visible_layers, request.visibility, &all_ids);
     let (origin, direction) = state.camera.ray(400., 300., 800., 600.);
     assert_eq!(pick::pick(origin, direction, None, &pads, None), None, "between the pads");
     pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
@@ -173,10 +173,10 @@ fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
     let project = s.snapshot().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();
     let all_ids: BTreeSet<String> = view.footprint_ids().collect();
-    let pads = pick::pad_faces(view, &mesh.stock, u128::MAX, Visibility::ALL, &all_ids);
+    let pads = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &all_ids);
     let center = mesh.stock.center();
     for pad in &pads {
-        let face = if pad.footprint == back { board.min.z } else { board.max.z };
+        let face = if pad.footprint == back { board.min.z - copper::RASTER_OFFSET_MM } else { board.max.z + copper::RASTER_OFFSET_MM };
         assert!(pad.corners.iter().all(|corner| (corner.z - face).abs() < 1e-9), "{pad:?}");
     }
     let land = |number: u64| {
@@ -198,7 +198,7 @@ fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
     assert!(boxes[0].min.x <= x && x <= boxes[0].max.x && boxes[0].min.y <= y && y <= boxes[0].max.y, "{boxes:?}");
     let only_back = BTreeSet::from([pick::footprint_id(back)]);
     pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
-    let back_pads = pick::pad_faces(view, &mesh.stock, u128::MAX, Visibility::ALL, &only_back);
+    let back_pads = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &only_back);
     assert!(!back_pads.is_empty());
     assert!(back_pads.iter().all(|pad| pad.footprint == back));
     assert_eq!(pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.get()), 1, "only requested unbodied footprint is resolved");
@@ -311,14 +311,15 @@ fn hidden_lands_do_not_pick_or_outline() {
     };
 
     // Hiding SMD pads suppresses SMD picks and boxes while keeping through-hole picks intact.
-    let no_smd = pick::pad_faces(view, &mesh.stock, u128::MAX, Visibility { smd: false, ..Visibility::ALL }, &all_ids);
+    let no_smd = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility { smd: false, ..Visibility::ALL }, &all_ids);
     assert_eq!(pick_pt(&no_smd, pad_point(view, front_smd, "1"), 100.), None);
     assert_eq!(pick_pt(&no_smd, pad_point(view, back_smd, "1"), -100.), None);
     assert!(pick::footprint_boxes(None, &no_smd, &BTreeSet::from([front_smd])).is_empty());
     assert_eq!(pick_pt(&no_smd, pad_point(view, th, "1"), 100.), Some(th));
 
     // Hiding through-hole pads suppresses TH picks while keeping SMD picks intact.
-    let no_th = pick::pad_faces(view, &mesh.stock, u128::MAX, Visibility { through_hole: false, ..Visibility::ALL }, &all_ids);
+    let no_th =
+        pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility { through_hole: false, ..Visibility::ALL }, &all_ids);
     assert_eq!(pick_pt(&no_th, pad_point(view, th, "1"), 100.), None);
     assert_eq!(pick_pt(&no_th, pad_point(view, th, "1"), -100.), None);
     assert!(pick::footprint_boxes(None, &no_th, &BTreeSet::from([th])).is_empty());
@@ -326,7 +327,7 @@ fn hidden_lands_do_not_pick_or_outline() {
 
     // Hiding F.Cu (layer bit 0) hides front SMD and front TH face, while B.Cu (bit 1) stays active.
     let back_only_layers = crate::render_workspace::scene::layer_bit(1);
-    let back_only = pick::pad_faces(view, &mesh.stock, back_only_layers, Visibility::ALL, &all_ids);
+    let back_only = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, back_only_layers, Visibility::ALL, &all_ids);
     assert_eq!(pick_pt(&back_only, pad_point(view, front_smd, "1"), 100.), None);
     assert!(pick::footprint_boxes(None, &back_only, &BTreeSet::from([front_smd])).is_empty());
     assert_eq!(pick_pt(&back_only, pad_point(view, back_smd, "1"), -100.), Some(back_smd));
@@ -335,7 +336,7 @@ fn hidden_lands_do_not_pick_or_outline() {
 
     // Hiding all copper layers does no footprint resolution and returns nothing.
     pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|c| c.set(0));
-    assert!(pick::pad_faces(view, &mesh.stock, 0, Visibility::ALL, &all_ids).is_empty());
+    assert!(pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, 0, Visibility::ALL, &all_ids).is_empty());
     assert_eq!(pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|c| c.get()), 0);
 
     // Explicitly omitting mounting-side (F.Cu) copper on TH pad 1 prevents top clicks on pad 1
@@ -349,7 +350,7 @@ fn hidden_lands_do_not_pick_or_outline() {
     edit(&mut s, "pcb.set_pad_properties", json!({"footprint":th_id,"pad":"1","properties":omitted}));
     let project2 = s.snapshot().unwrap();
     let view2 = project2.board_view(project2.board_target().unwrap()).unwrap();
-    let pads2 = pick::pad_faces(view2, &mesh.stock, u128::MAX, Visibility::ALL, &BTreeSet::from([th_id]));
+    let pads2 = pick::pad_faces(view2, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &BTreeSet::from([th_id]));
     assert_eq!(pick_pt(&pads2, pad_point(view2, th, "1"), 100.), None, "omitted top face of pad 1 must not pick");
     assert_eq!(pick_pt(&pads2, pad_point(view2, th, "1"), -100.), Some(th), "bottom face of pad 1 still picks");
     assert_eq!(pick_pt(&pads2, pad_point(view2, th, "2"), 100.), Some(th), "non-omitted pad 2 still picks");
@@ -448,7 +449,7 @@ fn pad_fallback_uses_resolved_overrides_and_exact_land_shapes() {
     let project = s.snapshot().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();
     let all_ids: BTreeSet<String> = view.footprint_ids().collect();
-    let pads = pick::pad_faces(view, &mesh.stock, u128::MAX, Visibility::ALL, &all_ids);
+    let pads = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &all_ids);
 
     let pad_center = |number: u64, pad_num: &str| {
         let fp = view.footprints().find(|fp| pick::footprint_number(&fp.id) == Some(number)).unwrap();
@@ -477,6 +478,24 @@ fn pad_fallback_uses_resolved_overrides_and_exact_land_shapes() {
     assert_eq!(pick_at(t2, 0.0, 0.0), None, "empty center of 1 mm drill must miss");
     assert_eq!(pick_at(t2, 0.75, 0.0), Some(th), "annular ring copper must hit");
     assert_eq!(pick_at(t2, 0.85, 0.85), None, "corner outside circular land must miss");
+
+    // At a 4:1 slope the laminate plane would move both hits across the drill edge.
+    // Show just the facing layer, so a ray through the opening cannot hit the far ring.
+    for (pass, offset) in [(pick::CopperPass::Raster, copper::RASTER_OFFSET_MM), (pick::CopperPass::Traced, copper::RAYTRACE_OFFSET_MM)] {
+        for (mask, side, surface) in [(1, 1., board_box.max.z), (2, -1., board_box.min.z)] {
+            let faces = pick::pad_faces(view, &mesh.stock, pass, mask, Visibility::ALL, &all_ids);
+            let boxes = pick::footprint_boxes(None, &faces, &BTreeSet::from([th]));
+            let z = surface + side * offset;
+            assert!((boxes[0].min.z - z).abs() < 1e-9 && (boxes[0].max.z - z).abs() < 1e-9);
+            let oblique = |sign: f64| {
+                let at = Vec3::new(t2.0 + 0.5 + sign * 2. * offset, t2.1, z);
+                let direction = Vec3::new(-4. * sign, 0., -side) * (1. / 17_f64.sqrt());
+                pick::pick(at - direction, direction, None, &faces, None)
+            };
+            assert_eq!(oblique(1.), Some(th), "{pass:?} ring, side {side}");
+            assert_eq!(oblique(-1.), None, "{pass:?} opening, side {side}");
+        }
+    }
 
     // Slotted oval TH pad 1 (2.4 x 1.6 mm oval, 1.4 x 0.6 mm slot): slot interior misses, copper hits.
     let t1 = pad_center(th, "1");
