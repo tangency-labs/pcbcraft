@@ -130,7 +130,9 @@ fn a_capacitor_is_compared_with_the_usable_share_of_its_rating() {
     let mut session = session();
     let rated = place(&mut session, "rated", 0, ["VCC", "GND"]);
     declare(&mut session, "VCC", "5", "dc", Some("GND"));
-    assert!(report(&session).not_checked.is_empty(), "nothing is checked without a rule");
+    let unruled = report(&session);
+    let totals = (unruled.total_within_limit, unruled.total_findings, unruled.total_not_checked);
+    assert_eq!(totals, (0, 0, 0), "nothing is compared without a rule");
     apply(&mut session, SET, rules(50)).unwrap();
     let over = report(&session);
     assert_eq!((over.total_findings, over.total_errors, over.total_within_limit, over.total_not_checked), (1, 0, 0, 0));

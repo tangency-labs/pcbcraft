@@ -19,7 +19,7 @@ use crate::{
 pub use rules::{Category, CategoryKey, INSPECT, MAX_RULES, Rule, Rules, SET};
 pub(crate) use rules::{rules_schema, valid_rules};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 /// The declared voltage between two pins of a part is over the usable share of its rating.
@@ -107,7 +107,7 @@ pub struct Report {
 }
 
 /// Where a voltage is measured from or to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Node {
     Earth,
     Net(Uuid),
@@ -127,9 +127,12 @@ struct Chain {
 }
 
 impl Chain {
-    /// Follow the declarations from `start` until Earth or a net without one.
+    /// Follow the declarations from `start` until Earth or a net without one, or until they lead
+    /// back to a node already on the chain, which marks it circular.
     fn follow(project: &Project, start: Node) -> Self {
         let mut chain = Self { steps: vec![(start, 0, 0)], stopped: None, circular: false };
+        // The nodes of `steps`, so that a long ladder of references is followed in linear time.
+        let mut visited = HashSet::from([start]);
         let (mut low, mut high, mut node) = (0_i128, 0_i128, start);
         while let Node::Net(net) = node {
             let (volts, peak, reference) = match project.declared_voltage(net) {
@@ -150,7 +153,7 @@ impl Chain {
             };
             (low, high) = range;
             node = reference.map_or(Node::Earth, Node::Net);
-            if chain.steps.iter().any(|step| step.0 == node) {
+            if !visited.insert(node) {
                 chain.circular = true;
                 break;
             }

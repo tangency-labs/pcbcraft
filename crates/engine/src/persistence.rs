@@ -24,10 +24,12 @@ mod documents;
 pub(crate) use documents::{
     BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT,
     MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
-    POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
-    ZONE_MIN_WIDTH_BOARD_FORMAT, historical_documents, take_board_record_writes,
+    POUR_KEEPOUT_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT,
+    ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT, historical_documents, take_board_record_writes,
 };
-pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
+pub(crate) use documents::{
+    BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, check_documents_size, document_row_framing_bytes,
+};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
@@ -635,6 +637,7 @@ impl Encoder {
             || !project.board.tracks.is_empty()
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
+            || !project.design_rules.is_empty()
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
@@ -647,7 +650,7 @@ impl Encoder {
                 .any(|f| f.rotation != 0 || f.bottom || f.locked || f.reference_offset.is_some() || f.reference_text.is_some())
         {
             return Err(
-                "legacy single-file encoding cannot represent board setup, board rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
+                "legacy single-file encoding cannot represent board setup, board rules, design rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
             );
         }
         let name = serde_json::to_string(&project.name).map_err(|error| error.to_string())?;
@@ -1212,6 +1215,7 @@ fn validate_with_hierarchy(
         net_registry: Arc::default(),
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
+        design_rules: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),

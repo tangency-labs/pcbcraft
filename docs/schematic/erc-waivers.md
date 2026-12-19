@@ -31,6 +31,7 @@ for example, keeps its voltage rating waiver.
 | Bus without a name, or with labels that disagree | Its joined bus lines and label texts |
 | Bus entry | The names on its wire and the members of its bus |
 | Hierarchical label without a parent | The label's name and direction |
+| Net with inputs but no driver, or with conflicting drivers | The names of the net, and every pin on it with its electrical type |
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
 
 Moving or renumbering parts does not change a circuit. Waivers also work for findings that the
@@ -72,7 +73,7 @@ each with its `status` and `waiver`. Both lists are omitted when empty. `pcbcraf
 the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs only the
 no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
 decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
-hierarchy or voltage rating rules. For a count of every rule that ignores waivers, use
+hierarchy, driver or voltage rating rules. For a count of every rule that ignores waivers, use
 `schematic.run_erc` and add the entries in `waived` to `total_findings`.
 
 In the ERC dialog, live MCP clients can use these targets, where `KEY` is the finding's key. For a

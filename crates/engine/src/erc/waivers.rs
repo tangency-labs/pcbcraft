@@ -83,7 +83,21 @@ pub enum Finding {
     WireEnd(no_connect::WireFinding),
     Bus(buses::Finding),
     HierarchyPairing(super::hierarchy_pairing::Finding),
+    UndrivenInput(super::undriven_input::Finding),
+    MultiplyDriven(super::multiply_driven::Finding),
     VoltageRating(super::voltage_rating::Finding),
+}
+
+impl From<super::undriven_input::Finding> for Finding {
+    fn from(finding: super::undriven_input::Finding) -> Self {
+        Self::UndrivenInput(finding)
+    }
+}
+
+impl From<super::multiply_driven::Finding> for Finding {
+    fn from(finding: super::multiply_driven::Finding) -> Self {
+        Self::MultiplyDriven(finding)
+    }
 }
 
 /// A finding that does not count, with the reason.
@@ -109,6 +123,12 @@ pub(crate) struct Screen<'a> {
 impl<'a> Screen<'a> {
     pub(crate) fn new(waivers: &'a [Waiver]) -> Self {
         Self { open: waivers.iter().map(|waiver| (waiver, false)).collect(), ..Self::default() }
+    }
+
+    /// Whether a waiver without its finding so far, or a finding to record, is left to look for.
+    /// Otherwise [`Self::covers`] is false for every finding, and a rule can skip working out keys.
+    pub(crate) fn watches(&self) -> bool {
+        self.probe.is_some() || !self.open.is_empty()
     }
 
     /// Whether a waiver covers this finding, so it must not be counted. `circuit` describes what

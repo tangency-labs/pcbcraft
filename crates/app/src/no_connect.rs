@@ -299,6 +299,8 @@ fn rule_label(rule: &str) -> &'static str {
         "dangling_wire" => "Unterminated wire end",
         "no_connect_not_dangling" => "Marked wire end is connected",
         erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL => "Hierarchical label has no parent sheet placement",
+        erc::undriven_input::RULE_ID => "Net with inputs has no driver",
+        erc::multiply_driven::RULE_ID => "Net has conflicting drivers",
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
@@ -374,6 +376,18 @@ impl<'a> Rows<'a> {
                 let summary = format!("{label} · {}", rule_label(finding.rule));
                 row(label, summary, vec![Navigation::from(&finding.appearance)], finding.rule)
             }
+            Finding::UndrivenInput(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{label} · No driver for {} input pin(s) (warning)", finding.total_receivers);
+                let positions = finding.receivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                row(label, summary, positions, finding.rule)
+            }
+            Finding::MultiplyDriven(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{label} · {} conflicting drivers ({})", finding.total_drivers, finding.severity.as_str());
+                let positions = finding.drivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                row(label, summary, positions, finding.rule)
+            }
             Finding::VoltageRating(finding) => {
                 let positions = finding.appearances.iter().map(Navigation::from).collect();
                 row(finding.reference.clone(), finding.message.clone(), positions, finding.rule)
@@ -428,6 +442,12 @@ impl<'a> Rows<'a> {
         }
         if let Some(pairing) = report.hierarchy_pairing() {
             rows.extend(pairing.findings.iter().map(|found| self.open(&found.key, None, &Finding::HierarchyPairing(found.clone()))));
+        }
+        if let Some(check) = report.undriven_input() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::UndrivenInput(found.clone()))));
+        }
+        if let Some(check) = report.multiply_driven() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultiplyDriven(found.clone()))));
         }
         if let Some(ratings) = report.voltage_rating() {
             rows.extend(ratings.findings.iter().map(|found| self.open(&found.key, None, &Finding::VoltageRating(found.clone()))));
@@ -596,8 +616,14 @@ impl PcbApp {
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ran.bus().map_or(0, |report| report.findings.len())
                     + pairing.map_or(0, |report| report.findings.len())
+                    + ran.multiply_driven().map_or(0, |report| report.findings.len())
+                    + ran.undriven_input().map_or(0, |report| report.findings.len())
                     + ratings.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
+                // Unchecked parts are not findings, so their own list says when it is cut short.
+                if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
+                    ui.label(format!("Showing {} of {} parts not checked.", ratings.not_checked.len(), ratings.total_not_checked));
+                }
             }
             let count = rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;

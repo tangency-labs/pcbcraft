@@ -46,12 +46,6 @@ impl Edit {
         format!("{}:cancel", self.scope())
     }
 
-    /// Fill in one row by its position, as the field list and the percentage do.
-    #[cfg(test)]
-    pub(crate) fn choose(&mut self, row: usize, field: &str, percent: &str) {
-        (self.rows[row].field, self.rows[row].percent) = (field.into(), percent.into());
-    }
-
     /// The whole rule list the fields describe, or which percentage cannot be read.
     fn rules(&self) -> Result<Value, String> {
         let mut rules: Vec<Value> = self.kept.iter().map(|rule| json!(rule)).collect();

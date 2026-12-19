@@ -53,6 +53,15 @@ impl CopperCheck {
     pub fn report(&self) -> &Report {
         &self.report
     }
+
+    /// Preview reuse before updating, preserving discovery order before report pagination.
+    #[cfg(test)]
+    pub(super) fn preview_recheck(&self, query: &ClearanceQuery) -> Option<Findings> {
+        if !self.authority().same_open_board(query.authority()) || query.authority().revision() < self.authority().revision() {
+            return None;
+        }
+        recheck(self, query, supported_view(query).ok()?)
+    }
 }
 
 /// Only canonical linear copper includes every represented object and its connectivity.
