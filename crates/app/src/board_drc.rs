@@ -23,10 +23,16 @@ const NARROW_PANE_HINT: &str = "Narrow view: collapse or move panels to frame th
 #[derive(Debug)]
 struct Ran {
     source: CheckSource,
-    outdated: bool,
     report: Report,
     /// The `next` cursors that led from the first page to this one; empty on the first page.
     trail: Vec<Cursor>,
+}
+
+impl Ran {
+    /// Rendering can precede the end-of-frame poll that removes an obsolete report.
+    fn current(&self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
+        Some(self.source.target()) == target && self.source.is_current(session)
+    }
 }
 
 /// Shown when paging or focusing is refused because the displayed result no longer describes
@@ -132,6 +138,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::CourtyardOverlap => "Courtyard overlap",
         Kind::SilkscreenClearance => "Silkscreen clearance",
         Kind::SilkscreenUnavailable => "Silkscreen check unavailable",
+        Kind::SolderMaskBridge => "Solder-mask bridge",
         Kind::MaskSliver => "Solder mask sliver",
         Kind::MaskSliverUnavailable => "Solder mask sliver check unavailable",
         Kind::ParallelRun => "Parallel run",
@@ -155,7 +162,7 @@ impl Drc {
     /// with [`OUT_OF_DATE`] and nothing is queued. A board edit while the page is checked
     /// discards it like any other check.
     pub(super) fn turn_page(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>) -> Result<(), String> {
-        let current = self.result.as_ref().is_some_and(|ran| !ran.outdated && ran.source.target() == target && ran.source.is_current(session));
+        let current = self.result.as_ref().is_some_and(|ran| ran.current(session, Some(target)));
         if !current {
             return Err(OUT_OF_DATE.into());
         }
@@ -203,18 +210,22 @@ impl Drc {
 
     /// Poll without blocking; only a current request for this view/board can publish a report.
     pub(super) fn poll(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
-        if let Some(ran) = &mut self.result {
-            ran.outdated = !ran.source.is_current(session);
-            if ran.outdated {
-                self.clear_focus_hints();
+        let obsolete = self.result.as_ref().is_some_and(|ran| !ran.current(session, target));
+        if obsolete {
+            self.result = None;
+            self.focus = None;
+            self.clear_focus_hints();
+            if !self.waiting {
+                self.notice = Some(OUT_OF_DATE.into());
             }
         }
-        if self.waiting && !self.queue.current(session, target) {
+        let discard = self.waiting && !self.queue.current(session, target);
+        if discard {
             let _ = self.cancel();
             self.notice = Some("Board changed; check discarded".into());
         }
         let completion = self.queue.poll();
-        let changed = completion.is_some();
+        let changed = obsolete || discard || completion.is_some();
         if let Some(completion) = completion
             && completion.id == self.generation
         {
@@ -227,7 +238,7 @@ impl Drc {
                 match completion.report {
                     Ok(Some(report)) => {
                         let trail = std::mem::take(&mut self.requested);
-                        self.result = Some(Ran { source: completion.source, outdated: false, report, trail });
+                        self.result = Some(Ran { source: completion.source, report, trail });
                         self.notice = None;
                     }
                     Ok(None) => self.notice = Some("Check canceled".into()),
@@ -266,7 +277,7 @@ impl Drc {
 
     /// Whether this view's open DRC report still backs a DRC-owned deferred frame request.
     fn deferred_frame_current(&self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
-        self.open && self.result.as_ref().is_some_and(|ran| !ran.outdated && Some(ran.source.target()) == target && ran.source.is_current(session))
+        self.open && self.result.as_ref().is_some_and(|ran| ran.current(session, target))
     }
 
     /// Discard a DRC-owned deferred frame request if its report is no longer open and current
@@ -294,7 +305,7 @@ impl Drc {
             self.hidden_layers_synced = None;
             return changed;
         };
-        let current = self.result.as_ref().is_some_and(|ran| !ran.outdated && ran.source.target() == board && ran.source.is_current(session));
+        let current = self.result.as_ref().is_some_and(|ran| ran.current(session, Some(board)));
         if !current {
             let changed = self.hidden_layers_hint.take().is_some();
             self.hidden_layers_synced = None;
@@ -315,12 +326,12 @@ impl Drc {
 
     /// Status-bar focus cues shown only while the DRC card is collapsed, so expanded cards keep
     /// one copy of each cue inside the card without duplicating labels in the status bar.
-    pub(super) fn collapsed_focus_hint(&self, board: Option<BoardTarget>, revision: u64, frame_pending: bool) -> Option<String> {
+    pub(super) fn collapsed_focus_hint(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session, frame_pending: bool) -> Option<String> {
         if !self.open || !self.collapsed {
             return None;
         }
         let ran = self.result.as_ref()?;
-        if Some(ran.source.target()) != board || ran.source.revision() != revision || ran.outdated {
+        if !ran.current(session, board) {
             return None;
         }
         let mut parts = Vec::new();
@@ -345,7 +356,7 @@ impl Drc {
     }
 
     /// A status-bar summary: not run, clean, the finding count, or out of date after an edit.
-    pub(super) fn status(&self, board: Option<BoardTarget>, revision: u64) -> String {
+    pub(super) fn status(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session) -> String {
         if self.waiting {
             return "DRC checking…".into();
         }
@@ -353,24 +364,21 @@ impl Drc {
             return format!("DRC: {notice}");
         }
         match &self.result {
-            Some(ran) if Some(ran.source.target()) == board => {
-                let stale = if ran.source.revision() == revision && !ran.outdated { "" } else { " (out of date)" };
-                match ran.report.total {
-                    0 => format!("DRC clean{stale}"),
-                    1 => format!("DRC 1 issue{stale}"),
-                    total => format!("DRC {total} issues{stale}"),
-                }
-            }
+            Some(ran) if ran.current(session, board) => match ran.report.total {
+                0 => "DRC clean".into(),
+                1 => "DRC 1 issue".into(),
+                total => format!("DRC {total} issues"),
+            },
             _ => "DRC not run".into(),
         }
     }
 
     /// Marker positions of the listed page for this board while the card is open, with the
     /// focused finding flagged. A closed card draws no markers.
-    pub(super) fn markers(&self, board: Option<BoardTarget>) -> Vec<(Point, bool)> {
+    pub(super) fn markers(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session) -> Vec<(Point, bool)> {
         self.result
             .as_ref()
-            .filter(|ran| self.open && !ran.outdated && Some(ran.source.target()) == board)
+            .filter(|ran| self.open && ran.current(session, board))
             .map(|ran| {
                 let offset = ran.report.offset;
                 ran.report.violations.iter().enumerate().map(|(row, violation)| (violation.at, self.focus == Some(offset + row))).collect()
@@ -383,22 +391,30 @@ impl Drc {
     /// or for another board, gives `None`.
     pub(super) fn finding_items(&self, session: &pcbcraft_engine::Session, board: BoardTarget, index: usize) -> Option<&[String]> {
         let ran = self.result.as_ref()?;
-        if ran.outdated || ran.source.target() != board || !ran.source.is_current(session) {
+        if !ran.current(session, Some(board)) {
             return None;
         }
         Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
     }
 
-    /// Float the results card inside `area`. Current findings can be focused; stale ones remain
-    /// readable without navigating to obsolete objects. Run again requests a fresh check from the
+    /// Float the results card inside `area`. Only current findings appear.
+    /// Run again requests a fresh check from the
     /// first page. Each listed finding publishes the live target
     /// `board_drc:{view}:finding:{index}`, where `view` is the owning view and `index` the
     /// finding's global position in the canonical order (page offset plus row), so a target
-    /// names the same finding on every page; a stale row's target is disabled. When the findings
+    /// names the same finding on every page. When the findings
     /// span more than one page, a wrapping row shows the listed range and total with Previous
     /// and Next page buttons, published as `board_drc:{view}:page:previous` and `:next`; they are
-    /// disabled at the ends, while a check is running and when the result is out of date.
-    pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit, view: crate::ViewId) -> Action {
+    /// disabled at the ends and while a check is running.
+    pub(super) fn show(
+        &mut self,
+        ui: &Ui,
+        area: Rect,
+        session: &pcbcraft_engine::Session,
+        board: Option<BoardTarget>,
+        unit: units::Unit,
+        view: crate::ViewId,
+    ) -> Action {
         if !self.open {
             let cancel_deferred_frame = self.deferred_frame_hint;
             self.rect = Rect::NOTHING;
@@ -431,16 +447,12 @@ impl Drc {
             } else if let Some(notice) = &self.notice {
                 ui.label(shell::dim(notice));
             }
-            let Some(ran) = &self.result else {
+            let Some(ran) = self.result.as_ref().filter(|ran| ran.current(session, board)) else {
                 if !self.waiting && self.notice.is_none() {
                     ui.label(shell::dim("Not run"));
                 }
                 return;
             };
-            let current = ran.source.revision() == revision && !ran.outdated;
-            if !current {
-                ui.label(shell::dim("The board changed since this check. Run again to refresh."));
-            }
             ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
             let report = &ran.report;
             if report.total == 0 {
@@ -466,16 +478,14 @@ impl Drc {
                 }
             }
             ui.label(shell::dim(rules));
-            if current {
-                if let Some(hint) = &self.hidden_layers_hint {
-                    ui.label(shell::dim(hint));
-                }
-                if self.deferred_frame_hint {
-                    ui.label(shell::dim(NARROW_PANE_HINT));
-                }
+            if let Some(hint) = &self.hidden_layers_hint {
+                ui.label(shell::dim(hint));
+            }
+            if self.deferred_frame_hint {
+                ui.label(shell::dim(NARROW_PANE_HINT));
             }
             if report.offset > 0 || report.next_offset.is_some() {
-                let pageable = current && !self.waiting;
+                let pageable = !self.waiting;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(page_range(report));
                     let previous = pcbcraft_chrome::controls::named_button(
@@ -507,7 +517,7 @@ impl Drc {
                 for (position, violation) in report.violations.iter().enumerate() {
                     let index = report.offset + position;
                     let text = format!("{} · {}", label(violation.kind), violation.message);
-                    let row = ui.add_enabled(current, egui::Button::selectable(self.focus == Some(index), text));
+                    let row = ui.add(egui::Button::selectable(self.focus == Some(index), text));
                     automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
                     if row.clicked() {
                         self.focus = Some(index);
@@ -545,9 +555,9 @@ fn page_range(report: &Report) -> String {
 }
 
 /// Resolve a finding's reported addresses on `board` into an editing selection. Footprint IDs,
-/// pads and mechanical openings select their owning footprint; track, via, zone and board
-/// graphic UUIDs select those objects. Unknown or malformed addresses, and arc tracks, which are
-/// not individually selectable, are skipped, so a finding never selects unrelated objects.
+/// pads and mechanical openings select their owning footprint; track, circular track, via, zone
+/// and board graphic UUIDs select those objects. Unknown or malformed addresses are skipped, so a
+/// finding never selects unrelated objects.
 fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
     let mut selection = BoardSelection::default();
     let mut ids = BTreeSet::new();
@@ -564,6 +574,7 @@ fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
         return selection;
     }
     selection.tracks = board.tracks().iter().map(|track| track.id).filter(|id| ids.contains(id)).collect();
+    selection.arcs = board.arc_tracks().iter().map(|arc| arc.id).filter(|id| ids.contains(id)).collect();
     selection.vias = board.vias().iter().map(|via| via.id).filter(|id| ids.contains(id)).collect();
     selection.zones = board.zones().iter().map(|zone| zone.id).filter(|id| ids.contains(id)).collect();
     selection.drawings = board.drawings_for_ids(&ids).into_iter().map(|drawing| drawing.id).collect();
@@ -714,6 +725,39 @@ fn format_hidden_layers_hint(hidden_layers: &[String]) -> Option<String> {
 }
 
 impl crate::PcbApp {
+    /// Select the objects a report names in the active board view and frame them, or center on
+    /// `at` when they have no drawable bounds. Filters, tools in use and hidden layers are
+    /// treated as for a design check finding. A comparison that shows the earlier board returns to
+    /// the current one, which the report describes. A view that shows another board is left alone.
+    pub(super) fn focus_reported_items(&mut self, at: Point, board: BoardTarget, items: &[String]) {
+        let Some(view) = self.session.project().and_then(|project| project.board_view(board)) else { return };
+        if self.views.active.board.target != Some(board) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.compare.leave_earlier();
+        let mut editable = finding_selection(items, view);
+        let bounds = self.views.active.camera.board_finding_bounds(view, items);
+        let hidden = finding_hidden_layers(items, view, &self.views.active.board.hidden_layers);
+        let filters = self.views.active.filters;
+        let excluded = filters.retain_board(view, &mut editable);
+        if !crate::board_clipboard::busy(&self.views.active.board) {
+            self.select_board_items(editable);
+            self.views.active.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
+        }
+        // A frame that a design check finding still waited for is replaced by this one.
+        self.views.active.board.drc.clear_deferred_frame_hint();
+        let camera = &mut self.views.active.camera;
+        if !bounds.is_finite() {
+            camera.center_on(at);
+        } else if !camera.frame_bounds(bounds) {
+            camera.request_frame(bounds);
+        }
+        if !hidden.is_empty() {
+            self.message = Some(format!("Shown objects are on hidden layers: {}.", hidden.join(", ")));
+        }
+    }
+
     /// Select a finding's objects in the active board view, which owns the results card, and
     /// frame their exact reported bounds with Zoom to selection's margin and zoom limits. The
     /// editable selection keeps only what the view's selection filters allow, with the click
@@ -726,7 +770,8 @@ impl crate::PcbApp {
     /// camera moves. Peer views keep their cameras. A result that is out of date, addresses
     /// another board or was replaced is refused with a status message, leaving the camera and
     /// selection alone. `index` is the finding's global position in the canonical order; a
-    /// position outside the listed page is refused the same way. The project, its revision and
+    /// position outside the listed page is refused the same way. A comparison that shows the
+    /// earlier board returns to the current one. The project, its revision and
     /// history never change.
     pub(super) fn focus_drc_finding(&mut self, at: Point, board: BoardTarget, index: usize) {
         let source = self.views.active.id();
@@ -745,6 +790,8 @@ impl crate::PcbApp {
                 return;
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.compare.leave_earlier();
         if !crate::board_clipboard::busy(&self.views.active.board)
             && let Some(view) = self.session.project().and_then(|project| project.board_view(board))
         {
@@ -797,6 +844,31 @@ mod tests {
         assert!(finding_selection(&[], board).is_empty());
     }
 
+    /// A circular track is selected like a straight one, and the Tracks filter covers both.
+    #[test]
+    fn a_reported_circular_track_is_selected_under_the_tracks_filter() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+        let at = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+        session
+            .apply(
+                pcbcraft_engine::board::radius_route::ROUTE_RADIUS,
+                &json!({"board":target.board,"layer":top,"width_nm":250_000,"start":at(10, 10),"tangent":at(12, 10),"toward":at(15, 15),
+                    "radius_nm":5_000_000,"dry_run":false,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let arc = board.arc_tracks()[0].id;
+        let mut selection = finding_selection(&[arc.to_string()], board);
+        assert_eq!(selection, BoardSelection { arcs: BTreeSet::from([arc]), ..Default::default() });
+        let filters = crate::selection_filters::Filters { tracks: false, ..Default::default() };
+        assert_eq!(filters.retain_board(board, &mut selection), ["tracks"]);
+        assert!(selection.is_empty());
+    }
+
     /// Checks for separate views never share a completion generation or a report slot.
     #[test]
     fn independent_views_replacements_stale_edits_and_focus_cancellation() {
@@ -828,8 +900,8 @@ mod tests {
             first.poll(&session, Some(target));
         }
         assert!(!first.pending());
-        assert!(first.result.as_ref().unwrap().outdated);
-        assert!(first.markers(Some(target)).is_empty());
+        assert!(first.result.is_none());
+        assert!(first.markers(Some(target), &session).is_empty());
         assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
     }
 
@@ -849,7 +921,12 @@ mod tests {
         definition.revision = 1;
         definition.pads[0].center = Point { x_nm: -20_000_000, y_nm: 0 };
         definition.pads[1].center = Point { x_nm: 20_000_000, y_nm: 0 };
-        definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 15_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() });
+        definition.non_plated_holes.push(CircularNpth {
+            center: Point { x_nm: 0, y_nm: 15_000_000 },
+            diameter_nm: 2_000_000,
+            machining: Vec::new(),
+            finished_hole: None,
+        });
         definition.mechanical_slots.push(MechanicalSlot {
             center: Point { x_nm: 0, y_nm: -15_000_000 },
             width_nm: 1_000_000,
@@ -1328,7 +1405,7 @@ mod tests {
         assert_eq!(drc.focus, None);
         assert_eq!(drc.hidden_layers_hint, None);
         assert!(!drc.has_deferred_frame_hint());
-        assert!(drc.markers(Some(target)).iter().all(|(_, focused)| !focused));
+        assert!(drc.markers(Some(target), &session).iter().all(|(_, focused)| !focused));
         assert!(!drc.refresh_hidden_layers_hint(&session, Some(target), &hide_bottom));
         assert_eq!(drc.hidden_layers_hint, None);
 
@@ -1350,14 +1427,14 @@ mod tests {
         assert!(!drc.pending());
         assert_eq!(drc.notice, None, "replacement DRC check must publish without error or cancellation");
         let replaced = drc.result.as_ref().expect("expected replacement DRC report");
-        assert!(!replaced.outdated);
+        assert_eq!(replaced.source.revision(), session.revision());
         assert_eq!(replaced.source.target(), target);
         assert!(replaced.source.is_current(&session));
         assert_eq!(replaced.report.total, initial_total, "expected Drc::poll to install the replacement report");
         assert_eq!(drc.focus, None);
         assert_eq!(drc.hidden_layers_hint, None);
         assert!(!drc.has_deferred_frame_hint());
-        assert!(drc.markers(Some(target)).iter().all(|(_, focused)| !focused));
+        assert!(drc.markers(Some(target), &session).iter().all(|(_, focused)| !focused));
         assert!(!drc.refresh_hidden_layers_hint(&session, Some(target), &hide_bottom));
         assert_eq!(drc.hidden_layers_hint, None);
 
@@ -1370,6 +1447,10 @@ mod tests {
         session
             .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":250_000,"points":extra,"expected_revision":session.revision()}))
             .unwrap();
+        // The canvas and status bar can render before the end-of-frame poll.
+        assert!(drc.markers(Some(target), &session).is_empty());
+        assert_eq!(drc.status(Some(target), &session), "DRC not run");
+        assert!(drc.finding_items(&session, target, index).is_none());
         assert!(drc.invalidate_stale_deferred_frame(&session, Some(target)));
         assert!(!drc.has_deferred_frame_hint());
         assert!(!drc.invalidate_stale_deferred_frame(&session, Some(target)));

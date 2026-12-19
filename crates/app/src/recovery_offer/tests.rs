@@ -379,7 +379,7 @@ fn startup_auto_offer_stays_pending_while_home_is_blocked() {
 
     // Case 1: Preferences dialog open while initial scan completes.
     let mut app = PcbApp { home: true, ..PcbApp::default() };
-    app.dialog = Dialog::Preferences(crate::preferences::PreferencesWindow::new(app.preferences.clone()));
+    app.dialog = Dialog::Preferences(crate::preferences::PreferencesWindow::new(app.preferences.clone(), &app.keymap));
     app.recovery = Startup::start(Some(store.path().to_owned()), &ctx);
     app.recovery.wait_for_job();
     app.poll_startup_recovery(&ctx);
@@ -424,7 +424,7 @@ fn startup_auto_offer_clears_on_empty_scan_manual_open_or_opened_project() {
     // Empty store clears the pending offer when the initial scan finishes.
     let empty_store = tempfile::tempdir().unwrap();
     let mut app = PcbApp { home: true, ..PcbApp::default() };
-    app.dialog = Dialog::Preferences(crate::preferences::PreferencesWindow::new(app.preferences.clone()));
+    app.dialog = Dialog::Preferences(crate::preferences::PreferencesWindow::new(app.preferences.clone(), &app.keymap));
     app.recovery = Startup::start(Some(empty_store.path().to_owned()), &ctx);
     app.recovery.wait_for_job();
     app.poll_startup_recovery(&ctx);
@@ -448,7 +448,7 @@ fn startup_auto_offer_clears_on_empty_scan_manual_open_or_opened_project() {
 
     // Opening a project clears a pending offer so closing that project later never pops up a stale scan.
     let mut app = PcbApp { home: true, ..PcbApp::default() };
-    app.dialog = Dialog::Preferences(crate::preferences::PreferencesWindow::new(app.preferences.clone()));
+    app.dialog = Dialog::Preferences(crate::preferences::PreferencesWindow::new(app.preferences.clone(), &app.keymap));
     app.recovery = Startup::start(Some(store.path().to_owned()), &ctx);
     app.recovery.wait_for_job();
     app.poll_startup_recovery(&ctx);
