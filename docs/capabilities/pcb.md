@@ -418,12 +418,13 @@
 - [Shared command](../automation/board-commands.md#test-point-marks) to mark placed pads and vias
   for assembly or bare-board testing, independently by board face, with undo/redo and native
   save/reopen.
-- [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias,
-  with limits for probe spacing, land size, parts and the board edge. MCP only.
+- [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias
+  (Manufacture › **Test Points** or `pcb.choose_test_points`),
+  with limits for probe spacing, land size, parts and the board edge.
 
 ### Remaining scope
 
-- No fixture report, check of hand-marked points, variant filtering or editor controls yet.
+- No fixture report, check of hand-marked points, variant filtering, or editor controls to mark or clear a single pad or via yet.
 
 ## Footprint locks
 
