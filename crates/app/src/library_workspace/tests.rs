@@ -1259,17 +1259,25 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
         h.run();
     };
 
+    let test_and_wait = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_label("Test & preview").click();
+        let start = std::time::Instant::now();
+        loop {
+            h.step();
+            if !h.state().library_sources.busy() && h.query_by_label("Save").is_some() {
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    };
+
     // Test & preview resolves the fixture repo and shows pre-save details before saving.
     set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
     set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
     set_field(&mut h, "Library subfolder (optional)", "native");
-    click(&mut h, "Test & preview");
-    let start = std::time::Instant::now();
-    while h.state().library_sources.busy() || h.query_by_label("Save").is_none() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        h.run();
-    }
+    test_and_wait(&mut h);
     assert!(h.state().library_sources.registered.is_empty(), "preview must not save before confirmation");
     assert!(h.query_by_label("Fixture Git Parts (git-demo · 4 items)").is_some());
     assert!(h.query_by_label(&origin_text).is_some());
@@ -1295,13 +1303,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
     set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
     set_field(&mut h, "Library subfolder (optional)", "native");
-    click(&mut h, "Test & preview");
-    let start = std::time::Instant::now();
-    while h.state().library_sources.busy() || h.query_by_label("Save").is_none() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        h.run();
-    }
+    test_and_wait(&mut h);
 
     // Cancelling leaves existing registrations and catalog unchanged.
     click(&mut h, "Cancel");
@@ -1315,13 +1317,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
     set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
     set_field(&mut h, "Library subfolder (optional)", "native");
-    click(&mut h, "Test & preview");
-    let start = std::time::Instant::now();
-    while h.state().library_sources.busy() || h.query_by_label("Save").is_none() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        h.run();
-    }
+    test_and_wait(&mut h);
     click(&mut h, "Save");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().library_sources.registered.len(), 1);
