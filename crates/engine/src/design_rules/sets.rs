@@ -66,8 +66,11 @@ impl Catalog {
         self.rules.is_empty() && self.sets.is_empty()
     }
 
+    /// The oldest record vocabulary that expresses the whole catalog: a set, a set reference or a
+    /// class-pair cell needs [`SET_FORMAT`]; otherwise the rules decide.
     pub(super) fn format(&self) -> &'static str {
-        if self.sets.is_empty() && self.rules.iter().all(|rule| rule.scope.class_pair.is_none()) { FORMAT } else { "pcbcraft-design-rules/2" }
+        let needs_sets = !self.sets.is_empty() || self.rules.iter().any(|rule| rule.rule_set.is_some() || rule.scope.class_pair.is_some());
+        if needs_sets { SET_FORMAT } else { content_format(&self.rules) }
     }
 
     pub(super) fn source(&self, rule: &Rule) -> Option<&Arc<RuleSet>> {

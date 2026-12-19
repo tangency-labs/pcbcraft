@@ -128,3 +128,60 @@ fn reject_dangling_or_ambiguous_sources_before_publication_and_on_open() {
     edit(&mut s, REMOVE, json!({"rule":set})).unwrap();
     assert!(s.project().unwrap().rule_sets().is_empty());
 }
+
+/// Each catalog selects the oldest vocabulary that expresses it. A set, a set reference or a
+/// class-pair cell needs the set vocabulary even beside a net scope, only that vocabulary
+/// writes `sets`, and decoding refuses a label that understates or overstates the content.
+#[test]
+fn catalogs_select_the_oldest_vocabulary_that_expresses_them() {
+    let inline = project_rule(1);
+    let mut net_rule = Rule::clone(&project_rule(2));
+    net_rule.scope.nets = Some(vec![Uuid::from_u128(9)]);
+    let mut cell = Rule::clone(&project_rule(3));
+    cell.scope.class_pair = Some([Uuid::from_u128(7), Uuid::from_u128(8)]);
+    let mut borrowing = Rule::clone(&project_rule(4));
+    borrowing.value_nm = None;
+    borrowing.rule_set = Some(Uuid::from_u128(5));
+    let set = Arc::new(RuleSet { id: Uuid::from_u128(5), revision: 1, name: "Isolation".into(), values: [(Property::ClearanceNm, 300_000)].into() });
+    let catalog = |rules: Vec<Rule>, sets: Vec<Arc<RuleSet>>| Catalog { rules: rules.into_iter().map(Arc::new).collect(), sets };
+    let round_trip = |catalog: &Catalog| -> String {
+        let text = encode(catalog).unwrap();
+        let record: Record = serde_json::from_str(&text).unwrap();
+        assert_eq!(record.format, catalog.format());
+        assert_eq!(record.sets.is_some(), catalog.format() == SET_FORMAT, "{text}");
+        assert_eq!(&decode(record).unwrap(), catalog);
+        text
+    };
+    let refuse = |text: String| decode(serde_json::from_str(&text).unwrap()).unwrap_err();
+
+    let unary = catalog(vec![Rule::clone(&inline)], Vec::new());
+    assert_eq!(unary.format(), FORMAT);
+    let unary_text = round_trip(&unary);
+    let netted = catalog(vec![Rule::clone(&inline), net_rule.clone()], Vec::new());
+    assert_eq!(netted.format(), NET_FORMAT);
+    let netted_text = round_trip(&netted);
+    for (rules, sets) in [
+        (vec![Rule::clone(&inline), cell.clone()], Vec::new()),
+        (vec![Rule::clone(&inline), net_rule.clone(), cell.clone()], Vec::new()),
+        (vec![net_rule.clone(), borrowing.clone()], vec![set.clone()]),
+        (vec![Rule::clone(&inline)], vec![set.clone()]),
+    ] {
+        let shared = catalog(rules, sets);
+        assert_eq!(shared.format(), SET_FORMAT);
+        let text = round_trip(&shared);
+        assert!(text.contains(",\"sets\":["), "{text}");
+        // A `sets` array under an earlier label is refused as an unknown record shape.
+        assert!(!refuse(text.replace(SET_FORMAT, NET_FORMAT)).is_empty());
+        assert!(!refuse(text.replace(SET_FORMAT, FORMAT)).is_empty());
+    }
+
+    // A cell without the `sets` array under an earlier label names the vocabulary it needs.
+    let cell_text = round_trip(&catalog(vec![Rule::clone(&inline), cell], Vec::new()));
+    let understated = cell_text.replace(SET_FORMAT, NET_FORMAT).replace(",\"sets\":[]", "");
+    assert!(refuse(understated).contains(SET_FORMAT));
+    // The set vocabulary with an empty `sets` array but no cell or reference overstates the content.
+    for (text, earlier) in [(unary_text, FORMAT), (netted_text, NET_FORMAT)] {
+        let overstated = text.replace(earlier, SET_FORMAT).replacen("\n  ]}", "\n  ],\"sets\":[]}", 1);
+        assert!(refuse(overstated).contains(SET_FORMAT));
+    }
+}

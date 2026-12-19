@@ -1,6 +1,6 @@
 //! Exercise unary rule selection with real promoted nets and class bindings.
 use super::*;
-use crate::design_rules::{CREATE, INSPECT};
+use crate::design_rules::{CREATE, FORMAT, INSPECT, NET_FORMAT, SET_FORMAT};
 
 fn add(s: &mut Session, scope: &Value, priority: u32, live: bool, full: bool) {
     apply(
@@ -71,6 +71,34 @@ fn unrelated_paste_preserves_net_rule_and_winner_after_reopen() {
     check(&mut reopened);
 }
 
+/// A net-scoped rule needs the newer record vocabulary, and each label must match its content.
+/// Once no rule names a net, the earlier vocabulary and bytes return.
+#[test]
+fn net_scopes_select_the_newer_rule_vocabulary_only_while_present() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let net = promote(&mut s, &pins[0]);
+    add(&mut s, &json!({}), 0, true, true);
+    let text = |documents: &crate::persistence::Documents| String::from_utf8(documents[ENTRY_POINT].clone()).unwrap();
+    let earlier = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(text(&earlier).contains(&format!("\"design_rules\": {{\"format\":\"{FORMAT}\"")), "{}", text(&earlier));
+    add(&mut s, &json!({"nets":[net]}), 0, true, true);
+    let documents = encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved = text(&documents);
+    assert!(saved.contains(&format!("\"design_rules\": {{\"format\":\"{NET_FORMAT}\"")), "{saved}");
+    assert!(!saved.contains(FORMAT), "{saved}");
+    assert_eq!(decode_documents(&documents).unwrap().design_rules(), s.project().unwrap().design_rules());
+    // The earlier label on a net scope, and the newer label without one, are both refused.
+    let mut relabeled = documents.clone();
+    relabeled.insert(ENTRY_POINT.into(), saved.replace(NET_FORMAT, FORMAT).into_bytes());
+    assert!(decode_documents(&relabeled).unwrap_err().contains(NET_FORMAT));
+    let mut overstated = earlier.clone();
+    overstated.insert(ENTRY_POINT.into(), text(&earlier).replace(FORMAT, NET_FORMAT).into_bytes());
+    assert!(decode_documents(&overstated).unwrap_err().contains(NET_FORMAT));
+    apply(&mut s, "edit.undo", json!({}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
+}
+
 #[test]
 fn inspection_filters_modes_and_kinds_and_breaks_ties_by_id() {
     let (mut s, _) = circuit(1, true);
@@ -98,4 +126,59 @@ fn inspection_filters_modes_and_kinds_and_breaks_ties_by_id() {
         assert!(s.execute(INSPECT, &bad).is_err());
     }
     assert_eq!(s.revision(), revision);
+}
+
+/// A class-pair cell or a named set needs the set vocabulary even beside a net-scoped rule. Undo
+/// returns the net vocabulary and its exact bytes, without a `sets` array.
+#[test]
+fn sets_and_cells_select_the_set_vocabulary_above_net_scopes() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let net = promote(&mut s, &pins[0]);
+    let power = class(&mut s, "Power", json!({}));
+    let logic = class(&mut s, "Logic", json!({}));
+    add(&mut s, &json!({"nets":[net]}), 0, true, true);
+    let text = |documents: &crate::persistence::Documents| String::from_utf8(documents[ENTRY_POINT].clone()).unwrap();
+    let earlier = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(text(&earlier).contains(&format!("\"design_rules\": {{\"format\":\"{NET_FORMAT}\"")), "{}", text(&earlier));
+    assert!(!text(&earlier).contains("\"sets\""), "{}", text(&earlier));
+
+    let enabled = json!({"live":true,"full":true});
+    let cell = json!({"name":"Cell","kind":"clearance_nm","scope":{"class_pair":[logic,power]},"value_nm":400000,"priority":0,"enabled":enabled});
+    apply(&mut s, CREATE, json!({"definition":cell}));
+    let documents = encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved = text(&documents);
+    assert!(saved.contains(&format!("\"design_rules\": {{\"format\":\"{SET_FORMAT}\"")), "{saved}");
+    assert!(saved.contains(",\"sets\":[]},\n"), "{saved}");
+    assert!(!saved.contains(NET_FORMAT), "{saved}");
+    assert_eq!(decode_documents(&documents).unwrap().design_rules(), s.project().unwrap().design_rules());
+    // The net label without the `sets` array names the vocabulary a cell needs.
+    let mut relabeled = documents.clone();
+    relabeled.insert(ENTRY_POINT.into(), saved.replace(SET_FORMAT, NET_FORMAT).replace(",\"sets\":[]", "").into_bytes());
+    assert!(decode_documents(&relabeled).unwrap_err().contains(SET_FORMAT));
+    apply(&mut s, "edit.undo", json!({}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
+
+    // A net-scoped rule that borrows its value from a named set also needs the set vocabulary.
+    apply(&mut s, CREATE, json!({"definition":{"name":"Isolation","values":{"clearance_nm":350000}}}));
+    let set = s.project().unwrap().rule_sets()[0].id;
+    let borrowed = json!({"name":"Borrowed","kind":"clearance_nm","scope":{"nets":[net]},"rule_set":set,"priority":1,"enabled":enabled});
+    apply(&mut s, CREATE, json!({"definition":borrowed}));
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let query = json!({"resolve":{"board":board,"net":net,"kind":"clearance_nm","mode":"live"}});
+    let check = |session: &mut Session| {
+        let result = session.execute(INSPECT, &query).unwrap();
+        assert_eq!(result["level"], "net");
+        assert_eq!(result["winner"]["value_nm"], 350000);
+        assert_eq!(result["rule_set"]["id"], json!(set));
+    };
+    check(&mut s);
+    let documents = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(text(&documents).contains(&format!("\"design_rules\": {{\"format\":\"{SET_FORMAT}\"")), "{}", text(&documents));
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&documents).unwrap());
+    check(&mut reopened);
+    apply(&mut s, "edit.undo", json!({}));
+    apply(&mut s, "edit.undo", json!({}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
 }

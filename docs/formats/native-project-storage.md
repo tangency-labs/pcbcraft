@@ -1502,9 +1502,12 @@ recipes; project/47 and /57 refuse pin functions.
 
 `pcbcraft-project/68` and its supported extensions (including `/69` for assembly
 variants) may carry an optional `design_rules` record in `project.json`, after
-the net-class catalog, with format
-`pcbcraft-design-rules/1` for inline unary rules. Named sets or `class_pair`
-scopes select `pcbcraft-design-rules/2`; this adds a `sets` array of
+the net-class catalog. Its format is the oldest that expresses the content:
+`pcbcraft-design-rules/1` for inline unary rules, `pcbcraft-design-rules/2`
+when a rule scope has a `nets` term, and `pcbcraft-design-rules/3` when the
+record holds named sets or `class_pair` scopes (with or without `nets` terms);
+decoding refuses a label that does not match the content. Only `/3` adds a
+`sets` array of
 `id`, `revision`, `name` and dimensional `values` records in ascending UUID
 order. The two lists share a limit of 1,024 entries and cannot both be empty.
 No new project header is needed. Each rule stores its UUID, revision, name,
@@ -1516,7 +1519,9 @@ identities, out-of-range values, and scopes that name boards, classes or persist
 from the project. Earlier project headers refuse the record, and builds that do
 not know it refuse it as an unknown field. A project without rules or sets writes no
 record, so its bytes do not change. The legacy single-document encoder refuses
-to discard rules. See [design rules](../pcb/design-rules.md).
+to discard rules. See [design rules](../pcb/design-rules.md), including how to
+[make a copy](../pcb/design-rules.md#opening-a-project-in-a-build-that-reads-only-1)
+that a build reading only `/1` can open.
 
 ### Intentional no-connect records
 

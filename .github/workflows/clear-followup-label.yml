@@ -1,0 +1,120 @@
+name: Clear follow-up label
+
+on:
+  # Metadata only. Never check out or execute PR code in this privileged job.
+  pull_request_target:
+    types: [ready_for_review]
+
+permissions: {}
+
+jobs:
+  clear-label:
+    concurrency:
+      group: clear-followup-label-${{ github.event.number }}
+      cancel-in-progress: false
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Remove review follow-up label
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from urllib.parse import quote
+
+          LABEL = "review: needs follow-up"
+          TRANSIENT_STATUSES = {"429", "500", "502", "503", "504"}
+          QUERY = """
+            query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  state isDraft
+                  labels(first: 100) { nodes { name } }
+                  timelineItems(last: 100, itemTypes: [LABELED_EVENT, READY_FOR_REVIEW_EVENT]) {
+                    nodes { __typename ... on LabeledEvent { label { name } } ... on ReadyForReviewEvent { __typename } }
+                  }
+                }
+              }
+            }
+          """
+
+          def label_to_clear(pr):
+              """Return the matched label name only when ReadyForReviewEvent follows the last add."""
+              if pr.get("state") != "OPEN" or pr.get("isDraft") is not False:
+                  return None
+              labels = (pr.get("labels") or {}).get("nodes") or []
+              matched = next((n["name"] for n in labels if n and (n.get("name") or "").lower() == LABEL.lower()), None)
+              if matched is None:
+                  return None
+              clear = False
+              for node in (pr.get("timelineItems") or {}).get("nodes") or []:
+                  if not node:
+                      continue
+                  if node.get("__typename") == "LabeledEvent":
+                      if ((node.get("label") or {}).get("name") or "").lower() == LABEL.lower():
+                          clear = False
+                  elif node.get("__typename") == "ReadyForReviewEvent":
+                      clear = True
+              return matched if clear else None
+
+          def current_label(repository, number):
+              """Read live eligibility immediately before a single deletion attempt."""
+              owner, name = repository.split("/", 1)
+              raw = subprocess.check_output(
+                  ["gh", "api", "graphql", "-f", f"query={QUERY}",
+                   "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"],
+                  text=True,
+              )
+              payload = json.loads(raw)
+              pr_data = ((payload.get("data") or {}).get("repository") or {}).get("pullRequest")
+              if payload.get("errors") or not pr_data:
+                  raise SystemExit(f"Failed to read PR #{number} metadata from GraphQL.")
+              return label_to_clear(pr_data)
+
+          def remove_label(repository, number):
+              """Discard stale decisions after backoff, including when the first delete succeeded."""
+              for attempt in range(2):
+                  label_name = current_label(repository, number)
+                  if label_name is None:
+                      print(f"No eligible follow-up label on PR #{number}.")
+                      return False
+                  endpoint = f"repos/{repository}/issues/{number}/labels/{quote(label_name, safe='')}"
+                  result = subprocess.run(["gh", "api", "--method", "DELETE", endpoint], capture_output=True, text=True)
+                  if result.returncode == 0:
+                      print(f"Removed label {label_name!r} from PR #{number}.")
+                      return True
+                  statuses = re.findall(r"(?:^gh: |\()HTTP (\d{3})(?:\)|$)", result.stderr, flags=re.MULTILINE)
+                  status = statuses[-1] if statuses else ""
+                  if status == "404":
+                      print(f"Label {label_name!r} was already absent on PR #{number} (HTTP 404).")
+                      return False
+                  if attempt == 0 and status in TRANSIENT_STATUSES:
+                      time.sleep(2)
+                      continue
+                  raise SystemExit(result.stderr.strip() or f"Failed to remove label from PR #{number} (exit {result.returncode}).")
+
+          def main():
+              repository = os.environ.get("GITHUB_REPOSITORY", "")
+              if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or ".." in repository:
+                  raise SystemExit(f"Invalid GITHUB_REPOSITORY: {repository!r}")
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+                  event = json.load(source)
+              number = event.get("number")
+              pr = event.get("pull_request") or {}
+              if (event.get("action") != "ready_for_review"
+                      or type(number) is not int or number < 1 or number != pr.get("number")
+                      or event["repository"]["full_name"] != repository
+                      or pr["base"]["repo"]["id"] != event["repository"]["id"]):
+                  raise SystemExit("Expected a ready-for-review event for this repository.")
+              remove_label(repository, number)
+
+          if __name__ == "__main__":
+              main()
+          PY

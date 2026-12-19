@@ -142,7 +142,14 @@ Rules are an optional `design_rules` record in `project.json` after the net
 classes. They use `pcbcraft-project/68` or the format already required by other
 features, such as `/69` for assembly variants. They add no format number.
 Earlier project headers refuse the record, and builds that do
-not know it refuse it as an unknown field:
+not know it refuse it as an unknown field. The record uses the oldest format
+that expresses its content: `pcbcraft-design-rules/1` for inline rules
+without a `nets` term, `pcbcraft-design-rules/2` when a rule has a `nets`
+term, and `pcbcraft-design-rules/3` when the record holds a named set or a
+class-pair cell, with or without `nets` terms. Each label must match the
+content. Builds that read only `/1` refuse `/2` and `/3` records, and builds
+that read only `/2` refuse `/3` records, but each still opens projects whose
+record needs no newer format:
 
 ```json
   "design_rules": {"format":"pcbcraft-design-rules/1","rules":[
@@ -151,6 +158,24 @@ not know it refuse it as an unknown field:
 ```
 
 Each rule is on its own line, in ascending UUID order. Named sets and class-pair
-cells select `pcbcraft-design-rules/2`, which also stores a `sets` array.
+cells select `pcbcraft-design-rules/3`, the only format that stores a `sets` array.
 A project without rules or sets omits the record, so its bytes are unchanged. Board documents do not change. See
 [project storage](../formats/native-project-storage.md#design-rule-records).
+
+### Opening a project in a build that reads only `/1`
+
+Such a build refuses the whole project, or a recovery entry, once it holds a
+net-scoped rule. Nothing is lost: open the project or recover the entry in a
+build that reads `/2`, and use Save As to make a separate copy. In the copy,
+remove each rule with a `nets` term, or replace its `nets` term with a board or
+class term, and save. The copy then uses `/1`. Removing only the `nets` term can
+make a rule apply to more objects, so check each replacement before saving.
+Keep the original project, which still holds the latest work.
+
+A build that reads `/1` or `/2` but not `/3` likewise refuses a project that
+holds a named set or a class-pair cell. Make the copy the same way in a build
+that reads `/3`: give each rule that references a set an inline `value_nm`,
+remove the class-pair cells, then remove the sets, and save. The copy then
+uses `/2` if a rule keeps a `nets` term, and `/1` otherwise. Removing a cell
+can change the clearance between its two classes, so check the affected pairs
+with `net_classes.resolve` before saving.
