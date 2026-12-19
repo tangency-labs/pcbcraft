@@ -412,7 +412,7 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
                 "working_voltage" => "V",
                 "maximum_continuous_current" => "A",
                 "allowed_temperature_rise" => "K",
-                _ => unreachable!(),
+                _ => panic!("unexpected authored electrical_intent kind {kind}"),
             };
             assert_eq!(row["unit"], unit);
         }
