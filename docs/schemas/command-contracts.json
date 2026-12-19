@@ -41837,6 +41837,9 @@
             "maxLength": 80,
             "minLength": 1,
             "type": "string"
+          },
+          "wait": {
+            "type": "boolean"
           }
         },
         "required": [

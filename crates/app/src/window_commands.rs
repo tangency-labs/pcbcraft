@@ -1267,7 +1267,7 @@ mod live {
         WindowCommand {
             id: "app.library_import_model",
             title: "Import 3D Model",
-            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop; the result arrives in library_editors.notice and publication.",
+            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop. By default the reply returns once the import starts and the result arrives later in library_editors.notice and publication; with wait: true the reply waits for the import (up to 10 minutes) and returns model_import {state:\"saved\", model {source,library,id,revision,name,sha256,size_bytes}, notice}, or fails with the refusal.",
             params: &[
                 Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
                 Param { name: "path", summary: "Absolute path of a .step or .stp file of at most 64 MiB", required: true, kind: Kind::Path },
@@ -1279,6 +1279,12 @@ mod live {
                     kind: Kind::Integer { min: 1, max: u32::MAX as i64, step: 1 },
                 },
                 Param { name: "allow_older", summary: "Confirm importing without basing on the latest revision", required: false, kind: Kind::Bool },
+                Param {
+                    name: "wait",
+                    summary: "Reply when the import has finished, with the saved model's id, revision and sha256 or the refusal, instead of when it starts",
+                    required: false,
+                    kind: Kind::Bool,
+                },
             ],
         },
         WindowCommand {

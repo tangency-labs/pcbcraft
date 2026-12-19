@@ -1060,6 +1060,18 @@ at most 64 MiB + 1 byte, runs the same preparation, writes the asset and then
 the record, and refreshes the catalog, so `library.search` with `kind: "model"`
 lists the model. The outcome is reported in `library_editors.notice`, and an
 uncertain write in `library_editors.publication.unconfirmed` (document `0`).
+By default the command replies as soon as the worker starts, and calling it
+again before it finishes is refused with "Finish the current library operation
+first." Pass `wait: true` to have the reply wait for the outcome instead: it
+returns `model_import` with `state: "saved"`, the saved `model` (`source`,
+`library`, `id`, `revision`, `name`, `sha256`, `size_bytes`) and the `notice`,
+or fails with the refusal or write error as its message. The editor holds such
+a reply for up to 10 minutes, so start `pcbcraft-cli mcp` with a `--wait` at
+least that long (the configuration the editor copies uses 630 seconds); the
+default 5-second client wait gives up first. A waiting request whose client
+disconnects is answered as cancelled while the import itself carries on.
+Without `wait`, poll `inspect_editor` until `library_editors.publication.busy`
+is false, then read `library_editors.notice`.
 While it is unconfirmed, `app.library_verify_model_import` (no parameters)
 verifies it: it writes or confirms that same captured revision, never another.
 In the desktop app, **New › 3D model** becomes **Verify unconfirmed 3D model

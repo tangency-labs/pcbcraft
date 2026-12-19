@@ -1599,3 +1599,45 @@ fn a_new_model_revision_without_base_revision_is_a_clear_error() {
     finish(&mut app, &ctx);
     assert!(temp.path().join("workshop/models/box-body-r2.json").is_file(), "{:?}", app.library_editors.notice);
 }
+
+/// With `wait: true`, the live reply to `app.library_import_model` is held until the import
+/// finishes. It then carries the saved model's identity and digest, and a refusal comes back
+/// as the request's error instead of only in the notice.
+#[test]
+fn waited_model_import_replies_with_the_saved_model_or_the_refusal() {
+    use sha2::{Digest, Sha256};
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_import_model",
+        "params":{"source":"workshop-source","path":step,"metadata":box_metadata(),"wait":true}}});
+    let answer = |app: &mut PcbApp, reply: std::sync::mpsc::Receiver<Value>| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_remote_model_imports(&ctx);
+            if let Ok(answer) = reply.try_recv() {
+                return answer;
+            }
+            assert!(Instant::now() < deadline, "the waited import was never answered");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let (reply, _disconnect) = app.begin_test_live_request(&ctx, body.clone());
+    assert!(reply.try_recv().is_err(), "the reply must wait for the import");
+    let saved = answer(&mut app, reply);
+    let import = &saved["result"]["model_import"];
+    assert_eq!(import["state"], "saved", "{saved}");
+    assert_eq!(import["model"]["source"], "workshop-source");
+    assert_eq!(import["model"]["library"], "workshop");
+    assert_eq!(import["model"]["id"], "box-body");
+    assert_eq!(import["model"]["revision"], 1);
+    assert_eq!(import["model"]["sha256"], format!("{:x}", Sha256::digest(BOX)));
+    assert_eq!(import["notice"], "Saved Box body to the library.");
+    assert!(!app.library_editors.publisher.busy());
+    // The same file and metadata again is refused by the worker; the refusal is the error.
+    let (reply, _disconnect) = app.begin_test_live_request(&ctx, body);
+    let refused = answer(&mut app, reply);
+    assert!(refused["error"].as_str().is_some_and(|error| error.contains("already")), "{refused}");
+    assert!(refused.get("result").is_none());
+}

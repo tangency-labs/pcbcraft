@@ -65,7 +65,7 @@ mod design_check;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the copied-configuration endpoint waits for a design or reference check, prepared
-/// copper edit, footprint revision or package completion. These run on a background worker while the window
+/// copper edit, footprint revision, package completion or model import sent with `wait: true`. These run on a background worker while the window
 /// keeps responding, so they are not held to [`EDITOR_TIMEOUT`] (#794).
 const DEFERRED_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// The `--wait` written into the copied configuration. It outlasts [`DEFERRED_JOB_TIMEOUT`] so the
@@ -541,7 +541,13 @@ fn is_netlist_comparison(body: &Value) -> bool {
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_netlist_comparison(body)
+    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_netlist_comparison(body) || is_waited_model_import(body)
+}
+
+/// An `app.library_import_model` call with `wait: true`: its reply is held, with the deferred
+/// wait, until the import worker finishes, instead of returning as soon as the import starts.
+fn is_waited_model_import(body: &Value) -> bool {
+    body["method"] == "engine.execute" && body["params"]["command"] == "app.library_import_model" && body["params"]["params"]["wait"] == true
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -808,6 +814,16 @@ fn screenshot_token(body: &Value, result: &Result<Value, Failure>) -> Option<u64
     let result = result.as_ref().ok().filter(|result| result["state"] == "pending")?;
     result["screenshot"].as_u64()
 }
+
+/// Live requests whose `app.library_import_model` with `wait: true` started an import, waiting
+/// for it to finish: the request, whether it came from the Assistant's chat, the endpoint's
+/// port and the import's ticket from `publisher.model_job`.
+#[derive(Debug, Default)]
+pub(super) struct RemoteModelImports(Vec<(Request, bool, u16, u64)>);
+
+/// A held import still running this close to its connection's deadline is answered with why,
+/// since the endpoint closes an expired request's socket without a reply.
+const MODEL_IMPORT_ANSWER_MARGIN: Duration = Duration::from_millis(500);
 
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
 #[derive(Debug, Default)]
@@ -1160,6 +1176,15 @@ impl PcbApp {
     /// Answer a dispatched request, except an accepted `ui.screenshot`, which is held until its
     /// picture is ready. `chat`: the request came from the Assistant's chat.
     pub(super) fn answer_or_hold(&mut self, request: Request, result: Result<Value, Failure>, chat: bool) {
+        // A started import asked to wait is answered when it finishes; see `poll_remote_model_imports`.
+        if result.is_ok()
+            && is_waited_model_import(request.body())
+            && let Some(ticket) = self.library_editors.publisher.model_job
+        {
+            let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+            self.remote_model_imports.0.push((request, chat, port, ticket));
+            return;
+        }
         match screenshot_token(request.body(), &result) {
             Some(token) => {
                 request.with_timing(|timing| {
@@ -1218,6 +1243,52 @@ impl PcbApp {
                 request.answer(Err(Failure::new(ErrorCode::Unavailable, why)));
             } else {
                 self.remote_screenshots.0.push((request, chat, port, token));
+            }
+        }
+    }
+
+    /// Answer held `app.library_import_model` requests sent with `wait: true` once their import
+    /// has finished: with `{"model_import": {state: "saved", model: {source, library, id, revision,
+    /// name, sha256, size_bytes}, notice}}`, or with the refusal or failure as an error. A request
+    /// that expired, or whose endpoint or chat turn ended, is answered as cancelled (the import
+    /// itself continues, and its result stays in `library_editors.notice`); one still running
+    /// near its connection's deadline is answered with why. Runs on painted and unpainted passes.
+    pub(super) fn poll_remote_model_imports(&mut self, ctx: &egui::Context) {
+        if self.remote_model_imports.0.is_empty() {
+            return;
+        }
+        // A hidden window does not run the painted pass that finishes library publications.
+        self.poll_library_publication(ctx);
+        let now = Instant::now();
+        let held = std::mem::take(&mut self.remote_model_imports.0);
+        for (request, chat, port, ticket) in held {
+            let valid = !request.expired_at(now)
+                && if chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == port && live.current() == request.generation())
+                };
+            let publisher = &mut self.library_editors.publisher;
+            if !valid {
+                request.answer(Err(Failure::new(
+                    ErrorCode::Cancelled,
+                    "Model import request expired or its connection closed; the import continues and its result appears in library_editors.notice",
+                )));
+            } else if let Some((_, outcome)) = publisher.model_outcome.take_if(|(done, _)| *done == ticket) {
+                request.answer(outcome.map(|import| json!({"model_import": import})).map_err(Failure::from));
+            } else if publisher.model_job != Some(ticket) {
+                request.answer(Err(Failure::new(
+                    ErrorCode::NoReply,
+                    "The model import finished without reporting a result; see library_editors.notice",
+                )));
+            } else if request.deadline.saturating_duration_since(now) <= MODEL_IMPORT_ANSWER_MARGIN {
+                request.answer(Err(Failure::new(
+                    ErrorCode::Unavailable,
+                    "The model import is still running at this connection's reply time; wait until library_editors.publication.busy is false, then read library_editors.notice",
+                )));
+            } else {
+                self.remote_model_imports.0.push((request, chat, port, ticket));
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
     }
@@ -2757,6 +2828,18 @@ mod tests {
         let other = json!({"method":"engine.execute","params":{"command":"project.rename","params":{"name":"x"}}});
         assert!(!is_deferred_job(&other));
         assert_eq!(waits.for_request(&other), waits.command);
+    }
+
+    /// Only a model import that asks to wait is held for the deferred wait; the default import
+    /// still replies within the short command wait once its worker starts.
+    #[test]
+    fn waited_model_imports_are_deferred_jobs() {
+        let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
+        let import = |wait: Value| json!({"method":"engine.execute","params":{"command":"app.library_import_model","params":{"wait":wait}}});
+        assert_eq!(waits.for_request(&import(json!(true))), waits.deferred);
+        for not_waiting in [json!(false), Value::Null] {
+            assert_eq!(waits.for_request(&import(not_waiting)), waits.command);
+        }
     }
 
     /// An expired deferred job gets a typed `cancelled` reply; an expired ordinary request, which
