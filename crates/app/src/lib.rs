@@ -380,6 +380,8 @@ enum Dialog {
     /// The BOM table with its build, row mode and export format.
     Bom(Box<assembly_export::Table>),
     AddLibrary(Option<String>),
+    #[cfg(not(target_arch = "wasm32"))]
+    AddConnection(Box<native_sources::connection::Flow>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
     DeleteLibraryItem(Box<native_sources::items::Draft>),
@@ -3684,6 +3686,8 @@ impl PcbApp {
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::AddConnection(flow) => self.add_connection_dialog(ctx, *flow),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::DeleteLibraryItem(draft) => self.delete_library_item_dialog(ctx, *draft),

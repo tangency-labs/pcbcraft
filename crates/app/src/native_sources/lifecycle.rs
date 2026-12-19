@@ -51,22 +51,17 @@ impl PcbApp {
         let at = ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(id, || pointer));
         let mut open = true;
         let mut choice = None;
-        let mut git = false;
         egui::Popup::new(id, ctx.clone(), at, egui::LayerId::background())
             .kind(egui::PopupKind::Menu)
             .frame(pcbcraft_chrome::menu::frame())
             .open_bool(&mut open)
             .show(|ui| {
-                let (folder, bundle, connect) = pcbcraft_chrome::library_workspace::add_choices(ui);
-                git = connect;
+                let (folder, bundle) = pcbcraft_chrome::library_workspace::add_choices(ui);
                 if folder || bundle {
                     choice = Some(folder);
                 }
             });
-        if git {
-            #[cfg(not(target_arch = "wasm32"))]
-            self.show_git_form();
-        } else if let Some(folder) = choice {
+        if let Some(folder) = choice {
             self.message = self.acquire_library(ctx, source, folder, None).err();
         } else if open {
             self.dialog = Dialog::AddLibrary(source);

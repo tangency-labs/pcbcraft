@@ -1104,8 +1104,8 @@ fn split_library_keeps_shared_headers_visible_and_usable() {
     assert!(!h.state().views.is_split());
 }
 
-/// Source acquisition is an anchored Craft menu with full-width rows; dismissing
-/// or clicking future connections never opens a file picker or project modal.
+/// Source acquisition is an anchored Craft menu with full-width rows for native folders and
+/// bundles only; Git connections live under **Add connection +** with no disabled placeholders.
 #[test]
 fn add_library_uses_standard_menu_rows_and_dismissal() {
     let mut h = fixture(1800.);
@@ -1117,8 +1117,9 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     assert!(folder.width() > 200. && (folder.width() - bundle.width()).abs() < 1., "folder={folder:?}, bundle={bundle:?}");
     assert!(folder.top() >= trigger.bottom() - 1.);
     assert!((folder.left() - bundle.left()).abs() < 1.);
-    assert_eq!(h.get_by_label("Connect Git…").accesskit_node().is_disabled(), crate::IN_BROWSER);
-    assert!(h.get_by_label("Connect remote catalog…").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Connect Git…").is_none(), "Git moved out of Add library");
+    assert!(h.query_by_label("Git").is_none(), "Git moved out of Add library");
+    assert!(h.query_by_label("Connect remote catalog…").is_none(), "no disabled placeholder rows");
     h.key_press(egui::Key::Escape);
     h.run();
     assert!(h.query_by_label("Choose folder…").is_none());
@@ -1131,6 +1132,8 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     h.get_all_by_label("Add library").last().unwrap().click();
     h.run();
     h.get_by_label("Choose folder…");
+    assert!(h.query_by_label("Connect Git…").is_none());
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
     let report = h.state().dialog_report().expect("the menu is reported while open");
     assert_eq!((report.kind, report.dismiss.clone()), ("add_library", None));
     let refusal = crate::dialog_report::Blocker::Dialog(report).message("view.fit");
@@ -1141,6 +1144,193 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     assert!(h.state().dialog_report().is_none());
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(h.state().session.inspect(), project);
+}
+
+/// **Add connection +** sits beside **Add library**, lists **Git** as the only available provider
+/// with no disabled placeholders, previews a fixture Git repository before saving, and exposes the
+/// saved connection in both the Library workspace and the Parts Catalog (#93).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn git(root: &std::path::Path, args: &[&str], input: &str) -> String {
+        let mut command = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command.current_dir(root).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    std::fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--template="], "");
+    let manifest = include_str!("../../../../examples/native-parts/library.json")
+        .replace("\"parts-demo\"", "\"git-demo\"")
+        .replace("\"Native Parts Demo\"", "\"Fixture Git Parts\"");
+    let symbol = include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("\"parts-demo\"", "\"git-demo\"");
+    let footprint = include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").replace("\"parts-demo\"", "\"git-demo\"");
+    let category = include_str!("../../../../examples/native-parts/categories/resistor.json").replace("\"parts-demo\"", "\"git-demo\"");
+    let part = include_str!("../../../../examples/native-parts/parts/resistor.json")
+        .replace("\"parts-demo\"", "\"git-demo\"")
+        .replace("\"Generic resistor\"", "\"Git fixture resistor\"");
+    for (rel, text) in [
+        ("library.json", manifest),
+        ("symbols/resistor.json", symbol),
+        ("footprints/resistor-0603.json", footprint),
+        ("categories/resistor.json", category),
+        ("parts/resistor.json", part),
+    ] {
+        let path = remote.join("native").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git(&remote, &["add", "native"], "");
+    let tree = git(&remote, &["write-tree"], "");
+    let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
+    let commit = git(
+        &remote,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInitial fixture\n"),
+    );
+    git(&remote, &["update-ref", "refs/heads/stable", &commit], "");
+
+    let mut h = fixture(1800.);
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    h.run();
+
+    // Add connection + sits beside Add library in the Sources ribbon.
+    let add_lib = h.get_by_label("Add library").rect();
+    let add_conn = h.get_by_label("Add connection +").rect();
+    assert!(add_conn.left() >= add_lib.right() - 1., "add_lib={add_lib:?}, add_conn={add_conn:?}");
+
+    // Add library no longer offers Git or disabled remote placeholders.
+    click(&mut h, "Add library");
+    assert!(h.query_by_label("Connect Git…").is_none());
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run();
+
+    // Add connection + opens a provider choice with Git as the only provider.
+    let before_buttons: BTreeSet<String> =
+        h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label().map(str::to_owned)).collect();
+    click(&mut h, "Add connection +");
+    let git_row = h.get_by_label("Git");
+    assert!(!git_row.accesskit_node().is_disabled());
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
+    let after_buttons: BTreeSet<String> =
+        h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label().map(str::to_owned)).collect();
+    let added: Vec<String> = after_buttons.difference(&before_buttons).cloned().collect();
+    assert_eq!(added, vec!["Git".to_owned()], "Git must be the only provider in Add connection +");
+
+    // Choosing Git opens the shared connection setup flow at the Git form.
+    click(&mut h, "Git");
+    assert!(matches!(h.state().dialog, Dialog::AddConnection(_)));
+    let origin_text = remote.to_str().unwrap().to_owned();
+
+    // Invalid input stays in the form with entries preserved.
+    h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").focus();
+    h.run();
+    h.event(egui::Event::Text("https://user@example.invalid/repo".into()));
+    h.run();
+    click(&mut h, "Test & preview");
+    assert!(matches!(h.state().dialog, Dialog::AddConnection(_)));
+    assert_eq!(
+        h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value(),
+        Some("https://user@example.invalid/repo"),
+        "validation error must keep the entered repository"
+    );
+
+    let set_field = |h: &mut Harness<'_, PcbApp>, label: &str, value: &str| {
+        h.get_by_role_and_label(egui::Role::TextInput, label).focus();
+        h.run();
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.run();
+        h.event(egui::Event::Text(value.to_owned()));
+        h.run();
+    };
+
+    // Test & preview resolves the fixture repo and shows pre-save details before saving.
+    set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
+    set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
+    set_field(&mut h, "Library subfolder (optional)", "native");
+    click(&mut h, "Test & preview");
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() || h.query_by_label("Save").is_none() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+    assert!(h.state().library_sources.registered.is_empty(), "preview must not save before confirmation");
+    assert!(h.query_by_label("Fixture Git Parts (git-demo · 4 items)").is_some());
+    assert!(h.query_by_label(&origin_text).is_some());
+    assert!(h.query_by_label(&format!("{commit} (refs/heads/stable)")).is_some());
+    assert!(
+        h.get_all_by_role(egui::accesskit::Role::Label)
+            .filter_map(|node| node.accesskit_node().value().or_else(|| node.accesskit_node().label()).map(str::to_owned))
+            .any(|text| text.contains("Shared project files record this repository origin"))
+    );
+
+    // Cancelling leaves existing registrations and catalog unchanged.
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().library_sources.registered.is_empty());
+    assert!(h.state().session.libraries().search("Git fixture resistor", Some(Kind::Part)).is_empty());
+
+    // Connecting again and clicking Save registers the source in Library workspace and Parts Catalog.
+    click(&mut h, "Add connection +");
+    click(&mut h, "Git");
+    set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
+    set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
+    set_field(&mut h, "Library subfolder (optional)", "native");
+    click(&mut h, "Test & preview");
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() || h.query_by_label("Save").is_none() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+    click(&mut h, "Save");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+
+    // Library workspace shows the connected source, current revision, offline availability,
+    // and Refresh / Disconnect actions.
+    h.get_by_role_and_label(egui::Role::Button, "Fixture Git Parts");
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_some());
+    assert!(!h.get_by_label("Refresh Git connection").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Disconnect Git connection").accesskit_node().is_disabled());
+
+    // Parts Catalog browses the exact same connected Git source.
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"schematic"})).unwrap();
+    h.run();
+    h.key_press(egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Fixture Git Parts").click();
+    h.run();
+    h.get_by_label("Git fixture resistor");
+
+    // Returning to Library workspace and disconnecting leaves the repository intact.
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Fixture Git Parts").click();
+    h.run();
+    click(&mut h, "Disconnect Git connection");
+    assert!(h.state().library_sources.registered.is_empty());
+    assert!(h.state().session.libraries().search("Git fixture resistor", Some(Kind::Part)).is_empty());
+    assert!(remote.join("native/library.json").is_file(), "disconnecting must leave the repository intact");
 }
 
 /// Read-only cameras own wheel and drag only over their canvas, remain independent,

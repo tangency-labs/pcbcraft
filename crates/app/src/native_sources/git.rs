@@ -10,8 +10,6 @@ pub(crate) const PREFIX: &str = "git-snapshot:";
 
 #[derive(Default, Debug)]
 pub(crate) struct State {
-    form: Option<Selection>,
-    refusal: Option<String>,
     pub(super) retry_generation: Option<u64>,
     lease: Option<CacheLease>,
     protected: Vec<Snapshot>,
@@ -20,12 +18,58 @@ pub(crate) struct State {
     pub(super) test_cache: Option<std::path::PathBuf>,
     pub(super) active: Option<Arc<Progress>>,
     pub(super) latest_attempt: Option<String>,
+    pub(super) preview: bool,
+    pub(super) preview_outcome: Option<super::connection::PreviewOutcome>,
 }
 
 #[derive(Default, Debug)]
 pub(super) struct Progress {
     pub(super) cancelled: AtomicBool,
     stage: Mutex<String>,
+}
+
+impl Progress {
+    pub(super) fn stage_text(&self) -> String {
+        self.stage.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+/// Provenance notice shown before saving a Git connection.
+pub(super) const SHARED_ORIGIN_NOTE: &str = "Shared project files record this repository origin (including a local path if used), resolved commit, subfolder, item path and content fingerprints for placed items. Credentials and local cache paths are never saved.";
+
+/// Validated Git snapshot ready to save when the user confirms the connection preview.
+#[derive(Debug)]
+pub(crate) struct StagedConnection {
+    source: Arc<NativeSource>,
+    locator: String,
+    generation: u64,
+}
+
+pub(super) fn default_selection() -> Selection {
+    Selection { origin: String::new(), reference: "refs/heads/main".into(), folder: String::new() }
+}
+
+/// Parse the saved personal Git snapshot metadata for display in the Library workspace.
+pub(crate) fn snapshot_details(path: &str) -> Option<Snapshot> {
+    serde_json::from_str(path.strip_prefix(PREFIX)?).ok()
+}
+
+/// Git-specific connection fields kept inside the Git module and hosted by the shared flow.
+pub(super) fn form_fields(ui: &mut egui::Ui, form: &mut Selection, enabled: bool) {
+    ui.add_enabled_ui(enabled, |ui| {
+        let origin_label = ui.label("Repository URL or absolute path (no credentials)");
+        ui.add(egui::TextEdit::singleline(&mut form.origin).desired_width(f32::INFINITY)).labelled_by(origin_label.id);
+        let ref_label = ui.label("Branch (refs/heads/…) or tag (refs/tags/…)");
+        ui.add(egui::TextEdit::singleline(&mut form.reference).desired_width(f32::INFINITY)).labelled_by(ref_label.id);
+        let folder_label = ui.label("Library subfolder (optional)");
+        ui.add(egui::TextEdit::singleline(&mut form.folder).desired_width(f32::INFINITY)).labelled_by(folder_label.id);
+    });
+    ui.add_space(pcbcraft_chrome::Tokens::get().space_4);
+    ui.label(
+        egui::RichText::new("Uses your local Git authentication. Credentials are never saved.")
+            .small()
+            .color(pcbcraft_chrome::Tokens::get().text_dim),
+    );
 }
 
 fn cache() -> Result<std::path::PathBuf, String> {
@@ -148,13 +192,14 @@ impl Sources {
         Ok(())
     }
 
-    pub(crate) fn start_git(
+    fn spawn_git_worker(
         &mut self,
         ctx: &egui::Context,
         generation: u64,
         source: String,
         selection: Selection,
         previous: Option<Snapshot>,
+        preview: bool,
     ) -> Result<(), String> {
         if !self.can_add() {
             return Err("A library operation is running".into());
@@ -190,9 +235,71 @@ impl Sources {
             })
             .map_err(|e| e.to_string())?;
         self.git.active = Some(state);
-        let previous_status = self.statuses.insert(source.clone(), "Fetching Git library…".into());
+        self.git.preview = preview;
+        let previous_status = if preview { None } else { self.statuses.insert(source.clone(), "Fetching Git library…".into()) };
         self.job = Some(Job { generation, installing: false, source, previous_status, receive, picked: None, empty: None });
         Ok(())
+    }
+
+    pub(crate) fn start_git(
+        &mut self,
+        ctx: &egui::Context,
+        generation: u64,
+        source: String,
+        selection: Selection,
+        previous: Option<Snapshot>,
+    ) -> Result<(), String> {
+        self.spawn_git_worker(ctx, generation, source, selection, previous, false)
+    }
+
+    pub(crate) fn start_git_preview(&mut self, ctx: &egui::Context, generation: u64, source: String, selection: Selection) -> Result<(), String> {
+        self.git.preview_outcome = None;
+        self.spawn_git_worker(ctx, generation, source, selection, None, true)
+    }
+
+    pub(super) fn finish_git_preview(
+        &mut self,
+        session: &pcbcraft_engine::Session,
+        source_id: String,
+        generation: u64,
+        result: Result<LoadResult, TryRecvError>,
+    ) {
+        use super::connection::{Preview, PreviewOutcome, Staged};
+        let outcome = match result {
+            Ok(Ok(Some((source, Some(locator), _)))) => {
+                let Some(snapshot) = snapshot_details(&locator) else {
+                    self.git.preview_outcome = Some(PreviewOutcome::Failed("Invalid Git registration".into()));
+                    return;
+                };
+                let registration = Registration { source: source_id.clone(), path: locator.clone(), name: source.name().to_owned(), writable: false };
+                let error = if generation != session.libraries().generation() {
+                    Some("Library sources changed during preview; test this connection again".into())
+                } else if !self.fits(&registration) {
+                    Some(LIST_FULL_MESSAGE.into())
+                } else {
+                    let mut candidate = session.libraries().clone();
+                    candidate.install(&source_id, source.clone()).err().map(|e| e.to_string())
+                };
+                PreviewOutcome::Ready(Preview {
+                    library_name: source.name().to_owned(),
+                    library_id: source.library().to_owned(),
+                    origin: snapshot.selection.origin,
+                    folder: snapshot.selection.folder,
+                    reference: snapshot.selection.reference,
+                    revision: snapshot.commit,
+                    item_count: source.items().len(),
+                    shared_origin_note: SHARED_ORIGIN_NOTE,
+                    error,
+                    staged: Staged::Git(StagedConnection { source, locator, generation }),
+                })
+            }
+            Ok(Ok(Some((_, None, _)))) => PreviewOutcome::Failed("Missing Git snapshot locator".into()),
+            Ok(Ok(None)) => PreviewOutcome::Cancelled,
+            Ok(Err(error)) => PreviewOutcome::Failed(error),
+            Err(TryRecvError::Disconnected) => PreviewOutcome::Failed("Library reader disconnected".into()),
+            Err(TryRecvError::Empty) => return,
+        };
+        self.git.preview_outcome = Some(outcome);
     }
 
     pub(crate) fn refresh_git(&mut self, ctx: &egui::Context, generation: u64, source: String, text: &str) -> Result<(), String> {
@@ -216,12 +323,33 @@ impl PcbApp {
         self.library_sources.start_git(ctx, self.session.libraries().generation(), id, selection, None)
     }
 
-    pub(crate) fn show_git_form(&mut self) {
-        self.library_sources.git.refusal = None;
-        self.library_sources.git.form = Some(Selection { origin: String::new(), reference: "refs/heads/main".into(), folder: String::new() });
+    pub(crate) fn save_git_connection(&mut self, ctx: &egui::Context, staged: &StagedConnection) -> Result<String, String> {
+        if self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first".into());
+        }
+        if self.session.libraries().generation() != staged.generation {
+            return Err("Library sources changed during preview; test this connection again".into());
+        }
+        let source_id = self.library_sources.next_source(&self.session);
+        let registration =
+            Registration { source: source_id.clone(), path: staged.locator.clone(), name: staged.source.name().to_owned(), writable: false };
+        if !self.library_sources.fits(&registration) {
+            return Err(LIST_FULL_MESSAGE.into());
+        }
+        self.session.install_library_source(&source_id, staged.source.clone()).map_err(|e| e.to_string())?;
+        self.library_sources.deferred.remove(&source_id);
+        self.library_sources.failed_names.remove(&source_id);
+        self.library_sources.statuses.insert(source_id.clone(), "Available".into());
+        self.library_sources.registered.retain(|r| r.source != source_id);
+        self.library_sources.registered.push(registration);
+        self.repaint_editors(ctx);
+        Ok(source_id)
     }
 
     pub(crate) fn git_panel(&mut self, ui: &mut egui::Ui) {
+        if matches!(self.dialog, crate::Dialog::AddConnection(_)) {
+            return;
+        }
         if let Some(active) = &self.library_sources.git.active {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -232,30 +360,6 @@ impl PcbApp {
                     let _ = self.library_sources.cancel_git();
                 }
             });
-        }
-        let Some(mut form) = self.library_sources.git.form.take() else {
-            return;
-        };
-        let mut open = true;
-        let mut connect = false;
-        egui::Window::new("Connect Git library").open(&mut open).show(ui.ctx(), |ui| {
-            ui.label("HTTPS URL or absolute repository path (no credentials)");
-            ui.text_edit_singleline(&mut form.origin);
-            ui.label("Branch (refs/heads/…) or tag (refs/tags/…)");
-            ui.text_edit_singleline(&mut form.reference);
-            ui.label("Library subfolder (optional)");
-            ui.text_edit_singleline(&mut form.folder);
-            if let Some(error) = &self.library_sources.git.refusal {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            connect = ui.button("Fetch library").clicked();
-        });
-        if open && connect {
-            self.library_sources.git.refusal = self.connect_git(ui.ctx(), form.clone()).err();
-            open = self.library_sources.git.refusal.is_some();
-        }
-        if open {
-            self.library_sources.git.form = Some(form);
         }
     }
 }
