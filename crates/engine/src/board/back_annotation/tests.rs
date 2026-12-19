@@ -268,3 +268,132 @@ fn refuses_board_only_footprints_without_claiming_pending_removal() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
 }
+
+/// The second resistor is left of the first. Position, not creation order, assigns R1.
+#[test]
+fn board_batch_review_history_reopen_and_forward_baseline() {
+    let (mut session, board, footprint, part) = fixture();
+    let first = session.project().unwrap().symbols()[0].id();
+    run(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":first,"reference":"R1"}));
+    run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0}));
+    let second = session.project().unwrap().symbols()[1].id();
+    run(
+        &mut session,
+        PLACE_FOOTPRINT,
+        json!({"board":board,"symbol":second,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":-10_000_000,"y_nm":0}),
+    );
+    run(&mut session, crate::CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    run(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+    run(&mut session, SET_FOOTPRINT_REFERENCE_TEXT, json!({"board":board,"footprint":footprint,"appearance":{"text":"R99"}}));
+    let before = session.snapshot().unwrap();
+    let preview = run(&mut session, PREVIEW_REFERENCE_RENUMBER, json!({"board":board}));
+    assert_eq!(preview, run(&mut session, PREVIEW_REFERENCE_RENUMBER, json!({"board":board})));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    let review = &preview["back_annotation_preview"];
+    let rows = review["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["before"], "R2");
+    assert_eq!(rows[0]["after"], "R1");
+    assert_eq!(rows[1]["after"], "R2");
+    assert_eq!(rows[1]["part_instance"], part);
+    assert_eq!(rows[1]["footprint"], footprint);
+    assert_eq!(rows[1]["symbols"][0]["symbol"], first);
+    run(&mut session, APPLY_REFERENCE_RENAME, json!({"board":board,"token":review["token"]}));
+    let after = session.snapshot().unwrap();
+    assert_eq!(before.board.footprints(), after.board.footprints());
+    let bytes = encode_documents(after.clone()).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&after, &session.snapshot().unwrap()));
+    session.open_snapshot(decode_documents(&bytes).unwrap());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+    run(&mut session, PREVIEW_UPDATE, json!({"board":board}));
+    assert!(session.cached_board_update().unwrap().changes.is_noop());
+    let empty = run(&mut session, PREVIEW_REFERENCE_RENUMBER, json!({"board":board}));
+    let revision = session.revision();
+    run(&mut session, APPLY_REFERENCE_RENAME, json!({"board":board,"token":empty["back_annotation_preview"]["token"]}));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+#[test]
+fn board_batch_refuses_resolved_net_split_with_or_without_baseline() {
+    for accept in [false, true] {
+        let (mut session, board, _, _) = fixture();
+        let symbol = session.project().unwrap().symbols()[0].id();
+        run(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R9","value":"V5"}));
+        let pins = session.project().unwrap().symbols()[0].terminals();
+        for (pin, name) in pins.iter().zip(["${R9:VALUE}", "V5"]) {
+            let at = session.project().unwrap().terminal_position(*pin).unwrap();
+            run(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+        if accept {
+            run(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+        }
+        // Label commands populate the registry. Reopen as a project without stored net IDs.
+        let mut project = (*session.snapshot().unwrap()).clone();
+        project.net_registry = Arc::default();
+        session.open_snapshot(Arc::new(project));
+        let before = session.snapshot().unwrap();
+        assert_eq!(before.board.baseline.is_some(), accept);
+        assert!(before.net_registry.records.is_empty());
+        assert_eq!(before.electrical_connectivity().net_for(pins[0]).unwrap().len(), 2);
+        let revision = session.revision();
+        let mut params = json!({"board":board,"expected_revision":revision});
+        for command in [PREVIEW_REFERENCE_RENUMBER, APPLY_REFERENCE_RENAME] {
+            if command == APPLY_REFERENCE_RENAME {
+                params["token"] = json!("0".repeat(64));
+            }
+            let error = session.execute(command, &params).unwrap_err();
+            assert!(matches!(error, CommandError::Unavailable(detail) if detail.contains("schematic connectivity")));
+            assert_eq!(session.revision(), revision);
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        }
+    }
+}
+
+#[test]
+fn board_batch_refuses_stale_edits_and_intervening_forward_update() {
+    let (mut session, board, _, _) = fixture();
+    run(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+    let preview = run(&mut session, PREVIEW_REFERENCE_RENUMBER, json!({"board":board}));
+    let mut apply = json!({"board":board,"token":preview["back_annotation_preview"]["token"],"expected_revision":session.revision()});
+    let symbol = session.project().unwrap().symbols()[0].id();
+    run(&mut session, DELETE_SYMBOL, json!({"symbol":symbol}));
+    let pending = session.snapshot().unwrap();
+    assert!(matches!(session.execute(APPLY_REFERENCE_RENAME, &apply), Err(CommandError::StaleRevision { .. })));
+    let error = session.execute(PREVIEW_REFERENCE_RENUMBER, &json!({"board":board,"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("pending removal"));
+    assert!(Arc::ptr_eq(&pending, &session.snapshot().unwrap()));
+    let update = run(&mut session, PREVIEW_UPDATE, json!({"board":board}));
+    run(&mut session, crate::APPLY_UPDATE, json!({"board":board,"plan_token":update["board_update_preview"]["plan_token"]}));
+    let current = session.snapshot().unwrap();
+    assert!(matches!(session.execute(APPLY_REFERENCE_RENAME, &apply), Err(CommandError::StaleRevision { .. })));
+    apply["expected_revision"] = json!(session.revision());
+    assert!(session.execute(APPLY_REFERENCE_RENAME, &apply).is_err());
+    assert!(Arc::ptr_eq(&current, &session.snapshot().unwrap()));
+}
+
+#[test]
+fn board_batch_rejects_collision_missing_and_incompatible_mapping_atomically() {
+    for cause in ["Duplicate reference", "no placed counterpart", "Incompatible"] {
+        let (mut session, board, _, _) = fixture();
+        if cause == "Incompatible" {
+            let mut project = (*session.snapshot().unwrap()).clone();
+            Arc::make_mut(&mut project.board).footprints_mut()[0].mapping = Some(Default::default());
+            session.open_snapshot(Arc::new(project));
+        } else {
+            run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0}));
+            let symbol = session.project().unwrap().symbols()[1].id();
+            run(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":if cause == "Duplicate reference" {"R1"} else {"R8"}}));
+        }
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let error = session.execute(PREVIEW_REFERENCE_RENUMBER, &json!({"board":board,"expected_revision":revision})).unwrap_err();
+        assert!(error.to_string().contains(cause), "{error}");
+        assert!(session.execute(APPLY_REFERENCE_RENAME, &json!({"board":board,"expected_revision":revision,"token":"unreviewed"})).is_err());
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+}

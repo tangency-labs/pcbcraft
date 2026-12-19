@@ -41,11 +41,13 @@ mod board_properties;
 mod board_reference;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_reference_check;
+mod board_renumber;
 mod board_rules;
 mod board_select_matching;
 mod board_setup;
 mod board_statistics;
 mod board_straighten;
+mod board_test_points;
 mod board_tracks;
 mod board_update;
 mod board_view_presets;
@@ -93,6 +95,7 @@ mod library_workspace;
 mod live_control;
 mod live_editor;
 mod manufacturing;
+mod matching_group_editor;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
 #[cfg(not(target_arch = "wasm32"))]
@@ -121,12 +124,15 @@ mod path_edit;
 #[cfg(feature = "performance-harness")]
 pub mod performance;
 mod placement_filters;
+mod precision;
 mod preferences;
 mod project_browser;
 mod project_files;
 #[cfg(not(target_arch = "wasm32"))]
 mod project_template;
 mod project_thumbnail;
+#[cfg(not(target_arch = "wasm32"))]
+mod project_versions;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
@@ -424,6 +430,8 @@ enum Dialog {
     Footprint(Box<footprint_assignment::Edit>),
     /// A captured engine-owned schematic-to-PCB update review.
     BoardUpdate(Box<board_update::Edit>),
+    /// A separate preview for board-ordered schematic reference renumbering.
+    BoardRenumber(Box<board_renumber::Edit>),
     /// Reviews the engine's annotation proposal and applies only that reviewed token.
     Annotate(Box<annotation_review::Edit>),
     BoardColor(board_appearance::Edit),
@@ -437,6 +445,9 @@ enum Dialog {
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
     ViewPreset(board_view_presets::Edit),
+    /// The saved versions of the open project: its Local History and Git History tabs.
+    #[cfg(not(target_arch = "wasm32"))]
+    Versions(Box<project_versions::Edit>),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
     /// The length and corner change of each net before Straighten Tracks is applied.
@@ -447,6 +458,8 @@ enum Dialog {
     Code(Box<board_code::Edit>),
     /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
     ArtworkImport(Box<board_artwork_import::Edit>),
+    /// Probe limits and the pads and vias they would mark as test points.
+    TestPoints(Box<board_test_points::Edit>),
     /// Matching blocks to place and route like the selected one, before they change.
     CopyLayout(Box<copy_layout::Edit>),
     /// Places around a circle for the selected footprints, before they are applied.
@@ -460,6 +473,8 @@ enum Dialog {
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     Pairs(Box<pair_editor::Edit>),
+    /// A board's length-matching groups with their routed-length report, bound to its source view.
+    MatchingGroups(Box<matching_group_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
     /// Expanded selection properties retain their originating view and revision.
     EditFields(Box<properties::Edit>),
@@ -598,6 +613,12 @@ pub struct PcbApp {
     /// What Cancel would restore while Preferences was open last frame: another dialog that took
     /// its place meanwhile cancels its draft instead of leaving it applied.
     preferences_cancel: Option<preferences::Rollback>,
+    /// The running workers of Version History, which can outlive its dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    version_workers: project_versions::Workers,
+    /// The running restore of a version and how the last one ended, for live clients.
+    #[cfg(not(target_arch = "wasm32"))]
+    version_restores: project_versions::Restores,
     /// The BOM table's last choices, restored when it opens again in this session.
     bom_table: assembly_export::Table,
     /// A BOM file being chosen for the table's comparison.
@@ -1335,6 +1356,10 @@ impl PcbApp {
             {
                 self.dialog = Dialog::ArchiveFolder { trash_source: false };
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if MenuItem::new("Version History…").named("file:versions").enabled(file_ready && self.can_show_versions()).show(ui) {
+                self.message = self.show_versions(ui.ctx()).err();
+            }
         }
         if MenuItem::new("Export Schematic PDF…").named("file:export_schematic_pdf").enabled(self.can_export_schematic_pdf()).show(ui) {
             self.open_schematic_pdf();
@@ -1635,9 +1660,11 @@ impl PcbApp {
             Dialog::Statistics(report) => self.views.owner(report.view),
             Dialog::FabricationCheck(edit) => self.views.owner(edit.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
+            Dialog::TestPoints(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
+            Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
@@ -2049,19 +2076,48 @@ impl PcbApp {
                 active: self.views.active.filters_open,
                 menu_check: Some(CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Zone,
+                label: "Pours",
+                description: "Toggle Pour Inspector",
+                shortcut: "",
+                enabled: has_project && board_nets,
+                active: has_project && board_nets && self.views.active.board.pour_inspector.open,
+                menu_check: Some(CheckKind::Toggle),
+            },
         ];
-        let toggled = match workspace::ribbon_group(ui, "Panels", &panels) {
-            Some(0) => Some(Panel::Browser),
-            Some(1) => Some(Panel::Parts),
-            Some(2) => Some(Panel::Nets),
-            Some(3) => Some(Panel::Properties),
-            Some(4) => Some(Panel::Filters),
-            _ => None,
-        };
-        if let Some(panel) = toggled
-            && let Err(error) = self.set_panel(ui.ctx(), panel, !self.panel_open(panel))
-        {
-            self.message = Some(error);
+        match workspace::ribbon_group(ui, "Panels", &panels) {
+            Some(0) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Browser, !self.panel_open(Panel::Browser)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(1) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Parts, !self.panel_open(Panel::Parts)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(2) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Nets, !self.panel_open(Panel::Nets)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(3) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Properties, !self.panel_open(Panel::Properties)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(4) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Filters, !self.panel_open(Panel::Filters)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(5) => {
+                let next = !self.views.active.board.pour_inspector.open;
+                self.views.active.board.pour_inspector.set_open(next);
+                self.repaint_editors(ui.ctx());
+            }
+            _ => {}
         }
         workspace::ribbon_separator(ui);
         // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
@@ -2183,6 +2239,10 @@ impl PcbApp {
             self.message = self.begin_board_update(source).err();
             return;
         }
+        if action == Action::RenumberReferences {
+            self.message = self.begin_board_renumber(source).err();
+            return;
+        }
         if let Action::SetPage { sheet, paper, orientation } = action {
             let params =
                 json!({"sheet":sheet.id(),"paper":paper.as_str(),"orientation":orientation.as_str(),"expected_revision":self.session.revision()});
@@ -2198,7 +2258,12 @@ impl PcbApp {
             return;
         };
         let valid = match &action {
-            Action::CloseProject | Action::ManageSheet { .. } | Action::SetPage { .. } | Action::SetTemplate { .. } | Action::UpdatePcb => false,
+            Action::CloseProject
+            | Action::ManageSheet { .. }
+            | Action::SetPage { .. }
+            | Action::SetTemplate { .. }
+            | Action::UpdatePcb
+            | Action::RenumberReferences => false,
             Action::HighlightNet { board, membership } => {
                 project.board_view(*board).is_some_and(|view| view.net_membership_name(*membership).is_some())
             }
@@ -2238,7 +2303,8 @@ impl PcbApp {
             | Action::ManageSheet { .. }
             | Action::SetPage { .. }
             | Action::SetTemplate { .. }
-            | Action::UpdatePcb => {}
+            | Action::UpdatePcb
+            | Action::RenumberReferences => {}
             Action::Schematic { pick, zoom, .. } => {
                 if let Some(source) = self.views.active.input(&self.session) {
                     let at = pick.at;
@@ -3860,12 +3926,15 @@ impl PcbApp {
             Dialog::LibrarySimulationModel(draft) => self.library_simulation_model_dialog(ctx, draft),
             Dialog::Footprint(edit) => self.footprint_assignment_dialog(ctx, *edit),
             Dialog::BoardUpdate(edit) => self.board_update_dialog(ctx, edit),
+            Dialog::BoardRenumber(edit) => self.board_renumber_dialog(ctx, edit),
             Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::ViewPreset(edit) => self.view_preset_dialog(ctx, edit),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Versions(edit) => self.versions_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::StraightenTracks(edit) => self.straighten_tracks_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
@@ -3873,6 +3942,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Template(edit) => self.template_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
+            Dialog::TestPoints(edit) => self.test_points_dialog(ctx, edit),
             Dialog::CopyLayout(edit) => self.copy_layout_dialog(ctx, edit),
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
@@ -3882,6 +3952,7 @@ impl PcbApp {
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Pairs(edit) => self.pair_dialog(ctx, edit),
+            Dialog::MatchingGroups(edit) => self.matching_groups_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
@@ -4370,6 +4441,7 @@ impl PcbApp {
         self.poll_library_sources(ctx);
         self.poll_model_previews(ctx);
         self.poll_zone_fills(ctx);
+        self.poll_versions(ctx);
         self.poll_board_comparisons(ctx);
         self.poll_live_control_unpainted(ctx);
         self.assistant.poll_chat_events(ctx);
@@ -4462,6 +4534,8 @@ impl PcbApp {
         self.repaint_for_saved_fabrication(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_versions(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_board_comparisons(&ctx);
         for view in self.views.all_mut() {
