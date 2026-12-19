@@ -564,10 +564,11 @@ fn project_rule(id: u128) -> Arc<Rule> {
 /// limit is exceeded, and geometry checks give the omitted rule bytes the same retry. In a
 /// schematic project whose expanded `project.json` is one byte under the limit, the most rules
 /// that fit beside compact memberships are accepted, as Save accepts them; one more is refused.
+/// When the encoder has already restarted with compact memberships on its own, no second encoding runs.
 #[test]
 fn geometry_checks_retry_compact_memberships_with_the_saved_rule_bytes() {
     use crate::{
-        persistence::{MAX_DOCUMENT_BYTES, design_rules_entry},
+        persistence::{DocumentsEncoder, MAX_DOCUMENT_BYTES, design_rules_entry},
         schematic::{GRID_NM, fields::Field},
     };
     let mut session = Session::default();
@@ -610,6 +611,36 @@ fn geometry_checks_retry_compact_memberships_with_the_saved_rule_bytes() {
     let rule_list = |count: usize| -> Arc<Vec<Arc<Rule>>> { Arc::new((1..=count as u128).map(project_rule).collect()) };
     assert!(design_rules_entry(&rule_list(1)).unwrap().len() <= saved + 1, "one rule must fit beside compact memberships");
     let refused = (2..=MAX_RULES).find(|&count| design_rules_entry(&rule_list(count)).unwrap().len() > saved + 1).unwrap();
+
+    // Two more bytes make the expanded encoding overflow on its own, so the encoder restarts with
+    // compact memberships by itself. That is the one restart: omitted bytes that overflow the
+    // compact encoding are refused without encoding it again, so the check does exactly the work
+    // of the plain encoding whether it accepts or refuses.
+    let mut alone = project.clone();
+    let padded = Arc::make_mut(&mut alone.components)
+        .values_mut()
+        .flat_map(|part| part.metadata.fields.values_mut())
+        .find(|field| field.value.len() + 2 <= 2048)
+        .unwrap();
+    padded.value.push_str("xx");
+    let alone = Arc::new(alone);
+    let mut plain = DocumentsEncoder::new(alone.clone());
+    let plain_documents = loop {
+        if let Some(documents) = plain.step(256).unwrap() {
+            break documents;
+        }
+    };
+    assert_eq!(plain_documents[ENTRY_POINT].len(), compact + 2);
+    let headroom = MAX_DOCUMENT_BYTES - (compact + 2);
+    for (omitted, fits) in [(headroom, true), (headroom + 1, false)] {
+        let mut checked = DocumentsEncoder::new(alone.clone());
+        let result = checked.finish_with_omitted_entry_bytes(omitted);
+        assert_eq!(checked.work_done(), plain.work_done(), "{omitted} omitted bytes");
+        match result {
+            Ok(documents) => assert!(fits && documents == plain_documents, "{omitted} omitted bytes"),
+            Err(error) => assert!(!fits && error.contains("size limit"), "{error}"),
+        }
+    }
 
     let mut fits = project.clone();
     fits.design_rules = rule_list(refused - 1);
