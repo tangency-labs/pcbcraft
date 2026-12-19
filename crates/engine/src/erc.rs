@@ -11,7 +11,7 @@
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 //! The net-level rules follow: undriven inputs ([`undriven_input::check`]), conflicting drivers
 //! ([`multiply_driven::check`]) and open-collector or open-emitter nets without a pull resistor
-//! ([`missing_pull::check`]).
+//! ([`missing_pull::check`]). Finally, [`net_population`] checks single-pin and optionally passive-only nets.
 
 use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
@@ -23,6 +23,7 @@ pub mod hierarchy_pairing;
 pub mod missing_pull;
 pub mod multiply_driven;
 mod net_pins;
+pub mod net_population;
 pub mod undriven_input;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
@@ -37,13 +38,13 @@ pub struct Rule {
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, u64) -> RuleResult,
+    evaluate: fn(&Project, u64, bool) -> RuleResult,
 }
 
 impl Rule {
     /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        (self.evaluate)(project, revision)
+        (self.evaluate)(project, revision, false)
     }
 }
 
@@ -66,8 +67,22 @@ pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "C
 /// Warn once per resolved net with open-collector or open-emitter pins and no pull resistor.
 pub const MISSING_PULL: Rule = Rule { id: missing_pull::RULE_ID, title: "Missing pull resistors", evaluate: missing_pull_rule };
 
+/// Warn about wired or named nets reaching only one physical pin.
+pub const SINGLE_PIN_NET: Rule = Rule {
+    id: "single_pin_net",
+    title: "Single-pin nets",
+    evaluate: |project, revision, _| RuleResult::SinglePinNetCheck(net_population::Check::Single.run(project, revision)),
+};
+
+/// Opt-in warning for nets of two or more passive pins.
+pub const PASSIVE_ONLY_NET: Rule = Rule {
+    id: "passive_only_net",
+    title: "Passive-only nets",
+    evaluate: |project, revision, strict| RuleResult::PassiveOnlyNetCheck(net_population::Check::Passive { strict }.run(project, revision)),
+};
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, MISSING_PULL];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, MISSING_PULL, SINGLE_PIN_NET, PASSIVE_ONLY_NET];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -75,29 +90,29 @@ pub fn rules() -> &'static [Rule] {
 }
 
 /// Reuse the existing focused evaluator; its report, keys and limits are unchanged.
-fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
+fn no_connect_rule(project: &Project, revision: u64, _: bool) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
 /// Evaluate every sheet's buses and entries; the revision is stamped by the report.
-fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
+fn bus_rule(project: &Project, _revision: u64, _: bool) -> RuleResult {
     RuleResult::BusCheck(project.check_buses())
 }
 
 /// Report hierarchical labels on sheets without a parent placement across the project.
-fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
+fn hierarchy_pairing_rule(project: &Project, revision: u64, _: bool) -> RuleResult {
     RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
 }
 
-fn undriven_input_rule(project: &Project, revision: u64) -> RuleResult {
+fn undriven_input_rule(project: &Project, revision: u64, _: bool) -> RuleResult {
     RuleResult::UndrivenInputCheck(undriven_input::check(project, revision))
 }
 
-fn multiply_driven_rule(project: &Project, revision: u64) -> RuleResult {
+fn multiply_driven_rule(project: &Project, revision: u64, _: bool) -> RuleResult {
     RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision))
 }
 
-fn missing_pull_rule(project: &Project, revision: u64) -> RuleResult {
+fn missing_pull_rule(project: &Project, revision: u64, _: bool) -> RuleResult {
     RuleResult::MissingPullCheck(missing_pull::check(project, revision))
 }
 
@@ -117,6 +132,10 @@ pub enum RuleResult {
     MultiplyDrivenCheck(multiply_driven::Report),
     /// Open-collector and open-emitter nets without a pull resistor.
     MissingPullCheck(missing_pull::Report),
+    /// Wired or named nets with one physical pin.
+    SinglePinNetCheck(net_population::Report),
+    /// Passive-only nets in strict mode.
+    PassiveOnlyNetCheck(net_population::Report),
 }
 
 impl RuleResult {
@@ -129,6 +148,7 @@ impl RuleResult {
             Self::UndrivenInputCheck(report) => report.total_findings,
             Self::MultiplyDrivenCheck(report) => report.total_findings,
             Self::MissingPullCheck(report) => report.total_findings,
+            Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.total_findings,
         }
     }
 
@@ -141,7 +161,7 @@ impl RuleResult {
             Self::HierarchyPairing(report) => report.total_findings,
             Self::UndrivenInputCheck(_) => 0,
             Self::MultiplyDrivenCheck(report) => report.total_errors,
-            Self::MissingPullCheck(_) => 0,
+            Self::MissingPullCheck(_) | Self::SinglePinNetCheck(_) | Self::PassiveOnlyNetCheck(_) => 0,
         }
     }
 
@@ -154,6 +174,7 @@ impl RuleResult {
             Self::UndrivenInputCheck(report) => report.truncated,
             Self::MultiplyDrivenCheck(report) => report.truncated,
             Self::MissingPullCheck(report) => report.truncated,
+            Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.truncated,
         }
     }
 
@@ -161,11 +182,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_)
-            | Self::HierarchyPairing(_)
-            | Self::UndrivenInputCheck(_)
-            | Self::MultiplyDrivenCheck(_)
-            | Self::MissingPullCheck(_) => None,
+            _ => None,
         }
     }
 
@@ -173,11 +190,7 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_)
-            | Self::HierarchyPairing(_)
-            | Self::UndrivenInputCheck(_)
-            | Self::MultiplyDrivenCheck(_)
-            | Self::MissingPullCheck(_) => None,
+            _ => None,
         }
     }
 
@@ -185,9 +198,7 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) | Self::MissingPullCheck(_) => {
-                None
-            }
+            _ => None,
         }
     }
 
@@ -195,7 +206,7 @@ impl RuleResult {
     pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
         match self {
             Self::MultiplyDrivenCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::MissingPullCheck(_) => None,
+            _ => None,
         }
     }
 
@@ -203,9 +214,7 @@ impl RuleResult {
     pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
         match self {
             Self::UndrivenInputCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::MultiplyDrivenCheck(_) | Self::MissingPullCheck(_) => {
-                None
-            }
+            _ => None,
         }
     }
 
@@ -213,9 +222,7 @@ impl RuleResult {
     pub fn missing_pull(&self) -> Option<&missing_pull::Report> {
         match self {
             Self::MissingPullCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) => {
-                None
-            }
+            _ => None,
         }
     }
 }
@@ -230,12 +237,13 @@ pub struct RuleRun {
     pub result: RuleResult,
 }
 
-/// One on-demand run over a single project snapshot. Two runs on the same revision serialize
+/// One on-demand run over a single project snapshot. Two runs in the same mode on the same revision serialize
 /// to identical bytes: rules follow registry order and each rule orders its own findings.
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub project: uuid::Uuid,
     pub revision: u64,
+    pub strict: bool,
     pub rules: Vec<RuleRun>,
     pub total_findings: usize,
 }
@@ -291,19 +299,40 @@ impl Report {
     pub fn missing_pull(&self) -> Option<&missing_pull::Report> {
         self.rules.iter().find_map(|run| run.result.missing_pull())
     }
+
+    /// The single-pin rule's report.
+    pub fn single_pin_net(&self) -> Option<&net_population::Report> {
+        self.rules.iter().find_map(|run| match &run.result {
+            RuleResult::SinglePinNetCheck(report) => Some(report),
+            _ => None,
+        })
+    }
+
+    /// The passive-only rule's report, disabled unless strict mode was requested.
+    pub fn passive_only_net(&self) -> Option<&net_population::Report> {
+        self.rules.iter().find_map(|run| match &run.result {
+            RuleResult::PassiveOnlyNetCheck(report) => Some(report),
+            _ => None,
+        })
+    }
 }
 
 /// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
+    run_with_strict(project, revision, false)
+}
+
+/// Run the registry, optionally checking passive-only nets as well.
+pub fn run_with_strict(project: &Project, revision: u64, strict: bool) -> Report {
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = rule.evaluate(project, revision);
+            let result = (rule.evaluate)(project, revision, strict);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+    Report { project: project.id(), revision, strict, rules, total_findings }
 }
 
 impl Session {
@@ -322,8 +351,8 @@ impl Session {
 
     /// Run the registry on the current revision and keep the result. Changes no project state,
     /// history or revision; the caller has already checked scope and parameters.
-    pub(crate) fn run_erc(&mut self) -> Result<(), CommandError> {
-        let report = run(self.open_project()?, self.revision());
+    pub(crate) fn run_erc(&mut self, strict: bool) -> Result<(), CommandError> {
+        let report = run_with_strict(self.open_project()?, self.revision(), strict);
         self.erc = Some(Arc::new(report));
         Ok(())
     }

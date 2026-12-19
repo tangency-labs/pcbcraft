@@ -230,8 +230,10 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 without a parent placement. It also warns once per wired or named net with input pins but no
 [driving pin](../automation/board-commands.md#electrical-rules-check). It checks pairs of physical driver types
 against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
-one warning or error per conflicting net. Use **Show** to navigate to a receiver
-or a conflicting driver. Independent parent sheet-pin mismatch checks, other
+one warning or error per conflicting net. A wired or named net that reaches only
+one pin also raises a warning. Toggle **Strict (passive-only nets)** to check
+nets that connect two or more passive pins and nothing else. Use **Show** to
+navigate to a pin. Independent parent sheet-pin mismatch checks, other
 pin-type conflicts, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).

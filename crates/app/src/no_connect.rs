@@ -465,6 +465,18 @@ impl PcbApp {
                             Row { target: None, label, summary, positions, issue: Some(finding.rule) }
                         }));
                     }
+                    for check in [ran_report.single_pin_net(), ran_report.passive_only_net()].into_iter().flatten() {
+                        built.extend(check.findings.iter().map(|finding| {
+                            let label = finding.net_name.clone();
+                            let summary = if finding.rule == erc::SINGLE_PIN_NET.id {
+                                format!("{label} · Only one pin (warning)")
+                            } else {
+                                format!("{label} · {} passive pins only (warning)", finding.total_pins)
+                            };
+                            let positions = finding.pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                            Row { target: None, label, summary, positions, issue: Some(finding.rule) }
+                        }));
+                    }
                     inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built });
                     #[cfg(test)]
                     {
@@ -479,6 +491,7 @@ impl PcbApp {
             }
         };
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
+        let mut strict = ran.as_ref().is_some_and(|(report, _)| report.strict);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match (&ran, current_report) {
                 (Some((ran, _)), Some(_)) => {
@@ -514,7 +527,9 @@ impl PcbApp {
                     + pairing.map_or(0, |report| report.findings.len())
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())
                     + ran.undriven_input().map_or(0, |report| report.findings.len())
-                    + ran.missing_pull().map_or(0, |report| report.findings.len());
+                    + ran.missing_pull().map_or(0, |report| report.findings.len())
+                    + ran.single_pin_net().map_or(0, |report| report.findings.len())
+                    + ran.passive_only_net().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             let count = rows.len();
@@ -538,12 +553,15 @@ impl PcbApp {
                 }
             });
             ui.horizontal(|ui| {
-                rerun = ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Run again")).inner.clicked();
+                ui.add_enabled_ui(input.is_some(), |ui| {
+                    rerun = controls::button(ui, "Run again").clicked();
+                    rerun |= controls::checkbox(ui, &mut strict, "Strict (passive-only nets)").changed();
+                });
                 close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
         });
         if rerun && input.is_some() {
-            self.run(erc::RUN, &json!({}));
+            self.run(erc::RUN, &json!({"strict": strict}));
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }

@@ -303,6 +303,24 @@ fn passive_only_and_power_in_passive_nets_stay_quiet_by_default() {
     assert_eq!(report.total_findings, 0);
     assert!(report.findings.is_empty());
 
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let default = session.execute(erc::RUN, &json!({})).unwrap();
+    assert_eq!(default, session.execute(erc::RUN, &json!({"strict":false})).unwrap());
+    let strict = session.execute(erc::RUN, &json!({"strict":true})).unwrap();
+    assert_eq!(strict, session.execute(erc::REPORT, &json!({})).unwrap());
+    assert_eq!(strict["erc_report"]["strict"], true);
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    let (run, _) = session.erc_report().unwrap();
+    let passive = run.passive_only_net().unwrap();
+    assert!(passive.enabled);
+    assert_eq!(passive.total_findings, 1);
+    assert_eq!(passive.findings[0].total_pins, 2);
+    assert_eq!(passive.findings[0].pins[0].reference, "R1");
+    assert_eq!(passive.findings[0].pins[1].reference, "R2");
+    assert_eq!(run.single_pin_net().unwrap().total_findings, 0);
+
     // Bidirectional-only net also stays quiet.
     let mut bidir_session = session_with_pin_library();
     let b1 = place_pin(&mut bidir_session, ElectricalType::Bidirectional, 0, 0);
@@ -353,6 +371,8 @@ fn named_input_without_a_wire_is_undriven() {
     let report = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(report.total_findings, 1);
     assert_eq!(report.findings[0].net_names, ["SIG"]);
+    let run = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(run.single_pin_net().unwrap().findings[0].net_names, ["SIG"]);
 }
 
 /// Multiple distinct undriven nets are each reported once, in deterministic order with stable keys.
@@ -403,6 +423,9 @@ fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
         json!({"sheet": parent.id(), "from": parent_input.inspect(), "to": sheet_pin.inspect(), "bends": bends, "auto_heal": false}),
     );
 
+    // The sheet interface alone is not a second physical pin.
+    let run = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(run.single_pin_net().unwrap().total_findings, 1);
     // Before adding the driver on the child sheet, the parent input net is undriven.
     let before = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(before.total_findings, 1);
@@ -424,6 +447,8 @@ fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
     );
 
     // The child-sheet output now drives the parent-sheet input.
+    let run = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(run.single_pin_net().unwrap().total_findings, 0);
     let after = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(after.total_findings, 0);
     let check = erc::multiply_driven::check(session.project().unwrap(), session.revision());

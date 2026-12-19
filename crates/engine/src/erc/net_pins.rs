@@ -23,6 +23,12 @@ pub(super) struct LogicalPin<'a> {
     pub(super) electrical_type: ElectricalType,
 }
 
+impl LogicalPin<'_> {
+    pub(super) fn is_supply_symbol(&self) -> bool {
+        self.part.definition.power_terminal().is_some()
+    }
+}
+
 /// A logical pin's canonical position: its part's ordinal and its index in the part definition.
 pub(super) type Order = (u64, usize);
 
@@ -69,6 +75,8 @@ pub(super) struct Net {
 pub(super) enum NetScope {
     All,
     WiredOrNamed,
+    /// Wired or named nets, counting physical contacts rather than supply symbols or NC pins.
+    ConnectedPins,
 }
 
 /// Classify once per net, then materialize only the requested terminals.
@@ -85,7 +93,7 @@ pub(super) fn findings<C, F>(
     let electrical = project.borrowed_electrical_connectivity();
     let wired = match scope {
         NetScope::All => None,
-        NetScope::WiredOrNamed => Some(project.wired_nets(electrical)),
+        NetScope::WiredOrNamed | NetScope::ConnectedPins => Some(project.wired_nets(electrical)),
     };
     let net_ids = project.persistent_net_ids().unwrap_or_else(|_| vec![None; electrical.nets.len()]);
     let pins = PinIndex::new(project);
@@ -106,6 +114,9 @@ pub(super) fn findings<C, F>(
             });
         }
 
+        if matches!(scope, NetScope::ConnectedPins) {
+            logical_pins.retain(|_, pin| !pin.is_supply_symbol() && pin.electrical_type != ElectricalType::NoConnect);
+        }
         let Some(class) = classify(&logical_pins) else { continue };
         let mut entries = logical_pins.iter().filter(|(_, pin)| include(&class, pin.electrical_type)).peekable();
         let Some(&(&first_order, first_pin)) = entries.peek() else { continue };

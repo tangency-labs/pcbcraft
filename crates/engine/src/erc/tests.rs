@@ -17,7 +17,10 @@ fn stub() -> Session {
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "missing_pull"]);
+    assert_eq!(
+        ids,
+        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "missing_pull", "single_pin_net", "passive_only_net"]
+    );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
     assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
@@ -41,9 +44,28 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[5].title, "Missing pull resistors");
     assert_eq!(report.rules[5].total_findings, 0);
     assert!(!report.rules[5].truncated);
-    assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
+    let single = report.single_pin_net().unwrap();
+    assert_eq!(single.total_findings, 1);
+    let finding = &single.findings[0];
+    assert!(finding.key.starts_with("single_pin_net/"));
+    assert_eq!(finding.pins[0].target.part, s.project().unwrap().symbols()[0].component_id());
+    assert_eq!(finding.pins[0].appearances[0].sheet, s.project().unwrap().sheet_target());
+    assert!(!report.passive_only_net().unwrap().enabled);
+    assert_eq!((report.total_findings, report.total_errors()), (3, 0), "an open pin, a dangling end and a single-pin net");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
+}
+
+#[test]
+fn connected_marker_does_not_hide_a_single_pin_net_after_reopening() {
+    let mut s = stub();
+    let part = s.project().unwrap().symbols()[0].component_id();
+    s.apply(crate::no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":s.revision()})).unwrap();
+    let reopened = crate::persistence::decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    let report = run_with_strict(&reopened, 42, true);
+    assert!(report.no_connect().unwrap().findings.iter().any(|item| item.rule == "no_connect_connected"));
+    assert_eq!(report.single_pin_net().unwrap().total_findings, 1);
+    assert_eq!(report.passive_only_net().unwrap().total_findings, 0);
 }
 
 /// Two runs on one revision give byte-identical JSON, through the function and the command.
@@ -142,7 +164,7 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     let ran = s.execute(RUN, &json!({})).unwrap();
     assert_eq!(ran["status"], "current");
     assert_eq!(ran["erc_report"]["revision"], revision);
-    assert_eq!(ran["erc_report"]["total_findings"], 2);
+    assert_eq!(ran["erc_report"]["total_findings"], 3);
     assert_eq!(s.revision(), revision);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
@@ -246,10 +268,10 @@ fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(
     Ok(())
 }
 
-/// Both commands need an open project and refuse parameters, like the focused check, and a
+/// Both commands need an open project and refuse unknown parameters. A
 /// refused run leaves the kept report exactly as it was.
 #[test]
-fn erc_commands_need_a_project_and_take_no_parameters() {
+fn erc_commands_need_a_project_and_validate_parameters() {
     let mut s = Session::default();
     for id in [RUN, REPORT] {
         let err = s.execute(id, &json!({})).unwrap_err();
@@ -260,6 +282,8 @@ fn erc_commands_need_a_project_and_take_no_parameters() {
         let err = s.execute(id, &json!({"extra":true})).unwrap_err();
         assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("has no parameter `extra`")), "{id}: {err:?}");
     }
+    assert!(s.execute(RUN, &json!({"strict":1})).is_err());
+    assert!(s.execute(REPORT, &json!({"strict":true})).is_err());
     assert!(s.erc_report().is_none(), "a refused run keeps no report");
     s.execute(RUN, &json!({})).unwrap();
     let (kept, _) = s.erc_report().unwrap();
@@ -419,6 +443,12 @@ fn run_at_schematic_limits_preserves_exact_totals_and_determinism() {
     let second = run(&project, revision);
     assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
     assert_eq!(first.total_findings, 4096);
+    let strict = run_with_strict(&project, revision, true);
+    let passive = strict.passive_only_net().unwrap();
+    assert_eq!(passive.total_findings, 1);
+    assert_eq!(passive.findings[0].total_pins, 4096);
+    assert_eq!(passive.findings[0].pins.len(), 64);
+    assert!(passive.findings[0].pins_truncated);
     assert_eq!(first.total_errors(), 0);
     assert_eq!(first.rules.len(), rules().len());
     assert_eq!(first.rules[0].rule, "no_connect");

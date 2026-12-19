@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Missing pull resistors"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Missing pull resistors · Single-pin nets · Passive-only nets"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1050,6 +1050,11 @@ fn erc_dialog_navigates_to_open_collectors_without_a_pull() {
     check_driver_row("open_collector", "2 open-collector/emitter pin(s) without a pull resistor (warning)");
 }
 
+#[test]
+fn erc_dialog_reruns_in_strict_mode_and_navigates_to_passive_pins() {
+    check_driver_row("passive", "2 passive pins only (warning)");
+}
+
 fn check_driver_row(kind: &str, summary: &str) {
     use pcbcraft_engine::{CONNECT_PINS, library::sources};
 
@@ -1080,11 +1085,16 @@ fn check_driver_row(kind: &str, summary: &str) {
     let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
+    if kind == "passive" {
+        h.get_by_label("No problems found.");
+        click(&mut h, "Strict (passive-only nets)");
+    }
     let (report, status) = h.state().session.erc_report().unwrap();
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
     assert_eq!(report.no_connect().unwrap().total_findings, 0);
     assert_eq!(report.total_findings, 1);
     let name = match kind {
+        "passive" => &report.passive_only_net().unwrap().findings[0].net_name,
         "input" => &report.undriven_input().unwrap().findings[0].net_name,
         "open_collector" => &report.missing_pull().unwrap().findings[0].net_name,
         _ => &report.multiply_driven().unwrap().findings[0].net_name,
