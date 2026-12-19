@@ -161,7 +161,7 @@ pub struct ModelPlacement {
 }
 
 /// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ModelGroupKey(Reference, String, u64, bool, Option<SourceFrame>);
 
 impl ModelGroupKey {

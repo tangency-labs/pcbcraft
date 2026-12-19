@@ -21,6 +21,7 @@ const MAX_TRIANGLES: usize = 1_000_000;
 
 type Triangle = ([Vec3; 3], Option<[u8; 4]>);
 
+#[derive(Clone)]
 struct Group {
     record: Arc<ModelRecord>,
     local: Arc<Vec<Triangle>>,
@@ -29,7 +30,8 @@ struct Group {
     placements: Vec<ModelPlacement>,
 }
 
-#[derive(Default)]
+/// Progressive snapshots share each group's model and triangles through `Arc`.
+#[derive(Clone, Default)]
 pub(super) struct Bodies {
     groups: BTreeMap<ModelGroupKey, Group>,
     center: Option<Vec3>,

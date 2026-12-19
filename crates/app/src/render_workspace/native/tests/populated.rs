@@ -115,6 +115,43 @@ fn bodies_pick_from_their_own_side_of_the_board() {
     assert_eq!(bodies.unwrap().footprints(), BTreeSet::from([front, back]));
 }
 
+/// A published frame must be interactive before the importer finishes the remaining parts.
+#[test]
+fn progressive_preview_picks_and_frames_visible_bodies() {
+    let mut h = harness();
+    h.state_mut().start_new_project_in(crate::editor_view::Workspace::Board);
+    populate(&mut h.state_mut().session);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+    wait_for_preview(&mut h);
+    let app = h.state_mut();
+    let [front, _] = placements(&app.session);
+    let state = app.views.active.render.as_mut().unwrap();
+    let request = state.request.unwrap();
+    let bodies = state.bodies.take().unwrap();
+    let part = bodies.footprint_bounds(front);
+    let (bounds, thickness, _) = state.mesh.as_ref().unwrap();
+    let frame = pack_scene(*bounds, state.stock, *thickness, GpuScene::default(), Some(Arc::new((*bodies).clone())));
+    assert!(!frame.scene.tris.is_empty());
+    let (_sender, receiver) = mpsc::channel();
+    let (frames, partial) = mpsc::sync_channel(1);
+    app.render_worker.pending =
+        Some(PreviewJob { request, receiver, partial, progress: Progress::new(&ctx, app.views.host, "Loading 3D components…") });
+    frames.send((frame, None)).unwrap();
+    app.poll_render(&ctx);
+    let state = app.views.active.render.as_mut().unwrap();
+    assert!(state.displayed.is_none());
+    let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+    state.camera.set_view(StandardView::Top);
+    fit_clear(&mut state.camera, &part, canvas, canvas);
+    let board = app.session.project().unwrap().board_view(request.target).unwrap();
+    let pads = pick::pad_faces(board, &state.stock, |_| true);
+    let (origin, direction) = state.camera.ray(400., 300., 800., 600.);
+    assert_eq!(pick::pick(origin, direction, None, &pads, None), None, "between the pads");
+    assert_eq!(state.pick_at(board, canvas, canvas.center()), Some(front));
+    assert_eq!(state.selection_boxes(board, &BTreeSet::from([front])), vec![part]);
+}
+
 /// Without bodies, a part is picked by its lands on the face it is mounted on.
 #[test]
 fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
@@ -290,7 +327,7 @@ fn check_embedded_colors(id: &str) {
         request,
         &mut fresh(),
         Some(&mut |frame| {
-            assert!(frame.bodies.is_none());
+            assert!(frame.bodies.is_some());
             frames.push((started.elapsed(), frame.scene.tris.len()));
         }),
     )

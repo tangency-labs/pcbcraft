@@ -520,17 +520,15 @@ fn build_progressive(
             if last.is_some_and(|time| time.elapsed() < Duration::from_millis(150)) {
                 return;
             }
-            send(pack_scene(bounds, stock, thickness, scene.clone(), Some(partial)));
+            send(pack_scene(bounds, stock, thickness, scene.clone(), Some(Arc::new(partial.clone()))));
             last = Some(Instant::now());
         })
     });
-    let mut mesh = pack_scene(bounds, stock, thickness, scene, bodies.as_deref());
-    mesh.bodies = bodies;
-    Ok(mesh)
+    Ok(pack_scene(bounds, stock, thickness, scene, bodies))
 }
 
 /// Append component geometry in the same order for intermediate and complete frames.
-fn pack_scene(mut bounds: Bounds, stock: Bounds, thickness: Thickness, mut scene: GpuScene, bodies: Option<&Bodies>) -> Mesh {
+fn pack_scene(mut bounds: Bounds, stock: Bounds, thickness: Thickness, mut scene: GpuScene, bodies: Option<Arc<Bodies>>) -> Mesh {
     if let Some(bodies) = &bodies {
         let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
         bodies.visit(|points, normal, color| {
@@ -541,7 +539,7 @@ fn pack_scene(mut bounds: Bounds, stock: Bounds, thickness: Thickness, mut scene
             }
         });
     }
-    Mesh { bodies: None, bounds, stock, thickness, scene }
+    Mesh { bodies, bounds, stock, thickness, scene }
 }
 
 impl PcbApp {
@@ -711,8 +709,9 @@ impl PcbApp {
                     if complete {
                         // Refit the final bounds only if the user kept the automatic framing.
                         state.fit |= state.partial_fit.take() == Some(state.camera);
-                        state.bodies = mesh.bodies;
                     }
+                    // Picking and selection must follow the triangles on screen, even during import.
+                    state.bodies = mesh.bodies;
                     state.empty = mesh.scene.tris.is_empty();
                     state.stock = mesh.stock;
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
@@ -1020,7 +1019,8 @@ impl PcbApp {
         });
         let input = snapshot.as_ref().map(|project| SceneInput {
             catalog: self.session.model_catalog(),
-            bodies: state.bodies.clone(),
+            // Partial snapshots are for interaction only, not for reuse or ray tracing.
+            bodies: state.displayed.and(state.bodies.clone()),
             project: Arc::clone(project),
             fill: completed_fill.map(|(_, fill)| fill),
             colors: Arc::clone(&state.colors),
@@ -1055,8 +1055,9 @@ impl PcbApp {
         );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
         // Zoom to Selection frames the parts the pane highlights. Fit and the notices keep above it.
-        let cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
+        let mut cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
         let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), true);
+        cards.push(bar.rect);
         let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
@@ -1064,8 +1065,8 @@ impl PcbApp {
             let nominal_thickness = *thickness == Thickness::NominalFallback;
             let scene_bounds = *bounds;
             let notices = if bar.rect.is_positive() { Rect::from_min_max(canvas.min, egui::pos2(canvas.right(), bar.rect.top())) } else { canvas };
-            let Gesture { dragging, click } = navigate(ui, canvas, [browser, layers_panel, filters_panel, navigator], &mut state.camera);
-            clicked = click.filter(|(point, _)| !bar.rect.contains(*point) && !covered.iter().any(|rect| rect.contains(*point)));
+            let Gesture { dragging, click } = navigate(ui, canvas, &cards, &mut state.camera);
+            clicked = click;
             let compass_held = ui.is_enabled()
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
@@ -1375,7 +1376,7 @@ struct Gesture {
 
 /// Read pointer motion from this canvas only. Left drag orbits, middle drag pans, and a left
 /// click that does not move past the drag threshold is reported for picking.
-fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> Gesture {
+fn navigate(ui: &Ui, canvas: Rect, controls: &[Rect], camera: &mut Camera) -> Gesture {
     if !ui.is_enabled() {
         return Gesture::default();
     }
@@ -1401,11 +1402,13 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
     if response.contains_pointer() && hovered.is_some_and(|point| !over_controls(point)) && scroll != 0.0 {
         camera.zoom_at((-f64::from(scroll) * 0.003).exp(), None);
     }
+    // egui clears press_origin on release. The response owns the click; exclude overlays
+    // at its interaction position rather than requiring a button still held down.
     let click = response
         .clicked_by(egui::PointerButton::Primary)
         .then(|| response.interact_pointer_pos())
         .flatten()
-        .filter(|&point| canvas_gesture && !over_controls(point))
+        .filter(|&point| !over_controls(point))
         .map(|point| (point, ui.input(|input| input.modifiers)));
     Gesture { dragging: button_held && response.is_pointer_button_down_on() && canvas_gesture, click }
 }
@@ -1678,7 +1681,26 @@ mod tests {
         let selected = |app: &PcbApp| app.views.view(layout).unwrap().board.probe_footprints();
 
         let top = aim(app, front, StandardView::Top);
-        app.click_render(&ctx, render, canvas, top, egui::Modifiers::NONE).unwrap();
+        let input_ctx = Context::default();
+        let mut pointer_frame = |events, controls: &[Rect]| {
+            let mut click = None;
+            let input = egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() };
+            let _ = input_ctx.run_ui(input, |ui| {
+                let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+                click = navigate(ui, canvas, controls, &mut state.camera).click;
+            });
+            click
+        };
+        let button =
+            |pressed| egui::Event::PointerButton { pos: top, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        // Register the canvas, then press and release on separate frames, first under a card.
+        let card = [Rect::from_center_size(top, egui::vec2(20., 20.))];
+        assert!(pointer_frame(vec![egui::Event::PointerMoved(top)], &card).is_none());
+        assert!(pointer_frame(vec![button(true)], &card).is_none());
+        assert!(pointer_frame(vec![button(false)], &card).is_none());
+        assert!(pointer_frame(vec![button(true)], &[]).is_none());
+        let (point, modifiers) = pointer_frame(vec![button(false)], &[]).expect("a canvas click on release");
+        app.click_render(&ctx, render, canvas, point, modifiers).unwrap();
         assert_eq!(selected(app), ids(&[front]));
         assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
         let bottom = aim(app, back, StandardView::Bottom);
