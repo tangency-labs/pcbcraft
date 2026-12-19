@@ -1254,10 +1254,14 @@ components, and a point is on the board when it lies inside an odd number of com
 When closed outlines meet, DRC reports an `ambiguous_outline` finding naming those
 drawings so the ambiguity is visible, while disjoint cut-outs elsewhere on the board
 remain cut-outs.
-To make an outline from existing graphics, select them on a non-copper layer
-such as Mechanical and choose **Layout → Modify → Set Board Outline from
-Selection**. Check the proposed loop and cut-out counts and whether the
-existing outline will be replaced. **Cancel** leaves the board untouched.
+To make an outline from existing graphics, select graphics on a non-copper
+layer other than Board Outline, such as Mechanical. Leave existing Board
+Outline graphics out of the selection. Choose **Layout → Modify → Set Board
+Outline from Selection**. Check the proposed loop and cut-out counts and
+whether the existing outline will be replaced. The replacement stays on the
+layer of the existing closed outline so Gerber recipes still select it. If
+closed contours span several layers, the editor refuses the replacement.
+**Cancel** leaves the board untouched.
 **Confirm** copies the geometry, including circular arcs, in one undo step
 and keeps the original graphics. Ends must join exactly, and the
 selection must form one simple outer boundary with any cut-outs fully inside

@@ -166,7 +166,19 @@ impl Session {
         }
         let stroke_nm = sources[0].stroke_nm;
         let loops = chain_loops(&sources).map_err(CommandError::InvalidParams)?;
-        let chosen = params.get("layer").cloned().map(serde_json::from_value::<Uuid>).transpose().map_err(invalid)?;
+        // Gerber recipes select closed contours by layer UUID, not by layer purpose alone.
+        let chosen = if let Some(layer) = params.get("layer") {
+            Some(serde_json::from_value::<Uuid>(layer.clone()).map_err(invalid)?)
+        } else {
+            let mut existing = data.items.iter().filter(|item| item.closed && purpose(item.layer) == Some(LayerPurpose::Outline));
+            let first = existing.next().map(|item| item.layer);
+            if existing.any(|item| Some(item.layer) != first) {
+                return Err(CommandError::InvalidParams(
+                    "closed outlines span multiple Board Outline layers; specify layer and check the Gerber recipe before replacing them".into(),
+                ));
+            }
+            first
+        };
         let record = layers
             .iter()
             .find(|record| record.purpose == LayerPurpose::Outline && chosen.is_none_or(|id| record.id == id))

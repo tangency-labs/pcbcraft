@@ -4950,7 +4950,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "layer",
                 required: false,
-                summary: "Board Outline layer UUID; omitted uses the board's outline layer",
+                summary: "Board Outline layer UUID; defaults to the existing closed outline's layer, required if closed contours span layers",
                 kind: ParamKind::OutlineLayerId,
             },
             Param {

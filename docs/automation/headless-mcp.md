@@ -64,8 +64,11 @@ graphics join end to end where their end points are exactly equal, with no
 snapping; closed graphics are loops already. Straight and circular-arc edges
 are preserved. The loops must form one simple exterior and zero or more
 non-overlapping cut-outs strictly inside it, without touching or nesting.
-The command replaces every Board Outline graphic in one undo step, using the
-optional `layer` or the board's outline layer. The sources stay where they are;
+The command replaces every Board Outline graphic in one undo step. By default
+it keeps the layer of the existing closed contours, or uses the first Board
+Outline layer if there are none. If closed contours span multiple layers,
+specify the destination `layer` UUID. Check saved Gerber recipes before moving
+an outline: they select layers by UUID. The sources stay where they are;
 the new outline keeps the first source's stroke width. An open chain reports
 its unjoined ends and a branch reports its junction. The new outline is also
 checked together with the footprint-owned Board Outline cut-outs and paths that
