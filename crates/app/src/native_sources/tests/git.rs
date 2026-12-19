@@ -939,8 +939,7 @@ fn startup_git_cache_revalidates_across_unrelated_generation_change_and_respects
 
     // 1. Unrelated built-in preference change bumps catalog generation while the startup cache read
     //    is in flight; the verified snapshot still installs against the current catalog.
-    let mut app = PcbApp::default();
-    app.library_sources = Sources::restore(Some(saved.clone()));
+    let mut app = PcbApp { library_sources: Sources::restore(Some(saved.clone())), ..Default::default() };
     app.library_sources.git.test_cache = Some(cache.clone());
     app.set_git_cache_lease(Some(CacheLease::open(cache.clone()).unwrap()));
     let ctx = egui::Context::default();
@@ -959,8 +958,7 @@ fn startup_git_cache_revalidates_across_unrelated_generation_change_and_respects
 
     // 2. If a live engine load installs a different source under the same ID while startup cache
     //    read is in flight, the stale startup snapshot must not overwrite the live occupant.
-    let mut app = PcbApp::default();
-    app.library_sources = Sources::restore(Some(saved));
+    let mut app = PcbApp { library_sources: Sources::restore(Some(saved)), ..Default::default() };
     app.library_sources.git.test_cache = Some(cache.clone());
     app.set_git_cache_lease(Some(CacheLease::open(cache).unwrap()));
     app.library_sources.poll(&mut app.session, &ctx);
