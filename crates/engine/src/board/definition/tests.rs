@@ -2344,12 +2344,7 @@ fn body_with_fabrication_layer_uses_effective_pads_with_holes_and_slots() {
     definition.graphics.clear();
     definition.artwork.clear();
     definition.layer_artwork.clear();
-    definition.non_plated_holes.push(CircularNpth {
-        center: point(-1_500_000, 0),
-        diameter_nm: 500_000,
-        machining: Vec::new(),
-        finished_hole: None,
-    });
+    definition.non_plated_holes.push(CircularNpth { center: point(-1_500_000, 0), diameter_nm: 500_000, machining: Vec::new(), finished_hole: None });
     definition.mechanical_slots.push(MechanicalSlot {
         center: point(0, 1_000_000),
         width_nm: 400_000,
