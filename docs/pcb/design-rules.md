@@ -113,6 +113,10 @@ IPC-2221A Figure 6-4: solve `A = (I / (k × ΔT^0.44))^(1/0.725)` in square
 mils with `k` = 0.048 for outer or 0.024 for inner copper. Divide by thickness
 in mils and round up to whole nanometres for `derived.value_nm`.
 
+For 3 A and a 10 K rise on outer copper, the required area is about 74.2
+square mils. With 35 µm stated base foil the estimate is 1.367 mm. If the
+stack instead specifies 47.9 µm minimum finished copper, it is 0.999 mm.
+
 A computed estimate has `status: unverified`; it does not prove ampacity,
 thermal performance, IPC-2152 compliance or isolation. `needs_review` (a split),
 `conflicting_classes`, `incomplete_intent`, `layer_required`, `unknown_thickness`
