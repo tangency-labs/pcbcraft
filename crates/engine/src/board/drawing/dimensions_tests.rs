@@ -462,3 +462,93 @@ fn rounded_rectangle_resize_keeps_cutouts_and_blocks_conflicts() {
     assert_eq!(s.revision(), rev);
     assert_eq!(bytes(&s), snapshot);
 }
+
+/// An existing endpoint touch on another outline or open Board Outline segment does not exempt
+/// new crossings when resizing a rounded rectangle, while edits that drop the old touch or keep
+/// only the existing touch point remain allowed.
+#[test]
+fn rounded_rectangle_rejects_new_crossings_on_touching_neighbors() {
+    // Closed triangle touching the right side at (80, 25): widening crosses both slanted edges,
+    // while shrinking drops the contact.
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let board = add(&mut s, outline, &[(0, 0), (80, 0), (80, 50), (0, 50)], true);
+    round_corners(&mut s, board, 2, None);
+    let _triangle = add(&mut s, outline, &[(80, 25), (90, 20), (90, 30)], true);
+    let rev = s.revision();
+    let before = bytes(&s);
+    assert!(set(&mut s, board, json!({"dimension": "width", "value_nm": 85 * MM})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert_eq!(bytes(&s), before);
+    set(&mut s, board, json!({"dimension": "width", "value_nm": 75 * MM})).unwrap();
+    assert_rounded_rect_tangent(&drawing_of(&s, board), 75, 50, &[2, 2, 2, 2]);
+
+    // Open Board Outline segment touching the right side at (80, 5): widening crosses it and must
+    // be refused, while shrinking away from it succeeds.
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let board = add(&mut s, outline, &[(0, 0), (80, 0), (80, 50), (0, 50)], true);
+    round_corners(&mut s, board, 2, None);
+    let _open = add(&mut s, outline, &[(80, 5), (90, 5)], false);
+    let rev = s.revision();
+    let before = bytes(&s);
+    assert!(set(&mut s, board, json!({"dimension": "width", "value_nm": 85 * MM})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert_eq!(bytes(&s), before);
+    set(&mut s, board, json!({"dimension": "width", "value_nm": 75 * MM})).unwrap();
+    assert_rounded_rect_tangent(&drawing_of(&s, board), 75, 50, &[2, 2, 2, 2]);
+
+    // Touching piece on the top edge at (40, 0) stays at the same contact point when widening the
+    // right side from 80 to 85 mm, so the edit succeeds.
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let board = add(&mut s, outline, &[(0, 0), (80, 0), (80, 50), (0, 50)], true);
+    round_corners(&mut s, board, 2, None);
+    let _top_touch = add(&mut s, outline, &[(40, 0), (40, -10)], false);
+    set(&mut s, board, json!({"dimension": "width", "value_nm": 85 * MM})).unwrap();
+    assert_rounded_rect_tangent(&drawing_of(&s, board), 85, 50, &[2, 2, 2, 2]);
+}
+
+/// An exact rounded rectangle resized to a tiny valid width (3 nm with a 2 nm top-left fillet)
+/// stays recognized and editable on subsequent dimension commands.
+#[test]
+fn rounded_rectangle_stays_editable_at_small_exact_nanometre_sizes() {
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let pts = vec![
+        Point { x_nm: 0, y_nm: 2 },
+        Point { x_nm: 2, y_nm: 0 },
+        Point { x_nm: 10, y_nm: 0 },
+        Point { x_nm: 10, y_nm: 10 },
+        Point { x_nm: 0, y_nm: 10 },
+    ];
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": outline,
+            "points": pts,
+            "arcs": [{
+                "edge": 0,
+                "center": {"x_nm": 2, "y_nm": 2},
+                "direction": "clockwise"
+            }],
+            "closed": true,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let rect = s.project().unwrap().boards().next().unwrap().drawings()[0].id;
+    assert!(rounded_rect(&drawing_of(&s, rect)).is_some());
+
+    // Shrink width to 3 nm (valid: > 2 nm top-left fillet); must remain recognized and editable.
+    set(&mut s, rect, json!({"dimension": "width", "value_nm": 3})).unwrap();
+    let small = drawing_of(&s, rect);
+    assert_eq!(extent(&small.points, 0), Some((0, 3)));
+    assert!(rounded_rect(&small).is_some(), "3 nm rounded rect must stay recognized");
+
+    set(&mut s, rect, json!({"dimension": "width", "value_nm": 5})).unwrap();
+    let resized = drawing_of(&s, rect);
+    assert_eq!(extent(&resized.points, 0), Some((0, 5)));
+    assert_eq!(extent(&resized.points, 1), Some((0, 10)));
+    assert_eq!(resized.arcs[0].center, Point { x_nm: 2, y_nm: 2 });
+}

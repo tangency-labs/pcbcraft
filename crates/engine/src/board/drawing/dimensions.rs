@@ -13,6 +13,7 @@ use super::{
 use crate::{
     CommandError, Project, Session,
     board::{
+        arc::geometry::ArcGeometry,
         drc::{ContourEdge, contour_edge_crossings, contour_edges_meet},
         geometry::{ArcEdge, segment_meets_arc},
         setup::LayerPurpose,
@@ -235,6 +236,23 @@ pub fn rounded_rect(drawing: &Drawing) -> Option<RoundedRect> {
         return None;
     }
     let near = |a: i64, b: i64| (a - b).abs() <= ROUNDED_RECT_TOL_NM;
+    let classify_bound = |coord: i64, min: i64, max: i64| -> Option<bool> {
+        if coord == min {
+            Some(false)
+        } else if coord == max {
+            Some(true)
+        } else {
+            let d_min = (coord - min).abs();
+            let d_max = (coord - max).abs();
+            if d_min <= ROUNDED_RECT_TOL_NM && d_min <= d_max {
+                Some(false)
+            } else if d_max <= ROUNDED_RECT_TOL_NM {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    };
     let mut sides: [Option<usize>; 4] = [None; 4];
     let mut corners: [Option<RoundedRectCorner>; 4] = [None; 4];
     let mut arc_vertices = [false; 8];
@@ -248,18 +266,24 @@ pub fn rounded_rect(drawing: &Drawing) -> Option<RoundedRect> {
                 return None;
             }
             // Identify which endpoint sits on a horizontal boundary (x == cx) and which on a
-            // vertical boundary (y == cy).
-            let on_horiz = |p: Point| (near(p.y_nm, y_min) || near(p.y_nm, y_max)) && near(p.x_nm, arc.center.x_nm);
-            let on_vert = |p: Point| (near(p.x_nm, x_min) || near(p.x_nm, x_max)) && near(p.y_nm, arc.center.y_nm);
-            let (h_pt, v_pt) = if on_horiz(a) && on_vert(b) {
-                (a, b)
-            } else if on_vert(a) && on_horiz(b) {
-                (b, a)
-            } else {
-                return None;
+            // vertical boundary (y == cy). Try exact matches before the 2 nm tolerance fallback so
+            // small valid rounded rectangles remain unambiguous.
+            let assign_error = |h: Point, v: Point, tol: i64| -> Option<i64> {
+                let hy = (h.y_nm - y_min).abs().min((h.y_nm - y_max).abs());
+                let hx = (h.x_nm - arc.center.x_nm).abs();
+                let vx = (v.x_nm - x_min).abs().min((v.x_nm - x_max).abs());
+                let vy = (v.y_nm - arc.center.y_nm).abs();
+                (hy <= tol && hx <= tol && vx <= tol && vy <= tol).then_some(hy + hx + vx + vy)
             };
-            let is_right = near(v_pt.x_nm, x_max);
-            let is_bottom = near(h_pt.y_nm, y_max);
+            let match_endpoints = |tol: i64| match (assign_error(a, b, tol), assign_error(b, a, tol)) {
+                (Some(e_ab), Some(e_ba)) => Some(if e_ab <= e_ba { (a, b) } else { (b, a) }),
+                (Some(_), None) => Some((a, b)),
+                (None, Some(_)) => Some((b, a)),
+                (None, None) => None,
+            };
+            let (h_pt, v_pt) = match_endpoints(0).or_else(|| match_endpoints(ROUNDED_RECT_TOL_NM))?;
+            let is_right = classify_bound(v_pt.x_nm, x_min, x_max)?;
+            let is_bottom = classify_bound(h_pt.y_nm, y_min, y_max)?;
             let x_side = if is_right { x_max } else { x_min };
             let y_side = if is_bottom { y_max } else { y_min };
             let rx_nm = (x_side - arc.center.x_nm).abs();
@@ -290,7 +314,15 @@ pub fn rounded_rect(drawing: &Drawing) -> Option<RoundedRect> {
             arc_vertices[i] = true;
             arc_vertices[next] = true;
         } else {
-            let side_slot = if near(a.x_nm, x_min) && near(b.x_nm, x_min) && a.y_nm != b.y_nm {
+            let side_slot = if a.x_nm == x_min && b.x_nm == x_min && a.y_nm != b.y_nm {
+                0
+            } else if a.x_nm == x_max && b.x_nm == x_max && a.y_nm != b.y_nm {
+                1
+            } else if a.y_nm == y_min && b.y_nm == y_min && a.x_nm != b.x_nm {
+                2
+            } else if a.y_nm == y_max && b.y_nm == y_max && a.x_nm != b.x_nm {
+                3
+            } else if near(a.x_nm, x_min) && near(b.x_nm, x_min) && a.y_nm != b.y_nm {
                 0
             } else if near(a.x_nm, x_max) && near(b.x_nm, x_max) && a.y_nm != b.y_nm {
                 1
@@ -312,20 +344,8 @@ pub fn rounded_rect(drawing: &Drawing) -> Option<RoundedRect> {
         if arc_vertices[v] {
             continue;
         }
-        let is_right = if near(p.x_nm, x_max) {
-            true
-        } else if near(p.x_nm, x_min) {
-            false
-        } else {
-            return None;
-        };
-        let is_bottom = if near(p.y_nm, y_max) {
-            true
-        } else if near(p.y_nm, y_min) {
-            false
-        } else {
-            return None;
-        };
+        let is_right = classify_bound(p.x_nm, x_min, x_max)?;
+        let is_bottom = classify_bound(p.y_nm, y_min, y_max)?;
         let slot = corner_slot(is_right, is_bottom);
         if corners[slot].is_some() {
             return None;
@@ -355,6 +375,16 @@ impl RoundedRect {
             RoundedRectSide::Left => self.x_max,
             RoundedRectSide::Bottom => self.y_min,
             RoundedRectSide::Top => self.y_max,
+        }
+    }
+
+    /// Return the current coordinate of `side` along its resize axis.
+    pub fn moving_coord(&self, side: RoundedRectSide) -> i64 {
+        match side {
+            RoundedRectSide::Right => self.x_max,
+            RoundedRectSide::Left => self.x_min,
+            RoundedRectSide::Bottom => self.y_max,
+            RoundedRectSide::Top => self.y_min,
         }
     }
 
@@ -479,6 +509,168 @@ fn same_contour_edge(a: ContourEdge, b: ContourEdge) -> bool {
     }
 }
 
+/// Tolerance in nanometres for comparing computed contact locations against prior contour edges.
+const CONTACT_MATCH_TOL_NM: f64 = 1e-3;
+
+/// Euclidean distance from `point` to segment `a`-`b` in board nanometres.
+fn point_to_segment_distance(point: (f64, f64), a: Point, b: Point) -> f64 {
+    let (ax, ay) = (a.x_nm as f64, a.y_nm as f64);
+    let (dx, dy) = (b.x_nm as f64 - ax, b.y_nm as f64 - ay);
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 0.0 { (((point.0 - ax) * dx + (point.1 - ay) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+    (point.0 - (ax + t * dx)).hypot(point.1 - (ay + t * dy))
+}
+
+/// Whether `point` lies on `edge` within [`CONTACT_MATCH_TOL_NM`].
+fn point_on_contour_edge(point: (f64, f64), edge: ContourEdge) -> bool {
+    match edge {
+        ContourEdge::Line(a, b) => point_to_segment_distance(point, a, b) <= CONTACT_MATCH_TOL_NM,
+        ContourEdge::Arc(arc) => ArcGeometry::from_edge(arc).is_ok_and(|g| g.distance_to_point(point) <= CONTACT_MATCH_TOL_NM),
+    }
+}
+
+/// Collect representative contact points where segment `p`-`q` meets arc `arc`.
+fn line_arc_contacts(p: Point, q: Point, arc: ArcEdge) -> Vec<(f64, f64)> {
+    let Ok(geom) = ArcGeometry::from_edge(arc) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let (cx, cy) = geom.center();
+    let r = geom.radius();
+    let (dx, dy) = (q.x_nm as f64 - p.x_nm as f64, q.y_nm as f64 - p.y_nm as f64);
+    let a = dx * dx + dy * dy;
+    if a > 0.0 {
+        let (fx, fy) = (p.x_nm as f64 - cx, p.y_nm as f64 - cy);
+        let half = fx * dx + fy * dy;
+        let c = fx * fx + fy * fy - r * r;
+        let disc = half * half - a * c;
+        if disc >= -2.0 * a * r * CONTACT_MATCH_TOL_NM {
+            let root = disc.max(0.0).sqrt();
+            for sign in [-1.0, 1.0] {
+                let t = (-half + sign * root) / a;
+                if (-1e-9..=1.0 + 1e-9).contains(&t) {
+                    let t = t.clamp(0.0, 1.0);
+                    let at = (p.x_nm as f64 + t * dx, p.y_nm as f64 + t * dy);
+                    if geom.distance_to_point(at) <= 1.0 {
+                        out.push(at);
+                    }
+                }
+            }
+        }
+    }
+    for pt in [(p.x_nm as f64, p.y_nm as f64), (q.x_nm as f64, q.y_nm as f64)] {
+        if geom.distance_to_point(pt) <= 1.0 {
+            out.push(pt);
+        }
+    }
+    for pt in [(arc.start.x_nm as f64, arc.start.y_nm as f64), (arc.end.x_nm as f64, arc.end.y_nm as f64)] {
+        if point_to_segment_distance(pt, p, q) <= 1.0 {
+            out.push(pt);
+        }
+    }
+    out
+}
+
+/// Collect representative contact points where two contour edges meet. For collinear or concentric
+/// overlaps, returns the overlap endpoints plus their midpoint so new overlap extensions are
+/// detected even when the ends already touched.
+fn contour_edge_contacts(u: ContourEdge, v: ContourEdge) -> Vec<(f64, f64)> {
+    match (u, v) {
+        (ContourEdge::Line(p, q), ContourEdge::Line(r, s)) => {
+            let dx1 = i128::from(q.x_nm) - i128::from(p.x_nm);
+            let dy1 = i128::from(q.y_nm) - i128::from(p.y_nm);
+            let dx2 = i128::from(s.x_nm) - i128::from(r.x_nm);
+            let dy2 = i128::from(s.y_nm) - i128::from(r.y_nm);
+            let cross = dx1 * dy2 - dy1 * dx2;
+            if cross != 0 {
+                let num = (i128::from(r.x_nm) - i128::from(p.x_nm)) * dy2 - (i128::from(r.y_nm) - i128::from(p.y_nm)) * dx2;
+                let t = num as f64 / cross as f64;
+                return vec![(p.x_nm as f64 + t * dx1 as f64, p.y_nm as f64 + t * dy1 as f64)];
+            }
+            let mut pts = Vec::new();
+            for pt in [(p.x_nm as f64, p.y_nm as f64), (q.x_nm as f64, q.y_nm as f64)] {
+                if point_to_segment_distance(pt, r, s) <= CONTACT_MATCH_TOL_NM {
+                    pts.push(pt);
+                }
+            }
+            for pt in [(r.x_nm as f64, r.y_nm as f64), (s.x_nm as f64, s.y_nm as f64)] {
+                if point_to_segment_distance(pt, p, q) <= CONTACT_MATCH_TOL_NM {
+                    pts.push(pt);
+                }
+            }
+            if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                for &other in &pts[1..] {
+                    if (other.0 - first.0).hypot(other.1 - first.1) > CONTACT_MATCH_TOL_NM {
+                        pts.push(((first.0 + other.0) * 0.5, (first.1 + other.1) * 0.5));
+                        break;
+                    }
+                }
+                if (last.0 - first.0).hypot(last.1 - first.1) > CONTACT_MATCH_TOL_NM {
+                    pts.push(((first.0 + last.0) * 0.5, (first.1 + last.1) * 0.5));
+                }
+            }
+            pts
+        }
+        (ContourEdge::Line(p, q), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(p, q)) => line_arc_contacts(p, q, arc),
+        (ContourEdge::Arc(a), ContourEdge::Arc(b)) => {
+            let (Ok(ga), Ok(gb)) = (ArcGeometry::from_edge(a), ArcGeometry::from_edge(b)) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let ((ax, ay), (bx, by)) = (ga.center(), gb.center());
+            let (dx, dy) = (bx - ax, by - ay);
+            let d = dx.hypot(dy);
+            let (ra, rb) = (ga.radius(), gb.radius());
+            if d > 2.0 {
+                let along = (d * d + ra * ra - rb * rb) / (2.0 * d);
+                let h_sq = ra * ra - along * along;
+                if h_sq >= -2.0 * ra * 2.0 {
+                    let h = h_sq.max(0.0).sqrt();
+                    let (ux, uy) = (dx / d, dy / d);
+                    let (px, py) = (ax + along * ux, ay + along * uy);
+                    for sign in [-1.0, 1.0] {
+                        let at = (px - sign * h * uy, py + sign * h * ux);
+                        if ga.distance_to_point(at) <= 1.0 && gb.distance_to_point(at) <= 1.0 {
+                            out.push(at);
+                        }
+                    }
+                }
+            } else if (ra - rb).abs() <= 2.0 {
+                let ma = ga.midpoint();
+                let mb = gb.midpoint();
+                for pt in [(ma.x_nm as f64, ma.y_nm as f64), (mb.x_nm as f64, mb.y_nm as f64)] {
+                    if ga.distance_to_point(pt) <= 1.0 && gb.distance_to_point(pt) <= 1.0 {
+                        out.push(pt);
+                    }
+                }
+            }
+            for pt in [(a.start.x_nm as f64, a.start.y_nm as f64), (a.end.x_nm as f64, a.end.y_nm as f64)] {
+                if gb.distance_to_point(pt) <= 1.0 {
+                    out.push(pt);
+                }
+            }
+            for pt in [(b.start.x_nm as f64, b.start.y_nm as f64), (b.end.x_nm as f64, b.end.y_nm as f64)] {
+                if ga.distance_to_point(pt) <= 1.0 {
+                    out.push(pt);
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Whether `candidate` introduces a contact with `other_edge` at a location not already on `before`.
+fn introduces_new_contact(candidate: ContourEdge, other_edge: ContourEdge, before: &[ContourEdge], other_touched_before: bool) -> bool {
+    if !contour_edges_meet(candidate, other_edge) {
+        return false;
+    }
+    if !other_touched_before {
+        return true;
+    }
+    let contacts = contour_edge_contacts(candidate, other_edge);
+    contacts.is_empty() || contacts.iter().any(|&pt| !before.iter().any(|&edge| point_on_contour_edge(pt, edge)))
+}
+
 /// Validate a resized curved outline against self-intersections and all other outlines or cutouts
 /// on Board Outline layers, using exact arc-aware edge intersection and nesting checks.
 fn validate_rounded_outline(
@@ -512,11 +704,11 @@ fn validate_rounded_outline(
         let other_edges = contour_edges(other);
         let mut had_contact = false;
         for &other_edge in &other_edges {
-            if before_edges.iter().any(|&edge| contour_edges_meet(edge, other_edge)) {
-                had_contact = true;
-                continue;
-            }
-            if let Some(&(edge, _)) = changed.iter().find(|&&(_, candidate)| contour_edges_meet(candidate, other_edge)) {
+            let other_touched_before = before_edges.iter().any(|&edge| contour_edges_meet(edge, other_edge));
+            had_contact |= other_touched_before;
+            if let Some(&(edge, _)) =
+                changed.iter().find(|&&(_, candidate)| introduces_new_contact(candidate, other_edge, &before_edges, other_touched_before))
+            {
                 return Err(CommandError::InvalidParams(format!(
                     "Edge {edge} would touch or cross another board outline or cut-out; the outline was not changed."
                 )));
