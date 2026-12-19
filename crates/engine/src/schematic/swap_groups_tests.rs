@@ -345,7 +345,7 @@ fn draft_and_fork_preserve_groups_and_refuse_stale_terminal_ids() {
         // Supply a declaration for the test draft, which is original data.
         item.license = "MIT OR Apache-2.0".into();
         let bytes = item.encode().unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["format"], "pcbcraft-library-item/19");
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["format"], "pcbcraft-library-item/20");
         let mut reopened = Item::decode(&bytes).unwrap();
         assert_eq!(reopened.encode().unwrap(), bytes);
         assert_eq!(reopened.export_native().unwrap()["swap_groups"], quad_symbol()["swap_groups"]);
@@ -410,15 +410,16 @@ fn pin_remap_keeps_swap_groups_bound_to_original_pins() -> Result<(), String> {
 #[test]
 fn draft_swap_group_format_matches_its_content() {
     for (source, format, other) in [
-        (quad_symbol(), "pcbcraft-library-item/19", "pcbcraft-library-item/2"),
-        (ungrouped_quad_symbol(), "pcbcraft-library-item/2", "pcbcraft-library-item/19"),
+        (quad_symbol(), "pcbcraft-library-item/20", "pcbcraft-library-item/2"),
+        (quad_symbol(), "pcbcraft-library-item/20", "pcbcraft-library-item/19"),
+        (ungrouped_quad_symbol(), "pcbcraft-library-item/2", "pcbcraft-library-item/20"),
     ] {
         let definition = library::parse_symbol(&source.to_string()).unwrap();
         let mut item = Item::from_symbol(&definition).unwrap();
         item.license = "MIT OR Apache-2.0".into();
         let bytes = item.encode().unwrap();
         assert_eq!(Item::decode(&bytes).unwrap().encode().unwrap(), bytes);
-        let native_format = if format == "pcbcraft-library-item/19" { library::SWAP_GROUP_FORMAT } else { library::SYMBOL_FORMAT_V5 };
+        let native_format = if format == "pcbcraft-library-item/20" { library::SWAP_GROUP_FORMAT } else { library::SYMBOL_FORMAT_V5 };
         assert_eq!(item.export_native().unwrap()["format"], native_format);
         let mut envelope: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(envelope["format"], format);

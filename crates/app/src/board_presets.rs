@@ -281,6 +281,7 @@ impl PcbApp {
             pcbcraft_chrome::rule_form::length_field(ui, &mut tracks.corner_radius_text, enabled, "Track corner radius")
         });
         automation::publish(ui, &response, format!("routing_size:{}:corner_radius", view.0));
+        tracks.corner_radius_dirty = tracks.corner_radius_text != shown;
         if response.gained_focus() {
             tracks.corner_radius_editing = true;
         }

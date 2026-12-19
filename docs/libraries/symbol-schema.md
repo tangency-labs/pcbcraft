@@ -144,7 +144,7 @@ Formats 1–4 refuse the field. Adding an alternate adopts the
 the last alternate is removed. Editing a version-6 definition uses
 `pcbcraft-library-item/6`. Editing versions 7, 8, 9, and 10 uses draft formats
 7, 8, 12, and 14 respectively. Each retains alternate functions.
-Editing a definition with swap groups uses `pcbcraft-library-item/19`, which
+Editing a definition with swap groups uses `pcbcraft-library-item/20`, which
 also retains alternate functions. Native export and publication use version 12
 whenever groups are declared.
 
@@ -180,7 +180,7 @@ each unit row.
 Eligibility uses only the authored declarations. It does not rewire nets or
 confirm package mappings. Pinned copies and clipboards carry the declarations;
 editing or forking an existing grouped symbol preserves them using
-`pcbcraft-library-item/19`. There is no group editor or board swap action.
+`pcbcraft-library-item/20`. There is no group editor or board swap action.
 
 ## Explicit category defaults
 
