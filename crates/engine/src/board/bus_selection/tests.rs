@@ -122,12 +122,10 @@ fn bus_name_selects_its_eight_connections_in_order() {
         assert_eq!(connections.len(), 1, "{expected_name}");
         let from = &connections[0]["from"];
         let to = &connections[0]["to"];
-        let endpoints: BTreeSet<(&str, &str)> = [
-            (from["footprint"].as_str().unwrap(), from["pad"].as_str().unwrap()),
-            (to["footprint"].as_str().unwrap(), to["pad"].as_str().unwrap()),
-        ]
-        .into_iter()
-        .collect();
+        let endpoints: BTreeSet<(&str, &str)> =
+            [(from["footprint"].as_str().unwrap(), from["pad"].as_str().unwrap()), (to["footprint"].as_str().unwrap(), to["pad"].as_str().unwrap())]
+                .into_iter()
+                .collect();
         assert_eq!(endpoints, BTreeSet::from([(left_fp.as_str(), "2"), (right_fp.as_str(), "1")]));
         assert!(from["at"]["x_nm"].is_i64() && from["at"]["y_nm"].is_i64());
         assert!(to["at"]["x_nm"].is_i64() && to["at"]["y_nm"].is_i64());
@@ -145,26 +143,21 @@ fn bus_name_selects_its_eight_connections_in_order() {
     }
 
     // Feed the selected endpoints straight into `pcb.route_bundle` (dry run) to confirm shape compatibility.
-    let bundle = f
-        .s
-        .execute(
-            ROUTE_BUNDLE,
-            &json!({
-                "board": f.board,
-                "layer": f.layers[0],
-                "starts": starts,
-                "ends": ends,
-                "centerline": [
-                    {"x_nm": 10 * MM, "y_nm": 9_200_000},
-                    {"x_nm": 20 * MM, "y_nm": 9_200_000}
-                ],
-                "width_nm": 200_000,
-                "gap_nm": 200_000,
-                "dry_run": true,
-                "expected_revision": f.s.revision(),
-            }),
-        )
-        .unwrap();
+    let route_params = json!({
+        "board": f.board,
+        "layer": f.layers[0],
+        "starts": starts,
+        "ends": ends,
+        "centerline": [
+            {"x_nm": 10 * MM, "y_nm": 9_200_000},
+            {"x_nm": 20 * MM, "y_nm": 9_200_000}
+        ],
+        "width_nm": 200_000,
+        "gap_nm": 200_000,
+        "dry_run": true,
+        "expected_revision": f.s.revision(),
+    });
+    let bundle = f.s.execute(ROUTE_BUNDLE, &route_params).unwrap();
     assert_eq!(bundle["route_bundle"]["nets"].as_array().unwrap().len(), 8);
 }
 
@@ -200,11 +193,7 @@ fn a_net_outside_the_bus_is_not_selected() {
 #[test]
 fn descending_bus_keeps_written_order() {
     let mut f = bus_fixture();
-    apply(
-        &mut f.s,
-        net_labels::SET,
-        json!({"sheet":f.sheet.id(),"id":f.bus_label_id,"name":"D[7..0]","style":"bus","x_nm":0,"y_nm":-20 * G}),
-    );
+    apply(&mut f.s, net_labels::SET, json!({"sheet":f.sheet.id(),"id":f.bus_label_id,"name":"D[7..0]","style":"bus","x_nm":0,"y_nm":-20 * G}));
     let reply = f.s.execute(RESOLVE_BUS, &json!({"bus":{"name":"D[7..0]"}})).unwrap();
     let names: Vec<&str> = reply["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["D7", "D6", "D5", "D4", "D3", "D2", "D1", "D0"]);
@@ -247,11 +236,7 @@ fn member_without_board_counterpart_is_listed_with_status() {
     attach_label(&mut f.s, f.sheet, sym_a.terminals()[1], "D9", "local");
     attach_label(&mut f.s, f.sheet, sym_b.terminals()[0], "D9", "local");
     // Leave `D11` completely unlabelled on the schematic (`no_net`), and widen bus to `D[7..11]`.
-    apply(
-        &mut f.s,
-        net_labels::SET,
-        json!({"sheet":f.sheet.id(),"id":f.bus_label_id,"name":"D[7..11]","style":"bus","x_nm":0,"y_nm":-20 * G}),
-    );
+    apply(&mut f.s, net_labels::SET, json!({"sheet":f.sheet.id(),"id":f.bus_label_id,"name":"D[7..11]","style":"bus","x_nm":0,"y_nm":-20 * G}));
 
     let reply = f.s.execute(RESOLVE_BUS, &json!({"bus":{"name":"D[7..11]"}})).unwrap();
     let members = reply["members"].as_array().unwrap();

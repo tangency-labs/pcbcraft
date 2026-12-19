@@ -179,10 +179,8 @@ impl Project {
                 Ok((sheet_target, found.object_id(), found.name.clone()))
             }
             BusTarget::ByName { name, sheet: Some(sheet) } => {
-                let sheet_info = self
-                    .sheets()
-                    .find(|info| info.target.id() == *sheet)
-                    .ok_or_else(|| CommandError::NotFound("unknown schematic sheet".into()))?;
+                let sheet_info =
+                    self.sheets().find(|info| info.target.id() == *sheet).ok_or_else(|| CommandError::NotFound("unknown schematic sheet".into()))?;
                 let projected = self.for_sheet(sheet_info.target).ok_or_else(|| CommandError::NotFound("unknown schematic sheet".into()))?;
                 let found = projected
                     .net_labels()
