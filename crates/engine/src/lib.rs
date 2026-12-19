@@ -547,6 +547,10 @@ enum ParamKind {
     SolderMask,
     ParallelRuns,
     PlacementOrigin,
+    /// Distinct board layers for a DXF export; an empty list chooses none.
+    DxfLayers,
+    /// The drawing unit of a DXF export.
+    DxfUnits,
     /// A complete fabrication profile document.
     FabricationProfile,
     TestPointTarget,
@@ -1002,6 +1006,10 @@ impl ParamKind {
             Self::SolderMask => board::rules::solder_mask_schema(),
             Self::ParallelRuns => board::rules::parallel_runs_schema(),
             Self::PlacementOrigin => board::origin::schema(),
+            Self::DxfLayers => {
+                json!({"type":"array","maxItems":board::setup::MAX_LAYERS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
+            }
+            Self::DxfUnits => json!({"type":"string","enum":["mm","inch"]}),
             Self::FabricationProfile => board::drc::capability::profile_schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -1887,6 +1895,18 @@ impl ParamKind {
             Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
             Self::ParallelRuns => Err("must list at most 64 different limits, each with two classes (UUID or null), layers, gap_nm and length_nm"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
+            Self::DxfLayers => {
+                let layers = value.as_array().filter(|layers| layers.len() <= board::setup::MAX_LAYERS);
+                let canonical = |layer: &Value| layer.as_str().and_then(board::arc::parse_canonical_id);
+                let ids = layers.and_then(|layers| layers.iter().map(canonical).collect::<Option<std::collections::BTreeSet<_>>>());
+                if ids.zip(layers).is_some_and(|(ids, layers)| ids.len() == layers.len()) {
+                    Ok(())
+                } else {
+                    Err("must be a list of distinct layer UUIDs in lowercase")
+                }
+            }
+            Self::DxfUnits if serde_json::from_value::<board::dxf::Unit>(value.clone()).is_ok() => Ok(()),
+            Self::DxfUnits => Err("must be mm or inch"),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
             Self::PlacedPadProperties => Err("must contain valid pad properties or null"),
@@ -7048,6 +7068,39 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::dxf::EXPORT_DXF,
+        title: "Export DXF",
+        summary: "Write chosen board layers and the holes as DXF for mechanical CAD, one drawing layer per board layer. Copper, mask and silkscreen are outlines of the joined material; the Board Outline, courtyards and drawing layers are lines. Arcs and holes stay exact. Edits nothing; execute returns each file's name and text. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
+        params: &[
+            BOARD,
+            Param {
+                name: "layers",
+                required: false,
+                summary: "Board layers to write; every layer except paste and adhesive when omitted, only the holes when empty",
+                kind: ParamKind::DxfLayers,
+            },
+            Param {
+                name: "holes",
+                required: false,
+                summary: "Write plated and non-plated holes on layers of their own; true when omitted",
+                kind: ParamKind::Flag,
+            },
+            Param { name: "units", required: false, summary: "Drawing unit, mm when omitted", kind: ParamKind::DxfUnits },
+            Param {
+                name: "origin",
+                required: false,
+                summary: "The drawing's zero point; the board's placement origin when omitted or null",
+                kind: ParamKind::PlacementOrigin,
+            },
+            Param {
+                name: "separate_files",
+                required: false,
+                summary: "True writes one file per layer and one for the holes instead of a single drawing",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: board::specctra::EXPORT_SPECCTRA_DSN,
         title: "Export Specctra DSN",
         summary: "Generate a Specctra .dsn design of the board for an external autorouter: outline, copper layers, placed footprints with their pads, nets, default rules and net-class rules. Content the file leaves out, such as existing copper, zones and holes, is listed in findings. Edits nothing; execute returns the file's name and text.",
@@ -8928,6 +8981,7 @@ impl Session {
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+            | board::dxf::EXPORT_DXF
             | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
             | board::specctra::EXPORT_SPECCTRA_DSN
@@ -9422,6 +9476,10 @@ impl Session {
         if id == netlist::EXPORT_BOARD_NETLIST {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.board_netlist_report(params)?}));
+        }
+        if id == board::dxf::EXPORT_DXF {
+            self.validate_project_command(id, params)?;
+            return self.dxf_report(params);
         }
         if id == board::specctra::EXPORT_SPECCTRA_DSN {
             self.validate_project_command(id, params)?;
@@ -10272,6 +10330,7 @@ impl Session {
                     | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+                    | board::dxf::EXPORT_DXF
                     | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | board::fabrication::ipc2581::EXPORT_IPC2581
@@ -10396,6 +10455,7 @@ impl Session {
                 | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+                | board::dxf::EXPORT_DXF
                 | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::specctra::EXPORT_SPECCTRA_DSN
@@ -11074,6 +11134,9 @@ impl Session {
             }
             board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
                 self.assembly_drawing_report(params)?;
+            }
+            board::dxf::EXPORT_DXF => {
+                self.dxf_report(params)?;
             }
             board::fabrication::drawing::EXPORT_FABRICATION_DRAWING => {
                 self.fabrication_drawing_report(params)?;
