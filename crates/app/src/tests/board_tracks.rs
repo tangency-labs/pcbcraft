@@ -5983,9 +5983,31 @@ fn fanout_canvas_reviews_pads_and_footprint_before_one_undoable_edit() {
         view.inspection = vec![Source::Pad(PadTarget { board, pad: Pad::parse(&id, "1").unwrap().on_board(board.board) })];
         view.board.reference.selected = Some(id.clone());
         assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_none());
+    }
+    h.run();
+    right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+    assert_eq!(h.state().views.active.board.reference.selected.as_deref(), Some(id.as_str()));
+    assert_eq!(h.state().views.active.inspection.len(), 1);
+    assert!(h.query_by_label("Select all").is_some());
+    assert!(h.query_by_label("Fan out to planes").is_none());
+    h.key_press(Key::Escape);
+    h.run();
+    {
+        let view = &mut h.state_mut().views.active;
         view.inspection.clear();
+        view.board.reference.selected = Some(id.clone());
         view.board.selection.insert(id.clone());
         assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_none());
+    }
+    h.run();
+    right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+    assert_eq!(h.state().views.active.board.reference.selected.as_deref(), Some(id.as_str()));
+    assert!(h.query_by_label("Select all").is_some());
+    assert!(h.query_by_label("Fan out to planes").is_none());
+    h.key_press(Key::Escape);
+    h.run();
+    {
+        let view = &mut h.state_mut().views.active;
         view.board.reference.selected = None;
         view.board.selection.clear();
         view.inspection = vec![Source::Pad(PadTarget { board, pad: Pad::parse(&id, "1").unwrap().on_board(board.board) })];
