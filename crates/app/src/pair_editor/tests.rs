@@ -1048,22 +1048,36 @@ fn pair_review_recovers_after_retryable_chooser_capacity_failure() {
     let (mut h, positive_choice, negative_choice) = labeled_pair_review_fixture();
     let before = bytes(h.state()).unwrap();
     let revision = h.state().session.revision();
-    click_tab(&mut h, "Analyze");
-    click(&mut h, "Edit net classes, assignments and board defaults.");
-    click(&mut h, "Differential pairs…");
+    open(&mut h);
+    click(&mut h, "Review pair suggestions…");
+    // Simulate a capacity refusal on the initial chooser capture before building the review.
     inject_chooser_failure(
         &mut h,
         Some(jobs::ScheduleFailure::Capacity),
         "Snapshot worker capacity reached; retry after a running job completes",
     );
     assert!(matches!(&h.state().dialog, Dialog::Pairs(edit) if edit.index.is_none() && edit.retry_choices && edit.choice_error.is_none()));
-    click(&mut h, "Review pair suggestions…");
     click(&mut h, "Build review list");
     wait_for_review_and_index(&mut h);
     assert!(h.query_by_label("Positive chooser: Preparing chooser label…").is_none());
     assert!(h.query_by_label("Negative chooser: Preparing chooser label…").is_none());
     h.get_by_label(&format!("Positive chooser: {positive_choice}"));
     h.get_by_label(&format!("Negative chooser: {negative_choice}"));
+
+    // Even with a completed review already on screen, a retryable capacity failure recovers
+    // automatically on subsequent frames without rebuilding or reopening the editor.
+    inject_chooser_failure(
+        &mut h,
+        Some(jobs::ScheduleFailure::Capacity),
+        "Snapshot worker capacity reached; retry after a running job completes",
+    );
+    assert!(matches!(&h.state().dialog, Dialog::Pairs(edit) if edit.index.is_none() && edit.retry_choices && edit.choice_error.is_none()));
+    wait_for_review_and_index(&mut h);
+    assert!(h.query_by_label("Positive chooser: Preparing chooser label…").is_none());
+    assert!(h.query_by_label("Negative chooser: Preparing chooser label…").is_none());
+    h.get_by_label(&format!("Positive chooser: {positive_choice}"));
+    h.get_by_label(&format!("Negative chooser: {negative_choice}"));
+
     click(&mut h, "Back to pairs");
     wait_for_choices(&mut h);
     assert_eq!(bytes(h.state()).unwrap(), before);
