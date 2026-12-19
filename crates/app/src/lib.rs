@@ -62,6 +62,7 @@ mod circuit_flow;
 mod clipboard;
 mod command_search;
 mod component_table;
+mod decoupling_ties;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
@@ -464,6 +465,7 @@ enum Dialog {
     CopyLayout(Box<copy_layout::Edit>),
     /// Places around a circle for the selected footprints, before they are applied.
     ArrangeCircle(Box<arrange_circle::Edit>),
+    Decoupling(Box<decoupling_ties::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -1663,6 +1665,7 @@ impl PcbApp {
             Dialog::TestPoints(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
+            Dialog::Decoupling(edit) => self.views.owner(edit.view()),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
@@ -3945,6 +3948,7 @@ impl PcbApp {
             Dialog::TestPoints(edit) => self.test_points_dialog(ctx, edit),
             Dialog::CopyLayout(edit) => self.copy_layout_dialog(ctx, edit),
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
+            Dialog::Decoupling(edit) => self.decoupling_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::SchematicPdf(edit) => self.schematic_pdf_dialog(ctx, edit),

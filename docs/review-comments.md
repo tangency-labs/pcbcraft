@@ -72,6 +72,15 @@ and add two different files, so Git merges them. Two branches that reply to the 
 can still conflict in that comment's file. Deleting the last comment keeps the format, so a
 comment that another branch adds is still there after a merge.
 
+A project that needs a newer format, `pcbcraft-project/80`, has `"comments": true` in
+`project.json` from its first saved comment on, also after the last one is deleted. The field is
+omitted while the project does not own the `comments` folder; `false` is refused, and so is the
+field in `/79` and earlier formats.
+
+When one branch adds the first comment and another makes the project need the newer format, Git
+reports a conflict in `project.json`. Keep the newer format and add `"comments": true`. Without it
+the comment files stay in the folder, but PCBCraft does not read them.
+
 Builds that do not know the format refuse the project instead of dropping the comments. A
 project folder is reported as a newer project. A packed `.pc` export is refused with an
 unexpected project path, the first `comments/` entry, because those builds check paths before
