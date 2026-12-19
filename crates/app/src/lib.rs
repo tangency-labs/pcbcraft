@@ -72,6 +72,7 @@ mod editor_windows;
 mod editor_workspace;
 mod example_projects;
 mod external_clipboard;
+mod fabrication_check;
 mod field_actions;
 mod footprint_assignment;
 mod hierarchy;
@@ -383,6 +384,8 @@ enum Dialog {
     Bom(Box<assembly_export::Table>),
     /// Board size, counts and smallest features, captured when the window opened.
     Statistics(Box<board_statistics::Report>),
+    /// The board's results against fabrication profiles opened from files.
+    FabricationCheck(Box<fabrication_check::Edit>),
     /// Lists a junction's branches and previews detaching the chosen one, for its opening view and revision.
     DetachBranch(Box<junction_detach::Edit>),
     AddLibrary(Option<String>),
@@ -579,6 +582,10 @@ pub struct PcbApp {
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    /// Fabrication profiles the fabrication check window last had open, kept until the app closes.
+    fabrication_profiles: Vec<Arc<pcbcraft_engine::board::fabrication_profile::FabricationProfile>>,
+    /// The one profile check that may be running at a time.
+    fabrication_run: Option<fabrication_check::Run>,
     net_inspector: net_inspector::NetInspector,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
@@ -1624,6 +1631,7 @@ impl PcbApp {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
             Dialog::Statistics(report) => self.views.owner(report.view),
+            Dialog::FabricationCheck(edit) => self.views.owner(edit.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
@@ -3772,6 +3780,7 @@ impl PcbApp {
             Dialog::Variants(table) => self.variants_dialog(ctx, table),
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
             Dialog::Statistics(report) => self.statistics_dialog(ctx, report),
+            Dialog::FabricationCheck(edit) => self.fabrication_check_dialog(ctx, edit),
             Dialog::DetachBranch(edit) => self.detach_branch_dialog(ctx, *edit),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
