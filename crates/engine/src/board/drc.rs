@@ -2134,7 +2134,7 @@ mod parallel_tests;
 
 mod courtyard;
 mod holes;
-pub(in crate::board) use holes::drilled_holes;
+pub(in crate::board) use holes::{drilled_holes, same_net as same_drill_net, violates as violates_drill_spacing};
 mod mask;
 mod mask_bridge;
 mod parallel;
