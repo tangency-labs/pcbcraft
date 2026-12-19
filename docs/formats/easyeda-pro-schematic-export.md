@@ -100,7 +100,10 @@ ten `SCH_PAGE` documents, 65 `SYMBOL` documents, their `DEVICE`/`FOOTPRINT` docu
 `pcbcraft_engine::easyeda_export::export_schematic` is read-only and deterministic (identifiers
 are hashes of stable names; tickets increase through the file). `archive` packs the rows with a
 `project2.json` into an `.epro2`. CLI: `pcbcraft-cli export-easyeda-schematic PROJECT
-DESTINATION` (`.epro2` or `.epru`; an existing file is never overwritten).
+DESTINATION` (`.epro2` or `.epru`; an existing file is never overwritten). The file is staged
+beside the destination and published only when complete, except for a split project, whose
+output goes through the bound-output writer: a failed write there can leave a partial
+destination, and a retry then reports that it already exists.
 
 - One `SCH` document and one `SCH_PAGE` per sheet, in project order, at 0.01 inch units with
   the origin at the sheet's bottom-left corner.
@@ -120,10 +123,15 @@ DESTINATION` (`.epro2` or `.epru`; an existing file is never overwritten).
   separate wire endpoints, at least one a free point, that coincide in 0.01 unit coordinates
   without being joined. Native wires join only by sharing an endpoint, while the file carries
   geometry alone, so a merely coincident endpoint could not be told from a connection. Branches
-  that share an endpoint and wires that only cross still export.
+  that share an endpoint and wires that only cross still export. Endpoints are compared after
+  subtracting the page origin, as the writer rounds them. Two symbol pins that land at one
+  exported position without being on one native net are refused for the same reason; pins that
+  already share a native net stay exportable.
 - Reported and left out: visible pin names and numbers, inversion bubbles and clock marks of
   integrated pin appearances, sheet frame and title block, sheet drawings, junction dots, no-connect
-  markers, custom field layouts.
+  markers, custom field layouts, and pin electrical types EasyEDA cannot distinguish (tri-state,
+  open collector and open emitter are written as `BI`; passive, power and no-connect pins as
+  `Undefined`). Plain input, output and bidirectional pins are not reported.
 
 ## Not yet verified
 

@@ -236,3 +236,65 @@ fn explicitly_joined_wire_endpoints_export() {
     let session = two_free_wires(true);
     export_schematic(&session.project().unwrap(), "Demo").unwrap();
 }
+
+/// Two free endpoints 200 nm apart, which round to one exported position only after the page
+/// origin is subtracted, are refused although their absolute rounding differs.
+#[test]
+fn endpoints_that_coincide_after_the_page_origin_are_refused() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let id = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::sheets::page::SET_PAGE, json!({"sheet":id,"paper":"a4","orientation":"landscape","at":{"x_nm":0,"y_nm":0}}));
+    let oy = session.project().unwrap().page().unwrap().corners()[1].y_nm;
+    let y0 = (0..2540).find(|y| unit_steps(*y) != unit_steps(*y + 200) && unit_steps(*y - oy) == unit_steps(*y + 200 - oy)).unwrap();
+    let point = |x: i64, y: i64| json!({"x_nm":x * GRID_NM,"y_nm":y});
+    for (from, to) in [(point(10, y0), point(20, y0)), (point(20, y0 + 200), point(20, y0 + 20 * GRID_NM))] {
+        session.execute(crate::DRAW_WIRE, &json!({"sheet":id,"from":from,"to":to,"bends":[],"expected_revision":session.revision()})).unwrap();
+    }
+    let error = export_schematic(&session.project().unwrap(), "Demo").unwrap_err();
+    assert!(matches!(&error, ExportError::Refused(reasons) if reasons.iter().any(|r| r.contains("coincide"))), "{error}");
+}
+
+/// Place two resistors so that pin 2 of the first lies on pin 1 of the second.
+fn touching_resistors(wire_them: bool) -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let id = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::sheets::page::SET_PAGE, json!({"sheet":id,"paper":"a4","orientation":"landscape","at":{"x_nm":0,"y_nm":0}}));
+    apply(&mut session, crate::PLACE_SYMBOL, json!({"sheet":id,"definition":"resistor","x_nm":20*GRID_NM,"y_nm":20*GRID_NM}));
+    let shift = {
+        let view = session.project().unwrap();
+        let a = &view.symbols()[0];
+        let (p, q) = (a.pins()[0], a.pins()[1]);
+        (q.x_nm - p.x_nm, q.y_nm - p.y_nm)
+    };
+    apply(&mut session, crate::PLACE_SYMBOL, json!({"sheet":id,"definition":"resistor","x_nm":20*GRID_NM+shift.0,"y_nm":20*GRID_NM+shift.1}));
+    if wire_them {
+        let at = session.project().unwrap().symbols()[0].pins()[1];
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":id,"name":"JOIN","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
+    session
+}
+
+/// Ordinary pins at one exported position without a native connection would read back as joined.
+#[test]
+fn coincident_unconnected_pins_are_refused() {
+    let session = touching_resistors(false);
+    let error = export_schematic(&session.project().unwrap(), "Demo").unwrap_err();
+    assert!(matches!(&error, ExportError::Refused(reasons) if reasons.iter().any(|r| r.contains("pin 2") && r.contains("coincide"))), "{error}");
+}
+
+/// Coincident pins that one net label already joins stay exportable.
+#[test]
+fn coincident_pins_on_one_net_export() {
+    let session = touching_resistors(true);
+    export_schematic(&session.project().unwrap(), "Demo").unwrap();
+}
+
+/// Passive pins are written as `Undefined`, which the export reports.
+#[test]
+fn lossy_pin_types_are_reported() {
+    let note = |exported: &Exported| exported.report.notes().any(|(note, _)| note.contains("pin electrical types"));
+    let session = fixture();
+    assert!(note(&export_schematic(&session.project().unwrap(), "Demo").unwrap()), "passive pins write as Undefined");
+}

@@ -73,7 +73,11 @@ fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
     // The record is at least 22 bytes and may be followed by a comment of up to 65535 bytes.
     let last = bytes.len().checked_sub(22)?;
     let first = last.saturating_sub(usize::from(u16::MAX));
-    let eocd = (first..=last).rev().find(|&at| bytes[at..].starts_with(&EOCD))?;
+    // A candidate counts only when its declared comment ends inside the archive, so a fake record
+    // embedded in a genuine ZIP comment (whose own comment length overruns the file) is skipped.
+    let eocd = (first..=last)
+        .rev()
+        .find(|&at| bytes[at..].starts_with(&EOCD) && u16_at(at + 20).is_some_and(|comment| (at as u64) + 22 + comment <= bytes.len() as u64))?;
     let total = u16_at(eocd + 10)?;
     if total != u64::from(u16::MAX) {
         return Some(total);
@@ -187,10 +191,22 @@ mod tests {
     fn a_malformed_delete_doc_flag_is_an_error() {
         let head = r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"p"}|"#;
         let delete = r#"{"type":"DELETE_DOC","ticket":3,"id":"d"}||{"isDelete":true}|"#;
-        for bad in [r#"{"isDelete":"true"}"#, r#"{"isDelete":1}"#, "[1]"] {
+        for bad in [r#"{"isDelete":"true"}"#, r#"{"isDelete":1}"#, r#"{"isDelete":null}"#, "[1]"] {
             let clear = format!(r#"{{"type":"DELETE_DOC","ticket":4,"id":"d"}}||{bad}|"#);
             assert!(matches!(read_epru(&format!("{head}\n{delete}\n{clear}\n")), Err(Error::Syntax { line: 3, .. })), "{bad}");
         }
+    }
+
+    /// A present ticket must be an unsigned integer; a missing one is 0.
+    #[test]
+    fn a_non_integer_ticket_is_a_syntax_error() {
+        let head = r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"p"}|"#;
+        for bad in [r#""5""#, "-1", "1.5", "null"] {
+            let row = format!(r#"{{"type":"TRACK","ticket":{bad},"id":"t"}}||{{}}|"#);
+            assert!(matches!(read_epru(&format!("{head}\n{row}\n")), Err(Error::Syntax { line: 2, .. })), "{bad}");
+        }
+        let missing = r#"{"type":"TRACK","id":"t"}||{}|"#;
+        assert!(read_epru(&format!("{head}\n{missing}\n")).is_ok());
     }
 
     /// A tombstone written while the document is deleted still applies after a restore.
@@ -363,6 +379,23 @@ mod tests {
         // Claim 2000 entries in the end record; the library would report a damaged archive.
         bytes[eocd + 10..eocd + 12].copy_from_slice(&2000u16.to_le_bytes());
         assert!(matches!(read_epro2(&bytes), Err(Error::TooLarge(_))));
+    }
+
+    /// A fake end record inside the ZIP comment does not make a valid archive look oversized.
+    #[test]
+    fn epro2_ignores_a_fake_end_record_inside_the_archive_comment() {
+        let head = concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n").as_bytes();
+        let mut bytes = archive(&[("A.epru", head)]);
+        let eocd = bytes.len() - 22;
+        let mut fake = [0u8; 22];
+        fake[..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        fake[10..12].copy_from_slice(&2000u16.to_le_bytes());
+        // The fake record claims a comment that runs past the end of the file.
+        fake[20..22].copy_from_slice(&5u16.to_le_bytes());
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&22u16.to_le_bytes());
+        bytes.extend_from_slice(&fake);
+        assert_eq!(declared_entry_count(&bytes), Some(1));
+        assert!(read_epro2(&bytes).is_ok());
     }
 
     #[test]

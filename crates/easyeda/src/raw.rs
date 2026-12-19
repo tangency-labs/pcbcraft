@@ -111,8 +111,9 @@ fn split_line(line: &str, number: usize) -> Result<(Value, Option<Value>), Error
 ///
 /// Atom updates and tombstones are replayed for every document, including currently deleted
 /// ones; deletion is applied only when the documents are emitted. A `DELETE_DOC` record whose
-/// payload is not an object, or whose `isDelete` is present but not a boolean, is a syntax
-/// error rather than a restore.
+/// payload is not an object, or whose `isDelete` is present but not a boolean (including
+/// `null`), is a syntax error rather than a restore. A present `ticket` that is not an unsigned
+/// integer is a syntax error; a missing one reads as 0.
 pub(crate) fn parse(text: &str) -> Result<Project, Error> {
     let mut documents: Vec<PendingDocument> = Vec::new();
     // Per document: whether it is deleted, and the ticket of the newest deletion-status record.
@@ -138,7 +139,14 @@ pub(crate) fn parse(text: &str) -> Result<Project, Error> {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Syntax { line: number, message: "record header has no string type".into() })?;
-        let ticket = header.get("ticket").and_then(Value::as_u64).unwrap_or(0);
+        // A missing ticket is the oldest possible; a present one must be an unsigned integer so
+        // a malformed value can never silently make a tombstone look older than it is.
+        let ticket = match header.get("ticket") {
+            None => 0,
+            Some(value) => {
+                value.as_u64().ok_or_else(|| Error::Syntax { line: number, message: "record ticket must be an unsigned integer".into() })?
+            }
+        };
         if kind == "DOCHEAD" {
             let body = body.ok_or_else(|| Error::Syntax { line: number, message: "DOCHEAD has no document metadata".into() })?;
             if documents.len() >= MAX_DOCUMENTS {
@@ -160,7 +168,7 @@ pub(crate) fn parse(text: &str) -> Result<Project, Error> {
             let is_delete = match body.as_ref() {
                 None => false,
                 Some(Value::Object(map)) => match map.get("isDelete") {
-                    None | Some(Value::Null) => false,
+                    None => false,
                     Some(Value::Bool(flag)) => *flag,
                     Some(_) => {
                         return Err(Error::Syntax { line: number, message: "DELETE_DOC isDelete must be a boolean".into() });

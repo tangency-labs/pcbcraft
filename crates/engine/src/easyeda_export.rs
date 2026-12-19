@@ -20,7 +20,7 @@ mod tests;
 use crate::{
     Project, SheetTarget,
     library_graphics::{Fill, Geometry},
-    schematic::{ElectricalType, PinOrientation, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, place},
+    schematic::{ElectricalType, PinOrientation, Point, Shape, SymbolPlacement, Terminal, TextAlign, WireEndpoint, place},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -137,13 +137,16 @@ fn contact_refusals(sheet: &Project, name: &str) -> Vec<String> {
 /// Native wires join only by sharing an endpoint, but the exported `WIRE`/`LINE` records carry
 /// geometry alone, so a free endpoint that merely coincides with another endpoint (or rounds to
 /// its position) would read back as connected. Each such position is refused with its address;
-/// explicitly shared endpoints and wires that only cross stay exportable.
+/// explicitly shared endpoints and wires that only cross stay exportable. Positions are rounded
+/// after subtracting the page origin, exactly as the writer does.
 fn endpoint_refusals(sheet: &Project, name: &str) -> Vec<String> {
+    let Some([top_left, bottom_right]) = sheet.page().map(|page| page.corners()) else { return Vec::new() };
+    let origin = [top_left.x_nm, bottom_right.y_nm];
     let mut at: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
     for wire in sheet.wires() {
         for endpoint in wire.endpoints {
             let Some(point) = sheet.endpoint_position(endpoint) else { continue };
-            let ends = at.entry((unit_steps(point.x_nm), unit_steps(point.y_nm))).or_default();
+            let ends = at.entry((unit_steps(point.x_nm - origin[0]), unit_steps(point.y_nm - origin[1]))).or_default();
             if !ends.contains(&endpoint) {
                 ends.push(endpoint);
             }
@@ -155,6 +158,43 @@ fn endpoint_refusals(sheet: &Project, name: &str) -> Vec<String> {
             format!(
                 "sheet `{name}`: {} wire endpoints coincide at ({x}, {y}) in 0.01 EasyEDA units without being joined, which the export cannot tell apart from a connection",
                 ends.len()
+            )
+        })
+        .collect()
+}
+
+/// Refuse a sheet whose symbol pins would coincide at one exported position without being on one
+/// native net.
+///
+/// The writer places each pin at `round(position - origin) + round(offset)` in 0.01 EasyEDA units
+/// and the file carries geometry alone, so two ordinary pins at one exported position read back
+/// as joined even when nothing connects them here. Pins that are already on one native net stay
+/// exportable. Each offending position is refused with its address.
+fn coincident_pin_refusals(sheet: &Project, name: &str) -> Vec<String> {
+    let Some([top_left, bottom_right]) = sheet.page().map(|page| page.corners()) else { return Vec::new() };
+    let origin = [top_left.x_nm, bottom_right.y_nm];
+    let connectivity = sheet.connectivity();
+    // Each entry holds the pin's native net (or its own identity when unconnected).
+    let mut at: BTreeMap<(i64, i64), Vec<(Option<usize>, String)>> = BTreeMap::new();
+    for symbol in sheet.symbols() {
+        for pin in symbol.unit_definition().pins() {
+            let offset = posed(symbol, pin.offset);
+            let key = (
+                unit_steps(symbol.position.x_nm - origin[0]) + unit_steps(offset.x_nm),
+                unit_steps(symbol.position.y_nm - origin[1]) + unit_steps(offset.y_nm),
+            );
+            let net = Terminal::from_number(symbol.ordinal, symbol.unit_definition(), &pin.number)
+                .and_then(|terminal| connectivity.net_index_for(terminal));
+            at.entry(key).or_default().push((net, format!("pin {} of a `{}` symbol", pin.number, symbol.definition.name)));
+        }
+    }
+    at.into_iter()
+        .filter(|(_, pins)| pins.len() > 1 && pins.iter().any(|(net, _)| net.is_none() || *net != pins[0].0))
+        .map(|((x, y), pins)| {
+            let names: Vec<&str> = pins.iter().map(|(_, text)| text.as_str()).collect();
+            format!(
+                "sheet `{name}`: {} coincide at ({x}, {y}) in 0.01 EasyEDA units without being on one net, which the export cannot tell apart from a connection",
+                names.join(", ")
             )
         })
         .collect()
@@ -234,6 +274,7 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
         }
         refusals.extend(contact_refusals(sheet, name));
         refusals.extend(endpoint_refusals(sheet, name));
+        refusals.extend(coincident_pin_refusals(sheet, name));
         if !sheet.buses().is_empty() || !sheet.bus_entries().is_empty() {
             refusals.push(format!("sheet `{name}` has buses"));
         }
@@ -524,7 +565,8 @@ fn pin_rotation(orientation: PinOrientation, turns: u8, mirrored: bool) -> u16 {
 /// Write one library symbol and its device, drawn in the pose it was placed in.
 ///
 /// Pin names, numbers, inversion bubbles and clock marks of an integrated pin appearance are not
-/// drawn: each loss is counted in `report`.
+/// drawn, and pin electrical types EasyEDA cannot tell apart are written as `BI` or `Undefined`:
+/// each loss is counted in `report`.
 fn write_symbol(rows: &mut Rows, report: &mut Report, doc: &SymbolDoc<'_>) {
     let symbol = doc.placement;
     let title = &symbol.definition.name;
@@ -640,6 +682,12 @@ fn write_symbol(rows: &mut Rows, report: &mut Report, doc: &SymbolDoc<'_>) {
             if look.style != crate::schematic::PinStyle::Line {
                 report.note("pin inversion bubbles and clock marks");
             }
+        }
+        if !matches!(
+            pin.electrical_type,
+            ElectricalType::Input | ElectricalType::Output | ElectricalType::Bidirectional | ElectricalType::Unspecified
+        ) {
+            report.note("pin electrical types without an EasyEDA equivalent (tri-state, open collector and emitter are written as BI; passive, power and no-connect as Undefined)");
         }
         let at = posed(symbol, pin.offset);
         let (rotation, length) = pin

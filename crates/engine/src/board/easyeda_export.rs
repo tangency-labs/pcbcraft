@@ -173,7 +173,9 @@ impl BoardView<'_> {
         }
         left_out(&mut findings, "open_outline", profile.len() - closed.len(), "open Board Outline paths");
 
-        let nets = self.copper_nets()?;
+        // Names come from direct pad contacts and authored via assignments on routed copper alone,
+        // so a completed zone fill cannot change the bytes of the same board.
+        let nets = self.routed_copper_presentation()?.names;
         let mut rows = Rows::new();
         let pcb_uuid = short_id(&format!("pcb:{}:{}", project.name, self.name()));
         rows.document("PCB", &pcb_uuid);
@@ -380,10 +382,14 @@ fn doubled_area(points: &[Point]) -> i128 {
 }
 
 /// One footprint-local `PAD` record body for a definition pad, or the reason it has no exact
-/// EasyEDA form in this slice.
+/// EasyEDA form in this slice. Only the nominal drill is written, so a pad with finished-hole
+/// tolerance or press-fit data, or a castellated pad, is refused rather than exported without it.
 fn footprint_pad(pad: &super::definition::RectPad) -> Result<Value, String> {
     if pad.plated_slot.is_some() {
         return Err("plated slots are not supported".into());
+    }
+    if pad.finished_hole.is_some() || pad.castellated {
+        return Err("finished-hole tolerance, press-fit and castellated (half-cut) pads are not supported".into());
     }
     if pad.pad_stack.is_some() || pad.opposite_copper.is_some() || !pad.machining.is_empty() {
         return Err("per-layer pad stacks and machining are not supported".into());

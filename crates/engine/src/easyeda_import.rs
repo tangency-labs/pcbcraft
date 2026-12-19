@@ -204,10 +204,12 @@ pub fn import_archive(name: &str, bytes: &[u8]) -> Result<Imported, CommandError
     import_loaded(name, &source)
 }
 
-/// Trim a project name to a bounded single-line title.
+/// Trim a file-derived project name to a bounded single-line title. Control characters such as
+/// newlines become spaces so `project.new` accepts the name; an empty result becomes `Imported`.
 fn clip_name(name: &str) -> String {
-    let trimmed = name.trim();
-    let text: String = trimmed.chars().take(200).collect();
+    let flattened: String = name.chars().map(|character| if character.is_control() { ' ' } else { character }).collect();
+    let text: String = flattened.trim().chars().take(200).collect();
+    let text = text.trim_end().to_owned();
     if text.is_empty() { "Imported".into() } else { text }
 }
 
@@ -271,9 +273,24 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         }
     }
     let mut devices = BTreeMap::<String, DeviceDocument>::new();
+    // Device UUIDs shared by documents that name different footprints cannot be resolved; they are
+    // removed from the lookup and refused only when a component relies on them.
+    let mut ambiguous_devices = BTreeSet::<String>::new();
     for document in source.documents.iter().filter(|document| document.doc_type == "DEVICE") {
         if let Ok(device) = pcb::device_document(document) {
-            devices.insert(device.uuid.clone(), device);
+            if ambiguous_devices.contains(&device.uuid) {
+                continue;
+            }
+            match devices.get(&device.uuid) {
+                Some(existing) if existing.attributes.get("Footprint") != device.attributes.get("Footprint") => {
+                    devices.remove(&device.uuid);
+                    ambiguous_devices.insert(device.uuid.clone());
+                }
+                Some(_) => {}
+                None => {
+                    devices.insert(device.uuid.clone(), device);
+                }
+            }
         }
     }
 
@@ -405,7 +422,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     let mut board = (*project.board).clone();
     let mut record_ids = RecordIds::new(project.id());
     let mut next = project.allocation_high_water();
-    let mut drawing_items: Vec<Drawing> = Vec::new();
+    let mut drawing_items = DrawingBudget::default();
     let mut tracks: Vec<Track> = Vec::new();
     let mut vias: Vec<Via> = Vec::new();
     let mut track_nets: Vec<(Uuid, String)> = Vec::new();
@@ -430,6 +447,12 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     let mut referenced_footprints = BTreeSet::new();
     for component in &board_doc.components {
         let attrs = attrs_by_parent.get(&component.id).cloned().unwrap_or_default();
+        let explicit = attrs.get("Footprint").is_some_and(|attr| !attr.value.trim().is_empty());
+        if !explicit && let Some(device) = attrs.get("Device").filter(|attr| ambiguous_devices.contains(&attr.value)) {
+            refusals
+                .add(format!("component {}: device UUID {:?} is shared by DEVICE documents with different footprints", component.id, device.value));
+            continue;
+        }
         if let Some(fp) = resolve_component_footprint(&attrs, &devices) {
             referenced_footprints.insert(fp);
         }
@@ -883,12 +906,17 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         }
         if is_outline {
             match exact_drawings_for_path(&poly.path, false, layer_map.get(&11).copied(), poly.width, true, &mut record_ids, "outline") {
-                Ok(mut items) => drawing_items.append(&mut items),
+                Ok((items, _)) => drawing_items.append(items),
                 Err(why) => refusals.add(format!("board outline polyline {}: {why}", poly.id)),
             }
         } else if let Some(&layer) = layer_map.get(&poly.layer) {
             match exact_drawings_for_path(&poly.path, false, Some(layer), poly.width, false, &mut record_ids, "board drawing") {
-                Ok(mut items) => drawing_items.append(&mut items),
+                Ok((items, curved)) => {
+                    if curved {
+                        imported.report.note(&format!("board polyline {} curves converted to straight chords", poly.id));
+                    }
+                    drawing_items.append(items);
+                }
                 Err(why) => imported.report.note(&format!("board polyline {} left out: {why}", poly.id)),
             }
         } else {
@@ -899,7 +927,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     for (index, complex) in board_doc.outline.iter().enumerate() {
         for (sub_index, path) in complex.0.iter().enumerate() {
             match exact_drawings_for_path(path, true, layer_map.get(&11).copied(), 0.0, true, &mut record_ids, "outline") {
-                Ok(mut items) => drawing_items.append(&mut items),
+                Ok((items, _)) => drawing_items.append(items),
                 Err(why) => refusals.add(format!("board outline {index}/{sub_index}: {why}")),
             }
         }
@@ -1013,8 +1041,10 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     }
     pin_definitions(&mut project)?;
     // Board drawings.
-    if !drawing_items.is_empty() {
-        let mut drawings = Drawings { layers: Vec::new(), items: drawing_items };
+    if drawing_items.exceeded {
+        refusals.add("imported board drawings: board drawing resource limit exceeded".into());
+    } else if !drawing_items.items.is_empty() {
+        let mut drawings = Drawings { layers: Vec::new(), items: drawing_items.items };
         if let Err(why) = drawings.validate(&project) {
             refusals.add(format!("imported board drawings: {why}"));
         } else {
@@ -1152,6 +1182,7 @@ fn copper_stack_codes(board: &BoardDocument) -> Result<(Vec<u32>, usize), String
             || board.primitives.arcs.iter().any(|item| item.layer == code)
             || board.primitives.polys.iter().any(|item| item.layer == code)
             || board.primitives.fills.iter().any(|item| item.layer == code)
+            || board.primitives.texts.iter().any(|item| item.layer == code && !item.text.trim().is_empty())
             || board.pours.iter().any(|item| item.layer == code);
         if used_layer || used_primitive {
             active_inner.insert(code);
@@ -1397,16 +1428,22 @@ fn emit_layer4_drawings(
     rotation: u16,
     bottom: bool,
     layer_map: &BTreeMap<u32, Uuid>,
-    items: &mut Vec<Drawing>,
+    items: &mut DrawingBudget,
     ids: &mut RecordIds,
     report: &mut Report,
 ) -> Result<(), CommandError> {
     let physical_code = if bottom { 3u32 } else { 4u32 };
+    if items.exceeded {
+        return Ok(());
+    }
     let Some(&layer) = layer_map.get(&physical_code) else {
         report.add("footprint opposite-side silkscreen left out because no silkscreen layer is available", layer4.items.len());
         return Ok(());
     };
     for item in &layer4.items {
+        if items.exceeded {
+            break;
+        }
         match item {
             Layer4Item::Path { path, width, filled } => {
                 // A filled contour cannot hold circular edges, so it is flattened within the
@@ -2328,6 +2365,45 @@ fn component_identity(
     Some((designator, attrs.get("Footprint").map(|attr| attr.value.clone()).unwrap_or_default(), footprint, device_id))
 }
 
+/// Retained board drawings with a running tally against the native aggregate limits, so an
+/// oversized import stops retaining artwork instead of accumulating it before validation.
+#[derive(Default)]
+struct DrawingBudget {
+    items: Vec<Drawing>,
+    stroked_points: usize,
+    filled_points: usize,
+    /// Set once a drawing would have exceeded the native item or point limits.
+    exceeded: bool,
+}
+
+impl DrawingBudget {
+    /// Retain `drawing` unless it would exceed the native item or point limits; once exceeded,
+    /// nothing more is kept and the final validation reports the refusal.
+    fn push(&mut self, drawing: Drawing) {
+        if self.exceeded {
+            return;
+        }
+        let (stroked, filled) = if drawing.filled { (0, drawing.points.len()) } else { (drawing.points.len(), 0) };
+        if self.items.len() >= board::drawing::MAX_ITEMS
+            || self.stroked_points + stroked > board::drawing::MAX_TOTAL_POINTS
+            || self.filled_points + filled > board::drawing::MAX_TOTAL_FILLED_POINTS
+        {
+            self.exceeded = true;
+            return;
+        }
+        self.stroked_points += stroked;
+        self.filled_points += filled;
+        self.items.push(drawing);
+    }
+
+    /// Retain each drawing in order under the same limits as [`DrawingBudget::push`].
+    fn append(&mut self, drawings: Vec<Drawing>) {
+        for drawing in drawings {
+            self.push(drawing);
+        }
+    }
+}
+
 /// Source footprint UUID plus whether the definition is the bottom-placement variant built with
 /// swapped side rules. Keeping the side in the key means generated variants never alias a source UUID.
 type DefinitionKey = (String, bool);
@@ -2459,7 +2535,8 @@ fn make_straight_drawing(
     Ok(drawing)
 }
 
-/// Convert one source path into one or more exact board drawings.
+/// Convert one source path into one or more exact board drawings. The flag is true when a cubic
+/// segment was approximated by chords (an outline refuses that instead), so callers can report it.
 #[allow(clippy::too_many_arguments)]
 fn exact_drawings_for_path(
     path: &SinglePath,
@@ -2469,7 +2546,7 @@ fn exact_drawings_for_path(
     outline: bool,
     ids: &mut RecordIds,
     kind: &str,
-) -> Result<Vec<Drawing>, String> {
+) -> Result<(Vec<Drawing>, bool), String> {
     let Some(layer) = layer else { return Err("no native layer maps to this EasyEDA layer".into()) };
     let exact = geometry::exact(path, force_closed)?;
     if outline && exact.curved_approximated {
@@ -2478,6 +2555,7 @@ fn exact_drawings_for_path(
     if exact.points.len() > 256 {
         return Err("path exceeds the native 256-point drawing limit".into());
     }
+    let curved = exact.curved_approximated;
     let stroke_nm = geometry::length_nm(width)?;
     let stroke = if outline && stroke_nm <= 0 { None } else { Some(stroke_nm) };
     let mut drawing = Drawing {
@@ -2493,7 +2571,7 @@ fn exact_drawings_for_path(
     };
     drawing.id = ids.drawing(kind, &drawing).map_err(|error| error.to_string())?;
     drawing.validate()?;
-    Ok(vec![drawing])
+    Ok((vec![drawing], curved))
 }
 
 /// Convert one filled source subpath into a native filled silkscreen drawing.
@@ -2565,7 +2643,7 @@ fn convert_standalone_arc(
         return Ok(ArcConversion::Arc);
     }
     let Some(&layer) = layer_map.get(&arc.layer) else { return Err("arc layer is unsupported".into()) };
-    let mut drawings = exact_drawings_for_path(&path, false, Some(layer), arc.width, arc.layer == 11, ids, "board arc")?;
+    let (mut drawings, _) = exact_drawings_for_path(&path, false, Some(layer), arc.width, arc.layer == 11, ids, "board arc")?;
     let drawing = drawings.pop().ok_or("arc produced no drawing")?;
     Ok(ArcConversion::Drawing(drawing))
 }
@@ -2852,5 +2930,71 @@ mod tests {
         assert_eq!(session.snapshot().unwrap().name, "Minimal");
         session.execute("edit.undo", &serde_json::Value::Null).unwrap();
         assert_eq!(session.snapshot().unwrap().name, "Before");
+    }
+
+    #[test]
+    fn clip_name_flattens_control_characters() {
+        assert_eq!(clip_name("  Line one\nline\ttwo  "), "Line one line two");
+        assert_eq!(clip_name("\n\r"), "Imported");
+        assert_eq!(clip_name("Plain"), "Plain");
+        assert!(import_standalone("Bad\nName", MINIMAL_BOARD).is_ok());
+    }
+
+    #[test]
+    fn ambiguous_device_footprint_is_refused_unless_explicit() {
+        let device = |footprint: &str| {
+            format!(
+                "{}\n{}\n",
+                r#"{"type":"DOCHEAD","ticket":20}||{"docType":"DEVICE","uuid":"dev1"}|"#,
+                format!(r#"{{"type":"META","ticket":21,"id":"META"}}||{{"title":"D","attributes":{{"Footprint":"{footprint}"}}}}|"#)
+            )
+        };
+        let placed = PLACED_FOOTPRINT.replace(r#""key":"Footprint","value":"fp1234567890abcdef""#, r#""key":"Device","value":"dev1""#);
+        let single = format!("{placed}{}", device("fp1234567890abcdef"));
+        assert!(import_standalone("One", &single).is_ok());
+        let both = format!("{single}{}", device("fp-other"));
+        let error = import_standalone("Two", &both).unwrap_err().to_string();
+        assert!(error.contains("shared by DEVICE documents"), "{error}");
+        // An explicit Footprint attribute does not depend on the device lookup.
+        let explicit = format!("{PLACED_FOOTPRINT}{}{}", device("fp1234567890abcdef"), device("fp-other"));
+        assert!(import_standalone("Explicit", &explicit).is_ok());
+    }
+
+    #[test]
+    fn drawing_budget_stops_retaining_past_the_item_limit() {
+        let drawing = |index: usize| Drawing {
+            id: Uuid::from_u128(index as u128 + 1),
+            layer: Uuid::from_u128(1),
+            points: vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 1, y_nm: 1 }],
+            closed: false,
+            filled: false,
+            stroke_nm: Some(100_000),
+            arcs: Vec::new(),
+            text: None,
+            code: None,
+        };
+        let mut budget = DrawingBudget::default();
+        for index in 0..board::drawing::MAX_ITEMS + 10 {
+            budget.push(drawing(index));
+        }
+        assert!(budget.exceeded);
+        assert_eq!(budget.items.len(), board::drawing::MAX_ITEMS);
+    }
+
+    #[test]
+    fn unnamed_inner_copper_lettering_is_refused() {
+        let text = with_record(
+            r#"{"type":"STRING","ticket":13,"id":"inner-text"}||{"layerId":15,"x":0,"y":0,"text":"HI","fontFamily":"default","fontSize":40,"strokeWidth":4,"origin":"CENTER_MIDDLE","angle":0,"reverse":false,"expansion":0,"mirror":false,"locked":false}|"#,
+        );
+        let error = import_standalone("Inner", &text).unwrap_err().to_string();
+        assert!(error.contains("copper") || error.contains("inner"), "{error}");
+    }
+
+    #[test]
+    fn curved_non_outline_polyline_reports_chord_conversion() {
+        let text =
+            with_record(r#"{"type":"POLY","ticket":13,"id":"curvy"}||{"layerId":3,"netName":"","width":10,"path":[0,0,"C",10,0,20,10,30,10]}|"#);
+        let imported = import_standalone("Curvy", &text).unwrap();
+        assert!(format!("{:?}", imported.report).contains("straight chords"), "{:?}", imported.report);
     }
 }

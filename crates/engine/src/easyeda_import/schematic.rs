@@ -17,6 +17,7 @@ use crate::kicad_import::symbols::{arc, clip, native_id, valid_number};
 use crate::kicad_import::{MAX_WIRE_PIECES, wiring};
 use crate::library::sources::{Kind, LOAD};
 use crate::schematic::legacy_pin_offset;
+use crate::sheets::page::{Page, SET_PAGE};
 use crate::{CONNECT_PINS, CommandError, DRAW_WIRE, MIRROR_SYMBOL, PLACE_SYMBOL, Project, SET_SYMBOL_FIELDS, Session, SheetTarget};
 use pcbcraft_easyeda::Project as EasyedaProject;
 use pcbcraft_easyeda::pcb::{self as pcb_reader, DeviceDocument};
@@ -34,6 +35,11 @@ const SOURCE: &str = "easyeda-schematic-import";
 const LIBRARY_PREFIX: &str = "easyeda-";
 /// Where a page's top-left content corner is put on the shifted sheet.
 const MARGIN_NM: i64 = 50_800_000;
+/// Room kept around a page's content for symbol bodies and text that extend past the positions
+/// the page layout is measured from, so the paper is chosen with space to spare.
+const PAD_NM: i64 = 25_400_000;
+/// The longest symbol ID the loader takes.
+const MAX_SYMBOL_ID: usize = 64;
 /// The stroke used for drawings that name no width.
 const STROKE_NM: i64 = 152_400;
 /// The most placed components this slice imports, for the same reason as the KiCad import.
@@ -493,8 +499,7 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
             }
             let designator = designator_of(component, &devices);
             let power = names_net(component, Some(part)) && part.pins.len() == 1;
-            let id =
-                format!("{}-{}", native_id(&document.title), &digest_hex(&[&symbol_uuid, &component.part_id, if power { "p" } else { "s" }])[..8]);
+            let id = symbol_id(&document.title, &digest_hex(&[&symbol_uuid, &component.part_id, if power { "p" } else { "s" }])[..8]);
             match convert_part(document, part, &designator, power, id, &mut report) {
                 Ok(symbol) => {
                     converted.insert(key, symbol);
@@ -505,21 +510,23 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
     }
     refusals.check(super::SCHEMATIC_REFUSED, &report)?;
 
-    let ports = port_names(&pages, &converted, &by_part, &symbols);
     for page in &pages {
-        for wire in &page.wires {
-            if let Some(net) = wire.net.as_deref().map(str::trim)
-                && !net.is_empty()
-                && !net.starts_with('$')
-                && !ports.contains(net)
-            {
-                refusals.add(format!(
-                    "page {:?}: wire {} is named {:?}, but no power or net port carries that name; the name would be lost",
-                    page.title,
-                    wire.id,
-                    net.chars().take(64).collect::<String>()
-                ));
-            }
+        let ports = page_ports(page, &converted, &by_part, &symbols);
+        for (wire, net) in lost_wire_names(page, &ports) {
+            refusals.add(format!(
+                "page {:?}: wire {wire} is named {:?}, but no power or net port with that name is connected to it; the name would be lost",
+                page.title,
+                net.chars().take(64).collect::<String>()
+            ));
+        }
+    }
+    for page in &pages {
+        check_wire_pieces(page)?;
+    }
+    let layouts = pages.iter().map(page_layout).collect::<Result<Vec<_>, _>>()?;
+    for (page, layout) in pages.iter().zip(&layouts) {
+        if !layout.holds {
+            refusals.add(format!("page {:?}: its content is larger than the largest paper (A0) a sheet can take", page.title));
         }
     }
     refusals.check(super::SCHEMATIC_REFUSED, &report)?;
@@ -527,11 +534,18 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
     let mut builder = start(name, &converted)?;
     let mut references = BTreeSet::new();
     let mut targets = Vec::new();
-    for (index, page) in pages.iter().enumerate() {
-        builder.open_sheet(index, &clean_label(&page.title, &format!("Page {}", index + 1)))?;
+    for (index, title) in sheet_titles(&pages, &mut report).iter().enumerate() {
+        builder.open_sheet(index, title)?;
         targets.push(builder.sheet);
     }
-    let shifts = pages.iter().map(page_shift).collect::<Result<Vec<_>, _>>()?;
+    for (target, layout) in targets.iter().zip(&layouts) {
+        if let Some(page) = layout.page {
+            builder.sheet = *target;
+            let params = json!({"sheet": target.id(), "paper": page.paper().as_str(), "orientation": page.orientation().as_str(), "at": page.at()});
+            builder.apply(SET_PAGE, params, "setting the paper")?;
+        }
+    }
+    let shifts: Vec<(i64, i64)> = layouts.iter().map(|layout| layout.shift).collect();
     let owners = reference_owners(&pages, &converted, &by_part, &symbols, &devices);
     // Annotated components go first on every sheet, each given its designator at once, so an
     // automatic reference given to a later one can never hold a designator another still wants.
@@ -561,24 +575,142 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
     Ok(Imported { project, report })
 }
 
-/// The net names carried by the power and net ports on any page, as placed values.
-fn port_names(
-    pages: &[PageDocument],
+/// The power and net ports on a page as `(net name, pin position)`, positions before any shift.
+///
+/// A component whose rotation or position can't be held is left out; the placement step
+/// refuses it with its own reason.
+fn page_ports(
+    page: &PageDocument,
     converted: &BTreeMap<VariantKey, Converted>,
     by_part: &BTreeMap<String, Vec<String>>,
     symbols: &BTreeMap<String, SymbolDocument>,
-) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    for component in pages.iter().flat_map(|page| &page.components) {
+) -> BTreeSet<(String, Point)> {
+    let mut ports = BTreeSet::new();
+    for component in &page.components {
         let Some(uuid) = symbol_uuid(component, by_part) else { continue };
         let part = part_of(symbols, &uuid, component);
-        if converted.get(&variant_key(&uuid, component, part)).is_some_and(|symbol| symbol.power)
-            && let Some(name) = net_name(component, part)
-        {
-            names.insert(name.trim().to_owned());
+        let Some(symbol) = converted.get(&variant_key(&uuid, component, part)).filter(|symbol| symbol.power) else { continue };
+        let Some(name) = net_name(component, part) else { continue };
+        let rotation = component.rotation.rem_euclid(360.0);
+        if rotation.fract() != 0.0 {
+            continue;
+        }
+        for local in &symbol.units {
+            let (dx, dy) = pose(*local, rotation as i64, component.mirror);
+            if let Ok(at) = point_of(component.x + dx, component.y + dy, (0, 0)) {
+                ports.insert((name.trim().to_owned(), at));
+            }
         }
     }
-    names
+    ports
+}
+
+/// The root of `x` in a disjoint-set forest, halving the path as it goes.
+fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+/// The named wire groups whose name no port connected to them would carry, as `(wire id, net)`.
+///
+/// A name survives only through a power or net port on the same electrical net as the wire, so
+/// a matching port elsewhere on the page doesn't count. Pieces connect where they share an end
+/// or one's end lies on another; a wire group made of several unconnected runs needs a port on
+/// every run. Automatic names (starting with `$`) are never refused. A page with a diagonal
+/// wire or an unusable coordinate reports nothing here: those are refused with their own reason.
+fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>) -> Vec<(String, String)> {
+    let mut polylines: Vec<Vec<Point>> = Vec::new();
+    for wire in &page.wires {
+        for (a, b) in &wire.pieces {
+            match (point_of(a.0, a.1, (0, 0)), point_of(b.0, b.1, (0, 0))) {
+                (Ok(a), Ok(b)) => polylines.push(vec![a, b]),
+                _ => return Vec::new(),
+            }
+        }
+    }
+    let Ok(segments) = wiring::segments(&polylines) else { return Vec::new() };
+    let pieces = wiring::split(&segments, &BTreeSet::new());
+    let mut index: BTreeMap<Point, usize> = BTreeMap::new();
+    for point in pieces.iter().flat_map(|(a, b)| [*a, *b]) {
+        let next = index.len();
+        index.entry(point).or_insert(next);
+    }
+    let mut parent: Vec<usize> = (0..index.len()).collect();
+    for (a, b) in &pieces {
+        let (ra, rb) = (find_root(&mut parent, index[a]), find_root(&mut parent, index[b]));
+        parent[ra] = rb;
+    }
+    // A run overlapped by another is merged before splitting, so one of its own ends can lie
+    // inside a piece rather than at an end of one.
+    let node_of = |point: Point| {
+        index.get(&point).copied().or_else(|| {
+            let between = |v: i64, p: i64, q: i64| v >= p.min(q) && v <= p.max(q);
+            pieces
+                .iter()
+                .find(|(a, b)| {
+                    (a.x_nm == b.x_nm && a.x_nm == point.x_nm && between(point.y_nm, a.y_nm, b.y_nm))
+                        || (a.y_nm == b.y_nm && a.y_nm == point.y_nm && between(point.x_nm, a.x_nm, b.x_nm))
+                })
+                .map(|(a, _)| index[a])
+        })
+    };
+    let carried: BTreeSet<(&str, usize)> =
+        ports.iter().filter_map(|(name, at)| Some((name.as_str(), find_root(&mut parent, *index.get(at)?)))).collect();
+    let mut lost = Vec::new();
+    for wire in &page.wires {
+        let Some(net) = wire.net.as_deref().map(str::trim).filter(|net| !net.is_empty() && !net.starts_with('$')) else { continue };
+        let mut roots = BTreeSet::new();
+        for (a, b) in &wire.pieces {
+            let Some(node) = [(a.0, a.1), (b.0, b.1)].into_iter().filter_map(|(x, y)| point_of(x, y, (0, 0)).ok()).find_map(&node_of) else {
+                continue;
+            };
+            roots.insert(find_root(&mut parent, node));
+        }
+        if roots.iter().any(|root| !carried.contains(&(net, *root))) {
+            lost.push((wire.id.clone(), net.to_owned()));
+        }
+    }
+    lost
+}
+
+/// The sheet titles for the pages, in page order.
+///
+/// Each title is the cleaned page title, or `Page N` when it is empty. Sheet names must differ
+/// ignoring case, so a later page that repeats an earlier title gets a ` (2)`-style suffix that
+/// no other page's title and no earlier suffix already uses; every title that is unique already
+/// is kept as written. Each rename is reported.
+fn sheet_titles(pages: &[PageDocument], report: &mut Report) -> Vec<String> {
+    let wanted: Vec<String> = pages.iter().enumerate().map(|(index, page)| clean_label(&page.title, &format!("Page {}", index + 1))).collect();
+    let reserved: BTreeSet<String> = wanted.iter().map(|title| title.to_lowercase()).collect();
+    let mut taken = BTreeSet::new();
+    let mut titles = Vec::with_capacity(wanted.len());
+    for title in wanted {
+        let mut chosen = title.clone();
+        let mut copy = 2usize;
+        while taken.contains(&chosen.to_lowercase()) || (chosen != title && reserved.contains(&chosen.to_lowercase())) {
+            let suffix = format!(" ({copy})");
+            let stem: String = title.chars().take(200 - suffix.chars().count()).collect();
+            chosen = format!("{}{suffix}", stem.trim_end());
+            copy += 1;
+        }
+        if chosen != title {
+            report.note(&format!("page title {title:?} used again; the sheet is named {chosen:?}"));
+        }
+        taken.insert(chosen.to_lowercase());
+        titles.push(chosen);
+    }
+    titles
+}
+
+/// The native symbol ID for a converted part: the cleaned symbol title, cut so the whole ID
+/// stays within the loader's 64 characters, then a hyphen and the part's digest.
+fn symbol_id(title: &str, digest: &str) -> String {
+    let room = MAX_SYMBOL_ID - digest.len() - 1;
+    let stem: String = native_id(title).chars().take(room).collect();
+    format!("{}-{digest}", stem.trim_end_matches('-'))
 }
 
 /// The symbol document a component uses: the one its `Symbol` attribute names, else the one
@@ -645,7 +777,8 @@ fn designator_of(component: &PageComponent, devices: &BTreeMap<String, DeviceDoc
 /// A scratch session holding a new project and the converted symbols as one library source.
 fn start(name: &str, converted: &BTreeMap<VariantKey, Converted>) -> Result<Builder, CommandError> {
     let mut session = Session::default();
-    let title = clip(name, 64).unwrap_or_else(|| "Imported".to_owned());
+    // The same name policy as the board import, so one name is kept or refused alike by both.
+    let title = super::clip_name(name);
     session.apply("project.new", &json!({"name": title})).map_err(step("creating the project"))?;
     let mut documents: BTreeMap<String, String> =
         converted.values().map(|symbol| (format!("symbols/{}.json", symbol.id), symbol.text.clone())).collect();
@@ -712,39 +845,68 @@ struct Context<'a> {
     owners: &'a BTreeSet<(usize, usize)>,
 }
 
-/// How far a page moves so its top-left content lands at the margin inside the paper.
+/// Where a page's content and paper go.
+struct Layout {
+    /// How far the content moves, so its top-left lands `MARGIN_NM` from the origin.
+    shift: (i64, i64),
+    /// The paper fitted around the shifted content, or `None` for a page with no content, which
+    /// keeps the new sheet's paper.
+    page: Option<Page>,
+    /// Whether the paper holds the content and its padding.
+    holds: bool,
+}
+
+/// How far a page moves, and the paper that holds it.
+///
+/// Positions are absolute sheet coordinates, and a new sheet's paper is centered on the origin,
+/// so the content is moved to a fixed place and the paper is then fitted around it with
+/// [`Page::around`], the smallest size that holds the content with room to spare. `holds` is
+/// false when even the largest paper doesn't.
 ///
 /// # Errors
 /// Fails when a coordinate or the shift can't be held in nanometres.
-fn page_shift(page: &PageDocument) -> Result<(i64, i64), CommandError> {
-    let mut min = (f64::MAX, f64::MAX);
-    let mut include = |x: f64, y: f64| {
-        min = (min.0.min(x), min.1.min(y));
+fn page_layout(page: &PageDocument) -> Result<Layout, CommandError> {
+    let mut bounds: Option<((i64, i64), (i64, i64))> = None;
+    let mut include = |x: f64, y: f64| -> Result<(), CommandError> {
+        let (x, y) = (checked_nm(x).ok_or_else(out_of_range)?, checked_nm(y).ok_or_else(out_of_range)?);
+        bounds = Some(match bounds {
+            Some((min, max)) => ((min.0.min(x), min.1.min(y)), (max.0.max(x), max.1.max(y))),
+            None => ((x, y), (x, y)),
+        });
+        Ok(())
     };
     for component in &page.components {
-        include(component.x, component.y);
+        include(component.x, component.y)?;
     }
     for wire in &page.wires {
         for (a, b) in &wire.pieces {
-            include(a.0, a.1);
-            include(b.0, b.1);
+            include(a.0, a.1)?;
+            include(b.0, b.1)?;
         }
     }
     for text in &page.texts {
-        include(text.x, text.y);
+        include(text.x, text.y)?;
     }
-    if min.0 == f64::MAX {
-        return Ok((0, 0));
-    }
-    let shift = |units: f64| MARGIN_NM.checked_sub(checked_nm(units)?);
-    shift(min.0).zip(shift(min.1)).ok_or_else(out_of_range)
+    let Some((min, max)) = bounds else { return Ok(Layout { shift: (0, 0), page: None, holds: true }) };
+    let shift = (MARGIN_NM.checked_sub(min.0).ok_or_else(out_of_range)?, MARGIN_NM.checked_sub(min.1).ok_or_else(out_of_range)?);
+    let corner = |x: i64, y: i64, grow: i64| -> Result<crate::schematic::Point, CommandError> {
+        let at = |v: i64, by: i64| v.checked_add(by).and_then(|v| v.checked_add(grow)).ok_or_else(out_of_range);
+        Ok(crate::schematic::Point { x_nm: at(x, shift.0)?, y_nm: at(y, shift.1)? })
+    };
+    let covered = [corner(min.0, min.1, -PAD_NM)?, corner(max.0, max.1, PAD_NM)?];
+    let fitted = Page::around(Some(covered));
+    let [low, high] = fitted.corners();
+    let holds = low.x_nm <= covered[0].x_nm && low.y_nm <= covered[0].y_nm && covered[1].x_nm <= high.x_nm && covered[1].y_nm <= high.y_nm;
+    Ok(Layout { shift, page: Some(fitted), holds })
 }
 
-/// The net a power or net-port component names: its `Global Net Name`, else its `Name`.
+/// The net a power or net-port component names: its own `Global Net Name`, else its symbol's,
+/// and only when both are empty its `Name`. Whether the component acts as a port at all is
+/// [`names_net`]'s decision, so a `Name` alone never makes an ordinary part a port.
 fn net_name(component: &PageComponent, part: Option<&SymbolPart>) -> Option<String> {
-    let own = ["Global Net Name", "Name"].iter().filter_map(|key| component.attrs.get(*key));
+    let own = component.attrs.get("Global Net Name");
     let symbol = part.and_then(|part| part.attrs.get("Global Net Name"));
-    own.chain(symbol).find(|name| !name.trim().is_empty()).cloned()
+    [own, symbol, component.attrs.get("Name")].into_iter().flatten().find(|name| !name.trim().is_empty()).cloned()
 }
 
 /// Whether a component names a net, itself or through its symbol, and so acts as a power or
@@ -908,6 +1070,21 @@ fn set_reference(
     Ok(())
 }
 
+/// Refuse a page with more wire pieces than an import plans, before any layout work.
+///
+/// # Errors
+/// Fails with a cap error naming the page when it has more than `MAX_WIRE_PIECES` pieces.
+fn check_wire_pieces(page: &PageDocument) -> Result<(), CommandError> {
+    let pieces: usize = page.wires.iter().map(|wire| wire.pieces.len()).sum();
+    if pieces > MAX_WIRE_PIECES {
+        return Err(CommandError::CapExceeded(format!(
+            "Page {:?} of this EasyEDA schematic has {pieces} wire pieces; an import takes at most {MAX_WIRE_PIECES} for now.",
+            page.title
+        )));
+    }
+    Ok(())
+}
+
 /// Draw the page's wires and connect pins that touch.
 fn wire_page(
     builder: &mut Builder,
@@ -917,13 +1094,7 @@ fn wire_page(
     refusals: &mut Refusals,
     report: &mut Report,
 ) -> Result<(), CommandError> {
-    let pieces: usize = page.wires.iter().map(|wire| wire.pieces.len()).sum();
-    if pieces > MAX_WIRE_PIECES {
-        return Err(CommandError::CapExceeded(format!(
-            "Page {:?} of this EasyEDA schematic has {pieces} wire pieces; an import takes at most {MAX_WIRE_PIECES} for now.",
-            page.title
-        )));
-    }
+    check_wire_pieces(page)?;
     let mut polylines: Vec<Vec<Point>> = Vec::new();
     for wire in &page.wires {
         for (a, b) in &wire.pieces {
@@ -954,17 +1125,19 @@ fn wire_page(
     }
     // A pin joins a wire only at a wire end; a pin under a wire's interior stays apart.
     let ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
-    // A native power terminal joins every route through its point, which would connect a wire
-    // the source keeps apart, so a power pin under a wire's interior is refused.
+    // A native wire attaches every pin on its route, and a native power terminal joins every
+    // route through its point; a pin under a wire's interior stays apart in the source, so it
+    // is refused rather than joined to that wire.
     for (at, here) in &pins_at {
         let inside = |(a, b): &(Point, Point)| {
             let between = |v: i64, p: i64, q: i64| v > p.min(q) && v < p.max(q);
             (a.x_nm == b.x_nm && a.x_nm == at.x_nm && between(at.y_nm, a.y_nm, b.y_nm))
                 || (a.y_nm == b.y_nm && a.y_nm == at.y_nm && between(at.x_nm, a.x_nm, b.x_nm))
         };
-        if !ends.contains(at) && here.iter().any(|(_, _, power)| *power) && segments.iter().any(inside) {
+        if !ends.contains(at) && segments.iter().any(inside) {
+            let what = if here.iter().any(|(_, _, power)| *power) { "a power or net port" } else { "a pin" };
             refusals.add(format!(
-                "page {:?}: a power or net port at ({:.2}, {:.2}) mm sits on the middle of a wire, which would join it to that wire",
+                "page {:?}: {what} at ({:.2}, {:.2}) mm sits on the middle of a wire, which would join it to that wire",
                 page.title,
                 at.x_nm as f64 / 1e6,
                 at.y_nm as f64 / 1e6
@@ -1320,20 +1493,105 @@ mod tests {
     }
 
     #[test]
-    fn a_wire_name_no_port_carries_is_refused_and_a_port_name_is_kept() {
-        let named = |net: &str| {
+    fn a_wire_name_only_a_port_on_its_own_net_carries_is_kept() {
+        // `w2` runs from the ground port to R1's first pin; `w1` joins R1.2 to R2.1 and touches no port.
+        let named = |wire: &str, line: u32, net: &str| {
             page("").replace(
-                r#"{"type":"LINE","ticket":42"#,
+                &format!(r#"{{"type":"LINE","ticket":{line}"#),
                 &format!(
-                    r#"{{"type":"ATTR","ticket":99,"id":"w1n"}}||{{"parentId":"w1","key":"NET","value":"{net}"}}|{}{{"type":"LINE","ticket":42"#,
+                    r#"{{"type":"ATTR","ticket":99,"id":"{wire}n"}}||{{"parentId":"{wire}","key":"NET","value":"{net}"}}|{}{{"type":"LINE","ticket":{line}"#,
                     "\n"
                 ),
             )
         };
-        let error = import_standalone("Demo", &named("SIG")).unwrap_err().to_string();
+        let error = import_standalone("Demo", &named("w1", 42, "SIG")).unwrap_err().to_string();
         assert!(error.contains("wire w1") && error.contains("SIG"), "{error}");
-        import_standalone("Demo", &named("GND")).unwrap();
-        import_standalone("Demo", &named("$1N5")).unwrap();
+        let error = import_standalone("Demo", &named("w1", 42, "GND")).unwrap_err().to_string();
+        assert!(
+            error.contains("wire w1") && error.contains("GND") && error.contains("connected"),
+            "a GND port on another net must not count: {error}"
+        );
+        import_standalone("Demo", &named("w2", 44, "GND")).unwrap();
+        import_standalone("Demo", &named("w1", 42, "$1N5")).unwrap();
+    }
+
+    #[test]
+    fn a_global_net_name_wins_over_a_name_on_the_component() {
+        let text = page("").replace(
+            r#"{"type":"ATTR","ticket":38,"id":"g1s"}"#,
+            concat!(
+                r#"{"type":"ATTR","ticket":37,"id":"g1n"}||{"parentId":"g1","key":"Name","value":"OTHER"}|"#,
+                "\n",
+                r#"{"type":"ATTR","ticket":38,"id":"g1s"}"#
+            ),
+        );
+        let imported = import_standalone("Demo", &text).unwrap();
+        let named: Vec<String> = imported.project.netlist().unwrap().netlist.nets.iter().flat_map(|net| net.names.clone()).collect();
+        assert_eq!(named, vec!["GND".to_owned()]);
+    }
+
+    #[test]
+    fn a_long_symbol_title_keeps_an_id_the_loader_takes() {
+        let id = super::symbol_id(&format!("{} {}", "a".repeat(54), "b".repeat(30)), "0123abcd");
+        assert!(id.len() <= 64 && !id.contains("--"), "{id}");
+        assert_eq!(id, format!("{}-0123abcd", "a".repeat(54)));
+        let long = format!("{} {}", "a".repeat(54), "b".repeat(30));
+        let text = page("").replace(r#"{"title":"Res"}"#, &format!(r#"{{"title":"{long}"}}"#));
+        import_standalone("Demo", &text).unwrap();
+    }
+
+    #[test]
+    fn page_titles_that_differ_only_in_case_get_distinct_sheet_names() {
+        let second = page("").replace("page-1", "page-2").replace(r#"{"title":"Main"}"#, r#"{"title":"main"}"#);
+        let both = page("")
+            + &second.split_once(r#"{"type":"DOCHEAD","ticket":30}"#).map(|(_, rest)| format!(r#"{{"type":"DOCHEAD","ticket":30}}{rest}"#)).unwrap();
+        let imported = import_standalone("Demo", &both).unwrap();
+        let names: Vec<String> = imported.project.sheets().map(|sheet| sheet.name.to_owned()).collect();
+        assert_eq!(names, vec!["Main".to_owned(), "main (2)".to_owned()]);
+        let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
+        assert!(notes.iter().any(|note| note.contains("main (2)")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_tall_page_gets_paper_that_holds_it() {
+        // A wire far below the default A4 landscape paper, whose bottom edge is at +105 mm.
+        let text = page(concat!(
+            r#"{"type":"WIRE","ticket":50,"id":"w9"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":51,"id":"l9"}||{"lineGroup":"w9","startX":300,"startY":0,"endX":300,"endY":900}|"#,
+            "\n",
+        ));
+        let imported = import_standalone("Demo", &text).unwrap();
+        let target = imported.project.sheets().next().unwrap().target;
+        let sheet = imported.project.for_sheet(target).unwrap();
+        let [low, high] = sheet.page().unwrap().corners();
+        // The wire is 228.6 mm tall and sits 50.8 mm from the top of the content shift.
+        assert!(low.y_nm <= 50_800_000 && high.y_nm >= 50_800_000 + 228_600_000, "{low:?} {high:?}");
+        assert!(low.x_nm <= 50_800_000 && high.x_nm >= 50_800_000 + 76_200_000, "{low:?} {high:?}");
+    }
+
+    #[test]
+    fn a_project_name_is_kept_as_the_board_import_keeps_it() {
+        let name = "n".repeat(65);
+        let imported = import_standalone(&name, &page("")).unwrap();
+        assert_eq!(imported.project.name, name);
+    }
+
+    #[test]
+    fn a_pin_on_the_middle_of_a_wire_is_refused() {
+        // R3's pins fall at 280 and 320 on a wire running 250 to 350, so both lie inside it.
+        let text = page(concat!(
+            r#"{"type":"COMPONENT","ticket":70,"id":"c3"}||{"partId":"R.1","x":300,"y":300,"rotation":0,"isMirror":false}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":71,"id":"c3s"}||{"parentId":"c3","key":"Symbol","value":"sym-res"}|"#,
+            "\n",
+            r#"{"type":"WIRE","ticket":72,"id":"w7"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":73,"id":"l7"}||{"lineGroup":"w7","startX":250,"startY":300,"endX":350,"endY":300}|"#,
+            "\n",
+        ));
+        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        assert!(error.contains("a pin at") && error.contains("middle of a wire"), "{error}");
     }
 
     #[test]

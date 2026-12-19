@@ -58,7 +58,10 @@ a footprint placed on the bottom side, a footprint with non-plated holes or mech
 routed circular arcs, any board-local pad override, a track on a layer that is not
 copper, and a pad it cannot express exactly: plated slots, polygon or compound lands,
 per-layer pad stacks, machining, or copper other than a top surface land or a round plated
-through-hole. Any board-local pad override on a placement is refused, whatever it changes
+through-hole. A round plated pad with finished-hole tolerance or press-fit data, or a castellated
+pad, is refused too, because only the nominal drill is written. Net names on tracks and vias come from
+direct pad contacts and authored via assignments on routed copper, so a completed zone fill does not
+change the file. Any board-local pad override on a placement is refused, whatever it changes
 (size, drill, shape, corner radius, rotation or pad stack), because the footprint document
 holds the library definition; unchanged placements stay exportable. It also refuses a footprint with pad-owned copper artwork or net ties. The error names up to
 20 reasons.

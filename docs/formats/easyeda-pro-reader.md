@@ -41,8 +41,8 @@ not committed.
 
 ## Supported conversion
 
-The PCB document is imported as a standalone board (there is no schematic-page
-conversion in this slice). Coordinates and `LAYER_PHYS` thicknesses are mil in
+The PCB document is imported as a standalone board; schematic documents are
+converted as described under [Schematic import](#schematic-import). Coordinates and `LAYER_PHYS` thicknesses are mil in
 EasyEDA's Y-up frame and become native nanometres in the Y-down board frame; angles
 retain their counter-clockwise positive convention.
 
@@ -93,7 +93,11 @@ hands over only the finished project.
 - **Frame and units**: schematic coordinates are 0.01 inch (254,000 nm), Y down like the
   native canvas, angles counter-clockwise on screen. A pin's `x`/`y` is its connection
   point and its rotation points toward the body (0 right, 90 up, 180 left, 270 down).
-  Each page is shifted as a whole so its top-left content lies 50.8 mm inside the paper.
+  Each page is shifted as a whole and given the smallest paper (A4 to A0, landscape
+  preferred) that holds its content with room to spare, so tall pages are not left
+  below the default paper; a page larger than A0 is refused. Sheets take their page's
+  title; titles that repeat ignoring case get a ` (2)`-style suffix and each rename is
+  reported. The project name follows the same rule as the board import.
 - **Symbols**: every `SYMBOL` part a component uses becomes one native symbol in a
   disposable library source: pins (name, number, `Pin Type`), rectangles, circles,
   polylines, arcs through three points and single-line text. Closed convex outlines keep
@@ -105,16 +109,19 @@ hands over only the finished project.
   refused because the order of the two is not known.
 - **Power and net ports**: a one-pin component that carries a `Global Net Name`, on itself or
   on its symbol, becomes a power symbol whose value is the net name, so equal names join
-  across sheets. A `Name` attribute only supplies the name when `Global Net Name` is empty;
+  across sheets. The component's own `Global Net Name` wins over its symbol's, and a `Name`
+  attribute only supplies the name when both are empty;
   a one-pin component with `Name` alone is indistinguishable from an ordinary part and is
-  placed as one. A power or net port whose pin lies on the middle of a wire is refused,
-  because the native graph would join the port to that wire; a port at a wire end is kept.
+  placed as one. A power or net port or an ordinary pin that lies on the middle of a wire
+  is refused, because the native wire would join it to that wire; a pin at a wire end is kept.
 - **Named wires**: a wire group's `NET` name is kept only through a power or net port that
-  carries the same name; a name no port carries (other than automatic names starting with
-  `$`) would be lost, so the import is refused naming the wire.
+  carries the same name and is connected to the wire's own net; a name no such port carries
+  (other than automatic names starting with `$`) would be lost, so the import is refused
+  naming the wire. A port of that name on a different net does not count.
 - **Wires**: horizontal and vertical wires, split where another wire ends on them and
-  joined at pins that meet a wire end. A pin under the middle of a wire does not connect,
-  as in EasyEDA. Pins of two parts at one point connect without a wire.
+  joined at pins that meet a wire end. A pin under the middle of a wire does not connect
+  in EasyEDA and the native wire would connect it, so that case is refused. Pins of two
+  parts at one point connect without a wire.
 
 Left out and reported: sheet frames and title blocks (symbols with no pins), page text,
 graphics, images and other page records, symbol primitives with no counterpart, and text

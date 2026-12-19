@@ -144,6 +144,9 @@ fn filled(map: &Map<String, Value>) -> bool {
 }
 
 /// Decode a `SYMBOL` document into its parts, pins and drawing primitives.
+///
+/// A `Pin Number` attribute that is present but not a string is an [`Error::InvalidRecord`]; an
+/// absent one leaves the pin number empty for the caller to generate.
 pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
     let title = meta(document).and_then(|map| map.get("title")).and_then(Value::as_str).unwrap_or_default().to_owned();
     let mut parts: Vec<SymbolPart> = Vec::new();
@@ -165,6 +168,11 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
             let parent = map.get("parentId").and_then(Value::as_str).unwrap_or_default();
             if !parent.is_empty() {
                 let key = map.get("key").and_then(Value::as_str).unwrap_or_default();
+                // A present non-string pin number would otherwise read as empty and be replaced
+                // by a generated one, so it is refused.
+                if key == "Pin Number" && map.get("value").is_some_and(|value| !value.is_string()) {
+                    return Err(Error::InvalidRecord(format!("ATTR {} Pin Number must be a string", row.id)));
+                }
                 let value = map.get("value").and_then(Value::as_str).unwrap_or_default();
                 pin_attrs.entry(parent).or_default().insert(key, value);
             }
@@ -249,14 +257,23 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
 }
 
 /// Decode a `SCH_PAGE` document: placed components, wires and free text.
+///
+/// A live wire whose `NET` attribute is present but not a string is an
+/// [`Error::InvalidRecord`]; an absent `NET` leaves the wire unnamed.
 pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
     let title = meta(document).and_then(|map| map.get("title")).and_then(Value::as_str).unwrap_or_default().to_owned();
     let mut attrs: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
+    // Parents whose `NET` attribute is present but not a string; refused only if the parent is a
+    // live wire, since other records never read `NET`.
+    let mut bad_net: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for row in document.rows.iter().filter(|row| row.kind == "ATTR") {
         let map = object(&row.body)?;
         let parent = map.get("parentId").and_then(Value::as_str).unwrap_or_default();
         let key = map.get("key").and_then(Value::as_str).unwrap_or_default();
         if !parent.is_empty() && !key.is_empty() {
+            if key == "NET" && map.get("value").is_some_and(|value| !value.is_string()) {
+                bad_net.insert(parent);
+            }
             let value = map.get("value").and_then(Value::as_str).unwrap_or_default();
             attrs.entry(parent).or_default().insert(key.to_owned(), value.to_owned());
         }
@@ -299,6 +316,9 @@ pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
                 mirror: optional_bool(map, "isMirror")?,
                 attrs: attrs.get(row.id.as_str()).cloned().unwrap_or_default(),
             }),
+            "WIRE" if bad_net.contains(row.id.as_str()) => {
+                return Err(Error::InvalidRecord(format!("WIRE {} NET attribute must be a string", row.id)));
+            }
             "WIRE" => page.wires.push(PageWire {
                 id: row.id.clone(),
                 pieces: pieces.remove(row.id.as_str()).unwrap_or_default(),
@@ -388,6 +408,33 @@ mod tests {
         );
         let project = read_epru(page).unwrap();
         assert!(matches!(page_document(&project.documents[0]), Err(Error::InvalidRecord(_))));
+    }
+
+    #[test]
+    fn non_string_pin_numbers_and_wire_nets_are_refused() {
+        let symbol = |value: &str| {
+            format!(
+                "{}\n{}\n{}\n",
+                r#"{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"sym"}|"#,
+                r#"{"type":"PIN","ticket":2,"id":"p1"}||{"partId":"R.1","x":0,"y":0}|"#,
+                format!(r#"{{"type":"ATTR","ticket":3,"id":"a1"}}||{{"partId":"R.1","parentId":"p1","key":"Pin Number","value":{value}}}|"#),
+            )
+        };
+        let number = read_epru(&symbol("42")).unwrap();
+        assert!(matches!(symbol_document(&number.documents[0]), Err(Error::InvalidRecord(_))));
+        let text = read_epru(&symbol(r#""42""#)).unwrap();
+        assert_eq!(symbol_document(&text.documents[0]).unwrap().parts[0].pins[0].number, "42");
+
+        let page = |attr: &str| {
+            format!(
+                "{}\n{}\n{}\n",
+                r#"{"type":"DOCHEAD","ticket":1}||{"docType":"SCH_PAGE","uuid":"page"}|"#, r#"{"type":"WIRE","ticket":2,"id":"w1"}||{}|"#, attr,
+            )
+        };
+        let bad = read_epru(&page(r#"{"type":"ATTR","ticket":3,"id":"n"}||{"parentId":"w1","key":"NET","value":42}|"#)).unwrap();
+        assert!(matches!(page_document(&bad.documents[0]), Err(Error::InvalidRecord(_))));
+        let absent = read_epru(&page("")).unwrap();
+        assert_eq!(page_document(&absent.documents[0]).unwrap().wires[0].net, None);
     }
 
     #[test]

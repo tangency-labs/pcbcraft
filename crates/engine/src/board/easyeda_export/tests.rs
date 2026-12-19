@@ -117,3 +117,25 @@ fn routed_arcs_are_refused() {
     });
     assert!(error.contains("circular tracks"), "{error}");
 }
+
+/// Only the nominal drill is written, so a plated round pad with press-fit data is refused.
+#[test]
+fn a_finished_hole_pad_is_refused() {
+    let error = refused_after(|board| {
+        let key = board.footprints[0].key().unwrap();
+        let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.pads[1].finished_hole = Some(crate::board::finished_hole::FinishedHole { tolerance: None, press_fit: true });
+    });
+    assert!(error.contains("pad 2") && error.contains("press-fit"), "{error}");
+}
+
+/// A castellated pad would lose its half-cut intent, so it is refused.
+#[test]
+fn a_castellated_pad_is_refused() {
+    let error = refused_after(|board| {
+        let key = board.footprints[0].key().unwrap();
+        let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.pads[1].castellated = true;
+    });
+    assert!(error.contains("pad 2") && error.contains("castellated"), "{error}");
+}
