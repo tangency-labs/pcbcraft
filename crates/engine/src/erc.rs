@@ -65,6 +65,9 @@ pub struct Severities {
 }
 
 impl Severities {
+    /// Read the optional `severities` parameter: absent means the defaults (every configurable
+    /// rule ignored); a present value must name only known rules with `ignore`, `warning` or
+    /// `error`, otherwise the call fails with `InvalidParams`.
     fn from_params(params: &Value) -> Result<Self, CommandError> {
         match params.get("severities") {
             Some(value) => Self::deserialize(value)
@@ -96,6 +99,8 @@ enum RuleKind {
 }
 
 impl RuleKind {
+    /// Dispatch to this rule's reference evaluator. Only `LabelNames` reads `severities` (for
+    /// `lone_global_label`); the other rules ignore it.
     fn evaluate(self, project: &Project, revision: u64, connectivity: &no_connect::PinConnectivity, severities: &Severities) -> RuleResult {
         match self {
             Self::NoConnect => no_connect_rule(project, revision, connectivity),
@@ -144,7 +149,9 @@ pub const NO_CONNECT_PIN_CONNECTED: Rule = Rule { id: "no_connect_pin_connected"
 /// Net carrying more than one distinct authored label or power symbol name.
 pub const NET_NAMES: Rule = Rule { id: "net_names", title: "Net name conflicts", kind: RuleKind::NetNames };
 
-/// Label names that differ only in case, or are used by both a local and a global label.
+/// Label names that differ only in case, or are used by both a local and a global label; and,
+/// when `lone_global_label` is not ignored for the run (default: ignore), a global label with no
+/// other global label or power symbol of the same name.
 pub const LABEL_NAMES: Rule = Rule { id: "label_names", title: "Label name conflicts", kind: RuleKind::LabelNames };
 
 /// The registry, in evaluation and report order. Later rules append here.

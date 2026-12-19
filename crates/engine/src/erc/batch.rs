@@ -427,6 +427,9 @@ impl Scratch<'_> {
     }
 }
 
+/// Build the shared contact index, then run every registered rule cooperatively in registry
+/// order, pushing one result per rule into `rules`. `severities` reaches only the label-name
+/// rule. Every project-sized loop yields through `meter.visit()`.
 async fn collect<'a>(
     project: &'a Project,
     revision: u64,
@@ -516,6 +519,9 @@ async fn retire_rules(mut rules: Vec<RuleRun>, meter: Arc<Meter>) -> Option<Repo
     None
 }
 
+/// Run the job: collect rule results until done or discarded, retire the scratch indexes one
+/// entry per yield, then return the report stamped with `revision` and `severities`, or `None`
+/// after retiring the partial results when the job was discarded.
 async fn evaluate(project: Arc<Project>, revision: u64, severities: Severities, meter: Arc<Meter>) -> Option<Report> {
     // Keep project-sized indexes outside the interruptible future. Discarding its loop cursors
     // skips all remaining evaluation, but cannot bypass retirement of the entries already built.

@@ -37,6 +37,9 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    /// Record one placement of the name: a local label sets `local`; a global label keeps its
+    /// first index in `global` and counts as a global use; a power symbol counts as a global
+    /// use only.
     pub(super) fn visit(&mut self, index: usize, source: Source) {
         match source {
             Source::Local => self.local = true,
@@ -48,6 +51,9 @@ impl Scope {
         }
     }
 
+    /// The global label's placement index and severity text when the name has exactly one
+    /// global use, that use is a global label (not a power symbol), and `lone_global_label`
+    /// is not ignored in `severities`; otherwise `None`.
     pub(super) fn lone(&self, severities: &Severities) -> Option<(usize, &'static str)> {
         if self.global_uses != 1 {
             return None;
@@ -97,7 +103,9 @@ fn bounded_name_use<'a>(name: &str, placements: impl Iterator<Item = &'a Placeme
     NameUse { name: name.to_owned(), placements: kept.into_iter().cloned().collect(), total_placements }
 }
 
-/// Report case-only and local/global name conflicts over every sheet, sorted by key.
+/// Report case-only and local/global name conflicts over every sheet, plus lone global labels
+/// when `severities.lone_global_label` is not ignore (at that severity), sorted by key. Lone
+/// findings at error severity count in `total_errors`, including those beyond the finding cap.
 pub(super) fn evaluate(project: &Project, severities: &Severities) -> Report {
     let (anchors, _) = net_names::authored_names(project);
     let mut by_name = BTreeMap::<&str, Vec<&Placement>>::new();

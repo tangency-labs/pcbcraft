@@ -113,6 +113,11 @@ impl LabelNamesWork {
         self.kept.pop_first().is_some() || pop_name_use(&mut self.current_names) || pop_finding(&mut self.findings)
     }
 
+    /// Cooperatively evaluate the label-name rules, reporting lone global labels at
+    /// `severities.lone_global_label` (none when ignored). Returns an empty report unless the
+    /// project has two distinct authored names, or a global label together with either a local
+    /// label or a non-ignored lone-label severity. Every loop over sheets, labels, symbols, names,
+    /// placements and kept candidates yields through `meter.visit()` on each step.
     pub(super) async fn evaluate(
         &mut self,
         project: &Project,
