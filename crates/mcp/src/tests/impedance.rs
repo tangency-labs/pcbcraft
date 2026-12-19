@@ -1,7 +1,7 @@
 //! MCP parity tests for read-only `pcb.calculate_impedance` (headless and live editor).
 
 use pcbcraft_engine::{
-    ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, SET_BOARD_SETUP, Session, SessionScope,
+    ADD_TRACKS, ADD_VIA, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, SET_BOARD_SETUP, Session, SessionScope,
     board::{
         impedance::{CALCULATE_IMPEDANCE, SOLVE_ROUTED_NET, UNREGISTERED_METHOD, UNVERIFIED_LABEL},
         materials::{
@@ -190,26 +190,25 @@ fn routed_net_solve_matches_direct_headless_and_live() {
         Stratum::Copper { layer, .. } => *layer,
         _ => panic!("expected front copper"),
     };
-    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":project.net_registry.records[0].id});
-    let pad_center = project
-        .board_view(project.board_target().unwrap())
-        .unwrap()
-        .footprints()
-        .next()
-        .and_then(|fp| fp.pads.into_iter().find(|p| p.number == "1"))
-        .map(|p| p.center);
-    if let Some(start) = pad_center {
-        editor
-            .apply(
-                ADD_TRACKS,
-                &json!({
-                    "board":board,"layer":top,"width_nm":200_000,
-                    "points":[start, {"x_nm":start.x_nm + 5_000_000,"y_nm":start.y_nm}],
-                    "expected_revision":editor.revision()
-                }),
-            )
-            .unwrap();
-    }
+    let registry = project.inspect_net_registry().unwrap();
+    let target = json!({"kind":"persistent","project":project.id(),"scope":registry["scope"],"net":registry["records"][0]["id"]});
+    let start = json!({"x_nm":0,"y_nm":0});
+    editor
+        .apply(
+            ADD_VIA,
+            &json!({"board":board,"target":target,"at":start,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":editor.revision()}),
+        )
+        .unwrap();
+    editor
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "board":board,"layer":top,"width_nm":200_000,
+                "points":[start, {"x_nm":5_000_000,"y_nm":0}],
+                "expected_revision":editor.revision()
+            }),
+        )
+        .unwrap();
 
     let params = json!({"board":board,"target":target});
     let snapshot = editor.snapshot().unwrap();
@@ -217,10 +216,15 @@ fn routed_net_solve_matches_direct_headless_and_live() {
     direct.open_snapshot(snapshot.clone());
     let expected = direct.execute(SOLVE_ROUTED_NET, &params).unwrap();
     assert_eq!(expected["routed_impedance"]["board"]["board"], json!(board));
+    assert_eq!(expected["routed_impedance"]["status"], "estimated");
+    assert_eq!(expected["routed_impedance"]["group_count"], 1);
+    assert!(expected["routed_impedance"]["groups"][0]["result"]["estimate"]["z0_ohms"].as_f64().is_some_and(|z| z > 0.0));
     assert_eq!(expected["routed_impedance"]["unverified"], true);
     assert_eq!(expected["routed_impedance"]["label"], UNVERIFIED_LABEL);
 
     let mut headless = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()))));
+    let commands = body(&call(&mut headless, "list_commands", json!({})));
+    assert!(commands["commands"].as_array().unwrap().iter().any(|cmd| cmd["id"] == SOLVE_ROUTED_NET));
     let before = body(&call(&mut headless, "inspect_project", json!({})));
     let call_params = json!({"command": SOLVE_ROUTED_NET, "params": params, "inspect": false});
     let headless_reply = call(&mut headless, "execute", call_params.clone());

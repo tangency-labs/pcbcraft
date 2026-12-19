@@ -343,7 +343,7 @@ fn no_stackup_reports_missing_setup() {
 /// zero groups and zero length.
 #[test]
 fn unknown_net_not_found_and_empty_net_gives_no_groups() {
-    let f = four_layer_fixture();
+    let mut f = four_layer_fixture();
     let mut unknown = f.net_a.clone();
     unknown["net"] = json!(Uuid::from_u128(0xdeadbeef_0000_4000_8000_000000000001));
     let err = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": unknown})).unwrap_err();
@@ -383,7 +383,7 @@ fn coupling_is_geometry_only_and_bounded() {
     let coupling = &default_reply["routed_impedance"]["groups"][0]["coupling"];
     assert_eq!(coupling["basis"], "geometry_only");
     assert_eq!(coupling["coupled_impedance_calculated"], false);
-    assert_eq!(coupling["search_nm"], super::routed::DEFAULT_COUPLING_SEARCH_NM);
+    assert_eq!(coupling["search_nm"], super::super::routed::DEFAULT_COUPLING_SEARCH_NM);
     assert_eq!(coupling["nearest_gap_nm"], 150_000);
     assert_eq!(coupling["truncated"], false);
 
