@@ -78,7 +78,7 @@ pub(crate) enum Staged {
 /// Outcome delivered from a background provider test/preview worker.
 #[derive(Debug)]
 pub(crate) enum PreviewOutcome {
-    Ready(Preview),
+    Ready(Box<Preview>),
     Failed(String),
     Cancelled,
 }
@@ -87,7 +87,7 @@ pub(crate) enum PreviewOutcome {
 enum Step {
     ChooseProvider,
     Configure { form: ProviderForm, testing: bool, error: Option<String> },
-    Preview { form: ProviderForm, preview: Preview },
+    Preview { form: ProviderForm, preview: Box<Preview> },
 }
 
 /// Shared connection setup dialog state: choose provider, provider form, test and preview,
@@ -287,17 +287,17 @@ impl PcbApp {
                     }
                 }
             }
-        } else if actions.save {
-            if let Step::Preview { preview, .. } = &mut flow.step {
-                match self.save_connection_preview(ctx, &preview.staged) {
-                    Ok(source_id) => {
-                        self.select_library_source(source_id);
-                        self.message = None;
-                        return;
-                    }
-                    Err(err) => {
-                        preview.error = Some(err);
-                    }
+        } else if actions.save
+            && let Step::Preview { preview, .. } = &mut flow.step
+        {
+            match self.save_connection_preview(ctx, &preview.staged) {
+                Ok(source_id) => {
+                    self.select_library_source(source_id);
+                    self.message = None;
+                    return;
+                }
+                Err(err) => {
+                    preview.error = Some(err);
                 }
             }
         }

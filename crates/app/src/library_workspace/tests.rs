@@ -1223,13 +1223,13 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
 
     // Add connection + opens a provider choice with Git as the only provider.
     let before_buttons: BTreeSet<String> =
-        h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label().map(str::to_owned)).collect();
+        h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
     click(&mut h, "Add connection +");
     let git_row = h.get_by_label("Git");
     assert!(!git_row.accesskit_node().is_disabled());
     assert!(h.query_by_label("Connect remote catalog…").is_none());
     let after_buttons: BTreeSet<String> =
-        h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label().map(str::to_owned)).collect();
+        h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
     let added: Vec<String> = after_buttons.difference(&before_buttons).cloned().collect();
     assert_eq!(added, vec!["Git".to_owned()], "Git must be the only provider in Add connection +");
 
@@ -1246,7 +1246,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     click(&mut h, "Test & preview");
     assert!(matches!(h.state().dialog, Dialog::AddConnection(_)));
     assert_eq!(
-        h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value(),
+        h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value().as_deref(),
         Some("https://user@example.invalid/repo"),
         "validation error must keep the entered repository"
     );
@@ -1277,7 +1277,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     assert!(h.query_by_label(&format!("{commit} (refs/heads/stable)")).is_some());
     assert!(
         h.get_all_by_role(egui::accesskit::Role::Label)
-            .filter_map(|node| node.accesskit_node().value().or_else(|| node.accesskit_node().label()).map(str::to_owned))
+            .filter_map(|node| node.accesskit_node().value().or_else(|| node.accesskit_node().label()))
             .any(|text| text.contains("Shared project files record this repository origin"))
     );
 
@@ -1285,7 +1285,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     // to the shared provider choice with Git as the only provider.
     click(&mut h, "Back");
     assert_eq!(
-        h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value(),
+        h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value().as_deref(),
         Some(origin_text.as_str()),
         "Back from preview must keep the entered repository"
     );

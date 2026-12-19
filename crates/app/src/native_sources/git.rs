@@ -93,7 +93,7 @@ impl CacheLease {
         std::fs::File::options().read(true).write(true).create(true).truncate(false).open(path)
     }
 
-    pub(super) fn open(root: std::path::PathBuf) -> std::io::Result<Self> {
+    pub(crate) fn open(root: std::path::PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&root)?;
         let gate = Self::file(root.join("cleanup.lock"))?;
         gate.lock()?;
@@ -280,7 +280,7 @@ impl Sources {
                     let mut candidate = session.libraries().clone();
                     candidate.install(&source_id, source.clone()).err().map(|e| e.to_string())
                 };
-                PreviewOutcome::Ready(Preview {
+                PreviewOutcome::Ready(Box::new(Preview {
                     library_name: source.name().to_owned(),
                     library_id: source.library().to_owned(),
                     origin: snapshot.selection.origin,
@@ -291,7 +291,7 @@ impl Sources {
                     shared_origin_note: SHARED_ORIGIN_NOTE,
                     error,
                     staged: Staged::Git(StagedConnection { source, locator, generation }),
-                })
+                }))
             }
             Ok(Ok(Some((_, None, _)))) => PreviewOutcome::Failed("Missing Git snapshot locator".into()),
             Ok(Ok(None)) => PreviewOutcome::Cancelled,
