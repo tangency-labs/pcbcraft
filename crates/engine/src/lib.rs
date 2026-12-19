@@ -8360,7 +8360,8 @@ impl Project {
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 enum HistoryEntry {
-    Project(Option<Arc<Project>>),
+    /// The snapshot being left and whether a whole-project replacement was in effect for it.
+    Project(Option<Arc<Project>>, bool),
     Local(Arc<dyn std::any::Any + Send + Sync>),
 }
 
@@ -8368,7 +8369,7 @@ impl HistoryEntry {
     /// Save metadata adoption touches authored snapshots only.
     fn project_mut(&mut self) -> Option<&mut Option<Arc<Project>>> {
         match self {
-            Self::Project(project) => Some(project),
+            Self::Project(project, _) => Some(project),
             Self::Local(_) => None,
         }
     }
@@ -8379,7 +8380,7 @@ impl HistoryEntry {
     /// Access authored snapshots in tests that exercise only the document history.
     fn project(&self) -> Option<&Arc<Project>> {
         match self {
-            Self::Project(project) => project.as_ref(),
+            Self::Project(project, _) => project.as_ref(),
             Self::Local(_) => None,
         }
     }
@@ -8387,8 +8388,8 @@ impl HistoryEntry {
     /// Refused commands must preserve the exact allocations and the kind of every history entry.
     fn same_entry(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Project(Some(a)), Self::Project(Some(b))) => Arc::ptr_eq(a, b),
-            (Self::Project(None), Self::Project(None)) => true,
+            (Self::Project(Some(a), a_replaced), Self::Project(Some(b), b_replaced)) => Arc::ptr_eq(a, b) && a_replaced == b_replaced,
+            (Self::Project(None, a_replaced), Self::Project(None, b_replaced)) => a_replaced == b_replaced,
             (Self::Local(a), Self::Local(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -8700,11 +8701,14 @@ impl Session {
         self.history_root_revision
     }
 
-    /// Whether a whole-project replacement succeeded since this session last opened a snapshot.
+    /// Whether a whole-project replacement is in effect at the current snapshot.
     ///
-    /// `project.new` and the import commands set this even when a deterministic import regenerates
-    /// the same project ID as the opened project. Hosts that bind a save location to an opened
-    /// file use this to distinguish a replacement from an edit and require Save As instead.
+    /// `project.new` and the import commands mark the snapshot they publish even when a
+    /// deterministic import regenerates the same project ID as the opened project. Hosts that
+    /// bind a save location to an opened file use this to distinguish a replacement from an edit
+    /// and require Save As instead. Undo and Redo restore the flag recorded with each snapshot:
+    /// undoing a replacement back to an edit of the opened project reports false again so the host
+    /// can recheck that project's ID and disk baseline, while redoing it reports true.
     pub fn project_was_replaced(&self) -> bool {
         self.project_replaced
     }
@@ -8713,7 +8717,7 @@ impl Session {
     /// Local edits do not change the revision, so a host offering Undo for one authored edit
     /// checks both this and the revision.
     pub fn next_undo_is_authored(&self) -> bool {
-        matches!(self.undo.last(), Some(HistoryEntry::Project(_)))
+        matches!(self.undo.last(), Some(HistoryEntry::Project(..)))
     }
 
     /// Whether the command can run now, for greying out a menu item. Setup initialization
@@ -12285,12 +12289,14 @@ impl Session {
         let setup_preview = self.setup_preview.take();
         let redo = std::mem::take(&mut self.redo);
         let revision = self.revision;
+        let previous_replaced = self.project_replaced;
         let previous = self.project.replace(project);
-        self.undo.push(HistoryEntry::Project(previous));
+        self.undo.push(HistoryEntry::Project(previous, previous_replaced));
         self.revision = (revision + 1).max(highest);
         if let Err(error) = check(self) {
-            if let Some(HistoryEntry::Project(previous)) = self.undo.pop() {
+            if let Some(HistoryEntry::Project(previous, replaced)) = self.undo.pop() {
                 self.project = previous;
+                self.project_replaced = replaced;
             }
             self.revision = revision;
             self.redo = redo;
@@ -12300,7 +12306,7 @@ impl Session {
         }
         let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let previous = match self.undo.last() {
-            Some(HistoryEntry::Project(previous)) => previous.as_deref(),
+            Some(HistoryEntry::Project(previous, _)) => previous.as_deref(),
             _ => None,
         };
         let notices = part_instances::model_storage::notices(previous, self.project.as_deref(), &refused);
@@ -12343,17 +12349,19 @@ impl Session {
                 self.local_history_step = Some(edits::LocalHistoryStep { edit: edit.clone(), forward });
                 to.push(HistoryEntry::Local(edit));
             }
-            Some(HistoryEntry::Project(state)) => {
+            Some(HistoryEntry::Project(state, replaced)) => {
                 self.update_plan = None;
                 self.setup_preview = None;
+                let prior_replaced = self.project_replaced;
                 let prior = std::mem::replace(&mut self.project, state);
+                self.project_replaced = replaced;
                 if let (Some(project), Some(previous)) = (&self.project, &prior)
                     && previous.same_document(project)
                 {
                     let project = Project::with_allocation_watermark(project.clone(), previous.numeric_id_high_water);
                     self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
                 }
-                to.push(HistoryEntry::Project(prior));
+                to.push(HistoryEntry::Project(prior, prior_replaced));
                 self.revision += 1;
             }
             None => {}

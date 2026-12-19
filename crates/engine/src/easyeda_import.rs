@@ -45,6 +45,13 @@ pub const IMPORT: &str = "project.import_easyeda_board";
 /// Largest board row database accepted by the direct command, in bytes.
 pub const MAX_TEXT_BYTES: usize = 8 << 20;
 
+/// Most pad references all placements together may copy from their footprint definitions.
+///
+/// Each board-only placement owns a copy of its definition's pad-number list for its unconnected
+/// pads. Bounding the cumulative copies keeps a source that reuses a maximum-size footprint from
+/// expanding to the product of the native board placement and per-footprint pad limits.
+const MAX_PLACEMENT_PADS: usize = 128 * board::definition::MAX_PADS;
+
 const BOARD_REFUSED: &str = "This EasyEDA Pro board can't be imported exactly:";
 const SCHEMATIC_REFUSED: &str = "This EasyEDA Pro schematic can't be imported exactly:";
 const NOT_BLOCKING: &str = "These items don't block the import; they are left out or converted:";
@@ -421,6 +428,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     let mut record_ids = RecordIds::new(project.id());
     let mut next = project.allocation_high_water();
     let mut drawing_items = DrawingBudget::default();
+    let mut placement_pads = PlacementPadBudget::default();
     let mut tracks: Vec<Track> = Vec::new();
     let mut vias: Vec<Via> = Vec::new();
     let mut track_nets: Vec<(Uuid, String)> = Vec::new();
@@ -609,6 +617,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                 continue;
             }
         };
+        placement_pads.reserve(definition.pads.len())?;
         let next_id = next_identity(&mut next)?;
         let reference = reference_styles.remove(&component.id).or_else(|| {
             let attrs = attrs_by_parent.get(&component.id);
@@ -807,6 +816,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                     converted_pad.number = "1".to_owned();
                     "1".to_owned()
                 };
+                placement_pads.reserve(1)?;
                 definition.pads.push(converted_pad);
                 definition.non_plated_holes.append(&mut converted.extra_non_plated);
                 definition.mechanical_slots.append(&mut converted.extra_slots);
@@ -2430,6 +2440,26 @@ impl DrawingBudget {
     }
 }
 
+/// Running total of pad references copied onto board placements.
+#[derive(Default)]
+struct PlacementPadBudget {
+    used: usize,
+}
+
+impl PlacementPadBudget {
+    /// Reserve `pads` references for one placement, refusing before any pad-number list is copied
+    /// once the cumulative total would exceed [`MAX_PLACEMENT_PADS`].
+    fn reserve(&mut self, pads: usize) -> Result<(), CommandError> {
+        let Some(total) = self.used.checked_add(pads).filter(|total| *total <= MAX_PLACEMENT_PADS) else {
+            return Err(CommandError::CapExceeded(format!(
+                "This EasyEDA board's placements hold more than {MAX_PLACEMENT_PADS} pad references in total; an import takes at most that for now."
+            )));
+        };
+        self.used = total;
+        Ok(())
+    }
+}
+
 /// Source footprint UUID plus whether the definition is the bottom-placement variant built with
 /// swapped side rules. Keeping the side in the key means generated variants never alias a source UUID.
 type DefinitionKey = (String, bool);
@@ -2956,6 +2986,78 @@ mod tests {
         assert_eq!(session.snapshot().unwrap().name, "Minimal");
         session.execute("edit.undo", &serde_json::Value::Null).unwrap();
         assert_eq!(session.snapshot().unwrap().name, "Before");
+    }
+
+    #[test]
+    fn undo_of_a_replacement_restores_the_replacement_flag() {
+        let mut session = Session::default();
+        session.execute("project.new", &serde_json::json!({"name":"Before"})).unwrap();
+        session.open_snapshot(session.snapshot().unwrap());
+        assert!(!session.project_was_replaced());
+        session.execute("project.rename", &serde_json::json!({"name":"Edited"})).unwrap();
+        assert!(!session.project_was_replaced());
+        session.execute(IMPORT, &serde_json::json!({"name":"Minimal","text":MINIMAL_BOARD})).unwrap();
+        assert!(session.project_was_replaced());
+        session.execute("edit.undo", &serde_json::Value::Null).unwrap();
+        assert_eq!(session.snapshot().unwrap().name, "Edited");
+        assert!(!session.project_was_replaced());
+        session.execute("edit.redo", &serde_json::Value::Null).unwrap();
+        assert_eq!(session.snapshot().unwrap().name, "Minimal");
+        assert!(session.project_was_replaced());
+    }
+
+    #[test]
+    fn placement_pad_budget_refuses_cumulative_copies() {
+        let mut budget = PlacementPadBudget::default();
+        assert!(budget.reserve(MAX_PLACEMENT_PADS).is_ok());
+        let error = budget.reserve(1).unwrap_err();
+        assert!(matches!(error, CommandError::CapExceeded(_)), "{error}");
+        assert!(error.to_string().contains("pad references"), "{error}");
+    }
+
+    #[test]
+    fn reused_large_footprint_over_the_placement_pad_budget_is_refused() {
+        const COMPONENT: &str = r#"{"type":"COMPONENT","ticket":2,"id":"comp1"}||{"layerId":1,"x":50,"y":25,"angle":0,"locked":false}|"#;
+        const DESIGNATOR: &str = r#"{"type":"ATTR","ticket":3,"id":"attr-designator"}||{"parentId":"comp1","layerId":3,"key":"Designator","value":"R1","valueVisible":false,"fontFamily":"default","fontSize":40,"strokeWidth":4,"origin":"CENTER_MIDDLE","angle":0,"mirror":false}|"#;
+        const FOOTPRINT_ATTR: &str = r#"{"type":"ATTR","ticket":4,"id":"attr-footprint"}||{"parentId":"comp1","layerId":3,"key":"Footprint","value":"fp1234567890abcdef","valueVisible":false,"fontFamily":"default","fontSize":40,"strokeWidth":4,"origin":"CENTER_MIDDLE","angle":0,"mirror":false}|"#;
+        const PAD: &str = r#"{"type":"PAD","ticket":11,"id":"pad-a"}||{"layerId":1,"num":"1","centerX":0,"centerY":0,"padAngle":0,"defaultPad":{"padType":"RECT","width":40,"height":20},"specialPad":[],"padOffsetX":0,"padOffsetY":0,"relativeAngle":0,"padType":"NORMAL","unusedInnerLayers":[]}|"#;
+        let component_count = MAX_PLACEMENT_PADS / board::definition::MAX_PADS + 1;
+        let mut text = String::from(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#);
+        text.push('\n');
+        for index in 1..=component_count {
+            let ticket = index * 4;
+            let component = COMPONENT
+                .replace(r#""ticket":2,"#, &format!(r#""ticket":{},"#, ticket + 10))
+                .replace(r#""id":"comp1""#, &format!(r#""id":"comp{index}""#));
+            let designator = DESIGNATOR
+                .replace(r#""ticket":3,"#, &format!(r#""ticket":{},"#, ticket + 11))
+                .replace(r#""parentId":"comp1""#, &format!(r#""parentId":"comp{index}""#))
+                .replace(r#""id":"attr-designator""#, &format!(r#""id":"attr-designator-{index}""#))
+                .replace(r#""value":"R1""#, &format!(r#""value":"R{index}""#));
+            let footprint_attr = FOOTPRINT_ATTR
+                .replace(r#""ticket":4,"#, &format!(r#""ticket":{},"#, ticket + 12))
+                .replace(r#""parentId":"comp1""#, &format!(r#""parentId":"comp{index}""#))
+                .replace(r#""id":"attr-footprint""#, &format!(r#""id":"attr-footprint-{index}""#));
+            text.push_str(&component);
+            text.push('\n');
+            text.push_str(&designator);
+            text.push('\n');
+            text.push_str(&footprint_attr);
+            text.push('\n');
+        }
+        text.push_str(r#"{"type":"DOCHEAD","ticket":1000000}||{"docType":"FOOTPRINT","uuid":"fp1234567890abcdef"}|"#);
+        text.push('\n');
+        for pad in 1..=board::definition::MAX_PADS {
+            let row = PAD
+                .replace(r#""ticket":11,"#, &format!(r#""ticket":{},"#, 1_000_000 + pad))
+                .replace(r#""id":"pad-a""#, &format!(r#""id":"pad-{pad}""#))
+                .replace(r#""num":"1""#, &format!(r#""num":"{pad}""#));
+            text.push_str(&row);
+            text.push('\n');
+        }
+        let error = import_standalone("Repeated footprint", &text).unwrap_err();
+        assert!(matches!(error, CommandError::CapExceeded(_)), "{error}");
+        assert!(error.to_string().contains("pad references"), "{error}");
     }
 
     #[test]

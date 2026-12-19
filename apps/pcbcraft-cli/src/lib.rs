@@ -823,9 +823,11 @@ enum Protected<'a> {
 /// project changed on disk since it was opened or last saved, a writer lock held by another
 /// saver (not waited for), or an I/O failure. A command that replaces the project retires this
 /// location in the MCP `file.save` dispatch before this writer runs, even when a deterministic
-/// import keeps the same project ID. The exception is a folder save that fails after
-/// publishing its recovery journal: `saved` then keeps its snapshot with the storage retry
-/// baseline, so the next `file.save` accepts this session's own recovered write (#1046).
+/// import keeps the same project ID; undoing back to an edit of the opened project restores the
+/// dispatch, and this writer still checks the opened project ID and disk baseline. The exception
+/// is a folder save that fails after publishing its recovery journal: `saved` then keeps its
+/// snapshot with the storage retry baseline, so the next `file.save` accepts this session's own
+/// recovered write (#1046).
 fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Project>) -> Result<SavedProject, Failure> {
     let Some((previous, baseline)) = saved.as_mut() else {
         return Err(Failure::new(ErrorCode::Unavailable, "This session has no saved location; use file.save_as to write a new project."));
@@ -1851,10 +1853,30 @@ mod tests {
             assert!(message.contains("replaced") && message.contains("file.save_as"), "{name}: {refused}");
             assert_eq!(project_bytes(&destination), before, "{name}");
 
+            // Undoing the replacement restores the edited original project and its save grant.
+            let undo =
+                pcbcraft_mcp::call_tool(&mut session, "execute", &serde_json::json!({"command": "edit.undo", "params": {}, "inspect": false}), None);
+            assert_ne!(undo["isError"], true, "{name}: {undo}");
+            let restored = save(&mut session);
+            assert_ne!(restored["isError"], true, "{name}: {restored}");
+            assert_eq!(pcbcraft_storage::open(&destination).unwrap().name, "Edited", "{name}");
+            let edited = project_bytes(&destination);
+
+            // Redoing the replacement retires the grant again without touching the saved copy.
+            let redo =
+                pcbcraft_mcp::call_tool(&mut session, "execute", &serde_json::json!({"command": "edit.redo", "params": {}, "inspect": false}), None);
+            assert_ne!(redo["isError"], true, "{name}: {redo}");
+            let refused = save(&mut session);
+            assert_eq!(error_code(&refused), "unavailable", "{name}: {refused}");
+            assert_eq!(project_bytes(&destination), edited, "{name}");
+
             let copy = root.join(format!("{name}-copy"));
             let format = if name.ends_with(".pc") { "archive" } else { "folder" };
             let written = save_as(&mut session, &copy, format);
             assert_ne!(written["isError"], true, "{name}: {written}");
+            let written: serde_json::Value = serde_json::from_str(written["content"][0]["text"].as_str().unwrap()).unwrap();
+            let copy_path = std::path::Path::new(written["path"].as_str().unwrap());
+            assert_eq!(pcbcraft_storage::open(copy_path).unwrap().name, "EasyEDA", "{name}");
         }
     }
 }

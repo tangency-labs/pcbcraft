@@ -33,6 +33,10 @@ not committed.
   single-path array, as EasyEDA writes for single-contour shapes.
 - The reader bounds each physical line (16 MiB), record count (1,000,000),
   document count (4,096), `.epru` size (64 MiB) and archive metadata (1 MiB).
+  The board importer refuses placed footprints whose copied pad lists exceed 131,072
+  pad references in total (128 maximum-size native footprints), so a small source
+  that reuses a large footprint cannot expand to the product of the placement and
+  per-footprint pad limits.
   The headless command and the CLI/desktop file entry points cap direct `.epru`
   text at 8 MiB; an `.epro2` archive may be up to 64 MiB. Malformed JSON, unknown
   path commands and malformed record fields return typed errors instead of panicking.
@@ -171,10 +175,13 @@ left there, or choose a new unused destination; do not assume a same-path retry 
 replace it. The CLI error text says so. The desktop import keeps the project in memory
 until the editor saves it, so this applies to the CLI writer.
 
-An editable headless MCP session also retires its opened save location when a command
-replaces the project, including re-importing the same deterministic EasyEDA source under
-the same name (which regenerates the opened project's ID). `file.save` refuses rather than
-writing over the saved project, and `file.save_as` writes the replacement as a new project.
+An editable headless MCP session also retires its opened save location while a command's
+project replacement remains in effect, including re-importing the same deterministic EasyEDA
+source under the same name (which regenerates the opened project's ID). `file.save` refuses
+rather than writing over the saved project, and `file.save_as` writes the replacement as a new
+project. Undoing back to an edit of the originally opened project restores `file.save`, which
+still requires the opened project's ID and an unchanged disk baseline; redoing the replacement
+retires it again.
 
 ## Explicitly reported or refused data
 
