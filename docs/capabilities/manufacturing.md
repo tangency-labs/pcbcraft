@@ -27,8 +27,12 @@
 - **IPC-2581 revision C** through [`pcb.export_ipc2581`](../manufacturing/ipc-2581.md): one XML file
   with the board's layers, drilling, nets, placements and bill of materials, for Base or one
   assembly variant. There is no Output Setup entry for it yet.
-- **Fabrication profile check** through [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
+- **Fabrication profile check** from **Analyze → Reports → Fab Check** in PCB Layout and through
+  [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
   a board against one fabricator's limits, without using or changing the board's rules.
+- **Fabrication drawing** from **Output Setup** and through [`pcb.export_fabrication_drawing`](../manufacturing/fabrication-drawing.md):
+  one vector PDF with the outline at a stated scale, its overall size, a symbol at every hole, the
+  drill table and the stackup from Board Setup.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
   outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
@@ -56,6 +60,10 @@
   **Problems** lists missing and conflicting part numbers, wrong footprints and empty required
   fields, and goes to the part (`project.check_bom`).
   See [BOM and placement files](../manufacturing/bom-and-placement.md).
+- **Board statistics** from **Analyze → Reports → Statistics** in PCB Layout: board size and area,
+  thickness, holes by size, parts per side, object counts and the smallest track, drill, annular
+  ring and clearance, saved as CSV or JSON; agents use `pcb.board_statistics`. The clearance
+  leaves out zone copper. See [Board statistics](../pcb/board-statistics.md).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
