@@ -836,7 +836,7 @@ impl Draft {
         }
         let text = self.csv();
         let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let ctx = ctx.clone();
+        let picker = crate::native_picker::NativePicker::start(ctx);
         let spawned = std::thread::Builder::new().name("pin-table-export".into()).spawn(move || {
             let outcome = match rfd::FileDialog::new().set_title("Save pin table").add_filter("CSV", &["csv"]).set_file_name("pins.csv").save_file() {
                 Some(path) => std::fs::write(&path, text)
@@ -845,7 +845,7 @@ impl Draft {
                 None => Ok(None),
             };
             let _ = send.send(outcome);
-            ctx.request_repaint();
+            drop(picker);
         });
         match spawned {
             Ok(_) => self.export_job = Some(receive),
