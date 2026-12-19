@@ -9,12 +9,16 @@ const EMOJI: &[u8] = include_bytes!("../assets/fonts/noto-emoji/NotoEmoji-Regula
 
 /// Install the pinned shared look's Plex faces in this egui context, preserving symbol fallbacks.
 pub fn install(ctx: &egui::Context) {
+    solidcraft_look::fonts::apply(ctx, definitions(hebrew_fallback(), chinese_fallback()));
+}
+
+/// Keep shortcut symbols available even when neither system fallback supplies them.
+fn definitions(hebrew_fallback: Option<&Arc<FontData>>, chinese_fallback: Option<&Arc<FontData>>) -> egui::FontDefinitions {
     let mut fonts = solidcraft_look::fonts::definitions();
     let hebrew = "pcbcraft-hebrew";
     let chinese = "pcbcraft-chinese";
     let emoji = "pcbcraft-emoji";
-    let hebrew_fallback = hebrew_fallback();
-    let chinese_fallback = chinese_fallback();
+    let symbols = "pcbcraft-symbols";
     if let Some(font) = hebrew_fallback {
         fonts.font_data.insert(hebrew.into(), Arc::clone(font));
     }
@@ -22,6 +26,7 @@ pub fn install(ctx: &egui::Context) {
         fonts.font_data.insert(chinese.into(), Arc::clone(font));
     }
     fonts.font_data.insert(emoji.into(), Arc::new(FontData::from_static(EMOJI)));
+    fonts.font_data.insert(symbols.into(), Arc::new(FontData::from_static(epaint_default_fonts::EMOJI_ICON)));
     for family in fonts.families.values_mut() {
         if hebrew_fallback.is_some() {
             family.push(hebrew.into());
@@ -30,8 +35,9 @@ pub fn install(ctx: &egui::Context) {
             family.push(chinese.into());
         }
         family.push(emoji.into());
+        family.push(symbols.into());
     }
-    solidcraft_look::fonts::apply(ctx, fonts);
+    fonts
 }
 
 /// Share the selected font with locale selection and reuse it for every egui context.
@@ -198,6 +204,7 @@ pub fn licenses(ui: &mut egui::Ui) {
                 include_str!("../assets/fonts/ibm-plex-sans/OFL.txt"),
                 include_str!("../assets/fonts/ibm-plex-mono/OFL.txt"),
                 include_str!("../assets/fonts/noto-emoji/OFL.txt"),
+                include_str!("../assets/fonts/emoji-icon-font-mit-license.txt"),
             ] {
                 ui.label(egui::RichText::new(text).small());
             }
@@ -214,6 +221,16 @@ pub(crate) fn interface_heading(ui: &egui::Ui, size: f32) -> FontId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shortcut filter accepts the Command symbol on every platform.
+    #[test]
+    fn bundled_fonts_cover_command_without_system_fonts() {
+        let ctx = egui::Context::default();
+        solidcraft_look::fonts::apply(&ctx, definitions(None, None));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        assert!(ctx.fonts_mut(|fonts| fonts.has_glyph(&FontId::proportional(14.0), '⌘')));
+    }
 
     /// Preferences and locale activation agree with the glyphs registered by the real font setup.
     #[test]

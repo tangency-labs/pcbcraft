@@ -1041,7 +1041,7 @@ Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
 Analyze contains checks, measurement, cross-probing, the BOM report and
 [Compare](pcb/board-object-diff.md), which shows changes since an earlier copy; Manufacture contains
-fabrication outputs; Libraries contains library editors and sources; View contains
+fabrication outputs and [choosing test points](pcb/test-points.md); Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
 **Active layer**, **Track / line width** and **Via pad / drill** stay visible as
@@ -1420,7 +1420,9 @@ replace the displayed package or report an error. Clear the option to show only
 the save notice. This per-user preference is saved with
 your app settings, is never stored in the project, output recipes or archive,
 and does not change the exported ZIP. Run DRC first: outputs do not
-check the design. **Generate assembly drawing** in the same form saves the board's
+check the design. **Generate fabrication drawing** in the same form saves a PDF with the
+outline, the [drill table and the stackup](manufacturing/fabrication-drawing.md) for the
+fabricator. **Generate assembly drawing** saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
 chosen User layer.
 
@@ -1733,6 +1735,27 @@ the folder after archiving. If the folder is in a Git working tree, contains oth
 files, or has changed on disk, PCBcraft saves the archive and explains why it
 kept the original folder. On Windows, a folder that can't go to the Recycle Bin,
 for example on a network drive, is also kept instead of being deleted.
+
+**File → Version History…** has two tabs. It opens on **Local History**, which lists the
+versions that earlier saves replaced. PCBcraft keeps them on this computer whether or not
+Git is installed or the project is in a repository; see [local history of saved
+versions](formats/native-project-storage.md#local-history-of-saved-versions) for how many
+are kept and for how long. Each row shows the start of the version's ID, when a later save replaced that
+version and whether it was a folder or a `.pc` archive. Choose one, and the dialog says where **Restore
+as Copy** will write it: a separate project beside the open one, named after it and the
+version, such as `Board (earlier version 3f2a9c1b)`. The open project and its files are not
+changed; open the copy with **File → Open** to look at it. A project that has never been
+saved has nowhere to write the copy yet.
+
+**Git History** lists the Git commits that changed the open project, newest first, with
+their tags, author and date. Choose one and press **Restore** to bring back the whole
+project as it was in that commit. This restore replaces the open project's content in
+one undo step, and the saved files change only when you save. PCBcraft uses the installed
+`git` to read the local repository. It creates no commits and changes no branch. The
+project must be saved in a Git repository; commits that changed only other files are not
+listed. When Git is missing or the project is not in a repository, this tab says so and
+Local History still works.
+
 Ordinary hand-zipped project folders open too, including those without a manifest.
 The browser uploads and downloads current `.pc` archives. Version 0.1.0 breaks
 older project layouts; see the [release notes](../CHANGELOG.md).
@@ -1758,4 +1781,7 @@ and any violations in existing copper. Rule edits make previous checks and route
 drafts out of date. See [board-rules.md](pcb/board-rules.md) for units, local size
 choices, provenance and file compatibility. **Analyze → Rules → Differential pairs…**
 [authors pair intent](pcb/net-class-editor.md#differential-pairs) independently of board
-rules and does not change routing.
+rules and does not change routing. **Analyze → Matching Groups** in the PCB editor
+[edits length-matching groups](pcb/net-class-editor.md#matching-groups) of nets and
+pairs, with each member's routed length, deviation, pair skew and status from the
+matching-group report.

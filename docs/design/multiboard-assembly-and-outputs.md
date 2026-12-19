@@ -324,7 +324,8 @@ than ignored.
 
 The in-memory record carries the saved project UUID and board ID, capture ID and
 UTC time, editor revision, and SHA-256 of the logical native documents (lexically
-ordered, length-framed paths and bytes). The source revision token is the first
+ordered, length-framed paths and bytes), without the project's review comments.
+The source revision token is the first
 24 lowercase hex digits of that digest: identical project content has the same
 source revision across openings and capture dates. The capture ID combines the
 full digest and the opening-local editor revision, not the wall-clock time.
