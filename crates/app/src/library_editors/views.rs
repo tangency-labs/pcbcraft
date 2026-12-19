@@ -108,6 +108,17 @@ impl Presentation {
     fn pending(&self) -> bool {
         self.draft.as_ref().is_some_and(form::Draft::dirty)
     }
+    /// Clear a selection whose objects were all replaced, along with its chosen vertex, any clean
+    /// field form and any gesture in progress. Navigation, panels and unapplied fields stay.
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selection.clear();
+        self.selected_vertex = None;
+        if !self.pending() {
+            self.draft = None;
+        }
+        self.tool = canvas::Tool::Select;
+    }
 }
 impl Document {
     /// Bind a live pane's retained presentation. New simultaneous views copy navigation only;
@@ -128,6 +139,13 @@ impl Document {
     /// Hidden or closed panes retain unapplied fields until a deliberate document close/discard.
     pub(crate) fn pending_any(&self) -> bool {
         self.pending() || self.presentations.values().any(Presentation::pending)
+    }
+    /// Clear the selection retained by every other pane of this document after an edit that
+    /// assigns fresh IDs to every object. The bound pane's selection is reset by `execute`.
+    pub(super) fn clear_retained_selections(&mut self) {
+        for presentation in self.presentations.values_mut() {
+            presentation.clear_selection();
+        }
     }
 }
 impl PcbApp {
