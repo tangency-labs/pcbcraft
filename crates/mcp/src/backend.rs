@@ -821,6 +821,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::route::PLAN_ROUTE
                 | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                 | pcbcraft_engine::UNROUTE_CONNECTION
+                | pcbcraft_engine::ESCAPE_PADS
                 | pcbcraft_engine::FANOUT_PADS
                 | pcbcraft_engine::net_classes::INSPECT
                 | pcbcraft_engine::net_classes::RESOLVE
@@ -832,6 +833,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::PREVIEW_UPDATE
                 | pcbcraft_engine::annotation::PREVIEW
                 | pcbcraft_engine::PREVIEW_REFERENCE_RENAME
+                | pcbcraft_engine::PREVIEW_REFERENCE_RENUMBER
                 | pcbcraft_engine::sheet_split::PREVIEW
                 | pcbcraft_engine::sheet_split::PREVIEW_MERGE
                 | pcbcraft_engine::wire::cleanup::PREVIEW
@@ -892,6 +894,10 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::WHERE_USED
                 | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                 | pcbcraft_engine::library::sources::lifecycle::ADOPT
+                | pcbcraft_engine::review_comments::ADD
+                | pcbcraft_engine::review_comments::REPLY
+                | pcbcraft_engine::review_comments::SET_RESOLVED
+                | pcbcraft_engine::review_comments::DELETE
                 | pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::RESOLVE_PART
