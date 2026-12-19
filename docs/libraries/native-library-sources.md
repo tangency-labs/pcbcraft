@@ -61,7 +61,10 @@ in the address.
 The Library workspace and Parts Catalog read the same verified native records.
 After saving, selecting the Git connection in **Parts Library** shows its origin,
 current resolved revision and offline availability, with **Refresh** and
-**Disconnect** actions in the Sources ribbon. On placement, the project records
+**Disconnect** actions in the Sources ribbon. If **Refresh** detects local edits to
+the cached snapshot, the already-loaded catalog stays in memory while the header
+reports that its cache cannot reopen offline until a later verification succeeds.
+On placement, the project records
 each definition's origin, exact commit, folder, file and fingerprints. **Refresh**
 fetches a new offer, not a project edit. Review project updates separately. The
 last snapshot reopens from the personal OS cache without contacting the remote.
@@ -87,8 +90,8 @@ Before a fetch, cleanup can reclaim unused snapshots. It keeps the registrations
 read at startup and any submitted for saving during this session. If desktop
 instances overlap, cleanup waits until a later launch with no other instance.
 
-Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients use `app.library_source`
-with `action: git`, `origin`, `reference` and optional `folder`; use `refresh` with
+Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients with an enabled local connection and credential use `app.library_source`
+with `action: git`, `origin`, `reference` and optional `folder` to register a Git source directly without the GUI preview (bounded by the desktop account's Git access and the connector's transport checks); use `refresh` with
 the source ID or `cancel_git` to stop the active fetch. Follow `inspect_editor.library_git`
 and `library.list_sources`. One worker reads at most 128 levels of Git history,
 with a 120-second Git deadline and 256 MiB pack budget. Branch updates beyond

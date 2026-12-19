@@ -1,9 +1,9 @@
 //! Desktop Git acquisition shares the folder worker slot and catalog generation guard.
 use super::*;
-use pcbcraft_storage::library::git::{Selection, Snapshot, fetch};
+use pcbcraft_storage::library::git::{Selection, Snapshot, fetch_with_cache_status};
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 pub(crate) const PREFIX: &str = "git-snapshot:";
@@ -31,17 +31,39 @@ pub(crate) struct State {
     pub(super) worker_mode: WorkerMode,
     pub(super) preview_outcome: Option<super::connection::PreviewOutcome>,
     pub(super) save_outcome: Option<super::connection::SaveOutcome>,
+    /// Loaded Git sources whose on-disk cache failed verification (e.g. local edits detected by
+    /// Refresh) and therefore cannot reopen offline until re-verified.
+    pub(super) cache_unverified: std::collections::BTreeSet<String>,
 }
 
 #[derive(Default, Debug)]
 pub(super) struct Progress {
     pub(super) cancelled: AtomicBool,
     stage: Mutex<String>,
+    /// 0 = unknown, 1 = verified, 2 = failed
+    cache_verified: AtomicU8,
 }
 
 impl Progress {
     fn with_stage(stage: &str) -> Self {
-        Self { cancelled: AtomicBool::new(false), stage: Mutex::new(stage.to_owned()) }
+        Self { cancelled: AtomicBool::new(false), stage: Mutex::new(stage.to_owned()), cache_verified: AtomicU8::new(0) }
+    }
+
+    pub(super) fn set_cache_verified(&self, verified: Option<bool>) {
+        let code = match verified {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        self.cache_verified.store(code, Ordering::Relaxed);
+    }
+
+    pub(super) fn cache_verified(&self) -> Option<bool> {
+        match self.cache_verified.load(Ordering::Relaxed) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
     }
 
     pub(super) fn stage_text(&self) -> String {
@@ -59,6 +81,13 @@ pub(crate) struct StagedConnection {
     locator: String,
     name: String,
     generation: u64,
+}
+
+#[cfg(test)]
+impl StagedConnection {
+    pub(crate) fn for_test(snapshot: Snapshot, locator: String, name: String, generation: u64) -> Self {
+        Self { snapshot, locator, name, generation }
+    }
 }
 
 pub(super) fn default_selection() -> Selection {
@@ -244,12 +273,20 @@ impl Sources {
                 if let Some(roots) = cleanup {
                     lease.prune(&roots, &worker.cancelled);
                 }
-                let result = fetch(&lease.root, selection, previous.as_ref(), &worker.cancelled, |stage| {
-                    if let Ok(mut value) = worker.stage.lock() {
-                        *value = stage.to_owned();
-                    }
-                    ctx.request_repaint();
-                })
+                let mut cache_verified = None;
+                let result = fetch_with_cache_status(
+                    &lease.root,
+                    selection,
+                    previous.as_ref(),
+                    &worker.cancelled,
+                    |stage| {
+                        if let Ok(mut value) = worker.stage.lock() {
+                            *value = stage.to_owned();
+                        }
+                        ctx.request_repaint();
+                    },
+                    &mut cache_verified,
+                )
                 .and_then(|(parsed, snapshot)| {
                     let locator = format!("{PREFIX}{}", serde_json::to_string(&snapshot).map_err(|e| e.to_string())?);
                     if locator.len() > MAX_PATH_BYTES {
@@ -257,6 +294,7 @@ impl Sources {
                     }
                     Ok(Some((Arc::new(parsed), Some(locator), false)))
                 });
+                worker.set_cache_verified(cache_verified);
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
@@ -453,6 +491,7 @@ impl PcbApp {
         }
         self.session.install_library_source(&source_id, source).map_err(|e| e.to_string())?;
         self.library_sources.deferred.remove(&source_id);
+        self.library_sources.git.cache_unverified.remove(&source_id);
         self.library_sources.failed_names.remove(&source_id);
         self.library_sources.statuses.insert(source_id.clone(), "Available".into());
         self.library_sources.registered.retain(|r| r.source != source_id);

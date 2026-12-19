@@ -414,6 +414,8 @@ fn offline_restore_keeps_a_dependent_pair_blocked_by_a_disputing_library_until_r
     for id in ["bad", "left", "right"] {
         assert!(errors[id].contains("Unavailable"), "{errors:?}");
     }
+    assert!(errors["left"].contains("Conflicting") && errors["left"].contains("parts-demo/resistor r1") && errors["left"].contains("bad"), "{errors:?}");
+    assert!(errors["bad"].contains("Conflicting") && errors["bad"].contains("parts-demo/resistor r1") && errors["bad"].contains("left"), "{errors:?}");
     assert_eq!(session.libraries().generation(), generation);
     for id in ["resistor", "additional"] {
         assert!(session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":id,"definition_revision":1})).is_err());
@@ -1258,6 +1260,85 @@ fn revision_history_limit_rejects_reload_atomically() {
     assert_eq!(catalog.generation(), generation);
     assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
     assert_eq!(catalog.search("sot-23", Some(Kind::Model))[0].1.file, current_path);
+}
+
+/// Merging retained Git history into a registration already at `MAX_FILES` enforces the cap even
+/// for a manifest-only replacement: an identical retained key still fits, while a distinct key
+/// fails without changing the prior registration or catalog generation.
+#[test]
+fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
+    let mut files = documents();
+    files.retain(|path, _| path == "library.json");
+    let mut record: Value = serde_json::from_str(&model("local-demo", 'a')).unwrap();
+    for revision in 1..=MAX_FILES {
+        record["revision"] = json!(revision);
+        files.insert(format!("models/sot-23.r{revision}.json"), record.to_string());
+    }
+    let mut catalog = Catalog::default();
+    let initial = Arc::new(NativeSource::load(&files).unwrap());
+    catalog.install("personal", initial.clone()).unwrap();
+    let existing_key = initial.items()[0].key.clone();
+    let existing_hex = format!("{:x}", initial.items()[0].digest);
+
+    // A manifest-only Git snapshot retaining an already-observed key fits within MAX_FILES.
+    let manifest_only: Documents = Documents::from([("library.json".into(), files["library.json"].clone())]);
+    let mut same_history = GitHistory::default();
+    same_history.items.insert(existing_key, existing_hex.clone());
+    let mut same_source = NativeSource::load(&manifest_only).unwrap();
+    same_source.set_git_origin(GitOrigin {
+        origin: "https://example.invalid/lib.git".into(),
+        commit: "a".repeat(40),
+        folder: String::new(),
+        snapshot_sha256: "1".repeat(64),
+    });
+    same_source.extend_git_history(same_history).unwrap();
+    catalog.install("personal", Arc::new(same_source)).unwrap();
+    assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
+
+    // A manifest-only Git snapshot introducing one distinct retained key exceeds MAX_FILES and
+    // leaves the previous registration and generation unchanged.
+    let generation = catalog.generation();
+    let snapshot = catalog.sources["personal"].clone();
+    let mut extra_history = GitHistory::default();
+    extra_history.items.insert(Key { library: "local-demo".into(), kind: Kind::Model, id: "sot-23".into(), revision: (MAX_FILES + 1) as u32 }, existing_hex);
+    let mut over_cap = NativeSource::load(&manifest_only).unwrap();
+    over_cap.set_git_origin(GitOrigin {
+        origin: "https://example.invalid/lib.git".into(),
+        commit: "b".repeat(40),
+        folder: String::new(),
+        snapshot_sha256: "2".repeat(64),
+    });
+    over_cap.extend_git_history(extra_history).unwrap();
+    let error = catalog.install("personal", Arc::new(over_cap)).unwrap_err();
+    assert!(matches!(error, CommandError::CapExceeded(message) if message.contains("distinct revisions")));
+    assert_eq!(catalog.generation(), generation);
+    assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
+    assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
+}
+
+/// Offline restore never overwrites a live source already loaded under the same ID (for example
+/// via `library.load_source` after startup deferred an older cached snapshot).
+#[test]
+fn offline_restore_does_not_overwrite_live_source_installed_under_same_id() {
+    let mut consumer = resistor_documents();
+    let symbol = consumer.remove("symbols/resistor.json").unwrap();
+    let provider = Documents::from([("library.json".into(), consumer["library.json"].clone()), ("symbols/resistor.json".into(), symbol)]);
+    let mut session = Session::default();
+    let mut deferred = BTreeMap::from([("shared-id".into(), git(consumer))]);
+    assert!(session.install_library_source("shared-id", deferred["shared-id"].clone()).is_err());
+
+    // A live engine command installs a different source under the same ID and satisfies dependencies.
+    let live_docs = documents();
+    session.execute(LOAD, &json!({"source":"shared-id","documents":live_docs})).unwrap();
+    session.execute(LOAD, &json!({"source":"provider","documents":provider})).unwrap();
+    let live_generation = session.libraries().generation();
+    let live_source = session.libraries().sources["shared-id"].clone();
+
+    let errors = session.restore_git_sources(&mut deferred);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(deferred.is_empty(), "superseded deferred entry should be dropped");
+    assert_eq!(session.libraries().generation(), live_generation);
+    assert!(Arc::ptr_eq(&session.libraries().sources["shared-id"], &live_source));
 }
 
 /// The session has no source-count cap: forty distinct external libraries load and stay searchable.

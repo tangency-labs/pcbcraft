@@ -398,6 +398,8 @@ impl Sources {
             // Removing an uninstalled peer changes the retry set, not the catalog generation.
             self.git.retry_generation = None;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.git.cache_unverified.remove(source);
         self.statuses.remove(source);
         self.failed_names.remove(source);
         let _ = session.execute(sources::REMOVE, &json!({"source":source}));
@@ -415,7 +417,11 @@ impl Sources {
             #[cfg(not(target_arch = "wasm32"))]
             let mode = if matches!(&result, Err(TryRecvError::Empty)) { git::WorkerMode::Direct } else { std::mem::take(&mut self.git.worker_mode) };
             #[cfg(not(target_arch = "wasm32"))]
-            let result = if active.as_ref().is_some_and(|p| p.cancelled.load(std::sync::atomic::Ordering::Relaxed)) { Ok(Ok(None)) } else { result };
+            let cancelled = active.as_ref().is_some_and(|p| p.cancelled.load(std::sync::atomic::Ordering::Relaxed));
+            #[cfg(not(target_arch = "wasm32"))]
+            let cache_verified = if cancelled { None } else { active.as_ref().and_then(|p| p.cache_verified()) };
+            #[cfg(not(target_arch = "wasm32"))]
+            let result = if cancelled { Ok(Ok(None)) } else { result };
             #[cfg(not(target_arch = "wasm32"))]
             if mode == git::WorkerMode::Preview {
                 if let Some(job) = self.job.take() {
@@ -451,10 +457,36 @@ impl Sources {
                     if let Some(job) = self.job.take()
                         && self.statuses.contains_key(&job.source)
                     {
-                        if job.generation != session.libraries().generation() {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let startup_git_cache = !preserve
+                            && matches!(
+                                &result,
+                                Ok(Some((_, Some(path), false)))
+                                    if path.starts_with(git::PREFIX)
+                                        && self.registered.iter().any(|r| r.source == job.source && r.path == *path)
+                            );
+                        #[cfg(target_arch = "wasm32")]
+                        let startup_git_cache = false;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if startup_git_cache && session.libraries().has_available_source(&job.source) {
+                            self.deferred.remove(&job.source);
+                            self.git.cache_unverified.remove(&job.source);
+                            self.statuses.insert(job.source, "Available".into());
+                            ctx.request_repaint();
+                            return;
+                        }
+                        if job.generation != session.libraries().generation() && !startup_git_cache {
                             self.statuses.insert(job.source, "Library sources changed during loading; load this source again".into());
                             ctx.request_repaint();
                             return;
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(verified) = cache_verified {
+                            if verified {
+                                self.git.cache_unverified.remove(&job.source);
+                            } else if self.registered.iter().any(|r| r.source == job.source) {
+                                self.git.cache_unverified.insert(job.source.clone());
+                            }
                         }
                         let picked = job.picked.as_ref().and_then(|picked| picked.get().cloned());
                         let empty = job.empty.as_ref().and_then(|empty| empty.get().cloned());
@@ -475,7 +507,10 @@ impl Sources {
                                     match session.install_library_source(&job.source, source.clone()) {
                                         Ok(()) => {
                                             #[cfg(not(target_arch = "wasm32"))]
-                                            self.deferred.remove(&job.source);
+                                            {
+                                                self.deferred.remove(&job.source);
+                                                self.git.cache_unverified.remove(&job.source);
+                                            }
                                             self.failed_names.remove(&job.source);
                                             self.statuses.insert(job.source.clone(), "Available".into());
                                             if let Some(registration) = registration {
@@ -552,15 +587,36 @@ impl Sources {
             && !self.deferred.is_empty()
             && self.git.retry_generation != Some(session.libraries().generation())
         {
-            let ids: Vec<_> = self.deferred.keys().cloned().collect();
-            // The restore repeats its own passes while one installs anything. Record the generation
-            // only after the whole call; a later catalog change or a removal runs it again.
-            let mut errors = session.restore_git_sources(&mut self.deferred);
-            self.git.retry_generation = Some(session.libraries().generation());
-            for id in ids {
-                let status = errors.remove(&id).unwrap_or_else(|| "Available".into());
-                self.statuses.insert(id, status);
+            // Drop deferred entries superseded by a live source already loaded under the same ID
+            // (for example via the engine `library.load_source` command) so offline restore never
+            // overwrites a live occupant.
+            let superseded: Vec<_> = self.deferred.keys().filter(|id| session.libraries().has_available_source(id)).cloned().collect();
+            for id in superseded {
+                self.deferred.remove(&id);
+                self.git.cache_unverified.remove(&id);
+                if self.registered.iter().any(|r| r.source == id) {
+                    self.statuses.insert(id, "Available".into());
+                } else {
+                    self.statuses.remove(&id);
+                }
             }
+            if !self.deferred.is_empty() {
+                let ids: Vec<_> = self.deferred.keys().cloned().collect();
+                // The restore repeats its own passes while one installs anything. Record the generation
+                // only after the whole call; a later catalog change or a removal runs it again.
+                let mut errors = session.restore_git_sources(&mut self.deferred);
+                for id in ids {
+                    let status = match errors.remove(&id) {
+                        Some(error) => error,
+                        None => {
+                            self.git.cache_unverified.remove(&id);
+                            "Available".into()
+                        }
+                    };
+                    self.statuses.insert(id, status);
+                }
+            }
+            self.git.retry_generation = Some(session.libraries().generation());
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.job.is_none() && self.mutation.is_none() && !self.pending.is_empty() {

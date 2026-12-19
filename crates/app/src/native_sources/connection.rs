@@ -3,7 +3,7 @@
 //! Adding another provider later adds one entry to [`Provider`] and [`PROVIDERS`].
 //! Provider-specific fields, authentication, caching and pinning stay in each provider's module.
 use super::git;
-use crate::{Dialog, PcbApp, dialog_target};
+use crate::{Dialog, PcbApp, ViewId, dialog_target};
 use pcbcraft_chrome::{Tokens, controls, library_workspace as chrome, shell};
 use std::sync::Arc;
 
@@ -111,15 +111,25 @@ enum Step {
 #[derive(Debug)]
 pub(crate) struct Flow {
     step: Step,
+    view: Option<ViewId>,
 }
 
 impl Flow {
     pub(crate) fn choose_provider() -> Self {
-        Self { step: Step::ChooseProvider }
+        Self { step: Step::ChooseProvider, view: None }
     }
 
     pub(crate) fn for_provider(provider: Provider) -> Self {
-        Self { step: Step::Configure { form: provider.default_form(), testing: false, error: None } }
+        Self { step: Step::Configure { form: provider.default_form(), testing: false, error: None }, view: None }
+    }
+
+    pub(crate) fn with_view(mut self, view: ViewId) -> Self {
+        self.view = Some(view);
+        self
+    }
+
+    pub(crate) fn view(&self) -> Option<ViewId> {
+        self.view
     }
 
     pub(crate) fn has_staged_preview(&self) -> bool {
@@ -183,7 +193,8 @@ impl PcbApp {
             return;
         }
         self.library_sources.clear_staged_git_preview();
-        let flow = provider.map_or_else(Flow::choose_provider, Flow::for_provider);
+        let view = self.views.active.id();
+        let flow = provider.map_or_else(Flow::choose_provider, Flow::for_provider).with_view(view);
         self.dialog = Dialog::AddConnection(Box::new(flow));
     }
 
@@ -211,15 +222,17 @@ impl PcbApp {
     /// Apply a completed background save verification only while the Add connection preview is
     /// still actively waiting for it; orphaned or cancelled completions leave the catalog intact.
     pub(crate) fn finish_connection_save(&mut self, ctx: &egui::Context, outcome: SaveOutcome) {
-        if !matches!(&self.dialog, Dialog::AddConnection(flow) if flow.is_saving()) {
-            return;
-        }
+        let initiating_view = match &self.dialog {
+            Dialog::AddConnection(flow) if flow.is_saving() => flow.view(),
+            _ => return,
+        };
         match outcome {
             SaveOutcome::Ready { source_id, source, locator, generation } => {
                 match self.commit_verified_git_connection(ctx, source_id, source, locator, generation) {
                     Ok(source_id) => {
                         self.dialog = Dialog::None;
-                        self.select_library_source(source_id);
+                        self.select_library_source(initiating_view, source_id);
+                        self.repaint_editors(ctx);
                         self.message = None;
                     }
                     Err(error) => {
@@ -372,7 +385,7 @@ impl PcbApp {
         }
         if let Some(provider) = actions.picked {
             self.library_sources.clear_staged_git_preview();
-            flow = Flow::for_provider(provider);
+            flow.step = Step::Configure { form: provider.default_form(), testing: false, error: None };
         } else if actions.back {
             self.library_sources.clear_staged_git_preview();
             flow.step = match flow.step {

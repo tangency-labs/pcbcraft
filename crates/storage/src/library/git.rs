@@ -42,8 +42,25 @@ pub struct Selection {
     pub folder: String,
 }
 
-fn safe_path(path: &str) -> bool {
-    path.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+/// Pre-validate a fully qualified `refs/heads/...` or `refs/tags/...` name separately from
+/// subfolder paths so valid Git refs (including `+`, e.g. `refs/heads/release+fix`) can reach
+/// `git check-ref-format`, while rejecting control bytes, whitespace, refspec metacharacters
+/// and malformed segments before spawning Git.
+fn safe_ref(reference: &str) -> bool {
+    let Some(rest) = reference.strip_prefix("refs/heads/").or_else(|| reference.strip_prefix("refs/tags/")) else {
+        return false;
+    };
+    !rest.is_empty()
+        && reference.len() <= 256
+        && !reference.contains("..")
+        && !reference.contains("@{")
+        && !reference.ends_with('.')
+        && rest.split('/').all(|segment| {
+            !segment.is_empty()
+                && !segment.starts_with('.')
+                && !segment.ends_with(".lock")
+                && segment.bytes().all(|b| b.is_ascii_graphic() && !b"~^:?*[\\".contains(&b))
+        })
 }
 
 impl Selection {
@@ -51,9 +68,7 @@ impl Selection {
     pub fn validate(&self) -> Result<(), String> {
         if !GitOrigin::valid_location(&self.origin, &self.folder)
             || !(self.origin.starts_with("https://") || Path::new(&self.origin).is_absolute())
-            || self.reference.len() > 256
-            || !safe_path(&self.reference)
-            || !(self.reference.starts_with("refs/heads/") || self.reference.starts_with("refs/tags/"))
+            || !safe_ref(&self.reference)
         {
             return Err("Use a credential-free HTTPS URL or absolute path, refs/heads/name or refs/tags/name and an optional relative folder".into());
         }
@@ -123,6 +138,7 @@ impl Snapshot {
         if source.extend_git_history(cached.history.clone())? != &cached.history {
             return Err("Invalid Git revision history".into());
         }
+        check_cancel()?;
         Ok((source, cached.history))
     }
 
@@ -181,13 +197,13 @@ impl Fetch<'_> {
 
     fn run(&self, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
         self.checkpoint()?;
+        let fetching = args.first() == Some(&"fetch");
         let mut output = tempfile::tempfile_in(self.root).map_err(|e| e.to_string())?;
+        let stderr = fetching.then(|| tempfile::tempfile_in(self.root)).transpose().map_err(|e| e.to_string())?;
         let mut command = Command::new("git");
         command.env_remove("GIT_SSL_NO_VERIFY").args(["-c", "http.sslVerify=true"]);
         // URL-specific settings outrank even a command-line global http.sslVerify.
-        if args.first() == Some(&"fetch")
-            && let Some(origin) = args.iter().find(|s| s.starts_with("https://"))
-        {
+        if fetching && let Some(origin) = args.iter().find(|s| s.starts_with("https://")) {
             command.arg("-c").arg(format!("http.{origin}.sslVerify=true"));
         }
         command
@@ -205,9 +221,13 @@ impl Fetch<'_> {
             .args(["-c", "core.hooksPath=disabled-hooks", "-c", "gc.auto=0", "-c", "fetch.fsckObjects=true", "-c", "fetch.unpackLimit=1"])
             .args(args)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .stdout(output.try_clone().map_err(|e| e.to_string())?);
-        self.supervise(command, args.first() == Some(&"fetch"), &output, limit)?;
+        if let Some(err) = &stderr {
+            command.stderr(err.try_clone().map_err(|e| e.to_string())?);
+        } else {
+            command.stderr(Stdio::null());
+        }
+        self.supervise(command, fetching, &output, stderr.as_ref(), limit)?;
         use std::io::Seek;
         output.rewind().map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();
@@ -218,7 +238,7 @@ impl Fetch<'_> {
         Ok(bytes)
     }
 
-    fn supervise(&self, command: Command, fetching: bool, output: &fs::File, limit: usize) -> Result<(), String> {
+    fn supervise(&self, command: Command, fetching: bool, output: &fs::File, stderr: Option<&fs::File>, limit: usize) -> Result<(), String> {
         let mut group = CommandWrap::from(command);
         #[cfg(unix)]
         group.wrap(process_wrap::std::ProcessGroup::leader());
@@ -230,6 +250,13 @@ impl Fetch<'_> {
                 .checkpoint()
                 .and_then(|()| if fetching { self.check_pack() } else { Ok(()) })
                 .and_then(|()| if output.metadata().is_ok_and(|m| m.len() <= limit as u64) { Ok(()) } else { Err("Git output exceeds limit".into()) })
+                .and_then(|()| {
+                    if stderr.is_none_or(|err| err.metadata().is_ok_and(|m| m.len() <= (1 << 20))) {
+                        Ok(())
+                    } else {
+                        Err("Git diagnostic output exceeds limit".into())
+                    }
+                })
                 .and_then(|()| child.try_wait().map_err(|e| e.to_string()));
             match result {
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),
@@ -237,11 +264,20 @@ impl Fetch<'_> {
                     // A Unix leader can exit before its helpers; finish the group too.
                     #[cfg(unix)]
                     let _ = child.start_kill();
-                    return if status.success() {
-                        Ok(())
-                    } else {
-                        Err("Git operation failed; check authentication, network, selection and branch history".into())
-                    };
+                    if status.success() {
+                        return Ok(());
+                    }
+                    if let Some(mut err) = stderr.and_then(|file| file.try_clone().ok()) {
+                        use std::io::Seek;
+                        let mut diag = Vec::new();
+                        if err.rewind().is_ok() && err.take(8192).read_to_end(&mut diag).is_ok() {
+                            let text = String::from_utf8_lossy(&diag).to_ascii_lowercase();
+                            if text.contains("mismatched algorithms") {
+                                return Err("Unsupported Git object format (SHA-256 repositories are not supported)".into());
+                            }
+                        }
+                    }
+                    return Err("Git operation failed; check authentication, network, selection and branch history".into());
                 }
                 Err(error) => {
                     let _ = child.kill();
@@ -308,13 +344,42 @@ pub fn fetch(
     cancel: &AtomicBool,
     progress: impl Fn(&str),
 ) -> Result<(NativeSource, Snapshot), String> {
+    let mut previous_cache_verified = None;
+    fetch_with_cache_status(cache, selection, previous, cancel, progress, &mut previous_cache_verified)
+}
+
+/// Fetch a single selection and report whether an existing cached snapshot passed (`Some(true)`)
+/// or failed (`Some(false)`) integrity verification independently of remote fetch errors.
+pub fn fetch_with_cache_status(
+    cache: &Path,
+    selection: Selection,
+    previous: Option<&Snapshot>,
+    cancel: &AtomicBool,
+    progress: impl Fn(&str),
+    previous_cache_verified: &mut Option<bool>,
+) -> Result<(NativeSource, Snapshot), String> {
+    *previous_cache_verified = None;
     selection.validate()?;
     progress("Checking Git cache");
-    let old = previous.map(|s| s.read_cache_checked(cache, Some(cancel))).transpose()?;
+    let old = match previous {
+        Some(last) => match last.read_cache_checked(cache, Some(cancel)) {
+            Ok(old) => {
+                *previous_cache_verified = Some(true);
+                Some(old)
+            }
+            Err(error) => {
+                if !cancel.load(Ordering::Relaxed) {
+                    *previous_cache_verified = Some(false);
+                }
+                return Err(error);
+            }
+        },
+        None => None,
+    };
     fs::create_dir_all(cache).map_err(|e| e.to_string())?;
     let tmp = tempfile::tempdir_in(cache).map_err(|e| e.to_string())?;
     let git = Fetch { root: tmp.path(), cancel, start: Instant::now() };
-    git.run(&["init", "--quiet", "--bare", "--template="], 1024)?;
+    git.run(&["-c", "init.defaultObjectFormat=sha1", "init", "--quiet", "--bare", "--template="], 1024)?;
     git.run(&["check-ref-format", &selection.reference], 1024)?;
     git.check_origin(&selection.origin)?;
     progress("Fetching Git revision");
@@ -409,10 +474,20 @@ pub fn fetch(
         if e.error.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(e.error.to_string());
         }
-        snapshot.reopen(cache)?;
+        if let Err(error) = snapshot.reopen_cancellable(cache, cancel) {
+            if previous.is_some_and(|last| last.same_file(&snapshot)) && !cancel.load(Ordering::Relaxed) {
+                *previous_cache_verified = Some(false);
+            }
+            return Err(error);
+        }
     }
-    if let Some(last) = previous {
-        last.reopen(cache)?;
+    if let Some(last) = previous
+        && let Err(error) = last.reopen_cancellable(cache, cancel)
+    {
+        if !cancel.load(Ordering::Relaxed) {
+            *previous_cache_verified = Some(false);
+        }
+        return Err(error);
     }
     git.checkpoint()?;
     Ok((source, snapshot))
@@ -446,7 +521,7 @@ fn cancellation_closes_blocked_helpers_before_worker_reuse() -> std::io::Result<
     let mut command = Command::new("sh");
     command.args(["-c", "(printf x; exec sleep 30) & wait"]).stdout(OwnedFd::from(writer));
     std::thread::scope(|scope| -> std::io::Result<()> {
-        let worker = scope.spawn(|| git.supervise(command, false, &output, 1024));
+        let worker = scope.spawn(|| git.supervise(command, false, &output, None, 1024));
         reader.read_exact(&mut [0])?;
         cancel.store(true, Ordering::Relaxed);
         assert!(matches!(worker.join(), Ok(Err(error)) if error.contains("cancelled")));
@@ -454,4 +529,93 @@ fn cancellation_closes_blocked_helpers_before_worker_reuse() -> std::io::Result<
         assert_eq!(reader.read(&mut [0])?, 0);
         Ok(())
     })
+}
+
+#[cfg(test)]
+#[test]
+fn accept_valid_git_refs_with_plus_and_reject_unsafe_refs() -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let cancel = AtomicBool::new(false);
+    let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
+    git.run(&["-c", "init.defaultObjectFormat=sha1", "init", "--quiet", "--bare", "--template="], 1024)?;
+    for valid in ["refs/heads/release+fix", "refs/tags/v1.0.0+build.1", "refs/heads/team/release+1"] {
+        let selection = Selection { origin: "https://example.invalid/lib.git".into(), reference: valid.into(), folder: String::new() };
+        selection.validate()?;
+        git.run(&["check-ref-format", valid], 1024)?;
+    }
+    for invalid in [
+        "refs/heads/",
+        "refs/tags/",
+        "refs/other/release+fix",
+        "refs/heads/a:b",
+        "refs/heads/a..b",
+        "refs/heads/a b",
+        "refs/heads/foo@{0}",
+        "refs/heads/.hidden",
+        "refs/heads/end.lock",
+        "refs/heads/trailing.",
+        &format!("refs/heads/{}", "a".repeat(250)),
+    ] {
+        let selection = Selection { origin: "https://example.invalid/lib.git".into(), reference: invalid.into(), folder: String::new() };
+        assert!(selection.validate().is_err(), "expected {invalid:?} to fail validation");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn distinguish_sha256_object_format_mismatch_from_generic_fetch_errors() -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let remote = root.path().join("sha256-remote");
+    let cache = root.path().join("cache");
+    let empty_config = root.path().join("empty.gitconfig");
+    fs::create_dir(&remote).map_err(|e| e.to_string())?;
+    fs::write(&empty_config, "").map_err(|e| e.to_string())?;
+
+    let run_git = |args: &[&str], input: &str| -> Result<String, String> {
+        let mut command = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
+            .current_dir(&remote)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", &empty_config)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .arg("-c")
+            .arg(format!("core.excludesFile={}", empty_config.display()))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+
+    if run_git(&["init", "--quiet", "--object-format=sha256", "--template="], "").is_err() {
+        return Ok(());
+    }
+    fs::write(remote.join("library.json"), r#"{"format":"pcbcraft-library/1","id":"sha256-demo","name":"SHA256","license":"MIT"}"#)
+        .map_err(|e| e.to_string())?;
+    run_git(&["add", "library.json"], "")?;
+    let tree = run_git(&["write-tree"], "")?;
+    let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
+    let commit = run_git(&["hash-object", "-w", "-t", "commit", "--stdin"], &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInit\n"))?;
+    run_git(&["update-ref", "refs/heads/main", &commit], "")?;
+
+    let selection = Selection { origin: remote.to_str().ok_or("utf8")?.into(), reference: "refs/heads/main".into(), folder: String::new() };
+    let cancel = AtomicBool::new(false);
+    let error = fetch(&cache, selection, None, &cancel, |_| {}).unwrap_err();
+    assert!(error.contains("SHA-256"), "expected SHA-256 unsupported error, got: {error}");
+    Ok(())
 }

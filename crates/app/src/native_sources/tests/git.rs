@@ -10,13 +10,28 @@ use std::{
 };
 
 fn git(root: &Path, args: &[&str], input: &str) -> String {
+    let empty_config = root.parent().unwrap_or(root).join("empty.gitconfig");
+    if !empty_config.exists() {
+        fs::write(&empty_config, "").unwrap();
+    }
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
             command.env_remove(key);
         }
     }
-    let mut child = command.current_dir(root).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = command
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_SYSTEM", &empty_config)
+        .env("GIT_CONFIG_GLOBAL", &empty_config)
+        .arg("-c")
+        .arg(format!("core.excludesFile={}", empty_config.display()))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
@@ -887,4 +902,79 @@ fn staged_git_preview_survives_prune_and_verifies_cache_before_save() {
     let saved_snapshot = snapshot_details(&app.library_sources.registered[0].path).unwrap();
     lease.prune(&app.library_sources.cleanup_roots(None).unwrap(), &cancel);
     assert_eq!(saved_snapshot.reopen(&cache).unwrap().items().len(), 4);
+}
+
+/// A verified startup Git cache snapshot survives an unrelated catalog generation change while in
+/// flight (for example toggling a built-in library preference) without needing a remote Git fetch,
+/// and never overwrites a live source later installed under the same ID.
+#[test]
+fn startup_git_cache_revalidates_across_unrelated_generation_change_and_respects_live_occupant() {
+    use crate::native_sources::git::{CacheLease, PREFIX};
+
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--template="], "");
+    for (rel, text) in [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+    ] {
+        let path = remote.join("native").join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    revision(&remote, None);
+    let selection = Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let cancel = AtomicBool::new(false);
+    let (_, snapshot) = fetch(&cache, selection, None, &cancel, |_| {}).unwrap();
+    // Remote becomes unavailable offline.
+    fs::remove_dir_all(&remote).unwrap();
+
+    let locator = format!("{PREFIX}{}", serde_json::to_string(&snapshot).unwrap());
+    let saved = json!([{"source": "git-startup", "path": locator, "name": "Native Parts Demo"}]).to_string();
+
+    // 1. Unrelated built-in preference change bumps catalog generation while the startup cache read
+    //    is in flight; the verified snapshot still installs against the current catalog.
+    let mut app = PcbApp::default();
+    app.library_sources = Sources::restore(Some(saved.clone()));
+    app.library_sources.git.test_cache = Some(cache.clone());
+    app.set_git_cache_lease(Some(CacheLease::open(cache.clone()).unwrap()));
+    let ctx = egui::Context::default();
+    app.library_sources.poll(&mut app.session, &ctx);
+    assert!(app.library_sources.job.is_some(), "startup cache read should be in flight");
+    // Unrelated catalog change increments generation while the startup read is still in flight.
+    app.session.set_builtin_library_enabled("basic-components", false).unwrap();
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10);
+        app.library_sources.poll(&mut app.session, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.library_sources.statuses.get("git-startup").map(String::as_str), Some("Available"));
+    assert!(!app.session.libraries().source_items("git-startup").is_empty());
+
+    // 2. If a live engine load installs a different source under the same ID while startup cache
+    //    read is in flight, the stale startup snapshot must not overwrite the live occupant.
+    let mut app = PcbApp::default();
+    app.library_sources = Sources::restore(Some(saved));
+    app.library_sources.git.test_cache = Some(cache.clone());
+    app.set_git_cache_lease(Some(CacheLease::open(cache).unwrap()));
+    app.library_sources.poll(&mut app.session, &ctx);
+    assert!(app.library_sources.job.is_some());
+    let live_docs = documents();
+    app.session.execute(sources::LOAD, &json!({"source": "git-startup", "documents": live_docs})).unwrap();
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10);
+        app.library_sources.poll(&mut app.session, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let loaded = app.session.libraries().inspect();
+    let row = loaded.as_array().unwrap().iter().find(|s| s["source"] == "git-startup").unwrap();
+    assert_eq!(row["library"], "workshop", "live engine source must not be overwritten by startup Git cache");
+    assert_eq!(row["available"], true);
 }

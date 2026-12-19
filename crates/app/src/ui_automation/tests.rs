@@ -219,12 +219,23 @@ fn add_connection_git_flow_uses_live_handles_and_named_input() {
     let remote = root.path().join("upstream");
     let cache = root.path().join("snapshots");
     std::fs::create_dir(&remote).unwrap();
+    let empty_config = root.path().join("empty.gitconfig");
+    std::fs::write(&empty_config, "").unwrap();
     let git = |dir: &std::path::Path, args: &[&str], stdin: &str| {
         use std::io::Write;
-        let mut child = std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
             .current_dir(dir)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", &empty_config)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .arg("-c")
+            .arg(format!("core.excludesFile={}", empty_config.display()))
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
