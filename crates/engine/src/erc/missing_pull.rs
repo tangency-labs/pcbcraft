@@ -1,7 +1,7 @@
-//! Open-collector and open-emitter nets without a pull element (`missing_pull`).
+//! Open-collector and open-emitter nets without a pull resistor (`missing_pull`).
 //!
 //! An `open_collector` or `open_emitter` pin drives its net to one level only; without a pull
-//! element the net floats at the other. The rule evaluates hierarchy-resolved schematic nets
+//! resistor the net floats at the other. The rule evaluates hierarchy-resolved schematic nets
 //! ([`Project::electrical_connectivity`]) and warns once per wired or named net that has one or
 //! more such pins and none of the following:
 //!
@@ -9,19 +9,29 @@
 //!   between it and the open pins is [`super::multiply_driven`]'s finding. `tri_state` and
 //!   `bidirectional` pins can release the net, so they do not exempt it.
 //! - a declared supply on the net itself: a power symbol's terminal or a `power_out` pin.
-//! - a pull element: a part with exactly two logical pins, both effectively `passive`, with one
-//!   pin on this net and the other on a net with a declared supply.
+//! - a pull resistor: a two-terminal part whose pins are both effectively `passive` and whose
+//!   symbol definition carries positive resistor identity — either an explicit `simulation` binding
+//!   with `model: "resistor"` ([`SimulationModel::Resistor`]), or a bundled resistor definition
+//!   (`resistor` or `resistor-iec` in `basic-components`, including legacy `starter` saves; an
+//!   explicit non-resistor `simulation` binding disqualifies the part) — with one pin on this net
+//!   and the other on a net with a declared supply.
 //!
 //! Supplies are resolved from declared symbol behavior and electrical types, never from net or
 //! display names. Pin types carry no rail voltage, so polarity is not checked: a pull to any
-//! supply satisfies open-collector and open-emitter nets alike. Any two-terminal passive part
-//! counts as a pull element; passives with more terminals, such as resistor arrays, are not
-//! recognised and their nets may still warn. Hierarchical interfaces join nets but neither drive
-//! nor pull them. Classification uses each logical pin's selected function, or its primary type
-//! when unselected. Bare shared contacts without a wire or name stay with `no_connect`.
+//! supply satisfies open-collector and open-emitter nets alike. Non-resistive two-terminal
+//! passives (such as capacitors, inductors, diodes, fuses and switches), custom symbols without
+//! a `resistor` simulation binding, and multi-terminal passives such as resistor arrays or
+//! potentiometers are not recognised as pull resistors and their nets still warn; reference
+//! prefixes and display names never qualify a part. Hierarchical interfaces join nets but neither
+//! drive nor pull them. Classification uses each logical pin's selected function, or its primary
+//! type when unselected. Bare shared contacts without a wire or name stay with `no_connect`.
 
 use super::net_pins::{self, NetScope, Order, PinIndex};
-use crate::{Project, schematic::ElectricalType};
+use crate::{
+    Project,
+    library::{self, SimulationModel},
+    schematic::{ElectricalType, SymbolDefinition},
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,14 +41,27 @@ pub use super::undriven_input::{MAX_FINDINGS, MAX_PINS_PER_FINDING};
 /// Stable machine rule identity for the missing-pull check.
 pub const RULE_ID: &str = "missing_pull";
 
-/// Whether a pin electrical type drives only one level and so needs a pull element on its net.
+/// Whether a pin electrical type drives only one level and so needs a pull resistor on its net.
 pub const fn is_open(electrical_type: ElectricalType) -> bool {
     matches!(electrical_type, ElectricalType::OpenCollector | ElectricalType::OpenEmitter)
 }
 
-/// Whether a pin electrical type drives both levels, so its net needs no pull element.
+/// Whether a pin electrical type drives both levels, so its net needs no pull resistor.
 pub const fn is_push_pull(electrical_type: ElectricalType) -> bool {
     matches!(electrical_type, ElectricalType::Output | ElectricalType::PowerOut)
+}
+
+/// Whether a symbol definition carries positive machine-checked resistor identity.
+///
+/// An explicit `simulation` binding is authoritative (`SimulationModel::Resistor` accepts and any
+/// other model rejects). Without one, only the bundled resistor definitions (`resistor` and
+/// `resistor-iec` in `basic-components`, including legacy `starter` saves) qualify. Display names,
+/// reference prefixes and bare two-terminal passive pin types never qualify on their own.
+fn is_resistor_definition(definition: &SymbolDefinition) -> bool {
+    if let Some(binding) = &definition.simulation {
+        return binding.model == SimulationModel::Resistor;
+    }
+    library::compatibility::current_id(&definition.library) == "basic-components" && matches!(definition.id.as_str(), "resistor" | "resistor-iec")
 }
 
 /// One missing-pull finding covering a single resolved electrical net.
@@ -67,8 +90,8 @@ pub struct Report {
 }
 
 /// Logical pins that hold their net at a supply level on their own: every pin on a net with a
-/// declared supply, and the near pin of each two-terminal passive part whose other pin is on such
-/// a net. One pass over the terminals and one over the parts; no pin pairs are compared.
+/// declared supply, and the near pin of each recognised pull resistor whose other pin is on such a
+/// net. One pass over the terminals and one over the parts; no pin pairs are compared.
 fn anchored_pins(project: &Project) -> BTreeSet<Order> {
     let electrical = project.borrowed_electrical_connectivity();
     let index = PinIndex::new(project);
@@ -86,7 +109,10 @@ fn anchored_pins(project: &Project) -> BTreeSet<Order> {
     let mut anchored: BTreeSet<Order> = net_of.keys().copied().filter(|&order| on_supply(order)).collect();
     for part in project.components() {
         let [first, second] = part.definition.pins() else { continue };
-        if project.effective_pin(part, first).1 != ElectricalType::Passive || project.effective_pin(part, second).1 != ElectricalType::Passive {
+        if !is_resistor_definition(&part.definition)
+            || project.effective_pin(part, first).1 != ElectricalType::Passive
+            || project.effective_pin(part, second).1 != ElectricalType::Passive
+        {
             continue;
         }
         for (near, far) in [(0, 1), (1, 0)] {
