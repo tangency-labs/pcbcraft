@@ -162,8 +162,10 @@ the narrow strips and near-folded corners that fabrication export refuses
 (see below). A removed neck can split an island in two. An island with no
 part that wide is removed with reason
 `minimum_width`. Convex corners of the fill become arcs of half the width;
-wider copper and inside corners are unchanged. Thermal spokes narrower than the
-minimum width are removed as well, so keep the spoke width at least as large.
+wider copper and inside corners are unchanged. Thermal spokes are never drawn
+narrower than the minimum width: a spoke width from the zone, a net class, or a
+pad or footprint override that is narrower is raised to the minimum width, so
+the trim does not remove a pad's thermal connection.
 Copper exactly as wide as the minimum width is kept; at an odd width in
 nanometres, copper 1 nm narrower is kept too. Where such copper leaves
 the geometry kernel too thin a core to work with, that part of the island is
@@ -174,11 +176,10 @@ be trimmed as long as each part is within the geometry kernel's limits. An
 island that cannot be divided this way is trimmed as a whole, under the same limits.
 A thermal zone whose minimum width exceeds its spoke width is still accepted,
 but Properties shows a warning beside the field and fill inspection lists it
-under the zone's `warnings` with reason `min_width_exceeds_spoke_width`. The
-warning compares the zone's own spoke width; a pad or footprint override wider
-than the minimum width keeps that pad's spokes. It says the fill can remove the
-other spokes rather than that it will: on an island trimmed with a smaller
-radius (above), a spoke up to 6 µm narrower than the width can remain.
+under the zone's `warnings` with reason `min_width_exceeds_spoke_width`, saying
+that its spokes are drawn at the minimum width. The warning compares the zone's
+own spoke width; pad and footprint overrides are raised the same way without a
+warning, and an override wider than the minimum width keeps its own width.
 A zone on several copper layers applies its minimum width to each layer's fill
 separately, so a neck on any of its layers is removed there.
 The default of 0 leaves existing fills unchanged.
@@ -426,12 +427,26 @@ fill. Headless execution completes synchronously; the live editor schedules work
 and returns its pending state. `pcb.inspect_zone_fill` reports pending, ready, unfilled or
 unavailable without starting work; it is a query, so a read-only
 [headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone
-and each of its layers, the `layer`, its
-retained island count, `dropped` count and `removed` islands (`reason`,
+and each of its layers, `id`, `net`, `layer`, `priority`, its
+retained island count (`islands`), `dropped` count, `coverage_percent` (exact filled area
+divided by the on-board outline area, clamped to 0–100), `stitching_vias` (distinct net-filtered
+vias whose copper annulus touches a retained island) and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
 whose settings, with class thermal settings applied, are valid but probably unintended also lists `warnings`, each with
 a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
+
+In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** displaying a
+compact board overview above a table of each copper pour's net, layer, priority, pieces, coverage
+percentage and stitching via count from the same fill summary. The overview shows the board
+outline and pours across all copper layers. It outlines the selected pour in its layer color and
+marks the visible canvas region with a dashed rectangle when zoomed in. Filled copper appears
+when available and within the overview's mesh budget. Large pours that exceed the budget still
+show their outlines. Click a row or use Up or Down to
+highlight a pour on the canvas and in the overview without panning. Click the overview to center
+the canvas on that pour at the current zoom. If its layer is hidden, only the highlighted pour is
+temporarily shown. Stepping to another pour or closing the inspector clears that preview without
+changing layer visibility or the board.
 
 ### Fill geometry
 

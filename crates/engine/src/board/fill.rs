@@ -31,6 +31,7 @@ pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
 pub(crate) use cache::{Cache, CapturedZoneFill, Observation as FillObservation, SlotStamp};
 use cuts::{Cuts, near};
+pub use inspect::{ZoneMetrics, summarize_fill};
 use templates::{Keepout, Memo, Thermal};
 
 /// Subtract display openings with the same local grouping used by copper fill. Only
@@ -169,7 +170,7 @@ struct Obstacle {
 
 /// Convert the existing physical core plus radius, without approximating pad shapes a second
 /// time or rounding odd copper widths. All generation and contact checks call this adapter.
-fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
+pub(super) fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
     if let Some(material) = contour.resolved_regions() {
         if material.is_empty() {
             return Err("Compound material could not be placed in the board coordinate range.".into());
@@ -234,7 +235,7 @@ pub(super) fn zone_contacts(fill: &Fill, zone: Uuid, layers: &[Uuid], object: &O
 }
 
 /// Clip without translating a kernel refusal into empty material.
-fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, String> {
+pub(super) fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, String> {
     a.boolean(b, operation).map_err(|e| e.to_string())
 }
 
@@ -316,18 +317,65 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
         .collect())
 }
 
+/// Board stock for the pour inspector, before applying the copper edge clearance.
+pub(super) fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
+    board_with_error(view).map(|(stock, _)| stock)
+}
+
 /// Resolve the same closed components and nested cutouts used by DRC and fabrication, with the
 /// largest distance between the returned material's edges and the authored outline. Curved
 /// edges, including those of cut-outs, are flattened to chords within that distance of the true
 /// arcs (zero for a straight outline), so a clearance kept from the returned edges plus that
 /// distance also holds from the authored curves. Missing closure makes fill unavailable; zone
 /// outlines never substitute for it.
-fn board_region(view: BoardView<'_>) -> Result<(Regions, i64), String> {
+fn board_with_error(view: BoardView<'_>) -> Result<(Regions, i64), String> {
     let material = view.outline_edges().flattened_material()?;
     if material.board.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());
     }
     Ok((material.board, material.chord_error_nm))
+}
+
+/// Choose a camera target on retained copper, falling back to the authored zone when
+/// unfilled. Mesh centroids are only candidates: check against the analytic region so
+/// chord approximations, holes and rounding cannot put the camera in empty space.
+pub fn pour_center(zone: &Zone, filled: Option<&ZoneFill>) -> Option<Point> {
+    let outline = zone_material(zone).ok()?;
+    let [left, top, right, bottom] = outline.bounds_nm()?;
+    let center = [((left + right) / 2.0).round() as i64, ((top + bottom) / 2.0).round() as i64];
+    let inside = |region: &Regions, point| matches!(region.contains(point), Ok(Some(true)));
+    let islands = filled.map_or(&[][..], |fill| fill.islands.as_slice());
+    let [x_nm, y_nm] = if islands.iter().any(|island| inside(&island.region, center)) {
+        center
+    } else {
+        mesh_center(islands.iter().map(|island| (&island.region, &island.mesh))).or_else(|| {
+            if inside(&outline, center) {
+                return Some(center);
+            }
+            let mesh = outline.display_mesh(5_000).ok()?;
+            mesh_center([(&outline, &mesh)])
+        })?
+    };
+    Some(Point { x_nm, y_nm })
+}
+
+fn mesh_center<'a>(meshes: impl IntoIterator<Item = (&'a Regions, &'a DisplayMesh)>) -> Option<[i64; 2]> {
+    let mut best = None;
+    let mut largest = 0.0;
+    for (region, mesh) in meshes {
+        for triangle in &mesh.triangles {
+            let [[ax, ay], [bx, by], [cx, cy]] = triangle.map(|index| mesh.vertices_nm[index as usize]);
+            let area = ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)).abs();
+            if area > largest {
+                let point = [((ax + bx + cx) / 3.0).round() as i64, ((ay + by + cy) / 3.0).round() as i64];
+                if matches!(region.contains(point), Ok(Some(true))) {
+                    best = Some(point);
+                    largest = area;
+                }
+            }
+        }
+    }
+    best
 }
 
 /// Keep the simple-polygon fast path for zones with no internal cutouts.
@@ -449,7 +497,8 @@ fn zone_fill(
     let mut thermals = Vec::new();
     let mut thermal_pads = Vec::new();
     // Net-class thermal intent replaces the zone's own connection, gap and spoke width; pad and
-    // footprint overrides still win in `Process::resolve`. Clearances above are unaffected.
+    // footprint overrides still win in `Process::resolve`, which also raises every spoke to the
+    // zone's minimum width so the trim below keeps it. Clearances above are unaffected.
     let thermal_options = view.project().effective_zone_options(zone)?;
     let scope =
         objects.iter().enumerate().filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&layer) && obstacle.pad);
@@ -786,7 +835,7 @@ pub(in crate::board) fn compute_cancellable(
         })
         .collect();
     let mut solids = Solids::new();
-    let (board, chord_error_nm) = board_region(view)?;
+    let (board, chord_error_nm) = board_with_error(view)?;
     let inset = std::sync::OnceLock::new();
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
@@ -1048,7 +1097,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         let curved = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| d.closed && !d.arcs.is_empty());
         let inset = (curved || rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| {
-                let (board, chord_error_nm) = board_region(view)?;
+                let (board, chord_error_nm) = board_with_error(view)?;
                 board.offset(-(rules.edge_clearance_nm + chord_error_nm)).map_err(|e| e.to_string())
             })
             .transpose()?;
