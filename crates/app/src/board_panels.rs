@@ -251,6 +251,7 @@ impl PcbApp {
         let ratsnest = state.ratsnest(target, input);
         let unrouted = ratsnest.as_ref().map(|ratsnest| ratsnest.lines.len());
         let mut copper_edit: Option<(&'static str, serde_json::Value)> = None;
+        let mut search = None;
         let mut reference_action = None;
         let mut reference_pick = None;
         let mut net_rules = false;
@@ -406,6 +407,7 @@ impl PcbApp {
                             .inner;
                         return;
                     }
+                    search = crate::precision::search(ui, view_id);
                     let selected: Vec<_> = target.footprints_for_ids(&state.selection).collect();
                     egui::Grid::new("board_properties").num_columns(2).show(ui, |ui| match selected.as_slice() {
                         [footprint] => {
@@ -429,6 +431,15 @@ impl PcbApp {
                                 property(ui, "Nets", &nets.into_iter().collect::<Vec<_>>().join(", "));
                             }
                             copper_edit = footprint_transform(ui, footprint, unit, view_id, revision);
+                            if settings_enabled
+                                && !state.editing_footprint()
+                                && input.is_some()
+                                && copper_edit.is_none()
+                                && crate::board_clipboard::single_footprint(state).is_some()
+                            {
+                                let stamp = (self.session.history_root_revision(), revision);
+                                copper_edit = crate::precision::polar(ui, target, footprint, unit, view_id, stamp);
+                            }
                             property(
                                 ui,
                                 if footprint.pads.iter().any(|pad| pad.copper.is_some()) { "Pads" } else { "Pad centers" },
@@ -548,6 +559,10 @@ impl PcbApp {
                 self.repaint_editors(ui.ctx());
             }
             None => {}
+        }
+        if let Some(query) = search {
+            self.message = self.go_to_part_or_pin(view_id, &query).err();
+            self.repaint_editors(ui.ctx());
         }
         if let Some(action) = reference_action {
             self.apply_reference_action(action);
