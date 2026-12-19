@@ -76,6 +76,21 @@ fn example_board_exports_every_placed_part() {
     let distinct: BTreeSet<_> = footprints.iter().map(|(_, reference)| reference).collect();
     assert_eq!(distinct.len(), footprints.len(), "the example's references are unique");
     assert_eq!(export.summary()["components"].as_array().unwrap().len(), 14);
+
+    let read = pcbcraft_geometry::read_step(&export.step).unwrap();
+    assert!(read.refused.is_empty(), "{:?}", read.refused);
+    assert_eq!(read.bodies.len(), 6, "board solid plus five shared component models");
+    assert_eq!(read.placements.len(), 1 + footprints.len());
+    let board_body = read.bodies.iter().position(|body| body.name() == "Board substrate").unwrap();
+    let board_placements: Vec<_> = read.placements.iter().filter(|placement| placement.body == board_body).collect();
+    assert_eq!(board_placements.len(), 1);
+    assert_eq!(board_placements[0].transform, pcbcraft_geometry::Transform::IDENTITY);
+    let component_placements: Vec<_> = read.placements.iter().filter(|placement| placement.body != board_body).collect();
+    assert_eq!(component_placements.len(), footprints.len());
+    let positions: BTreeSet<_> = component_placements.iter().map(|placement| placement.transform.translation_nm).collect();
+    assert_eq!(positions.len(), footprints.len(), "every placed component occurrence has its own position");
+    assert!(!positions.contains(&[0; 3]), "component occurrences are placed on the board, not unplaced at the origin");
+    assert_eq!(read.placed_bodies().unwrap().len(), 1 + footprints.len());
 }
 
 /// A bound model whose embedded bytes the project does not carry, or whose bytes differ from its
@@ -143,6 +158,9 @@ fn exclude_dnp_removes_do_not_populate_parts() {
     let names = occurrences(&export);
     assert_eq!(names.len(), 14);
     assert!(!names.contains(&reference), "{reference} is still in the assembly");
+    let read = pcbcraft_geometry::read_step(&export.step).unwrap();
+    assert!(read.refused.is_empty(), "{:?}", read.refused);
+    assert_eq!(read.placements.len(), 14);
 }
 
 /// Without components only the board is written; nothing is reported unbound.
