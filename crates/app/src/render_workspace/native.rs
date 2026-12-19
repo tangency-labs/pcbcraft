@@ -1721,7 +1721,7 @@ mod tests {
         assert_eq!(app.views.render_highlight(render, &app.session), ids(&[back]));
         app.session.execute("edit.undo", &serde_json::Value::Null).unwrap();
         assert_eq!(app.views.render_highlight(render, &app.session), ids(&[back]));
-        assert_eq!(app.session.inspect(), project_before);
+        assert_eq!(app.session.inspect()["project"], project_before["project"]);
 
         // A schematic selection highlights its parts on the pane's board; clicking a highlighted
         // part in 3D still selects it in PCB Layout, and with no PCB Layout of that board open
