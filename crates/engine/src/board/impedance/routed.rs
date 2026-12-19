@@ -106,14 +106,6 @@ struct GroupOutcome {
     result: Value,
 }
 
-/// Classification of another copper object's net membership relative to the solved net.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NeighbourKind {
-    OtherNet,
-    UnknownNet,
-    ConflictingNet,
-}
-
 /// Geometry-only nearest copper edge distance summary for one group, keeping identified other-net
 /// copper separate from unknown-membership and conflicting-net copper.
 struct CouplingSummary {
@@ -400,16 +392,11 @@ fn nearest_other_net_gap(
             if other.mechanical || !other.layers.contains(&layer) || other.island == item.island {
                 continue;
             }
-            let kind = match other.intended_nets.as_slice() {
+            let target = match other.intended_nets.as_slice() {
                 [net] if *net == membership => continue,
-                [_] => NeighbourKind::OtherNet,
-                [] => NeighbourKind::UnknownNet,
-                _ => NeighbourKind::ConflictingNet,
-            };
-            let target = match kind {
-                NeighbourKind::OtherNet => &mut best_other,
-                NeighbourKind::UnknownNet => &mut best_unknown,
-                NeighbourKind::ConflictingNet => &mut best_conflicting,
+                [_] => &mut best_other,
+                [] => &mut best_unknown,
+                _ => &mut best_conflicting,
             };
             if *target == Some(0.0) {
                 continue;
