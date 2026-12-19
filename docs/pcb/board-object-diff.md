@@ -93,7 +93,8 @@ stacked on another segment. Net totals are rounded to the nearest nanometre.
 Detached or ambiguously assigned copper appears separately in `physical_only`.
 An unmapped pad in a verified internal jumper set inherits the net of the set's
 mapped pads for length attribution, only when they all share that net.
-Board-local pad, track and via assignments can conflict with schematic intent but never establish a match across revisions.
+Board-local pad, track and via assignments can conflict with schematic intent
+but never establish a match across revisions.
 The comparison excludes zone fill and via barrel length. It refuses arc tracks,
 via teardrops, unsupported post-machining, unresolved pad artwork and unresolved
 compound lands in either revision.
