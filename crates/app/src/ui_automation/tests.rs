@@ -374,6 +374,11 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
         let source = app.views.active.input(&app.session).unwrap();
         app.begin_pairs_from(source).unwrap();
     }),
+    ("matching_groups", |h| {
+        let app = h.state_mut();
+        let source = app.views.active.input(&app.session).unwrap();
+        app.begin_matching_groups_from(source).unwrap();
+    }),
     ("annotate", |h| {
         let app = h.state_mut();
         app.begin_annotation(app.views.active.id()).unwrap();
@@ -381,6 +386,10 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("board_update", |h| {
         let app = h.state_mut();
         app.begin_board_update(app.views.active.id()).unwrap();
+    }),
+    ("board_renumber", |h| {
+        let app = h.state_mut();
+        app.begin_board_renumber(app.views.active.id()).unwrap();
     }),
     // Last: Board setup opens from the PCB workspace, so this leaves the view on the board.
     ("board_setup", |h| {
@@ -4346,4 +4355,122 @@ pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
     h.run();
     assert!(listed["handles"].as_array().unwrap().iter().any(|t| t["name"] == format!("{PREFIX}:clear") && t["enabled"] == false));
     click_handle(h, &format!("{PREFIX}:review"));
+}
+
+/// Pour Inspector exposes view-scoped named automation handles (`pour_inspector:<view>:collapse`,
+/// row targets and close) that support live discovery, collapse (keeping the collapse/expand
+/// header target live while collapsed), expansion, row selection with canvas highlighting, and
+/// close purely through named UI input without mutating the board.
+#[test]
+fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
+    use crate::board_panels::pour_inspector::{
+        PourKey,
+        tests::{painted_pour_highlights, two_pour_three_piece_fixture},
+    };
+    use pcbcraft_engine::persistence::encode_documents;
+
+    let (mut h, top, zone_a, zone_b) = two_pour_three_piece_fixture();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    let revision = h.state().session.revision();
+    let undo_before = h.state().session.available("edit.undo");
+    let dirty_before = h.state().files.dirty(&h.state().session);
+    let docs_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    // Open Pour Inspector via named ribbon input (View -> Panels -> Pours).
+    click_handle(&mut h, "tab:View");
+    if command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Panels:Pours"})).is_ok() {
+        click_handle(&mut h, "toolbar:Panels:Pours");
+    } else {
+        click_handle(&mut h, "toolbar:Panels:menu");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Panels:menu:Pours"})).is_ok());
+        click_handle(&mut h, "toolbar:Panels:menu:Pours");
+    }
+    assert!(h.state().views.active.board.pour_inspector.open);
+    assert!(!h.state().views.active.board.pour_inspector.collapsed);
+
+    let view = h.state().views.active.id().0;
+    let prefix = format!("pour_inspector:{view}:");
+    let collapse = format!("{prefix}collapse");
+    let overview = format!("{prefix}overview");
+    let row_a = format!("{prefix}row:{zone_a}:{top}");
+    let row_b = format!("{prefix}row:{zone_b}:{top}");
+    let close = format!("{prefix}close");
+
+    let list_handles = |h: &mut Harness<'_, PcbApp>| -> Vec<(String, bool)> {
+        let out = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        out["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| (entry["name"].as_str().unwrap().to_owned(), entry["enabled"].as_bool().unwrap()))
+            .collect()
+    };
+
+    // The overview is visible, but cannot center until a row is selected.
+    let expanded = list_handles(&mut h);
+    assert!(expanded.contains(&(overview.clone(), false)));
+    for handle in [&collapse, &row_a, &row_b, &close] {
+        assert!(expanded.iter().any(|(name, enabled)| name == handle && *enabled), "expected live enabled {handle} in {expanded:?}");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok(), "{handle}");
+    }
+
+    // Collapse via named header handle: header target stays live while collapsed, body hides.
+    click_handle(&mut h, &collapse);
+    assert!(h.state().views.active.board.pour_inspector.collapsed);
+    let collapsed = list_handles(&mut h);
+    assert!(
+        collapsed.iter().any(|(name, enabled)| name == &collapse && *enabled),
+        "collapse/expand header target must stay live while collapsed: {collapsed:?}"
+    );
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":collapse})).is_ok());
+    for hidden in [&overview, &row_a, &row_b, &close] {
+        assert!(!collapsed.iter().any(|(name, _)| name == hidden), "{hidden} should be folded while collapsed");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":hidden})).is_err(), "{hidden} should not resolve while collapsed");
+    }
+
+    // Expand via the same live named header handle: body targets return.
+    click_handle(&mut h, &collapse);
+    assert!(!h.state().views.active.board.pour_inspector.collapsed);
+    let reopened = list_handles(&mut h);
+    assert!(reopened.contains(&(overview.clone(), false)));
+    for handle in [&collapse, &row_a, &row_b, &close] {
+        assert!(reopened.iter().any(|(name, enabled)| name == handle && *enabled), "expected {handle} after expand: {reopened:?}");
+    }
+
+    // Select each pour by named row handle and verify canvas highlight moves cleanly.
+    click_handle(&mut h, &row_a);
+    assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+    let highlights_a = painted_pour_highlights(&h);
+    assert_eq!(highlights_a.len(), 1);
+
+    click_handle(&mut h, &row_b);
+    assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
+    let highlights_b = painted_pour_highlights(&h);
+    assert_eq!(highlights_b.len(), 1);
+    assert!(highlights_b[0].center().x > highlights_a[0].center().x);
+
+    assert!(list_handles(&mut h).contains(&(overview.clone(), true)));
+    let zoom = h.state().views.active.camera.zoom();
+    click_handle(&mut h, &overview);
+    let center = h.state().views.active.camera.center();
+    assert!(center.x_nm.abs_diff(31_000_000) < 100 && center.y_nm.abs_diff(10_000_000) < 100, "{center:?}");
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
+
+    // Close by named handle: closes panel, clears canvas highlight, removes all panel handles.
+    click_handle(&mut h, &close);
+    assert!(!h.state().views.active.board.pour_inspector.open);
+    assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), None);
+    assert!(painted_pour_highlights(&h).is_empty());
+    assert!(list_handles(&mut h).is_empty());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":collapse})).is_err());
+
+    // Board document, revision, undo history and dirty state remain completely untouched.
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.available("edit.undo"), undo_before);
+    assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
 }

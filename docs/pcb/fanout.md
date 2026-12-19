@@ -111,3 +111,59 @@ unknown footprint or pad is refused as `not_found` before anything is planned.
 
 Not covered yet: via grids inside exposed pads, checking that the via lands in
 filled plane copper, and hole-to-hole spacing beyond the copper clearance.
+
+## Escape picked signal pads
+
+Use `pcb.escape_pads` in the live editor command interface or headless MCP to
+start signal routes rather than connect to planes. Supply individual addresses,
+not a footprint or a net filter. For example, preview two balls in this order
+using your board UUID and current revision:
+
+```json
+{
+  "board": "12345678-1234-4234-8234-123456789abc",
+  "expected_revision": 42,
+  "pads": [{"footprint":"footprint-7","pad":"B16"}, {"footprint":"footprint-7","pad":"A20"}],
+  "dry_run": true,
+  "via_diameter_nm": 400000,
+  "via_drill_nm": 200000
+}
+```
+
+Each pick needs its own signal assignment, which can be a board-local net.
+A no-connect marker or unused package land without a local assignment is
+reported as `unconnected`; other picks without a net are `unassigned`.
+Neither reserves space. Enabled hole-to-copper and hole-to-hole rules apply
+to existing drills and earlier escapes as well as to the new route.
+
+The planner first tries to get beyond the pad array on the pad layer. If
+blocked, it tries a stub and through via with a short exit track on another
+copper layer. Neither exit uses a layer marked `plane`. Each accepted route
+occupies space before the next pick is planned. The planner also checks and
+reserves one track width of onward travel for later picks in this batch. This
+extra clearance probe is not drawn. Supplied via dimensions must always be in
+range. The drill-to-diameter and design-rule checks run only when the planner
+tries a via. The planner reserves track and via slots, board file bytes and
+project document bytes in pick order. If a candidate exceeds a byte limit,
+the planner tries alternatives before reporting `capacity` for that pick.
+A refused pick leaves the remaining space available to later picks.
+`direction`, `max_reach_nm`,
+`width_nm` and via sizes work as above; reach limits the extra distance to
+leave the array or place the via, not the exit track. Surface reach is measured
+along the chosen direction from the last copper contact to the pad array’s
+bounding box. A flush exit needs zero reach. There is no package-wide
+optimization or guarantee of a complete route to the destination.
+
+Review `escape.escaped` and `escape.refused`. For each success, `exit_layer`
+and `endpoint` identify the last track end; use them as `layer` and the first
+point of `pcb.add_tracks`. A refusal names the pad and reason, with the first
+blocking rule when available. If no surface direction fits `max_reach_nm`
+and no other routing layer is available, `beyond_reach` reports the minimum
+reach needed to leave the array. For an earlier pick, `blocked.other_object`
+names its footprint and pad and distinguishes a planned track or via from a
+reserved continuation. That continuation protects space to route onward;
+it is not copper added to the board. Existing obstacles retain their board
+identifiers. Resubmit the same parameters at the **same**
+revision with `dry_run: false` to apply the successful rows in one Undo step.
+An intervening edit requires a fresh review. Set `all_or_nothing: true` for
+both calls to prevent applying a partial batch.
