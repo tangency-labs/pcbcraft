@@ -1251,8 +1251,8 @@ fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
 }
 
-/// Tab moves through the finding rows in order, then Run again and Close; Escape closes the
-/// dialog and keeps the session's report.
+/// Tab moves through the finding rows, Run again, Strict and Close in order.
+/// Escape closes the dialog and keeps the session's report.
 #[test]
 fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     let mut h = marked_editor();
@@ -1261,7 +1261,7 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     h.get_by_label("Show J1 pin 2").focus();
     h.run();
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
-    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Run again", "Close"] {
+    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Run again", "Strict (passive-only nets)", "Close"] {
         h.key_press(Key::Tab);
         h.run();
         assert!(h.get_by_label(next).is_focused(), "Tab reaches {next}");
