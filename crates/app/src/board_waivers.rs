@@ -153,7 +153,7 @@ impl PcbApp {
 
     /// Open the dialog for a finding of the active view's current result.
     pub(super) fn open_waive(&mut self, index: usize) {
-        if let Some(draft) = self.views.active.board.drc.waive_draft(&self.session, index, self.views.active.id()) {
+        if let Some(draft) = self.views.active.board.drc.waive_draft(&self.session, self.views.active.board.target, index, self.views.active.id()) {
             self.dialog = Dialog::Waive(Box::new(draft));
         }
     }

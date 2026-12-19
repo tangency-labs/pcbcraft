@@ -141,6 +141,42 @@ fn zone_properties_edit_the_shared_options() {
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.priority, 7);
 }
 
+/// Neither the scalar nor the length draft survives a hidden Properties pass.
+/// Review must wait for Enter or Escape, then return focus to the editor only on request.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_live_zone_property_edits() {
+    for (label, text, key) in [("Priority", "7", Key::Enter), ("Thermal gap", "0.425 mm", Key::Escape)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = fixture();
+        draw(&mut h, true);
+        manufacturing::queue_canvas_export(&mut h);
+        let editor = h.state().views.active.id();
+        let edge = at(&h, 5_080_000, 0);
+        click_canvas_at(&mut h, edge);
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.run();
+        h.get_by_role_and_label(Role::TextInput, label).scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(Role::TextInput, label).click();
+        h.run();
+        let revision = h.state().session.revision();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.get_by_role_and_label(Role::TextInput, label).type_text(text);
+        h.run();
+        manufacturing::finish_canvas_export(&mut h, dir.path());
+        assert_eq!(h.get_by_role_and_label(Role::TextInput, label).value().as_deref(), Some(text));
+        h.key_press(key);
+        manufacturing::assert_canvas_review(&mut h, editor);
+        if key == Key::Enter {
+            assert_eq!(h.state().session.revision(), revision + 1);
+            assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.priority, 7);
+        } else {
+            assert_eq!(h.state().session.revision(), revision);
+        }
+    }
+}
+
 /// Escape belongs to each scalar field; it discards text and leaves the zone selected.
 #[test]
 fn zone_scalar_escape_discards_without_clearing_selection() {
@@ -728,6 +764,30 @@ fn board_group_move_survives_view_overlay_toggles() {
     assert!(h.state().views.active.board.movement.active(), "overlay toggles keep the pickup");
     click_canvas_at(&mut h, end);
     assert_ne!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "the move still places");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_group_pickup_but_not_a_hidden_cancelled_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = two_zones();
+    manufacturing::queue_canvas_export(&mut h);
+    h.state_mut().select_all_board();
+    h.run();
+    let start = at(&h, -5_080_000, -5_080_000);
+    h.hover_at(start);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.has_pending_edit());
+    manufacturing::finish_canvas_export(&mut h, dir.path());
+    let board = h.state().views.active.id();
+    h.state_mut().apply_workspace(board, Workspace::Schematic, pcbcraft_chrome::workspace::Placement::Here);
+    let schematic = h.state().views.active.id();
+    assert_ne!(board, schematic);
+    let movement = &h.state().views.view(board).unwrap().board.movement;
+    assert!(movement.active() && !movement.has_pending_edit());
+    manufacturing::assert_canvas_review(&mut h, schematic);
 }
 
 /// Cancellation and authority changes discard the whole pickup; a fresh M at the same revision
