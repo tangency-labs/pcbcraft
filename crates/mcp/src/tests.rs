@@ -5678,7 +5678,8 @@ fn altium_headless_import_returns_report_without_inspection() {
     let ids: Vec<&str> = catalog.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
     assert!(ids.contains(&"project.new") && !ids.contains(&IMPORT));
     for method in ["engine.execute", "engine.execute_versioned"] {
-        let mut request = json!({"method":method,"params":{"command":IMPORT,"params":{"text":text},"version":pcbcraft_engine::command_api::COMMAND_API_VERSION}});
+        let mut request =
+            json!({"method":method,"params":{"command":IMPORT,"params":{"text":text},"version":pcbcraft_engine::command_api::COMMAND_API_VERSION}});
         crate::live::normalize_request(&mut request).unwrap();
         let error = call_editor(&mut editor, &request).unwrap_err();
         assert_eq!(error.code(), "unavailable");
