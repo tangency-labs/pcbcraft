@@ -610,6 +610,11 @@ impl<'a> BoardView<'a> {
     pub(crate) fn project(self) -> &'a Project {
         self.project
     }
+
+    /// Read-only view of the project's defined net classes.
+    pub fn net_classes(self) -> &'a crate::net_classes::Catalog {
+        self.project.net_classes()
+    }
     /// Display name of the addressed board; identity never depends on this label.
     pub fn name(self) -> &'a str {
         match &self.project.board.ownership {

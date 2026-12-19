@@ -8,8 +8,9 @@
 //! copper when the effective rules set them. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
-//! Silkscreen clearance uses the plotted same-side solder-mask openings, and the optional
-//! minimum solder mask sliver measures the strips of mask left between those openings.
+//! Silkscreen clearance and solder-mask bridge checks use the plotted same-side solder-mask
+//! openings, and the optional minimum solder mask sliver measures the strips of mask left between
+//! those openings.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     footprint_rule_area::{CopperKeepouts, Restriction},
@@ -82,6 +83,14 @@ impl Default for Page {
 pub struct Cursor(Key);
 
 impl Cursor {
+    /// The root ordinal is only a lookup hint. Bind it to the full finding (including
+    /// the face and sorted items) without putting an unbounded item list on the wire.
+    fn bridge_tag(violation: &Violation) -> Vec<String> {
+        let mut digest = Fingerprint::default();
+        digest.add(violation);
+        vec![digest.to_string()]
+    }
+
     /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
     /// base64, or a payload that is not a canonical key is `None`.
     pub fn parse(text: &str) -> Option<Self> {
@@ -256,6 +265,9 @@ pub enum Kind {
     SilkscreenClearance,
     /// A mask opening could not be resolved or measured.
     SilkscreenUnavailable,
+    /// One solder-mask opening, or merged openings on the same face, exposes copper of two or more
+    /// different nets.
+    SolderMaskBridge,
     /// Two plotted openings on one mask face leave a strip of mask narrower than the optional
     /// minimum solder mask sliver, without overlapping or touching.
     MaskSliver,
@@ -294,9 +306,10 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, the one membership of an unconnected finding
-    /// when it resolves, or the two nets of a parallel run; absent from other kinds. Copper item references above and
-    /// logical terminals here belong to the checked board snapshot.
+    /// Conflicting memberships for short and solder-mask bridge findings, the one membership of an
+    /// unconnected finding when it resolves, or the two nets of a parallel run; absent from other
+    /// kinds. Copper item references above and logical terminals here belong to the checked board
+    /// snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
 }
@@ -340,7 +353,8 @@ pub struct Report {
     pub fingerprint: Fingerprint,
     /// Present when the request named a `fingerprint`: true when this check's findings differ
     /// from that report's (after removing or refilling pours, say), so this page does not
-    /// continue it and the caller should read again from the first page.
+    /// continue it and the caller should read again from the first page. Also true, even
+    /// without a requested fingerprint, when a compact bridge cursor cannot be recovered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<bool>,
     /// Read-only results from the same checked snapshot. Never included in native counts.
@@ -363,6 +377,8 @@ struct Findings {
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
+    /// Fail closed until replay verifies the compact bridge cursor's identity.
+    stale_bridge: bool,
     fingerprint: Fingerprint,
     page: Page,
 }
@@ -370,7 +386,8 @@ struct Findings {
 impl Findings {
     /// Collect findings for one page of the canonical order.
     fn new(page: Page) -> Self {
-        Self { page, ..Self::default() }
+        let stale_bridge = page.after.as_ref().is_some_and(|after| after.0.0 == Kind::SolderMaskBridge);
+        Self { page, stale_bridge, ..Self::default() }
     }
 
     /// Retain bounded detail without losing totals; board-level outline findings are reported
@@ -382,7 +399,13 @@ impl Findings {
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
             return;
         }
-        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), self.total);
+        self.push_ordered(violation, self.total);
+    }
+
+    /// Bridges use the component's snapshot-local index so a compact cursor can recover the
+    /// item tie-breaker from that component before streaming the rest of the board.
+    fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
+        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
@@ -412,7 +435,9 @@ impl Findings {
         let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
         let end = offset.saturating_add(listed.len());
         let more = end < self.total;
-        let next = listed.last().filter(|_| more).map(|(key, _)| Cursor(key.clone()));
+        let next = listed.last().filter(|_| more).map(|(key, violation)| {
+            if key.0 == Kind::SolderMaskBridge { Cursor((key.0, key.1, key.2, Cursor::bridge_tag(violation), key.4)) } else { Cursor(key.clone()) }
+        });
         Report {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
@@ -428,7 +453,7 @@ impl Findings {
             next_offset: more.then_some(end),
             next,
             fingerprint: self.fingerprint,
-            stale: requested.map(|requested| requested != self.fingerprint),
+            stale: if self.stale_bridge { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
             relations: RelationAdvisory::capture(view.project()),
         }
     }
@@ -549,7 +574,7 @@ fn midpoint(a: Point, b: Point) -> Point {
 
 /// Mark a clearance finding in the gap itself, halfway between the nearest copper of the two
 /// objects, or at the sweep midpoint for circular copper. Canonical name order breaks ties.
-fn clearance_marker(a: &Item, b: &Item) -> Point {
+pub(super) fn clearance_marker(a: &Item, b: &Item) -> Point {
     let (first, second) = if a.name <= b.name { (a, b) } else { (b, a) };
     first.contour.gap_midpoint(&second.contour)
 }
@@ -868,7 +893,9 @@ impl BoardView<'_> {
         }
         let mut silk = silk.finish(self, self.silkscreen().pad_clearance_nm, &mut found);
         while !silk.step(4096, &mut found) {}
-        let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);
+        let mut mask_bridge = mask_bridge::Check::new(self, silk.into_openings(), &geometry, fill.as_deref(), &mut found);
+        while !mask_bridge.step(self, &geometry, fill.as_deref(), 4096, &mut found) {}
+        let mut slivers = mask::SliverCheck::new(mask_bridge.into_openings(), &effective.solder_mask);
         while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
@@ -1395,6 +1422,47 @@ pub(super) struct OutlineContour {
     curved: bool,
 }
 
+impl OutlineContour {
+    /// The enclosed area along true arcs, or `None` when two edges meet anywhere but at the
+    /// corner neighbours share or an arc does not resolve. Coordinates are taken from the first corner, which
+    /// keeps the products small on boards drawn far from the origin.
+    fn area_nm2(&self) -> Option<f64> {
+        let count = self.edges.len();
+        for (i, &edge) in self.edges.iter().enumerate() {
+            let next = self.edges[(i + 1) % count];
+            // Two edges close a contour between them and share both corners.
+            let corners = if count == 2 { [edge.start(), next.start()] } else { [next.start(); 2] };
+            if neighbours_cross(edge, next, &corners) {
+                return None;
+            }
+            for (j, &other) in self.edges.iter().enumerate().skip(i + 2) {
+                let neighbours = i == 0 && j + 1 == count;
+                if !neighbours && bounds_meet(edge.bounds(), other.bounds()) && contour_edges_meet(edge, other) {
+                    return None;
+                }
+            }
+        }
+        let origin = self.edges.first()?.start();
+        let mut doubled = 0.;
+        for (i, &edge) in self.edges.iter().enumerate() {
+            let (a, b) = (edge.start(), self.edges[(i + 1) % count].start());
+            let cross = i128::from(a.x_nm - origin.x_nm) * i128::from(b.y_nm - origin.y_nm)
+                - i128::from(b.x_nm - origin.x_nm) * i128::from(a.y_nm - origin.y_nm);
+            doubled += cross as f64;
+            if let ContourEdge::Arc(arc) = edge {
+                // The arc adds the circular segment between itself and its chord.
+                let circle = super::arc::geometry::ArcGeometry::from_edge(arc).ok()?;
+                let segment = circle.radius().powi(2) * (circle.sweep() - circle.sweep().sin());
+                doubled += match circle.direction() {
+                    super::arc::Direction::Clockwise => segment,
+                    super::arc::Direction::Counterclockwise => -segment,
+                };
+            }
+        }
+        Some(doubled.abs() / 2.)
+    }
+}
+
 #[cfg(test)]
 impl OutlineContour {
     /// Build a straight-edged closed outline contour and its bounding box for DRC tests.
@@ -1484,6 +1552,97 @@ pub(super) fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
             (ContourEdge::Line(p, q), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(p, q)) => segment_meets_arc(p, q, arc),
             (ContourEdge::Arc(x), ContourEdge::Arc(y)) => arcs_meet(x, y),
         }
+}
+
+/// Whether an edge and the one that follows it meet anywhere but at their shared `corners`. An
+/// arc that does not resolve counts as meeting.
+fn neighbours_cross(edge: ContourEdge, next: ContourEdge, corners: &[Point]) -> bool {
+    /// Meeting points closer than this to a corner are that corner after rounding.
+    const CORNER_TOLERANCE_NM: f64 = 1000.;
+    /// Circles whose centres and radii differ by less than this are one circle: an arc's ends may
+    /// lie a nanometre apart in radius.
+    const SAME_CIRCLE_NM: f64 = 2.;
+    /// An edge that passes a circle by less than this touches it. Rounding in the calculation is
+    /// far smaller, and coordinates are whole nanometres.
+    const TOUCH_NM: f64 = 1e-3;
+    let corner = next.start();
+    let resolve = super::arc::geometry::ArcGeometry::from_edge;
+    let apart = |(x, y): (f64, f64)| corners.iter().all(|at| (x - at.x_nm as f64).hypot(y - at.y_nm as f64) > CORNER_TOLERANCE_NM);
+    let on_arc = |arc: &super::arc::geometry::ArcGeometry, (x, y): (f64, f64)| arc.contains_angle((y - arc.center().1).atan2(x - arc.center().0));
+    // The corner lies only within a nanometre of the circle, so both meeting points are solved.
+    let line_meets_arc = |far: Point, arc: ArcEdge| {
+        let Ok(arc) = resolve(arc) else { return true };
+        let (cx, cy) = arc.center();
+        let (x, y) = (corner.x_nm as f64, corner.y_nm as f64);
+        let (dx, dy) = ((far.x_nm - corner.x_nm) as f64, (far.y_nm - corner.y_nm) as f64);
+        let (squared, half) = (dx * dx + dy * dy, (x - cx) * dx + (y - cy) * dy);
+        let from_center = (x - cx).hypot(y - cy);
+        let discriminant = half * half - squared * (from_center - arc.radius()) * (from_center + arc.radius());
+        if discriminant < -2. * squared * arc.radius() * TOUCH_NM {
+            return false; // The line passes the circle.
+        }
+        let root = discriminant.max(0.).sqrt();
+        [-root, root].into_iter().any(|root| {
+            let along = (root - half) / squared;
+            let at = (x + along * dx, y + along * dy);
+            (0. ..=1.).contains(&along) && apart(at) && on_arc(&arc, at)
+        })
+    };
+    match (edge, next) {
+        // Straight neighbours only overlap when the second runs back along the first.
+        (ContourEdge::Line(a, _), ContourEdge::Line(_, b)) => {
+            let [ax, ay, bx, by] = [a.x_nm - corner.x_nm, a.y_nm - corner.y_nm, b.x_nm - corner.x_nm, b.y_nm - corner.y_nm].map(i128::from);
+            ax * by == ay * bx && ax * bx + ay * by > 0
+        }
+        (ContourEdge::Line(far, _), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(_, far)) => line_meets_arc(far, arc),
+        (ContourEdge::Arc(first), ContourEdge::Arc(second)) => {
+            let (Ok(first), Ok(second)) = (resolve(first), resolve(second)) else { return true };
+            let ((ax, ay), (bx, by)) = (first.center(), second.center());
+            let (dx, dy) = (bx - ax, by - ay);
+            let distance = dx.hypot(dy);
+            let (r, s) = (first.radius(), second.radius());
+            if distance <= SAME_CIRCLE_NM && (r - s).abs() <= SAME_CIRCLE_NM {
+                if first.direction() == second.direction() {
+                    // Both run on from the corner until a full turn. Arcs that share both corners
+                    // make up one turn, which centres a nanometre apart can measure as slightly more.
+                    let full_turn = corners.iter().any(|at| *at != corner);
+                    return !full_turn && first.sweep() + second.sweep() > std::f64::consts::TAU + 1e-6;
+                }
+                if distance == 0. {
+                    return true; // The second arc runs straight back along the first.
+                }
+                // Centres are whole nanometres, so distinct circles lie at least one apart and
+                // meet at no more than two points, found below.
+            }
+            if distance > r + s + TOUCH_NM || distance < (r - s).abs() - TOUCH_NM {
+                return false; // The circles lie apart, or one inside the other.
+            }
+            // They meet at two points mirrored over the line of centres, or touch on it.
+            let along = ((distance + (r - s) * (r + s) / distance) / 2.).clamp(-r, r);
+            let aside = ((r - along) * (r + along)).sqrt();
+            [-aside, aside].into_iter().any(|aside| {
+                let at = (ax + (along * dx - aside * dy) / distance, ay + (along * dy + aside * dx) / distance);
+                apart(at) && on_arc(&first, at) && on_arc(&second, at)
+            })
+        }
+    }
+}
+
+/// The area a closed loop of straight edges encloses, whichever way it runs. Each edge counts
+/// from its start to the next edge's start, so an arc counts as its chord; callers pass the
+/// straight loops of [`Outline::long_boundaries`]. Coordinates are taken from the first corner,
+/// which keeps the products small on boards drawn far from the origin.
+fn straight_loop_area_nm2(edges: &[pcbcraft_geometry::planar::Edge]) -> f64 {
+    use pcbcraft_geometry::planar::Edge;
+    let starts: Vec<[f64; 2]> = edges
+        .iter()
+        .map(|edge| match edge {
+            Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => *start_nm,
+        })
+        .collect();
+    let Some(&[ox, oy]) = starts.first() else { return 0. };
+    let doubled: f64 = starts.iter().zip(starts.iter().cycle().skip(1)).map(|(a, b)| (a[0] - ox) * (b[1] - oy) - (b[0] - ox) * (a[1] - oy)).sum();
+    doubled.abs() / 2.
 }
 
 /// Whether two closed contours cross, touch or share any boundary point. Only edges that reach
@@ -1641,6 +1800,45 @@ impl Outline {
             .boolean(&board, Operation::Difference)
             .map_err(|error| error.to_string())?;
         Ok((board, holes))
+    }
+
+    /// The area of the board material in square nanometres, cut-outs removed. Straight outlines
+    /// use [`Self::closed_material`], or [`Self::long_boundaries`] when a contour is too long for
+    /// it. A curved outline is measured contour by contour along its true arcs, so it needs
+    /// contours that neither meet each other nor cross themselves.
+    ///
+    /// # Errors
+    ///
+    /// A sentence saying why the area is not available: no closed outline, an outline that does
+    /// not resolve, or curved contours that meet or cross.
+    pub(super) fn material_area_nm2(&self) -> Result<f64, String> {
+        if self.polygons.is_empty() && self.cutout_error.is_none() {
+            return Err("The board has no closed Board Outline.".into());
+        }
+        if !self.polygons.iter().any(|contour| contour.curved) {
+            if let Some(pieces) = self.long_boundaries()? {
+                let piece = |boundary: &pcbcraft_geometry::planar::Boundary| {
+                    straight_loop_area_nm2(&boundary.outer) - boundary.holes.iter().map(|hole| straight_loop_area_nm2(hole)).sum::<f64>()
+                };
+                return Ok(pieces.iter().map(piece).sum());
+            }
+            let (material, _) = self.closed_material()?;
+            return material.area().map(|area| area.value_nm2).map_err(|error| error.to_string());
+        }
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
+        if self.component_count != self.polygons.len() {
+            return Err("Curved Board Outline drawings meet, so their area is ambiguous.".into());
+        }
+        let mut total = 0.;
+        for (index, contour) in self.polygons.iter().enumerate() {
+            let area = contour.area_nm2().ok_or("A curved Board Outline drawing crosses itself.")?;
+            let Some(start) = contour.edges.first().map(|edge| edge.start()) else { continue };
+            let depth = self.polygons.iter().enumerate().filter(|(other, around)| *other != index && in_contour(start, around)).count();
+            total += if depth % 2 == 0 { area } else { -area };
+        }
+        Ok(total)
     }
 
     /// Whether every core anchor of the copper lies on the board. A point is on the board when
@@ -1864,6 +2062,8 @@ pub(crate) mod short_tests;
 mod hole_tests;
 
 #[cfg(test)]
+mod mask_bridge_tests;
+#[cfg(test)]
 mod mask_tests;
 #[cfg(test)]
 mod parallel_tests;
@@ -1872,6 +2072,7 @@ mod courtyard;
 mod holes;
 pub(in crate::board) use holes::drilled_holes;
 mod mask;
+mod mask_bridge;
 mod parallel;
 pub(crate) mod placement;
 mod silkscreen;
@@ -1903,3 +2104,6 @@ pub use incremental_copper::CopperCheck;
 
 mod incremental_placement;
 pub use incremental_placement::{PlacementCheck, PlacementReuse};
+
+#[cfg(test)]
+mod live_equivalence_tests;
