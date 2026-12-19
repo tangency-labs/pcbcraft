@@ -13,7 +13,7 @@ use std::{
 use pcbcraft_app::board_snapshot::{
     self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, Pours, StandardView, Thickness, check_size, parse_view, render_board, view_name,
 };
-use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_layout};
+use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_comparison, render_layout};
 use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, render_sheet};
 use pcbcraft_engine::{
     Project, SessionScope,
@@ -36,6 +36,7 @@ const RENDER_SHEET_COMMAND: &str = "schematic.render_sheet";
 const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
 
 mod checks;
+mod inspection;
 mod new_output;
 mod recovery;
 
@@ -289,8 +290,8 @@ fn picture_reply(reply: Value, size: [u32; 2]) -> Result<Value, Failure> {
     Ok(reply)
 }
 
-/// Headless MCP backend that augments `Headless` with the read-only picture commands
-/// (`pcb.render_snapshot`, `pcb.render_layout` and `schematic.render_sheet`), keeping live
+/// Headless MCP backend that augments `Headless` with read-only picture and
+/// mechanical inspection commands, keeping live
 /// `ui.screenshot` semantics untouched.
 struct CliHeadless {
     inner: Headless,
@@ -384,6 +385,11 @@ impl CliHeadless {
 
     fn render_layout_descriptor() -> Value {
         let mut properties = picture_properties("board", LAYOUT_SIZE);
+        properties.insert(
+            "compare_to".to_owned(),
+            json!({"type": "string", "minLength": 1, "maxLength": 4096,
+            "description": "Mark changes since this earlier project folder or .pc archive (absolute path, edit scope only)"}),
+        );
         properties.extend([
             ("board".to_owned(), json!({"type": "string", "description": "Board UUID; required when the project has multiple boards"})),
             (
@@ -406,7 +412,8 @@ impl CliHeadless {
     /// Render one board of the open project in 2D. Parameters are checked before anything is drawn.
     fn execute_render_layout(&self, request: &Value) -> Result<Value, Failure> {
         let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
-        let params = picture_params(RENDER_LAYOUT_COMMAND, request, &["board", "region", "layers", "side", "theme", "width", "height"])?;
+        let params =
+            picture_params(RENDER_LAYOUT_COMMAND, request, &["board", "region", "layers", "side", "theme", "width", "height", "compare_to"])?;
         let size = picture_size(&params, LAYOUT_SIZE)?;
         let layers = params
             .get("layers")
@@ -422,7 +429,20 @@ impl CliHeadless {
         let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
         let target = picture_board(&project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
-        let snapshot = render_layout(board, &view, size).map_err(invalid)?;
+        let snapshot = if let Some(path) = params.get("compare_to").filter(|value| !value.is_null()) {
+            if self.scope() != Some(SessionScope::Edit) {
+                return Err(pcbcraft_engine::CommandError::OutOfScope { command: RENDER_LAYOUT_COMMAND }.into());
+            }
+            let path = path
+                .as_str()
+                .filter(|path| path.chars().count() <= 4096 && Path::new(path).is_absolute())
+                .ok_or_else(|| invalid("`compare_to` must be an absolute path of at most 4096 characters".into()))?;
+            let earlier = read_copy(Path::new(path))?;
+            render_comparison(&earlier, &project, target, &view, size)
+        } else {
+            render_layout(board, &view, size)
+        }
+        .map_err(invalid)?;
         let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let [min, max] = snapshot.region;
         let mut reply = json!({
@@ -479,6 +499,7 @@ impl CliHeadless {
     /// Run `command` if it is one of the picture commands, or return `None`.
     fn picture(&self, command: &Value, request: &Value) -> Option<Result<Value, Failure>> {
         match command.as_str()? {
+            id @ (inspection::MEASURE | inspection::SECTION) => Some(self.inspect_board(id, request)),
             RENDER_SNAPSHOT_COMMAND => Some(self.execute_render_snapshot(request)),
             RENDER_SHEET_COMMAND => Some(self.execute_render_sheet(request)),
             RENDER_LAYOUT_COMMAND => Some(self.execute_render_layout(request)),
@@ -490,6 +511,7 @@ impl CliHeadless {
     fn append_descriptors(mut commands: Value) -> Value {
         if let Some(list) = commands.as_array_mut() {
             list.extend([Self::render_snapshot_descriptor(), Self::render_sheet_descriptor(), Self::render_layout_descriptor()]);
+            list.extend(inspection::descriptors());
         }
         commands
     }
@@ -515,7 +537,8 @@ impl Backend for CliHeadless {
     }
 
     fn admits_command(&self, id: &str) -> bool {
-        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND) || self.inner.admits_command(id)
+        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND | inspection::MEASURE | inspection::SECTION)
+            || self.inner.admits_command(id)
     }
 
     fn describe(&self) -> String {
@@ -1162,6 +1185,76 @@ mod tests {
         let row = &report["comparison"]["changes"][0];
         assert_eq!((&row["kind"], &row["change"]), (&serde_json::json!("placement"), &serde_json::json!("added")));
         assert_eq!((&row["after"]["x_nm"], &row["after"]["reference"]), (&serde_json::json!(50_000_000), &serde_json::json!("R1")), "{row}");
+        assert_eq!(files(&root), before);
+    }
+
+    /// The headless image matches the marked reference picture, not the plain layout, even
+    /// when the new part is smaller than a pixel. Neither project on disk changes.
+    #[test]
+    fn comparison_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let mut session = headless(SessionScope::Edit, Some(&entry), Some(load_project(&entry, SessionScope::Edit).unwrap()));
+        let earlier = root.join("earlier");
+        assert_ne!(save_as(&mut session, &earlier, "folder")["isError"], true);
+        let before = files(&root);
+        let place = json!({"command": "pcb.place_footprint", "params": {"symbol": "symbol-2", "definition": "resistor-0402",
+            "mapping": {"1": "1", "2": "2"}, "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}});
+        let placed = pcbcraft_mcp::call_tool(&mut session, "execute", &place, None);
+        assert_ne!(placed["isError"], true, "{placed}");
+        let project = session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let min = Point { x_nm: -500_000_000, y_nm: -500_000_000 };
+        let max = Point { x_nm: 500_000_000, y_nm: 500_000_000 };
+        let view = LayoutView { region: Some([min, max]), ..Default::default() };
+        let original = read_copy(&earlier).unwrap();
+        let added = render_comparison(&original, &project, target, &view, [160, 160]).unwrap();
+        let plain = render_layout(project.board_view(target).unwrap(), &view, [160, 160]).unwrap();
+        // Sample the mark and its surroundings against a fixed reference mask.
+        let samples = [74, 80, 86];
+        let mask = samples.map(|y| samples.map(|x| if added.image.pixel(x, y) == plain.image.pixel(x, y) { b'.' } else { b'+' }));
+        assert_eq!(mask, [*b"...", *b".+.", *b"..."]);
+        // Reverse the comparison: the old location has a visible rim and an empty centre.
+        let removed = render_comparison(&project, &original, target, &view, [160, 160]).unwrap();
+        let empty = render_layout(original.board_view(target).unwrap(), &view, [160, 160]).unwrap();
+        assert_eq!(removed.image.pixel(80, 80), empty.image.pixel(80, 80));
+        assert_ne!(removed.image.pixel(82, 80), empty.image.pixel(82, 80));
+        let mut cli = CliHeadless::new(session);
+        let request = json!({"command": RENDER_LAYOUT_COMMAND, "params": {"compare_to": earlier, "width": 160, "height": 160,
+            "region": {"min": min, "max": max}}});
+        let reply = pcbcraft_mcp::call_tool(&mut cli, "execute", &request, None);
+        assert_eq!(
+            reply["content"].as_array().and_then(|items| items.first()).and_then(|item| item.get("data")),
+            Some(&json!(added.image.to_png_base64().unwrap()))
+        );
+        // The reply above encodes these exact pixels. Check against a hand-authored light
+        // canvas and green dot, allowing antialiasing only around the dot's solid core.
+        let reference = board_snapshot::Image::from_png(include_bytes!("../tests/snapshots/added-0402.png")).unwrap();
+        for y in 0..160 {
+            for x in 0..160 {
+                let core = (79..=80).contains(&x) && (79..=80).contains(&y);
+                if !core && (78..=81).contains(&x) && (78..=81).contains(&y) {
+                    continue;
+                }
+                let actual = added.image.pixel(x, y).unwrap();
+                let expected = reference.pixel(x, y).unwrap();
+                assert!(actual.into_iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 12), "at {x},{y}: {actual:?} vs {expected:?}");
+            }
+        }
+        let mut reader =
+            CliHeadless::new(headless(SessionScope::ReadOnly, Some(&entry), Some(load_project(&entry, SessionScope::ReadOnly).unwrap())));
+        assert_eq!(error_code(&pcbcraft_mcp::call_tool(&mut reader, "execute", &request, None)), "out_of_scope");
+        // A null optional path requests the ordinary layout in either scope.
+        let ordinary = json!({"command": RENDER_LAYOUT_COMMAND, "params": {"compare_to": null, "width": 160, "height": 160,
+            "region": {"min": min, "max": max}}});
+        for (client, expected) in [(&mut reader, &empty), (&mut cli, &plain)] {
+            let reply = pcbcraft_mcp::call_tool(client, "execute", &ordinary, None);
+            assert_eq!(
+                reply["content"].as_array().and_then(|items| items.first()).and_then(|item| item.get("data")),
+                Some(&json!(expected.image.to_png_base64().unwrap()))
+            );
+        }
         assert_eq!(files(&root), before);
     }
 
