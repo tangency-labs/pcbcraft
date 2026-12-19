@@ -17,6 +17,9 @@ use pcbcraft_mcp::{
 };
 use serde_json::{Value, json};
 
+#[path = "command_parity/remainder/mod.rs"]
+mod remainder;
+
 /// An idle editor that owns a separate project session and cannot run window commands.
 struct IdleEditor(Session);
 
@@ -435,6 +438,11 @@ impl Coverage {
                 Payload(field) => assert!(!reply[field].is_null(), "{id} did not return {field}"),
                 Read | PreparedClipboard { .. } => assert!(!reply.is_null(), "{id} returned no result"),
             }
+            match id {
+                "library.where_used" => assert_eq!(reply["instances"].as_array().map(Vec::len), Some(3)),
+                "pcb.inspect_layer_groups" => assert_eq!(reply["layer_groups"]["outer"].as_array().map(Vec::len), Some(2)),
+                _ => {}
+            }
             assert!(self.0.insert(id), "duplicate parity case: {id}");
         }
     }
@@ -534,6 +542,10 @@ fn schematic_cases(coverage: &mut Coverage) {
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
     let symbols = json!({"symbols":[isolated],"wires":[]});
+    // All three placed resistors pin the same symbol revision.
+    let definition = &project.components().next().unwrap().definition;
+    let where_used = json!({"library":definition.library,"kind":"symbol","definition":definition.id,"definition_revision":definition.revision()});
+    coverage.run(&s, &[("library.where_used", Read, where_used)]);
     let land_pattern_check = json!({
         "library": "basic-components",
         "definition": "resistor-0603",
@@ -801,6 +813,8 @@ fn board_cases(coverage: &mut Coverage) {
         &[
             ("pcb.check_heights", Payload("height_check"), json!({"board":board,"max_nm":2_000_000,"heights":{}})),
             ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
+            ("pcb.inspect_layer_groups", Read, json!({"board":board})),
+            ("pcb.inspect_zone_fill", Read, json!({"board":board})),
             (
                 "pcb.calculate_impedance",
                 Payload("impedance"),
@@ -1222,6 +1236,39 @@ fn arc_cases(coverage: &mut Coverage) {
     assert!(coverage.0.insert("pcb.transform_arc_tracks"));
 }
 
+fn pin_function_case(coverage: &mut Coverage) {
+    use pcbcraft_engine::library::{SYMBOL_FORMAT_V5, sources::symbol_digest};
+    let mut symbol: Value = serde_json::from_str(include_str!("../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+    symbol["format"] = json!(SYMBOL_FORMAT_V5);
+    for terminal in symbol["terminals"].as_array_mut().unwrap() {
+        if terminal["id"] == "2" || terminal["id"] == "5" {
+            terminal["alternates"] = json!([{"name":"ADC_IN","electrical_type":"input"}]);
+        }
+    }
+    let mut s = Session::default();
+    s.execute("project.new", &json!({})).unwrap();
+    let documents = json!({"library.json":include_str!("../../../examples/native-parts/library.json"),"symbols/dual.json":symbol.to_string()});
+    s.execute("library.load_source", &json!({"source":"parity-units","documents":documents})).unwrap();
+    let digest = symbol_digest(&s.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap()).unwrap();
+    for (unit, x_nm) in [("a", 0), ("b", 25_400_000)] {
+        seed(
+            &mut s,
+            "schematic.place_symbol",
+            json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+                "definition_digest":digest,"unit":unit,"x_nm":x_nm,"y_nm":0}),
+        );
+    }
+    let part = s.project().unwrap().symbols()[0].component_id();
+    coverage.run(
+        &s,
+        &[(
+            "part_instances.set_pin_function",
+            EditReport("pin_function_change"),
+            json!({"target":{"part":part,"terminal":"2"},"function":"ADC_IN","expected_revision":null}),
+        )],
+    );
+}
+
 // These commands remain outside the paired cases of this partial slice, not necessarily
 // unavailable. Keep the reasons attached to the IDs so gaps cannot go unreported.
 const EXCLUSIONS: &[(&str, &[&str])] = &[
@@ -1349,7 +1396,6 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "library.preview_adoption",
             "library.preview_footprint_revision",
             "library.read_symbol",
-            "library.where_used",
             "nets.create_pair",
             "nets.inspect_appearance",
             "nets.remove_pair",
@@ -1357,7 +1403,6 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "nets.set_properties",
             "nets.update_pair",
             "part.inspect_fields",
-            "part_instances.set_pin_function",
             "pcb.add_relation",
             "pcb.analyze_track_capacity",
             "pcb.analyze_voltage_drop",
@@ -1372,10 +1417,8 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.export_assembly",
             "pcb.fanout_pads",
             "pcb.feature_catalog",
-            "pcb.inspect_layer_groups",
             "pcb.inspect_model_states",
             "pcb.inspect_region",
-            "pcb.inspect_zone_fill",
             "pcb.measure_routes",
             "pcb.merge_tracks",
             "pcb.place_near_pad",
@@ -1438,6 +1481,7 @@ fn command_parity_catalog_and_successful_cases() {
     circular_guide_cases(&mut coverage);
     arc_cases(&mut coverage);
     placement_cases(&mut coverage);
+    pin_function_case(&mut coverage);
     assembly_cases(&mut coverage);
     replication_cases(&mut coverage);
     local_footprint_cases(&mut coverage);
