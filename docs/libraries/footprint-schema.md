@@ -638,6 +638,17 @@ the fields. Drafts without either keep `pcbcraft-library-item/1`, `/3`, `/4`,
 `/9`, `/10` or `/11` and their bytes, and removing the last band and the flag
 returns a draft to that format.
 
+The board-local appearance fields above extend the first format-15 implementation
+before its release. Later changes to the released board contract require their
+own version and compatibility review.
+
+Offsets are additive. Adopting a definition revision with a changed default
+preserves the placement's displacement and recomputes its position. A definition
+update must preview that label movement along with the physical geometry before
+applying the update as one undoable transaction. Keeping the absolute board
+position during such an update requires an explicit choice that recalculates the
+stored displacement.
+
 ### Paste coverage
 
 `library.check` checks thermal-pad paste coverage and split paste-window
@@ -663,14 +674,3 @@ approximations) in fixed-point arithmetic:
   context in IPC-7093 §7.2.4.2, p. 76). The default stencil thickness of
   **0.12 mm** (`120_000` nm) is an assumed typical value, not a standard, and
   can be overridden via `paste.stencil_thickness_nm`.
-
-The board-local appearance fields above extend the first format-15 implementation
-before its release. Later changes to the released board contract require their
-own version and compatibility review.
-
-Offsets are additive. Adopting a definition revision with a changed default
-preserves the placement's displacement and recomputes its position. A definition
-update must preview that label movement along with the physical geometry before
-applying the update as one undoable transaction. Keeping the absolute board
-position during such an update requires an explicit choice that recalculates the
-stored displacement.

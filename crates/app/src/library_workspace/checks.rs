@@ -207,7 +207,9 @@ fn finding_text(finding: &Value) -> String {
         Some("milli") => {
             let measured = finding["measured"]["value"].as_i64().unwrap_or(0) as f64 / 1_000.0;
             let limit = finding["limit"]["value"].as_i64().unwrap_or(0) as f64 / 1_000.0;
-            format!("ratio {measured:.2}, {comparator} {limit:.2}")
+            // The folder job uses the library checker's default stencil thickness.
+            let thickness = f64::from(pcbcraft_engine::library::check::DEFAULT_STENCIL_THICKNESS_NM) / 1_000_000.0;
+            format!("ratio {measured:.2}, {comparator} {limit:.2}, assumed {thickness:.2} mm stencil")
         }
         _ => format!("count {}, {comparator} {}", finding["measured"]["value"], finding["limit"]["value"]),
     };
@@ -457,6 +459,9 @@ mod tests {
             "measured": {"value": 416, "unit": "milli"},
             "limit": {"value": 660, "unit": "milli", "comparator": "min"}
         });
-        assert_eq!(finding_text(&area_ratio), "warning · paste.window.area_ratio: acme/qfn16-ep r1 · pad EP · window 3 (ratio 0.42, min 0.66)");
+        assert_eq!(
+            finding_text(&area_ratio),
+            "warning · paste.window.area_ratio: acme/qfn16-ep r1 · pad EP · window 3 (ratio 0.42, min 0.66, assumed 0.12 mm stencil)"
+        );
     }
 }

@@ -2208,6 +2208,16 @@ fn library_check_is_read_only_and_matches_engine_report() {
         assert_ne!(result["isError"], true, "{result}");
         assert_eq!(body(&result), serde_json::to_value(&expected).unwrap(), "inspect {inspect}");
     }
+    // Explicitly select one ordinary surface pad to exercise paste options on a draft
+    // without relying on the largest-pad heuristic or a particular bundled footprint.
+    let item = pcbcraft_engine::authoring::Item::new(pcbcraft_engine::authoring::Kind::Footprint).unwrap();
+    let params = json!({"documents":{},"item":item,"paste":{"exposed_pads":{(item.id.clone()):["1"]}},
+        "stage":"publish","severity":{"paste.pad.coverage":"error"}});
+    let direct = editor.execute(check::CHECK, &params).unwrap();
+    assert_eq!(direct["totals"]["paste.pad.coverage"], 1);
+    assert_eq!(direct["blocks_publish"], true);
+    let result = call(&mut s, "execute", json!({"command":check::CHECK,"params":params}));
+    assert_eq!(body(&result), direct);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
