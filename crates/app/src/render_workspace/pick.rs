@@ -113,7 +113,7 @@ fn in_slot(slot: ResolvedPlatedSlot, point: Point) -> bool {
     let (px, py) = (point.x_nm as f64, point.y_nm as f64);
     let (abx, aby) = (bx - ax, by - ay);
     let len2 = abx * abx + aby * aby;
-    let t = if len2 > 0.0 { ((px - ax) * abx + (py - ay) * aby) / len2 }.clamp(0.0, 1.0);
+    let t = if len2 > 0.0 { (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0) } else { 0.0 };
     let (dx, dy) = (px - (ax + abx * t), py - (ay + aby * t));
     let radius = slot.width_nm() as f64 * 0.5;
     dx * dx + dy * dy < radius * radius
