@@ -8,11 +8,12 @@ use crate::{
     board::{
         arc::SET_ARCS,
         impedance::{ESTIMATE_IMPEDANCE, SOLVE_ROUTED_NET},
+        padstack::copper_order,
         power::tests::command::drop_command::net_pads,
         reference_intent::{ReferenceProfile, ReferenceTarget, SignalReferences},
         route_length::MEASURE_ROUTES,
         setup::CopperRole,
-        track::tests::{copper_layers, view},
+        track::tests::view,
         zones::{ADD_ZONE, Hatch, Options as ZoneOptions},
     },
     schematic::Point,
@@ -77,7 +78,7 @@ fn four_layer_fixture() -> FourLayerFixture {
     session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
 
     let board = view(&session).target.board;
-    let layers = copper_layers(&session);
+    let layers = copper_order(view(&session).setup().unwrap());
     assert_eq!(layers.len(), 4);
     let (_, pads_a, net_a) = net_pads(&session);
     let (pad_a0, pad_a2) = (pads_a[0].2, pads_a[2].2);
