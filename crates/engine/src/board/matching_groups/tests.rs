@@ -306,13 +306,13 @@ fn matching_groups_and_zone_minimum_width_select_their_board_formats() {
         decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/71"))
             .err()
             .unwrap()
-            .contains("minimum width requires board format 69, 75, 80 or 82–93")
+            .contains("minimum width requires board format 69, 75, 80 or 82–94")
     );
     assert!(
         decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69"))
             .err()
             .unwrap()
-            .contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93")
+            .contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94")
     );
     assert!(
         decode_documents(&header(&grouped, "pcbcraft-board/71", "pcbcraft-board/75"))
@@ -491,7 +491,7 @@ fn zone_minimum_width_with_solder_mask_entries_writes_format_75() {
     let mut earlier = saved.clone();
     let path = test_board_path(&saved);
     earlier.insert(path, board_text(&saved).replacen("pcbcraft-board/75", "pcbcraft-board/72", 1).into_bytes());
-    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69, 75, 80 or 82–93"));
+    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69, 75, 80 or 82–94"));
 
     apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
     assert_eq!(save(&session), masked_only);
@@ -556,8 +556,8 @@ fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
         documents.insert(path.clone(), text.into_bytes());
         decode_documents(&documents).err().unwrap()
     };
-    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75 or 79–93"));
-    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69, 75, 80 or 82–93"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75 or 79–94"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69, 75, 80 or 82–94"));
     assert!(
         header(&single, "pcbcraft-board/69", "pcbcraft-board/75")
             .contains("format 75 requires matching_groups, a solder mask entry or a zone on several copper layers")
@@ -578,7 +578,7 @@ fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
     assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
     assert_eq!(board["matching_groups"].as_array().unwrap().len(), 1);
     assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
-    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69, 75, 80 or 82–93"));
+    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69, 75, 80 or 82–94"));
     apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
     assert_eq!(format(&save(&session)), "pcbcraft-board/79");
 }
@@ -603,7 +603,7 @@ fn reader_refuses_groups_under_older_headers_and_malformed_records() {
     for header in ["pcbcraft-board/43", "pcbcraft-board/59", "pcbcraft-board/68", "pcbcraft-board/69", "pcbcraft-board/70"] {
         let error = decode_documents(&with_header(&grouped, "pcbcraft-board/71", header)).err().unwrap();
         assert!(
-            error.contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"),
+            error.contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94"),
             "{header}: {error}"
         );
     }
@@ -740,6 +740,15 @@ fn historical_members_use_canonical_lookup_on_a_large_registry() {
 fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
     use crate::{board::update, persistence::MAX_DOCUMENT_BYTES};
     let mut project = session.project().unwrap().clone();
+    let target = MAX_DOCUMENT_BYTES - slack;
+    let baseline_budget = if target > update::MAX_BASELINE_BYTES - 2 * 1024 * 1024 {
+        crate::board::track::capacity_tests::add_unrouted_board_padding(&mut project, 36);
+        let path = project.board_document_path().unwrap();
+        let base_bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
+        target - base_bytes
+    } else {
+        target
+    };
     let board = Arc::make_mut(&mut project.board);
     let mut baseline = board.baseline.as_deref().cloned().expect("an accepted baseline");
     baseline.format = update::DISPLAY_FORMAT.into();
@@ -750,7 +759,7 @@ fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
         net.display_name.get_or_insert_with(|| "saved".into());
     }
     let start = 1000;
-    let entries = ((MAX_DOCUMENT_BYTES - slack) / 62_000) as u64;
+    let entries = (baseline_budget / 62_000) as u64;
     for index in start..start + entries {
         baseline.components.insert(
             index,
@@ -797,7 +806,7 @@ fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
 }
 
 /// The job keeps the native board limit exact: a create that brings the board document to one
-/// byte under or exactly to 16 MiB is accepted, one byte over is refused. A dry run reports the
+/// byte under or exactly to 18 MiB is accepted, one byte over is refused. A dry run reports the
 /// same refusal as the real call, and refusals change nothing.
 #[test]
 fn the_board_size_limit_stays_exact_for_group_edits() {
@@ -811,6 +820,7 @@ fn the_board_size_limit_stays_exact_for_group_edits() {
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(save(&session), without);
 
+    let limit_mib = format!("{} MiB limit", MAX_DOCUMENT_BYTES >> 20);
     for (slack, fits) in [(growth + 1, true), (growth, true), (growth - 1, false)] {
         let padded = fill_board(&session, slack);
         let mut board = Session::default();
@@ -828,7 +838,7 @@ fn the_board_size_limit_stays_exact_for_group_edits() {
             assert_eq!(save(&board)[&path].len(), MAX_DOCUMENT_BYTES - slack + growth, "slack {slack}");
         } else {
             let error = real.unwrap_err();
-            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("16 MiB limit")), "{error:?}");
+            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains(&limit_mib)), "{error:?}");
             assert_eq!(preview.unwrap_err(), error, "a dry run reports the same refusal");
             assert!(Arc::ptr_eq(&opened, &board.snapshot().unwrap()));
             assert_eq!(board.revision(), revision);
@@ -1098,7 +1108,7 @@ fn groups_plus_exact_lineage_round_trip_on_one_header() {
     board["format"] = json!("pcbcraft-board/71");
     refused.insert(path.clone(), serde_json::to_vec(&board).unwrap());
     assert!(
-        decode_documents(&refused).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"),
+        decode_documents(&refused).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94"),
         "format 71 accepts no reference records"
     );
 }
@@ -1188,7 +1198,7 @@ fn groups_with_island_area_limits_keep_formats_73_81_and_82() {
 }
 
 /// A pair member or a pair skew limit alone saves the board as format 93, which older builds
-/// report as newer. Other headers refuse both, format 93 requires one, and a group without
+/// report as newer. Earlier headers refuse both, format 93 requires one, and a group without
 /// either returns to its earlier format and bytes.
 #[test]
 fn pair_matching_saves_under_its_own_board_format() {
@@ -1227,6 +1237,16 @@ fn pair_matching_saves_under_its_own_board_format() {
             relabel(&saved, "pcbcraft-board/93", "pcbcraft-board/87").contains("pair skew limits require board format pcbcraft-board/93"),
             "{field}"
         );
+        let mut readable = (*session.snapshot().unwrap()).clone();
+        Arc::make_mut(&mut readable.board).silkscreen = Some(crate::board::silkscreen::Settings {
+            text_readability: crate::board::silkscreen::TextReadability::BottomOrRight,
+            ..Default::default()
+        });
+        let combined = crate::persistence::encode_documents(Arc::new(readable)).unwrap();
+        assert!(board_text(&combined).contains("pcbcraft-board/94"));
+        let mut reopened = decode_documents(&combined).unwrap();
+        Arc::make_mut(&mut Arc::make_mut(&mut reopened).board).silkscreen = None;
+        assert_eq!(crate::persistence::encode_documents(reopened).unwrap(), saved);
         args["expected_revision"] = json!(session.revision());
         session.execute(UPDATE, &args).unwrap();
         assert_eq!(save(&session), plain, "{field}");

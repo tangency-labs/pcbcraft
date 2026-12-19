@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    BandDecision, ImpedanceInterval, compare_to_band,
+    BandDecision, ImpedanceInterval, MASK_RULE, REPORT_VERSION, compare_to_band,
     microstrip::{self, Cover, Estimate, SCOPE, Section, Tolerances},
 };
 use crate::{
@@ -23,9 +23,6 @@ use crate::{
 /// Estimate the characteristic impedance of one outer-layer trace.
 pub const ESTIMATE_IMPEDANCE: &str = "pcb.estimate_impedance";
 
-/// Version of the impedance report contract, raised when the report shape changes.
-pub(crate) const REPORT_VERSION: u8 = 1;
-
 /// Largest accepted length, matching the stackup's 100 mm limit.
 const MAX_LENGTH_NM: i64 = 100_000_000;
 /// Largest accepted Dk in millionths (Dk 1000), matching stackup material reports.
@@ -34,9 +31,6 @@ const MAX_DK_MILLIONTHS: u32 = 1_000_000_000;
 const MAX_MILLIOHM: u64 = 10_000_000;
 /// Largest accepted relative model error, in millionths (50%).
 const MAX_ERROR_BOUND_MILLIONTHS: u32 = 500_000;
-
-/// The stated laminate-to-cover rule applied to a stackup solder mask entry.
-const MASK_RULE: &str = "recorded_mask_thickness_as_cover_over_copper";
 
 /// Request overrides of the stackup's cross-section values; each is exact and carries no
 /// tolerance. An omitted field uses the stackup value; an explicit null is refused.
@@ -318,7 +312,8 @@ fn method(covered: Option<bool>) -> Value {
         "sources": [
             "E. Hammerstad and O. Jensen, Accurate Models for Microstrip Computer-Aided Design, IEEE MTT-S International Microwave Symposium Digest, 1980, pp. 407-409, doi:10.1109/MWSYM.1980.1124303",
             "IPC-2141 embedded-microstrip permittivity factor 1 - exp(-1.55 b/h), the cover decay rate",
-            "Coated-microstrip interpolation and 2-D FEM comparison grid, tangency-labs/pcbcraft#257 (Warmbird/pcbcraft data branch, commit 878bb70f)"
+            "Coated-microstrip interpolation and 2-D FEM comparison grid, tangency-labs/pcbcraft#257 (Warmbird/pcbcraft data branch, commit 878bb70f)",
+            "Thick-copper 2-D FEM comparison grid at t/h 0.2 to 0.4, tangency-labs/pcbcraft#1657 (ed1pl1/pcbcraft data branch, commit 823ef5a9)"
         ],
         "scope": {
             "width_to_height": ratio(SCOPE.width_to_height),
@@ -327,7 +322,7 @@ fn method(covered: Option<bool>) -> Value {
             "substrate_dk": dk(SCOPE.substrate_dk_millionths),
             "cover_dk": dk(SCOPE.cover_dk_millionths)
         },
-        "sampled_deviation": "Over the 324 in-scope points of the #257 grid, the largest deviation from the 2-D FEM reference was +2.0% coated and 0.14% uncoated. This is a sample, not a bound; no error bound is applied by default.",
+        "sampled_deviation": "Over the 648 in-scope points of the #257 and #1657 grids, the largest deviation from the 2-D FEM reference was +2.45% coated and 0.22% uncoated. This is a sample, not a bound; no error bound is applied by default.",
         "assumptions": [
             "quasi-static: frequency-independent, without dispersion or loss",
             "a single rectangular trace of the drawn width over an unbroken reference plane, without nearby copper",
