@@ -421,6 +421,7 @@ fn malformed_files_are_refused() {
     );
     refused("entity X is port (A : in bit); constant P : PIN_MAP_STRING := 5; end X;", "must be a string");
     refused(&"-".repeat(MAX_BYTES + 1), "at most 1048576 bytes");
+    refused(&format!("entity X is port ({} : in bit_vector(1 to 1024)); end X;", "A".repeat(65)), "exceeds 64 characters");
 
     let mut many = String::from("entity X is port (A : in bit);\n");
     for index in 0..=MAX_PACKAGES {

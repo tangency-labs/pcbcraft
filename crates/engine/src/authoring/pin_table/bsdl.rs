@@ -791,6 +791,8 @@ impl Parser {
     fn expect_ident(&mut self, what: &str) -> Result<String, String> {
         let line = self.line();
         match self.bump() {
+            // Identifiers can be repeated in every vector element and package diagnostic.
+            Some(Token::Ident(word)) if word.len() > MAX_PACKAGE_NAME_CHARS => Err(format!("Line {line}: {what} exceeds 64 characters.")),
             Some(Token::Ident(word)) => Ok(word),
             _ => Err(format!("Line {line}: expected {what}.")),
         }
@@ -836,12 +838,10 @@ fn parse_generic(parser: &mut Parser) -> Result<Option<String>, String> {
     }
     let mut default = None;
     let inner = &parser.tokens[start..parser.pos - 1];
-    for (index, lexed) in inner.iter().enumerate() {
-        if !matches!(&lexed.token, Token::Ident(word) if word.eq_ignore_ascii_case("PHYSICAL_PIN_MAP")) {
+    for declaration in inner.split(|token| token.token == Token::Punct(';')) {
+        if !declaration.iter().any(|item| matches!(&item.token, Token::Ident(word) if word.eq_ignore_ascii_case("PHYSICAL_PIN_MAP"))) {
             continue;
         }
-        let rest = &inner[index + 1..];
-        let declaration = &rest[..rest.iter().position(|next| next.token == Token::Punct(';')).unwrap_or(rest.len())];
         if let Some(assign) = declaration.iter().position(|next| next.token == Token::Assign)
             && let Some(Lexed { token: Token::Str(value), .. }) = declaration.get(assign + 1)
         {
