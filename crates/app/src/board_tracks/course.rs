@@ -2,7 +2,10 @@
 //! pointer, drawing the centerline up to it, and reading rounded corners from a command's report.
 use super::planning::Bend;
 use super::*;
-use pcbcraft_engine::board::track::{MIN_WIDTH_NM, SidewaysStep, pair_centerline, run_direction, step_ahead_exact};
+use pcbcraft_engine::board::{
+    track::{MIN_WIDTH_NM, SidewaysStep, pair_centerline, run_direction, step_ahead_exact},
+    view::{FootprintView, PadView},
+};
 use serde_json::Value;
 
 /// A pointer this near the route's line goes straight on instead of stepping sideways: one
