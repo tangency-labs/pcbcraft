@@ -87,7 +87,8 @@ moving an object changes no comment.
 
 From the first saved comment on, `project.json` owns the `comments` folder without listing the
 comments. `pcbcraft-project/79` implies ownership. While a net class overrides a plated drill or
-slot width limit, the project uses `pcbcraft-project/84`. Clearing the last such override returns
+slot width limit, the project uses `pcbcraft-project/84`. With matching groups and no board it uses
+`pcbcraft-project/85`. Clearing the last such override returns
 a project that owns comments to `pcbcraft-project/79`, `/80` with decoupling data, `/81` with
 voltage rating rules, `/82` with ERC waivers, or `/83` with custom placement columns.
 
