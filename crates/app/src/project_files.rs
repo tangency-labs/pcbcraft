@@ -301,7 +301,6 @@ pub(super) enum Update {
 
 impl ProjectFiles {
     /// Open recovered work as a new, unsaved history root, with no previous destination.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn adopt_recovery(&mut self, session: &mut Session, prepared: pcbcraft_engine::PreparedOpen) -> bool {
         if !session.open_prepared_if_empty(prepared) {
             return false;
@@ -318,6 +317,13 @@ impl ProjectFiles {
     pub(super) fn location(&self, session: &Session) -> Option<String> {
         let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
         Some(saved.target.shown_path().display().to_string())
+    }
+
+    /// Keep the saved folder excluded even while another document is current: undo can
+    /// restore its owner without going through the file job adoption boundary.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn package_excluded_folder(&self) -> Option<&std::path::Path> {
+        self.saved.as_ref().filter(|saved| saved.target.format() == "folder").map(|saved| saved.target.path())
     }
 
     /// Return the current working folder only when it belongs to the open project.

@@ -402,6 +402,14 @@ fn published_schemas_state_the_pad_and_terminal_limits() {
     }
     let multi_unit = read(include_str!("../../../../../docs/schemas/symbol-v4.schema.json"));
     assert_eq!(multi_unit["properties"]["terminals"]["maxItems"], MAX_TERMINALS);
+    let swap_groups = read(include_str!("../../../../../docs/schemas/symbol-v12.schema.json"));
+    assert_eq!(swap_groups["properties"]["terminals"]["$ref"], "urn:pcbcraft:schema:symbol:8#/properties/terminals");
+    let groups = &swap_groups["properties"]["swap_groups"]["properties"];
+    // A pin group has at least two terminals and each terminal joins at most one group.
+    assert_eq!(groups["pins"]["maxItems"], MAX_TERMINALS / 2);
+    assert_eq!(groups["pins"]["items"]["maxItems"], MAX_TERMINALS);
+    // A gate row lists every pin of its unit, up to the current symbol terminal limit.
+    assert_eq!(groups["gates"]["items"]["items"]["properties"]["terminals"]["maxItems"], MAX_TERMINALS);
     let common = read(include_str!("../../../../../docs/schemas/library-common-v1.schema.json"));
     assert_eq!(common["$defs"]["unit"]["properties"]["pins"]["maxItems"], 441);
     let parts = read(include_str!("../../../../../docs/schemas/part-v2.schema.json"));
