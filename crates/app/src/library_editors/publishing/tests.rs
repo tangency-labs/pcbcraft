@@ -1296,6 +1296,7 @@ fn package_step_import_observes_draft_revision() {
 const KICAD_SYMBOLS: &str = include_str!("../../../../kicad/tests/fixtures/symbols-kicad10.kicad_sym");
 
 /// The KiCad symbol statuses of the last import, by symbol name.
+#[allow(clippy::unwrap_used)]
 fn kicad_statuses(app: &PcbApp) -> Vec<(String, String)> {
     let summary = app.library_editors.publisher.inspect()["kicad_import"]["symbols"].clone();
     summary.as_array().unwrap().iter().map(|symbol| (symbol["name"].as_str().unwrap().into(), symbol["status"].as_str().unwrap().into())).collect()
