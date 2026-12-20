@@ -571,11 +571,13 @@ fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
         let pos = at(&h, b);
         let chord = Modifiers::ALT | Modifiers::SHIFT;
         let modifiers = if held { chord } else { Modifiers::NONE };
+        h.event(egui::Event::ModifiersChanged(modifiers));
         h.event(egui::Event::PointerMoved(pos));
         for pressed in [true, false] {
             h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers });
         }
         h.step();
+        h.event(egui::Event::ModifiersChanged(if held { Modifiers::NONE } else { chord }));
         let mut shown = false;
         for _ in 0..300 {
             if h.state().session.revision() != revision {
@@ -584,7 +586,6 @@ fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
             if let Some(preview) = h.state().views.active.board.tracks.loop_removal_preview_for_test() {
                 shown |= !preview.removed_segments.is_empty();
             }
-            h.input_mut().modifiers = if held { Modifiers::NONE } else { chord };
             h.step();
         }
         assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
