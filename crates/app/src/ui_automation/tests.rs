@@ -304,8 +304,13 @@ fn add_connection_switching_git_libraries_clears_the_failed_selection_error() {
     click_handle(&mut h, "add_connection:git:advanced");
     replace_named_text(&mut h, "add_connection:git:origin", remote.to_str().unwrap());
     replace_named_text(&mut h, "add_connection:git:reference", "refs/tags/two");
-    click_handle(&mut h, "add_connection:test");
-    let start = std::time::Instant::now();
+    // Wait for the click, not a settled UI: discovery and Connect repaint while Git runs.
+    let start_job = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        std::time::Instant::now()
+    };
+    let start = start_job(&mut h, "add_connection:test");
     loop {
         h.step();
         let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"field:"})).unwrap();
@@ -318,8 +323,7 @@ fn add_connection_switching_git_libraries_clears_the_failed_selection_error() {
     click_handle(&mut h, "field:Library");
     h.get_by_label("Live Handle Git Parts — /").click();
     h.run();
-    click_handle(&mut h, "add_connection:save");
-    let start = std::time::Instant::now();
+    let start = start_job(&mut h, "add_connection:save");
     while h.query_by_label_contains("symbols/broken.json").is_none() {
         assert!(start.elapsed().as_secs() < 10, "waiting for the root library error");
         h.step();
@@ -329,8 +333,7 @@ fn add_connection_switching_git_libraries_clears_the_failed_selection_error() {
     h.get_by_label("Live Handle Git Parts — native").click();
     h.run();
     assert!(h.query_by_label_contains("symbols/broken.json").is_none());
-    click_handle(&mut h, "add_connection:save");
-    let start = std::time::Instant::now();
+    let start = start_job(&mut h, "add_connection:save");
     while !matches!(h.state().dialog, crate::Dialog::None) {
         assert!(start.elapsed().as_secs() < 10, "waiting for the selected library to connect");
         h.step();
