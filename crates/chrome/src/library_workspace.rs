@@ -444,6 +444,21 @@ pub fn weighted_sortable_table(
     empty: &str,
     height: f32,
 ) -> Option<usize> {
+    sortable_table_with_cells(ui, id, headers, sort, rows, (empty, height, None), |_, _, _| false)
+}
+
+/// Like [`weighted_sortable_table`], but let the host draw an interactive cell at a display
+/// row and column. Return false to keep the ordinary label and row click behavior.
+/// The active display row still draws off screen so its editor retains widget focus.
+pub fn sortable_table_with_cells(
+    ui: &mut Ui,
+    id: &str,
+    headers: &[(&str, f32)],
+    sort: &mut ColumnSort,
+    rows: &[TableEntry],
+    (empty, height, active_row): (&str, f32, Option<usize>),
+    mut draw: impl FnMut(&mut Ui, usize, usize) -> bool,
+) -> Option<usize> {
     // Each column keeps room for its heading and sort chevron, so a wide table fits by eliding
     // cells instead of pushing its last columns past the frame.
     let t = solidcraft_theme::Tokens::get();
@@ -470,7 +485,7 @@ pub fn weighted_sortable_table(
             });
             for (index, entry) in rows.iter().enumerate() {
                 let mut fold = false;
-                let response = table.row_visible(ui, &entry.key, entry.selected, false, |row| {
+                let response = table.row_visible(ui, &entry.key, entry.selected, active_row == Some(index), |row| {
                     for (column, cell) in entry.cells.iter().enumerate() {
                         row.cell(|ui| {
                             crate::theme::selected_row_text(ui, entry.selected);
@@ -488,6 +503,9 @@ pub fn weighted_sortable_table(
                                     )
                                     .clicked();
                                 }
+                            }
+                            if draw(ui, index, column) {
+                                return;
                             }
                             let text = if entry.branch.is_some() { RichText::new(cell).strong() } else { RichText::new(cell) };
                             ui.add(egui::Label::new(text).selectable(false).truncate().show_tooltip_when_elided(false)).on_hover_text(cell);
