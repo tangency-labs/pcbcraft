@@ -68,7 +68,8 @@ fn touching_pins_connect_when_a_part_is_placed_or_moved() {
     resistor(&mut s, p(0, 0), json!({})).unwrap();
     resistor(&mut s, p(20, 10), json!({})).unwrap();
     for auto_heal in [true, false] {
-        run(&mut s, MOVE_SYMBOL, json!({"symbol":s.project().unwrap().symbols()[1].id(),"x_nm":p(8,0).x_nm,"y_nm":0,"auto_heal":auto_heal}));
+        let params = json!({"symbol":s.project().unwrap().symbols()[1].id(),"x_nm":p(8,0).x_nm,"y_nm":0,"auto_heal":auto_heal});
+        run(&mut s, MOVE_SYMBOL, params);
         assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
         move_to(&mut s, 1, p(20, 10), json!({})).unwrap();
         assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)), "the join follows as a wire");
@@ -139,7 +140,8 @@ fn stacks_and_no_connect_markers_refuse_a_join() {
     for at in [p(4, 4), p(4, -4)] {
         assert!(refused(&mut s, |s| move_to(s, 2, at, json!({}))).to_string().contains("coincident"));
     }
-    run(&mut s, crate::CONNECT_PINS, json!({"from":pin(&s,0,2).inspect(),"to":pin(&s,1,1).inspect()}));
+    let params = json!({"from":pin(&s,0,2).inspect(),"to":pin(&s,1,1).inspect()});
+    run(&mut s, crate::CONNECT_PINS, params);
     move_to(&mut s, 2, p(4, 4), json!({})).unwrap();
     assert_eq!(s.project().unwrap().connectivity().nets.len(), 1);
     assert_eq!(s.project().unwrap().connectivity().nets[0].len(), 3);
@@ -159,7 +161,8 @@ fn a_part_in_place_of_a_wire_connects_to_the_pins_at_its_ends() {
     let mut s = session();
     resistor(&mut s, p(0, 0), json!({})).unwrap();
     resistor(&mut s, p(16, 0), json!({})).unwrap();
-    run(&mut s, DRAW_WIRE, json!({"from":pin(&s,0,2).inspect(),"to":pin(&s,1,1).inspect(),"bends":[]}));
+    let params = json!({"from":pin(&s,0,2).inspect(),"to":pin(&s,1,1).inspect(),"bends":[]});
+    run(&mut s, DRAW_WIRE, params);
     resistor(&mut s, p(8, 0), json!({})).unwrap();
     assert!(joined(&s, pin(&s, 0, 2), pin(&s, 2, 1)));
     assert!(joined(&s, pin(&s, 2, 2), pin(&s, 1, 1)));
@@ -173,7 +176,8 @@ fn a_turned_part_connects() {
     resistor(&mut s, p(0, 0), json!({})).unwrap();
     resistor(&mut s, p(4, 4), json!({})).unwrap();
     assert!(s.project().unwrap().connectivity().nets.is_empty());
-    run(&mut s, ROTATE_SYMBOL, json!({"symbol":s.project().unwrap().symbols()[1].id()}));
+    let params = json!({"symbol":s.project().unwrap().symbols()[1].id()});
+    run(&mut s, ROTATE_SYMBOL, params);
     let nets = &s.project().unwrap().connectivity().nets;
     assert_eq!(nets.len(), 1);
     assert!(nets[0].contains(&pin(&s, 0, 2)));
