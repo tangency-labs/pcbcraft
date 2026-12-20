@@ -1137,9 +1137,10 @@ fn if_then_for_newly_added_enum_variant_is_compatible() {
     assert!(changes.iter().any(|c| c.breaking), "{changes:?}");
 }
 
-/// An `allOf` of `if`/`then` pairs added beside an existing top-level `if`/`then` is compatible
-/// when each guard matches only a newly added enum value; a guard on an old value, an `else`, a
-/// non-conditional entry or a changed existing `allOf` stays breaking.
+/// An `allOf` of `if`/`then` pairs added beside an existing top-level `if`/`then`, or appended
+/// to an existing `allOf` with earlier entries unchanged, is compatible when each added guard
+/// matches only a newly added enum value; a guard on an old value, an `else`, a non-conditional
+/// entry, or editing/removing an earlier `allOf` entry stays breaking.
 #[test]
 fn all_of_conditions_for_newly_added_enum_variants_are_compatible() {
     let courtyard = json!({"properties": {"operation": {"const": "generate_courtyard"}}, "required": ["operation"]});
@@ -1181,12 +1182,29 @@ fn all_of_conditions_for_newly_added_enum_variants_are_compatible() {
         assert!(changes.iter().any(|c| c.breaking), "{case}: {changes:?}");
     }
 
-    let mut existing = old.clone();
-    existing["allOf"] = json!([condition("edit_pins")]);
-    let mut changed = existing.clone();
-    changed["allOf"] = json!([condition("edit_pins"), condition("paste")]);
-    let changes = compare("app.library_edit", &contract_of(&command(existing)), &contract_of(&command(changed)));
-    assert!(changes.iter().any(|c| c.breaking), "changing an existing allOf: {changes:?}");
+    let mut existing = with_all_of(json!([condition("edit_pins")]), added.clone());
+    let mut appended = existing.clone();
+    appended["properties"]["operation"]["enum"] = json!(["undo", "generate_courtyard", "edit_pins", "generate_from_pin_table"]);
+    appended["allOf"] = json!([condition("edit_pins"), condition("generate_from_pin_table")]);
+    let changes = compare("app.library_edit", &contract_of(&command(existing.clone())), &contract_of(&command(appended)));
+    assert!(!changes.is_empty());
+    assert!(changes.iter().all(|c| !c.breaking), "appending disjoint allOf entry: {changes:?}");
+
+    let mut edited_existing = existing.clone();
+    edited_existing["allOf"] = json!([{"if": condition("edit_pins")["if"], "then": {"required": ["other"]}}]);
+    let mut appended_old_variant = existing.clone();
+    appended_old_variant["allOf"] = json!([condition("edit_pins"), condition("undo")]);
+    let mut dropped_existing = existing.clone();
+    dropped_existing["allOf"] = json!([]);
+    existing["properties"]["operation"]["enum"] = json!(["undo", "generate_courtyard", "edit_pins"]);
+    for (case, candidate) in [
+        ("editing an existing allOf entry", edited_existing),
+        ("appending a guard on an old value", appended_old_variant),
+        ("dropping an existing allOf entry", dropped_existing),
+    ] {
+        let changes = compare("app.library_edit", &contract_of(&command(existing.clone())), &contract_of(&command(candidate)));
+        assert!(changes.iter().any(|c| c.breaking), "{case}: {changes:?}");
+    }
 }
 
 /// An added conditional can restrict an old enum value even when equivalent numbers inside

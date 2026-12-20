@@ -64,7 +64,7 @@ fn path_counts(objects: &[&str], page: usize) -> (usize, usize) {
 #[test]
 fn one_page_per_side_with_that_sides_parts_and_references() {
     let (s, _) = fixture();
-    let drawing = view(&s).assembly_drawing(None).unwrap();
+    let drawing = view(&s).assembly_drawing(None, None).unwrap();
     assert_eq!(drawing.sides, [Side::Front, Side::Back]);
     assert!(drawing.name.ends_with("-Assembly_Drawing.pdf"), "{}", drawing.name);
     let objects = objects(&drawing.bytes);
@@ -86,7 +86,7 @@ fn one_page_per_side_with_that_sides_parts_and_references() {
 #[test]
 fn bottom_page_is_mirrored_and_its_text_reads_normally() {
     let (s, _) = fixture();
-    let drawing = view(&s).assembly_drawing(None).unwrap();
+    let drawing = view(&s).assembly_drawing(None, None).unwrap();
     let objects = objects(&drawing.bytes);
     let pages = kids(&objects);
     let width: f64 = objects[pages[1] - 1].split_once("/MediaBox [0 0 ").unwrap().1.split_whitespace().next().unwrap().parse().unwrap();
@@ -104,7 +104,7 @@ fn bottom_page_is_mirrored_and_its_text_reads_normally() {
 #[test]
 fn notes_from_the_chosen_user_layer_appear_on_each_page() {
     let (s, notes) = fixture();
-    let with_notes = view(&s).assembly_drawing(Some(notes)).unwrap();
+    let with_notes = view(&s).assembly_drawing(Some(notes), None).unwrap();
     let objects = objects(&with_notes.bytes);
     for page in kids(&objects) {
         assert_eq!(path_counts(&objects, page), (3, 2), "the open note path is one more stroke");
@@ -115,11 +115,11 @@ fn notes_from_the_chosen_user_layer_appear_on_each_page() {
 #[test]
 fn the_same_board_gives_the_same_bytes() {
     let (s, notes) = fixture();
-    let first = view(&s).assembly_drawing(Some(notes)).unwrap();
-    assert_eq!(first, view(&s).assembly_drawing(Some(notes)).unwrap());
+    let first = view(&s).assembly_drawing(Some(notes), None).unwrap();
+    assert_eq!(first, view(&s).assembly_drawing(Some(notes), None).unwrap());
     let mut reopened = Session::default();
     reopened.open_snapshot(s.snapshot().unwrap());
-    assert_eq!(first, view(&reopened).assembly_drawing(Some(notes)).unwrap());
+    assert_eq!(first, view(&reopened).assembly_drawing(Some(notes), None).unwrap());
 }
 
 /// A board without a closed outline, without parts or with a notes layer that is not a User
@@ -128,21 +128,21 @@ fn the_same_board_gives_the_same_bytes() {
 fn refuses_missing_outline_parts_or_notes_layer_and_skips_an_empty_side() {
     let (mut s, _) = bare_board();
     add_resistor(&mut s, 0, Point { x_nm: 5_000_000, y_nm: 10_000_000 }, "front");
-    let Err(CommandError::Unavailable(message)) = view(&s).assembly_drawing(None) else { panic!("an unoutlined board is refused") };
+    let Err(CommandError::Unavailable(message)) = view(&s).assembly_drawing(None, None) else { panic!("an unoutlined board is refused") };
     assert!(message.contains("Board Outline"), "{message}");
 
     let (mut s, notes) = bare_board();
     outline(&mut s);
-    let Err(CommandError::Unavailable(message)) = view(&s).assembly_drawing(None) else { panic!("a board without parts is refused") };
+    let Err(CommandError::Unavailable(message)) = view(&s).assembly_drawing(None, None) else { panic!("a board without parts is refused") };
     assert!(message.contains("Place a part"), "{message}");
 
     add_resistor(&mut s, 0, Point { x_nm: 5_000_000, y_nm: 10_000_000 }, "front");
-    let drawing = view(&s).assembly_drawing(Some(notes)).unwrap();
+    let drawing = view(&s).assembly_drawing(Some(notes), None).unwrap();
     assert_eq!(drawing.sides, [Side::Front]);
     assert_eq!(kids(&objects(&drawing.bytes)).len(), 1);
     let edge = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     for layer in [edge, Uuid::from_u128(7)] {
-        let Err(CommandError::InvalidParams(message)) = view(&s).assembly_drawing(Some(layer)) else { panic!("only a User layer holds notes") };
+        let Err(CommandError::InvalidParams(message)) = view(&s).assembly_drawing(Some(layer), None) else { panic!("only a User layer holds notes") };
         assert!(message.contains("User layer"), "{message}");
     }
 }
@@ -153,7 +153,7 @@ fn refuses_missing_outline_parts_or_notes_layer_and_skips_an_empty_side() {
 fn the_command_returns_the_pdf_without_editing() {
     use base64::Engine as _;
     let (s, notes) = fixture();
-    let expected = view(&s).assembly_drawing(Some(notes)).unwrap();
+    let expected = view(&s).assembly_drawing(Some(notes), None).unwrap();
     let mut read_only = Session::with_scope(crate::SessionScope::ReadOnly);
     read_only.open_snapshot(s.snapshot().unwrap());
     let revision = read_only.revision();
@@ -173,7 +173,7 @@ fn references_on_a_large_board_print_at_least_4_pt() {
     let (mut s, _) = bare_board();
     crate::board::drc::tests::outline_square(&mut s, -250, -250, 500);
     add_resistor(&mut s, 0, Point { x_nm: 5_000_000, y_nm: 10_000_000 }, "front");
-    let drawing = view(&s).assembly_drawing(None).unwrap();
+    let drawing = view(&s).assembly_drawing(None, None).unwrap();
     let objects = objects(&drawing.bytes);
     let page = objects[kids(&objects)[0] - 1];
     let contents = objects[page.split_once("/Contents ").unwrap().1.split_whitespace().next().unwrap().parse::<usize>().unwrap() - 1];
@@ -242,7 +242,7 @@ fn fabrication_layer_artwork_prints_with_its_part() {
         definition.layer_artwork.push(shape(TechnicalPurpose::Fabrication, LocalSide::Opposite));
         definition.layer_artwork.push(shape(TechnicalPurpose::Mask, LocalSide::Mounting));
     });
-    let drawing = view(&s).assembly_drawing(None).unwrap();
+    let drawing = view(&s).assembly_drawing(None, None).unwrap();
     let objects = objects(&drawing.bytes);
     let pages = kids(&objects);
     assert_eq!(path_counts(&objects, pages[0]), (3, 3), "the outline, the rectangle and the artwork outline");
@@ -257,7 +257,7 @@ fn a_far_assembly_label_stays_on_the_page() {
         definition.assembly_label =
             Some(crate::board::definition::AssemblyLabel { position: Some(Point { x_nm: 100_000_000, y_nm: 0 }), ..Default::default() });
     });
-    let drawing = view(&s).assembly_drawing(None).unwrap();
+    let drawing = view(&s).assembly_drawing(None, None).unwrap();
     let objects = objects(&drawing.bytes);
     let page = kids(&objects)[0];
     let (_, matrix) = text_runs(&objects, page).into_iter().find(|(text, _)| text == "R1").unwrap();
@@ -278,7 +278,7 @@ fn a_legacy_placement_prints_its_reference_at_its_origin() {
         json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":5_000_000,"y_nm":10_000_000}),
     );
     let reference = |s: &Session| {
-        let drawing = view(s).assembly_drawing(None).unwrap();
+        let drawing = view(s).assembly_drawing(None, None).unwrap();
         let objects = objects(&drawing.bytes);
         text_runs(&objects, kids(&objects)[0]).into_iter().find(|(text, _)| text == "R1").map(|(_, matrix)| matrix)
     };
@@ -289,6 +289,74 @@ fn a_legacy_placement_prints_its_reference_at_its_origin() {
     apply(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":5_000_000,"y_nm":10_000_000,"rotation":90,"side":"front"}));
     let matrix = reference(&s).expect("R1 is printed");
     assert!(matrix[0].abs() < 1e-6 && (matrix[1] - 1.).abs() < 1e-6, "turned 90 degrees counterclockwise: {matrix:?}");
+}
+
+/// The chosen build decides which parts are crossed out, on their own side, and a variant is
+/// named on each page and in the file.
+#[test]
+fn parts_the_build_does_not_fit_are_crossed_out() {
+    use crate::{CREATE_VARIANT, SET_VARIANT_POPULATION};
+    let (mut s, _) = fixture();
+    let variant = Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0001);
+    let parts: Vec<_> = s.project().unwrap().components().map(|part| part.id()).collect();
+    apply(&mut s, CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
+    apply(&mut s, SET_VARIANT_POPULATION, json!({"variant":variant,"population":{parts[0].clone():false}}));
+    let base = view(&s).assembly_drawing(None, None).unwrap();
+    let lite = view(&s).assembly_drawing(None, Some(s.project().unwrap().usable_variant(variant).unwrap())).unwrap();
+    assert!(lite.name.ends_with("-Assembly_Drawing-Lite.pdf"), "{}", lite.name);
+    let strokes = |drawing: &AssemblyDrawing| {
+        let objects = objects(&drawing.bytes);
+        kids(&objects).into_iter().map(|page| path_counts(&objects, page).0).collect::<Vec<_>>()
+    };
+    assert_eq!((strokes(&base), strokes(&lite)), (vec![2, 2], vec![4, 2]), "two lines over R1, on top");
+    let objects = objects(&lite.bytes);
+    let heading = |page: usize| {
+        text_runs(&objects, kids(&objects)[page]).into_iter().map(|(text, _)| text).find(|text| text.contains("Variant: Lite.")).unwrap()
+    };
+    assert!(heading(0).contains("Crossed-out parts are not fitted."));
+    assert!(!heading(1).contains("Crossed-out"));
+}
+
+/// A placement whose part left the schematic is refused until Update PCB removes it, since the
+/// drawing could call it neither fitted nor left out. A variant of another project is refused
+/// rather than applied to this board's parts.
+#[test]
+fn a_pending_removal_or_a_foreign_variant_is_refused() {
+    use crate::CREATE_VARIANT;
+    let (mut s, _) = fixture();
+    let update = |s: &mut Session| {
+        let preview = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap()["board_update_preview"].clone();
+        apply(s, crate::APPLY_UPDATE, json!({"plan_token":preview["plan_token"]}));
+    };
+    // Accept the placed parts first: only then does deleting a symbol leave its part placed.
+    apply(&mut s, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let symbol = s.project().unwrap().symbols()[0].id();
+    apply(&mut s, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    let error = view(&s).assembly_drawing(None, None).unwrap_err().to_string();
+    assert!(error.contains("removed from the schematic") && error.contains("Update PCB"), "{error}");
+    update(&mut s);
+    assert!(view(&s).assembly_drawing(None, None).is_ok());
+
+    let (mut other, _) = fixture();
+    let variant = Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0002);
+    apply(&mut other, CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
+    let foreign = other.project().unwrap().usable_variant(variant).unwrap();
+    assert!(view(&s).assembly_drawing(None, Some(foreign)).is_err());
+    assert!(view(&other).assembly_drawing(None, Some(foreign)).is_ok());
+}
+
+/// A part left out whose outline is one straight line still gets two distinct crossing lines, a
+/// millimetre either side of the line, and an ordinary box keeps its own corners.
+#[test]
+fn a_cross_over_a_single_line_has_height() {
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let part = |outline: Vec<Point>| Part { side: Side::Front, outlines: vec![(outline, false)], label: None, fitted: false };
+    let [first, second] = part(vec![p(0, 5_000_000), p(2_000_000, 5_000_000)]).cross().unwrap();
+    assert_eq!(first, [p(0, 4_000_000), p(2_000_000, 6_000_000)]);
+    assert_eq!(second, [p(0, 6_000_000), p(2_000_000, 4_000_000)]);
+    let [first, _] = part(vec![p(0, 0), p(3_000_000, 1_000_000)]).cross().unwrap();
+    assert_eq!(first, [p(0, 0), p(3_000_000, 1_000_000)]);
+    assert!(Part { fitted: true, ..part(vec![p(0, 0), p(1, 1)]) }.cross().is_none());
 }
 
 /// Assembly drawing reference designators obey the board's silkscreen `text_readability` rule
@@ -319,14 +387,14 @@ fn assembly_drawing_obeys_silkscreen_text_readability_on_both_sides() {
     }
 
     let matrix_of = |s: &Session, reference: &str, bottom: bool| -> [f64; 6] {
-        let drawing = view(s).assembly_drawing(None).unwrap();
+        let drawing = view(s).assembly_drawing(None, None).unwrap();
         let objects = objects(&drawing.bytes);
         let page = kids(&objects)[usize::from(bottom)];
         text_runs(&objects, page).into_iter().find(|(text, _)| text == reference).unwrap().1
     };
 
     // Today's assembly drawing, before the setting is ever touched.
-    let baseline_pdf = view(&s).assembly_drawing(None).unwrap().bytes;
+    let baseline_pdf = view(&s).assembly_drawing(None, None).unwrap().bytes;
 
     // Baseline Off: text follows each part's rotation (mirrored on the bottom page).
     let off_expected: &[(&str, bool, f64, f64)] = &[
@@ -392,7 +460,11 @@ fn assembly_drawing_obeys_silkscreen_text_readability_on_both_sides() {
         assert!((m[0] - cos).abs() < 1e-5 && (m[1] - sin).abs() < 1e-5, "Restored Off {reference}: expected ({cos}, {sin}), got {m:?}");
     }
     // With the setting off again the whole PDF is byte-identical to today's output.
-    assert_eq!(view(&s).assembly_drawing(None).unwrap().bytes, baseline_pdf, "assembly drawing must return to today's bytes with the setting off");
+    assert_eq!(
+        view(&s).assembly_drawing(None, None).unwrap().bytes,
+        baseline_pdf,
+        "assembly drawing must return to today's bytes with the setting off"
+    );
 }
 
 /// Extract every open stroked polyline from one PDF page's vector content stream.
@@ -691,7 +763,7 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
 
     // Slice PDF open stroked paths per side in exact footprint/item emission order.
     let pdf_runs = |s: &Session| {
-        let drawing = view(s).assembly_drawing(None).unwrap();
+        let drawing = view(s).assembly_drawing(None, None).unwrap();
         let objs = objects(&drawing.bytes);
         let pages = kids(&objs);
         assert_eq!(pages.len(), 2);
@@ -855,5 +927,5 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
         assert_eq!(split_cardinal(&s, reference, bottom), base_layout[idx], "Off Layout restored for {reference}");
     }
     assert_eq!(split_mdeg(&s), (base_905, base_895), "Off millidegree Layout restored");
-    assert_eq!(view(&s).assembly_drawing(None).unwrap().bytes, baseline_pdf, "Off assembly PDF must be byte-identical to baseline");
+    assert_eq!(view(&s).assembly_drawing(None, None).unwrap().bytes, baseline_pdf, "Off assembly PDF must be byte-identical to baseline");
 }

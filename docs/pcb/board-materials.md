@@ -45,8 +45,11 @@ No electrical value, supplier property or manufacturing qualification is inferre
 [solder mask](#solder-mask-entries) entries for an outer-layer microstrip estimate.
 The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) shares
 the [report envelope](impedance.md#report), not every estimate field, and can
-resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline).
-Other impedance calculations and manufacturing-profile/rule editors remain follow-up work.
+resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline)
+and [edge-coupled stripline](#edge-coupled-stripline).
+`edge_coupled_microstrip` remains unsupported until follow-up work builds on the
+single-ended microstrip model (#1235); other impedance calculations and
+manufacturing-profile/rule editors remain follow-up work.
 The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
 are available. Attaching, adopting and pinning profiles on a board remain planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
@@ -73,6 +76,34 @@ width missing the target by more than 0.1% also returns no estimate, but is in r
 This residual is not an accuracy guarantee. Cohn's centred accuracy statement does not
 bound offset error. Neither geometry has a guaranteed numeric error limit; the result
 is an unverified estimate, not a field solution or proof of plane continuity.
+
+## Edge-coupled stripline
+
+`pcb.calculate_impedance` estimates `estimate.even_ohms`, `estimate.odd_ohms` and
+`estimate.zdiff_ohms = 2 × estimate.odd_ohms` for two identical centred inner traces
+(`edge_coupled_stripline`) from `width_nm` and edge-to-edge `gap_nm` (`forward`), or
+solves `estimate.gap_nm` at fixed `width_nm` for `target_zdiff_milliohm` (`inverse_gap`).
+Any `gap_nm` supplied in `inverse_gap` mode is ignored as a search bound, and
+`inverse_width` is refused as `unsupported`. Buried pairs omit `inputs.cover` and
+`cross_section.cover`; `method.cover_rule` is `not applicable: buried`.
+
+The lossless TEM model uses [Cohn's coupled-strip conformal solution](https://doi.org/10.1109/TMTT.1955.1124973),
+pp. 29–38, eqs. (2)–(6), (18) and (20), anchored to [Cohn's centred single-strip wide-strip impedance](https://doi.org/10.1109/TMTT.1954.1124875)
+for finite copper thickness. Adjacent dielectric heights on both sides must be equal
+and positive (`h`), finished signal copper thickness (`t`) must be positive, and
+`1 ≤ Dk ≤ 18`. With `B = 2h + t`, the envelope requires `0.35 ≤ W/B ≤ 1.5`,
+`0.05 ≤ S/B ≤ 2`, `t/B ≤ 0.15` and `S ≥ 5t`. Offset coupled stripline (unequal
+heights) and sections outside this envelope return `status: "unsupported"` with
+`method.validity.in_range: false` and no `estimate`. In `inverse_gap` mode, the
+achievable interval is defined by the forward differential impedances at the minimum
+and maximum valid gaps rounded to integer milliohms; targets outside that interval
+return `unsupported` with `in_range: false`, while a whole-nanometer gap missing an
+in-bracket target by more than 0.1% returns `unsupported` with `in_range: true`.
+No uniform physical error bound is asserted; every result remains an unverified
+estimate, not a field solution or proof of plane continuity.
+
+`edge_coupled_microstrip` is unsupported until follow-up work builds on `#1235`'s
+single-ended microstrip model.
 
 ## Review a setup edit
 

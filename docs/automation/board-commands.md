@@ -18,6 +18,13 @@ on it and an ID read before initializing still addresses the same layer. A
 complete `setup` supplied by the caller is adopted as given: keep those layer IDs
 in it to preserve them. Only the board document changes.
 
+## Board reference renumbering
+
+[`pcb.preview_reference_renumber`](../pcb/single-board-update.md#renumber-by-board-position)
+returns `back_annotation_preview` with the project and board IDs, ordered changes
+and a review token. Call `pcb.apply_reference_rename` with that `token` and the
+same explicit `board` and `expected_revision` to apply the entire batch or none.
+
 ## Board reference rename preview
 
 [`pcb.preview_reference_rename`](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
@@ -97,6 +104,29 @@ no board geometry or fabrication output. `pcb.export_assembly` applies an adopte
 profile to the [placement file](../manufacturing/bom-and-placement.md#assembly-profiles)
 only when its `assembly_profile` names it. No import/export wrapper or
 profile-management UI is provided here.
+
+## Installed height check
+
+Run `pcb.check_heights` through `execute`, including in a read-only session:
+
+```json
+{"command":"pcb.check_heights","params":{"max_nm":2000000,"heights":{"footprint-1":2300000},"side":"front","area":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":10000000,"y_nm":8000000}}}}
+```
+
+Supply `board` by UUID or omit it for the single board. `max_nm` and the
+`heights` object are required. Map up to 4096 placed footprint IDs from that
+board to installed heights measured outward from the mounting face. The limit
+and heights are whole nonnegative nanometers within the board coordinate range.
+Unknown IDs are errors. Omit unavailable measurements, not the placement itself.
+Optional filters intersect: `group` is a project part-group UUID, `side` is
+`front` or `back`, and `area` is a positive rectangle including its edges.
+It selects footprint origins, not body intersections.
+
+`height_check` contains the board target, `max_nm` and matching `rows` in placement
+order. Each row reports board, footprint, origin, side and `outcome`:
+`within_limit` (including equality), `exceeds_limit`, or `unknown` for an omitted
+height. Only known rows include `height_nm`. The query saves no rule or heights,
+does not derive dimensions from artwork and does not verify solid clearance.
 
 ## Assembly orientation check
 
@@ -258,6 +288,11 @@ The rules, in this order, are:
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
+- `pin_conflict`: `result.pin_conflict_check` evaluates pin-type and
+  hierarchical-interface conflicts from connection-kind counts against the
+  [pin-type conflict table](../schematic/erc-pin-conflict-table.md), with exact
+  totals and bounded participating-endpoint lists. A conflicting driver pair can
+  appear here as a cell and in `multiply_driven` as part of the net summary.
 
 Two runs on one revision return identical bytes.
 
@@ -336,6 +371,10 @@ when more matches or split aliases remain. It returns data with `inspect: false`
 and does not edit the project. See
 [pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
 for applying reviewed choices with `nets.set_properties`.
+`part_instances.find_group_candidates` likewise previews part instances whose named
+part field matches a value pattern, with their complete group sets, and does not edit
+the project. See [field candidates](../formats/part-groups.md#field-candidates) for
+applying reviewed choices with `part_instances.set_groups`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
@@ -681,7 +720,7 @@ Both preview and commit return `revision` and `outline_corners` with `drawing`,
 `arcs`, even with `inspect: false`. Arc indices address the `after` vertices.
 All corners commit in one Undo step. Overlapping trims, invalid joins and
 stale revisions leave the drawing unchanged. Rounded outlines use the existing
-arc format and currently block fabrication export and whole-board pours.
+arc format and export as native Gerber arcs. They still block whole-board pours.
 
 ## Artwork import
 

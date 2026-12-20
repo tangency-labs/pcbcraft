@@ -169,8 +169,9 @@ An entry must name a different existing class with a clearance in the
 `net_classes.update` replaces it when given and keeps the current entries when it
 is omitted, and `{}` clears them. `net_classes.remove` refuses a class that
 another class's entry names, even with `rebind`, and lists those classes; change
-or clear those entries first. Routing, clearance queries, DRC and fills do not
-apply class-to-class entries yet; they still use each object's own clearance.
+or clear those entries first. Routing, clearance queries, DRC and zone refill apply the same symmetric minimum
+for copper spacing. A stricter board, pad or zone clearance still wins. Refill
+zones after changing or removing an entry to see the updated copper.
 
 ## Shared commands
 
@@ -178,13 +179,13 @@ apply class-to-class entries yet; they still use each object's own clearance.
 | --- | --- |
 | `net_classes.create` | `expected_revision`, `name`, sparse `rules`, optional `clearance_to` and `thermal`; allocates one stable ID at definition revision 1 |
 | `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`, optional complete replacements `clearance_to` and `thermal`; omitting either keeps its settings and `{}` clears them; retains ID, increments definition revision on actual changes |
-| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses a class referenced by net assignments or parallel run limits unless those references are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, even with `rebind`. |
+| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses a class referenced by net assignments or parallel run limits unless those references are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, or by a [design rule](../pcb/design-rules.md) scope, even with `rebind`. |
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
 
-The command API version does not change: `clearance_to` is optional, `class_pairs`
-is omitted when no entry applies, and the new removal refusal applies only to
-references created by `clearance_to`.
+The command API version does not change: `clearance_to` is optional and `class_pairs`
+is omitted when no entry applies. Even with `rebind`, removal is refused if another
+class's `clearance_to` or a design rule's scope names the class.
 
 Both queries return their data through MCP `execute` even with `inspect: false`.
 Normal project inspection includes a nonempty `net_classes` catalog. Commands

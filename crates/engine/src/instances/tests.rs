@@ -19,6 +19,86 @@ fn apply(s: &mut Session, command: &str, mut params: Value) {
     s.apply(command, &params).unwrap();
 }
 
+/// A local pair and a global pair use identical geometry, but only the latter bridges uses.
+#[test]
+fn repeated_channel_resolves_designators_paths_and_electrical_scope() {
+    let mut s = Session::default();
+    apply(&mut s, "project.new", json!({}));
+    let root = s.project().unwrap().sheet_target();
+    for x in [0, 20_000_000] {
+        apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+        let pins = s.project().unwrap().symbols().last().unwrap().terminals();
+        for (pin, name, style) in [(pins[0], "SIGNAL", "local"), (pins[1], "VCC", "global")] {
+            let at = s.project().unwrap().terminal_position(pin).unwrap();
+            apply(&mut s, crate::net_labels::ADD, json!({"name":name,"style":style,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+    }
+    let p = s.project().unwrap();
+    let before = p.sheet_instances();
+    let mut records = p.repeat_sheet(root, 3).unwrap();
+    assert_eq!(records.circuit_uses.len(), 3);
+    assert_eq!(records.sheet_occurrences.len(), 3);
+    assert!(records.sheet_occurrences.contains(&before.sheet_occurrences[0]));
+    let resolved = p.instance_netlist(&records).unwrap();
+    assert_eq!(resolved.components.iter().map(|c| c.reference.as_str()).collect::<Vec<_>>(), ["R1", "R2", "R3", "R4", "R5", "R6"]);
+    let paths: BTreeSet<_> = resolved.components.iter().map(|c| c.units[0].occurrence.clone()).collect();
+    assert_eq!(paths, records.sheet_occurrences.iter().map(|o| vec![o.id]).collect());
+    assert!(resolved.components.iter().all(|c| c.units[0].sheet == root.id()));
+    assert_eq!(resolved.nets.len(), 4);
+    let locals: Vec<_> = resolved.nets.iter().filter(|n| n.name == "SIGNAL").collect();
+    assert_eq!(locals.len(), 3);
+    for (index, local) in locals.iter().enumerate() {
+        assert_eq!(local.terminals.len(), 2);
+        assert_eq!(local.terminals[0].part, resolved.components[index * 2].id);
+        assert_eq!(local.terminals[1].part, resolved.components[index * 2 + 1].id);
+    }
+    assert_eq!(resolved.nets.iter().find(|n| n.name == "VCC").unwrap().terminals.len(), 6);
+    records.component_instances.reverse();
+    records.sheet_occurrences.reverse();
+    records.circuit_uses.reverse();
+    let restored: Instances = serde_json::from_slice(&serde_json::to_vec(&records).unwrap()).unwrap();
+    assert_eq!(p.instance_netlist(&restored).unwrap(), resolved);
+    assert_eq!(p.sheet_instances(), before);
+    assert!(p.board_target().is_none());
+    let mut invalid = restored.clone();
+    invalid.component_instances.pop();
+    assert!(p.instance_netlist(&invalid).is_err());
+    invalid = restored.clone();
+    invalid.component_instances[0].id = invalid.component_instances[1].id;
+    assert!(p.instance_netlist(&invalid).is_err());
+    invalid = restored;
+    invalid.sheet_occurrences[0].circuit_use = invalid.sheet_occurrences[1].circuit_use;
+    assert!(p.instance_netlist(&invalid).is_err());
+}
+
+/// An unrelated flat root remains single-use; its terminals and IDs are not replicated.
+#[test]
+fn repeated_channel_extracts_only_a_closed_root_and_checks_limits() {
+    let mut s = Session::default();
+    apply(&mut s, "project.new", json!({"create_board":true}));
+    let root = s.project().unwrap().sheet_target();
+    apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Other"}));
+    let other = s.project().unwrap().sheets().nth(1).unwrap().target;
+    for sheet in [root, other] {
+        apply(&mut s, crate::PLACE_RESISTOR, json!({"sheet":sheet.id(),"x_nm":0,"y_nm":0}));
+    }
+    let p = s.project().unwrap();
+    let records = p.repeat_sheet(root, 2).unwrap();
+    assert!(records.sheet_occurrences.contains(&p.sheet_occurrence(other).unwrap()));
+    let resolved = p.instance_netlist(&records).unwrap();
+    assert_eq!(resolved.components.len(), 3);
+    assert_eq!(resolved.unconnected.len(), 6);
+    assert_eq!(resolved.components[1], p.netlist().unwrap().netlist.components[1]);
+    for count in [0, 1, crate::sheets::MAX_SHEETS, usize::MAX] {
+        assert!(p.repeat_sheet(root, count).is_err());
+    }
+    assert!(p.repeat_sheet(root, crate::sheets::MAX_SHEETS - 1).is_ok());
+    apply(&mut s, crate::hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Child","x_nm":40_000_000,"y_nm":0}));
+    let p = s.project().unwrap();
+    assert!(p.repeat_sheet(root, 2).is_err());
+    assert!(p.instance_netlist(&records).is_err());
+}
+
 /// Fixed byte-encoding vectors protect compatibility across platforms and independent opens.
 #[test]
 fn legacy_uuid_vectors_are_domain_separated_and_stable() {
@@ -280,6 +360,9 @@ fn native_multiunit_part_keeps_one_package_across_occurrence_migration() {
     assert_eq!(reopened.sheet_instances().sheet_occurrences.len(), 2);
     assert_eq!(reopened.components().count(), 1);
     assert_eq!(reopened.all_symbols().count(), 2);
+    for sheet in reopened.sheets() {
+        assert!(reopened.repeat_sheet(sheet.target, 2).unwrap_err().contains("split"));
+    }
     assert!(reopened.all_symbols().all(|symbol| symbol.component_id() == component));
     assert_eq!(reopened.components().next().unwrap().inspect(), original.components().next().unwrap().inspect());
     assert_eq!(reopened.footprint_assignments(), original.footprint_assignments());
