@@ -31332,6 +31332,7 @@
                   "solder_mask_bridge",
                   "mask_sliver",
                   "parallel_run",
+                  "decoupling_distance",
                   "rule_area"
                 ]
               },

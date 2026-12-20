@@ -136,6 +136,7 @@ impl Kind {
             | Self::SilkscreenClearance
             | Self::MaskSliver
             | Self::ParallelRun
+            | Self::DecouplingDistance
             | Self::RuleArea => true,
             Self::ZoneNetUnavailable
             | Self::ZoneFillUnavailable
@@ -149,7 +150,8 @@ impl Kind {
             | Self::AmbiguousOutline
             | Self::SilkscreenUnavailable
             | Self::MaskSliverUnavailable
-            | Self::ParallelRunUnavailable => false,
+            | Self::ParallelRunUnavailable
+            | Self::DecouplingUnavailable => false,
         }
     }
 
@@ -169,6 +171,7 @@ impl Kind {
                 | Self::SilkscreenClearance
                 | Self::MaskSliver
                 | Self::ParallelRun
+                | Self::DecouplingDistance
         )
     }
 
@@ -185,6 +188,7 @@ impl Kind {
                 | Self::SilkscreenUnavailable
                 | Self::MaskSliverUnavailable
                 | Self::ParallelRunUnavailable
+                | Self::DecouplingUnavailable
         )
     }
 }

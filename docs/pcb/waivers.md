@@ -43,7 +43,8 @@ close, so its value is that of the first place.
 
 ## What cannot be waived
 
-- Findings that say part of the check could not be done, such as `zone_fill_unavailable`.
+- Findings that say part of the check could not be done, such as `zone_fill_unavailable` or
+  `decoupling_unavailable`.
 - A missing or ambiguous board outline, conflicting net-class rules and unresolved zone or via nets.
 - Zone fill that cannot be written to Gerber.
 - Spacing of zone copper under stricter rules than it was filled with. It has no measured value;
