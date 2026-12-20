@@ -12449,8 +12449,12 @@ impl Session {
         // the name it ends up with.
         let mut valued = project.clone();
         Arc::make_mut(&mut valued.components).insert(component.ordinal, component);
-        valued.named_graph = Arc::default();
-        valued.sheet_mut().connectivity = Arc::default();
+        // Only the review of a new pose reads nets before the edit is applied, so other edits keep
+        // the nets they share with the project before them.
+        if position != original_position || project.symbols[index].rotation != rotation {
+            valued.named_graph = Arc::default();
+            valued.sheet_mut().connectivity = Arc::default();
+        }
         let mut next = if position != original_position {
             valued.transformed_symbol(
                 &project.symbols[index].id(),
