@@ -783,11 +783,13 @@ impl EditorViews {
             };
             if id != source.view()
                 && allowed
-                && let Some(view) = self.view(id).filter(|view| {
-                    self.view(source.view())
-                        .is_some_and(|origin| origin.shares_project(view, session) && (!net || origin.workspace != view.workspace))
-                })
-                && let Some(target) = view.input(session)
+                && let Some(view) = self.view(id)
+                && let Some(target) = if !net && view.render.is_some() {
+                    // Read-only board token, not permission to edit through the auxiliary pane.
+                    view.layer_color_input(session).map(|(input, _)| input)
+                } else {
+                    view.input(session).filter(|_| self.view(source.view()).is_some_and(|origin| !net || origin.workspace != view.workspace))
+                }
             {
                 let inspection = !net && self.view(source.view()).is_some_and(|view| !view.inspection.is_empty());
                 self.pending_reveal.insert(id, PendingReveal { source, target, policy, net, inspection });
@@ -1106,6 +1108,8 @@ impl EditorViews {
         self.bind(layout);
         self.active.cancel_gesture();
         self.select_board(wanted, session, policy);
+        // The pane where the click originated must not follow its own selection.
+        self.pending_reveal.remove(&id);
         self.bind(previous);
         Ok(layout)
     }
@@ -1132,19 +1136,33 @@ impl EditorViews {
     /// policies, closed hosts and a pruned source inspection discard it, and each target uses
     /// its own coordinate system.
     fn reveal_for(&mut self, id: ViewId, session: &Session, policy: SelectionFollow, appearance: &crate::board_appearance::Appearance) -> bool {
-        let Some(pending) = self.pending_reveal.remove(&id) else {
+        let target = self.view(id).and_then(|view| view.input(session));
+        let Some(pending) = self.take_reveal(id, session, policy, target) else {
             return false;
         };
+        if pending.net { self.reveal_net(id, session, pending, appearance) } else { self.reveal_highlight(id, session, policy) }
+    }
+
+    /// Consume only a current read-only board reveal; render panes have no editor input.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take_render_reveal(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
+        let target = self.view(id).and_then(|view| view.layer_color_input(session)).map(|(input, _)| input);
+        self.take_reveal(id, session, policy, target).is_some_and(|pending| !pending.net)
+    }
+
+    /// Discard a queued pan if its source, recipient, policy or inspection has changed.
+    fn take_reveal(&mut self, id: ViewId, session: &Session, policy: SelectionFollow, target: Option<ViewInput>) -> Option<PendingReveal> {
+        let pending = self.pending_reveal.remove(&id)?;
         if pending.policy != policy
             || self.owner(id).is_none()
             || self.owner(pending.source.view()).is_none()
             || !self.view(pending.source.view()).is_some_and(|view| view.accepts(pending.source, session))
             || pending.inspection && self.view(pending.source.view()).is_some_and(|view| view.inspection.is_empty())
-            || !self.view(id).is_some_and(|view| view.accepts(pending.target, session))
+            || target != Some(pending.target)
         {
-            return false;
+            return None;
         }
-        if pending.net { self.reveal_net(id, session, pending, appearance) } else { self.reveal_highlight(id, session, policy) }
+        Some(pending)
     }
 
     /// Bring a matching net into the receiving pane. If the current schematic sheet has

@@ -77,9 +77,13 @@ A desktop 3D render pane shares its board's selection with PCB Layout:
 - The pane outlines the parts that PCB Layout selects on its board. A schematic
   selection outlines its placed parts, and a report row that highlights parts in
   PCB Layout outlines the same parts. Selections on another board are ignored.
+- **Preferences → Views → Follow selection** also applies to 3D. With **All views**,
+  selecting an off-screen part in PCB Layout or the schematic pans the 3D view
+  once, keeping zoom, orientation and focus. **Highlight only** leaves the camera
+  alone. The directional settings use the same primary pane as the other views.
 - **Zoom to Selection** on the navigation bar, and `view.zoom_to_selection`
   addressed to the pane, frame the outlined parts in the current orientation.
-  Both fail when nothing is selected.
+  The button is disabled if there are no visible bodies or lands to frame.
 - `view.select_footprints` addressed to the pane selects in PCB Layout as a
   click does, with the same checks and messages. Reference selection
   (`element: "reference"`) needs a PCB view.

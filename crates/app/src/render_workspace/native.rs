@@ -962,6 +962,7 @@ impl PcbApp {
         // The parts PCB Layout or the schematic selects on this board, and what the pointer asks
         // of them; acted on once the pane's state is released.
         let highlight: BTreeSet<u64> = self.views.render_highlight(id, &self.session).iter().filter_map(|id| pick::footprint_number(id)).collect();
+        let follow = self.views.take_render_reveal(id, &self.session, self.preferences.selection_follow);
         let (mut clicked, mut frame_selection) = (None, false);
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
         let snapshot = self.session.snapshot();
@@ -1110,6 +1111,10 @@ impl PcbApp {
         let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), true);
         cards.push(bar.rect);
         let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
+        if follow && !blocked && !state.fit && state.frame.is_none() && let Some((bounds, _, _)) = &state.mesh {
+            let boxes = state.selection_boxes(&highlight);
+            pan_to_selection(&mut state.camera, canvas, &cards, bounds, &boxes);
+        }
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
@@ -1168,7 +1173,7 @@ impl PcbApp {
                 ui.ctx().request_repaint();
             }
             bar_rect = bar.rect;
-            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, !highlight.is_empty(), false) {
+            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, !boxes.is_empty(), false) {
                 if command == canvas_navigation::Command::ZoomToSelection {
                     frame_selection = true;
                 } else if navigate_bar(&mut state.camera, command) {
@@ -1380,6 +1385,44 @@ fn fit_clear(camera: &mut Camera, bounds: &Bounds, canvas: Rect, clear: Rect) {
     let frame = if clear.is_positive() && frame.is_positive() { frame } else { canvas };
     if camera.fit_aspect(bounds, f64::from(frame.width() / frame.height())) {
         camera.zoom_at(f64::from(canvas.height() / frame.height()), None);
+    }
+}
+
+/// Pan once, without fitting or orbiting. A pan translates parallel to the image plane, so
+/// each corner's screen displacement is linear in the drag but can vary with perspective
+/// depth. Intersect the allowed drag intervals and choose the displacement nearest zero.
+fn pan_to_selection(camera: &mut Camera, canvas: Rect, cards: &[Rect], scene: &Bounds, boxes: &[Bounds]) {
+    let (w, h) = (f64::from(canvas.width()), f64::from(canvas.height()));
+    let radius = scene.diagonal().max(1.0);
+    let mut shifted = *camera;
+    shifted.pan(h, h, h);
+    let mut visible = Rect::NOTHING;
+    let clear = workspace::catalog::uncovered(canvas, cards);
+    if !clear.is_positive() {
+        return;
+    }
+    let mut low = [f64::NEG_INFINITY; 2];
+    let mut high = [f64::INFINITY; 2];
+    for corner in boxes.iter().flat_map(super::components::corners) {
+        let Some((x, y, _)) = camera.to_screen(corner, w, h, radius) else { continue };
+        let Some((sx, sy, _)) = shifted.to_screen(corner, w, h, radius) else { continue };
+        let point = canvas.min + egui::vec2(x as f32, y as f32);
+        visible.extend_with(point);
+        for (axis, step) in [sx - x, sy - y].into_iter().enumerate() {
+            if step > 0.0 {
+                low[axis] = low[axis].max(f64::from(clear.min[axis] - point[axis]) * h / step);
+                high[axis] = high[axis].min(f64::from(clear.max[axis] - point[axis]) * h / step);
+            }
+        }
+    }
+    if !visible.is_positive() || canvas.contains_rect(visible) && !cards.iter().any(|card| card.intersects(visible)) {
+        return;
+    }
+    // If the selection is larger than the viewport, keep the nearest edge in view.
+    let delta = |i: usize| 0.0_f64.clamp(low[i].min(high[i]), low[i].max(high[i]));
+    let (dx, dy) = (delta(0), delta(1));
+    if dx.abs() > 0.001 || dy.abs() > 0.001 {
+        camera.pan(dx, dy, h);
     }
 }
 
@@ -1695,6 +1738,68 @@ mod tests {
 
         assert_eq!(app.views.view(schematic).unwrap().camera.saved_state(), other_camera);
         assert_eq!(app.session.inspect(), project_before);
+    }
+
+    /// A PCB or schematic selection may reveal the part once, not lock the camera to it.
+    #[test]
+    fn render_follows_selection_once_without_zoom_or_focus_changes() {
+        use crate::{editor_view::Workspace, preferences::SelectionFollow::*};
+        let mut h = harness();
+        h.state_mut().start_new_project_in(Workspace::Board);
+        populated::populate(&mut h.state_mut().session);
+        let ctx = h.ctx.clone();
+        let layout = h.state().views.active.id();
+        h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+        let render = h.state().views.active.id();
+        wait_for_preview(&mut h);
+        let [front, _] = populated::placements(&h.state().session);
+        let camera = |app: &PcbApp| app.views.view(render).unwrap().render.as_ref().unwrap().camera;
+        let app = h.state_mut();
+        let state = app.views.active.render.as_mut().unwrap();
+        let bounds = state.bodies.as_ref().unwrap().footprint_bounds(front);
+        state.camera.set_view(StandardView::Top);
+        state.camera.target = bounds.center();
+        state.camera.distance = 100.0;
+        state.fit = false;
+        let centered = state.camera;
+        let mut away = centered;
+        away.pan(4000., 0., 600.);
+        let select = |app: &mut PcbApp| {
+            let params = json!({"view":layout.0,"footprints":[pick::footprint_id(front)]});
+            app.run_window_command(&ctx, "view.select_footprints", &params).unwrap();
+        };
+        assert_eq!(app.views.primary(), layout);
+        app.activate_editor(&ctx, layout);
+        let set_camera = |app: &mut PcbApp, camera| app.views.view_mut(render).unwrap().render.as_mut().unwrap().camera = camera;
+        for (policy, follows) in [(Off, false), (PrimaryFollowsSecondary, false), (SecondaryFollowsPrimary, true), (Both, true)] {
+            let app = h.state_mut();
+            app.preferences.selection_follow = policy;
+            set_camera(app, away);
+            select(app);
+            h.step();
+            let after = camera(h.state());
+            assert_eq!(after != away, follows, "{policy:?}");
+            assert_eq!(Camera { target: away.target, ..after }, away);
+            assert_eq!(h.state().views.active.id(), layout);
+        }
+        set_camera(h.state_mut(), away);
+        h.step();
+        assert_eq!(camera(h.state()), away, "no second pan without another selection");
+        set_camera(h.state_mut(), centered);
+        select(h.state_mut());
+        h.step();
+        assert_eq!(camera(h.state()), centered, "already visible");
+
+        let app = h.state_mut();
+        set_camera(app, away);
+        let symbol = app.session.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+        app.views.active.switch(Workspace::Schematic, &app.session);
+        let params = json!({"view":layout.0,"items":{"symbols":[symbol],"wires":[]}});
+        app.run_window_command(&ctx, "view.select", &params).unwrap();
+        h.step();
+        assert_ne!(camera(h.state()), away);
+        assert_eq!(Camera { target: away.target, ..camera(h.state()) }, away);
+        assert_eq!(h.state().views.active.id(), layout);
     }
 
     /// Clicking a part in the 3D view selects its footprint in PCB Layout as view state only; the
