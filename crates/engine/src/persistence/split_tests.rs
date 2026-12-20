@@ -763,7 +763,8 @@ fn newer_document_formats_are_refused_as_newer() {
     let (mut actual, mut expected, mut kinds) = (Vec::new(), Vec::new(), BTreeSet::new());
     for path in saved.keys() {
         let current = newest(path);
-        let found = format!("{}/100", current.split_once('/').unwrap().0);
+        let (family, version) = current.split_once('/').unwrap();
+        let found = format!("{family}/{}", version.parse::<u32>().unwrap() + 1);
         let mut raised = saved.clone();
         edit(&mut raised, path, |value| value["format"] = json!(found));
         actual.push(decode_documents(&raised).unwrap_err());
