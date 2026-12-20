@@ -355,6 +355,74 @@ fn stale_expected_revision_runs_nothing() {
 }
 
 #[test]
+fn step_stale_revision_after_earlier_edit_reports_live_revision() {
+    let mut session = open_session();
+    let before = SnapshotState::capture(&session);
+
+    let err = execute_batch(
+        &mut session,
+        &json!({
+            "expected_revision": before.revision,
+            "steps": [
+                {"command": "project.rename", "args": {"name": "ScratchName"}},
+                {"command": PLACE_SYMBOL, "args": {"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": before.revision}},
+                {"command": INSPECT_SHEET}
+            ]
+        }),
+    )
+    .unwrap_err();
+
+    before.assert_unchanged(&session);
+    assert_eq!(err.code, ErrorCode::StaleRevision);
+    assert_eq!(err.details["committed"], false);
+    assert_eq!(err.details["failed_step"], 1);
+    assert_eq!(err.details["current_revision"], session.revision());
+    let steps = err.details["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!(steps[0]["ok"], true);
+    assert_eq!(steps[1]["index"], 1);
+    assert_eq!(steps[1]["ok"], false);
+    assert_eq!(steps[1]["error"]["code"], "stale_revision");
+    assert_eq!(steps[1]["error"]["details"]["current_revision"], before.revision + 1);
+    assert_eq!(steps[2]["not_run"], true);
+
+    // If the live session also advanced concurrently, top-level current_revision reflects live.
+    let live = Arc::new(Mutex::new(open_session()));
+    let base_rev = live.lock().unwrap().revision();
+    let live_for_hook = Arc::clone(&live);
+    let err = execute_batch_inner(
+        Arc::clone(&live),
+        &json!({
+            "expected_revision": base_rev,
+            "steps": [
+                {"command": "project.rename", "args": {"name": "ScratchName"}},
+                {"command": PLACE_SYMBOL, "args": {"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": base_rev}},
+                {"command": INSPECT_SHEET}
+            ]
+        }),
+        None,
+        move |step_index| {
+            if step_index == 0 {
+                let mut guard = live_for_hook.lock().unwrap();
+                guard.execute("project.rename", &json!({"name": "HumanFirst"})).unwrap();
+                guard.execute("project.rename", &json!({"name": "HumanSecond"})).unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+
+    let after = live.lock().unwrap();
+    assert_eq!(after.revision(), base_rev + 2);
+    assert_eq!(err.code, ErrorCode::StaleRevision);
+    assert_eq!(err.details["committed"], false);
+    assert_eq!(err.details["failed_step"], 1);
+    assert_eq!(err.details["current_revision"], after.revision());
+    assert_eq!(err.details["steps"][1]["error"]["details"]["current_revision"], base_rev + 1);
+    assert_eq!(after.project().unwrap().name, "HumanSecond");
+    assert_eq!(after.project().unwrap().symbols().len(), 0);
+}
+
+#[test]
 fn human_edit_during_batch_gives_stale_revision_and_changes_nothing() {
     let live = Arc::new(Mutex::new(open_session()));
     let base_rev = live.lock().unwrap().revision();

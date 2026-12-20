@@ -132,11 +132,6 @@ pub fn execute_batch_timed(session: &mut Session, params: &Value, timings: &mut 
     execute_batch_cancellable(session, params, Some(timings), Arc::default())
 }
 
-/// Run an ordered batch against a shared live session behind a mutex.
-pub fn execute_batch_shared(live: Arc<Mutex<Session>>, params: &Value, timings: Option<&mut BatchTimings>) -> Result<BatchOutcome, BatchFailure> {
-    execute_batch_inner(live, params, timings, |_| {})
-}
-
 /// Run with a request-scoped cancellation flag shared with the transport reader.
 pub fn execute_batch_cancellable(
     session: &mut Session,
@@ -155,6 +150,7 @@ pub fn execute_batch_cancellable(
     outcome
 }
 
+#[cfg(test)]
 fn execute_batch_inner(
     live: Arc<Mutex<Session>>,
     params: &Value,
@@ -225,6 +221,7 @@ fn run_parsed(
                     None => map_host_error(&step.command, host_error),
                 };
                 let _ = host.rollback_transaction();
+                let live_revision = (code == ErrorCode::StaleRevision).then(|| host.live_revision().unwrap_or(base_revision));
                 record_report(timings, host.report());
                 let error_budget = available.saturating_sub(step.encoded_command_bytes.saturating_add(48));
                 let bounded_err = bound_step_error(code, &message, &details, error_budget);
@@ -232,7 +229,7 @@ fn run_parsed(
                 for (later_index, later) in request.steps.iter().enumerate().skip(index + 1) {
                     step_entries.push(not_run_entry(later_index, &later.command));
                 }
-                return Err(step_failed(index, &step.command, code, &message, &details, step_entries));
+                return Err(step_failed(index, &step.command, code, &message, live_revision, step_entries));
             }
         }
     }
@@ -468,13 +465,11 @@ fn stale_failure(current: u64, steps: Vec<Value>) -> BatchFailure {
     BatchFailure { code: ErrorCode::StaleRevision, message: CommandError::StaleRevision { current }.to_string(), details }
 }
 
-fn step_failed(index: usize, cmd: &str, code: ErrorCode, message: &str, step_details: &Value, steps: Vec<Value>) -> BatchFailure {
+fn step_failed(index: usize, cmd: &str, code: ErrorCode, message: &str, live_revision: Option<u64>, steps: Vec<Value>) -> BatchFailure {
     let mut details = Map::new();
     details.insert("committed".into(), Value::Bool(false));
     details.insert("failed_step".into(), json!(index));
-    if code == ErrorCode::StaleRevision
-        && let Some(current) = step_details.get("current_revision").and_then(Value::as_u64)
-    {
+    if let Some(current) = live_revision {
         details.insert("current_revision".into(), json!(current));
     }
     details.insert("steps".into(), Value::Array(steps));

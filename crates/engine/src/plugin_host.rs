@@ -15,7 +15,7 @@ use std::{
 
 pub use batch::{
     BatchFailure, BatchOutcome, BatchStepTiming, BatchTimings, EXECUTE_BATCH, MAX_BATCH_REPLY_BYTES, MAX_BATCH_STEPS, MAX_COMMAND_NAME_BYTES,
-    MAX_STEP_RESULT_BYTES, execute_batch, execute_batch_cancellable, execute_batch_shared, execute_batch_timed,
+    MAX_STEP_RESULT_BYTES, execute_batch, execute_batch_cancellable, execute_batch_timed,
 };
 pub use craft_plugin::PluginHost;
 use craft_plugin::{CommandSchema, DesignToken, Effect, FileGrant, HostError, LogLevel, Result, RunUsage};
@@ -219,6 +219,11 @@ impl SessionHost {
     /// Current revision of the active scratch session.
     pub(crate) fn scratch_revision(&self) -> Option<u64> {
         self.transaction.as_ref().map(|tx| tx.scratch.revision())
+    }
+
+    /// Current revision of the live session.
+    pub(crate) fn live_revision(&self) -> Option<u64> {
+        self.session().ok().map(|live| live.revision())
     }
 
     /// Take the typed engine error from the most recent failed `run_command`.
