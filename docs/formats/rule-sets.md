@@ -124,7 +124,8 @@ This covers the board's saved rules and the limits of a class the project alread
 spacing to other classes. A board that still uses the built-in defaults has no limits of its own to
 keep, so it takes the file's. The preview then lists each limit that gets looser than its default as
 `changed`, next to the `added` board rules. Preferred sizes and thermal settings are not limits and take the file's value. Scoped design
-rules take it too, since routing and checks do not read them yet.
+rules take it too, since routing and checks do not read them yet; the preview says when that loosens
+a rule of the project.
 
 The preview lists each such limit as `kept`. Set `apply_looser_limits` to take the file's values. If
 a kept limit contradicts another value of the file, such as a preferred width below the kept minimum,

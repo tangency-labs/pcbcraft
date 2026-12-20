@@ -541,3 +541,18 @@ fn what_the_edit_refuses_is_refused_in_the_preview() {
     assert_eq!(review["errors"], json!([UNSUPPORTED]));
     assert_eq!(review["unresolved"], json!([]));
 }
+
+/// A scoped rule takes the file's value in either direction. The row of a looser one says that it
+/// loosens the project's own rule, which is not the same as lowering a built-in default.
+#[test]
+fn a_loosened_scoped_rule_is_called_out() {
+    let mut session = empty();
+    rule(&mut session, "Everywhere", json!({}));
+    let document = export(&mut session);
+    for (value_nm, reason) in [(200_000, json!("Looser than the project's rule.")), (300_000, Value::Null)] {
+        let review = preview(&mut session, &with(&document, "/scoped_rules/0/value_nm", json!(value_nm)), &json!({}));
+        assert_eq!(rows(&review, "changed"), [(json!("value_nm"), json!(250_000), json!(value_nm))]);
+        assert_eq!(review["rows"][0]["reason"], reason);
+        assert!(review["acceptance"].is_string());
+    }
+}
