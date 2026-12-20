@@ -13270,7 +13270,11 @@ mod tests {
         let mut s = Session::default();
         s.execute("project.new", &json!({"name": "blinky"})).unwrap();
         for definition in ["resistor", "led", "resistor", "led"] {
-            s.execute(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+            s.execute(
+                PLACE_SYMBOL,
+                &json!({"definition": definition, "x_nm": 0, "y_nm": 0, "connect_pins": false, "expected_revision": s.revision()}),
+            )
+            .unwrap();
         }
         let inspected = s.inspect();
         let schematic = &inspected["project"]["schematic"];
@@ -13359,7 +13363,8 @@ mod wiring_tests {
         let mut session = Session::default();
         session.execute("project.new", &json!({"name": "wiring"})).unwrap();
         for x_nm in [0, 0, 20 * schematic::GRID_NM] {
-            session.execute(PLACE_RESISTOR, &json!({"x_nm": x_nm, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+            let params = json!({"x_nm": x_nm, "y_nm": 0, "connect_pins": false, "expected_revision": session.revision()});
+            session.execute(PLACE_RESISTOR, &params).unwrap();
         }
         session
     }

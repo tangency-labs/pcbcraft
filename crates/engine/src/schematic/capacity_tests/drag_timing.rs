@@ -96,12 +96,14 @@ fn drag_preview_frames_on_an_oversized_sheet() -> Result<(), Box<dyn Error>> {
     }
     report("symbol_move", &project, samples, failed, routes);
 
-    // The same symbol held with its first pin on another symbol's, which compares the nets that would join.
-    let pin = |symbol: &crate::schematic::SymbolPlacement| symbol.pins().first().copied().ok_or("missing pin");
-    let (own, other) = (pin(symbol)?, pin(project.symbols().first().ok_or("missing symbol")?)?);
+    // The same symbol held with its first pin on another symbol's last one, which compares the nets that
+    // would join.
+    let own = symbol.pins().first().copied().ok_or("missing pin")?;
+    let other = project.symbols().first().and_then(|symbol| symbol.pins().last().copied()).ok_or("missing pin")?;
     let to = crate::schematic::Point { x_nm: home.x_nm + other.x_nm - own.x_nm, y_nm: home.y_nm + other.y_nm - own.y_nm };
     let healing = Healing { auto_heal: true, landing: Landing { connect_pins: true, join_nets: true } };
     let (mut samples, mut failed, mut routes) = (Vec::new(), 0, 0);
+    project.transformed_symbol(&id, to, None, None, true, revision, healing)?;
     for step in 0..=steps() {
         let (elapsed, ok, built) = frame(|| project.transformed_symbol(&id, to, None, None, true, revision, healing).ok());
         failed += usize::from(!ok);
