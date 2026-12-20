@@ -23,7 +23,7 @@ impl eframe::Storage for MemoryStorage {
     fn flush(&mut self) {}
 }
 
-fn hatch_strokes_in(h: &Harness<'_, PcbApp>, region: egui::Rect, color: Option<egui::Color32>) -> usize {
+pub(super) fn hatch_strokes_in(h: &Harness<'_, PcbApp>, region: egui::Rect, color: Option<egui::Color32>) -> usize {
     h.output()
         .shapes
         .iter()
