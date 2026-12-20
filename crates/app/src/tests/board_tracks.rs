@@ -442,9 +442,8 @@ fn canvas_routes_past_fixed_circular_copper() {
     }
 }
 
-/// The canvas names the teardrop recovery command and returns after the last intent is removed.
-#[test]
-fn teardrop_copper_explains_how_to_resume_board_editing() {
+/// A board with probeable pads, an outline and one unsupported via teardrop.
+fn teardrop_board<'a>() -> (Harness<'a, PcbApp>, Uuid) {
     use pcbcraft_engine::{
         ADD_DRAWING, ADD_TRACKS, ADD_VIA,
         board::{setup::LayerPurpose, teardrop::EDIT_TEARDROPS},
@@ -478,6 +477,56 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
         .unwrap();
     assert_eq!(report["teardrops"]["added"].as_array().unwrap().len(), 1, "{report}");
 
+    (h, id)
+}
+
+/// Live inspection distinguishes a valid pad probe from the emphasis actually rendered.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn render_workspace_reports_net_emphasis_separately_from_preview_readiness() {
+    use pcbcraft_engine::board::teardrop::EDIT_TEARDROPS;
+    for (keep_teardrop, expected) in [(true, "unavailable"), (false, "applied")] {
+        let (mut h, id) = teardrop_board();
+        let ctx = h.ctx.clone();
+        let session = &mut h.state_mut().session;
+        let target = session.project().unwrap().board_target().unwrap();
+        if !keep_teardrop {
+            session
+                .execute(EDIT_TEARDROPS, &json!({"board":target.board,"expected_revision":session.revision(),"edits":{"add":[],"remove":[id]}}))
+                .unwrap();
+        }
+        let footprint = session.project().unwrap().board_view(target).unwrap().footprints().next().unwrap();
+        let pad = footprint.pads.iter().find(|pad| pad.net_membership.is_some()).unwrap();
+        let probe = json!({"kind":"pad","footprint":footprint.id,"pad":pad.number});
+        let revision = session.revision();
+        let opening = session.history_root_revision();
+        h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        let render = h.state().views.active.id();
+        let inspect = |app: &PcbApp| app.inspect_render(render, app.views.active.render.as_ref().unwrap());
+        let command = |target| json!({"view":render.0,"target":target,"expected_revision":revision,"history_root_revision":opening});
+        assert_eq!(inspect(h.state())["net_emphasis"], "off");
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(probe)).unwrap();
+        assert_eq!(inspect(h.state())["net_emphasis"], "pending");
+        crate::render_workspace::wait_for_preview(&mut h);
+        let state = inspect(h.state());
+        assert_eq!(state["status"], "ready", "{state}");
+        assert!(state["error"].is_null());
+        assert_eq!(state["inspection"]["net"], json!(pad.net_membership));
+        assert_eq!(state["net_emphasis"], expected);
+        if keep_teardrop {
+            h.get_by_label("3D net highlighting unavailable");
+        }
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(json!({"kind":"clear"}))).unwrap();
+        assert_eq!(inspect(h.state())["net_emphasis"], "off");
+    }
+}
+
+/// The canvas names the teardrop recovery command and returns after the last intent is removed.
+#[test]
+fn teardrop_copper_explains_how_to_resume_board_editing() {
+    use pcbcraft_engine::board::teardrop::EDIT_TEARDROPS;
+    let (mut h, id) = teardrop_board();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
     let notice = "Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.";
     h.run();
     h.get_by_label(notice);

@@ -117,6 +117,16 @@ impl Inspection {
     }
 }
 
+/// Outcome of the requested probe for the current preview, independent of mesh readiness.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NetEmphasis {
+    Off,
+    Pending,
+    Applied,
+    Unavailable,
+}
+
 #[derive(Default)]
 pub(super) struct Picker {
     revision: Option<u64>,
@@ -127,7 +137,14 @@ pub(super) struct Picker {
 
 impl Picker {
     /// Cache names per revision and return a selection or explicit clear only on user input.
-    pub fn show(&mut self, ui: &mut egui::Ui, board: BoardView<'_>, revision: u64, probe: Option<&(usize, String)>) -> Option<Option<usize>> {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        board: BoardView<'_>,
+        revision: u64,
+        probe: Option<&(usize, String)>,
+        emphasis: NetEmphasis,
+    ) -> Option<Option<usize>> {
         use pcbcraft_chrome::controls;
         ui.separator();
         let mut choice = None;
@@ -141,6 +158,9 @@ impl Picker {
         });
         if let Some((_, name)) = probe {
             ui.label(egui::RichText::new(name).strong()).on_hover_text(name);
+            if emphasis == NetEmphasis::Unavailable {
+                ui.label("3D net highlighting unavailable");
+            }
         }
         if !self.open {
             return choice;

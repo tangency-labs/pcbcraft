@@ -90,17 +90,17 @@ pub(super) async fn build(
 fn unpack(result: JsValue) -> Result<Mesh, String> {
     let result = result.dyn_into::<Array>().map_err(error)?;
     let info = result.get(0).dyn_into::<Float64Array>().map_err(error)?.to_vec();
-    let [x, y, z, u, v, w, nm, skipped] = info[..] else { return Err("Missing board preview bounds.".into()) };
+    let [x, y, z, u, v, w, nm, skipped, net_applied] = info[..] else { return Err("Missing board preview bounds.".into()) };
     let bounds = Bounds { min: Vec3 { x, y, z }, max: Vec3 { x: u, y: v, z: w } };
     let thickness = if nm == 0. { Thickness::NominalFallback } else { Thickness::SpecifiedFinishedNm(nm as i64) };
     let colors = result.get(2).dyn_into::<Uint8Array>().map_err(error)?.to_vec();
     let mut scene = GpuScene::with_palette(Palette::with_stable(colors.as_chunks::<4>().0.to_vec()));
     scene.tris = result.get(1).dyn_into::<Uint8Array>().map_err(error)?.to_vec();
     scene.trans = result.get(3).dyn_into::<Uint8Array>().map_err(error)?.to_vec();
-    Ok(Mesh { bounds, thickness, scene, skipped: skipped != 0. })
+    Ok(Mesh { bounds, thickness, scene, skipped: skipped != 0., net_applied: net_applied != 0. })
 }
 
-/// Transfer bounds, thickness and skipped-model status in the first array, followed by
+/// Transfer bounds, thickness, skipped-model status and net emphasis in the first array, followed by
 /// opaque vertex bytes, palette bytes and translucent vertex bytes.
 fn pack(mesh: &Mesh) -> Array {
     let Bounds { min, max } = mesh.bounds;
@@ -108,7 +108,9 @@ fn pack(mesh: &Mesh) -> Array {
         Thickness::NominalFallback => 0,
         Thickness::SpecifiedFinishedNm(nm) => nm,
     };
-    let info = Float64Array::from([min.x, min.y, min.z, max.x, max.y, max.z, nm as f64, u8::from(mesh.skipped) as f64].as_slice());
+    let info = Float64Array::from(
+        [min.x, min.y, min.z, max.x, max.y, max.z, nm as f64, u8::from(mesh.skipped) as f64, u8::from(mesh.net_applied) as f64].as_slice(),
+    );
     let triangles = Uint8Array::from(mesh.scene.tris.as_slice());
     let colors = Uint8Array::from(mesh.scene.palette.entries().as_flattened());
     Array::of4(&info, &triangles, &colors, &Uint8Array::from(mesh.scene.trans.as_slice()))
@@ -161,5 +163,5 @@ async fn populate(
 
     let stock = &cache.ok_or("Missing board stock")?.stock;
     let bodies = Bodies::embedded(models, stock, mesh.thickness.nm(), &read).await?;
-    Ok(pack(&pack_scene(mesh.bounds, mesh.thickness, mesh.scene, Some(&bodies))))
+    Ok(pack(&pack_scene(mesh.bounds, mesh.thickness, mesh.scene, Some(&bodies), mesh.net_applied)))
 }

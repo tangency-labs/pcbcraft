@@ -490,7 +490,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |
 | `view.set_render_orientation` | Set the compass to `isometric`, `top`, `bottom`, `front`, `back`, `left` or `right`. Call `view.fit` afterwards to reframe the board. |
 | `view.set_render_card` | Collapse or expand the `browser`, `layers` or `visibility_filters` card in the addressed render pane. |
-| `view.set_render_opacity` | Set `percent` from 0 to 100 in a 3D `view` for one `layer` UUID or one geometry `filter`. Layer and filter percentages multiply. Inspect `render.inspection` for the current net membership, category percentages and layer overrides. |
+| `view.set_render_opacity` | Set `percent` from 0 to 100 in a 3D `view` for one `layer` UUID or one geometry `filter`. Layer and filter percentages multiply. Inspect `render.inspection` for the requested net, category percentages and layer overrides. `render.net_emphasis` reports `off`, `pending`, `applied` or `unavailable` independently of preview readiness. |
 | `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
 | `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |

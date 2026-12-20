@@ -95,6 +95,10 @@ of the assembly fades while the net is highlighted. Inner copper layers
 appear temporarily unless you explicitly set their visibility. Choose
 **Clear** in the 3D Browser to restore the normal view.
 
+If the board has unsupported copper such as teardrops, the inspector can show
+**3D net highlighting unavailable** beside the requested net. The preview
+keeps your opacity settings and shows the board without net emphasis.
+
 In **Layers** and **Visibility filters**, click the half-filled circle to open
 the opacity slider or type a percentage. Click the percentage to reopen the
 control. If the row is hidden, show it before editing its opacity.

@@ -112,6 +112,8 @@ struct Mesh {
     source: FrameSource,
     #[cfg(target_arch = "wasm32")]
     skipped: bool,
+    #[cfg(target_arch = "wasm32")]
+    net_applied: bool,
     #[cfg(not(target_arch = "wasm32"))]
     bodies: Option<Arc<Bodies>>,
     bounds: Bounds,
@@ -126,6 +128,8 @@ struct Mesh {
 pub(crate) struct State {
     #[cfg(target_arch = "wasm32")]
     skipped: bool,
+    #[cfg(target_arch = "wasm32")]
+    net_applied: bool,
     #[cfg(not(target_arch = "wasm32"))]
     bodies: Option<Arc<Bodies>>,
     /// The immutable project snapshot and presentation request that produced the displayed mesh
@@ -232,9 +236,30 @@ impl State {
         self.fit || self.frame.is_some() || self.error.is_some()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Only a completed frame for the current board and fill can confirm net emphasis.
     pub(crate) fn preview_current(&self, session: &Session) -> bool {
         self.displayed == self.request && self.displayed.is_some_and(|frame| frame.source_is_current(session))
+    }
+
+    /// Match the live probe against the last accepted frame. A pending replacement must
+    /// never inherit success or failure from the previous net.
+    fn net_emphasis(&self, requested: Option<usize>, session: &Session) -> super::inspection::NetEmphasis {
+        use super::inspection::NetEmphasis;
+        let Some(net) = requested else { return NetEmphasis::Off };
+        if self.colors.1.net != Some(net) {
+            return NetEmphasis::Pending;
+        }
+        if self.error.is_some() {
+            return NetEmphasis::Unavailable;
+        }
+        if !self.preview_current(session) {
+            return NetEmphasis::Pending;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let applied = self.frame_source.as_ref().is_some_and(|source| source.inspection.net == Some(net));
+        #[cfg(target_arch = "wasm32")]
+        let applied = self.net_applied;
+        if applied { NetEmphasis::Applied } else { NetEmphasis::Unavailable }
     }
 
     /// Show the copper color applied through this pane's layer picker.
@@ -678,7 +703,7 @@ fn build_progressive(
     #[cfg(target_arch = "wasm32")]
     {
         let _ = publish;
-        Ok(Mesh { bounds, thickness, scene, skipped: false })
+        Ok(Mesh { bounds, thickness, scene, skipped: false, net_applied: cache.inspection.net.is_some() })
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -711,6 +736,7 @@ fn pack_scene(
     mut scene: GpuScene,
     #[cfg(not(target_arch = "wasm32"))] bodies: Option<Arc<Bodies>>,
     #[cfg(target_arch = "wasm32")] bodies: Option<&Bodies>,
+    #[cfg(target_arch = "wasm32")] net_applied: bool,
 ) -> Mesh {
     let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
     let alpha = scene.palette.get(slot).map_or(255, |rgba| rgba[3]);
@@ -738,6 +764,8 @@ fn pack_scene(
         #[cfg(not(target_arch = "wasm32"))]
         bodies,
         #[cfg(target_arch = "wasm32")]
+        net_applied,
+        #[cfg(target_arch = "wasm32")]
         skipped: bodies.is_some_and(|b| b.skipped > 0),
         bounds,
         thickness,
@@ -756,6 +784,9 @@ impl PcbApp {
     /// Describe 3D pane `id`, including the logical footprint selection projected to its board.
     pub(crate) fn inspect_render(&self, id: ViewId, state: &State) -> serde_json::Value {
         let mut inspection = self.inspect_render_state(state);
+        let requested = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
+        inspection["inspection"]["net"] = serde_json::json!(requested);
+        inspection["net_emphasis"] = serde_json::json!(state.net_emphasis(requested, &self.session));
         inspection["selected_footprints"] = serde_json::json!(self.views.render_highlight(id, &self.session));
         inspection
     }
@@ -967,6 +998,7 @@ impl PcbApp {
                     #[cfg(target_arch = "wasm32")]
                     {
                         state.skipped = mesh.skipped;
+                        state.net_applied = mesh.net_applied;
                     }
                     state.empty = mesh.scene.tris.is_empty() && mesh.scene.trans.is_empty();
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1222,7 +1254,8 @@ impl PcbApp {
             let (rect, toggle, board_choice) =
                 chrome::boards_card(ui, panel_id.with("browser"), card_area, state.browser_collapsed, &boards, state.target, |ui| {
                     if let Some(board) = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target))) {
-                        net_choice = state.inspector.show(ui, board, self.session.revision(), probe.as_ref());
+                        let emphasis = state.net_emphasis(state.inspection.net, &self.session);
+                        net_choice = state.inspector.show(ui, board, self.session.revision(), probe.as_ref(), emphasis);
                     }
                 });
             browser = rect;
