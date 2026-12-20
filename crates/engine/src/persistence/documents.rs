@@ -3973,6 +3973,8 @@ pub struct DocumentsEncoder {
     borrow_assets: bool,
     document_cursor: Option<String>,
     phase: u8,
+    /// The next schematic matching group the project document writes in [`SCHEMATIC_GROUPS`].
+    schematic_group: usize,
     sheet_cursor: usize,
     cursor: u64,
     first: bool,
@@ -4058,6 +4060,7 @@ impl DocumentsEncoder {
             dependency_encoding: crate::part_instances::storage::DependencyEncoding::default(),
             substitute_cursor: None,
             decoupling_tie: 0,
+            schematic_group: 0,
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
@@ -4154,25 +4157,55 @@ impl DocumentsEncoder {
         (self.phase == 31 && self.board_checks.phase == BOARD_DRAWING_CHECK_PHASE).then_some(self.board_checks.index)
     }
 
-    /// Write the project fields after the decoupling record, open the components list and
-    /// continue with the variant substitutes.
+    /// Index of the next schematic matching group while the project document writes them.
+    #[cfg(test)]
+    pub(crate) fn schematic_group_progress(&self) -> Option<usize> {
+        (self.phase == SCHEMATIC_GROUPS).then_some(self.schematic_group)
+    }
+
+    /// Write the project fields after the decoupling record. Schematic matching groups follow
+    /// one per step in [`SCHEMATIC_GROUPS`]; without any, the remaining fields are written at once.
     fn finish_project_fields(&mut self) -> Result<(), String> {
         let p = &self.project;
-        let sheets = p
-            .sheets
-            .iter()
-            .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
-            .collect::<Vec<_>>();
         if !p.rating_rules.is_empty() {
             write_records(&mut self.bytes, "rating_rules", &p.rating_rules)?;
         }
         if !p.erc_waivers.is_empty() {
             write_records(&mut self.bytes, "erc_waivers", &p.erc_waivers)?;
         }
-        let groups = p.schematic_matching_groups();
-        if !groups.is_empty() {
-            write_records(&mut self.bytes, "matching_groups", groups)?;
+        if p.schematic_matching_groups().is_empty() {
+            return self.finish_after_groups();
         }
+        self.bytes.extend_from_slice(b"  \"matching_groups\": [\n");
+        self.schematic_group = 0;
+        self.phase = SCHEMATIC_GROUPS;
+        Ok(())
+    }
+
+    /// Write one schematic matching group as [`write_records`] lays it out, or close the list and
+    /// write the remaining project fields once all are written.
+    fn step_schematic_group(&mut self) -> Result<(), String> {
+        let groups = self.project.schematic_matching_groups();
+        let Some(group) = groups.get(self.schematic_group) else {
+            self.bytes.extend_from_slice(b"  ],\n");
+            return self.finish_after_groups();
+        };
+        let comma = if self.schematic_group + 1 == groups.len() { "" } else { "," };
+        writeln!(self.bytes, "    {}{comma}", json(group)?).map_err(|error| error.to_string())?;
+        self.schematic_group += 1;
+        Ok(())
+    }
+
+    /// Write the project fields after the matching groups, open the components list and continue
+    /// with the variant substitutes.
+    fn finish_after_groups(&mut self) -> Result<(), String> {
+        let p = &self.project;
+        let sheets = p
+            .sheets
+            .iter()
+            .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
+            .collect::<Vec<_>>();
+        let groups = p.schematic_matching_groups();
         // /75, /76 and /78 to /85 own the setup document only through this flag; /74 owns it implicitly.
         if (p.net_classes.has_thermal()
             || self.header.has_alternates
@@ -4502,6 +4535,7 @@ impl DocumentsEncoder {
                         self.finish_project_fields()?;
                     }
                 }
+                SCHEMATIC_GROUPS => self.step_schematic_group()?,
                 VARIANT_SUBSTITUTES => {
                     // One pinned dependency of one variant substitute per step, then its symbol,
                     // so a reopened project resolves the substitute without its source library.
@@ -5299,6 +5333,8 @@ const SHEET_BUS_ENTRIES: u8 = 47;
 const VARIANT_SUBSTITUTES: u8 = 49;
 /// Writes one decoupling tie of the project document per step.
 const DECOUPLING_TIES: u8 = 50;
+/// Writes one schematic matching group of the project document per step.
+const SCHEMATIC_GROUPS: u8 = 51;
 
 /// The first variant substitute after `after` (a variant index and component ordinal), in
 /// variant order and then component order, or the first of all for None.

@@ -1461,3 +1461,36 @@ fn pairs_can_be_grouped_and_referenced_but_not_tuned_as_single_tracks() {
     assert_eq!(super::member_schema()["oneOf"].as_array().unwrap().len(), 2);
     assert_eq!(super::members_schema()["items"]["oneOf"].as_array().unwrap().len(), 3);
 }
+
+/// Schematic matching groups are written one per encoder step, so a browser save can yield between
+/// them. The bytes are those of a one-step save, and the project reopens with every group.
+#[test]
+fn schematic_groups_are_saved_one_per_step() {
+    let (mut session, nets) = schematic_with_nets(6);
+    for (name, nets) in ["RGMII RX", "RGMII TX", "MDIO"].into_iter().zip(nets.chunks(2)) {
+        let mut params = group(&session, nets);
+        params["name"] = json!(name);
+        session.execute(CREATE, &params).unwrap();
+    }
+    let snapshot = session.snapshot().unwrap();
+    assert_eq!(snapshot.schematic_matching_groups().len(), 3);
+    let mut encoder = crate::persistence::DocumentsEncoder::new(snapshot.clone());
+    let mut progress = Vec::new();
+    let stepped = loop {
+        let saved = encoder.step(1).unwrap();
+        if let Some(index) = encoder.schematic_group_progress() {
+            progress.push(index);
+        }
+        if let Some(saved) = saved {
+            break saved;
+        }
+    };
+    assert_eq!(progress, [0, 1, 2, 3], "one group per step, then the end of the list");
+    assert_eq!(stepped, save_project(snapshot));
+    let reopened = decode_documents(&stepped).unwrap();
+    let names: Vec<_> = reopened.schematic_matching_groups().iter().map(|group| group.name.clone()).collect();
+    assert_eq!(names.len(), 3);
+    for name in ["RGMII RX", "RGMII TX", "MDIO"] {
+        assert!(names.iter().any(|saved| saved == name), "{names:?}");
+    }
+}
