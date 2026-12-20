@@ -2408,16 +2408,21 @@ mod tests {
         app.place_render(&ctx, Placement::Beside).unwrap();
         wait_for_preview(&mut h);
 
-        let app = h.state();
+        let app = h.state_mut();
         assert_ne!(app.views.active.id(), pcb);
         assert!(app.views.active.camera.painted_rect().is_none());
         let render = app.views.active.render.as_ref().unwrap();
         let canvas = render.mesh_ready_rect().unwrap();
-        let [_, _, _, compass] = render.cards.unwrap();
-        let host = &app.views.hosts[&app.views.host];
-        let bar = host.navigation_bars.iter().find(|bar| canvas.contains(bar.center())).unwrap();
+        let cards = render.cards.unwrap();
+        let [_, _, _, compass] = cards;
         assert!(app.pointer_can_start_nav_mode(&ctx, canvas.center()));
         assert!(!app.pointer_can_start_nav_mode(&ctx, compass.center()));
+
+        // The headless harness has no GPU pipeline to paint and register the bar.
+        let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), false).rect;
+        app.views.active.render.as_mut().unwrap().mesh = None;
+        assert!(!app.pointer_can_start_nav_mode(&ctx, bar.center()));
+        app.note_navigation_bar(bar);
         assert!(app.pointer_can_start_nav_mode(&ctx, bar.center()));
     }
 
