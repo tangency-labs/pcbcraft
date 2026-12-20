@@ -255,6 +255,37 @@ fn variant_matrix_frames_filtered_parts_without_selecting_them() {
 }
 
 #[test]
+fn variant_matrix_inherits_preview_only_when_opening_a_new_sheet() {
+    let mut h = board_harness();
+    let (first, _) = first_component(&h);
+    let id = "00000000-0000-0000-0000-000000000084";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::sheets::CREATE_SHEET, json!({"name":"Power"}));
+    let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"sheet":power.id(),"x_nm":0,"y_nm":0}));
+    let app = h.state_mut();
+    let drawing = app.session.project().unwrap().for_sheet(power).unwrap();
+    let second = drawing.symbols()[0].component_id();
+    let main = app.views.active.id();
+    app.views.active.schematic.variant_preview = id.into();
+    let revision = app.session.revision();
+    app.views.reveal_component(&second, &app.session);
+    let opened = app.views.active.id();
+    assert_ne!(opened, main);
+    assert_eq!(app.views.active.schematic.variant_preview, id);
+
+    // Choose Base on Power. Returning to either cached view must restore its own choice.
+    app.views.active.schematic.variant_preview.clear();
+    app.views.reveal_component(&first, &app.session);
+    assert_eq!(app.views.active.id(), main);
+    assert_eq!(app.views.active.schematic.variant_preview, id);
+    app.views.reveal_component(&second, &app.session);
+    assert_eq!(app.views.active.id(), opened);
+    assert!(app.views.active.schematic.variant_preview.is_empty());
+    assert_eq!(app.session.revision(), revision);
+}
+
+#[test]
 fn variant_matrix_navigation_and_preview_are_read_only() {
     let mut h = live_harness();
     let (component, reference) = first_component(&h);

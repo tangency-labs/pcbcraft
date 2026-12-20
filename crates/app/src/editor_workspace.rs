@@ -1330,6 +1330,9 @@ impl EditorViews {
                     self.rest.remove(&shown);
                     return None;
                 }
+                // A fresh sheet inherits this pane's preview, not the source sheet's edit state.
+                let preview = self.view(id)?.schematic.variant_preview.clone();
+                self.view_mut(shown)?.schematic.variant_preview = preview;
                 let host = self.hosts.get_mut(&owner)?;
                 host.layout.insert_tab(id, shown);
                 if let Some(collapsed) = &mut host.collapsed {
