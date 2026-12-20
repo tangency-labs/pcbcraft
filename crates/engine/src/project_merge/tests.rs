@@ -812,6 +812,11 @@ fn a_first_comment_merges_with_a_first_class_drill_limit() {
 
 #[test]
 fn merged_disjoint_drill_resets_restore_the_core_rule_format() {
+    check_drill_resets(false);
+    check_drill_resets(true);
+}
+
+fn check_drill_resets(pad_history: bool) {
     use crate::board::rules::{SET_RULES, Values};
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -819,6 +824,11 @@ fn merged_disjoint_drill_resets_restore_the_core_rule_format() {
     let set = |session: &mut Session, rules: Values| apply(session, SET_RULES, json!({"board":board,"rules":rules}));
     let core = Values { clearance_nm: 240_000, ..Values::default() };
     set(&mut session, core);
+    if pad_history {
+        let mut project = session.snapshot().unwrap();
+        Arc::make_mut(&mut Arc::make_mut(&mut project).board).pad_override_format = true;
+        session.open_snapshot(project);
+    }
     let plain = save(&session);
     set(&mut session, Values { min_non_plated_drill_nm: 300_000, max_plated_drill_nm: 5_000_000, ..core });
     let base = save(&session);
@@ -829,6 +839,10 @@ fn merged_disjoint_drill_resets_restore_the_core_rule_format() {
     let record = &parse(&merged).unwrap()[&path];
     assert_eq!(record["rules"]["format"], "pcbcraft-rules/1");
     assert_eq!(record, &parse(&plain).unwrap()[&path]);
+    assert_eq!(save(&open(&merged)), merged);
+    if pad_history {
+        assert_eq!(record["format"], "pcbcraft-board/60");
+    }
 }
 
 #[test]

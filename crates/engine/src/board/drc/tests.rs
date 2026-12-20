@@ -761,6 +761,82 @@ fn a_merged_drill_waiver_follows_the_renumbered_footprint() {
     assert_ne!(waived["items"], first["items"]);
 }
 
+#[test]
+fn merged_drill_limit_preserves_a_cleared_pad_override() {
+    use crate::{
+        SET_RULES,
+        board::{padstack::SET_PAD_PROPERTIES, rules::Values},
+        persistence::{decode_documents, encode_documents, test_board_path},
+    };
+    let mut s = mixed_holes_board(true);
+    let board = view(&s).target.board;
+    let fp = view(&s).footprints().next().unwrap().id.clone();
+    let mut revised = view(&s).pad_properties(&fp, "4").unwrap().default.clone();
+    revised.height_nm += 100_000;
+    let base = encode_documents(s.snapshot().unwrap()).unwrap();
+    for properties in [json!(revised), Value::Null] {
+        let params = json!({"footprint":fp,"pad":"4","properties":properties,"expected_revision":s.revision()});
+        s.apply(SET_PAD_PROPERTIES, &params).unwrap();
+    }
+    let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(decode_documents(&base).unwrap());
+    let rules = Values { min_non_plated_drill_nm: 300_000, ..Values::default() };
+    s.apply(SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    let limits = encode_documents(s.snapshot().unwrap()).unwrap();
+    let merged = crate::project_merge::merge(&base, &cleared, &limits, None).unwrap().documents;
+    let record: Value = serde_json::from_slice(&merged[&test_board_path(&merged)]).unwrap();
+    assert_eq!(record["format"], "pcbcraft-board/98");
+    assert_eq!(record["pad_override_format"], true);
+    s.open_snapshot(decode_documents(&merged).unwrap());
+    s.apply(SET_RULES, &json!({"board":board,"rules":null,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), cleared);
+}
+
+#[test]
+fn merged_drill_resets_omit_the_last_two_waivers() {
+    use super::waivers::{REMOVE_WAIVER, WAIVE_FINDING};
+    use crate::{
+        SET_RULES,
+        board::rules::Values,
+        persistence::{decode_documents, encode_documents, test_board_path},
+    };
+    let mut s = mixed_holes_board(true);
+    let board = view(&s).target.board;
+    let set = |s: &mut Session, rules: Values| {
+        s.apply(SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    };
+    let core = Values { clearance_nm: 240_000, ..Values::default() };
+    set(&mut s, core);
+    let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    set(&mut s, Values { min_non_plated_drill_nm: 300_000, max_plated_drill_nm: 5_000_000, ..core });
+    let report = s.check_design(&json!({"board":board})).unwrap();
+    for kind in ["non_plated_drill", "plated_drill"] {
+        let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == kind).unwrap();
+        let accept = json!({"board":board,"finding":finding,"reason":"Agreed","expected_revision":s.revision()});
+        s.apply(WAIVE_FINDING, &accept).unwrap();
+    }
+    let base = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reset = |kind: Kind, rules: Values| {
+        let mut copy = Session::default();
+        copy.open_snapshot(decode_documents(&base).unwrap());
+        let id = copy.project().unwrap().board.waivers.iter().find(|w| w.kind == kind).unwrap().id;
+        copy.apply(REMOVE_WAIVER, &json!({"board":board,"waiver":id,"expected_revision":copy.revision()})).unwrap();
+        set(&mut copy, rules);
+        encode_documents(copy.snapshot().unwrap()).unwrap()
+    };
+    let ours = reset(Kind::NonPlatedDrill, Values { max_plated_drill_nm: 5_000_000, ..core });
+    let theirs = reset(Kind::PlatedDrill, Values { min_non_plated_drill_nm: 300_000, ..core });
+    let mut merged = crate::project_merge::merge(&base, &ours, &theirs, None).unwrap().documents;
+    let path = test_board_path(&merged);
+    let mut record: Value = serde_json::from_slice(&merged[&path]).unwrap();
+    assert!(record.get("waivers").is_none());
+    assert_eq!(record["rules"]["format"], "pcbcraft-rules/1");
+    assert_eq!(encode_documents(decode_documents(&merged).unwrap()).unwrap(), plain);
+    record["waivers"] = json!([]);
+    merged.insert(path, serde_json::to_vec(&record).unwrap());
+    assert!(decode_documents(&merged).unwrap_err().contains("waivers require board format"));
+}
+
 /// A waived request-only limit needs the new board vocabulary even without a saved rule.
 #[test]
 fn hole_limit_waivers_select_board_98_without_saved_limits() {
