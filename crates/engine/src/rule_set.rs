@@ -2,10 +2,10 @@
 //!
 //! The document carries board limits, net classes and scoped design rules in the fields and
 //! integer nanometres their own commands use, checked by the same functions. It leaves out
-//! everything tied to one design: which nets are in a class, differential pairs, matching groups,
+//! class memberships, differential pairs, matching groups,
 //! zones, keepouts, decoupling and waivers, as well as fabrication profiles and the stackup.
 //! A class's electrical intent, such as its working voltage, is left out too; an import keeps the
-//! value the receiving project has.
+//! value the receiving project has. Net selectors retain the exact persistent net IDs.
 //!
 //! [`plan`] compares a document with a project without changing it, and [`commands`] publishes an
 //! accepted comparison as one undo step.
@@ -146,7 +146,7 @@ pub struct ScopedRule {
     /// The dimension the rule sets.
     #[serde(deserialize_with = "crate::design_rules::rule_kind")]
     pub kind: Property,
-    /// The boards and classes the rule applies to, by their IDs in this file.
+    /// Board and class IDs in this file, and persistent net IDs that must be active at import.
     pub scope: Scope,
     /// The value in integer nanometres.
     pub value_nm: i64,

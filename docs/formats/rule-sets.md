@@ -107,7 +107,7 @@ out `hole_spacing`, for example, means the board has no such limit.
 Lengths are whole nanometres. The values are checked as the commands above check them. A file over
 1 MiB, repeated keys, unknown fields, unknown scope terms and other format versions are refused.
 
-The [JSON Schema](../schemas/rule-set.schema.json) describes the file for other programs. The reader
+The standalone [JSON Schema](../schemas/rule-set.schema.json) covers `/1` and `/2` only, not `/3`. The reader
 also checks what a schema cannot: IDs that repeat, limits that contradict each other, the size, and
 that numbers are written without a decimal point (`150000`, not `150000.0`).
 It covers both formats. Readers that only support `pcbcraft-rule-set/1` refuse `/2` files. IDs are
@@ -143,8 +143,13 @@ By default, the import keeps a limit that the file would make less strict:
 - a parallel run limit, unless the file has one for the same or more nets with at least the same
   gap and at most the same length;
 - a [design rule](../pcb/design-rules.md), where the file has a looser value, leaves out some of the
-  boards or net classes it applies to, switches off one of its checks, or changes its kind. The rest
-  of the file's version is taken, except when the kind differs: then the whole rule stays.
+  boards, net classes or nets it applies to, switches off one of its checks, or changes its kind.
+  The rest of the file's version is taken, except when the kind differs: then the whole rule stays.
+
+For each scope term, an omitted list covers every ID. Changing nets A and B to A alone, or adding
+an A-only filter where there was none, keeps the original scope unless `apply_looser_limits` is on.
+The preview explains the loss of coverage in either case. The reverse changes widen coverage and
+need no override.
 
 This covers the board's saved rules, the limits of a class the project already has, with its
 spacing to other classes, and the design rules the project already has. A board that still uses the
