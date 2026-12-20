@@ -1147,6 +1147,8 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
                 locked: via.locked,
                 stitch_group: None,
                 protection: None,
+                // EasyEDA's NORMAL vias span every layer, so none is blind or buried.
+                span: None,
                 at,
                 diameter_nm,
                 drill_nm,

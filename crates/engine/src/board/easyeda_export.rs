@@ -116,7 +116,9 @@ impl BoardView<'_> {
     /// Fails without a board setup or a single closed straight-edged Board Outline (further
     /// closed contours such as cut-outs refuse), for a footprint placed on the bottom side, for a
     /// footprint with non-plated holes or mechanical slots, for any board-local pad override, for
-    /// routed circular arcs, for more than 34 copper layers, for vias requiring plugging or
+    /// routed circular arcs, for blind or buried vias (every via is written as a through via,
+    /// so a span would silently widen; the message names the first such via), for more than 34
+    /// copper layers, for vias requiring plugging or
     /// filling, for copper zones whose fill would join otherwise separate routed islands, and for
     /// a pad this slice cannot express exactly (non-round holes, slots, polygon or compound lands,
     /// per-layer pad stacks, bottom-only or partial copper). Silkscreen, mask and paste artwork,
@@ -124,6 +126,7 @@ impl BoardView<'_> {
     /// reported in the findings. The output depends only on the board, so the same board gives
     /// the same bytes.
     pub fn easyeda_pro(self) -> Result<Export, String> {
+        self.require_through_vias("EasyEDA Pro export")?;
         let project = self.project();
         let setup = self.setup().ok_or("Initialize the board setup before exporting an EasyEDA Pro board.")?;
         let mut findings = Vec::new();

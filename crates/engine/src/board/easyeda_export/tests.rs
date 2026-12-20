@@ -129,6 +129,21 @@ fn a_finished_hole_pad_is_refused() {
     assert!(error.contains("pad 2") && error.contains("press-fit"), "{error}");
 }
 
+/// Every via is written as a through via, so a blind or buried one would come back touching layers
+/// it never reached: the export refuses the board and names the via. A through via still exports.
+#[test]
+fn a_blind_or_buried_via_is_refused_by_name() {
+    let mut named = String::new();
+    let error = refused_after(|board| {
+        let layers = [1_000_000, 1_000_001, 1_000_002].map(uuid::Uuid::from_u128);
+        board.vias[0].span = crate::board::via_span::ViaSpan::between(layers[0], layers[1], &layers).unwrap();
+        named = board.vias[0].id.to_string();
+    });
+    assert!(error.contains("EasyEDA Pro export") && error.contains(&named), "{error}");
+    let imported = import_standalone("Round Trip", SOURCE).unwrap();
+    assert!(imported.project.boards().next().unwrap().easyeda_pro().is_ok(), "a through via exports");
+}
+
 /// A castellated pad would lose its half-cut intent, so it is refused.
 #[test]
 fn a_castellated_pad_is_refused() {
