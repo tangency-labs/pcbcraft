@@ -49,6 +49,90 @@ fn fixture_observations_do_not_change_authored_bytes_or_history() {
     assert!(components(&session)[0].get("supply_snapshot").is_none());
 }
 
+#[test]
+fn independent_offers_refresh_and_expire_without_touching_history() {
+    use crate::supply_fixtures::{Offer, PriceBreak};
+    let mut session = fixture(false);
+    let params = placement(&session, true);
+    let exact: Reference = serde_json::from_value(params["manufacturer"].clone()).unwrap();
+    apply(&mut session, PLACE_PART, params);
+    let project = session.snapshot().unwrap();
+    let bytes = encode_documents(project.clone()).unwrap();
+    let before = (session.revision(), session.undo.len(), session.redo.len());
+    let unchanged = |session: &Session| {
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), before);
+        assert!(Arc::ptr_eq(&project, &session.snapshot().unwrap()));
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+    };
+    let other = Reference { revision: exact.revision + 1, ..exact.clone() };
+    let offer = Offer {
+        supplier: "East".into(),
+        source: "Warehouse E".into(),
+        sku: Some("E1".into()),
+        packaging: Some("Tube".into()),
+        minimum_order: Some(5),
+        availability: Some("In stock".into()),
+        stock: Some(90),
+        currency: Some("EUR".into()),
+        breaks: vec![PriceBreak { quantity: 5, unit_price: "0.00".into() }],
+    };
+    let second = Offer {
+        supplier: "West".into(),
+        source: "Warehouse W".into(),
+        sku: None,
+        packaging: None,
+        minimum_order: None,
+        availability: None,
+        stock: None,
+        currency: None,
+        breaks: vec![],
+    };
+    let capture = |hour, retain| {
+        Snapshot::from_offers(&format!("2026-11-12T{hour}:00:00Z"), "Maker", Some("Discontinued"), vec![offer.clone(), second.clone()], retain)
+    };
+    assert!(capture("24", None).is_err());
+    let mut invalid = offer.clone();
+    invalid.breaks.push(invalid.breaks[0].clone());
+    assert!(Snapshot::from_offers("2026-11-12T10:00:00Z", "Maker", None, vec![invalid], None).is_err());
+    session
+        .set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), capture("10", None).unwrap()), (other.clone(), capture("11", None).unwrap())])))
+        .unwrap();
+    unchanged(&session);
+    let inspect = |s: &Session| s.inspect()["project"]["components"][0]["supply_snapshot"].clone();
+    let initial = inspect(&session);
+    assert_eq!(initial["lifecycle"], "Discontinued");
+    assert_eq!(initial["offers"][0]["stock"], 90);
+    assert_eq!(initial["offers"][0]["breaks"][0]["unit_price"], "0.00");
+    assert!(initial["offers"][1]["stock"].is_null());
+    assert_eq!(inspect(&session), initial);
+    unchanged(&session);
+    session.refresh_supply_fixture(&exact, None, 0).unwrap();
+    assert!(inspect(&session).is_null());
+    assert!(session.supply_refresh_expired(&exact));
+    unchanged(&session);
+    session.refresh_supply_fixture(&exact, Some(capture("12", Some(8)).unwrap()), 2).unwrap();
+    let fresh = inspect(&session);
+    assert_eq!(fresh["observed_at"], "2026-11-12T12:00:00Z");
+    assert_eq!(fresh["age_hours"], 0);
+    assert_eq!(fresh["refresh_failed"], false);
+    unchanged(&session);
+    session.refresh_supply_fixture(&exact, None, 7).unwrap();
+    let stale = inspect(&session);
+    assert_eq!(stale["age_hours"], 7);
+    assert_eq!(stale["refresh_failed"], true);
+    assert_eq!(stale["offers"], fresh["offers"]);
+    assert_eq!(inspect(&session), stale);
+    unchanged(&session);
+    session.refresh_supply_fixture(&exact, None, 1).unwrap();
+    assert!(inspect(&session).is_null());
+    assert_eq!(session.inspect()["project"]["components"][0]["supply_refresh_failed"], true);
+    assert_eq!(session.supply_fixture(&other).unwrap().observed_at(), "2026-11-12T11:00:00Z");
+    let mut independent = Session::default();
+    independent.open_snapshot(project.clone());
+    assert!(independent.inspect()["project"]["components"][0].get("supply_snapshot").is_none());
+    unchanged(&session);
+}
+
 /// Missing provenance and impossible dates cannot reach either inspection or properties.
 #[test]
 fn undated_and_unattributed_observations_are_refused() {

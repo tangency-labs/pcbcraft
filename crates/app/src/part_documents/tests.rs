@@ -189,6 +189,35 @@ fn published_and_placed_properties_display_dated_fixture_read_only() {
     for (path, bytes) in &files {
         assert_eq!(std::fs::read(path).unwrap(), *bytes);
     }
+    let selection = h.state().views.active.schematic.selection.clone();
+    let verify = |app: &PcbApp| {
+        assert_eq!(app.views.active.schematic.selection, selection);
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&project, &app.session.snapshot().unwrap()));
+        assert!(!app.files.dirty(&app.session));
+        assert!(!app.library_editors.parts[&orderable].dirty());
+        assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
+        for (path, bytes) in &files {
+            assert_eq!(std::fs::read(path).unwrap(), *bytes);
+        }
+    };
+    h.state_mut().session.set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), review_supply())]))).unwrap();
+    verify(h.state());
+    h.run();
+    h.get_by_label("Manufacturer lifecycle: Discontinued");
+    verify(h.state());
+    h.state_mut().session.refresh_supply_fixture(&exact, None, 6).unwrap();
+    h.run();
+    h.get_by_label("Refresh failed · stale · 6 h old · synthetic fixture");
+    verify(h.state());
+    h.state_mut().session.refresh_supply_fixture(&exact, None, 2).unwrap();
+    h.run();
+    h.get_by_label("Refresh failed · no retained observation");
+    verify(h.state());
+    h.state_mut().session.refresh_supply_fixture(&exact, Some(review_supply()), 1).unwrap();
+    h.run();
+    h.get_by_label("Refresh successful · 0 h old · synthetic fixture");
+    verify(h.state());
     h.state_mut().session.set_supply_fixtures(None).unwrap();
     h.run();
     assert!(h.query_by_label("Supply snapshot").is_none());
@@ -210,6 +239,92 @@ fn published_and_placed_properties_display_dated_fixture_read_only() {
     assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);
     for (path, bytes) in files {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn review_supply() -> pcbcraft_engine::supply_fixtures::Snapshot {
+    use pcbcraft_engine::supply_fixtures::{Offer, PriceBreak, Snapshot};
+    let offer = |name: &str, packaging: &str, stock, currency: &str, prices: &[(u32, &str)]| Offer {
+        supplier: name.into(),
+        packaging: Some(packaging.into()),
+        source: format!("{name} feed"),
+        sku: Some(format!("{name}-42")),
+        minimum_order: Some(1),
+        stock,
+        availability: None,
+        currency: Some(currency.into()),
+        breaks: prices.iter().map(|&(quantity, price)| PriceBreak { quantity, unit_price: price.into() }).collect(),
+    };
+    Snapshot::from_offers(
+        "2026-11-12T09:30:00Z",
+        "Maker",
+        Some("Discontinued"),
+        vec![
+            offer("North", "Cut tape", Some(42), "USD", &[(1, "0.50"), (10, "0.42")]),
+            offer("West", "Reel", Some(0), "EUR", &[(10, "0.40"), (100, "0.32")]),
+            offer("South", "Tube", None, "CAD", &[(25, "0.71")]),
+            Offer { sku: None, minimum_order: None, packaging: None, currency: None, ..offer("East", "", None, "", &[]) },
+        ],
+        Some(8),
+    )
+    .unwrap()
+}
+
+/// Review the production Properties section at both widths, including simultaneous disclosures.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn supply_snapshot_review_normal_and_narrow() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    for width in [360., 200.] {
+        let mut app = PcbApp::default();
+        let exact = Reference { library: "workshop".into(), id: "fixture".into(), revision: 1 };
+        app.session.set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), review_supply())]))).unwrap();
+        app.session.refresh_supply_fixture(&exact, None, 6).unwrap();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(width, 2400.))
+            .with_context_setup(pcbcraft_chrome::install)
+            .build_ui_state(move |ui, app: &mut PcbApp| crate::properties::supply_snapshot::show(ui, &app.session, Some(&exact)), app);
+        h.run();
+        assert!(h.query_by_label("North · Cut tape").is_none());
+        crate::tests::click(&mut h, "Supply snapshot");
+        for label in [
+            "Refresh failed · stale · 6 h old · synthetic fixture",
+            "Manufacturer lifecycle: Discontinued",
+            "North · Cut tape",
+            "Stock: 42 · Availability unknown",
+            "USD 0.42 each at 10+",
+            "West · Reel",
+            "Stock: 0 · Availability unknown",
+            "EUR 0.40 each at 10+",
+            "South · Tube",
+            "CAD 0.71 each at 25+",
+            "East · Packaging unknown",
+            "Unit price unknown",
+        ] {
+            let rect = h.get_by_label(label).rect();
+            assert!(rect.left() >= 0. && rect.right() <= width, "{width}: {label} {rect:?}");
+        }
+        assert!(h.query_by_label("SKU: North-42").is_none());
+        for i in 1..=4 {
+            crate::tests::click(&mut h, &format!("Offer {i} details"));
+        }
+        for label in [
+            "SKU: North-42",
+            "USD 0.50 each at 1+",
+            "EUR 0.32 each at 100+",
+            "SKU: Unknown",
+            "Minimum order: Unknown",
+            "South feed · 2026-11-12T09:30:00Z",
+        ] {
+            let rect = h.get_by_label(label).rect();
+            assert!(rect.left() >= 0. && rect.right() <= width, "{width}: {label} {rect:?}");
+        }
+        for shape in &h.output().shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                assert!(!text.galley.elided && text.pos.x + text.galley.size().x <= width + 1., "{width}: {}", text.galley.job.text);
+            }
+        }
     }
 }
 

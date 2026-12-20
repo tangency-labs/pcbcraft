@@ -79,6 +79,22 @@ observations are unknown, not zero. `project.inspect` reads the same fixture for
 selected orderable revision; generic selections and unmatched revisions report `null` when
 fixture mode is enabled. Normal sessions omit the field and the section. The fixture is
 session-only; it neither changes the project or the native part files nor reads a live catalog.
+Unsaved orderable edits hide the observation. This is not supplier selection or BOM costing.
+
+A host can inject `Snapshot::from_offers` via `Session::set_supply_fixtures`. The capture
+has one UTC timestamp, manufacturer lifecycle and source. A discontinued part can still
+have distributor stock. Each supplier row shows packaging, stock, availability and a unit
+price at an explicit quantity and currency when known. The summary prefers the break
+shared by the most offers, then the lowest quantity; it never converts currencies or
+interpolates. Open **Offer details** for SKU, minimum order, every break, source and time.
+Long details wrap. Day-only fixtures keep their original source and date labels.
+
+`Session::refresh_supply_fixture` replaces one exact capture on success. Age is simulated:
+a fresh capture starts at zero hours. A failed attempt advances age by the host-supplied
+hours since the preceding attempt. Only captures with explicit retention remain visible,
+marked stale, strictly before the limit. Otherwise the observation is removed and the
+failure remains visible (`supply_snapshot: null`, `supply_refresh_failed: true`). There is
+no background polling. Disabling fixtures clears both observations and failure status.
 
 [Footprint definitions can include circular non-plated through holes](../libraries/footprint-library.md#definition-and-placement-contract),
 with editor controls, placement transforms, offline storage, and mechanical

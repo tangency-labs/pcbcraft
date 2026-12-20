@@ -9100,7 +9100,7 @@ pub struct Session {
     pair_document_budget: std::sync::Mutex<Option<(std::sync::Weak<Project>, persistence::PairDocumentBudget)>>,
     libraries: Arc<library::sources::Catalog>,
     /// Host-injected synthetic observations, deliberately outside project and library history.
-    supply_fixtures: Option<std::collections::BTreeMap<library::parts::Reference, supply_fixtures::Snapshot>>,
+    supply_fixtures: Option<std::collections::BTreeMap<library::parts::Reference, Option<supply_fixtures::Snapshot>>>,
     project: Option<Arc<Project>>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -9840,8 +9840,11 @@ impl Session {
                     let mut value = part.inspect();
                     if let Some(choices) = p.pin_functions.owner(part.ordinal) { value["pin_functions"] = json!(choices); }
                     if self.supply_fixtures_enabled() && let Some(selection) = &part.part {
-                        let snapshot = selection.manufacturer.as_ref().and_then(|record| self.supply_fixture(&record.reference()));
-                        value["supply_snapshot"] = json!(snapshot);
+                        let reference = selection.manufacturer.as_ref().map(|record| record.reference());
+                        value["supply_snapshot"] = json!(reference.as_ref().and_then(|key| self.supply_fixture(key)));
+                        if reference.as_ref().is_some_and(|key| self.supply_refresh_expired(key)) {
+                            value["supply_refresh_failed"] = json!(true);
+                        }
                     }
                     value
                 }).collect::<Vec<_>>(),
