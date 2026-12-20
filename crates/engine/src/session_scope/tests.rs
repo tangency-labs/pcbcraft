@@ -167,6 +167,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             netlist::EXPORT_BOARD_NETLIST
             | CHECK_ASSEMBLY
             | board::fill::INSPECT_FILL
+            | board::dxf::EXPORT_DXF
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581 => {
                 json!({"board":board})
@@ -219,7 +220,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | crate::schematic::sheet_inspect::INSPECT_SHEET
             | crate::BOM
             | crate::CHECK_BOM
-            | crate::COMPARE_BOM => json!({}),
+            | crate::COMPARE_BOM
+            | crate::decoupling::INSPECT => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),

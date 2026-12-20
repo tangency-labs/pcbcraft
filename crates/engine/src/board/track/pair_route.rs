@@ -21,7 +21,7 @@ pub(super) use sideways::{centre_radius, expand};
 
 pub(super) mod geometry;
 mod sideways;
-pub use sideways::{SidewaysStep, pair_centerline, run_direction, step_ahead};
+pub use sideways::{SidewaysStep, pair_centerline, run_direction, step_ahead, step_ahead_exact};
 pub(crate) use sideways::{schema as sideways_steps_schema, validate as validate_sideways_steps};
 
 /// Route both tracks of a saved differential pair along one centerline, with fan-in from

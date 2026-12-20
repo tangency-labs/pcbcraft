@@ -15,6 +15,7 @@ pub(super) enum Panel {
     Browser,
     Parts,
     Nets,
+    Comments,
     Properties,
     Filters,
 }
@@ -35,7 +36,14 @@ impl PcbApp {
                 }
             }
             Panel::Parts => self.parts.close(ctx),
-            Panel::Nets => self.net_inspector.open = open,
+            Panel::Nets => {
+                self.net_inspector.open = open;
+                self.comments.open &= !open;
+            }
+            Panel::Comments => {
+                self.comments.open = open;
+                self.net_inspector.open &= !open;
+            }
             Panel::Properties => {
                 if !open {
                     self.views.active.panels[crate::workspace_panels::PROPERTIES].cancel_drag();
@@ -56,8 +64,8 @@ impl PcbApp {
     }
 
     /// Collapse or expand the bound window's card for `panel`, as its header toggle does. Browser
-    /// and Properties use the focused view's workspace card; the Net Inspector belongs to the
-    /// window. Definition views and the Parts Catalog fail without changing state.
+    /// and Properties use the focused view's workspace card; the Net Inspector and Comments belong to
+    /// the window. Definition views and the Parts Catalog fail without changing state.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_panel_collapsed(&mut self, panel: Panel, collapsed: bool) -> Result<(), String> {
         if self.views.active.auxiliary() {
@@ -70,6 +78,7 @@ impl PcbApp {
             Panel::Properties if board => self.views.active.board.properties_collapsed = collapsed,
             Panel::Properties => self.views.active.schematic.properties.collapsed = collapsed,
             Panel::Nets => self.net_inspector.collapsed = collapsed,
+            Panel::Comments => self.comments.collapsed = collapsed,
             Panel::Filters => self.views.active.filters_collapsed = collapsed,
             Panel::Parts => return Err("The Parts Catalog has no card to collapse; use window.set_catalog_mode".into()),
         }
@@ -82,6 +91,7 @@ impl PcbApp {
             Panel::Browser => self.browser.open,
             Panel::Parts => self.parts.open,
             Panel::Nets => self.net_inspector.open,
+            Panel::Comments => self.comments.open,
             Panel::Properties => self.properties_open,
             Panel::Filters => !self.views.active.auxiliary() && self.views.active.filters_open,
         }
@@ -765,7 +775,7 @@ mod live {
     const PAPER_BACKGROUNDS: &[&str] = &["uniform", "shaded", "custom"];
     const PANEL_PLACEMENTS: &[&str] = &["window_edges", "focused_pane"];
     const PANEL_STYLES: &[&str] = &["floating", "compact"];
-    const PANELS: &[&str] = &["browser", "parts", "nets", "properties", "selection_filters"];
+    const PANELS: &[&str] = &["browser", "parts", "nets", "comments", "properties", "selection_filters"];
     const CATALOG_MODES: &[&str] = &["expanded", "compact"];
     const TABS: &[&str] = &["capture", "layout", "sheets", "analyze", "libraries", "manage", "route", "draw", "manufacture", "view"];
     const WORKSPACES: &[&str] = &["schematic", "board"];
@@ -2357,6 +2367,7 @@ mod live {
         json!({
             "browser": if board { view.board.browser_collapsed } else { panels.browser_collapsed },
             "nets": panels.nets_collapsed,
+            "comments": panels.comments_collapsed,
             "properties": if board { view.board.properties_collapsed } else { view.schematic.properties.collapsed },
             "selection_filters": view.filters_collapsed,
         })
@@ -2391,7 +2402,7 @@ mod live {
                     "views": host.layout.views().iter().map(|view| view.0).collect::<Vec<_>>(),
                     "focused_view": host.focused.0,
                     "split": host.split(),
-                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "properties":panels.properties,
+                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "comments": panels.comments, "properties":panels.properties,
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
@@ -3111,6 +3122,7 @@ mod live {
                         Some("parts") => Panel::Parts,
                         Some("properties") => Panel::Properties,
                         Some("selection_filters") => Panel::Filters,
+                        Some("comments") => Panel::Comments,
                         _ => Panel::Nets,
                     };
                     let open = params.get("open").and_then(Value::as_bool);

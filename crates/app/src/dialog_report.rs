@@ -237,6 +237,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
+        Dialog::Dxf(draft) => ("export_dxf", Some("Export DXF"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
@@ -454,6 +455,7 @@ mod tests {
             | Dialog::CopyLayout(_)
             | Dialog::ArrangeCircle(_)
             | Dialog::OutputSetup(_)
+            | Dialog::Dxf(_)
             | Dialog::SchematicPdf(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)

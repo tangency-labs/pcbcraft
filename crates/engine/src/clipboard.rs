@@ -221,6 +221,7 @@ impl Fragment {
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
+        fragment.decoupling = Arc::new(project.decoupling.within(&components));
         fragment.simulation_setups = Arc::default();
         fragment.review_comments = Arc::default();
         fragment.owns_comments = false;
@@ -467,6 +468,7 @@ impl Fragment {
     /// on the addressed destination sheet, returning `CapExceeded` before mutating state. The
     /// error names the first limit exceeded, its scope, the present count and the pasted count.
     /// Report whether this placement inserted any locked owners, excluding reused owners.
+    /// Decoupling ties of capacitors already in `shared_parts` keep their current state here.
     fn placed_with_parts(
         &self,
         destination: &Project,
@@ -582,6 +584,11 @@ impl Fragment {
             if let Some(choices) = self.project.pin_functions.owner(component.ordinal) {
                 Arc::make_mut(&mut next.pin_functions).replace(id, choices.clone()).map_err(invalid)?;
             }
+        }
+        if !self.project.decoupling.ties.is_empty() {
+            let pasted = Arc::make_mut(&mut next.decoupling);
+            pasted.paste(&self.project.decoupling, &components, &retained_parts);
+            pasted.validate().map_err(invalid)?;
         }
         for definition in self.retained_footprints() {
             for asset in crate::persistence::assets::footprint_models(definition) {

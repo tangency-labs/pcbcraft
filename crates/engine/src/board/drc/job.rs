@@ -485,6 +485,7 @@ impl CheckJob {
                 self.parallel_check = None;
             }
             14 => {
+                view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = Some(report.total);
                 self.report = Some(report);

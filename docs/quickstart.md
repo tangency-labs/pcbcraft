@@ -866,6 +866,10 @@ In the live editor the resistor and attached wire move, the project becomes
 unsaved, and GUI **Undo**/**Redo** use the same history. Inspect after each step
 to verify the result. If another edit changed the revision, inspect again before
 retrying. The live editor runs the same project commands as a headless session.
+For a long board design check, the [design check job](mcp.md#design-check-progress-and-cancellation)
+reports progress and lets you cancel without writing the project.
+For a large project, use [paged inspection](mcp.md#inspecting-large-projects)
+to get terminal addresses, tracks or vias without returning the whole project.
 
 To check existing part pins against native libraries already loaded in the session,
 call `execute` with:

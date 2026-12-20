@@ -9,6 +9,8 @@
 
 mod backend;
 mod compact;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod design_check;
 mod failure;
 mod guide;
 pub mod live;

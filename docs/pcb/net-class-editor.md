@@ -17,6 +17,12 @@ class authors that value. Inputs accept the shared length syntax, including expl
 the selected display unit rounds the text. **Save class** creates or updates one
 stable class identity in one undoable transaction.
 
+Routing, zone refill, clearance queries and DRC honor
+[class-to-class copper spacing](../formats/net-classes.md#class-to-class-clearance)
+set with `clearance_to`. A 6 mm minimum between A and B works in both directions
+without raising A-to-A or B-to-B spacing. Stricter applicable limits still win.
+After changing or undoing a rule, refill the zones to update their copper.
+
 **Zone connections** sets how pads of the class's nets join zones of their net:
 **Pad connection** (Thermal, Solid or None), **Thermal relief gap** and **Thermal
 spoke width**. As with dimensions, check a row to give the class an opinion; an
