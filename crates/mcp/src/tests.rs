@@ -4134,7 +4134,11 @@ fn design_check_filters_are_available_through_mcp() {
     assert_eq!(response["revision"], created["revision"]);
     assert_eq!(response["design_check"]["filter"], filter);
     assert_eq!(response["design_check"]["total"], 0);
-    assert_eq!(response["design_check"]["overall"]["passed"], false);
+    // An empty board has neither copper nor a drawn outline to check.
+    let unfiltered = body(&run(&mut server, json!({})));
+    assert_eq!(unfiltered["design_check"]["total"], 0);
+    assert_eq!(response["design_check"]["overall"], unfiltered["design_check"]["overall"]);
+    assert_eq!(response["design_check"]["overall"]["passed"], true);
     for params in [
         json!({"severities":["unknown"]}),
         json!({"severities":"warning"}),
