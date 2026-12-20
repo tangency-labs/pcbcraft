@@ -1,0 +1,426 @@
+//! Original synthetic quad amplifier and package, placed, wired and accepted through the shared
+//! production commands, then asked for swap proposals.
+
+use super::*;
+use crate::{
+    ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PLACE_SYMBOL, PLACE_UNIT,
+    SET_FOOTPRINT_TRANSFORM, Session,
+    board::setup::{LayerPurpose, Side},
+    error_codes::ErrorCode,
+    library,
+    persistence::encode_documents,
+    schematic::GRID_NM,
+};
+
+const SOURCE: &str = "swap-proposal-tests";
+const MANIFEST: &str = r#"{"format":"pcbcraft-library/1","id":"swap-proposal-tests","name":"Swap proposal tests","license":"MIT OR Apache-2.0"}"#;
+const MM: i64 = 1_000_000;
+
+/// Four equivalent amplifier units of three terminals each (output, then two symmetric inputs)
+/// sharing supply terminal 13, plus an ungrouped power unit with terminal 14. Inputs 2 and 3 of
+/// unit A may also trade places.
+fn quad_symbol() -> Value {
+    let mut terminals = Vec::new();
+    let mut units = Vec::new();
+    let mut gates = Vec::new();
+    for (i, unit) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        let ids: Vec<_> = (1..=3).map(|pin| (i * 3 + pin).to_string()).collect();
+        for (id, ty) in ids.iter().zip(["output", "input", "input"]) {
+            terminals.push(json!({"id":id,"electrical_type":ty}));
+        }
+        units.push(json!({"id":unit,"drawing":[],"pins":[
+            {"terminal":ids[0],"at_nm":[GRID_NM,0]}, {"terminal":ids[1],"at_nm":[-GRID_NM,0]},
+            {"terminal":ids[2],"at_nm":[-GRID_NM,GRID_NM]}, {"terminal":"13","at_nm":[0,-GRID_NM]}
+        ]}));
+        gates.push(json!({"unit":unit,"terminals":[ids[0],ids[1],ids[2],"13"]}));
+    }
+    terminals.extend([json!({"id":"13","electrical_type":"power_in"}), json!({"id":"14","electrical_type":"power_in"})]);
+    units.push(json!({"id":"power","drawing":[],"pins":[{"terminal":"14","at_nm":[0,0]}]}));
+    json!({"format":library::SWAP_GROUP_FORMAT,"id":"quad-amp","revision":1,"name":"Synthetic quad amplifier",
+        "reference_prefix":"U","default_value":"Quad","terminals":terminals,"units":units,
+        "swap_groups":{"pins":[["2","3"]],"gates":[gates]}})
+}
+
+/// Where the package puts pad `n`: unit A's pads 1 to 3 run down from the origin 1 mm apart,
+/// unit B's pads 4 to 6 likewise 10 mm to the right, units C and D repeat both 20 mm lower,
+/// and the supply pads sit apart from every gate.
+fn pad_center(n: i64) -> Point {
+    match n {
+        13 => Point { x_nm: 5 * MM, y_nm: -5 * MM },
+        14 => Point { x_nm: 5 * MM, y_nm: 30 * MM },
+        _ => {
+            let (unit, role) = ((n - 1) / 3, (n - 1) % 3);
+            Point { x_nm: (unit % 2) * 10 * MM, y_nm: (unit / 2) * 20 * MM + role * MM }
+        }
+    }
+}
+
+/// A not-for-manufacture package with one pad per logical terminal at [`pad_center`].
+fn package() -> Value {
+    let pads: Vec<_> = (1..=14)
+        .map(|n| {
+            let center = pad_center(n);
+            json!({"number":n.to_string(),"center":{"x_nm":center.x_nm,"y_nm":center.y_nm},"width_nm":500_000,"height_nm":500_000,
+            "rotation":0,"shape":"rectangle","copper":"component_side"})
+        })
+        .collect();
+    json!({"format":"pcbcraft-footprint/1","library":SOURCE,"id":"quad-package","revision":1,"name":"Synthetic package",
+        "license":"MIT OR Apache-2.0","source":{"kind":"original","reference":"Synthetic swap proposal test","locator":"quad-package"},
+        "pads":pads,"graphics":[]})
+}
+
+fn at(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+/// Place unit A of the quad amplifier at a schematic position, pinning its exact revision.
+fn place_quad_symbol(session: &mut Session, y_nm: i64) {
+    let definition = session.libraries().latest_symbol(SOURCE, "quad-amp").unwrap();
+    let digest = library::sources::symbol_digest(&definition).unwrap();
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"library":SOURCE,"definition":"quad-amp","definition_revision":1,
+            "definition_digest":digest,"x_nm":0,"y_nm":y_nm,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+}
+
+/// Board position of the pad a placed component's terminal maps to.
+fn pad_point(session: &Session, component: u64, terminal: &str) -> Point {
+    let project = session.project().unwrap();
+    let board: &Board = &project.board;
+    let footprint = board.footprints().iter().find(|footprint| footprint.component == component).unwrap();
+    let pads = footprint.pads_for(terminal);
+    footprint.pad_position(pads[0], board).unwrap()
+}
+
+/// A placed quad amplifier and its swap fixture.
+struct Fixture {
+    session: Session,
+    quad: u64,
+    footprint: String,
+}
+
+impl Fixture {
+    /// Ask for proposals, checking that the reply edits nothing and repeats exactly.
+    fn propose(&mut self, params: Value) -> Value {
+        let revision = self.session.revision();
+        let saved = encode_documents(self.session.snapshot().unwrap()).unwrap();
+        let reply = self.session.execute(PROPOSE_SWAPS, &params).unwrap();
+        assert_eq!(reply["revision"], revision);
+        assert_eq!(self.session.revision(), revision, "a proposal must not edit");
+        assert_eq!(encode_documents(self.session.snapshot().unwrap()).unwrap(), saved, "a proposal must not change saved bytes");
+        assert_eq!(self.session.execute(PROPOSE_SWAPS, &params).unwrap(), reply, "the same board gives the same proposals");
+        reply["swap_proposals"].clone()
+    }
+
+    /// The board view the session's commands read.
+    fn view(&self) -> BoardView<'_> {
+        let project = self.session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap()
+    }
+
+    /// The footprint ID of the first placed part other than the quad amplifier.
+    fn other_footprint(&self) -> String {
+        let project = self.session.project().unwrap();
+        let footprint = project.board.footprints().iter().find(|footprint| footprint.component != self.quad).unwrap();
+        format!("footprint-{}", footprint.id)
+    }
+
+    /// The front copper layer.
+    fn front(&self) -> uuid::Uuid {
+        self.view().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front)).unwrap().id
+    }
+}
+
+/// Join one quad terminal to pad 1 of a new resistor whose pad 1 sits exactly at `target`.
+/// Each resistor's pad 2 stays unconnected, so every joined net has exactly two pads.
+fn link(session: &mut Session, quad: u64, index: i64, (unit, terminal, target): (&str, &str, Point)) {
+    let before: BTreeSet<u64> = session.project().unwrap().symbols().iter().map(|symbol| symbol.component).collect();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10 * GRID_NM,"y_nm":40 * GRID_NM,"expected_revision":session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let resistor = project.symbols().iter().find(|symbol| !before.contains(&symbol.component)).unwrap();
+    let (resistor_symbol, component) = (resistor.id(), resistor.component);
+    let quad_symbol = project.symbols().iter().find(|symbol| symbol.component == quad && symbol.unit_id() == unit).unwrap().id();
+    let definition = super::super::definition::basic_components("resistor-0402").unwrap();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":format!("component-{component}"),"x_nm":target.x_nm,"y_nm":target.y_nm,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    // Shift the part by its pad 1 offset so that pad, not the part origin, lands on the target.
+    let pad = pad_point(session, component, "1");
+    if pad != target {
+        let project = session.project().unwrap();
+        let id = project.board.footprints().iter().find(|footprint| footprint.component == component).unwrap().id;
+        session
+            .apply(
+                SET_FOOTPRINT_TRANSFORM,
+                &json!({"footprint":format!("footprint-{id}"),"x_nm":2 * target.x_nm - pad.x_nm,"y_nm":2 * target.y_nm - pad.y_nm,
+                "rotation":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    assert_eq!(pad_point(session, component, "1"), target);
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":quad_symbol,"terminal":terminal},"to":{"symbol":resistor_symbol,"terminal":"1"},
+            "expected_revision":session.revision()}),
+        )
+        .unwrap();
+}
+
+/// Every unit of one quad amplifier placed with its package at the origin, each link joined
+/// to its own resistor pad, then two copper layers set up and the result accepted.
+fn fixture(links: &[(&str, &str, Point)]) -> Fixture {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session
+        .execute(
+            "library.load_source",
+            &json!({"source":SOURCE,"documents":{
+                "library.json":MANIFEST,"symbols/quad.json":quad_symbol().to_string(),"footprints/quad.json":package().to_string(),
+            }}),
+        )
+        .unwrap();
+    assert!(session.libraries().footprint(SOURCE, "quad-package", 1).is_some(), "synthetic package did not load");
+    place_quad_symbol(&mut session, 0);
+    let quad = session.project().unwrap().symbols()[0].component;
+    for (i, unit) in ["b", "c", "d", "power"].into_iter().enumerate() {
+        session
+            .apply(
+                PLACE_UNIT,
+                &json!({"component":format!("component-{quad}"),"unit":unit,"x_nm":(i + 1) as i64 * 10 * GRID_NM,"y_nm":0,
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let mapping: serde_json::Map<String, Value> = (1..=14).map(|n| (n.to_string(), json!(n.to_string()))).collect();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":format!("component-{quad}"),"library":SOURCE,"definition":"quad-package","definition_revision":1,
+            "mapping":mapping,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":format!("component-{quad}"),"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+        .unwrap();
+    for n in 1..=14 {
+        assert_eq!(pad_point(&session, quad, &n.to_string()), pad_center(n), "pad {n}");
+    }
+    for (index, &link_to) in links.iter().enumerate() {
+        link(&mut session, quad, index as i64, link_to);
+    }
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let id = project.board.footprints().iter().find(|footprint| footprint.component == quad).unwrap().id;
+    Fixture { session, quad, footprint: format!("footprint-{id}") }
+}
+
+/// Output 1 of unit A is wired to a pad 2 mm right of unit B, and output 4 of unit B to a pad
+/// 2 mm left of unit A, so both 12 mm connections cross the part.
+fn crosswise() -> Fixture {
+    fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0))])
+}
+
+/// Crosswise gates swap: exchanging units A and B moves each output next to its far pad, and
+/// the two nets drop from 24 mm to 4 mm. The search then stops, since no further exchange
+/// shortens anything.
+#[test]
+fn crosswise_gates_swap_and_total_length_drops_by_twenty_millimetres() {
+    let mut fixture = crosswise();
+    let report = fixture.propose(json!({}));
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["limit"], DEFAULT_LIMIT);
+    assert_eq!(report["include_routed"], false);
+    assert_eq!(report["footprint_filter"], Value::Null);
+    assert_eq!((report["parts"].as_u64(), report["complete"].as_bool()), (Some(1), Some(true)));
+    assert_eq!(report["incomplete_reason"], Value::Null);
+    assert_eq!(report["skipped"], json!({"rows":[],"omitted":0}));
+    assert_eq!(report["proposals"]["omitted"], 0);
+    let rows = report["proposals"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    let swap = &rows[0];
+    assert_eq!(swap["footprint"], json!(fixture.footprint));
+    assert!(swap["reference"].is_string());
+    assert_eq!((swap["kind"].as_str(), swap["from"].as_str(), swap["to"].as_str()), (Some("gate"), Some("a"), Some("b")));
+    // The shared supply terminal 13 stays where it is.
+    assert_eq!(swap["terminal_map"], json!([["1", "4"], ["2", "5"], ["3", "6"]]));
+    assert_eq!(swap["nets"].as_array().unwrap().len(), 2);
+    assert_eq!(swap["routed"], false);
+    assert_eq!(
+        (swap["length_before_nm"].as_i64(), swap["length_after_nm"].as_i64(), swap["drop_nm"].as_i64()),
+        (Some(24 * MM), Some(4 * MM), Some(20 * MM))
+    );
+    assert_eq!(report["totals"], json!({"nets":2,"length_before_nm":24 * MM,"length_after_nm":4 * MM,"drop_nm":20 * MM}));
+
+    // The view method gives the same figures as the command.
+    let direct = fixture.view().propose_swaps(None, false, DEFAULT_LIMIT).unwrap();
+    assert_eq!(direct.totals, SwapTotals { nets: 2, length_before_nm: 24 * MM, length_after_nm: 4 * MM, drop_nm: 20 * MM });
+    assert_eq!(serde_json::to_value(&direct.proposals).unwrap(), report["proposals"]);
+
+    // Before any swap the measured nets add up to the placement report's airwire length.
+    let placement = fixture.session.execute(super::super::placement_report::PLACEMENT_REPORT, &json!({})).unwrap();
+    assert_eq!(placement["placement_report"]["length_nm"], report["totals"]["length_before_nm"]);
+}
+
+/// Copper on output 1 keeps unit A in place unless routed pins are included; then the same
+/// swap is proposed and marked routed. Copper never counts toward the measured length.
+#[test]
+fn routed_pins_stay_unless_included() {
+    let mut fixture = crosswise();
+    let front = fixture.front();
+    let pad = pad_center(1);
+    fixture
+        .session
+        .apply(
+            super::super::track::ADD_TRACKS,
+            &json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":pad.x_nm,"y_nm":pad.y_nm},{"x_nm":pad.x_nm,"y_nm":pad.y_nm - 3 * MM}],
+            "expected_revision":fixture.session.revision()}),
+        )
+        .unwrap();
+    let kept = fixture.propose(json!({}));
+    assert_eq!(kept["proposals"], json!({"rows":[],"omitted":0}));
+    assert_eq!(kept["totals"], json!({"nets":0,"length_before_nm":0,"length_after_nm":0,"drop_nm":0}));
+    let skipped = kept["skipped"]["rows"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{skipped:#?}");
+    assert_eq!(skipped[0]["footprint"], json!(fixture.footprint));
+    assert_eq!((skipped[0]["unit"].as_str(), skipped[0]["terminal"].as_str(), skipped[0]["reason"].as_str()), (Some("a"), None, Some("routed")));
+
+    let included = fixture.propose(json!({"include_routed":true}));
+    assert_eq!(included["include_routed"], true);
+    assert_eq!(included["skipped"]["rows"], json!([]));
+    let rows = included["proposals"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!((rows[0]["kind"].as_str(), rows[0]["from"].as_str(), rows[0]["to"].as_str()), (Some("gate"), Some("a"), Some("b")));
+    assert_eq!(rows[0]["routed"], true);
+    assert_eq!(rows[0]["drop_nm"], 20 * MM);
+    assert_eq!(included["totals"]["drop_nm"], 20 * MM);
+}
+
+/// Inputs 2 and 3 of unit A wired to pads up-left and down-left of the opposite input trade
+/// places: each 4.24 mm diagonal becomes a 3.61 mm one.
+#[test]
+fn crossed_inputs_swap_as_pins() {
+    let mut fixture = fixture(&[("a", "2", at(-3 * MM, 4 * MM)), ("a", "3", at(-3 * MM, -MM))]);
+    let diagonal = |dx: i64, dy: i64| airwire_length_nm(at(0, 0), at(dx, dy));
+    let (before, after) = (2 * diagonal(3 * MM, 3 * MM), 2 * diagonal(3 * MM, 2 * MM));
+    assert_eq!((before, after), (8_485_282, 7_211_102));
+    let report = fixture.propose(json!({}));
+    let rows = report["proposals"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    let swap = &rows[0];
+    assert_eq!((swap["kind"].as_str(), swap["from"].as_str(), swap["to"].as_str()), (Some("pin"), Some("2"), Some("3")));
+    assert_eq!(swap["terminal_map"], json!([["2", "3"]]));
+    assert_eq!(
+        (swap["length_before_nm"].as_i64(), swap["length_after_nm"].as_i64(), swap["drop_nm"].as_i64()),
+        (Some(before), Some(after), Some(1_274_180))
+    );
+    assert_eq!(report["totals"], json!({"nets":2,"length_before_nm":before,"length_after_nm":after,"drop_nm":1_274_180}));
+}
+
+/// An exchange that saves nothing is not proposed: an input equally far from both input pads
+/// stays, and the totals are zero.
+#[test]
+fn equal_lengths_propose_nothing() {
+    let mut fixture = fixture(&[("a", "2", at(-3 * MM, 1_500_000))]);
+    let report = fixture.propose(json!({}));
+    assert_eq!(report["proposals"], json!({"rows":[],"omitted":0}));
+    assert_eq!(report["totals"], json!({"nets":0,"length_before_nm":0,"length_after_nm":0,"drop_nm":0}));
+    assert_eq!((report["parts"].as_u64(), report["complete"].as_bool()), (Some(1), Some(true)));
+}
+
+/// The spanning length is the exact minimum spanning tree with each edge rounded.
+#[test]
+fn spanning_length_is_the_minimum_tree() {
+    assert_eq!(spanning_length_nm(&[]), 0);
+    assert_eq!(spanning_length_nm(&[at(5, 5)]), 0);
+    assert_eq!(spanning_length_nm(&[at(0, 0), at(3, 4)]), 5);
+    // Each diagonal edge of the unit square rounds down on its own, never as a sum.
+    assert_eq!(spanning_length_nm(&[at(0, 0), at(1, 1), at(2, 2)]), 2);
+    let cross = [at(0, 0), at(10 * MM, 0), at(-10 * MM, 0), at(0, 10 * MM), at(0, -10 * MM)];
+    assert_eq!(spanning_length_nm(&cross), 40 * MM);
+    let mut reversed = cross;
+    reversed.reverse();
+    assert_eq!(spanning_length_nm(&reversed), 40 * MM);
+    // A far corner joins through its nearest point, not the first one.
+    assert_eq!(spanning_length_nm(&[at(0, 0), at(10 * MM, 0), at(10 * MM, MM)]), 11 * MM);
+}
+
+/// The footprint filter limits the search; unknown IDs, malformed parameters and boards
+/// without accepted connectivity are refused without editing.
+#[test]
+fn filter_limit_and_refusals() {
+    let mut fixture = crosswise();
+    let scoped = fixture.propose(json!({"footprints":[fixture.footprint]}));
+    assert_eq!(scoped["footprint_filter"], json!([fixture.footprint]));
+    assert_eq!(scoped["totals"]["drop_nm"], 20 * MM);
+    let resistor = fixture.other_footprint();
+    let other = fixture.propose(json!({"footprints":[resistor]}));
+    assert_eq!((other["parts"].as_u64(), other["proposals"]["rows"].as_array().map(Vec::len)), (Some(0), Some(0)));
+    assert_eq!(other["totals"]["nets"], 0);
+    let one = fixture.propose(json!({"limit":1}));
+    assert_eq!((one["limit"].as_u64(), one["proposals"]["omitted"].as_u64()), (Some(1), Some(0)));
+
+    let revision = fixture.session.revision();
+    let refused = |session: &mut Session, params: Value| session.execute(PROPOSE_SWAPS, &params).unwrap_err();
+    let error = refused(&mut fixture.session, json!({"footprints":["footprint-999"]}));
+    assert_eq!(error.code(), ErrorCode::NotFound);
+    for params in [json!({"limit":0}), json!({"limit":1001}), json!({"include_routed":"yes"}), json!({"footprints":[]})] {
+        assert_eq!(refused(&mut fixture.session, params.clone()).code(), ErrorCode::InvalidParams, "{params}");
+    }
+    assert_eq!(fixture.session.revision(), revision);
+
+    let mut fresh = Session::default();
+    fresh.apply("project.new", &json!({"create_board":true})).unwrap();
+    let error = refused(&mut fresh, json!({}));
+    assert_eq!((error.code(), error.to_string().contains("accepted connectivity")), (ErrorCode::Unavailable, true));
+}
+
+/// A second quad amplifier with no placement is listed as skipped, except when a footprint
+/// filter names the placements to search.
+#[test]
+fn unplaced_parts_are_skipped() {
+    let mut fixture = crosswise();
+    place_quad_symbol(&mut fixture.session, 80 * GRID_NM);
+    let report = fixture.propose(json!({}));
+    let skipped = report["skipped"]["rows"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{skipped:#?}");
+    assert_eq!(skipped[0]["reason"], "unplaced");
+    assert_eq!(skipped[0]["footprint"], Value::Null);
+    assert!(skipped[0]["reference"].is_string());
+    assert_eq!(report["totals"]["drop_nm"], 20 * MM);
+    let scoped = fixture.propose(json!({"footprints":[fixture.footprint]}));
+    assert_eq!(scoped["skipped"]["rows"], json!([]));
+    let limited = fixture.propose(json!({"limit":1}));
+    assert_eq!(limited["skipped"]["omitted"], 0);
+}
+
+/// A search that runs out of work keeps what it found and says it stopped.
+#[test]
+fn exhausted_search_is_marked_incomplete() {
+    let fixture = crosswise();
+    let stopped = fixture.view().propose_swaps_within(None, false, DEFAULT_LIMIT, 1).unwrap();
+    assert!(!stopped.complete);
+    assert!(stopped.incomplete_reason.as_deref().is_some_and(|reason| reason.contains("stopped")));
+    assert!(stopped.proposals.rows.is_empty());
+    assert_eq!(stopped.totals, SwapTotals::default());
+    let finished = fixture.view().propose_swaps_within(None, false, DEFAULT_LIMIT, MAX_SEARCH_WORK).unwrap();
+    assert!(finished.complete && finished.incomplete_reason.is_none());
+    assert_eq!(finished.proposals.rows.len(), 1);
+    assert_eq!(fixture.quad, fixture.session.project().unwrap().symbols()[0].component);
+}

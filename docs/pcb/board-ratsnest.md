@@ -215,3 +215,62 @@ placements by running it before and after a move.
 ```json
 {"command": "pcb.placement_report", "params": {"limit": 5}}
 ```
+
+## Swap proposals
+
+`pcb.propose_swaps` proposes the gate and pin swaps that would shorten a board's
+connections, without making them. It only considers exchanges the pinned symbol of a
+placed part declares in its swap groups: whole units of a gate group (an amplifier of a
+quad op-amp for another) and terminals of a pin group (two equivalent inputs). It is
+read-only: the revision, Undo and saved bytes stay as they are, and a `--read-only`
+session can run it, headless or live. Applying a proposal is a separate edit.
+
+Connection length is measured per accepted net as the exact Euclidean minimum spanning
+tree over the net's placed pads, each edge rounded to the nearest nanometre before
+summing: the airwires the ratsnest would draw if the board had no copper. Copper never
+counts as joining pads, so a routed net is measured the same way as an unrouted one, and
+clearance or routability is not considered. A terminal with an unplaced or unmapped pad
+adds no point, as in the ratsnest.
+
+For each placed part with swap groups, the search tries every exchange the groups allow,
+gate groups first and members in declared order, measures the nets the exchange would
+move, and keeps the exchange that saves the most length (the first one on a tie). It
+repeats on the result until no exchange saves at least one nanometre, so proposals are
+listed in the order they apply, and each one's lengths are measured after the earlier
+ones. A gate exchange trades the nets on matching terminal roles; a role every unit of the
+group shares, such as a supply pin, stays where it is.
+
+A member is left out and listed in `skipped` when one of its pads has routed copper (a
+track, arc or via joins the pad, or copper joins it to another part's pad), unless
+`include_routed` is `true`; when one of its terminals maps to no pad of the footprint; or,
+for a whole part, when it has swap groups but no placement on the board. A proposal that
+moves a routed pin is marked `routed`: its copper then needs rerouting.
+
+The reply's `swap_proposals` holds:
+
+- `proposals`: each with the `footprint` ID, `reference`, `kind` (`gate` or `pin`),
+  `from` and `to` (unit IDs for a gate swap, terminal IDs for a pin swap),
+  `terminal_map` (pairs of terminals whose nets trade places), `nets` (names of the
+  moved nets whose length changes), `routed`, and `length_before_nm`,
+  `length_after_nm` and `drop_nm` over those nets.
+- `totals`: `nets`, `length_before_nm`, `length_after_nm` and `drop_nm` over every net
+  any proposal changes, before the first proposal and after the last, including
+  proposals past `limit`.
+- `skipped`: each with `footprint` (or `null` for an unplaced part), `reference`, `unit`
+  or `terminal`, and `reason` (`routed`, `missing_pad` or `unplaced`).
+- `parts`: the placed parts with swap groups in scope of the search (all of them, even
+  when the search stops early).
+- `complete` and `incomplete_reason`: whether the search ran to the end. Each measured
+  net costs the square of its pad count, and the search stops after 50,000,000; the
+  listed proposals still apply in order, but more swaps might save more. Narrow the
+  search with `footprints`.
+- `version` (1), `board`, `limit`, `include_routed` and `footprint_filter`.
+
+`proposals` and `skipped` each have `rows` and `omitted`; `limit` (1 to 1000, default
+20) sets the rows per list. `footprints` limits the search to those placements and
+leaves unplaced parts out of `skipped`; an unknown ID is `not_found`. A board without
+accepted connectivity, or with teardrops, is refused as `unavailable`.
+
+```json
+{"command": "pcb.propose_swaps", "params": {"include_routed": false, "limit": 5}}
+```

@@ -93,6 +93,7 @@ pub mod spacing_tables;
 pub mod specctra;
 pub mod statistics;
 pub mod stitch;
+pub mod swap_proposal;
 pub mod teardrop;
 pub mod test_points;
 pub mod track;

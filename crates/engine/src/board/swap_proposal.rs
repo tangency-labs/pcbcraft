@@ -1,0 +1,597 @@
+//! Read-only pin and gate swap proposals that shorten connections.
+//!
+//! For each placed part whose pinned symbol declares swap groups, the search tries every exchange
+//! those groups allow, measures the accepted nets the exchange would move, and keeps the exchange
+//! that saves the most connection length. It repeats on the result until no exchange saves any,
+//! so the proposals apply in the order listed. Nothing is edited: applying a swap is a separate,
+//! reviewed change.
+//!
+//! Connection length is the exact Euclidean minimum spanning tree over each accepted net's
+//! placed pads, each edge rounded to the nearest nanometre, as the ratsnest draws it on a board
+//! without copper. Copper never counts as joining pads, so routed and unrouted nets are measured
+//! alike. Clearance and routability are not considered.
+
+use super::{
+    Board, Footprint,
+    placement_report::{Ranked, airwire_length_nm},
+    ratsnest::{DistSq, dist_sq},
+    update::NetState,
+    view::BoardView,
+};
+use crate::schematic::{Point, SwapGroups};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The read-only command that proposes length-saving pin and gate swaps.
+pub const PROPOSE_SWAPS: &str = "pcb.propose_swaps";
+
+/// Format version of the `swap_proposals` object.
+pub const REPORT_VERSION: u32 = 1;
+
+/// Default number of proposals and skipped rows listed.
+pub const DEFAULT_LIMIT: usize = super::placement_report::DEFAULT_LIMIT;
+
+/// Most work one search does: each measured net costs the square of its placed pad count.
+/// Past it the search stops and keeps the proposals found so far.
+pub const MAX_SEARCH_WORK: u64 = 50_000_000;
+
+/// Whether a proposal exchanges whole gates or two pins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwapKind {
+    Gate,
+    Pin,
+}
+
+/// Why a declared swap group member was left out of the search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// The part has swap groups but no placement on this board.
+    Unplaced,
+    /// A terminal of the member maps to no pad, or to a pad the footprint does not define.
+    MissingPad,
+    /// Copper joins a pad of the member to something else, and `include_routed` was not set.
+    Routed,
+}
+
+/// One proposed exchange. Each `terminal_map` pair names two physical terminals whose nets trade
+/// places; lengths cover `nets` only, after every earlier proposal has been applied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SwapProposal {
+    pub footprint: String,
+    pub reference: Option<String>,
+    pub kind: SwapKind,
+    /// Unit ID for a gate swap, terminal ID for a pin swap.
+    pub from: String,
+    pub to: String,
+    pub terminal_map: Vec<[String; 2]>,
+    /// Names of the moved nets whose length changes, sorted.
+    pub nets: Vec<String>,
+    /// Whether the exchange moves a terminal whose pad has routed copper.
+    pub routed: bool,
+    pub length_before_nm: i64,
+    pub length_after_nm: i64,
+    pub drop_nm: i64,
+}
+
+/// A part, unit or terminal the search could not move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SkippedMember {
+    pub footprint: Option<String>,
+    pub reference: Option<String>,
+    pub unit: Option<String>,
+    pub terminal: Option<String>,
+    pub reason: SkipReason,
+}
+
+/// Connection length of every net any proposal changes, before the first and after the last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SwapTotals {
+    pub nets: usize,
+    pub length_before_nm: i64,
+    pub length_after_nm: i64,
+    pub drop_nm: i64,
+}
+
+/// Proposed swaps in the order they apply, with the members left out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SwapProposals {
+    /// Placed parts with swap groups in scope of the search. When `complete` is `false`, the
+    /// search may have stopped before reaching some of them.
+    pub parts: usize,
+    pub proposals: Ranked<SwapProposal>,
+    /// Totals cover every proposal, including those past `limit`.
+    pub totals: SwapTotals,
+    pub skipped: Ranked<SkippedMember>,
+    /// `false` when the search reached [`MAX_SEARCH_WORK`]; the listed proposals still apply
+    /// in order, but more swaps might save more length.
+    pub complete: bool,
+    pub incomplete_reason: Option<String>,
+}
+
+/// Keep the first `limit` rows and count the rest.
+fn cut<T>(mut rows: Vec<T>, limit: usize) -> Ranked<T> {
+    let omitted = rows.len().saturating_sub(limit);
+    rows.truncate(limit);
+    Ranked { rows, omitted }
+}
+
+/// Exact Euclidean minimum spanning tree length over `points`, each edge rounded to the nearest
+/// nanometre as [`airwire_length_nm`] rounds an airwire. Every minimum spanning tree has the
+/// same edge lengths, so the total does not depend on how equal edges are chosen.
+pub(super) fn spanning_length_nm(points: &[Point]) -> i64 {
+    let Some((&first, rest)) = points.split_first() else { return 0 };
+    // Points outside the tree so far, each with its squared distance to the nearest tree point.
+    let mut outside: Vec<(Point, DistSq, Point)> = rest.iter().map(|&point| (point, dist_sq(first, point), first)).collect();
+    let mut total = 0_i64;
+    while let Some(index) = outside.iter().enumerate().min_by_key(|(_, (_, distance, _))| *distance).map(|(index, _)| index) {
+        let (joined, _, nearest) = outside.swap_remove(index);
+        total += airwire_length_nm(nearest, joined);
+        for (point, distance, near) in &mut outside {
+            let candidate = dist_sq(joined, *point);
+            if candidate < *distance {
+                *distance = candidate;
+                *near = joined;
+            }
+        }
+    }
+    total
+}
+
+/// Pads joined by copper to anything else: a track, arc or via, or a pad of another footprint
+/// (directly or through a filled zone). A pad alone on its island is not routed.
+fn routed_pads(view: BoardView<'_>) -> Result<BTreeSet<(String, String)>, String> {
+    if view.tracks().is_empty() && view.vias().is_empty() && view.arc_tracks().is_empty() && view.zones().is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let copper = view.copper()?;
+    let wired: BTreeSet<usize> = copper.tracks.values().chain(copper.vias.values()).chain(copper.arcs.values()).copied().collect();
+    let mut owners = BTreeMap::<usize, BTreeSet<&str>>::new();
+    for ((footprint, _), &island) in &copper.pads {
+        owners.entry(island).or_default().insert(footprint.as_str());
+    }
+    Ok(copper
+        .pads
+        .iter()
+        .filter(|(_, island)| wired.contains(*island) || owners.get(*island).is_some_and(|footprints| footprints.len() > 1))
+        .map(|(key, _)| key.clone())
+        .collect())
+}
+
+/// What the pads of one terminal allow, worst last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Pads {
+    Free,
+    Routed,
+    Missing,
+}
+
+impl Pads {
+    /// Classify the pads a terminal maps to on one placement.
+    fn of(board: &Board, footprint: &Footprint, routed: &BTreeSet<(String, String)>, terminal: &str) -> Self {
+        let numbers = footprint.pads_for(terminal);
+        if numbers.is_empty() || numbers.iter().any(|&number| footprint.pad_position(number, board).is_none()) {
+            return Self::Missing;
+        }
+        let id = format!("footprint-{}", footprint.id);
+        if numbers.iter().any(|number| routed.contains(&(id.clone(), number.as_str().to_owned()))) { Self::Routed } else { Self::Free }
+    }
+
+    /// The reason a member in this state is left out, or `None` when the search may move it.
+    fn skip(self, include_routed: bool) -> Option<SkipReason> {
+        match self {
+            Self::Free => None,
+            Self::Routed if include_routed => None,
+            Self::Routed => Some(SkipReason::Routed),
+            Self::Missing => Some(SkipReason::MissingPad),
+        }
+    }
+}
+
+/// One exchange a part's swap groups allow between two movable members.
+struct Candidate {
+    kind: SwapKind,
+    from: String,
+    to: String,
+    /// Physical terminals whose nets trade places; shared gate terminals are left out.
+    pairs: Vec<(String, String)>,
+    routed: bool,
+}
+
+/// A member left out of one part's search: `(unit, terminal, reason)`.
+type LeftOut = (Option<String>, Option<String>, SkipReason);
+
+/// List the exchanges one placed part allows, gates first, each group's members in declared
+/// order, and the members that cannot move.
+fn part_candidates(
+    board: &Board,
+    footprint: &Footprint,
+    groups: &SwapGroups,
+    routed: &BTreeSet<(String, String)>,
+    include_routed: bool,
+) -> (Vec<Candidate>, Vec<LeftOut>) {
+    let pads = |terminal: &str| Pads::of(board, footprint, routed, terminal);
+    let mut candidates = Vec::new();
+    let mut skipped = Vec::new();
+    for group in &groups.gates {
+        let Some(first) = group.first() else { continue };
+        // A role every member shares, such as a supply pin, stays where it is.
+        let moving: Vec<usize> =
+            (0..first.terminals.len()).filter(|&role| !group.iter().all(|member| member.terminals.get(role) == first.terminals.get(role))).collect();
+        let states: Vec<Pads> = group
+            .iter()
+            .map(|member| {
+                moving.iter().filter_map(|&role| member.terminals.get(role)).map(|terminal| pads(terminal.as_str())).max().unwrap_or(Pads::Free)
+            })
+            .collect();
+        for (member, state) in group.iter().zip(&states) {
+            if let Some(reason) = state.skip(include_routed) {
+                skipped.push((Some(member.unit.clone()), None, reason));
+            }
+        }
+        for (i, (from, from_state)) in group.iter().zip(&states).enumerate() {
+            for (to, to_state) in group.iter().zip(&states).skip(i + 1) {
+                if from_state.skip(include_routed).is_some() || to_state.skip(include_routed).is_some() {
+                    continue;
+                }
+                let pairs = moving
+                    .iter()
+                    .filter_map(|&role| Some((from.terminals.get(role)?.clone(), to.terminals.get(role)?.clone())))
+                    .filter(|(a, b)| a != b)
+                    .collect();
+                let routed = *from_state == Pads::Routed || *to_state == Pads::Routed;
+                candidates.push(Candidate { kind: SwapKind::Gate, from: from.unit.clone(), to: to.unit.clone(), pairs, routed });
+            }
+        }
+    }
+    for group in &groups.pins {
+        let states: Vec<Pads> = group.iter().map(|terminal| pads(terminal.as_str())).collect();
+        for (terminal, state) in group.iter().zip(&states) {
+            if let Some(reason) = state.skip(include_routed) {
+                skipped.push((None, Some(terminal.clone()), reason));
+            }
+        }
+        for (i, (from, from_state)) in group.iter().zip(&states).enumerate() {
+            for (to, to_state) in group.iter().zip(&states).skip(i + 1) {
+                if from_state.skip(include_routed).is_some() || to_state.skip(include_routed).is_some() {
+                    continue;
+                }
+                let routed = *from_state == Pads::Routed || *to_state == Pads::Routed;
+                candidates.push(Candidate {
+                    kind: SwapKind::Pin,
+                    from: from.clone(),
+                    to: to.clone(),
+                    pairs: vec![(from.clone(), to.clone())],
+                    routed,
+                });
+            }
+        }
+    }
+    (candidates, skipped)
+}
+
+/// The search ran out of its work budget.
+struct Exhausted;
+
+/// One net's length before and after an exchange: `(net, before, after)`.
+type NetChange = (usize, i64, i64);
+
+/// Exchanges committed on one part, as candidate indices with the nets each changed.
+type Committed = Vec<(usize, Vec<NetChange>)>;
+
+/// Exchange state shared by every part searched. Terminals not in `at` or `on` sit on their
+/// own pads; a committed exchange moves logical terminals (as accepted nets name them) onto
+/// other physical terminals of the same part.
+struct Search<'a> {
+    view: BoardView<'a>,
+    nets: &'a [NetState],
+    /// Per searched component: the accepted net of each logical terminal.
+    net_of: BTreeMap<u64, BTreeMap<&'a str, usize>>,
+    /// Per component: logical terminal -> the physical terminal it now uses.
+    at: BTreeMap<u64, BTreeMap<String, String>>,
+    /// Per component: physical terminal -> the logical terminal now on it.
+    on: BTreeMap<u64, BTreeMap<String, String>>,
+    /// Length of each measured net in the committed state.
+    lengths: BTreeMap<usize, i64>,
+    /// Length of each changed net before the first proposal that changed it.
+    initial: BTreeMap<usize, i64>,
+    work: u64,
+    budget: u64,
+}
+
+impl Search<'_> {
+    /// The logical terminal on a physical terminal of `component`.
+    fn logical_on(&self, component: u64, physical: &str) -> String {
+        self.on.get(&component).and_then(|on| on.get(physical)).cloned().unwrap_or_else(|| physical.to_owned())
+    }
+
+    /// Put `logical` on `physical`, forgetting entries that return a terminal to its own pad.
+    fn put(&mut self, component: u64, logical: String, physical: &str) {
+        let at = self.at.entry(component).or_default();
+        let on = self.on.entry(component).or_default();
+        if logical == physical {
+            at.remove(&logical);
+            on.remove(physical);
+        } else {
+            on.insert(physical.to_owned(), logical.clone());
+            at.insert(logical, physical.to_owned());
+        }
+    }
+
+    /// Trade the nets on each pair of physical terminals. Pairs are disjoint, so exchanging the
+    /// same pairs again restores the previous state.
+    fn exchange(&mut self, component: u64, pairs: &[(String, String)]) {
+        for (p, q) in pairs {
+            let (on_p, on_q) = (self.logical_on(component, p), self.logical_on(component, q));
+            self.put(component, on_p, q);
+            self.put(component, on_q, p);
+        }
+    }
+
+    /// Accepted nets an exchange of `pairs` would move, in index order.
+    fn affected(&self, component: u64, pairs: &[(String, String)]) -> BTreeSet<usize> {
+        pairs
+            .iter()
+            .flat_map(|(p, q)| [p, q])
+            .filter_map(|physical| self.net_of.get(&component)?.get(self.logical_on(component, physical).as_str()).copied())
+            .collect()
+    }
+
+    /// Measure one net in the current state, charging its work.
+    fn measure(&mut self, net: usize) -> Result<i64, Exhausted> {
+        let board: &Board = &self.view.project().board;
+        let mut points = Vec::new();
+        for key in self.nets.get(net).map_or(&[][..], |state| state.terminals.as_slice()) {
+            let Some(footprint) = board.by_component.get(&key.component).and_then(|&index| board.footprints.get(index)) else { continue };
+            let physical = self.at.get(&key.component).and_then(|at| at.get(key.terminal.as_str())).map_or(key.terminal.as_str(), String::as_str);
+            // Like the ratsnest, a terminal with an unresolved pad contributes no endpoint.
+            let resolved: Option<Vec<Point>> = footprint.pads_for(physical).into_iter().map(|number| footprint.pad_position(number, board)).collect();
+            points.extend(resolved.into_iter().flatten());
+        }
+        let count = points.len() as u64;
+        self.work = self.work.saturating_add(count.saturating_mul(count).max(1));
+        if self.work > self.budget {
+            return Err(Exhausted);
+        }
+        Ok(spanning_length_nm(&points))
+    }
+
+    /// The committed length of one net, measured once.
+    fn current(&mut self, net: usize) -> Result<i64, Exhausted> {
+        if let Some(&length) = self.lengths.get(&net) {
+            return Ok(length);
+        }
+        let length = self.measure(net)?;
+        self.lengths.insert(net, length);
+        Ok(length)
+    }
+
+    /// Length of each net the exchange moves, before and after it, leaving the state unchanged.
+    /// A moved net whose length stays the same, such as one with a single pad, is left out.
+    fn evaluate(&mut self, component: u64, pairs: &[(String, String)]) -> Result<Vec<NetChange>, Exhausted> {
+        let nets = self.affected(component, pairs);
+        let mut before = Vec::with_capacity(nets.len());
+        for &net in &nets {
+            before.push(self.current(net)?);
+        }
+        self.exchange(component, pairs);
+        let after: Result<Vec<i64>, Exhausted> = nets.iter().map(|&net| self.measure(net)).collect();
+        self.exchange(component, pairs);
+        Ok(nets
+            .into_iter()
+            .zip(before)
+            .zip(after?)
+            .map(|((net, before), after)| (net, before, after))
+            .filter(|&(_, before, after)| before != after)
+            .collect())
+    }
+
+    /// Apply an evaluated exchange to the committed state.
+    fn commit(&mut self, component: u64, pairs: &[(String, String)], changes: &[NetChange]) {
+        self.exchange(component, pairs);
+        for &(net, before, after) in changes {
+            self.initial.entry(net).or_insert(before);
+            self.lengths.insert(net, after);
+        }
+    }
+
+    /// Greedily commit the exchange that saves the most length on one part until none saves
+    /// any. Ties keep the first candidate in listing order. Every commit shortens the total
+    /// length by at least one nanometre, so the loop ends. When the budget runs out, the
+    /// exchanges committed so far come back with the error.
+    fn search_part(&mut self, component: u64, candidates: &[Candidate]) -> Result<Committed, (Committed, Exhausted)> {
+        let mut committed = Vec::new();
+        loop {
+            let mut best: Option<(i64, usize, Vec<NetChange>)> = None;
+            for (index, candidate) in candidates.iter().enumerate() {
+                let changes = match self.evaluate(component, &candidate.pairs) {
+                    Ok(changes) => changes,
+                    Err(exhausted) => return Err((committed, exhausted)),
+                };
+                let saved: i64 = changes.iter().map(|&(_, before, after)| before - after).sum();
+                if saved > 0 && best.as_ref().is_none_or(|(most, ..)| saved > *most) {
+                    best = Some((saved, index, changes));
+                }
+            }
+            let Some((_, index, changes)) = best else { return Ok(committed) };
+            let Some(candidate) = candidates.get(index) else { return Ok(committed) };
+            self.commit(component, &candidate.pairs, &changes);
+            committed.push((index, changes));
+        }
+    }
+}
+
+impl BoardView<'_> {
+    /// Propose pin and gate swaps within each placed part's declared swap groups that shorten
+    /// the accepted connections, without editing. `footprints` limits the search to those
+    /// placements; `None` searches every placed part with swap groups and lists parts with swap
+    /// groups but no placement as skipped. A member whose pads have routed copper stays unless
+    /// `include_routed` is set. `limit` caps the listed proposals and skipped rows; totals
+    /// always cover every proposal. A board without accepted connectivity, or with teardrops,
+    /// is `unavailable`.
+    pub fn propose_swaps(self, footprints: Option<&BTreeSet<u64>>, include_routed: bool, limit: usize) -> Result<SwapProposals, crate::CommandError> {
+        self.propose_swaps_within(footprints, include_routed, limit, MAX_SEARCH_WORK)
+    }
+
+    /// [`Self::propose_swaps`] with an explicit work budget.
+    fn propose_swaps_within(
+        self,
+        footprints: Option<&BTreeSet<u64>>,
+        include_routed: bool,
+        limit: usize,
+        budget: u64,
+    ) -> Result<SwapProposals, crate::CommandError> {
+        self.require_no_teardrops().map_err(crate::CommandError::Unavailable)?;
+        let project = self.project();
+        let board: &Board = &project.board;
+        let baseline = board
+            .baseline
+            .as_ref()
+            .filter(|_| self.has_accepted_connectivity())
+            .ok_or_else(|| crate::CommandError::Unavailable("board has no accepted connectivity".into()))?;
+        let routed = routed_pads(self).map_err(crate::CommandError::Unavailable)?;
+        let reference = |footprint: &Footprint| footprint.reference_on(project).map(str::to_owned);
+
+        let mut skipped = Vec::new();
+        if footprints.is_none() {
+            for (&component, part) in project.components.iter() {
+                if !part.definition.swap_groups().is_empty() && !board.by_component.contains_key(&component) {
+                    skipped.push(SkippedMember {
+                        footprint: None,
+                        reference: Some(part.reference().to_owned()),
+                        unit: None,
+                        terminal: None,
+                        reason: SkipReason::Unplaced,
+                    });
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        for footprint in board.footprints() {
+            if footprint.component == 0 || footprints.is_some_and(|set| !set.contains(&footprint.id)) {
+                continue;
+            }
+            let Some(part) = project.components.get(&footprint.component) else { continue };
+            let groups = part.definition.swap_groups();
+            if groups.is_empty() {
+                continue;
+            }
+            let (candidates, left_out) = part_candidates(board, footprint, groups, &routed, include_routed);
+            for (unit, terminal, reason) in left_out {
+                skipped.push(SkippedMember {
+                    footprint: Some(format!("footprint-{}", footprint.id)),
+                    reference: reference(footprint),
+                    unit,
+                    terminal,
+                    reason,
+                });
+            }
+            parts.push((footprint, candidates));
+        }
+
+        let searched: BTreeSet<u64> = parts.iter().map(|(footprint, _)| footprint.component).collect();
+        let mut net_of = BTreeMap::<u64, BTreeMap<&str, usize>>::new();
+        for (net, state) in baseline.nets.iter().enumerate() {
+            for key in state.terminals.iter().filter(|key| searched.contains(&key.component)) {
+                net_of.entry(key.component).or_default().insert(key.terminal.as_str(), net);
+            }
+        }
+        let mut search = Search {
+            view: self,
+            nets: &baseline.nets,
+            net_of,
+            at: BTreeMap::new(),
+            on: BTreeMap::new(),
+            lengths: BTreeMap::new(),
+            initial: BTreeMap::new(),
+            work: 0,
+            budget,
+        };
+        let net_name = |net: usize| baseline.net_name(net).unwrap_or_else(|| "Unresolved net".into());
+        let mut proposals = Vec::new();
+        let mut complete = true;
+        for &(footprint, ref candidates) in &parts {
+            let (committed, stopped) = match search.search_part(footprint.component, candidates) {
+                Ok(committed) => (committed, false),
+                Err((committed, Exhausted)) => (committed, true),
+            };
+            for (index, changes) in committed {
+                let Some(candidate) = candidates.get(index) else { continue };
+                let names: BTreeSet<String> = changes.iter().map(|&(net, ..)| net_name(net)).collect();
+                let length_before_nm: i64 = changes.iter().map(|&(_, before, _)| before).sum();
+                let length_after_nm: i64 = changes.iter().map(|&(_, _, after)| after).sum();
+                proposals.push(SwapProposal {
+                    footprint: format!("footprint-{}", footprint.id),
+                    reference: reference(footprint),
+                    kind: candidate.kind,
+                    from: candidate.from.clone(),
+                    to: candidate.to.clone(),
+                    terminal_map: candidate.pairs.iter().map(|(p, q)| [p.clone(), q.clone()]).collect(),
+                    nets: names.into_iter().collect(),
+                    routed: candidate.routed,
+                    length_before_nm,
+                    length_after_nm,
+                    drop_nm: length_before_nm - length_after_nm,
+                });
+            }
+            if stopped {
+                complete = false;
+                break;
+            }
+        }
+        let length_before_nm: i64 = search.initial.values().sum();
+        let length_after_nm: i64 = search.initial.keys().filter_map(|net| search.lengths.get(net)).sum();
+        let totals = SwapTotals { nets: search.initial.len(), length_before_nm, length_after_nm, drop_nm: length_before_nm - length_after_nm };
+        Ok(SwapProposals {
+            parts: parts.len(),
+            proposals: cut(proposals, limit),
+            totals,
+            skipped: cut(skipped, limit),
+            complete,
+            incomplete_reason: (!complete).then(|| {
+                format!(
+                    "The search stopped after {budget} units of work; the listed proposals still apply in order, but more swaps may save more length. Narrow the search with `footprints`."
+                )
+            }),
+        })
+    }
+}
+
+impl crate::Session {
+    /// Answer `pcb.propose_swaps` without changing revision, history or saved bytes. An omitted
+    /// `limit` lists [`DEFAULT_LIMIT`] rows. A `footprints` entry that names no placement on the
+    /// board is `not_found`; a board without accepted connectivity is `unavailable`.
+    pub(crate) fn propose_swaps_query(&self, params: &Value) -> Result<Value, crate::CommandError> {
+        let project = self.open_project()?;
+        let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(board).ok_or_else(|| crate::CommandError::Unavailable("Board unavailable.".into()))?;
+        let limit = params.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, |limit| limit as usize);
+        let include_routed = params.get("include_routed").and_then(Value::as_bool).unwrap_or(false);
+        let footprints = match params.get("footprints").and_then(Value::as_array) {
+            None => None,
+            Some(ids) => Some(
+                ids.iter()
+                    .map(|id| {
+                        let id = id.as_str().unwrap_or_default();
+                        view.placement(id)
+                            .map(|placement| placement.id)
+                            .ok_or_else(|| crate::CommandError::NotFound(format!("unknown footprint `{id}`")))
+                    })
+                    .collect::<Result<BTreeSet<u64>, _>>()?,
+            ),
+        };
+        let report = view.propose_swaps(footprints.as_ref(), include_routed, limit)?;
+        let mut value = serde_json::to_value(&report).map_err(|error| crate::CommandError::Unavailable(error.to_string()))?;
+        value["version"] = json!(REPORT_VERSION);
+        value["board"] = json!(board.board);
+        value["limit"] = json!(limit);
+        value["include_routed"] = json!(include_routed);
+        value["footprint_filter"] = params.get("footprints").cloned().unwrap_or(Value::Null);
+        Ok(json!({"revision": self.revision(), "swap_proposals": value}))
+    }
+}
+
+#[cfg(test)]
+mod tests;

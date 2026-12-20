@@ -776,6 +776,16 @@ optional `footprints` list limits it to airwires touching those parts, and
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
 
+## Swap proposals
+
+`pcb.propose_swaps` proposes the gate and pin swaps, within each placed part's declared
+swap groups, that most shorten its accepted connections, measured as the minimum spanning
+tree over each net's placed pads with copper ignored. Proposals are listed in the order
+they apply, each with its terminal pairs, the nets it changes and the length saved, plus
+totals and the parts, units or pins left out. Pins with routed copper stay unless
+`include_routed` is `true`. It is read-only and runs headless and live; applying a swap is
+a separate edit. See [Swap proposals](pcb/board-ratsnest.md#swap-proposals).
+
 ## Desktop diagnostic logs
 
 Open **Report a bug → Local diagnostics** and set **Log file** to **INFO**

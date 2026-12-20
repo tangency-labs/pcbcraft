@@ -6415,6 +6415,32 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::swap_proposal::PROPOSE_SWAPS,
+        title: "Propose Swaps",
+        summary: "Propose the gate and pin swaps, within each placed part's declared swap groups, that most shorten its accepted connections, without editing. Lists each swap in the order it applies with its terminal pairs, the nets it moves and the length saved, plus totals and the parts, units or pins left out. Routed pins stay unless included.",
+        params: &[
+            BOARD,
+            Param {
+                name: "footprints",
+                required: false,
+                summary: "Only these placed footprints; omit for every placed part with swap groups",
+                kind: ParamKind::FootprintIds,
+            },
+            Param {
+                name: "include_routed",
+                required: false,
+                summary: "Also move pins whose pads have routed copper; default false",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "limit",
+                required: false,
+                summary: "Proposals and skipped rows to list, 1 to 1000; default 20",
+                kind: ParamKind::PlacementReportLimit,
+            },
+        ],
+    },
+    Command {
         id: board::route_length::MEASURE_ROUTES,
         title: "Measure Routes",
         summary: "Measure a net's routed length without editing. Includes total and per-layer length, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected.",
@@ -8915,6 +8941,7 @@ impl Session {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
+            | board::swap_proposal::PROPOSE_SWAPS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
@@ -9515,6 +9542,10 @@ impl Session {
         if id == board::statistics::STATISTICS {
             self.validate_project_command(id, params)?;
             return self.statistics_query(params);
+        }
+        if id == board::swap_proposal::PROPOSE_SWAPS {
+            self.validate_project_command(id, params)?;
+            return self.propose_swaps_query(params);
         }
         // Returns its own report; running it through apply too would read every model twice.
         if id == board::model_states::INSPECT_MODEL_STATES {
@@ -10383,6 +10414,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
                 | board::statistics::STATISTICS
+                | board::swap_proposal::PROPOSE_SWAPS
                 | board::model_states::INSPECT_MODEL_STATES
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
@@ -11029,6 +11061,9 @@ impl Session {
             }
             board::statistics::STATISTICS => {
                 self.statistics_query(params)?;
+            }
+            board::swap_proposal::PROPOSE_SWAPS => {
+                self.propose_swaps_query(params)?;
             }
             board::model_states::INSPECT_MODEL_STATES => {
                 self.inspect_model_states(params)?;

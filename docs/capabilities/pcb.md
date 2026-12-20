@@ -215,6 +215,10 @@
   nets, from the accepted ratsnest, read-only, so
   agents can compare placements before routing; see
   [Placement report](../pcb/board-ratsnest.md#placement-report).
+- `pcb.propose_swaps` proposes, read-only, the gate and pin swaps within each placed part's
+  declared swap groups that most shorten its accepted connections, in the order they apply,
+  with the length each saves and the totals; pins with routed copper stay unless included; see
+  [Swap proposals](../pcb/board-ratsnest.md#swap-proposals).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
   against a requested current and allowed temperature rise with the published IPC-2221
   relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays

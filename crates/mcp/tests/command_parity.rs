@@ -1322,6 +1322,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         &["pcb.copy_zone", "pcb.delete_zones", "pcb.merge_zones", "pcb.set_zone", "pcb.split_zone", "pcb.subtract_from_zone"],
     ),
     ("no authored differential pair in the board fixture; crates/mcp/src/tests.rs compares a pair route over both dispatchers", &["pcb.route_pair"]),
+    ("no symbol with swap groups in the board fixture; board::swap_proposal::tests checks the read-only report", &["pcb.propose_swaps"]),
     (
         "no authored differential pair in the board fixture; crates/app/src/live_control.rs deferred_tune_pair_length_previews_and_applies_like_the_direct_command checks live preview and apply parity on a routed pair",
         &["pcb.tune_pair_length"],
