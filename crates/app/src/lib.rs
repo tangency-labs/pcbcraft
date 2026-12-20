@@ -465,6 +465,13 @@ enum Dialog {
     TestPoints(Box<board_test_points::Edit>),
     /// Matching blocks to place and route like the selected one, before they change.
     CopyLayout(Box<copy_layout::Edit>),
+    /// A validated selection, bound to the board and revision shown before replacement.
+    OutlinePreview {
+        view: ViewId,
+        params: Value,
+        loops: usize,
+        replaced: usize,
+    },
     /// Places around a circle for the selected footprints, before they are applied.
     ArrangeCircle(Box<arrange_circle::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
@@ -1668,6 +1675,7 @@ impl PcbApp {
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::TestPoints(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
+            Dialog::OutlinePreview { view, .. } => self.views.owner(*view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
@@ -3946,6 +3954,26 @@ impl PcbApp {
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::TestPoints(edit) => self.test_points_dialog(ctx, edit),
             Dialog::CopyLayout(edit) => self.copy_layout_dialog(ctx, edit),
+            Dialog::OutlinePreview { view, params, loops, replaced } => {
+                let (mut submit, mut cancel) = (false, false);
+                let closing = shell::dialog(ctx, "outline_preview", "Set Board Outline", |ui| {
+                    ui.label(format!("Proposed outline: 1 outer loop, {} cut-outs.", loops.saturating_sub(1)));
+                    if replaced == 0 {
+                        ui.label("No existing Board Outline to replace.");
+                    } else {
+                        ui.label(format!("Replaces the existing Board Outline. Graphics removed: {replaced}."));
+                    }
+                    ui.horizontal(|ui| {
+                        submit = pcbcraft_chrome::controls::named_button(ui, true, "Confirm", dialog_target!("outline_preview", "confirm")).clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", dialog_target!("outline_preview", "cancel")).clicked();
+                    });
+                });
+                if submit {
+                    self.run(pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS, &params);
+                } else if !(closing || cancel) {
+                    self.dialog = Dialog::OutlinePreview { view, params, loops, replaced };
+                }
+            }
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
@@ -4302,7 +4330,8 @@ impl PcbApp {
     /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
     /// An edit that leaves a named net unlabelled shows its `net_names_lost` status warning.
     #[cfg(not(target_arch = "wasm32"))]
-    fn run_live_request(&mut self, ctx: &egui::Context, mut request: live_control::Request) {
+    fn run_live_request(&mut self, ctx: &egui::Context, request: live_control::Request) {
+        let Some(mut request) = self.handle_check_job(ctx, request, false) else { return };
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;

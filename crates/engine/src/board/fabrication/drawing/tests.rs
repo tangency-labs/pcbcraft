@@ -108,8 +108,22 @@ fn the_stackup_states_board_setup_and_marks_the_unknown() {
     let board = view(&s);
     let names: Vec<_> =
         board.setup().unwrap().copper_stack().map(|copper| board.layers().into_iter().find(|layer| layer.id == copper.layer).unwrap().name).collect();
-    assert_eq!(line(&stated.bytes, &names[0]), [names[0].as_str(), "Copper, foil 0.5 oz", "min. 0.035"]);
+    assert_eq!(line(&stated.bytes, &names[0]), [names[0].as_str(), "Copper, foil 0.5 oz", "min. 0.035", UNKNOWN]);
     assert_eq!(line(&stated.bytes, &names[1])[1], "Copper");
+}
+
+/// A thickness without a tolerance says so, in the stackup and for the whole board. The solder mask has
+/// no tolerance to state.
+#[test]
+fn a_missing_tolerance_is_marked() {
+    assert_eq!(finished_thickness(Some(1_600_000), None), "1.6, tolerance not specified");
+    assert_eq!(finished_thickness(None, Some(160_000)), UNKNOWN);
+    let s = fixture();
+    let rows = stackup_table(view(&s).setup()).rows;
+    assert!(rows.len() > 3);
+    for row in rows {
+        assert!(matches!(&row[3], Cell::Text(text) if text == UNKNOWN));
+    }
 }
 
 /// Plies are named with their count, and a construction without a material says so.
@@ -193,10 +207,11 @@ fn table_words_are_not_broken() {
         assert!((table.columns.iter().map(|(_, share, _)| share).sum::<f64>() - 1.).abs() < 1e-9, "{}", table.title);
         for (heading, share, _) in &table.columns {
             let width = share * TABLE_WIDTH - 2. * PADDING[0];
-            let unknown = matches!(*heading, "Material" | "Thickness").then_some(UNKNOWN);
+            let unknown = matches!(*heading, "Material" | "Thickness" | "Tolerance").then_some(UNKNOWN);
             let plating = (*heading == "Plating").then_some("Non-plated");
+            let foil = (*heading == "Material").then_some("Copper, foil 0.5 oz");
             assert_eq!(wrap(&mut page, heading, width).unwrap().join(" "), *heading);
-            for text in [unknown, plating].into_iter().flatten() {
+            for text in [unknown, plating, foil].into_iter().flatten() {
                 assert_eq!(wrap(&mut page, text, width).unwrap(), [text], "{heading}");
             }
         }

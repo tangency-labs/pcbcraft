@@ -3044,6 +3044,41 @@ fn named_pin_types_toggle_switches_the_labels() {
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
 }
 
+/// Pin-table symbol generation publishes a named target that starts disabled and creates units on click.
+#[test]
+fn named_pin_table_generate_creates_symbol_units_and_reports_disabled_when_blocked() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    let doc_id = h.state().library_editors.active.unwrap();
+    let revision_before = h.state().library_editors.document_revision(doc_id).unwrap();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_table");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"pin_table:"})).unwrap();
+    let text = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).find(|name| name.ends_with(":text")).unwrap();
+    let scope = text.strip_suffix(":text").unwrap();
+    let generate = format!("{scope}:generate");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":generate})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, text);
+    for (idx, line) in ["Number,Name,Type,Unit,Side", "1,VCC,power_in,power,top", "2,SDA,bidirectional,io,left"].into_iter().enumerate() {
+        if idx > 0 {
+            command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+        }
+        command(&mut h, "ui.text", json!({"window":0,"text":line})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":generate})).is_ok());
+    click_handle(&mut h, &generate);
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().library_editors.document_revision(doc_id), Some(revision_before + 1));
+    let inspected = h.state().library_editors.inspect();
+    let doc = inspected["documents"].as_array().unwrap().iter().find(|row| row["document"].as_u64() == Some(doc_id)).unwrap();
+    assert_eq!(doc["state"]["item"]["unit_order"], json!(["power", "io"]));
+}
+
 /// The pin table's row menu opens from a named secondary click on a cell, and its named items
 /// insert a pin below and above the row and delete one, through named input only.
 #[test]
