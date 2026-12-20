@@ -19,8 +19,9 @@ impl Workload {
     pub(crate) fn viewport(&mut self, models: usize) -> Result<Value, String> {
         let (warm, _) = self.first_frame(Tessellation::Cached)?;
         let bodies = warm.bodies().ok_or("missing component bodies")?;
-        if bodies.skipped != 0 || bodies.above == 0 || bodies.below == 0 || self.cached_tessellations() != models {
-            return Err("incomplete populated scene or STEP cache".into());
+        let cached = self.cached_tessellations();
+        if bodies.skipped != 0 || bodies.above == 0 || bodies.below == 0 || cached != models {
+            return Err(format!("incomplete populated scene: {bodies:?}, cached {cached} of {models} tessellations"));
         }
         drop(warm);
         let instance = wgpu::Instance::default();

@@ -892,8 +892,9 @@ because it draws with an empty library catalog, as a project opened offline woul
 Generate the board once and keep its bytes. `populated-3d-v1` creates an eight-layer
 300 × 250 mm board with a 1.6 mm declared finished thickness, an outline slot,
 four plated 3 mm holes, 1,530 inner-layer tracks and 1,500 parts. The parts
-alternate between two packages bound to small STEP solids (a box and a cylinder),
-and are placed in pairs on alternate sides. The bodies are larger than the
+are placed in pairs on alternate sides. The first 16 alternate between a STEP
+box and cylinder. The remaining 1,484 use the box to keep the entire scene
+within the viewer's triangle budget. The bodies are larger than the
 footprint pitch, so neighboring solids overlap. The recipe embeds both models and
 removes the library before saving. `populated-3d-small-v1` builds the same board
 with 16 parts for tests.

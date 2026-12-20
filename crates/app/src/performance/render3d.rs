@@ -81,7 +81,7 @@ pub(super) fn parts(recipe: &str) -> Option<usize> {
 
 /// Build a populated board only through shared commands and the production encoder: eight
 /// copper layers, a declared finished thickness, an outline with a slot and four plated holes,
-/// inner-layer tracks, and parts alternating between two STEP-bound packages, placed in pairs
+/// inner-layer tracks, and parts using two STEP-bound packages, placed in pairs
 /// on alternate sides. The models are embedded and the library removed, so the saved project
 /// draws without any installed library.
 pub(super) fn generate_populated(recipe: &str, generator_revision: &str) -> Result<Artifact> {
@@ -98,7 +98,9 @@ pub(super) fn generate_populated(recipe: &str, generator_revision: &str) -> Resu
     let definition_digest = install_library(&mut session)?;
     for index in 0..count {
         let (column, row) = (index % COLUMNS, index / COLUMNS);
-        let package = MODELS[index % MODELS.len()].package;
+        // Keep the curved solids in the first 16 placements. Repeating hundreds of
+        // tessellated cylinders can exhaust the viewer's million-triangle budget.
+        let package = if index < SMALL_PARTS { MODELS[index % MODELS.len()].package } else { MODELS[0].package };
         fixture::apply(
             &mut session,
             "schematic.place_part",
