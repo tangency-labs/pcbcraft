@@ -422,6 +422,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
+            sources::PART_PIN_MAP => json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"package":"0603"}),
             sources::REVIEW_PACKAGE_MAP => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
             sources::READ_SYMBOL => json!({"symbol":symbol.id()}),
             sources::PARSE_QUANTITY => json!({"quantity":"resistance","value":"100 mΩ"}),
@@ -618,6 +619,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         if id == crate::wire::cleanup::PREVIEW {
             assert_eq!(actual["wire_cleanup"]["after"]["bends"], 0);
             assert_eq!(actual["wire_cleanup"]["wires"].as_array().map(Vec::len), Some(1));
+        }
+        if id == sources::PART_PIN_MAP {
+            assert_eq!(actual["rows"].as_array().map(Vec::len), Some(2));
+            assert_eq!(actual["rows"][0]["pads"], json!(["1"]));
+            assert_eq!(actual["unconnected_pads"], json!([]));
         }
         if id == sources::PREVIEW_PIN_REMAP {
             assert_eq!(actual["changes"][0]["after"], "7");

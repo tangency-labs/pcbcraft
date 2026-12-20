@@ -4806,6 +4806,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[23],
     library::sources::COMMANDS[24],
     library::sources::COMMANDS[25],
+    library::sources::COMMANDS[26],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -8985,6 +8986,7 @@ impl Session {
             | library::sources::LIST
             | library::sources::SEARCH
             | library::sources::RESOLVE_PART
+            | library::sources::PART_PIN_MAP
             | library::sources::REVIEW_PACKAGE_MAP
             | library::sources::READ_SYMBOL
             | library::sources::PARSE_QUANTITY
