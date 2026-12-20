@@ -75,6 +75,10 @@ impl Clone for SavedUses {
 }
 
 impl SavedUses {
+    pub(super) fn scope_label(&self) -> &'static str {
+        if self.0.is_some() { "Saved files · separate from live results" } else { "Current project · Live" }
+    }
+
     /// Detect completion without waiting for a filesystem operation or keeping the window awake.
     /// Dismissing the native chooser clears the request instead of leaving an empty result state.
     fn poll(&mut self, scope: &mut Scope, recent: &mut RecentProjects) {
@@ -233,7 +237,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, key: &Key, recent: &mut
         Some(Search::Complete(Err(error))) => {
             ui.label(crate::shell::error(error.as_str()));
         }
-        Some(Search::Complete(Ok(report))) => show_report(ui, report),
+        Some(Search::Complete(Ok(report))) => show_report(ui, report, &state.uses_filter),
         None => {}
     }
 }
@@ -246,17 +250,48 @@ fn project_heading(name: &str, instance_count: usize) -> String {
 
 /// Keep one visible summary for every input, including empty and unreadable projects. Expand
 /// the searched project to see exact references and board names, as in the open-project query.
-fn show_report(ui: &mut egui::Ui, report: &Report) {
+fn show_report(ui: &mut egui::Ui, report: &Report, filter: &str) {
+    let filter = filter.trim().to_lowercase();
+    let (mut read, mut affected, mut board_count, mut unavailable) = (0, 0, 0, 0);
+    for input in &report.inputs {
+        match &input.outcome {
+            Outcome::Searched { boards, instance_count, .. } => {
+                read += 1;
+                affected += usize::from(*instance_count != 0);
+                board_count += boards.iter().filter(|board| board.id.is_some()).count();
+            }
+            Outcome::Skipped { .. } | Outcome::Unreadable { .. } => unavailable += 1,
+            Outcome::Directory { .. } | Outcome::Duplicate { .. } => {}
+        }
+    }
+    ui.label(format!("Saved files · {read} read · {unavailable} unavailable or skipped"));
+    ui.label(format!("{affected} affected projects · {board_count} boards"));
     if report.cancelled {
         ui.label("Cancelled · partial results");
     } else if report.incomplete {
         ui.label("Incomplete · partial results");
+    } else {
+        ui.label("Complete");
+    }
+    if !filter.is_empty() {
+        ui.label("Filtered view · counts are scan totals");
     }
     ui.label(format!("Instances in saved projects: {}", report.instance_count));
     for (index, input) in report.inputs.iter().enumerate() {
-        ui.push_id(index, |ui| match &input.outcome {
+        let mut needle = filter.as_str();
+        if let Outcome::Searched { name, instances, .. } = &input.outcome {
+            if needle.is_empty() || name.to_lowercase().contains(needle) || input.path.to_lowercase().contains(needle) {
+                needle = "";
+            } else if !instances.iter().any(|row| matches_row(row, needle)) {
+                continue;
+            }
+        }
+        ui.push_id((index, &input.path), |ui| match &input.outcome {
             Outcome::Searched { name, instance_count, instances, boards, .. } => {
-                let heading = project_heading(name, *instance_count);
+                let mut heading = project_heading(name, *instance_count);
+                if let [board] = boards.as_slice() {
+                    heading = format!("{name} · {}", board_heading(board));
+                }
                 if instances.is_empty() {
                     ui.add(egui::Label::new(&heading).truncate()).on_hover_text(heading);
                     return;
@@ -277,24 +312,15 @@ fn show_report(ui: &mut egui::Ui, report: &Report) {
                     .inner;
                 header.show_body_indented(&response, ui, |ui| {
                     for board in boards {
-                        egui::CollapsingHeader::new(project_heading(&board.name, board.instance_count)).id_salt(&board.id).show(ui, |ui| {
-                            for revision in &board.revisions {
-                                ui.collapsing(project_heading(&format!("Revision {}", revision.revision), revision.instance_count), |ui| {
-                                    let height = ui.text_style_height(&egui::TextStyle::Body);
-                                    egui::ScrollArea::vertical().id_salt("saved_uses_instances").max_height(144.).show_rows(
-                                        ui,
-                                        height,
-                                        revision.indices.len(),
-                                        |ui, range| {
-                                            for &index in &revision.indices[range] {
-                                                let label = super::project::use_label(&instances[index]);
-                                                ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                        });
+                        if !board.revisions.iter().flat_map(|revision| &revision.indices).any(|&i| matches_row(&instances[i], needle)) {
+                            continue;
+                        }
+                        let contents = |ui: &mut egui::Ui| show_board(ui, board, instances, needle);
+                        if boards.len() == 1 {
+                            contents(ui);
+                        } else {
+                            egui::CollapsingHeader::new(board_heading(board)).id_salt(&board.id).show(ui, contents);
+                        }
                     }
                 });
             }
@@ -313,6 +339,48 @@ fn show_report(ui: &mut egui::Ui, report: &Report) {
             }
         });
         ui.add(egui::Label::new(&input.path).truncate()).on_hover_text(&input.path);
+    }
+}
+
+fn matches_row(row: &pcbcraft_engine::library::sources::where_used::Instance, needle: &str) -> bool {
+    needle.is_empty()
+        || row.reference.as_deref().unwrap_or(&row.part_instance).to_lowercase().contains(needle)
+        || row.board.as_ref().is_some_and(|board| board.name.to_lowercase().contains(needle))
+}
+
+fn board_heading(board: &pcbcraft_storage::where_used::BoardGroup) -> String {
+    let mut name = board.name.clone();
+    if let [revision] = board.revisions.as_slice() {
+        name.push_str(&format!(" · r{}", revision.revision));
+    }
+    project_heading(&name, board.instance_count)
+}
+
+fn show_board(
+    ui: &mut egui::Ui,
+    board: &pcbcraft_storage::where_used::BoardGroup,
+    instances: &[pcbcraft_engine::library::sources::where_used::Instance],
+    needle: &str,
+) {
+    for revision in &board.revisions {
+        let indices: Vec<_> = revision.indices.iter().copied().filter(|&i| matches_row(&instances[i], needle)).collect();
+        if indices.is_empty() {
+            continue;
+        }
+        let contents = |ui: &mut egui::Ui| {
+            let height = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::vertical().id_salt("saved_uses_instances").max_height(144.).show_rows(ui, height, indices.len(), |ui, range| {
+                for &index in &indices[range] {
+                    let label = super::project::use_label(&instances[index]);
+                    ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
+                }
+            });
+        };
+        if board.revisions.len() == 1 {
+            contents(ui);
+        } else {
+            ui.collapsing(project_heading(&format!("Revision {}", revision.revision), revision.instance_count), contents);
+        }
     }
 }
 
@@ -430,6 +498,50 @@ mod tests {
     /// Saved-project reports use grammatical counts, stay within narrow preview columns,
     /// expand to show instances, and render unreadable and duplicate rows cleanly.
     #[test]
+    fn saved_uses_filter_keeps_scan_totals_failures_and_open_branches() {
+        use pcbcraft_engine::library::sources::where_used::BoardUse;
+        let mut inputs: Vec<_> = (0..120)
+            .map(|i| {
+                let mut row = sample_instance(&format!("U{i}"));
+                row.board =
+                    Some(BoardUse { id: uuid::Uuid::nil(), name: format!("Board {i}"), footprint: Some(format!("fp{i}")), pending_removal: false });
+                let instances = vec![row];
+                Input {
+                    path: format!("/saved/{i}.pc"),
+                    outcome: Outcome::Searched {
+                        project: i.to_string(),
+                        name: format!("Controller {i}"),
+                        instance_count: 1,
+                        boards: pcbcraft_storage::where_used::group_instances(&instances),
+                        instances,
+                    },
+                }
+            })
+            .collect();
+        inputs.insert(0, Input { path: "/missing.pc".into(), outcome: Outcome::Unreadable { reason: "Missing project".into() } });
+        let report = Arc::new(Report { item: sample_key(), all_revisions: true, incomplete: true, cancelled: false, instance_count: 120, inputs });
+        let mut h = harness(SavedUses(Some(Search::Complete(Ok(report.clone())))), 480.);
+        let heading = "Controller 0 · Board 0 · r4 · 1 instance";
+        h.get_by_label(heading).click();
+        h.run();
+        h.get_by_label("U0 · Board 0");
+        for filter in ["controller 119", "BOARD 119", "u119", "no matches", ""] {
+            h.state_mut().uses_filter = filter.into();
+            h.run();
+            h.get_by_label("120 affected projects · 120 boards");
+            h.get_by_label("Instances in saved projects: 120");
+            h.get_by_label("Incomplete · partial results");
+            h.get_by_label("Missing project");
+            if !filter.is_empty() {
+                assert!(h.query_by_label(heading).is_none());
+                assert_eq!(h.query_by_label("Controller 119 · Board 119 · r4 · 1 instance").is_some(), filter != "no matches");
+            }
+            assert!(matches!(&h.state().saved_where_used.0, Some(Search::Complete(Ok(active))) if Arc::ptr_eq(active, &report)));
+        }
+        h.get_by_label("U0 · Board 0");
+    }
+
+    #[test]
     fn saved_uses_report_renders_singular_plural_unreadable_duplicate_and_truncates_narrow_header() {
         let long_name = "Very Long Synthetic Saved Project Name For Narrow Library Preview";
         let report = Arc::new(Report {
@@ -466,21 +578,17 @@ mod tests {
         let width = 220.;
         let mut h = harness(SavedUses(Some(Search::Complete(Ok(report)))), width);
         h.get_by_label("Instances in saved projects: 3");
-        let singular = format!("{long_name} · 1 instance");
+        let singular = format!("{long_name} · Schematic only · r4 · 1 instance");
         assert!(h.query_by_label(&format!("{long_name} · 1 instances")).is_none());
         let heading = h.get_by_label(&singular);
         assert!(heading.rect().right() <= width, "heading overflowed narrow preview: {:?}", heading.rect());
-        h.get_by_label("Alpha · 2 instances");
+        h.get_by_label("Alpha · Schematic only · r4 · 2 instances");
         h.get_by_label("Project is not readable");
         h.get_by_label("Already searched as selection 1");
         h.get_by_label("/synthetic/long-project.pc");
         assert!(h.query_by_label("R1 · Schematic only").is_none());
 
         h.get_by_label(&singular).click();
-        h.run();
-        h.get_by_label("Schematic only · 1 instance").click();
-        h.run();
-        h.get_by_label("Revision 4 · 1 instance").click();
         h.run();
         h.get_by_label("R1 · Schematic only");
 

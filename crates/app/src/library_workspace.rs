@@ -53,6 +53,10 @@ pub(super) struct State {
     preview_key: Option<Key>,
     where_used: Option<project::WhereUsedPreview>,
     all_revisions: bool,
+    uses_expanded: bool,
+    uses_height: Option<f32>,
+    uses_offset: f32,
+    uses_filter: String,
     #[cfg(not(target_arch = "wasm32"))]
     search_scope: saved_uses::Scope,
     #[cfg(not(target_arch = "wasm32"))]
@@ -139,6 +143,9 @@ impl State {
             self.preview_binding = None;
             self.preview_key = self.selected.clone();
             self.all_revisions = false;
+            self.uses_expanded = false;
+            self.uses_offset = 0.;
+            self.uses_filter.clear();
             self.where_used = None;
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -1513,6 +1520,75 @@ impl PcbApp {
             .collect();
         revisions.sort_by_key(|key| std::cmp::Reverse(key.revision));
         revisions.dedup();
+        let imported = inventory.as_ref().and_then(|inv| inv.imported_part(&item.key));
+        let searchable = imported.is_none() && !inventory.as_ref().is_some_and(|inv| inv.grouped_definition(&item.key));
+        let height = ui.available_height();
+        if searchable {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Where Used");
+                if controls::small_button(ui, if state.uses_expanded { "Collapse" } else { "Expand" }).clicked() {
+                    state.uses_expanded = !state.uses_expanded;
+                }
+            });
+            if state.uses_expanded {
+                let identity = format!("{} · {}/{} · r{}", item.name, item.key.library, item.key.id, item.key.revision);
+                ui.add(egui::Label::new(&identity).truncate()).on_hover_text(identity);
+                #[cfg(not(target_arch = "wasm32"))]
+                ui.label(state.saved_where_used.scope_label());
+                #[cfg(target_arch = "wasm32")]
+                ui.label("Current project · Live");
+            }
+            ui.horizontal_wrapped(|ui| {
+                let previous = state.all_revisions;
+                ui.selectable_value(&mut state.all_revisions, false, "This revision");
+                ui.selectable_value(&mut state.all_revisions, true, "All revisions");
+                if previous != state.all_revisions {
+                    state.where_used = None;
+                    state.uses_filter.clear();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        state.saved_where_used = Default::default();
+                    }
+                }
+            });
+            if state.uses_expanded || !state.uses_filter.is_empty() {
+                ui.horizontal(|ui| {
+                    if controls::small_button(ui, "Clear filter").clicked() {
+                        state.uses_filter.clear();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.uses_filter)
+                            .hint_text("Project, board or reference")
+                            .desired_width(ui.available_width()),
+                    );
+                });
+            }
+            let available = (ui.available_height() - 14.).max(48.);
+            let limit =
+                if state.uses_expanded { state.uses_height.unwrap_or(available).clamp(48., available) } else { (height * 0.42).min(available) };
+            let result = egui::ScrollArea::vertical()
+                .id_salt("where_used_controls")
+                .max_height(limit)
+                .auto_shrink([false, !state.uses_expanded])
+                .show(ui, |ui| {
+                    self.where_used_preview(ui, state, &item.key);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    saved_uses::show(ui, state, &item.key, &mut self.files.recent);
+                    // Expanding near the end must not clamp the first visible row to an earlier one.
+                    if state.uses_expanded && state.uses_offset > 0. {
+                        ui.set_min_height(limit + state.uses_offset);
+                    }
+                });
+            state.uses_offset = result.state.offset.y;
+            if state.uses_expanded {
+                let (rect, drag) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 7.), egui::Sense::drag());
+                ui.painter().hline(rect.x_range(), rect.center().y, ui.visuals().widgets.active.bg_stroke);
+                if drag.dragged() {
+                    state.uses_height = Some((limit + drag.drag_delta().y).clamp(48., available));
+                }
+                drag.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+            }
+        }
         egui::ScrollArea::vertical().id_salt("library_preview_content").auto_shrink([false, false]).show(ui, |ui| {
             chrome::title(ui, &item.name);
             ui.label(
@@ -1528,19 +1604,6 @@ impl PcbApp {
                 chrome::detail(ui, "Used by", &usage);
             } else if self.session.libraries().conflicting(&item.key) {
                 ui.label(egui::RichText::new("Quarantined: conflicting content at this revision").color(pcbcraft_chrome::Tokens::get().error));
-            }
-            let imported = inventory.as_ref().and_then(|inv| inv.imported_part(&item.key));
-            if imported.is_none() && !inventory.as_ref().is_some_and(|inv| inv.grouped_definition(&item.key)) {
-                if ui.checkbox(&mut state.all_revisions, "All revisions").changed() {
-                    state.where_used = None;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        state.saved_where_used = Default::default();
-                    }
-                }
-                self.where_used_preview(ui, state, &item.key);
-                #[cfg(not(target_arch = "wasm32"))]
-                saved_uses::show(ui, state, &item.key, &mut self.files.recent);
             }
             if let Some(symbol) = item.symbol() {
                 crate::library_preview::workspace_symbol(ui, &symbol, &mut state.symbol_camera);

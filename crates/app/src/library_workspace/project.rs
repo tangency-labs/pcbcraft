@@ -72,6 +72,7 @@ impl PcbApp {
         if state.where_used.as_ref().is_some_and(|result| result.version != version) {
             state.where_used = None;
         }
+        ui.label("Current project · Live, including unsaved changes");
         if controls::small_button(ui, "Where used").clicked() {
             state.where_used = Some(WhereUsedPreview {
                 version,
@@ -97,16 +98,22 @@ impl PcbApp {
             ui.label(if report.all_revisions { "No instances use this item" } else { "No instances use this revision" });
         } else {
             ui.label(format!("Instances: {count}"));
+            let filter = state.uses_filter.trim().to_lowercase();
+            let project_matches = self.session.project().is_some_and(|project| project.name().to_lowercase().contains(&filter));
+            let rows: Vec<_> = report.instances.iter().filter(|row| project_matches || use_label(row).to_lowercase().contains(&filter)).collect();
             let height = ui.text_style_height(&egui::TextStyle::Body);
-            egui::ScrollArea::vertical().id_salt("library_where_used_rows").max_height(144.).show_rows(ui, height, count, |ui, range| {
-                for row in &report.instances[range] {
-                    let mut label = use_label(row);
-                    if report.all_revisions {
-                        label = format!("r{} · {label}", row.definition_revision);
+            egui::ScrollArea::vertical()
+                .id_salt("library_where_used_rows")
+                .max_height(if state.uses_expanded { ui.available_height().max(144.) } else { 144. })
+                .show_rows(ui, height, rows.len(), |ui, range| {
+                    for row in &rows[range] {
+                        let mut label = use_label(row);
+                        if report.all_revisions {
+                            label = format!("r{} · {label}", row.definition_revision);
+                        }
+                        ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
                     }
-                    ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
-                }
-            });
+                });
         }
     }
 

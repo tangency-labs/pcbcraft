@@ -526,6 +526,13 @@ in Preview and choose one or more sources, then **Search saved projects**:
   folder and includes up to 128 candidates total; exceeding a limit marks the
   search incomplete. **Forget folders** removes the locations without deleting files.
 
+Use **Expand** to give Where Used the preview width and drag its lower divider
+for more room. **Collapse** returns to browsing the selected item. Filter by
+project, board or reference without repeating the scan. **Clear filter** restores
+the full list. Counts and completion describe the original scan, not the filtered
+rows. Single boards and revisions appear directly in the parent heading.
+Current project includes unsaved edits; saved results reflect files on disk.
+
 Watch progress as the background search discovers and processes inputs. Cancel
 keeps completed inputs and marks remaining work skipped; an active read may finish.
 Expand a matching project, then a board (or **Schematic only**) and revision to
