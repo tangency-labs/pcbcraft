@@ -159,6 +159,23 @@ impl Variant {
         Ok(Cow::Owned(effective))
     }
 
+    /// `project` with every part as this build lists it ([`Self::effective`]), so that text which
+    /// refers to a part, such as `${VALUE}` or `${R1:VALUE}`, resolves to this build's values.
+    /// Only the part table differs; the authored project is not changed. The copy shares the
+    /// project's derived caches, which is sound because a build keeps every reference, terminal
+    /// and pad of Base; use it to resolve text, not to edit. A variant without overrides or
+    /// substitutions returns a plain copy.
+    ///
+    /// :raises: as [`Self::effective`], for the first part that cannot be listed.
+    pub(crate) fn applied(&self, project: &Project) -> Result<Project, String> {
+        if self.overrides.is_empty() && self.substitutions.is_empty() {
+            return Ok(project.clone());
+        }
+        let components =
+            project.components.iter().map(|(id, part)| Ok((*id, self.effective(part)?.into_owned()))).collect::<Result<BTreeMap<_, _>, String>>()?;
+        Ok(Project { components: Arc::new(components), ..project.clone() })
+    }
+
     /// The native document: the header, then one choice per line in component order, so a
     /// changed choice changes one line. A variant with overrides or substitutions is written in
     /// [`ENTRIES_FORMAT`], which adds one line per part's overrides and one per substitution (the
@@ -603,12 +620,17 @@ impl Project {
         &self.assembly_variants
     }
 
-    /// The variant `params["variant"]` selects: none for an absent or null value (Base). An
-    /// unknown variant, one with stale entries, or one whose substitute no longer matches its
-    /// Base part's accepted package is refused.
+    /// The variant `params["variant"]` selects: none for an absent or null value (Base), else
+    /// the one [`Self::usable_variant`] returns.
     pub(crate) fn selected_variant(&self, params: &Value) -> Result<Option<&Variant>, CommandError> {
         let Some(value) = params.get("variant").filter(|value| !value.is_null()) else { return Ok(None) };
-        let id = variant_id(value)?;
+        self.usable_variant(variant_id(value)?).map(Some)
+    }
+
+    /// The variant `id` when its build can be listed and drawn. An unknown variant, one with
+    /// stale entries, or one whose substitute no longer matches its Base part's accepted package
+    /// is refused.
+    pub fn usable_variant(&self, id: Uuid) -> Result<&Variant, CommandError> {
         let variant = self.assembly_variants.iter().find(|variant| variant.id == id).ok_or_else(|| missing(id))?;
         let stale = variant.stale(self);
         if !stale.is_empty() {
@@ -676,7 +698,7 @@ impl Project {
                 )));
             }
         }
-        Ok(Some(variant))
+        Ok(variant)
     }
 }
 
