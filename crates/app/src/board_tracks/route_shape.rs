@@ -168,6 +168,7 @@ impl State {
             pending_contact: None,
             pending_preserve: false,
             preserved_segments: Vec::new(),
+            via_steps: Vec::new(),
             contacts: Vec::new(),
             changes: Vec::new(),
             clearance_nm,
@@ -200,12 +201,12 @@ impl State {
 
     /// Retain the clicked prefix while its adopted approach is unpublished. Cancellation and
     /// refusal restore the original endpoint; only the captured entry commit advances it.
-    pub(super) fn prepare_circle_entry(&mut self, original: Draft, adopted: Draft) -> Option<Command> {
+    pub(super) fn prepare_circle_entry(&mut self, original: Draft, adopted: Draft, cleanup: (bool, bool)) -> Option<Command> {
         if let Some(point) = adopted.points.last().copied() {
             self.radius.entry_prepared(point);
         }
         self.draft = Some(original.clone());
-        let edit = add(self, adopted, false, false, false);
+        let edit = add(self, adopted, cleanup.0, cleanup.1, false);
         if edit.is_some() {
             self.retry_route = Some(original);
         }
@@ -274,7 +275,7 @@ mod tests {
         state.follow_circle();
         let mut adopted = draft.clone();
         adopted.points.push(Point { x_nm: 6_000_000, y_nm: 8_000_000 });
-        let edit = state.prepare_circle_entry(draft.clone(), adopted).unwrap();
+        let edit = state.prepare_circle_entry(draft.clone(), adopted, (false, false)).unwrap();
         state.preparation.request(edit, Some(layer), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), true).unwrap();
         assert!(state.committing());
         assert!(state.escape());

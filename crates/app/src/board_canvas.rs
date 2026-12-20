@@ -1429,7 +1429,7 @@ pub(super) fn show(
             state.box_drag = None;
         }
     }
-    crate::board_tracks::paint_loop_removal_preview(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
+    crate::board_tracks::paint_loop_removal_preview(&p, rect, camera, project, &mut state.tracks, &state.hidden_layers);
     if route.consumed {
         crate::board_tracks::paint_draft(
             &p,

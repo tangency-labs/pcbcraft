@@ -196,6 +196,8 @@ struct Draft {
     pending_preserve: bool,
     /// Accepted legs placed with cleanup off. The engine determines which actually closed cycles.
     preserved_segments: Vec<usize>,
+    /// Via placement is a separate action even when it adds no route points.
+    via_steps: Vec<(usize, bool)>,
     /// Fixed contact vertices and identity before landing.
     contacts: Vec<(usize, RouteNet)>,
     /// Vias at vertex indices, in increasing order, each switching to the given layer.
@@ -282,7 +284,7 @@ impl Draft {
     }
 
     /// Adopt only the resolved planner geometry, retaining widths across later gestures.
-    fn adopt_path(&mut self, points: Vec<Point>, width: i64, narrowed: Option<NarrowedLeg>) {
+    fn adopt_path(&mut self, points: Vec<Point>, width: i64, narrowed: Option<NarrowedLeg>) -> bool {
         self.segment_widths = self.widths(points.len(), width, narrowed);
         if narrowed.is_some() {
             self.narrowed_steps.push(points.len() - 1);
@@ -302,14 +304,16 @@ impl Draft {
             self.preserved_segments.extend(self.points.len() - 1..points.len() - 1);
         }
         self.points = points;
+        preserve
     }
 
     fn route_command(&self, params: serde_json::Value, explicit_finish: bool) -> Command {
         let mut edit = Command::new(self.source, pcbcraft_engine::ADD_TRACKS, params);
-        edit.preserved_segments.clone_from(&self.preserved_segments);
+        edit.history.preserved_segments.clone_from(&self.preserved_segments);
+        edit.history.via_steps.clone_from(&self.via_steps);
         // A modifier finish at a fixed contact can revise that landing, not an earlier crossing.
         if explicit_finish && self.contacts.last().is_some_and(|(end, _)| *end + 1 == self.points.len()) {
-            edit.preserved_segments.retain(|i| *i + 2 < self.points.len());
+            edit.history.terminal_segment = self.points.len().checked_sub(2);
         }
         edit
     }
@@ -1168,7 +1172,12 @@ impl State {
 
     /// Old segments and vias that committing the current prepared route or drag would remove.
     pub(super) fn loop_removal_preview(&self) -> Option<pcbcraft_engine::board::track::preparation::LoopRemovalPreview> {
-        (self.draft.is_some() || self.segment.is_some()).then(|| self.preparation.loop_removal_preview()).flatten()
+        (self.draft.is_some() || self.segment.is_some() || self.committed.is_some()).then(|| self.preparation.loop_removal_preview()).flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn painted_loop_preview(&self) -> bool {
+        self.preparation.painted_preview()
     }
 
     /// Current loop-removal preview for interactive routing and shaping tests.
@@ -2414,6 +2423,7 @@ pub(super) fn interact(
             // Undo the most recent step: a via at the last vertex first, then the vertex itself.
             if draft.changes.last().is_some_and(|(at, _)| *at + 1 == draft.points.len()) {
                 draft.changes.pop();
+                draft.via_steps.pop();
                 draft.layer = draft.changes.last().map_or_else(|| draft.start.clone(), |(_, layer)| layer.clone());
                 out.switch_layer = Some(draft.layer.clone());
             } else {
@@ -3597,10 +3607,11 @@ pub(super) fn paint_loop_removal_preview(
     rect: Rect,
     camera: &Camera,
     view: BoardView<'_>,
-    state: &State,
+    state: &mut State,
     hidden: &BTreeSet<String>,
 ) {
     let Some(preview) = state.loop_removal_preview() else { return };
+    state.preparation.painted_removals(painter.ctx().cumulative_frame_nr());
     for span in &preview.removed_segments {
         if !hidden.contains(&span.layer.to_string()) {
             pcbcraft_chrome::board::removal_track(
@@ -3776,10 +3787,11 @@ pub(super) fn prepare_preview(
             if let Some(radius_nm) = state.corner_radius.requested() {
                 params["corner_radius_nm"] = json!(radius_nm);
             }
-            let remove_loops_modifier = state
-                .planning
-                .pending_modifier()
-                .unwrap_or_else(|| routing.modifier_loop_removal && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers)));
+            let remove_loops_modifier = state.planning.pending_modifier().unwrap_or_else(|| {
+                !state.radius.approaching()
+                    && routing.modifier_loop_removal
+                    && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers))
+            });
             // A captured click can outlive the hover, or the planner can stop short of it.
             let destination = if state.planning.committing() {
                 draft.pending_contact.as_ref().filter(|(at, ..)| Some(at) == path.last()).and_then(|(_, _, net)| net.net_id)

@@ -134,6 +134,17 @@ impl CopperPreparation {
 // Internal job tag only. No command catalog or external dispatch accepts this value.
 const REMOVE_LOOPS: &str = "editor.last_route_cleanup";
 
+/// Editor-only placement policy; indices refer to the original route before rounding or splitting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteHistory {
+    /// Legs accepted with automatic removal off.
+    pub preserved_segments: Vec<usize>,
+    /// Layer changes in order: (vertex, cleanup disabled at placement).
+    pub via_steps: Vec<(usize, bool)>,
+    /// Only the final subedge of this leg may override a disabled landing on explicit Finish.
+    pub terminal_segment: Option<usize>,
+}
+
 /// Opaque receipt issued only when a new route was published without cleanup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LastRoute {
@@ -442,7 +453,7 @@ pub struct CopperEditJob {
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
     loop_keep: BTreeSet<Uuid>,
-    preserved_segments: BTreeSet<usize>,
+    history: RouteHistory,
     loop_members: Option<Vec<Vec<usize>>>,
     loop_planner: Option<loops::Planner>,
     loop_removal: Option<LoopRemovalReport>,
@@ -654,7 +665,7 @@ impl Session {
             result: None,
             class_islands: None,
             loop_keep: BTreeSet::new(),
-            preserved_segments: BTreeSet::new(),
+            history: RouteHistory::default(),
             loop_members: None,
             loop_planner: None,
             loop_removal: None,
@@ -877,10 +888,9 @@ impl CopperEditJob {
         Ok(true)
     }
 
-    /// Keep loops closed along these zero-based interactive route segments. Resolve them
-    /// against the realized candidate, including any arcs substituted for sharp corners.
-    pub fn with_preserved_segments(mut self, segments: &[usize]) -> Self {
-        self.preserved_segments.extend(segments);
+    /// Resolve accepted placement policy against the realized candidate, including rounded corners.
+    pub fn with_route_history(mut self, history: &RouteHistory) -> Self {
+        self.history.clone_from(history);
         self
     }
 
@@ -1342,10 +1352,17 @@ impl CopperEditJob {
         let displaced = self.displacements.as_ref().map(|_| self.displaced.clone());
         let source = self.context.source.snapshot.clone();
         let mut preserved = BTreeMap::new();
-        if !self.preserved_segments.is_empty() {
+        if !self.history.preserved_segments.is_empty() || self.history.via_steps.iter().any(|&(_, disabled)| disabled) {
+            let legs: BTreeSet<_> = self.history.preserved_segments.iter().copied().collect();
+            let vias: BTreeMap<_, _> = self.history.via_steps.iter().copied().collect();
             for (&id, &(kind, index)) in &self.route {
-                let segment = if kind == "vertex" { index.saturating_sub(1) } else { index };
-                preserved.insert(id, (segment, self.preserved_segments.contains(&segment)));
+                // A vertex follows its incoming straight. Rounded corners inherit the leg's
+                // policy; a layer change has its own accepted gesture, even at a fixed head.
+                let vertex = kind == "vertex";
+                let segment = if vertex { index.saturating_sub(1) } else { index };
+                let disabled = if vertex { vias.get(&index).copied() } else { None }.unwrap_or_else(|| legs.contains(&segment));
+                let terminal = !vertex && self.history.terminal_segment == Some(segment);
+                preserved.insert(id, (2 * segment + usize::from(vertex), disabled, terminal));
             }
         }
         self.loop_planner = Some(loops::Planner::with_preserved(

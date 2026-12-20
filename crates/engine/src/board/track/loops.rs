@@ -131,8 +131,8 @@ pub(super) struct Planner {
     completed: usize,
 }
 
-/// Route item -> (incoming leg index, cleanup disabled at placement).
-type PlacementHistory = BTreeMap<Uuid, (usize, bool)>;
+/// Route item -> (placement order, cleanup disabled, explicit terminal landing).
+type PlacementHistory = BTreeMap<Uuid, (usize, bool, bool)>;
 
 impl Planner {
     /// Test fixtures without interactive placement history.
@@ -1577,7 +1577,7 @@ impl IslandContext<'_> {
 
         // Build edges (splitting a track along its centerline wherever interior contacts exist).
         let mut edges: Vec<Edge> = Vec::new();
-        let mut placement_order = BTreeMap::<(usize, bool), Vec<usize>>::new();
+        let mut placement_order = BTreeMap::<usize, Vec<(usize, bool)>>::new();
         let mut sub_edge_count: Vec<usize> = vec![0; n_tracks];
         let mut splittable: Vec<bool> = vec![false; n_tracks];
         let mut track_sub_edges: Vec<Vec<(Point, Point)>> = vec![Vec::new(); n_tracks];
@@ -1643,8 +1643,9 @@ impl IslandContext<'_> {
                         Strand::Circular(..) if emitted == 0 => track.length_nm(),
                         Strand::Circular(..) => 0,
                     };
-                    if is_added && let Some(&step) = self.preserved.get(&track.id()) {
-                        placement_order.entry(step).or_default().push(edges.len());
+                    if is_added && let Some(&(step, disabled, terminal)) = self.preserved.get(&track.id()) {
+                        let landing = terminal && emitted + 2 == seq.len();
+                        placement_order.entry(step).or_default().push((edges.len(), disabled && !landing));
                     }
                     edges.push(Edge { u, v, track_local: local_ti, sub_index: emitted, length_nm, is_added, is_displaced });
                     sub_pts.push((start_pt, end_pt));
@@ -1682,9 +1683,9 @@ impl IslandContext<'_> {
             }
             if u != v && seen_via_edges.insert((u.min(v), u.max(v))) {
                 if let Some(via) = island_vias.get(p_va - n_pads).and_then(|&i| vias.get(i))
-                    && let Some(&step) = self.preserved.get(&via.id)
+                    && let Some(&(step, disabled, _)) = self.preserved.get(&via.id)
                 {
-                    placement_order.entry(step).or_default().push(edges.len());
+                    placement_order.entry(step).or_default().push((edges.len(), disabled));
                 }
                 edges.push(Edge { u, v, track_local: usize::MAX, sub_index: 0, length_nm: 0, is_added: true, is_displaced: false });
             }
@@ -1728,8 +1729,8 @@ impl IslandContext<'_> {
                 }
             }
             let mut steps = 0usize;
-            for ((_, disabled), indices) in placement_order {
-                for ei in indices {
+            for indices in placement_order.into_values() {
+                for (ei, disabled) in indices {
                     steps += 1;
                     if steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;

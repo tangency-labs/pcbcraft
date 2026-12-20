@@ -768,6 +768,7 @@ mod tests {
             pending_contact: None,
             pending_preserve: false,
             preserved_segments: Vec::new(),
+            via_steps: Vec::new(),
             contacts: Vec::new(),
             changes: Vec::new(),
             clearance_nm: 200_000,
@@ -945,7 +946,8 @@ mod tests {
         draft.adopt_path(adopted.points, sizes.0, adopted.narrowed);
         assert_eq!(draft.preserved_segments, [0, 1]);
         let command = draft.route_command(json!({}), remove_loops_modifier);
-        assert_eq!(command.preserved_segments, [0]);
+        assert_eq!(command.history.preserved_segments, [0, 1]);
+        assert_eq!(command.history.terminal_segment, Some(1));
     }
 
     /// Replacements keep only the latest target; a click freezes it even before preparation.

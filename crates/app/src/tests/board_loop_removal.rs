@@ -314,7 +314,12 @@ fn alt_contact_with_eligible_circle(auto_finish: bool) {
     let rev_lock = h.state().session.revision();
     h.state_mut()
         .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via_id],"locked":true,"expected_revision":rev_lock}));
-    // Add an unrelated distant visible eligible circular guide on Silkscreen.
+    add_circle_guide(&mut h);
+    check_alt_contact(h, a1, a2);
+}
+
+fn add_circle_guide(h: &mut Harness<'_, PcbApp>) {
+    let target = h.state().views.active.board.target.unwrap().board;
     let silk = h
         .state()
         .session
@@ -352,11 +357,12 @@ fn alt_contact_with_eligible_circle(auto_finish: bool) {
     assert_eq!(h.state().message, None);
     h.query_all_by_label("Fit board").next().unwrap().click();
     h.run();
-    {
-        let view = h.state().session.project().unwrap().board_view(board_target).unwrap();
-        assert_eq!(pcbcraft_engine::board::circular_guide::circles(view).len(), 1, "distant circle must be an eligible guide");
-    }
+    let board_target = h.state().views.active.board.target.unwrap();
+    let view = h.state().session.project().unwrap().board_view(board_target).unwrap();
+    assert_eq!(pcbcraft_engine::board::circular_guide::circles(view).len(), 1, "distant circle must be an eligible guide");
+}
 
+fn check_alt_contact(mut h: Harness<'_, PcbApp>, a1: Point, a2: Point) {
     let rev2 = h.state().session.revision();
     // Start mid-segment on a1's vertical leg and head straight across y=-2.54mm through the locked via
     // to land on a2's vertical leg (same-net mid-segment contact).
@@ -550,6 +556,135 @@ fn continued_off_contact_survives_reenable_and_later_cleanup() {
 }
 
 #[test]
+fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    let a = p(2_540_000, -5_080_000);
+    let b = p(7_620_000, a.y_nm);
+    let c = p(b.x_nm, -2_540_000);
+    let trunk = add_horizontal_trunk(&mut h, a1, a2, a.y_nm, 250_000);
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    let detour = p(8_890_000, -3_810_000);
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[b,detour,c],"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let routing = &mut h.state_mut().preferences.routing;
+    routing.auto_finish_on_contact = false;
+    routing.auto_remove_loops = false;
+    routing.modifier_loop_removal = true;
+    routing.remove_loops_modifier = RouteClickModifier::AltShift;
+    h.key_press(Key::X);
+    h.run();
+    for point in [a, p(a.x_nm, -8_890_000), p(b.x_nm, -8_890_000), c] {
+        click_route(&mut h, point);
+    }
+    let fixed = h.state().views.active.board.tracks.fixed_route_points().unwrap();
+    assert_eq!(fixed.last(), Some(&c));
+    assert!(!fixed.contains(&b));
+    h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, Key::Enter);
+    wait_for_loop_preview(&mut h);
+    let preview = h.state().views.active.board.tracks.loop_removal_preview_for_test().unwrap();
+    assert_eq!(preview.removed_segments.len(), 2);
+    assert!(preview.removed_segments.iter().all(|s| s.start == detour || s.end == detour));
+    h.run_steps(40);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(tracks(&h).iter().any(|t| t.id == trunk));
+    assert!(!tracks(&h).iter().any(|t| t.start == detour || t.end == detour));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+#[test]
+fn stationary_via_uses_its_own_toggle_and_backspace_history() {
+    for (disabled, back) in [(true, false), (false, false), (true, true)] {
+        let TwoNetBoard { mut h, .. } = two_net_board();
+        let top = layer_named(&h, "Top");
+        let bottom = layer_named(&h, "Bottom");
+        let a = p(2_540_000, -5_080_000);
+        let b = p(10_160_000, a.y_nm);
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"layer":top,"width_nm":250_000,"points":[a,b,a],"layer_changes":[{"at":1,"layer":bottom}],
+                "via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev}),
+        );
+        assert_eq!(h.state().message, None);
+        h.run();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let old = tracks(&h);
+        let revision = h.state().session.revision();
+        h.state_mut().preferences.routing.auto_finish_on_contact = false;
+        h.state_mut().preferences.routing.auto_remove_loops = disabled;
+        h.key_press(Key::X);
+        h.run();
+        click_route(&mut h, p(a.x_nm, -8_890_000));
+        click_route(&mut h, a);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+        h.run();
+        h.key_press(Key::V);
+        h.run_steps(40);
+        assert_eq!(h.state().views.active.board.active_layer.as_ref(), Some(&bottom));
+        if disabled {
+            h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+            h.run();
+        }
+        if back {
+            h.key_press(Key::Backspace);
+            h.run();
+            assert_eq!(h.state().views.active.board.active_layer.as_ref(), Some(&top));
+            h.key_press(Key::V);
+            h.run_steps(40);
+        }
+        h.key_press(Key::Enter);
+        h.run_steps(40);
+        assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+        let after = tracks(&h);
+        let keep = disabled && !back;
+        assert!(old.iter().all(|t| after.iter().any(|new| new.id == t.id) == keep));
+        assert_eq!(vias(&h).len(), if keep { 2 } else { 1 });
+        assert!(vias(&h).iter().any(|via| via.at == a));
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+#[test]
+fn circle_approach_publishes_the_previewed_loop_cleanup() {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    let a = p(2_540_000, -5_080_000);
+    let b = p(12_700_000, a.y_nm);
+    add_horizontal_trunk(&mut h, a1, a2, a.y_nm, 250_000);
+    add_circle_guide(&mut h);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let original = tracks(&h);
+    let revision = h.state().session.revision();
+    h.key_press(Key::X);
+    h.run();
+    for point in [a, p(a.x_nm, -8_890_000), p(b.x_nm, -8_890_000)] {
+        click_route(&mut h, point);
+    }
+    click_route_with_modifiers(&mut h, b, Modifiers::ALT);
+    right_click_route(&mut h, b);
+    click(&mut h, "Follow circle");
+    click_route(&mut h, p(14_500_000, -10_000_000));
+    assert!(h.state().views.active.board.tracks.radius.approaching());
+    let aim = p(16_000_000, -7_620_000);
+    h.hover_at(at(&h, aim));
+    h.run_steps(60);
+    let preview = h.state().views.active.board.tracks.loop_removal_preview_for_test().unwrap();
+    assert_eq!(preview.removed_segments.len(), 1);
+    assert_eq!((preview.removed_segments[0].start, preview.removed_segments[0].end), (a, b));
+    assert_eq!(h.state().session.revision(), revision);
+    click_route(&mut h, aim);
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    assert_trunk_replaced(&original, &tracks(&h), a, b);
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+#[test]
 fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
     for held in [true, false] {
         let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
@@ -635,7 +770,7 @@ fn rounded_replacement_previews_and_commits_in_one_undo() {
 
 #[test]
 fn modifier_finish_at_fixed_contact_only_cleans_the_terminal_span() {
-    for menu in [false, true] {
+    for (menu, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
         let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
@@ -668,6 +803,24 @@ fn modifier_finish_at_fixed_contact_only_cleans_the_terminal_span() {
             }
         } else {
             h.key_press_modifiers(modifiers, Key::Enter);
+        }
+        for _ in 0..300 {
+            if h.state().views.active.board.tracks.painted_loop_preview() {
+                break;
+            }
+            h.step();
+        }
+        assert_eq!(h.state().session.revision(), revision);
+        assert!(h.state().views.active.board.tracks.painted_loop_preview());
+        let preview = h.state().views.active.board.tracks.loop_removal_preview_for_test().unwrap();
+        assert_eq!(preview.removed_segments.len(), 1);
+        assert_eq!((preview.removed_segments[0].start, preview.removed_segments[0].end), (b, c));
+        if cancel {
+            h.key_press(Key::Escape);
+            h.run_steps(40);
+            assert_eq!(h.state().session.revision(), revision);
+            assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+            continue;
         }
         h.run_steps(40);
         assert_eq!(h.state().session.revision(), revision + 1, "menu={menu}: {:?}", h.state().message);

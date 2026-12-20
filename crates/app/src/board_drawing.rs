@@ -225,8 +225,8 @@ pub(super) struct Command {
     pub(super) source: ViewInput,
     pub(super) id: &'static str,
     pub(super) params: Value,
-    /// Interactive-only route segments that closed loops while cleanup was disabled.
-    pub(super) preserved_segments: Vec<usize>,
+    /// Interactive-only cleanup policy for accepted legs and vias.
+    pub(super) history: pcbcraft_engine::board::track::preparation::RouteHistory,
     /// Keep the original gesture until the engine accepts its creation transaction.
     retry: Option<Draft>,
 }
@@ -234,7 +234,7 @@ pub(super) struct Command {
 impl Command {
     /// Capture a canvas transaction without attaching a drawing creation gesture.
     pub(super) fn new(source: ViewInput, id: &'static str, params: Value) -> Self {
-        Self { source, id, params, preserved_segments: Vec::new(), retry: None }
+        Self { source, id, params, history: Default::default(), retry: None }
     }
 
     /// Restore a rejected creation gesture after dispatch. Editing/deletion commands have no
