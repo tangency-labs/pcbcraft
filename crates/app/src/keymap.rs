@@ -1194,11 +1194,10 @@ impl Keymap {
                 if !is_reserved(&full_chord)
                     && !self.has_clashing_exact_binding(id, &full_chord, ignore)
                     && (exact() || !self.claimed_by_other(id, *key, normalized, ignore, mac, cfg!(target_arch = "wasm32")))
+                    && self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore, mac)
                 {
-                    if self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore, mac) {
-                        matched_index = Some(index);
-                        break;
-                    }
+                    matched_index = Some(index);
+                    break;
                 }
             }
         }
