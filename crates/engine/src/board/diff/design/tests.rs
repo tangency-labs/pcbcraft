@@ -304,11 +304,14 @@ fn saved_addresses_follow_only_the_baseline_upgraded_on_open() {
     let initial = compare_saved(&opened, &original, target, Some(&saved)).unwrap();
     assert_eq!(initial.library.total, 0);
     // A made-up address is not a recognized migration for component matching.
-    assert_eq!(initial.components.rows[0].fields, ["footprint"]);
+    assert!(!initial.matching.shared_history);
+    assert_eq!(initial.components.total, 0);
+    assert_eq!(initial.uncertain.rows[0].candidates.fields, ["footprint"]);
     let baseline = Arc::make_mut(Arc::make_mut(&mut opened.board).baseline.as_mut().unwrap());
     baseline.components.values_mut().next().unwrap().value = "33k".into();
     let updated = compare_saved(&opened, &original, target, Some(&saved)).unwrap();
-    assert_eq!(updated.components.rows[0].fields, ["value", "footprint"]);
+    assert_eq!(updated.components.total, 0);
+    assert_eq!(updated.uncertain.rows[0].candidates.fields, ["value", "footprint"]);
     assert_eq!(updated.library.rows[0].library, "renamed");
     assert!(matches!(updated.library.rows[0].exact_pin, ExactPin::Missing));
 }
