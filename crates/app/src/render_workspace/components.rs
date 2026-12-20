@@ -108,7 +108,8 @@ impl Bodies {
             Some(catalog) => catalog,
             None => {
                 models.retain(PlacedModel::is_embedded);
-                if models.len() > 32 || models.iter().fold(0_u64, |sum, m| sum.saturating_add(m.record.geometry.size_bytes)) > 8 * 1024 * 1024 {
+                let sizes: BTreeMap<_, _> = models.iter().map(|m| (m.group_key(), m.record.geometry.size_bytes)).collect();
+                if sizes.len() > 32 || sizes.values().fold(0_u64, |sum, &size| sum.saturating_add(size)) > 8 * 1024 * 1024 {
                     return result;
                 }
                 empty = Catalog::default();
@@ -127,9 +128,12 @@ impl Bodies {
         // Overlap one expensive embedded import with earlier models. Never start
         // speculative library I/O, or change placement order at the triangle limit.
         let ahead = if previous.is_none() && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            // A model used both ways is listed twice; importing it again ahead would gain nothing.
+            let mut seen = std::collections::BTreeSet::new();
             models
                 .iter()
                 .enumerate()
+                .filter(|(_, m)| seen.insert(m.group_key()))
                 .skip(1)
                 .filter(|(_, m)| (128 * 1024..=2 * 1024 * 1024).contains(&m.record.geometry.size_bytes) && m.is_embedded())
                 .max_by_key(|(_, m)| m.record.geometry.size_bytes)

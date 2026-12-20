@@ -302,3 +302,24 @@ fn assigned_models_come_before_footprint_defaults() {
         assert_eq!(order, [("box-body", vec![placed("override")]), (id, vec![placed("plain")])]);
     }
 }
+
+/// A record that is assigned to one package and the default of another is checked once.
+#[test]
+fn a_record_used_both_ways_is_checked_once() {
+    let parts = [Part { id: "plain", model: Json::Null }, Part { id: "override", model: bound("box-body") }];
+    let mut session = board(&parts, &[("box-body", BOX, "allowed")], library(&[BOX]), Arc::default());
+    let catalog = session.model_catalog();
+    let default = catalog.source_items("native-parts").iter().filter_map(|item| item.model()).find(|model| model.id == "box-body").unwrap();
+    let mut project = session.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    for definition in board.definitions.values_mut() {
+        let fp = Arc::make_mut(definition);
+        crate::board::footprint_assets::default_step::replace(&mut fp.assets, &mut fp.imported_body_models, Some((&default, None))).unwrap();
+    }
+    assert_eq!(project.placed_models_with_catalog(&catalog).len(), 2);
+    session.open_snapshot(project);
+    let mut job = session.model_states_job(&json!({})).unwrap();
+    assert_eq!(job.progress().total, 1);
+    assert!(job.step());
+    assert_eq!(job.take_report().unwrap().counts, BTreeMap::from([(crate::board::model_states::State::Bound, 2)]));
+}

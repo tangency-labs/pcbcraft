@@ -231,6 +231,20 @@ type Reads = BTreeMap<(bool, ModelGroupKey), PlacedModel>;
 const ASSIGNED: bool = false;
 const DEFAULT: bool = true;
 
+/// Join the two entries of a record used both ways, so that a check reads and counts it once.
+fn one_per_record(reads: Reads) -> Vec<PlacedModel> {
+    let mut records: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
+    for ((_, key), mut model) in reads {
+        match records.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().placements.append(&mut model.placements),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(model);
+            }
+        }
+    }
+    records.into_values().collect()
+}
+
 impl Project {
     /// Group visible footprint bodies by digest while retaining each independent transform.
     /// A native binding or explicitly selected library default takes precedence.
@@ -280,7 +294,7 @@ impl Project {
 
     /// Include linked footprint defaults when a library catalog is available.
     pub fn placed_models_with_catalog(&self, catalog: &Catalog) -> Vec<PlacedModel> {
-        self.model_rows(Some(catalog), true).1
+        self.model_rows(Some(catalog), true).1.into_values().collect()
     }
 
     /// Remember embedded model assets an open found with bytes that differ from the record.
@@ -291,7 +305,7 @@ impl Project {
     /// Classify each placed footprint as far as the snapshot can: every state except those that
     /// need bytes read. Returns the rows and, for each pinned record whose bytes must be read,
     /// where they come from and the rows that wait for it.
-    fn model_rows(&self, catalog: Option<&Catalog>, include_packaged: bool) -> (Vec<Row>, Vec<PlacedModel>) {
+    fn model_rows(&self, catalog: Option<&Catalog>, include_packaged: bool) -> (Vec<Row>, Reads) {
         let mut rows = Vec::new();
         let mut reads = Reads::new();
         for footprint in self.board.footprints() {
@@ -403,7 +417,7 @@ impl Project {
             }
             rows.push(row);
         }
-        (rows, reads.into_values().collect())
+        (rows, reads)
     }
 }
 
@@ -423,6 +437,7 @@ impl Session {
         let target = snapshot.resolve_board(params["board"].as_str())?;
         let effective = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?.effective_rules();
         let (rows, pending) = snapshot.model_rows(Some(self.libraries()), false);
+        let pending = one_per_record(pending);
         let total = pending.len();
         Ok(Job {
             source: Source {
