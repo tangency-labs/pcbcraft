@@ -338,7 +338,8 @@ name, such as `copper:mounting:mode` or `opening:mounting_mask:width`.
 Custom dimensions appear after choosing Custom. The pad modal also exposes
 `cancel`. The inline footprint inspector uses
 `footprint_transform:VIEW_ID:FOOTPRINT_ID:KEY` for pose controls and
-`silkscreen`. For one selected capacitor, its **Placement constraints** publish
+`silkscreen`. For one selected capacitor, its **Placement constraints**, in the schematic
+and in PCB Layout, publish
 `properties:decoupling:VIEW_ID:KEY` with `pin`, `limit` and `clear`. Open `pin`
 before clicking `pin:component-N:PIN` for a pin of part `component-N`; see
 [decoupling distance](../pcb/decoupling.md#in-properties).
