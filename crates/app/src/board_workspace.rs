@@ -1007,6 +1007,7 @@ impl PcbApp {
             self.bom_tool(),
             self.variants_tool(),
             self.statistics_tool(),
+            self.mass_tool(),
             self.fabrication_check_tool(),
             #[cfg(not(target_arch = "wasm32"))]
             RibbonTool {
@@ -1023,9 +1024,10 @@ impl PcbApp {
             Some(0) => self.open_bom(),
             Some(1) => self.open_variants(),
             Some(2) => self.open_statistics(),
-            Some(3) => self.open_fabrication_check(),
+            Some(3) => self.open_mass(),
+            Some(4) => self.open_fabrication_check(),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(4) => {
+            Some(5) => {
                 self.message = self.compare_board(ui.ctx(), view, None).err();
             }
             _ => {}
