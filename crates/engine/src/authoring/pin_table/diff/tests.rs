@@ -50,20 +50,26 @@ fn generate_symbol(csv: &str) -> Item {
 #[test]
 fn same_table_reports_lost_alternates_on_the_affected_terminal() {
     let csv = synthetic_csv(1, [2, 0, 0, 0], &[]);
-    let mut symbol = generate_symbol(&csv);
+    let symbol = generate_symbol(&csv);
     let alternate = AlternatePinFunction { name: "UART_TX".into(), electrical_type: ElectricalType::Output };
-    let (id, alternates) = symbol
+    let (id, mut primitive) = symbol
         .objects
-        .iter_mut()
+        .iter()
         .find_map(|(&id, pin)| match pin {
-            Primitive::Pin { number, alternates, .. } if number == "2" => Some((id, alternates)),
+            Primitive::Pin { number, .. } if number == "2" => Some((id, pin.clone())),
             _ => None,
         })
         .unwrap();
-    alternates.push(alternate.clone());
+    if let Primitive::Pin { alternates, .. } = &mut primitive {
+        alternates.push(alternate.clone());
+    }
+    // Use the editor so the draft format is promoted to support alternate functions.
+    let mut editor = Editor::new(symbol, false).unwrap();
+    editor.execute(editor.revision(), Action::Replace { object: id, primitive }).unwrap();
+    let symbol = editor.snapshot();
 
     let mut session = Session::default();
-    let reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": csv, "item": symbol})).unwrap();
+    let reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": csv, "item": *symbol})).unwrap();
     let diff = &reply["diff"];
     assert_eq!(diff["modified_count"], 1);
     assert_eq!(diff["unchanged_count"], 1);
