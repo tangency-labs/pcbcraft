@@ -675,3 +675,64 @@ fn a_group_with_kept_spacing_finishes_on_matching_arc_ends() {
         assert_eq!(met, 1, "a new track ends on the arc at {end:?}");
     }
 }
+
+/// A pair at the edge of a group with kept spacing closes up about its own middle, which moves the middle
+/// of the group. Routed from both sides, every track still ends on the one that comes from the other side.
+#[test]
+fn a_pair_at_the_edge_meets_its_other_half_with_kept_spacing() {
+    // Three rows 2 mm apart from x = 5 mm to x = 25 mm; the nets of the upper two are a pair.
+    let bytes = include_bytes!("../../../../examples/track-group-spacing.pc");
+    let mut h = pair_board(false);
+    h.state_mut().session.open_snapshot(pcbcraft_engine::persistence::decode(bytes).unwrap());
+    h.run();
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    click(&mut h, "Activate layer Top");
+    let rows = [5_000_000, 7_000_000, 9_000_000];
+    let parts = |h: &Harness<'_, PcbApp>, x_nm: i64| -> Vec<String> {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        rows.map(|y_nm| board.footprints().find(|footprint| footprint.position == Point { x_nm, y_nm }).unwrap().id).to_vec()
+    };
+    let (left, right) = (parts(&h, 5_000_000), parts(&h, 25_000_000));
+    let half = json!({
+        "layer": h.state().views.active.board.active_layer, "centerline": [p(5_525_000, rows[1]), p(15_000_000, rows[1])],
+        "gap_nm": 200_000, "pair_gap_nm": 200_000, "keep_start_spacing": true,
+        "starts": left.iter().map(|part| json!({"footprint":part,"pad":"2"})).collect::<Vec<_>>(),
+        "expected_revision": h.state().session.revision(),
+    });
+    h.state_mut().run(ROUTE_BUNDLE, &half);
+    assert_eq!(h.state().message, None);
+    h.run();
+    let ends = |h: &Harness<'_, PcbApp>| -> Vec<Point> {
+        tracks(h).iter().flat_map(|track| [track.start, track.end]).filter(|end| (end.x_nm - 15_000_000).abs() < 10).collect()
+    };
+    assert_eq!(ends(&h).len(), 3);
+    let revision = h.state().session.revision();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    assert!(group(&h).tool);
+    let tool = &mut h.state_mut().views.active.board.tracks.bundle;
+    tool.select(Size::Gap, 200_000).unwrap();
+    tool.select(Size::PairGap, 200_000).unwrap();
+    for part in &right {
+        let pad = pad_center(&h, part, "1");
+        click_board(&mut h, pad);
+        assert_eq!(h.state().message, None);
+    }
+    assert_eq!(group(&h).progress(), (3, false));
+    choose(&mut h, p(20_000_000, rows[1]), "Keep pad spacing");
+    let between = p(15_050_000, rows[1]);
+    previewed(&mut h, between);
+    let request = group(&h).requested().unwrap().clone();
+    assert!(request.get("ends").is_none() && request["keep_start_spacing"] == json!(true), "they run straight on: {request}");
+    click_board(&mut h, between);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    let met = ends(&h);
+    assert_eq!(met.len(), 6);
+    for end in &met {
+        let near = met.iter().filter(|other| (other.x_nm - end.x_nm).abs() <= 3 && (other.y_nm - end.y_nm).abs() <= 3);
+        assert_eq!(near.count(), 2, "each new track ends on an old one: {met:?}");
+    }
+}

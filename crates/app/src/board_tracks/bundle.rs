@@ -92,9 +92,14 @@ impl Draft {
     /// Where the start pads lie across the first leg; until that is fixed, across a leg straight out of
     /// their row.
     fn across(&self) -> Vec<f64> {
-        let pads: Vec<Point> = self.members.iter().map(|member| member.pad.center).collect();
         let out = if self.side_by_side() { (0., 1.) } else { (1., 0.) };
-        places_across(&pads, run_direction(&self.points, &self.steps, 0).unwrap_or(out))
+        self.across_run(run_direction(&self.points, &self.steps, 0).unwrap_or(out))
+    }
+
+    /// Where the start pads lie across a first leg in the unit `direction`.
+    fn across_run(&self, direction: (f64, f64)) -> Vec<f64> {
+        let pads: Vec<Point> = self.members.iter().map(|member| member.pad.center).collect();
+        places_across(&pads, direction)
     }
 
     /// The index of the member on board net `membership`.
@@ -569,12 +574,25 @@ impl BundleTool {
 
     /// The gaps to ask for between the picked tracks, as the command lays them.
     fn gaps(&self) -> Gaps {
+        self.gaps_from(&self.draft.as_ref().map_or_else(Vec::new, Draft::across))
+    }
+
+    /// [`Self::gaps`] for start pads that lie at `across`.
+    fn gaps_from(&self, across: &[f64]) -> Gaps {
         let wide = self.draft.iter().flat_map(|draft| &draft.members).map(|member| member.wide).collect();
         let mut gaps = Gaps::new([self.gap_nm(), self.pair_gap_nm(), self.wide_gap_nm()], self.partners(), wide);
-        if let Some(draft) = self.draft.as_ref().filter(|_| self.keep_spacing) {
-            gaps.keep_starts(&draft.across(), &self.widths());
+        if self.keep_spacing {
+            gaps.keep_starts(across, &self.widths());
         }
         gaps
+    }
+
+    /// How far to the left of the centerline `points` with its sideways `steps` the command lays the
+    /// middle of the tracks; see [`Gaps::middle_shift`].
+    fn middle_shift(&self, (points, steps): (&[Point], &[SidewaysStep])) -> f64 {
+        let Some((draft, direction)) = self.draft.as_ref().zip(run_direction(points, steps, 0)) else { return 0. };
+        let across = draft.across_run(direction);
+        self.gaps_from(&across).middle_shift(&across)
     }
 
     /// The gaps between the neighbours of the picked tracks, from left to right.
@@ -808,14 +826,30 @@ fn target_at(
     }
 }
 
-/// The centerline to `target`, with its sideways steps. `None` over a pad to pick.
-fn course(draft: &Draft, target: &Target, style: Style) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
+/// The centerline to `target`, with its sideways steps. `None` without a draft, over a pad to pick, or
+/// where no centerline to open ends is found that the tracks meet them from.
+/// Where the command lays the tracks beside their centerline, the one to open ends leads as far beside
+/// them, so that tracks running straight on meet them.
+fn course(tool: &BundleTool, target: &Target, style: Style) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
+    let draft = tool.draft.as_ref()?;
     match target {
         Target::Free(point, on_row) => Some(free_course((&draft.course(), &draft.steps), *point, *on_row, style)),
         Target::Pads(pads) => Some(course_to(&draft.course(), &draft.steps, middle(pads.iter().map(|pad| pad.center)), style, false)),
         Target::Open(group, meeting) => {
             let approach = Approach::new(style, draft.side_by_side(), meeting.room_nm);
-            Some(group.course(&draft.course(), &draft.steps, approach))
+            let reach = |left_nm| group.course(&draft.course(), &draft.steps, approach, left_nm);
+            // Which side is left follows from the way the route leaves its pads, which the new end can
+            // change. Without a course that agrees with its own side, the ends are not met.
+            let mut left_nm = 0.;
+            for _ in 0..3 {
+                let line = reach(left_nm);
+                let wanted = tool.middle_shift((&line.0, &line.1));
+                if (wanted - left_nm).abs() <= 1. {
+                    return Some(line);
+                }
+                left_nm = wanted;
+            }
+            None
         }
         Target::Pick(_) => None,
     }
@@ -851,7 +885,7 @@ fn arcs_fit(line: &[Point], style: Style) -> bool {
 /// fewer than two nets, over a pad to pick, or while the centerline has a single point.
 fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry_run: bool) -> Option<Value> {
     let draft = tool.draft.as_ref().filter(|draft| draft.members.len() > 1)?;
-    let (centerline, steps) = course(draft, target, tool.pending.map_or_else(|| tool.style(corners), |(_, _, style)| style))?;
+    let (centerline, steps) = course(tool, target, tool.pending.map_or_else(|| tool.style(corners), |(_, _, style)| style))?;
     if centerline.len() < 2 {
         return None;
     }
@@ -1293,8 +1327,8 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         return;
     }
     state.bundle.pending = None;
+    let Some((points, steps)) = course(&state.bundle, &target, style).filter(|(points, _)| points.len() > 1) else { return };
     let Some(draft) = &mut state.bundle.draft else { return };
-    let Some((points, steps)) = course(draft, &target, style).filter(|(points, _)| points.len() > 1) else { return };
     out.advanced = draft.points != points || draft.steps != steps;
     (draft.points, draft.steps) = (points, steps);
     if finish {
@@ -1391,7 +1425,7 @@ pub(super) fn paint(
         let style = tool.pending.map_or_else(|| tool.style(state.corners), |(_, _, style)| style);
         let mut settled = None;
         if let Some(target) = tool.target.as_ref().filter(|_| draft.members.len() > 1 && tool.box_start.is_none())
-            && let Some((points, steps)) = course(draft, target, style)
+            && let Some((points, steps)) = course(tool, target, style)
         {
             let guide = pair_centerline(&points, &steps, style.sizes.span_nm, style.sizes.radius_nm).unwrap_or(points);
             settled = guide.last().copied();
