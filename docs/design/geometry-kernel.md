@@ -363,26 +363,20 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
 - **Qualification set.** The fixtures cover planes, cylinders, holes, assemblies
   and three units. Cones, spheres, tori, B-spline surfaces, mapped items and
   bodies with voids are read by the kernel but not in the set yet.
-- **Browser 3D and STEP.** The `wasm32-unknown-unknown` compile checks cover
-  the optional `wasm-kernel` feature. The web app leaves it off and links the
-  planar adapter for zone fill. Before enabling solid-body operations:
-  - Account for panics that abort. This is the default on `wasm32`; the guard
-    cannot turn an abort into a `GeometryError`. A panic in a wasm call traps
-    instead. With the kernel enabled and panics aborting, `kernel_crash_test()`
-    returns `operation_failed` without inducing a panic.
-  - Qualify the stack size. SolidCraft's web app at `73bdb6c` links with
-    `-zstack-size=8388608` (8 MiB) in `apps/solidcraft-web/build.rs`. This change
-    does not set that flag in PCBcraft.
-  - Run a kernel-backed STEP round trip in a wasm runtime and measure the size
-    the kernel adds to the linked web build. Neither is covered by the compile
-    checks or by the kernel-less WASI tests.
+- **Browser 3D and STEP.** The editor uses the planar adapter for zone fill.
+  Trunk builds `apps/pcbcraft-step` separately with `wasm-kernel` and an
+  8 MiB stack. The preview worker imports that module on demand after
+  publishing the bare board. A kernel trap can abort a Wasm call, so the
+  editor discards the failed worker and retains the bare board. The
+  `roundtrip` example exercises STEP export, preview import and a bounding
+  box comparison in a Wasm runtime. A single cuboid does not establish a
+  safe stack bound for arbitrary assemblies.
 - **Input size.** `read_step` takes the whole STEP text in memory and has no size
   limit; its bodies and refusals grow with the file. The caller (the later STEP
   import command) bounds the input.
 - **Size.** A probe outside this workspace measured about 9.5 MB added to a
-  native release binary for a full kernel round trip. The browser size is not
-  measured; the kernel should load there only when a 3D view or STEP action
-  needs it.
+  native release binary for a full kernel round trip. For the browser, measure the separate
+  `pcbcraft-step_bg.wasm` asset under the intended optimization settings.
 - **Distance and viewing.** Body distance and a 3D view are not implemented
   here. The substrate tessellation supplies geometry only.
 

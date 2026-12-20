@@ -48,8 +48,10 @@ pub(super) struct PreviewCache {
     target: BoardTarget,
     revision: u64,
     pub(super) thickness: Thickness,
-    stock: BoardMesh,
+    pub(super) stock: BoardMesh,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) meshes: Option<super::components::MeshCache>,
+    #[cfg(not(target_arch = "wasm32"))]
     bodies: Option<(u64, Arc<super::components::Bodies>)>,
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
@@ -79,7 +81,9 @@ impl PreviewCache {
             revision,
             thickness,
             stock,
+            #[cfg(not(target_arch = "wasm32"))]
             meshes: super::components::MeshCache::open(),
+            #[cfg(not(target_arch = "wasm32"))]
             bodies: None,
             base: None,
             artwork: Default::default(),
@@ -93,6 +97,7 @@ impl PreviewCache {
     }
 
     /// Reuse STEP geometry when only board colors, fills or visibility change.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn components(
         &mut self,
         project: &Project,
@@ -220,14 +225,7 @@ impl PreviewCache {
                 }
             }
         }
-        merged.palette = Arc::new(Palette::with_stable(
-            Material::ALL
-                .map(Material::rgba)
-                .into_iter()
-                .chain(colors.0.values().copied())
-                .chain(colors.0.values().copied().map(scene::mask_copper_tint))
-                .collect(),
-        ));
+        merged.palette = palette(colors);
         Ok((*bounds, merged))
     }
 }
@@ -235,4 +233,15 @@ impl PreviewCache {
 /// Convert the shared camera/geometry vector to the GPU's vertex layout.
 pub(super) fn vector(v: Vec3) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]
+}
+
+pub(super) fn palette(colors: &Colors) -> Arc<Palette> {
+    Arc::new(Palette::with_stable(
+        Material::ALL
+            .map(Material::rgba)
+            .into_iter()
+            .chain(colors.0.values().copied())
+            .chain(colors.0.values().copied().map(scene::mask_copper_tint))
+            .collect(),
+    ))
 }

@@ -797,6 +797,41 @@ fn comment(session: &mut Session, mut params: Value) -> uuid::Uuid {
     reply["comment"].as_str().unwrap().parse().unwrap()
 }
 
+#[test]
+fn first_comment_and_custom_placement_columns_merge_in_either_order() {
+    let base = base();
+    let layout = edited(&base, |session| {
+        let (board_id, layer) = {
+            let board = session.project().unwrap().boards().next().unwrap();
+            (board.target.board, board.layers()[0].id)
+        };
+        let params = json!({
+            "recipe": uuid::Uuid::from_u128(81),
+            "content": {
+                "name":"Assembly", "board":board_id, "units":"mm", "file_stem":"assembly",
+                "gerber_layers":[layer], "drill":true, "placement_columns":[{"field":"reference"}]
+            }
+        });
+        apply(session, crate::board::output_recipe::SET_OUTPUT_RECIPE, params);
+    });
+    let commented = edited(&base, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    assert_eq!(parse(&commented).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/79");
+    assert!(parse(&layout).unwrap()[ENTRY_POINT].get("comments").is_none());
+    let expected = decode_documents(&layout).unwrap();
+    let comments = decode_documents(&commented).unwrap();
+    for (ours, theirs) in [(&layout, &commented), (&commented, &layout)] {
+        let merged = merge(&base, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!(entry["format"], "pcbcraft-project/83");
+        assert_eq!(entry["comments"], true);
+        let project = decode_documents(&merged).unwrap();
+        assert_eq!(project.review_comments(), comments.review_comments());
+        assert_eq!(project.output_recipes(), expected.output_recipes());
+    }
+}
+
 /// Both copies add a part with colliding numbers and comment on its pin, pad, symbol and
 /// footprint. Every comment is kept and still follows the part it was written on.
 #[test]
