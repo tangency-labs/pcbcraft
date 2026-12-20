@@ -325,6 +325,7 @@ impl Preparation {
         target: Option<BoardTarget>,
         layer: Option<&str>,
         sizes: (i64, i64, i64),
+        shape_frame: Option<u64>,
     ) -> Option<Result<Completion, String>> {
         let obsolete = self.wanted.as_ref().is_some_and(|w| Some(w.key.source) != source || w.key.layer.as_deref() != layer || w.key.sizes != sizes)
             || self.context.as_ref().is_some_and(|c| !c.source().is_current(session));
@@ -394,7 +395,14 @@ impl Preparation {
             return None;
         }
         if let Some(ready) = self.ready.take() {
-            if ready.key == wanted.key && wanted.commit && !ready.awaiting_preview {
+            // A release can promote a cold Stop, Shove or ordinary reshape before its first
+            // paint. Keep the committed paths visible until this exact report had a frame.
+            let unseen_shape = shape_frame.is_some_and(|frame| {
+                ready.key.command == pcbcraft_engine::RESHAPE_TRACKS
+                    && ready.first_paint.is_none_or(|paint| paint == frame)
+                    && ready.edit.loop_removal_preview().is_some()
+            });
+            if ready.key == wanted.key && wanted.commit && !ready.awaiting_preview && !unseen_shape {
                 let source = wanted.key.source;
                 let route = wanted.route.clone();
                 let command = wanted.key.command;
@@ -529,6 +537,7 @@ impl PcbApp {
             }
             let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
             let validation = tracks.planning.validation_current().then(|| tracks.preparation.validation()).flatten();
+            let deferred_finish = tracks.planning.deferred_finish();
             if let Some(result) = tracks.planning.poll(&self.session, source, layer.as_deref(), sizes, validation) {
                 match result {
                     Ok(planning::Adoption { points, narrowed, replacements, via_moves, action }) => {
@@ -552,12 +561,15 @@ impl PcbApp {
                                         .map_or(NetLoopOverride::Default, |(board, net)| self.board_appearance.net_loop_override(board, net));
                                     let (remove_loops, remove_vias) =
                                         effective_loop_removal(self.preferences.routing, net_override, remove_loops_modifier);
-                                    // Both kinds of approach use the validated policy and the already fixed history.
-                                    draft.preserved_segments.truncate(preserved);
+                                    // A later Finish must see the same disabled crossings as if the click
+                                    // had already settled. Only a finishing click owns its entire new leg.
+                                    if !deferred_finish {
+                                        draft.preserved_segments.truncate(preserved);
+                                    }
                                     let edit = if let Some(original) = original {
                                         tracks.prepare_circle_entry(original, draft, (remove_loops, remove_vias))
                                     } else {
-                                        add(tracks, draft, remove_loops, remove_vias, remove_loops_modifier && fixed_finish)
+                                        add(tracks, draft, remove_loops, remove_vias, remove_loops_modifier && (fixed_finish || deferred_finish))
                                     };
                                     if let Some(mut edit) = edit {
                                         if let Some(target) = target {
@@ -618,7 +630,8 @@ impl PcbApp {
                 && tracks.preparation.wanted.as_ref().is_some_and(|wanted| {
                     wanted.commit && wanted.key.command == pcbcraft_engine::board::track::ROUTE_PAIR && Some(wanted.key.source) == source
                 });
-            let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes);
+            let shape_frame = (!tracks.committed_paths.is_empty()).then(|| ctx.cumulative_frame_nr());
+            let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes, shape_frame);
             if let Some(completion) = completion {
                 let mut route = None;
                 let result = completion.and_then(|completion| {
@@ -765,7 +778,7 @@ mod tests {
     }
     /// Poll the deterministic browser scheduler with the same authority used by the live host.
     fn poll(p: &mut Preparation, s: &Session, view: &EditorView, layer: &str) -> Option<Result<Completion, String>> {
-        p.poll(s, view.input(s), view.board.target, Some(layer), (250_000, 600_000, 300_000))
+        p.poll(s, view.input(s), view.board.target, Some(layer), (250_000, 600_000, 300_000), None)
     }
     /// Only scheduler failures retry on explicit promotion; invalid geometry remains cached.
     #[test]
@@ -1030,9 +1043,9 @@ mod tests {
             let mut p = std::mem::take(&mut view.board.tracks.preparation);
             for _ in 0..30 {
                 let result = if mode == 4 {
-                    p.poll(&s, view.input(&s), view.board.target, Some(&layer), (500_000, 600_000, 300_000))
+                    p.poll(&s, view.input(&s), view.board.target, Some(&layer), (500_000, 600_000, 300_000), None)
                 } else if mode == 5 {
-                    p.poll(&s, view.input(&s), view.board.target, Some("different-layer"), (250_000, 600_000, 300_000))
+                    p.poll(&s, view.input(&s), view.board.target, Some("different-layer"), (250_000, 600_000, 300_000), None)
                 } else if mode == 6 {
                     let mut other = EditorView::new(ViewId(11));
                     other.bind_opened_project(&s);

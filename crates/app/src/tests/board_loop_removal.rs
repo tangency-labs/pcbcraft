@@ -50,6 +50,17 @@ fn click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
     h.run_steps(40);
 }
 
+/// No intermediate hover: the worker cannot have validated this gesture before release.
+fn cold_click(h: &mut Harness<'_, PcbApp>, point: Point, modifiers: Modifiers) {
+    let pos = at(h, point);
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers });
+    }
+    h.step();
+}
+
 fn click_route_with_modifiers(h: &mut Harness<'_, PcbApp>, point: Point, modifiers: Modifiers) {
     let pos = at(h, point);
     h.hover_at(pos);
@@ -217,7 +228,7 @@ fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
 /// A foreign endpoint inside the magnetic pickup radius must not shadow a direct body hit.
 #[test]
 fn foreign_endpoint_does_not_override_same_net_body() {
-    let TwoNetBoard { mut h, a: (a1, a2), b: (b1, _), .. } = two_net_board();
+    let TwoNetBoard { mut h, a: (a1, a2), b: (b1, _), nets: (net_a, net_b) } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     let end = p(10_160_000, -5_080_000);
     let foreign = p(end.x_nm, end.y_nm + 760_000);
@@ -231,6 +242,25 @@ fn foreign_endpoint_does_not_override_same_net_body() {
     h.state_mut().views.active.camera.set_zoom(1.);
     h.run();
     assert!(at(&h, end).distance(at(&h, foreign)) < 8.);
+    // A free draft can pick up B's endpoint while the click on A is still validating.
+    let board = h.state().views.active.board.target.unwrap();
+    h.state_mut().board_appearance.set_net_loop_override(board, net_a, NetLoopOverride::RemoveLoops);
+    h.state_mut().board_appearance.set_net_loop_override(board, net_b, NetLoopOverride::AllowLoops);
+    h.state_mut().preferences.routing.auto_finish_on_contact = false;
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, p(a2.x_nm + 2_540_000, a2.y_nm));
+    cold_click(&mut h, a2, Modifiers::NONE);
+    h.hover_at(at(&h, foreign));
+    h.step();
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((foreign, true)));
+    h.hover_at(at(&h, end));
+    h.run_steps(60);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&a2));
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((end, true)));
+    h.key_press(Key::Escape);
+    h.run();
+    h.state_mut().preferences.routing.auto_finish_on_contact = true;
     h.key_press(Key::X);
     h.run();
     click_route(&mut h, p(2_540_000, end.y_nm));
@@ -284,11 +314,14 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
     h.run();
 
     for auto_finish in [true, false] {
-        alt_contact_with_eligible_circle(auto_finish);
+        alt_contact_with_eligible_circle(auto_finish, None);
+    }
+    for cleanup in [false, true] {
+        alt_contact_with_eligible_circle(true, Some(cleanup));
     }
 }
 
-fn alt_contact_with_eligible_circle(auto_finish: bool) {
+fn alt_contact_with_eligible_circle(auto_finish: bool, shift_cleanup: Option<bool>) {
     let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     h.state_mut().preferences.routing.auto_remove_loops = false;
@@ -315,7 +348,15 @@ fn alt_contact_with_eligible_circle(auto_finish: bool) {
     h.state_mut()
         .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via_id],"locked":true,"expected_revision":rev_lock}));
     add_circle_guide(&mut h);
-    check_alt_contact(h, a1, a2);
+    if let Some(cleanup) = shift_cleanup {
+        let routing = &mut h.state_mut().preferences.routing;
+        routing.modifier_loop_removal = true;
+        if !cleanup {
+            routing.continue_past_contact_modifier = RouteClickModifier::AltShift;
+            routing.remove_loops_modifier = RouteClickModifier::CtrlAlt;
+        }
+    }
+    check_alt_contact(h, a1, a2, shift_cleanup);
 }
 
 fn add_circle_guide(h: &mut Harness<'_, PcbApp>) {
@@ -362,7 +403,7 @@ fn add_circle_guide(h: &mut Harness<'_, PcbApp>) {
     assert_eq!(pcbcraft_engine::board::circular_guide::circles(view).len(), 1, "distant circle must be an eligible guide");
 }
 
-fn check_alt_contact(mut h: Harness<'_, PcbApp>, a1: Point, a2: Point) {
+fn check_alt_contact(mut h: Harness<'_, PcbApp>, a1: Point, a2: Point, shift_cleanup: Option<bool>) {
     let rev2 = h.state().session.revision();
     // Start mid-segment on a1's vertical leg and head straight across y=-2.54mm through the locked via
     // to land on a2's vertical leg (same-net mid-segment contact).
@@ -380,6 +421,27 @@ fn check_alt_contact(mut h: Harness<'_, PcbApp>, a1: Point, a2: Point) {
         "holding Alt over empty space with the distant visible circle should activate temporary circle follow"
     );
     assert_eq!(h.state().session.revision(), rev2, "hovering with Alt must not edit the board");
+    if let Some(cleanup) = shift_cleanup {
+        let original = tracks(&h);
+        cold_click(&mut h, contact_pt, Modifiers::ALT | Modifiers::SHIFT);
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(100);
+        let state = &h.state().views.active.board.tracks;
+        assert!(!state.radius.active);
+        if cleanup {
+            assert_eq!(h.state().session.revision(), rev2 + 1, "{:?}", h.state().message);
+            assert!(!state.routing());
+            let after = tracks(&h);
+            assert!(original.iter().any(|t| !after.iter().any(|new| new.id == t.id)));
+            assert!(after.iter().filter(|t| !original.iter().any(|old| old.id == t.id)).count() >= 3);
+        } else {
+            let points = state.fixed_route_points().unwrap();
+            assert!(points.len() >= before_pts + 3);
+            assert_eq!(points.last(), Some(&contact_pt));
+            assert_eq!(h.state().session.revision(), rev2);
+        }
+        return;
+    }
     // Keep Alt held across frames as the pointer reaches contact_pt: the configured contact
     // continuation gesture must take precedence and let walkaround plan the 3+ section detour.
     let contact_pos = at(&h, contact_pt);
@@ -557,6 +619,12 @@ fn continued_off_contact_survives_reenable_and_later_cleanup() {
 
 #[test]
 fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
+    for pending in [false, true] {
+        check_interior_closure(pending);
+    }
+}
+
+fn check_interior_closure(pending: bool) {
     let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     let a = p(2_540_000, -5_080_000);
     let b = p(7_620_000, a.y_nm);
@@ -579,12 +647,18 @@ fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
     routing.remove_loops_modifier = RouteClickModifier::AltShift;
     h.key_press(Key::X);
     h.run();
-    for point in [a, p(a.x_nm, -8_890_000), p(b.x_nm, -8_890_000), c] {
+    for point in [a, p(a.x_nm, -8_890_000), p(b.x_nm, -8_890_000)] {
         click_route(&mut h, point);
     }
-    let fixed = h.state().views.active.board.tracks.fixed_route_points().unwrap();
-    assert_eq!(fixed.last(), Some(&c));
-    assert!(!fixed.contains(&b));
+    if pending {
+        cold_click(&mut h, c, Modifiers::NONE);
+        assert!(h.state().views.active.board.tracks.committing());
+    } else {
+        click_route(&mut h, c);
+        let fixed = h.state().views.active.board.tracks.fixed_route_points().unwrap();
+        assert_eq!(fixed.last(), Some(&c));
+        assert!(!fixed.contains(&b));
+    }
     h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, Key::Enter);
     wait_for_loop_preview(&mut h);
     let preview = h
@@ -685,6 +759,20 @@ fn circle_approach_publishes_the_previewed_loop_cleanup() {
     click_route(&mut h, p(14_500_000, -10_000_000));
     assert!(h.state().views.active.board.tracks.radius.approaching());
     let aim = p(16_000_000, -7_620_000);
+    h.hover_at(at(&h, aim));
+    wait_for_loop_preview(&mut h);
+    assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_some());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+    h.run_steps(40);
+    assert!(!h.state().preferences.routing.auto_remove_loops);
+    assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_none());
+    right_click_route(&mut h, aim);
+    click_menu_item(&mut h, "Auto-clean up tracks");
+    assert!(h.state().preferences.routing.auto_remove_loops);
+    assert!(h.state().views.active.board.tracks.radius.approaching());
+    right_click_route(&mut h, aim);
+    click_menu_item(&mut h, "Remove loops with vias");
+    assert!(!h.state().preferences.routing.remove_loops_with_vias);
     h.hover_at(at(&h, aim));
     h.run_steps(60);
     let preview = h.state().views.active.board.tracks.loop_removal_preview_for_test().unwrap();
@@ -1440,14 +1528,43 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     assert_eq!(h.state().session.revision(), rev0);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 
+    // The release itself first enables cleanup. Even a promoted candidate must be visible
+    // before it can publish, and Escape after that first paint must still revoke it.
+    use crate::board_tracks::DragPolicy;
+    for policy in [DragPolicy::Route(Mode::Highlight), DragPolicy::Route(Mode::Shove), DragPolicy::Stop] {
+        h.state_mut().views.active.board.tracks.drag_policy = policy;
+        h.state_mut().preferences.routing.auto_remove_loops = false;
+        h.state_mut().preferences.routing.modifier_loop_removal = true;
+        h.hover_at(at(&h, drag_mid));
+        h.run();
+        h.key_press(Key::D);
+        h.run_steps(6);
+        cold_click(&mut h, target_mid, Modifiers::ALT | Modifiers::SHIFT);
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        for _ in 0..600 {
+            if h.state().views.active.board.tracks.painted_loop_preview() {
+                break;
+            }
+            h.step();
+        }
+        assert_eq!(h.state().session.revision(), rev0);
+        let state = &h.state().views.active.board.tracks;
+        assert!(state.painted_loop_preview(), "{policy:?}: {:?} {state:?}", h.state().message);
+        assert_eq!(state.loop_removal_preview_for_test().unwrap().removed_tracks, upper_ids);
+        h.key_press(Key::Escape);
+        h.run_steps(40);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+    h.state_mut().views.active.board.tracks.drag_policy = DragPolicy::Route(Mode::Highlight);
+    h.state_mut().preferences.routing.auto_remove_loops = true;
+    h.state_mut().preferences.routing.modifier_loop_removal = false;
     // Drag and click to commit: removes upper detour in 1 undo step, and single Undo restores.
     h.hover_at(at(&h, drag_mid));
     h.run();
     h.key_press(Key::D);
     h.run_steps(6);
-    h.hover_at(at(&h, target_mid));
-    wait_for_loop_preview(&mut h);
-    drop_shaped_track(&mut h, target_mid);
+    cold_click(&mut h, target_mid, Modifiers::NONE);
+    super::board_tracks::settle_copper_release(&mut h, rev0);
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), rev0 + 1);
     let after_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();

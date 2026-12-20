@@ -116,6 +116,14 @@ impl RouteNet {
         self.net_id.is_some() || self.membership.is_some() || self.name.is_some()
     }
 
+    fn accepts_contact(&self, contact: &RouteContact, connectivity: Option<&Connectivity>) -> bool {
+        if !self.identified() {
+            return true;
+        }
+        let other = Self::from_contact(Some(contact), connectivity);
+        !other.identified() || self.matches_net(other.net_id, other.membership, other.name.as_ref(), other.island)
+    }
+
     fn matches_track(&self, track_id: Uuid, connectivity: Option<&Connectivity>) -> bool {
         let Some(conn) = connectivity else {
             return false;
@@ -1172,7 +1180,9 @@ impl State {
 
     /// Old segments and vias that committing the current prepared route or drag would remove.
     pub(super) fn loop_removal_preview(&self) -> Option<pcbcraft_engine::board::track::preparation::LoopRemovalPreview> {
-        (self.draft.is_some() || self.segment.is_some() || self.committed.is_some()).then(|| self.preparation.loop_removal_preview()).flatten()
+        (self.draft.is_some() || self.segment.is_some() || self.committed.is_some() || !self.committed_paths.is_empty())
+            .then(|| self.preparation.loop_removal_preview())
+            .flatten()
     }
 
     #[cfg(test)]
@@ -1362,7 +1372,7 @@ impl State {
         layer: &str,
     ) -> (Point, Option<RouteContact>) {
         let snapped =
-            self.snap_route_target(SnapResult { point: candidate.0, contact: candidate.1, mid_segment: false }, pointer, camera, rect, layer);
+            self.snap_route_target(SnapResult { point: candidate.0, contact: candidate.1, mid_segment: false }, pointer, camera, rect, layer, None);
         (snapped.point, snapped.contact)
     }
 
@@ -1382,6 +1392,7 @@ impl State {
     ) -> bool {
         if let Some(latched) = &self.snap
             && latched.layer == layer
+            && draft.route_net.accepts_contact(&latched.contact, connectivity)
             && camera.screen(latched.point, rect).distance(pointer) <= SNAP_PX * 1.5
         {
             return true;
@@ -1389,9 +1400,18 @@ impl State {
         route_target(pointer, camera, rect, view, layer, snap_to_grid, false, Some(&draft.route_net), connectivity).contact.is_some()
     }
 
-    fn snap_route_target(&mut self, candidate: SnapResult, pointer: Pos2, camera: &Camera, rect: Rect, layer: &str) -> SnapResult {
+    fn snap_route_target(
+        &mut self,
+        candidate: SnapResult,
+        pointer: Pos2,
+        camera: &Camera,
+        rect: Rect,
+        layer: &str,
+        connectivity: Option<&Connectivity>,
+    ) -> SnapResult {
         if let Some(latched) = &self.snap
             && latched.layer == layer
+            && self.draft.as_ref().is_none_or(|draft| draft.route_net.accepts_contact(&latched.contact, connectivity))
             && camera.screen(latched.point, rect).distance(pointer) <= SNAP_PX * 1.5
         {
             return SnapResult { point: latched.point, contact: Some(latched.contact.clone()), mid_segment: false };
@@ -1679,11 +1699,8 @@ fn route_target(
             (distance <= SNAP_PX).then_some((distance, point, RouteContact::Copper(id)))
         });
     // Filter before ranking or latching: an ineligible endpoint must not mask a body hit.
-    let eligible = pads.chain(ends).filter(|(_, _, contact)| {
-        let Some(active) = active_net.filter(|net| !starting && net.identified()) else { return true };
-        let other = RouteNet::from_contact(Some(contact), connectivity);
-        !other.identified() || active.matches_net(other.net_id, other.membership, other.name.as_ref(), other.island)
-    });
+    let eligible =
+        pads.chain(ends).filter(|(_, _, contact)| starting || active_net.is_none_or(|active| active.accepts_contact(contact, connectivity)));
     if let Some((_, point, contact)) = eligible.min_by(|a, b| a.0.total_cmp(&b.0)) {
         return SnapResult { point, contact: Some(contact), mid_segment: false };
     }
@@ -2168,7 +2185,14 @@ pub(super) fn interact(
     if state.radius.active {
         // Unsupported shortcuts belong to this frame, never to a later tool or selection.
         state.take_key_requests();
-        return radius::interact(ui, response, camera, state, radius::Input { view, active, hidden, source, enabled, popup_suspended, connectivity });
+        return radius::interact(
+            ui,
+            response,
+            camera,
+            state,
+            radius::Input { view, active, hidden, source, enabled, popup_suspended, connectivity },
+            routing,
+        );
     }
     let mut out = Interaction::default();
     if !state.preparation.committing() {
@@ -2441,7 +2465,7 @@ pub(super) fn interact(
             let finish_loops = routing.modifier_loop_removal && finish_remove_loops_modifier;
             if let Some(pointer) = pointer {
                 let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
-                let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer);
+                let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
                 let (at, contacted) = (snapped.point, snapped.contact.is_some());
                 state.preview_target = Some((at, contacted));
                 state.last_preview = Some((at, contacted));
@@ -2485,7 +2509,7 @@ pub(super) fn interact(
         {
             let layer = draft.layer.clone();
             let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
-            let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
+            let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer, connectivity);
             let at = snapped.point;
             state.preview_target = Some((at, snapped.contact.is_some()));
             let bend = state.bend();
@@ -2522,7 +2546,7 @@ pub(super) fn interact(
             // The menu was opened on the canvas preview. Use the same target and
             // validation as a finishing click before adopting any displacements.
             let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
-            let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer);
+            let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
             let at = snapped.point;
             let remove_loops_modifier = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
             let bend = state.bend();
@@ -2573,7 +2597,7 @@ pub(super) fn interact(
             return out;
         }
         let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
-        let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer);
+        let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
         let (at, contact) = (snapped.point, snapped.contact);
         match state.draft.take() {
             None => match state.new_draft(view, source, layer, at, contact, connectivity) {
@@ -3742,7 +3766,7 @@ pub(super) fn prepare_preview(
             let layer = draft.layer.clone();
             let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
             let (candidate, middle) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
-            let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
+            let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer, connectivity);
             state.last_preview_net = RouteNet::from_contact(snapped.contact.as_ref(), connectivity);
             let at = snapped.point;
             state.preview_target = Some((at, snapped.contact.is_some()));
@@ -3802,15 +3826,15 @@ pub(super) fn prepare_preview(
                 draft.route_net.net_id.or(destination).map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
             let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, remove_loops_modifier);
             apply_loop_params(&mut params, remove_loops, remove_vias);
-            if state
-                .preparation
-                .request(
-                    draft.route_command(params, remove_loops_modifier && path.len() == draft.points.len()),
-                    active.map(str::to_owned),
-                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                    false,
-                )
-                .is_ok()
+            let edit = if state.planning.deferred_finish() {
+                // Replay the captured click exactly as adoption will, before applying Enter.
+                let mut landed = draft.clone();
+                landed.adopt_path(path, state.width_nm, plan.narrowed);
+                landed.route_command(params, remove_loops_modifier)
+            } else {
+                draft.route_command(params, remove_loops_modifier && path.len() == draft.points.len())
+            };
+            if state.preparation.request(edit, active.map(str::to_owned), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), false).is_ok()
             {
                 state.planning.mark_preparation_requested();
             }
@@ -4042,7 +4066,7 @@ pub(super) fn paint_draft(
         let (at, contacted) = state.preview_target.filter(|_| state.draft.is_some()).unwrap_or_else(|| {
             let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
             let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
-            let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
+            let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer, connectivity);
             (snapped.point, snapped.contact.is_some())
         });
         (pointer, at, contacted)

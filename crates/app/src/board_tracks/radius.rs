@@ -173,7 +173,14 @@ pub(super) struct Input<'a> {
 
 /// Capture each click against one revision and layer. Pointer changes coalesce on the existing
 /// preparation queue; blocked clicks retain the draft so the user can move to a clear sweep.
-pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
+pub(super) fn interact(
+    ui: &mut Ui,
+    response: &Response,
+    camera: &Camera,
+    state: &mut State,
+    input: Input<'_>,
+    routing: RoutingPreferences,
+) -> Interaction {
     let Input { view, active, hidden, source, enabled, popup_suspended, .. } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if !can_route(view, active, hidden) {
@@ -182,7 +189,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     if state.radius.guided {
-        return guided::interact(ui, response, camera, state, input);
+        return guided::interact(ui, response, camera, state, input, routing);
     }
     if state.radius.start.as_ref().is_some_and(|(old, layer, _)| Some(*old) != source || Some(layer.as_str()) != active)
         || active.is_none_or(|layer| hidden.contains(layer))

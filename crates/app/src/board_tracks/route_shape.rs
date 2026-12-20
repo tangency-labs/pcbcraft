@@ -60,7 +60,9 @@ impl State {
                 })
             });
         if self.radius.temporary() {
-            if exit_follow {
+            // A chord change and its release can arrive together. Hand the click back to
+            // ordinary placement instead of consuming it as a modifier-only guide exit.
+            if exit_follow && !(place && over_contact) {
                 return self.resume_follow(input.view, source, layer, held, input.connectivity);
             }
             if over_contact {

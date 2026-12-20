@@ -230,24 +230,46 @@ impl Guide {
 
 /// Cache source candidates once per revision, then capture a visible circumference. The start
 /// and destination snap to existing copper, while the analytic solver calculates tangent joins.
-pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
+pub(super) fn interact(
+    ui: &mut Ui,
+    response: &Response,
+    camera: &Camera,
+    state: &mut State,
+    input: Input<'_>,
+    routing: RoutingPreferences,
+) -> Interaction {
+    enum Action {
+        Resume,
+        Edit(ShapeAction),
+    }
     let Input { view, active, hidden, source, enabled, popup_suspended, connectivity } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if enabled && let (Some(source), Some(layer)) = (source, active) {
         let action = menu::named_context(response, format!("canvas_menu:{}:circle", source.view().0), |ui| {
             if MenuItem::new("Route normally").tool_icon(ToolIcon::Track).shortcut("X").enabled(!state.committing()).show(ui) {
-                return Some(true);
+                return Some(Action::Resume);
             }
-            MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(false)
+            if state.radius.approaching() {
+                return shape_menu(ui, routing, &state.loop_toggle_key).map(Action::Edit);
+            }
+            MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(Action::Edit(ShapeAction::Cancel))
         })
         .and_then(|menu| menu.inner);
-        if let Some(resume) = action {
-            if resume {
-                if let Err(error) = state.resume_route(view, source, layer, connectivity) {
-                    out.error = Some(error);
+        if let Some(action) = action {
+            match action {
+                Action::Resume => {
+                    if let Err(error) = state.resume_route(view, source, layer, connectivity) {
+                        out.error = Some(error);
+                    }
                 }
-            } else {
-                state.escape();
+                Action::Edit(ShapeAction::Cancel) => {
+                    state.escape();
+                }
+                Action::Edit(toggle) => {
+                    out.toggle_auto_remove_loops = toggle == ShapeAction::ToggleAutoCleanup;
+                    out.toggle_remove_loops_with_vias = toggle == ShapeAction::ToggleRemoveLoopsWithVias;
+                    state.invalidate_preview_preparation();
+                }
             }
             return out;
         }

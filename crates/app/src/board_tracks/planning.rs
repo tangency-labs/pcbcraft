@@ -335,6 +335,14 @@ impl Planning {
         let action = wanted.action.as_ref()?;
         Some(wanted.finish_remove_loops_modifier || matches!(action, Action::Vertex { remove_loops_modifier: true, .. }))
     }
+    /// An explicit finish after a nonfinishing click revises the terminal contact, not
+    /// closures earlier on the captured leg. Keep this distinction through a section replan.
+    pub(super) fn deferred_finish(&self) -> bool {
+        self.wanted.as_ref().is_some_and(|wanted| {
+            wanted.finish_requested
+                && (wanted.first_section_replan || matches!(wanted.action, Some(Action::Vertex { finish: false, .. } | Action::NextSection { .. })))
+        })
+    }
     /// Retain Enter/double-click finishing while an already captured vertex is still pending.
     /// Via actions keep their separate layer-transition intent.
     pub(super) fn finish_pending_vertex(&mut self, remove_loops_modifier: bool) {

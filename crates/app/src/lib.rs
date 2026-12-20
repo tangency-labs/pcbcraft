@@ -3722,7 +3722,9 @@ impl PcbApp {
             }
             self.view_preset_shortcuts(ctx, self.views.active.id());
             self.views.active.board.tracks.connected_requested = self.keymap.consume(ctx, keymap::BOARD_SELECT_CONNECTED);
-            if (self.views.active.board.tracks.tool || self.views.active.board.tracks.dragging())
+            if (self.views.active.board.tracks.tool
+                || self.views.active.board.tracks.dragging()
+                || self.views.active.board.tracks.radius.approaching())
                 && self.keymap.consume(ctx, keymap::BOARD_TOGGLE_LOOP_REMOVAL)
             {
                 self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;
