@@ -609,8 +609,9 @@ fn zone_only_contact_requires_ready_fill_and_marks_member_routed() {
     let kept = fixture.propose(json!({}));
     assert_eq!(kept["proposals"], json!({"rows":[],"omitted":0}));
     assert_eq!(kept["skipped"]["rows"].as_array().unwrap().len(), 1);
+    let skip = &kept["skipped"]["rows"][0];
     assert_eq!(
-        (kept["skipped"]["rows"][0]["footprint"].as_str(), kept["skipped"]["rows"][0]["unit"].as_str(), kept["skipped"]["rows"][0]["reason"].as_str()),
+        (skip["footprint"].as_str(), skip["unit"].as_str(), skip["reason"].as_str()),
         (Some(fixture.footprint.as_str()), Some("a"), Some("routed"))
     );
     let included = fixture.propose(json!({"include_routed":true}));
