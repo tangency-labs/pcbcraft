@@ -1189,6 +1189,34 @@ mod tests {
         (h, doc_id)
     }
 
+    /// The starter symbol of an empty editor is clean, but a pin table staged on it is work to keep, so
+    /// closing asks until the staged table is cleared.
+    #[test]
+    fn a_pin_table_staged_on_the_starter_is_unsaved_work() {
+        let mut app = PcbApp::default();
+        app.enter_workspace(&Context::default(), "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        let id = app.library_editors.active.unwrap();
+        assert!(!app.library_editors.document_unsaved(id));
+        app.begin_library_pin_table(id).unwrap();
+        let Dialog::LibraryPinTable(draft) = &mut app.dialog else { panic!("expected pin table dialog") };
+        draft.raw_text = synthetic_256_csv(false);
+        draft.recompute();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1024.0, 820.0))
+            .with_context_setup(pcbcraft_chrome::install)
+            .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        h.get_by_label("Stage pin table").scroll_to_me();
+        h.run();
+        click(&mut h, "Stage pin table");
+        let app = h.state_mut();
+        assert!(!app.library_editors.documents[&id].session.dirty());
+        assert!(app.library_editors.document_unsaved(id) && app.library_editors.has_unpublished_work(id));
+        assert!(app.library_editors.close(id, false).is_err());
+        app.clear_staged_pin_table(id);
+        app.library_editors.close(id, false).unwrap();
+    }
+
     fn click_at(h: &mut Harness<'_, PcbApp>, pos: egui::Pos2) {
         h.hover_at(pos);
         h.run();

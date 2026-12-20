@@ -106,9 +106,21 @@ impl<T> Deref for PaintHighlight<T> {
     }
 }
 
+/// Only an edit selection can reveal components in 3D. Even removing the last inspected
+/// pin or pad is an inspection event, not a new selection of the retained components.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FollowEvent {
+    Selection,
+    Inspection,
+    Net,
+}
+
 /// A reveal addresses one live recipient and expires on input/revision or policy changes.
 #[derive(Debug)]
 struct PendingReveal {
+    // Manual navigation while a replacement preview loads supersedes the selection.
+    render_camera: Option<solidcraft_viewport::Camera>,
+    waiting_for_preview: bool,
     source: ViewInput,
     target: ViewInput,
     policy: SelectionFollow,
@@ -813,7 +825,7 @@ impl EditorViews {
         let Some(source) = self.active.input(session) else {
             return;
         };
-        self.schedule_follow(source, session, policy, false);
+        self.schedule_follow(source, session, policy, FollowEvent::Selection);
     }
 
     /// Cancel the transient probe and any camera moves it queued.
@@ -825,14 +837,18 @@ impl EditorViews {
     /// Queue a net probe through the same directional policy and view lifetime as selection.
     pub(super) fn schedule_net_follow(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) {
         self.pending_reveal.clear();
-        if let Some(source) = self.view(id).and_then(|view| view.input(session)) {
-            self.schedule_follow(source, session, policy, true);
+        if let Some(source) = self
+            .view(id)
+            .and_then(|view| if view.render.is_some() { view.layer_color_input(session).map(|(input, _)| input) } else { view.input(session) })
+        {
+            self.schedule_follow(source, session, policy, FollowEvent::Net);
         }
     }
 
-    /// Queue a single reveal for each eligible visible pane. Net probes only follow across
-    /// workspaces, while ordinary selection also follows between views of the same workspace.
-    fn schedule_follow(&mut self, source: ViewInput, session: &Session, policy: SelectionFollow, net: bool) {
+    /// Queue one reveal per eligible visible pane. Editor net probes cross workspaces.
+    /// Render probes and ordinary selections can also reach editors in the same workspace.
+    fn schedule_follow(&mut self, source: ViewInput, session: &Session, policy: SelectionFollow, event: FollowEvent) {
+        let net = event == FollowEvent::Net;
         let from_primary = self.in_primary_pane(source.view());
         for id in self.hosts.values().flat_map(|host| host.layout.visible_views()) {
             let allowed = match policy {
@@ -843,14 +859,19 @@ impl EditorViews {
             };
             if id != source.view()
                 && allowed
-                && let Some(view) = self.view(id).filter(|view| {
-                    self.view(source.view())
-                        .is_some_and(|origin| origin.shares_project(view, session) && (!net || origin.workspace != view.workspace))
-                })
-                && let Some(target) = view.input(session)
+                && let Some(view) = self.view(id)
+                && let Some(target) = if cfg!(not(target_arch = "wasm32")) && view.render.is_some() {
+                    // Read-only board token, not permission to edit through the auxiliary pane.
+                    view.layer_color_input(session).filter(|_| event == FollowEvent::Selection).map(|(input, _)| input)
+                } else {
+                    view.input(session).filter(|_| {
+                        self.view(source.view()).is_some_and(|origin| !net || origin.render.is_some() || origin.workspace != view.workspace)
+                    })
+                }
             {
                 let inspection = !net && self.view(source.view()).is_some_and(|view| !view.inspection.is_empty());
-                self.pending_reveal.insert(id, PendingReveal { source, target, policy, net, inspection });
+                let render_camera = view.render.as_ref().map(|state| state.reveal_camera());
+                self.pending_reveal.insert(id, PendingReveal { render_camera, waiting_for_preview: false, source, target, policy, net, inspection });
             }
         }
     }
@@ -997,7 +1018,7 @@ impl EditorViews {
         self.report_probe = None;
         self.pending_reveal.clear();
         if let Some(source) = self.view(id).and_then(|view| view.input(session)) {
-            self.schedule_follow(source, session, policy, false);
+            self.schedule_follow(source, session, policy, FollowEvent::Inspection);
         }
     }
 
@@ -1098,33 +1119,164 @@ impl EditorViews {
         let Some((source, workspace)) = self.probe_source(id, session) else {
             return Default::default();
         };
-        match workspace {
-            Workspace::Schematic => session
-                .project()
-                .and_then(|p| p.board_view(self.view(id)?.board.target?))
-                .map_or_else(Default::default, |board| board.footprints_for_selection(&source.schematic.selection)),
-            Workspace::Board if self.view(id).is_some_and(|target| target.board.target == source.board.target) => source.board.probe_footprints(),
-            Workspace::Board => Default::default(),
+        footprints_on(source, workspace, self.view(id).and_then(|view| view.board.target), session)
+    }
+
+    /// Footprints 3D pane `id` highlights on the board it shows, by the rules a PCB Layout view of
+    /// that board paints with: a current report's counterparts on that board, otherwise the latest
+    /// PCB Layout selection on that board or the latest schematic selection projected onto it.
+    /// The pane holds no project input, so its board must instead still be in this opening.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn render_highlight(&self, id: ViewId, session: &Session) -> BTreeSet<String> {
+        let Some(target) = self.view(id).and_then(|view| view.render.as_ref()?.target()) else {
+            return BTreeSet::new();
+        };
+        if self.owner(id).is_none() || session.project().and_then(|project| project.board_view(target)).is_none() {
+            return BTreeSet::new();
         }
+        if let Some(probe) = self.report_probe.as_ref().filter(|probe| self.probe_is_current(probe, session)) {
+            return if probe.board == target { (*probe.footprints).clone() } else { BTreeSet::new() };
+        }
+        let Some((source_id, workspace)) = self.selection_source else {
+            return BTreeSet::new();
+        };
+        match self.view(source_id) {
+            Some(source) if source_id != id && self.owner(source_id).is_some() && source.input(session).is_some() => {
+                footprints_on(source, workspace, Some(target), session)
+            }
+            _ => BTreeSet::new(),
+        }
+    }
+
+    /// The PCB Layout view a 3D pane selects in: the latest selection source when it shows the
+    /// pane's board, otherwise a visible PCB Layout view of that board, otherwise a cached one.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_layout_view(&self, id: ViewId, session: &Session) -> Result<ViewId, String> {
+        let target = self.view(id).and_then(|view| view.render.as_ref()?.target()).ok_or("Choose a board for this 3D view first.")?;
+        let shows = |candidate: ViewId| {
+            self.owner(candidate).is_some()
+                && self.view(candidate).is_some_and(|view| {
+                    view.render.is_none() && view.workspace == Workspace::Board && view.board.target == Some(target) && view.input(session).is_some()
+                })
+        };
+        let source = self.selection_source.map(|(view, _)| view);
+        let visible = self.hosts.values().flat_map(|host| host.layout.visible_views());
+        let cached = std::iter::once(self.active.id()).chain(self.rest.keys().copied());
+        source
+            .into_iter()
+            .chain(visible)
+            .chain(cached)
+            .find(|&candidate| shows(candidate))
+            .ok_or_else(|| "Open PCB Layout for this board to select its parts from 3D.".to_owned())
+    }
+
+    /// Modified picks extend the receiving layout's edit selection, not a report, schematic
+    /// cross-probe or selected reference that happens to highlight a body in 3D.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn render_edit_selection(&self, id: ViewId, session: &Session) -> Result<&BTreeSet<String>, String> {
+        let layout = self.render_layout_view(id, session)?;
+        Ok(&self.view(layout).ok_or("The addressed view closed")?.board.selection)
+    }
+
+    /// Select footprints from 3D pane `id` in the PCB Layout view of its board, through the same
+    /// checks and selection change as `view.select_footprints` addressed to that view. This is view
+    /// state only: the project and its history are unchanged. Returns the view that selected.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn select_from_render(
+        &mut self,
+        id: ViewId,
+        wanted: BTreeSet<String>,
+        session: &Session,
+        policy: SelectionFollow,
+    ) -> Result<ViewId, String> {
+        let layout = self.render_layout_view(id, session)?;
+        self.check_footprint_selection(layout, &wanted, session)?;
+        let previous = self.active.id();
+        self.bind(layout);
+        self.active.cancel_gesture();
+        self.select_board(wanted, session, policy);
+        // The pane where the click originated must not follow its own selection.
+        self.pending_reveal.remove(&id);
+        self.bind(previous);
+        Ok(layout)
+    }
+
+    /// Refuse footprints that view `id`'s board, Selection filters or locked-part setting leave
+    /// out, before any selection changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn check_footprint_selection(&self, id: ViewId, wanted: &BTreeSet<String>, session: &Session) -> Result<(), String> {
+        let state = self.view(id).ok_or("The addressed view closed")?;
+        let board = state.board.target.and_then(|target| session.project()?.board_view(target));
+        if wanted.iter().any(|id| board.and_then(|board| board.footprint_locked(id)).is_none()) {
+            return Err("Some of those footprints aren't on this view's board. Inspect the project for current IDs.".to_owned());
+        }
+        if !wanted.is_empty() && !state.filters.footprints {
+            return Err("Footprint selection is disabled in this view".into());
+        }
+        if !state.filters.include_locked && wanted.iter().any(|id| board.and_then(|board| board.footprint_locked(id)) == Some(true)) {
+            return Err("Locked footprint selection is disabled in this view".into());
+        }
+        Ok(())
     }
 
     /// Consume a reveal once, after the target host supplies geometry. Stale inputs, changed
     /// policies, closed hosts and a pruned source inspection discard it, and each target uses
     /// its own coordinate system.
     fn reveal_for(&mut self, id: ViewId, session: &Session, policy: SelectionFollow, appearance: &crate::board_appearance::Appearance) -> bool {
-        let Some(pending) = self.pending_reveal.remove(&id) else {
+        let target = self.view(id).and_then(|view| view.input(session));
+        let Some(pending) = self.take_reveal(id, session, policy, target) else {
             return false;
         };
-        if pending.policy != policy
-            || self.owner(id).is_none()
-            || self.owner(pending.source.view()).is_none()
-            || !self.view(pending.source.view()).is_some_and(|view| view.accepts(pending.source, session))
-            || pending.inspection && self.view(pending.source.view()).is_some_and(|view| view.inspection.is_empty())
-            || !self.view(id).is_some_and(|view| view.accepts(pending.target, session))
+        if pending.net { self.reveal_net(id, session, pending, appearance) } else { self.reveal_highlight(id, session, policy) }
+    }
+
+    /// Consume only a current read-only board reveal; render panes have no editor input.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take_render_reveal(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
+        let target = self.view(id).and_then(|view| view.layer_color_input(session)).map(|(input, _)| input);
+        let Some(pending) = self.take_reveal(id, session, policy, target) else { return false };
+        let Some(state) = self.view(id).and_then(|view| view.render.as_ref()) else { return false };
+        // An additive edit can restore its inspection after scheduling the selection.
+        // Do not defer or pan to the retained components in place of exact counterparts.
+        if pending.net
+            || pending.inspection
+            || self.view(pending.source.view()).is_some_and(|source| !source.inspection.is_empty())
+            || state.cancel_reveal()
         {
             return false;
         }
-        if pending.net { self.reveal_net(id, session, pending, appearance) } else { self.reveal_highlight(id, session, policy) }
+        if !state.preview_current(session) {
+            // Only the preview worker needs to wake us. Revalidate the same token on its next paint.
+            self.pending_reveal.insert(id, PendingReveal { waiting_for_preview: true, ..pending });
+            return false;
+        }
+        true
+    }
+
+    /// A preview worker wakes its own pane. Only unvisited recipients need a cross-host wake.
+    pub(super) fn reveal_needs_repaint(&self) -> bool {
+        self.pending_reveal.values().any(|pending| !pending.waiting_for_preview)
+    }
+
+    /// Discard a queued pan if its source, recipient, policy or inspection has changed.
+    fn take_reveal(&mut self, id: ViewId, session: &Session, policy: SelectionFollow, target: Option<ViewInput>) -> Option<PendingReveal> {
+        let pending = self.pending_reveal.remove(&id)?;
+        if pending.policy != policy
+            || pending
+                .render_camera
+                .is_some_and(|pose| self.view(id).and_then(|v| v.render.as_ref()).is_none_or(|state| state.reveal_camera() != pose))
+            || self.owner(id).is_none()
+            || self.owner(pending.source.view()).is_none()
+            || !self.view(pending.source.view()).is_some_and(|view| {
+                view.accepts(pending.source, session)
+                    || (pending.net && view.render.is_some() && view.layer_color_input(session).is_some_and(|(input, _)| input == pending.source))
+            })
+            || pending.inspection && self.view(pending.source.view()).is_some_and(|view| view.inspection.is_empty())
+            || target != Some(pending.target)
+        {
+            return None;
+        }
+        Some(pending)
     }
 
     /// Bring a matching net into the receiving pane. If the current schematic sheet has
@@ -1302,7 +1454,10 @@ impl EditorViews {
             && let Some(source) = self.view(source).and_then(|view| view.input(session))
             && let Some(target) = self.view(shown).and_then(|view| view.input(session))
         {
-            self.pending_reveal.insert(shown, PendingReveal { source, target, policy, net: false, inspection: inspecting });
+            self.pending_reveal.insert(
+                shown,
+                PendingReveal { render_camera: None, waiting_for_preview: false, source, target, policy, net: false, inspection: inspecting },
+            );
         }
         true
     }
@@ -2503,7 +2658,7 @@ impl PcbApp {
             ui.ctx().request_repaint();
         }
         self.sync_library_focus();
-        if !self.views.pending_reveal.is_empty() {
+        if self.views.reveal_needs_repaint() {
             // A selection in the later-painted pane must wake the earlier target host.
             self.repaint_editors(ui.ctx());
         }
@@ -2594,6 +2749,20 @@ impl PcbApp {
             }
         }
         pick.map(|pick| (source, pick))
+    }
+}
+
+/// The footprints on the board `target` that a selection in `source`, made in its `workspace`,
+/// corresponds to: a schematic selection's placed footprints on that board, or a board
+/// selection's footprints when it was made on that same board.
+fn footprints_on(source: &EditorView, workspace: Workspace, target: Option<BoardTarget>, session: &Session) -> BTreeSet<String> {
+    match workspace {
+        Workspace::Schematic => session
+            .project()
+            .and_then(|p| p.board_view(target?))
+            .map_or_else(Default::default, |board| board.footprints_for_selection(&source.schematic.selection)),
+        Workspace::Board if target == source.board.target => source.board.probe_footprints(),
+        Workspace::Board => Default::default(),
     }
 }
 
