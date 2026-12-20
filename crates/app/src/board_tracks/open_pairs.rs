@@ -437,7 +437,9 @@ impl OpenGroup {
         }
         let asked = |gaps_nm: [i64; 3]| Meeting { gaps_nm, ends, room_nm: if ends { uneven } else { 0 } };
         let want_nm = old_nm.map(|old_nm| old_nm.map(|old_nm| old_nm - widen_nm));
-        let like_asked = (0..3).all(|kind| want_nm[kind].is_none_or(|want_nm| (want_nm - asked_nm[kind]).abs() as f64 <= STRAIGHT_NM));
+        // By its pitch, not its gap: start pads can keep tracks as far apart as the ends whatever gap is asked for.
+        let pitch = |pair: &[Across]| gaps.pitch([pair[0].net, pair[1].net], [pair[0].width_nm, pair[1].width_nm], widen_nm);
+        let like_asked = across.windows(2).all(|pair| (pitch(pair) - (pair[1].beside - pair[0].beside)).abs() <= STRAIGHT_NM);
         let laid_nm = [0, 1, 2].map(|kind| old_nm[kind].unwrap_or(asked_nm[kind] + widen_nm));
         // Start pads that keep the tracks farther apart than the ends take them off the ends.
         let laid = |pair: &[Across]| {
@@ -457,7 +459,7 @@ impl OpenGroup {
                 )),
             });
         }
-        let (off, span) = off(&|pair| gaps.pitch([pair[0].net, pair[1].net], [pair[0].width_nm, pair[1].width_nm], widen_nm));
+        let (off, span) = off(&pitch);
         let extent = across.last()?.beside - across.first()?.beside;
         (self.joints.is_some() && extent <= span * 3.)
             .then(|| Ok(Meeting { gaps_nm: asked_nm, ends: true, room_nm: (off + uneven as f64).ceil() as i64 }))
@@ -907,6 +909,10 @@ mod tests {
         let spread = OpenGroup { ends: [0, 1_000_000, 2_000_000, 3_000_000].map(|x_nm| p(x_nm, 0)).to_vec(), ..even.clone() };
         assert_eq!(spread.meet(&all_tracks(1_000_000.)), meeting(false, 0));
         assert_eq!(spread.meet(&all_tracks(900_000.)), None);
+        // Rounded bends laid the old tracks a few nanometres farther apart than the pads. The gap makes up for it.
+        let widened = OpenGroup { ends: [0, 1_000_006, 2_000_012, 3_000_018].map(|x_nm| p(x_nm, 0)).to_vec(), ..even.clone() };
+        let gaps_nm = widened.meet(&all_tracks(1_000_000.)).unwrap().unwrap().gaps_nm;
+        assert_eq!(gaps_nm[GapKind::Tracks as usize] + widened.width_nm, 1_000_006);
         assert_eq!(spread.meet(&Wanted { widen_nm: 6, ..all_tracks(1_000_000.) }), meeting(false, 0), "rounded bends keep the pads' distance");
         // Lanes 1 mm apart reach 1.5 mm to either side, and the ends 1 mm.
         assert_eq!(group.meet(&kept(1_000_000.)), meeting(true, 500_000));
