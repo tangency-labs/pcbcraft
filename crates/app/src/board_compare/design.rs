@@ -21,7 +21,7 @@ impl Source {
     ];
 
     pub(super) fn key(self) -> &'static str {
-        Self::ALL.into_iter().find(|(source, ..)| *source == self).unwrap().1
+        Self::ALL.into_iter().find(|(source, ..)| *source == self).map_or("board", |(_, key, _)| key)
     }
 }
 
