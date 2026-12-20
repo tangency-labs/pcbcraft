@@ -574,9 +574,9 @@ fn a_worker_fill_replaces_the_fill_inside_planning() {
 
     for removed in [true, false] {
         if removed {
-            run(&mut s, crate::board::fill::UNFILL_ZONES, json!({"board":b}));
+            s.execute(crate::board::fill::UNFILL_ZONES, &json!({"board":b})).unwrap();
         } else {
-            run(&mut s, crate::board::fill::REFILL_ZONES, json!({"board":b}));
+            s.execute(crate::board::fill::REFILL_ZONES, &json!({"board":b})).unwrap();
             s.open_snapshot(crate::persistence::decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap());
         }
         let mut params = params.clone();
