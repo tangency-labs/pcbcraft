@@ -328,7 +328,8 @@ impl Editors {
         self.active = id;
         Ok(())
     }
-    /// Enter a definition workspace by resuming its last document or creating its first one.
+    /// Enter a definition workspace by resuming its last document or creating its first one,
+    /// which counts as unsaved only once it is edited.
     /// Failed creation, including the document limit, retains the previous workspace.
     pub(super) fn enter(&mut self, kind: Kind) -> Result<(), String> {
         if self.active_kind() == Some(kind) {
@@ -339,7 +340,7 @@ impl Editors {
             .or_else(|| self.documents.iter().rev().find(|(_, doc)| doc.session.snapshot().kind == kind).map(|(id, _)| *id));
         match id {
             Some(id) => self.focus(Some(id)),
-            None => self.open(Item::new(kind)?, false).map(|_| ()),
+            None => self.admit(Session::starter(Item::new(kind)?)?, None).map(|_| ()),
         }
     }
 
@@ -419,6 +420,11 @@ impl Editors {
     /// [`Self::open`] for an item that takes the place of the document `replacing`. The caller
     /// closes that document right after this succeeds, so it does not count towards the limit.
     fn open_replacing(&mut self, item: Item, saved: bool, replacing: Option<u64>) -> Result<u64, String> {
+        self.admit(Session::new(item, saved)?, replacing)
+    }
+    /// Show a session as a document, within the limits and unless its item is already open.
+    fn admit(&mut self, session: Session, replacing: Option<u64>) -> Result<u64, String> {
+        let item = session.snapshot();
         let documents = self.documents.keys().filter(|id| Some(**id) != replacing).count();
         let parts = self.parts.keys().filter(|id| Some(**id) != replacing).count();
         if documents >= 4 || documents + parts >= 8 {
@@ -439,7 +445,7 @@ impl Editors {
                 user_artwork_paths: None,
                 reference_images: Default::default(),
                 assembly_label_preview: None,
-                session: Session::new(item, saved)?,
+                session,
                 publish_source: None,
                 local_target: None,
                 local: None,
