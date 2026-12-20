@@ -158,6 +158,10 @@ impl CheckJob {
         fill: Option<std::sync::Arc<super::super::fill::Fill>>,
         zone_problems: Vec<super::super::fill::Problem>,
     ) -> Self {
+        let found = match snapshot.board_view(target) {
+            Some(view) => Findings::with_waivers(Page::default(), view),
+            None => Findings::new(Page::default()),
+        };
         Self {
             source: CheckSource {
                 fill_authority: snapshot.fill_authority(),
@@ -183,7 +187,7 @@ impl CheckJob {
             cursor: (0, 1),
             work: 0,
             projection: Default::default(),
-            found: Findings::new(Page::default()),
+            found,
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,

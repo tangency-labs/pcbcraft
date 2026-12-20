@@ -215,18 +215,21 @@ fn optional(params: &Value, name: &str) -> Result<Option<i64>, CommandError> {
 
 /// Findings that mean design checking could not verify the whole board.
 fn incomplete_verification_error(report: &Report) -> Option<CommandError> {
-    for (kind, reason) in [
-        (Kind::ZoneFillUnavailable, "zone fill is unavailable"),
-        (Kind::NoOutline, "the board has no closed outline"),
-        (Kind::UnsupportedGeometry, "the board has unsupported geometry"),
-        (Kind::NetClassConflict, "the board has conflicting net-class rules"),
-        (Kind::UnsupportedNetClasses, "the board has unsupported net-class rules"),
-    ] {
-        if report.counts.get(&kind).copied().unwrap_or(0) > 0 {
-            return Some(CommandError::Unavailable(format!("cannot verify stitching vias: {reason}")));
-        }
-    }
-    None
+    let kind = report.counts.iter().find_map(|(&kind, &count)| (count > 0 && kind.is_incomplete()).then_some(kind))?;
+    let reason = match kind {
+        Kind::ZoneFillUnavailable => "zone fill is unavailable",
+        Kind::NetClassConflict => "the board has conflicting net-class rules",
+        Kind::UnsupportedNetClasses => "the board has unsupported net-class rules",
+        Kind::UnsupportedGeometry => "the board has unsupported geometry",
+        Kind::UnconnectedUnavailable => "unrouted connections could not be checked",
+        Kind::NoOutline => "the board has no closed outline",
+        Kind::SilkscreenUnavailable => "silkscreen clearance could not be checked",
+        Kind::MaskSliverUnavailable => "solder mask slivers could not be checked",
+        Kind::ParallelRunUnavailable => "parallel run limits could not be checked",
+        Kind::DecouplingUnavailable => "decoupling ties could not be checked",
+        _ => "design checking was incomplete",
+    };
+    Some(CommandError::Unavailable(format!("cannot verify stitching vias: {reason}")))
 }
 
 /// Baseline DRC summary used to detect any new board-level finding introduced by stitching,

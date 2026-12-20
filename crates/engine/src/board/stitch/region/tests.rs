@@ -642,3 +642,278 @@ fn stitching_keeps_shared_fill_cache_across_undo() {
     s.apply("edit.undo", &Value::Null).unwrap();
     assert!(!view(&s).zone_fill_enabled(), "undoing stitch_zones must not clear session-wide unfill_zones");
 }
+
+/// Run `CheckJob::for_snapshot_with_fill` to completion on the session's current snapshot using
+/// the same precomputed fill and diagnostics path used by zone stitching.
+fn snapshot_drc_report(s: &Session) -> Report {
+    let snapshot = s.snapshot().unwrap();
+    let target = snapshot.board_target().unwrap();
+    let board = snapshot.board_view(target).unwrap();
+    let effective = board.effective_rules();
+    let fill = crate::board::fill::compute(board).unwrap();
+    let canceled = AtomicBool::new(false);
+    let mut work = std::pin::pin!(diagnostics_for_fill_incremental(board, &fill, &canceled));
+    let mut cx = Context::from_waker(Waker::noop());
+    let problems = loop {
+        if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
+            break result.unwrap();
+        }
+    };
+    let mut job = CheckJob::for_snapshot_with_fill(snapshot, target, effective, Some(fill), problems);
+    while !job.step(1) {}
+    job.take_report().unwrap()
+}
+
+/// Inject an unrepresentable relative paste ratio on a polygon pad so pad mask-opening
+/// derivation fails while copper fill still succeeds.
+fn inject_pad_aperture_error(s: &mut Session, clear_silkscreen: bool) {
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let board = Arc::make_mut(&mut project.board);
+    for def in board.definitions.values_mut() {
+        let def = Arc::make_mut(def);
+        if clear_silkscreen {
+            def.silkscreen.clear();
+            def.reference = None;
+        }
+        def.format = crate::board::definition::POLYGON_PAD_FORMAT.into();
+        def.pads[0].shape = crate::board::definition::PadShape::Polygon {
+            points: Arc::from([Point { x_nm: -500_000, y_nm: -500_000 }, Point { x_nm: 500_000, y_nm: -500_000 }, Point { x_nm: 0, y_nm: 500_000 }]),
+            stroke_nm: 0,
+        };
+        def.pads[0].corner_radius_nm = 0;
+        def.pads[0].update_polygon_envelope();
+        def.pads[0].process = Some(crate::board::pad_process::Process { paste_ratio_ppm: Some(-100_000), ..Default::default() });
+    }
+    s.open_snapshot(Arc::new(project));
+}
+
+/// `incomplete_verification_error` uses the shared `Kind::is_incomplete` predicate for every
+/// incomplete DRC kind (with a specific reason for each) and ignores every complete kind.
+#[test]
+fn incomplete_verification_guard_covers_all_incomplete_drc_kinds() {
+    let (s, _, _) = two_zone_fixture();
+    let mut report = view(&s).check_design(view(&s).effective_rules().values);
+    let mut incomplete_count = 0usize;
+    for kind in Kind::ALL {
+        report.counts.clear();
+        report.counts.insert(kind, 1);
+        let error = incomplete_verification_error(&report);
+        if kind.is_incomplete() {
+            incomplete_count += 1;
+            let Some(CommandError::Unavailable(msg)) = error else {
+                panic!("{kind:?}: expected Unavailable, got {error:?}");
+            };
+            assert!(msg.starts_with("cannot verify stitching vias: "), "{kind:?}: {msg}");
+            assert!(!msg.contains("design checking was incomplete"), "{kind:?}: {msg}");
+        } else {
+            assert!(error.is_none(), "{kind:?} should not fail incomplete verification: {error:?}");
+        }
+    }
+    assert_eq!(incomplete_count, 10);
+}
+
+/// Every incomplete DRC kind previously omitted from the stitch guard (`UnconnectedUnavailable`,
+/// `ParallelRunUnavailable`, `DecouplingUnavailable`, `SilkscreenUnavailable`, and
+/// `MaskSliverUnavailable`) refuses stitching as `Unavailable` and leaves the revision unchanged.
+#[test]
+fn all_omitted_incomplete_drc_kinds_refuse_stitching_without_editing() {
+    let incomplete_kinds = |s: &Session| {
+        let report = view(s).check_design(view(s).effective_rules().values);
+        report.counts.iter().filter_map(|(&kind, &count)| (count > 0 && kind.is_incomplete()).then_some(kind)).collect::<Vec<_>>()
+    };
+
+    // 1. UnconnectedUnavailable: board with footprints and no accepted connectivity baseline.
+    {
+        let (mut s, zones, _) = two_zone_fixture();
+        let mut project = (*s.snapshot().unwrap()).clone();
+        Arc::make_mut(&mut project.board).baseline = None;
+        s.open_snapshot(Arc::new(project));
+        assert_eq!(incomplete_kinds(&s), vec![Kind::UnconnectedUnavailable]);
+        let revision = s.revision();
+        let error = stitch(&mut s, zones, json!({})).unwrap_err();
+        assert!(matches!(&error, CommandError::Unavailable(msg) if msg.contains("unrouted connections could not be checked")), "{error:?}");
+        assert_eq!(s.revision(), revision);
+    }
+
+    // 2. ParallelRunUnavailable: saved parallel-run rule referencing a missing net class.
+    {
+        let (mut s, zones, _) = two_zone_fixture();
+        let board = view(&s).target.board;
+        s.apply(crate::SET_RULES, &json!({"board":board,"rules":Rules::default(),"expected_revision":s.revision()})).unwrap();
+        let mut project = (*s.snapshot().unwrap()).clone();
+        Arc::make_mut(&mut project.board).rules.as_mut().unwrap().parallel_runs.push(crate::board::rules::ParallelRun {
+            classes: [Some(Uuid::from_u128(0xdead)), None],
+            layers: crate::board::rules::ParallelLayers::Same,
+            gap_nm: 300_000,
+            length_nm: 1_000_000,
+        });
+        s.open_snapshot(Arc::new(project));
+        assert_eq!(incomplete_kinds(&s), vec![Kind::ParallelRunUnavailable]);
+        let revision = s.revision();
+        let error = stitch(&mut s, zones, json!({})).unwrap_err();
+        assert!(matches!(&error, CommandError::Unavailable(msg) if msg.contains("parallel run limits could not be checked")), "{error:?}");
+        assert_eq!(s.revision(), revision);
+    }
+
+    // 3. DecouplingUnavailable: decoupling tie targeting a pin on no net.
+    {
+        let (mut s, zones, _) = two_zone_fixture();
+        let ids: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| format!("component-{}", sym.component)).collect();
+        s.apply(crate::decoupling::EDIT, &json!({"ties":[{"capacitor":ids[1],"part":ids[0],"pins":["2"]}],"expected_revision":s.revision()}))
+            .unwrap();
+        assert_eq!(incomplete_kinds(&s), vec![Kind::DecouplingUnavailable]);
+        let revision = s.revision();
+        let error = stitch(&mut s, zones, json!({})).unwrap_err();
+        assert!(matches!(&error, CommandError::Unavailable(msg) if msg.contains("decoupling ties could not be checked")), "{error:?}");
+        assert_eq!(s.revision(), revision);
+    }
+
+    // 4. SilkscreenUnavailable: legend ink present with an unresolvable pad process aperture.
+    {
+        let (mut s, zones, _) = two_zone_fixture();
+        inject_pad_aperture_error(&mut s, false);
+        let kinds = incomplete_kinds(&s);
+        assert!(kinds.contains(&Kind::SilkscreenUnavailable), "{kinds:?}");
+        assert!(!kinds.contains(&Kind::MaskSliverUnavailable), "{kinds:?}");
+        let revision = s.revision();
+        let error = stitch(&mut s, zones, json!({})).unwrap_err();
+        assert!(matches!(error, CommandError::Unavailable(_)), "{error:?}");
+        assert_eq!(s.revision(), revision);
+    }
+
+    // 5. MaskSliverUnavailable: min_mask_sliver_nm configured with no legend ink and an
+    //    unresolvable pad process aperture.
+    {
+        let (mut s, zones, _) = two_zone_fixture();
+        let board = view(&s).target.board;
+        s.apply(
+            crate::SET_RULES,
+            &json!({"board":board,"rules":Rules::default(),"solder_mask":{"min_mask_sliver_nm":100_000},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        inject_pad_aperture_error(&mut s, true);
+        let kinds = incomplete_kinds(&s);
+        assert!(kinds.contains(&Kind::MaskSliverUnavailable), "{kinds:?}");
+        assert!(!kinds.contains(&Kind::SilkscreenUnavailable), "{kinds:?}");
+        let revision = s.revision();
+        let error = stitch(&mut s, zones, json!({})).unwrap_err();
+        assert!(matches!(error, CommandError::Unavailable(_)), "{error:?}");
+        assert_eq!(s.revision(), revision);
+    }
+}
+
+/// `CheckJob::for_snapshot_with_fill` applies board waivers identically to ordinary `check_design`
+/// (both active and stale waivers), and stitching compares active findings cleanly.
+#[test]
+fn snapshot_check_job_matches_ordinary_drc_with_active_and_stale_waivers() {
+    use crate::board::drc::waivers::{Stale, WAIVE_FINDING};
+
+    let (mut s, zones, _) = two_zone_fixture();
+    let board = view(&s).target.board;
+    let [via_a, via_b] = [10_000_000, 14_000_000].map(|y_nm| {
+        let at = Point { x_nm: 20_000_000, y_nm };
+        s.apply(crate::ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":450_000,"expected_revision":s.revision()})).unwrap();
+        view(&s).vias().iter().find(|via| via.at == at).unwrap().id.to_string()
+    });
+
+    let initial = s.check_design(&json!({})).unwrap();
+    let find_ring = |report: &Value, item: &str| {
+        report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["kind"] == "annular_ring" && v["items"] == json!([item]))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing annular_ring for {item}: {report:#}"))
+    };
+    let finding_a = find_ring(&initial, &via_a);
+    let finding_b = find_ring(&initial, &via_b);
+    for finding in [&finding_a, &finding_b] {
+        s.apply(WAIVE_FINDING, &json!({"board":board,"finding":finding,"reason":"Accepted ring","expected_revision":s.revision()})).unwrap();
+    }
+    // Make `via_b` worse (65 um ring < accepted 75 um ring) so its waiver becomes stale.
+    s.apply(crate::SET_VIA_SIZE, &json!({"vias":[via_b],"via_diameter_nm":580_000,"via_drill_nm":450_000,"expected_revision":s.revision()})).unwrap();
+
+    let ordinary = s.check_design(&json!({})).unwrap();
+    let snapshot_report = snapshot_drc_report(&s);
+    assert_eq!(json!(snapshot_report), ordinary);
+    assert_eq!(snapshot_report.waived.len(), 1);
+    assert_eq!(snapshot_report.waived[0].finding.items, vec![via_a.clone()]);
+    assert_eq!(snapshot_report.stale_waivers.len(), 1);
+    assert_eq!(snapshot_report.stale_waivers[0].status, Stale::Worse);
+    assert_eq!(snapshot_report.stale_waivers[0].waiver.items, vec![via_b.clone()]);
+    assert_eq!(snapshot_report.counts.get(&Kind::AnnularRing).copied().unwrap_or(0), 1);
+
+    let result = stitch(&mut s, zones, json!({})).unwrap();
+    assert!(result["stitching"]["placed"].as_u64().unwrap() > 0, "{result:#}");
+    let after = s.check_design(&json!({})).unwrap();
+    assert_eq!(after["waived"].as_array().unwrap().len(), 1);
+    assert_eq!(after["stale_waivers"].as_array().unwrap().len(), 1);
+    assert_eq!(after["stale_waivers"][0]["status"], "worse");
+    assert_eq!(after["counts"]["annular_ring"], 1);
+}
+
+/// With `MAX_WAIVERS` (= `MAX_LISTED` = 1,000) waived findings and one active off-board finding,
+/// both ordinary DRC and snapshot checking list only the active findings without truncation, so
+/// stitching succeeds instead of refusing as truncated.
+#[test]
+fn waived_findings_at_listing_limit_do_not_truncate_stitching() {
+    use crate::board::drc::{
+        MAX_LISTED,
+        waivers::{MAX_WAIVERS, Waiver},
+    };
+
+    assert_eq!(MAX_WAIVERS, 1_000);
+    assert_eq!(MAX_LISTED, 1_000);
+    let (mut s, zones, _) = two_zone_fixture();
+    let base_total = view(&s).check_design(view(&s).effective_rules().values).total;
+
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let board = Arc::make_mut(&mut project.board);
+    let mut waivers = Vec::with_capacity(MAX_WAIVERS);
+    for index in 0..=(MAX_WAIVERS as u128) {
+        let at = Point { x_nm: 100_000_000 + (index % 40) as i64 * 2_000_000, y_nm: 100_000_000 + (index / 40) as i64 * 2_000_000 };
+        let via_id = Uuid::from_u128((1 << 100) + index);
+        board.vias.push(Via {
+            id: via_id,
+            net_assignment: None,
+            locked: false,
+            stitch_group: None,
+            protection: None,
+            at,
+            diameter_nm: 600_000,
+            drill_nm: 300_000,
+            test_points: Default::default(),
+        });
+        if (index as usize) < MAX_WAIVERS {
+            waivers.push(Waiver {
+                id: Uuid::from_u128((2 << 100) + index),
+                kind: Kind::OutsideBoard,
+                items: vec![via_id.to_string()],
+                measure: None,
+                at,
+                reason: "Accepted off-board fixture via".into(),
+            });
+        }
+    }
+    board.vias.sort_by_key(|via| via.id);
+    board.waivers = Arc::new(waivers);
+    s.open_snapshot(Arc::new(project));
+
+    let ordinary = s.check_design(&json!({})).unwrap();
+    let snapshot_report = snapshot_drc_report(&s);
+    assert_eq!(json!(snapshot_report), ordinary);
+    assert_eq!(snapshot_report.waived.len(), MAX_WAIVERS);
+    assert!(snapshot_report.stale_waivers.is_empty());
+    assert_eq!(snapshot_report.counts.get(&Kind::OutsideBoard).copied().unwrap_or(0), 1);
+    assert_eq!(snapshot_report.total, base_total + 1);
+    assert_eq!(snapshot_report.violations.len(), snapshot_report.total);
+
+    let result = stitch(&mut s, zones, json!({})).unwrap();
+    assert!(result["stitching"]["placed"].as_u64().unwrap() > 0, "{result:#}");
+    let after = view(&s).check_design(view(&s).effective_rules().values);
+    assert_eq!(after.waived.len(), MAX_WAIVERS);
+    assert!(after.stale_waivers.is_empty());
+    assert_eq!(after.counts.get(&Kind::OutsideBoard).copied().unwrap_or(0), 1);
+    assert!(after.total <= snapshot_report.total, "stitching introduced new findings: {after:#?}");
+}
