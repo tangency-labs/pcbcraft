@@ -41,7 +41,6 @@ pub mod pour_inspector;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
 pub mod properties;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod render_workspace;
 mod ribbon_icons;
 pub mod rule_form;

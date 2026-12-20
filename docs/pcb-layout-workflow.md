@@ -194,11 +194,16 @@ silkscreen, the board outline, drill hits and the assembly layers.
 
 ## Preview the board in 3D
 
-On desktop, choose **3D render** from the workspace picker. Open it beside
+Choose **3D render** from the workspace picker. Open it beside
 PCB Layout to watch outline and hole changes as you edit or undo. The left
 **Browser** lists the project's boards and highlights the one shown in this pane.
 
-You can orbit the board while its components load. PCBcraft caches component
+You can orbit the board while its components load. In the browser, the
+preview uses STEP models embedded in the project. A Web Worker builds the
+board first, then adds the components. Turn off **Visibility filters →
+Components** to inspect the bare board.
+
+On desktop, PCBcraft also reads linked models and supports ray tracing. It caches component
 geometry locally between launches and checks the STEP source before reusing it.
 If a linked model is missing or has changed, the preview omits it. Ray tracing
 waits for the preview to finish loading.

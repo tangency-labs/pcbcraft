@@ -1,7 +1,13 @@
+#[cfg(target_arch = "wasm32")]
+#[path = "browser.rs"]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+use super::{components::Bodies, gpu};
+#[cfg(not(target_arch = "wasm32"))]
 use super::{components::Bodies, gpu, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
-use egui::{Context, Rect, Ui, emath::GuiRounding};
+use egui::{Context, Rect, Ui};
 use pcbcraft_board_solid::Thickness;
 use pcbcraft_chrome::{
     Tokens, canvas_navigation,
@@ -17,13 +23,17 @@ use solidcraft_viewport_gpu::view::{GpuScene, SceneSlot};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, mpsc},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use uuid::Uuid;
+#[cfg(not(target_arch = "wasm32"))]
+use {egui::emath::GuiRounding, std::time::Instant};
 
 /// A job may publish only to the original view, board and immutable project revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Request {
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
     pub(super) view: ViewId,
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
@@ -51,7 +61,9 @@ impl Request {
 #[derive(Clone)]
 pub(super) struct SceneInput {
     pub(super) project: Arc<Project>,
+    #[cfg(not(target_arch = "wasm32"))]
     catalog: Arc<pcbcraft_engine::library::sources::Catalog>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) bodies: Option<Arc<Bodies>>,
     pub(super) fill: Option<Arc<Fill>>,
     pub(super) colors: Arc<super::scene::Colors>,
@@ -88,6 +100,9 @@ impl Progress {
 }
 
 struct Mesh {
+    #[cfg(target_arch = "wasm32")]
+    skipped: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     bodies: Option<Arc<Bodies>>,
     bounds: Bounds,
     thickness: Thickness,
@@ -96,6 +111,9 @@ struct Mesh {
 
 #[derive(Default)]
 pub(crate) struct State {
+    #[cfg(target_arch = "wasm32")]
+    skipped: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     bodies: Option<Arc<Bodies>>,
     target: Option<BoardTarget>,
     layers: Option<BTreeSet<Uuid>>,
@@ -118,9 +136,11 @@ pub(crate) struct State {
     fit: bool,
     partial_fit: Option<Camera>,
     compass_drag: Drag,
+    #[cfg(not(target_arch = "wasm32"))]
     trace: LiveTrace,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct LiveTrace {
     enabled: bool,
@@ -132,6 +152,7 @@ struct LiveTrace {
     error: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl LiveTrace {
     const SETTLE: Duration = Duration::from_millis(650);
 
@@ -250,10 +271,12 @@ impl State {
         let previous = self.camera;
         self.camera.set_view(orientation);
         if previous != self.camera {
+            #[cfg(not(target_arch = "wasm32"))]
             self.trace.clear_frames();
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn orientation(&self) -> Option<&'static str> {
         let mut iso = self.camera;
         iso.set_view(StandardView::Iso);
@@ -271,6 +294,7 @@ impl State {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn set_visibility(&mut self, filter: &str, visible: bool) -> Result<(), String> {
         let value = match filter {
             "substrate" => &mut self.visibility.substrate,
@@ -289,6 +313,7 @@ impl State {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn set_card(&mut self, card: &str, collapsed: bool) -> Result<(), String> {
         let value = match card {
             "browser" => &mut self.browser_collapsed,
@@ -304,16 +329,19 @@ impl State {
     fn invalidate_scene(&mut self) {
         self.request = None;
         self.error = None;
+        #[cfg(not(target_arch = "wasm32"))]
         self.trace.clear_frames();
     }
 
     /// Fit the displayed board on the next paint with the pane's current aspect ratio.
     pub(crate) fn fit(&mut self) {
         self.fit = true;
+        #[cfg(not(target_arch = "wasm32"))]
         self.trace.clear_frames();
     }
 
     /// Describe this read-only presentation to live clients.
+    #[cfg(not(target_arch = "wasm32"))]
     fn inspect(&self, progress: Option<&str>) -> serde_json::Value {
         serde_json::json!({
             "board": self.target,
@@ -358,6 +386,7 @@ pub(crate) struct Worker {
     render: Option<RenderState>,
     pending: Option<PreviewJob>,
     cache: Option<gpu::PreviewCache>,
+    #[cfg(not(target_arch = "wasm32"))]
     raytrace: raytrace::Worker,
 }
 
@@ -370,8 +399,14 @@ impl std::fmt::Debug for Worker {
 impl Worker {
     /// Retain the renderer device supplied by eframe without initializing any viewport shaders.
     pub(crate) fn new(render: Option<RenderState>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let raytrace = raytrace::Worker::new(render.as_ref());
-        Self { render, raytrace, ..Self::default() }
+        Self {
+            render,
+            #[cfg(not(target_arch = "wasm32"))]
+            raytrace,
+            ..Self::default()
+        }
     }
 
     /// Start one job if the worker is idle. A busy pane retries against the latest snapshot.
@@ -393,7 +428,15 @@ impl Worker {
         let render = self.render.clone().filter(|_| needs_pipeline);
         let progress = Progress::new(ctx, host, "Building board preview…");
         let background = progress.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         let mut cache = self.cache.take();
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = browser::build(input, request, render, frames, &background, first_frame).await;
+            let _ = tx.send((result, None));
+            background.repaint();
+        });
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new()
             .name("pcbcraft-board-preview".into())
             .spawn(move || {
@@ -454,7 +497,7 @@ fn build_progressive(
     input: &SceneInput,
     request: Request,
     cache: &mut Option<gpu::PreviewCache>,
-    mut publish: Option<&mut dyn FnMut(Mesh)>,
+    publish: Option<&mut dyn FnMut(Mesh)>,
 ) -> Result<Mesh, String> {
     let project = &input.project;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
@@ -464,20 +507,29 @@ fn build_progressive(
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
     let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
     let thickness = cache.thickness;
-    let mut last: Option<Instant> = None;
-    let bodies = request.visibility.components.then(|| {
-        cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
-            let Some(send) = publish.as_mut() else { return };
-            if last.is_some_and(|time| time.elapsed() < Duration::from_millis(150)) {
-                return;
-            }
-            send(pack_scene(bounds, thickness, scene.clone(), Some(partial)));
-            last = Some(Instant::now());
-        })
-    });
-    let mut mesh = pack_scene(bounds, thickness, scene, bodies.as_deref());
-    mesh.bodies = bodies;
-    Ok(mesh)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = publish;
+        Ok(Mesh { bounds, thickness, scene, skipped: false })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut publish = publish;
+        let mut last: Option<Instant> = None;
+        let bodies = request.visibility.components.then(|| {
+            cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
+                let Some(send) = publish.as_mut() else { return };
+                if last.is_some_and(|time| time.elapsed() < Duration::from_millis(150)) {
+                    return;
+                }
+                send(pack_scene(bounds, thickness, scene.clone(), Some(partial)));
+                last = Some(Instant::now());
+            })
+        });
+        let mut mesh = pack_scene(bounds, thickness, scene, bodies.as_deref());
+        mesh.bodies = bodies;
+        Ok(mesh)
+    }
 }
 
 /// Append component geometry in the same order for intermediate and complete frames.
@@ -492,15 +544,25 @@ fn pack_scene(mut bounds: Bounds, thickness: Thickness, mut scene: GpuScene, bod
             }
         });
     }
-    Mesh { bodies: None, bounds, thickness, scene }
+    Mesh {
+        #[cfg(not(target_arch = "wasm32"))]
+        bodies: None,
+        #[cfg(target_arch = "wasm32")]
+        skipped: bodies.is_some_and(|b| b.skipped > 0),
+        bounds,
+        thickness,
+        scene,
+    }
 }
 
 impl PcbApp {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn inspect_render_state(&self, state: &State) -> serde_json::Value {
         let progress = state.request.filter(|_| state.trace.pending).and_then(|request| self.render_worker.raytrace.progress(request));
         state.inspect(progress)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_render_presentation(&mut self, ctx: &Context, view: ViewId, command: &str, params: &serde_json::Value) -> Result<(), String> {
         if self.navigation_blocked() || self.files.busy() {
             return Err("Finish the current editor operation before changing the 3D presentation.".into());
@@ -523,6 +585,7 @@ impl PcbApp {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_render_layer(&mut self, ctx: &Context, view: ViewId, layer: &str, visible: bool) -> Result<(), String> {
         let project = self.session.project().ok_or("Open a project first.")?;
         let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D Render pane.")?;
@@ -596,6 +659,7 @@ impl PcbApp {
 
     /// Adopt only geometry that still matches the viewer and session. Retain camera on edits and undo.
     pub(crate) fn poll_render(&mut self, ctx: &Context) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.poll_board_image(ctx);
         let Some((request, result, complete)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
@@ -610,7 +674,14 @@ impl PcbApp {
                     if complete {
                         // Refit the final bounds only if the user kept the automatic framing.
                         state.fit |= state.partial_fit.take() == Some(state.camera);
-                        state.bodies = mesh.bodies;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            state.bodies = mesh.bodies;
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        state.skipped = mesh.skipped;
                     }
                     state.empty = mesh.scene.tris.is_empty();
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
@@ -631,6 +702,7 @@ impl PcbApp {
 
     /// Enable or disable GPU tracing in the addressed pane. Navigation and history stay shared
     /// with the raster preview.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn board_image_action(&mut self, ctx: &Context, view: ViewId, action: &str) -> Result<(), String> {
         if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
             return Err("Finish the current project operation before rendering.".into());
@@ -655,6 +727,7 @@ impl PcbApp {
 
     /// Release the matching pane's pending frame when the worker exits. Publish images and
     /// errors only while tracing is enabled and the board and fill still match.
+    #[cfg(not(target_arch = "wasm32"))]
     fn poll_board_image(&mut self, ctx: &Context) {
         let Some(request) = self.render_worker.raytrace.request() else { return };
         let state = self
@@ -715,8 +788,12 @@ impl PcbApp {
         let previous = std::mem::replace(&mut self.integrated_titlebar, integrated);
         self.app_bar(ui, enabled);
         self.integrated_titlebar = previous;
+        #[cfg(not(target_arch = "wasm32"))]
         let main = self.views.host == self.views.main;
         // Editor actions cannot run here, so their bindings never block the Assistant chords.
+        #[cfg(target_arch = "wasm32")]
+        let assistant_keys = false;
+        #[cfg(not(target_arch = "wasm32"))]
         let assistant_keys = main && self.assistant_shortcuts(&ctx, &crate::keymap::inactive_outside_editors());
         if enabled && !assistant_keys {
             self.render_shortcuts(&ctx);
@@ -726,6 +803,7 @@ impl PcbApp {
                 self.render_ribbon(ui);
                 let area = ui.available_rect_before_wrap();
                 self.editor_workspace(ui, area);
+                #[cfg(not(target_arch = "wasm32"))]
                 if main {
                     self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
                 }
@@ -745,8 +823,11 @@ impl PcbApp {
         let id = self.views.active.id();
         let Some(state) = self.views.active.render.as_ref() else { return };
         let selected = state.target;
+        #[cfg(not(target_arch = "wasm32"))]
         let available = self.render_worker.raytrace.available();
+        #[cfg(not(target_arch = "wasm32"))]
         let enabled = state.trace.enabled;
+        #[cfg(not(target_arch = "wasm32"))]
         let toggle = RibbonTool {
             active: enabled,
             menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
@@ -760,6 +841,7 @@ impl PcbApp {
         let tools = [
             tool(ToolIcon::Shared("folder"), "Browse…", "Choose a board in this project", self.session.project().is_some()),
             RibbonTool { shortcut: "F", ..tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()) },
+            #[cfg(not(target_arch = "wasm32"))]
             toggle,
         ];
         let search = self.command_search_shortcut();
@@ -789,6 +871,7 @@ impl PcbApp {
                 });
             }
             Some(1) => self.fit_view(id),
+            #[cfg(not(target_arch = "wasm32"))]
             Some(2) => {
                 if let Err(error) = self.board_image_action(ui.ctx(), id, if enabled { "preview" } else { "render" })
                     && let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut())
@@ -913,7 +996,9 @@ impl PcbApp {
             visibility: state.visibility,
         });
         let input = snapshot.as_ref().map(|project| SceneInput {
+            #[cfg(not(target_arch = "wasm32"))]
             catalog: self.session.model_catalog(),
+            #[cfg(not(target_arch = "wasm32"))]
             bodies: state.bodies.clone(),
             project: Arc::clone(project),
             fill: completed_fill.map(|(_, fill)| fill),
@@ -923,6 +1008,7 @@ impl PcbApp {
             && state.request != current
         {
             state.error = None;
+            #[cfg(not(target_arch = "wasm32"))]
             state.trace.clear_frames();
             if state.displayed == current {
                 state.request = current;
@@ -961,14 +1047,19 @@ impl PcbApp {
             let compass_held = ui.is_enabled()
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
+            #[cfg(not(target_arch = "wasm32"))]
             let pixels_per_point = ui.ctx().pixels_per_point();
+            #[cfg(not(target_arch = "wasm32"))]
             let image_rect = canvas.round_to_pixels(pixels_per_point);
+            #[cfg(not(target_arch = "wasm32"))]
             let pixels = image_rect.size() * pixels_per_point;
             if std::mem::take(&mut state.fit) {
                 fit_clear(&mut state.camera, bounds, canvas, clear);
                 state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
+            #[cfg(not(target_arch = "wasm32"))]
             if !navigating
                 && state.trace.submitted == Some(pose)
                 && let Some(texture) = &state.trace.texture
@@ -977,6 +1068,8 @@ impl PcbApp {
             } else {
                 gpu::paint(ui, canvas, &state.camera, bounds, state.key, scene, pipeline);
             }
+            #[cfg(target_arch = "wasm32")]
+            gpu::paint(ui, canvas, &state.camera, bounds, state.key, scene, pipeline, navigating);
             // Keep the same compass and input in both rendering modes.
             let (right, up, back) = state.camera.basis();
             let (view, orbit) = chrome::compass(ui, navigator, [array(right), array(up), array(back)], &mut state.compass_drag);
@@ -993,6 +1086,7 @@ impl PcbApp {
                     ViewAction::Snap { axis, .. } => snap_view(state, axis),
                     ViewAction::TurnAround => {
                         flip_board_view(&mut state.camera);
+                        #[cfg(not(target_arch = "wasm32"))]
                         state.trace.clear_frames();
                     }
                 }
@@ -1028,7 +1122,9 @@ impl PcbApp {
                     tokens.text_dim,
                 );
             }
+            #[cfg(not(target_arch = "wasm32"))]
             let trace = &mut state.trace;
+            #[cfg(not(target_arch = "wasm32"))]
             if trace.enabled
                 && !updating
                 && !state.empty
@@ -1049,15 +1145,22 @@ impl PcbApp {
                 chrome::render_notice(ui, notices, progress, true);
             } else if state.empty {
                 chrome::render_notice(ui, notices, "No visible board geometry.", false);
-            } else if let Some(error) = &trace.error {
-                chrome::render_notice(ui, notices, error, false);
-            } else if trace.pending
-                && trace.submitted.is_some()
-                && let Some(message) = current.and_then(|request| self.render_worker.raytrace.progress(request))
-            {
-                chrome::render_notice(ui, notices, message, true);
-            } else if state.bodies.as_ref().is_some_and(|bodies| bodies.skipped > 0) {
-                chrome::render_notice(ui, notices, "Some component models could not be displayed.", false);
+            } else {
+                #[cfg(target_arch = "wasm32")]
+                if state.skipped {
+                    chrome::render_notice(ui, notices, "Some component models could not be displayed.", false);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(error) = &trace.error {
+                    chrome::render_notice(ui, notices, error, false);
+                } else if trace.pending
+                    && trace.submitted.is_some()
+                    && let Some(message) = current.and_then(|request| self.render_worker.raytrace.progress(request))
+                {
+                    chrome::render_notice(ui, notices, message, true);
+                } else if state.bodies.as_ref().is_some_and(|bodies| bodies.skipped > 0) {
+                    chrome::render_notice(ui, notices, "Some component models could not be displayed.", false);
+                }
             }
         } else {
             match (&state.error, state.target, &state.mesh) {
@@ -1158,6 +1261,7 @@ fn tool(icon: ToolIcon, label: &'static str, description: &'static str, enabled:
 }
 
 /// Schedule at most one GPU frame while retaining the newest camera and canvas aspect.
+#[cfg(not(target_arch = "wasm32"))]
 fn update_trace(
     ctx: &Context,
     worker: &mut raytrace::Worker,

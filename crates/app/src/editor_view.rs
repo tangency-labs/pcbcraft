@@ -1697,7 +1697,6 @@ impl EditorView {
 
     /// Capture a board appearance target and revision, including a read-only 3D view.
     pub(super) fn layer_color_input(&self, session: &Session) -> Option<(ViewInput, BoardTarget)> {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(render) = &self.render {
             let target = render.target()?;
             session.project()?.board_view(target)?;
