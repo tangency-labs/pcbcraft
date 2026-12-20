@@ -88,6 +88,14 @@ fn reject_dangling_or_ambiguous_sources_before_publication_and_on_open() {
     let set = add_set(&mut s);
     let cell = create(&mut s, reference(set, json!({"class_pair":[a,b]})));
     let before = s.snapshot().unwrap();
+    let fields = &draft_schema()["properties"]["values"]["properties"];
+    for kind in Property::ALL {
+        assert_eq!(fields.get(kind.as_str()).is_some(), RULE_KINDS.contains(&kind));
+        if !RULE_KINDS.contains(&kind) {
+            let invalid = json!({"name":"Unsupported","values":{(kind.as_str()):kind.range().1}});
+            assert!(edit(&mut s, CREATE, json!({"definition":invalid})).is_err(), "{kind:?}");
+        }
+    }
     let mut both = reference(set, json!({}));
     both["value_nm"] = json!(1);
     let mut disabled = reference(set, json!({"class_pair":[a,b]}));

@@ -924,7 +924,9 @@ append their key, such as `:anchor:center`.
 
 `pcb.set_outline_dimension` sets one dimension of a closed outline drawing
 (outer contour, cut-out, or other closed non-text drawing) by moving its
-vertices. Drawings with arc edges are refused. It keeps the vertex count and order, so edge and corner indices stay
+vertices. A drawing with arc edges, such as a board with rounded corners, takes
+only `width` and `height`: the straight edges along that axis change length,
+everything between them moves as one piece, and every radius stays. It keeps the vertex count and order, so edge and corner indices stay
 the same, and it writes ordinary vertices with no file-format change: the
 dimension itself is not stored. It takes `drawing` (UUID), `dimension`, and
 `expected_revision`, plus optional `board` (UUID) and `dry_run`:

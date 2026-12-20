@@ -47,6 +47,10 @@ impl Applied {
             max_via_diameter_nm: value(MaxViaDiameterNm, baseline.max_via_diameter_nm),
             min_via_drill_nm: value(MinViaDrillNm, baseline.min_via_drill_nm),
             max_via_drill_nm: value(MaxViaDrillNm, baseline.max_via_drill_nm),
+            min_plated_drill_nm: value(MinPlatedDrillNm, baseline.min_plated_drill_nm),
+            max_plated_drill_nm: value(MaxPlatedDrillNm, baseline.max_plated_drill_nm),
+            min_plated_slot_width_nm: value(MinPlatedSlotWidthNm, baseline.min_plated_slot_width_nm),
+            max_plated_slot_width_nm: value(MaxPlatedSlotWidthNm, baseline.max_plated_slot_width_nm),
             ..baseline
         }
     }

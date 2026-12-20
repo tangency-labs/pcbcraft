@@ -40,6 +40,23 @@ pub const KINDS: &str = "rules.kinds";
 mod kinds;
 pub use kinds::catalogue;
 
+/// The kinds a rule may set: the net-class properties of the `pcbcraft-design-rules/1` vocabulary,
+/// in [`Property::ALL`] order. Plated drill and slot limits stay board and net-class rules until
+/// a later rule format adds them, so builds that know only this format never meet them.
+pub const RULE_KINDS: [Property; 11] = [
+    Property::ClearanceNm,
+    Property::MinTrackWidthNm,
+    Property::EdgeClearanceNm,
+    Property::MinAnnularRingNm,
+    Property::MinViaDiameterNm,
+    Property::MaxViaDiameterNm,
+    Property::MinViaDrillNm,
+    Property::MaxViaDrillNm,
+    Property::PreferredTrackWidthNm,
+    Property::PreferredViaDiameterNm,
+    Property::PreferredViaDrillNm,
+];
+
 /// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
 fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     struct MapOnly<T>(std::marker::PhantomData<T>);
@@ -240,7 +257,7 @@ pub struct Draft {
 /// unit-variant object.
 pub(crate) fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
     let name = String::deserialize(deserializer)?;
-    Property::ALL.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
+    RULE_KINDS.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
 }
 
 impl<'de> Deserialize<'de> for Draft {
@@ -264,15 +281,30 @@ impl<'de> Deserialize<'de> for Draft {
     }
 }
 
+fn validate_kind(kind: Property) -> Result<(), String> {
+    if !RULE_KINDS.contains(&kind) {
+        return Err(format!("{} is not a design rule kind.", kind.as_str()));
+    }
+    Ok(())
+}
+
+fn validate_value(kind: Property, value_nm: i64) -> Result<(), String> {
+    validate_kind(kind)?;
+    let (min, max) = kind.range();
+    if !(min..=max).contains(&value_nm) {
+        return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", kind.as_str()));
+    }
+    Ok(())
+}
+
 impl Draft {
     /// Validate fields that do not depend on the open project's board and class catalogs.
     pub(crate) fn validate_fields(&self) -> Result<(), String> {
         crate::named_catalog::validate_name("design rule", &self.name)?;
-        let (min, max) = self.kind.range();
         match (self.value_nm, self.rule_set) {
-            (Some(value), None) if (min..=max).contains(&value) => (),
-            (None, Some(id)) if !id.is_nil() => (),
-            _ => return Err(format!("Provide a rule set or one {} value from {min} to {max} nm.", self.kind.as_str())),
+            (Some(value), None) => validate_value(self.kind, value)?,
+            (None, Some(id)) if !id.is_nil() => validate_kind(self.kind)?,
+            _ => return Err("Provide either a non-nil rule set ID or one inline value.".into()),
         }
         if self.scope.class_pair.is_some() && (self.kind != Property::ClearanceNm || !self.enabled.live || !self.enabled.full) {
             return Err("Class pairs require clearance enabled for both modes.".into());
@@ -470,10 +502,10 @@ fn scope_set_schema() -> Value {
 
 /// The command-catalog schema of a draft, with the same bounds as native validation.
 pub(crate) fn draft_schema() -> Value {
-    let kinds: Vec<_> = Property::ALL.iter().map(|property| property.as_str()).collect();
-    let min_value = Property::ALL.iter().map(|property| property.range().0).min().unwrap_or(0);
-    let max_value = Property::ALL.iter().map(|property| property.range().1).max().unwrap_or(0);
-    let kind_ranges: Vec<_> = Property::ALL
+    let kinds: Vec<_> = RULE_KINDS.iter().map(|property| property.as_str()).collect();
+    let min_value = RULE_KINDS.iter().map(|property| property.range().0).min().unwrap_or(0);
+    let max_value = RULE_KINDS.iter().map(|property| property.range().1).max().unwrap_or(0);
+    let kind_ranges: Vec<_> = RULE_KINDS
         .iter()
         .map(|property| {
             let (min, max) = property.range();
@@ -484,6 +516,9 @@ pub(crate) fn draft_schema() -> Value {
         })
         .collect();
     let mut values = crate::net_classes::rules_schema();
+    if let Some(fields) = values["properties"].as_object_mut() {
+        fields.retain(|name, _| kinds.contains(&name.as_str()));
+    }
     values["minProperties"] = json!(1);
     json!({
         "type":"object",

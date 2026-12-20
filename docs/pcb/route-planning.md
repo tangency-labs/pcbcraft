@@ -634,9 +634,12 @@ route, and the command turns it into two coupled tracks and checks them.
   pad. With
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
   way. Without them the tracks end beside the centerline's last point, half a pitch to each
-  side; the last entry of each member's `points` is where to continue. Each pad number used
-  by the route must identify one land on its footprint. Preview and commit refuse a number
-  shared by multiple lands.
+  side; the last entry of each member's `points` is where to continue. Where a
+  footprint has several lands with the same number on the route's layer, add `at` to the pad, a
+  point on the copper of the land you mean: `{"footprint": "footprint-1", "pad": "2", "at":
+  {"x_nm": 5525000, "y_nm": 5000000}}`. Without it, preview and commit refuse the number and list
+  a point for each of the first eight lands. On the canvas, the land you click is the one used. Where lands
+  with the same number overlap, click copper that only the one you mean has.
 - **Layer changes.** `layer_changes` lists centerline vertices, after the first and in
   increasing order, where both tracks change copper layer, in the same `{"at", "layer"}` form
   as [`pcb.add_tracks`](#command): the route starts on `layer` and continues on each change's

@@ -631,7 +631,7 @@ fn landings(before: &Project, after: &Project, motion: &Motion) -> (Vec<Value>, 
 }
 
 /// A readable name for one pin: its symbol's reference and pin number.
-fn pin_name(project: &Project, terminal: Terminal) -> String {
+pub(crate) fn pin_name(project: &Project, terminal: Terminal) -> String {
     match project.terminal_symbol(terminal) {
         Some(symbol) => format!("{} pin {}", project.reference(symbol), terminal.number()),
         None => format!("{} pin {}", crate::schematic::symbol_id(terminal.symbol), terminal.number()),
@@ -844,6 +844,8 @@ impl Project {
         }
         let followed: BTreeSet<String> = motion.wires.keys().filter_map(|&index| self.wires().get(index)).map(crate::schematic::Wire::id).collect();
         let allowed = params["allow_connectivity_change"].as_bool() == Some(true);
+        let landing = crate::wire::Landing { join_nets: allowed, ..Default::default() };
+        let healing = crate::wire::Healing { auto_heal: crate::wire::auto_heal(params), landing };
         let outside = motion
             .symbols
             .keys()
@@ -852,13 +854,13 @@ impl Project {
             .find(|symbol| !symbol.pins_fit_sheet());
         let next = match outside {
             Some(symbol) => Err(CommandError::InvalidParams(format!("{} has a pin outside the schematic bounds", moved.reference(symbol)))),
-            None => moved.healed(self, revision, crate::wire::auto_heal(params)).and_then(|mut next| {
+            None => moved.healed(self, revision, healing).and_then(|mut next| {
                 // Healing may keep the source's connectivity cache when no wire endpoint
                 // changed, but moved routes and labels can still make new contacts.
                 next.sheet_mut().connectivity = Arc::default();
                 next.named_graph = Arc::default();
                 if !allowed {
-                    next.check_followed_wires(self, &followed)?;
+                    next.check_followed_wires(self, &followed, landing)?;
                 }
                 Ok(next)
             }),

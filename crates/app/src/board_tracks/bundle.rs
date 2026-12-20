@@ -20,7 +20,9 @@
 //! pad nearest to the clicked one: pads of the same footprint first, then any footprint. A point near
 //! the horizontal or vertical line through the middle of such a row of pads moves onto it. Clicking
 //! where tracks of all the nets end in the open side by side joins them there.
-use super::course::{Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, pad_at, same_route, with_arcs};
+use super::course::{
+    Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, lands, pad_at, same_route, with_arcs,
+};
 use super::open_pairs::{Approach, Meeting, OpenGroup, Wanted, open_groups};
 use super::pair::{default_gap, to_middles};
 use super::planning::Bend;
@@ -254,6 +256,10 @@ pub(crate) struct BundleTool {
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
+    /// Last validated click, not the newer pointer request.
+    fixed_ink: Option<Shown>,
+    /// Backspace removes one vertex, not necessarily a whole click.
+    refresh_fixed: bool,
     /// Leave each vertex on a 45° diagonal, or with 90° corners vertically, first. Toggled with `/`.
     diagonal_first: bool,
     /// The board's preferred width and clearance, used until a pad is picked.
@@ -307,6 +313,8 @@ impl BundleTool {
         self.pending = None;
         self.requested = None;
         self.shown = None;
+        self.fixed_ink = None;
+        self.refresh_fixed = false;
         self.radius.forget_steps();
         self.gap.forget();
         self.note = Note::default();
@@ -685,6 +693,11 @@ impl BundleTool {
         Style { bend: Bend { posture: corners, flipped: self.diagonal_first }, offset: self.offset, sizes }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixed_tracks(&self) -> Option<Vec<&[Point]>> {
+        Some(self.fixed_ink.as_ref()?.tracks.iter().map(|(points, _)| points.as_slice()).collect())
+    }
+
     /// The tracks of the preview validated for the latest request.
     #[cfg(test)]
     pub(crate) fn preview_tracks(&self) -> Option<Vec<&[Point]>> {
@@ -721,13 +734,8 @@ fn net_name(view: BoardView<'_>, membership: usize) -> String {
 fn pads_in(window: Rect, camera: &Camera, rect: Rect, view: BoardView<'_>, layer: Uuid) -> Vec<Hit> {
     let mut hits = Vec::new();
     for footprint in view.footprints() {
-        let id = footprint.id.clone();
-        for pad in footprint.pads {
-            let Some(center) = pad.contact_on(layer).filter(|center| window.contains(camera.screen(*center, rect))) else { continue };
-            if pad.net_membership.is_some() {
-                hits.push(Hit { pad: Pad { footprint: id.clone(), number: pad.number, center }, membership: pad.net_membership, over: true });
-            }
-        }
+        let inside = lands(&footprint, layer).filter(|(land, pad)| land.net_membership.is_some() && window.contains(camera.screen(pad.center, rect)));
+        hits.extend(inside.map(|(land, pad)| Hit { pad, membership: land.net_membership, over: true }));
     }
     hits
 }
@@ -895,7 +903,7 @@ fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry
     };
     let mut params = json!({
         "board": board, "layer": draft.layer, "centerline": centerline, "gap_nm": gap_nm,
-        "starts": draft.members.iter().map(|member| member.pad.address()).collect::<Vec<_>>(),
+        "starts": draft.members.iter().map(|member| member.pad.number_address()).collect::<Vec<_>>(),
         "expected_revision": draft.source.revision,
     });
     if let Some(width_nm) = tool.width_override {
@@ -918,7 +926,7 @@ fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry
         params["sideways_steps"] = json!(steps);
     }
     if let Target::Pads(pads) = target {
-        params["ends"] = pads.iter().map(Pad::address).collect();
+        params["ends"] = pads.iter().map(Pad::number_address).collect();
     }
     if let Target::Open(group, meeting) = target
         && meeting.ends
@@ -1217,6 +1225,9 @@ pub(super) fn interact(
             state.preparation.cancel();
             if !draft.back() {
                 state.bundle.drop_draft();
+            } else {
+                state.bundle.fixed_ink = None;
+                state.bundle.refresh_fixed = !draft.points.is_empty();
             }
         }
         return out;
@@ -1323,13 +1334,13 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         state.bundle.pending = None;
         return;
     }
-    if state.preparation.ready_report().is_none() {
-        return;
-    }
+    let Some(report) = state.preparation.ready_report() else { return };
     state.bundle.pending = None;
     let Some((points, steps)) = course(&state.bundle, &target, style).filter(|(points, _)| points.len() > 1) else { return };
     let Some(draft) = &mut state.bundle.draft else { return };
     out.advanced = draft.points != points || draft.steps != steps;
+    state.bundle.fixed_ink = Shown::from_report(request, &report["route_bundle"]);
+    state.bundle.refresh_fixed = false;
     (draft.points, draft.steps) = (points, steps);
     if finish {
         match commit(state, board, None) {
@@ -1342,7 +1353,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
 /// Request the dry run for the pointer's current target on the view's copper worker, and adopt its
 /// tracks once they answer the latest request, as [`super::pair::prepare_preview`] does for a pair.
 /// Nothing is requested over a pad to pick or while a box is drawn.
-pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
+pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>, hatch: bool) {
     let rect = response.rect;
     let Some(draft) = &state.bundle.draft else { return };
     if state.preparation.committing() || Some(draft.layer.as_str()) != active {
@@ -1366,8 +1377,12 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     let source = draft.source;
     let tool = &state.bundle;
-    let request =
-        tool.target.as_ref().filter(|_| tool.box_start.is_none()).and_then(|target| params(tool, target, state.corners, view.target.board, true));
+    let refresh = hatch && tool.refresh_fixed && tool.pending.is_none();
+    let request = if refresh {
+        draft.points.last().and_then(|at| params(tool, &Target::Free(*at, None), state.corners, view.target.board, true))
+    } else {
+        tool.target.as_ref().filter(|_| tool.box_start.is_none()).and_then(|target| params(tool, target, state.corners, view.target.board, true))
+    };
     let Some(params) = request else {
         state.preparation.cancel();
         state.bundle.requested = None;
@@ -1379,6 +1394,15 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     let shown = state.preparation.ready_report().and_then(|report| Shown::from_report(params.clone(), &report["route_bundle"]));
     let tool = &mut state.bundle;
+    if refresh {
+        tool.requested = None;
+        if state.preparation.ready() || state.preparation.refusal().is_some() {
+            tool.fixed_ink = shown;
+            tool.refresh_fixed = false;
+            response.ctx.request_repaint();
+        }
+        return;
+    }
     tool.requested = Some(params);
     if shown.is_some() {
         tool.shown = shown;
@@ -1388,6 +1412,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 /// Paint the draft: the tracks of the latest validated preview with their clearance halo (dimmed while
 /// a newer request is pending or was refused), the centerline, markers on the picked and the end pads,
 /// the line to a row of end pads that the route lines up with, the box of a drag, and the routing crosshair.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &egui::Painter,
     response: &Response,
@@ -1396,6 +1421,7 @@ pub(super) fn paint(
     state: &State,
     active: Option<&str>,
     appearance: &Appearance,
+    hatch: bool,
 ) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
@@ -1416,9 +1442,14 @@ pub(super) fn paint(
             let clearance = width_px(camera, rect, draft.members.iter().map(|member| member.clearance_nm).max().unwrap_or_default());
             let color = layer_color(view, appearance, &draft.layer);
             for clearance in [Some(clearance), None] {
-                for (track, width_nm) in &shown.tracks {
-                    let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
-                    pcbcraft_chrome::board::routing_path(p, path, width_px(camera, rect, *width_nm), clearance, color);
+                for (index, (track, width_nm)) in shown.tracks.iter().enumerate() {
+                    if hatch && current && clearance.is_none() && state.preparation.committing_params().is_none() {
+                        let fixed = tool.fixed_ink.as_ref().and_then(|old| old.tracks.get(index)).map_or(&[][..], |(points, _)| points.as_slice());
+                        super::paint_member(p, track, fixed, |pt| camera.screen(pt, rect), width_px(camera, rect, *width_nm), color);
+                    } else {
+                        let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
+                        pcbcraft_chrome::board::routing_path(p, path, width_px(camera, rect, *width_nm), clearance, color);
+                    }
                 }
             }
         }

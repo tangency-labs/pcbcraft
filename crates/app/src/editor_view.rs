@@ -415,6 +415,10 @@ pub(super) struct ViewState {
     schematic: Option<SheetTarget>,
     hidden_layers: std::collections::BTreeSet<String>,
     active_layer: Option<String>,
+    #[serde(default)]
+    layers_panel_hidden: bool,
+    #[serde(default)]
+    properties_panel_hidden: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
     properties_collapsed: bool,
@@ -952,6 +956,15 @@ pub(super) struct BoardState {
     /// Each airwire's persistent net for the per-net ratsnest filter, reused between frames.
     pub(super) airwire_nets: AirwireNets,
     pub(super) selection: std::collections::BTreeSet<String>,
+    /// True on disposable clipboard-paste and mixed-move canvases where selected items are
+    /// unconfirmed previews rather than already-placed geometry.
+    pub(super) preview_selection: bool,
+    /// Additional footprints that move with a preview (such as dimension followers) and commit on
+    /// release without being part of the explicit selection.
+    pub(super) preview_footprints: std::collections::BTreeSet<String>,
+    /// Additional straight tracks that move or reshape with a preview (such as carried pad ends or
+    /// contact-preserving reshaped legs) and commit on release without being explicitly selected.
+    pub(super) preview_tracks: std::collections::BTreeSet<uuid::Uuid>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     /// The view preset last applied here, for the menu's check mark. Not saved with the view.
     pub(super) view_preset: Option<crate::board_view_presets::Applied>,
@@ -971,6 +984,8 @@ pub(super) struct BoardState {
     pub(super) active_layer: Option<String>,
     /// An outline chosen as the only default before copper is available.
     pub(super) default_outline_active: bool,
+    pub(super) layers_panel_hidden: bool,
+    pub(super) properties_panel_hidden: bool,
     pub(super) layers_collapsed: bool,
     pub(super) browser_collapsed: bool,
     pub(super) properties_collapsed: bool,
@@ -1474,6 +1489,8 @@ impl EditorView {
             ratsnest_nets: self.board.ratsnest_nets.clone(),
             ratsnest_classes: self.board.ratsnest_classes.clone(),
             active_layer: self.board.active_layer.clone(),
+            layers_panel_hidden: self.board.layers_panel_hidden,
+            properties_panel_hidden: self.board.properties_panel_hidden,
             layers_collapsed: self.board.layers_collapsed,
             browser_collapsed: self.board.browser_collapsed,
             properties_collapsed: self.board.properties_collapsed,
@@ -1516,6 +1533,8 @@ impl EditorView {
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
         view.board.default_outline_active = false;
+        view.board.layers_panel_hidden = state.layers_panel_hidden;
+        view.board.properties_panel_hidden = state.properties_panel_hidden;
         view.board.layers_collapsed = state.layers_collapsed;
         view.board.browser_collapsed = state.browser_collapsed;
         view.board.properties_collapsed = state.properties_collapsed;
@@ -1604,6 +1623,8 @@ impl EditorView {
             unavailable: self.unavailable.clone(),
             board: BoardState {
                 target: self.board.target,
+                layers_panel_hidden: self.board.layers_panel_hidden,
+                properties_panel_hidden: self.board.properties_panel_hidden,
                 layers_collapsed: self.board.layers_collapsed,
                 browser_collapsed: self.board.browser_collapsed,
                 properties_collapsed: self.board.properties_collapsed,
@@ -1717,7 +1738,6 @@ impl EditorView {
 
     /// Capture a board appearance target and revision, including a read-only 3D view.
     pub(super) fn layer_color_input(&self, session: &Session) -> Option<(ViewInput, BoardTarget)> {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(render) = &self.render {
             let target = render.target()?;
             session.project()?.board_view(target)?;

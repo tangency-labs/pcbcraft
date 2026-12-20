@@ -39,6 +39,9 @@ fn validate_set(name: &str, values: &Rules) -> Result<(), String> {
     if values.is_empty() {
         return Err("A rule set needs at least one dimension.".into());
     }
+    for &kind in values.keys() {
+        validate_kind(kind)?;
+    }
     validate_rules(values)
 }
 
