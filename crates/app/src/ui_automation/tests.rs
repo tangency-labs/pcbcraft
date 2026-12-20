@@ -4650,8 +4650,8 @@ pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
     click_handle(h, &format!("{PREFIX}:review"));
 }
 
-/// Pour Inspector exposes view-scoped named automation handles (`pour_inspector:<view>:collapse`,
-/// row targets and close) that support live discovery, collapse (keeping the collapse/expand
+/// Pour Inspector exposes its shared panel header (`panel:Pour Inspector:collapse`) and
+/// view-scoped named automation handles (row targets and close) that support live discovery, collapse (keeping the collapse/expand
 /// header target live while collapsed), expansion, row selection with canvas highlighting, and
 /// close purely through named UI input without mutating the board.
 #[test]
@@ -4687,20 +4687,26 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
 
     let view = h.state().views.active.id().0;
     let prefix = format!("pour_inspector:{view}:");
-    let collapse = format!("{prefix}collapse");
+    // The shared panel header owns collapse, like the other side cards.
+    let collapse = "panel:Pour Inspector:collapse".to_owned();
     let overview = format!("{prefix}overview");
     let row_a = format!("{prefix}row:{zone_a}:{top}");
     let row_b = format!("{prefix}row:{zone_b}:{top}");
     let close = format!("{prefix}close");
 
     let list_handles = |h: &mut Harness<'_, PcbApp>| -> Vec<(String, bool)> {
-        let out = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
-        out["handles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| (entry["name"].as_str().unwrap().to_owned(), entry["enabled"].as_bool().unwrap()))
-            .collect()
+        let mut handles = Vec::new();
+        for prefix in [prefix.as_str(), "panel:Pour Inspector:"] {
+            let out = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+            handles.extend(
+                out["handles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| (entry["name"].as_str().unwrap().to_owned(), entry["enabled"].as_bool().unwrap())),
+            );
+        }
+        handles
     };
 
     // The overview is visible, but cannot center until a row is selected.
@@ -4712,7 +4718,7 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     }
 
     // Collapse via named header handle: header target stays live while collapsed, body hides.
-    click_handle(&mut h, &collapse);
+    click_handle(&mut h, &format!("{prefix}collapse"));
     assert!(h.state().views.active.board.pour_inspector.collapsed);
     let collapsed = list_handles(&mut h);
     assert!(
