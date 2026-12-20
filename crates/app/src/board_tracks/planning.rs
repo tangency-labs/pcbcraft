@@ -923,6 +923,47 @@ mod tests {
     }
 
     #[test]
+    fn deferred_contact_rechecks_the_magnetic_latch_for_guide_and_body_hits() {
+        let (session, view, mut draft) = fixture();
+        let target = view.board.target.unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let mut appearance = Appearance::default();
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        appearance.set_net_loop_override(target, a, NetLoopOverride::AllowLoops);
+        appearance.set_net_loop_override(target, b, NetLoopOverride::RemoveLoops);
+        let layer = draft.layer.clone();
+        let start = draft.points[0];
+        let goal = Point { x_nm: 5_000_000, y_nm: 0 };
+        let net = RouteNet { net_id: Some(a), membership: Some(1), ..Default::default() };
+        draft.stage_contact(goal, Some(net), target, &appearance, RoutingPreferences::default());
+        let mut state = State { draft: Some(draft), ..Default::default() };
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let foreign = Point { x_nm: 8_000_000, y_nm: 0 };
+        let pointer = camera.screen(foreign, rect);
+        let pad = RouteContact::Pad { net: None, membership: Some(2), footprint: "R2".into(), number: "1".into() };
+        state.snap_target((foreign, Some(pad)), pointer, &camera, rect, &layer);
+        let over_contact =
+            |state: &State| state.contact_under_pointer(pointer, &camera, rect, board, &layer, false, state.draft.as_ref().unwrap(), None);
+        assert!(over_contact(&state));
+        let draft = state.draft.as_mut().unwrap();
+        assert!(draft.adopt_path(vec![start, goal], 250_000, None));
+        assert!(!over_contact(&state));
+        state.draft.as_mut().unwrap().back_vertex();
+        assert!(over_contact(&state));
+        let draft = state.draft.as_mut().unwrap();
+        let net = RouteNet { net_id: Some(b), membership: Some(3), ..Default::default() };
+        draft.stage_contact(goal, Some(net), target, &appearance, RoutingPreferences::default());
+        assert!(!draft.adopt_path(vec![start, goal], 250_000, None));
+        let body = Point { x_nm: foreign.x_nm, y_nm: 200_000 };
+        let hit = SnapResult { point: body, contact: Some(RouteContact::Copper(b)), mid_segment: true };
+        let snapped = state.snap_route_target(hit, pointer, &camera, rect, &layer, None);
+        assert!(snapped.mid_segment);
+        assert_eq!(snapped.point, body);
+        assert!(state.snap.is_none());
+    }
+
+    #[test]
     fn modifier_finish_while_contact_is_pending_releases_only_its_incoming_span() {
         let (s, view, mut draft) = fixture();
         let sizes = (250_000, 600_000, 300_000);

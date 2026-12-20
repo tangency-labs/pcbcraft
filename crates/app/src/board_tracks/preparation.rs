@@ -325,7 +325,7 @@ impl Preparation {
         target: Option<BoardTarget>,
         layer: Option<&str>,
         sizes: (i64, i64, i64),
-        shape_frame: Option<u64>,
+        shaping: bool,
     ) -> Option<Result<Completion, String>> {
         let obsolete = self.wanted.as_ref().is_some_and(|w| Some(w.key.source) != source || w.key.layer.as_deref() != layer || w.key.sizes != sizes)
             || self.context.as_ref().is_some_and(|c| !c.source().is_current(session));
@@ -359,11 +359,12 @@ impl Preparation {
                 match result {
                     Ok(Some(edit)) => {
                         self.collisions.clone_from(edit.drag_clearance_collisions());
-                        // A fixed Enter/Finish may be the first request carrying cleanup. Keep
-                        // the exact candidate and its committed ghost for a preview frame before
-                        // publication. The next input pass can still cancel or invalidate it.
-                        let awaiting_preview =
-                            wanted.commit && wanted.key.command == pcbcraft_engine::ADD_TRACKS && edit.loop_removal_preview().is_some();
+                        // A fixed Finish or cold shape drop can be the first request carrying cleanup.
+                        // Arm the paint gate even before Stop, Shove or ordinary drag promotion.
+                        // Only the canvas that paints this exact generation can release it.
+                        let awaiting_preview = (wanted.commit && wanted.key.command == pcbcraft_engine::ADD_TRACKS
+                            || shaping && wanted.key.command == pcbcraft_engine::RESHAPE_TRACKS)
+                            && edit.loop_removal_preview().is_some();
                         self.ready = Some(Ready { key: wanted.key.clone(), edit, awaiting_preview, first_paint: None });
                     }
                     Ok(None) => {}
@@ -395,14 +396,7 @@ impl Preparation {
             return None;
         }
         if let Some(ready) = self.ready.take() {
-            // A release can promote a cold Stop, Shove or ordinary reshape before its first
-            // paint. Keep the committed paths visible until this exact report had a frame.
-            let unseen_shape = shape_frame.is_some_and(|frame| {
-                ready.key.command == pcbcraft_engine::RESHAPE_TRACKS
-                    && ready.first_paint.is_none_or(|paint| paint == frame)
-                    && ready.edit.loop_removal_preview().is_some()
-            });
-            if ready.key == wanted.key && wanted.commit && !ready.awaiting_preview && !unseen_shape {
+            if ready.key == wanted.key && wanted.commit && !ready.awaiting_preview {
                 let source = wanted.key.source;
                 let route = wanted.route.clone();
                 let command = wanted.key.command;
@@ -630,8 +624,8 @@ impl PcbApp {
                 && tracks.preparation.wanted.as_ref().is_some_and(|wanted| {
                     wanted.commit && wanted.key.command == pcbcraft_engine::board::track::ROUTE_PAIR && Some(wanted.key.source) == source
                 });
-            let shape_frame = (!tracks.committed_paths.is_empty()).then(|| ctx.cumulative_frame_nr());
-            let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes, shape_frame);
+            let shaping = tracks.segment.is_some() || !tracks.committed_paths.is_empty();
+            let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes, shaping);
             if let Some(completion) = completion {
                 let mut route = None;
                 let result = completion.and_then(|completion| {
@@ -778,7 +772,7 @@ mod tests {
     }
     /// Poll the deterministic browser scheduler with the same authority used by the live host.
     fn poll(p: &mut Preparation, s: &Session, view: &EditorView, layer: &str) -> Option<Result<Completion, String>> {
-        p.poll(s, view.input(s), view.board.target, Some(layer), (250_000, 600_000, 300_000), None)
+        p.poll(s, view.input(s), view.board.target, Some(layer), (250_000, 600_000, 300_000), false)
     }
     /// Only scheduler failures retry on explicit promotion; invalid geometry remains cached.
     #[test]
@@ -1043,9 +1037,9 @@ mod tests {
             let mut p = std::mem::take(&mut view.board.tracks.preparation);
             for _ in 0..30 {
                 let result = if mode == 4 {
-                    p.poll(&s, view.input(&s), view.board.target, Some(&layer), (500_000, 600_000, 300_000), None)
+                    p.poll(&s, view.input(&s), view.board.target, Some(&layer), (500_000, 600_000, 300_000), false)
                 } else if mode == 5 {
-                    p.poll(&s, view.input(&s), view.board.target, Some("different-layer"), (250_000, 600_000, 300_000), None)
+                    p.poll(&s, view.input(&s), view.board.target, Some("different-layer"), (250_000, 600_000, 300_000), false)
                 } else if mode == 6 {
                     let mut other = EditorView::new(ViewId(11));
                     other.bind_opened_project(&s);

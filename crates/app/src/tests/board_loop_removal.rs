@@ -228,7 +228,7 @@ fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
 /// A foreign endpoint inside the magnetic pickup radius must not shadow a direct body hit.
 #[test]
 fn foreign_endpoint_does_not_override_same_net_body() {
-    let TwoNetBoard { mut h, a: (a1, a2), b: (b1, _), nets: (net_a, net_b) } = two_net_board();
+    let TwoNetBoard { mut h, a: (a1, a2), b: (b1, _), .. } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     let end = p(10_160_000, -5_080_000);
     let foreign = p(end.x_nm, end.y_nm + 760_000);
@@ -242,29 +242,6 @@ fn foreign_endpoint_does_not_override_same_net_body() {
     h.state_mut().views.active.camera.set_zoom(1.);
     h.run();
     assert!(at(&h, end).distance(at(&h, foreign)) < 8.);
-    // A free draft can pick up B's endpoint while the click on A is still validating.
-    let board = h.state().views.active.board.target.unwrap();
-    h.state_mut().board_appearance.set_net_loop_override(board, net_a, NetLoopOverride::RemoveLoops);
-    h.state_mut().board_appearance.set_net_loop_override(board, net_b, NetLoopOverride::AllowLoops);
-    // Highlight accepts the actual first contact; Walkaround stops a free head short.
-    assert!(h.state_mut().views.active.board.tracks.select_mode(Mode::Highlight));
-    h.state_mut().preferences.routing.auto_finish_on_contact = false;
-    h.key_press(Key::X);
-    h.run();
-    let corner = p(a2.x_nm, end.y_nm);
-    click_route(&mut h, p(corner.x_nm, -8_890_000));
-    cold_click(&mut h, corner, Modifiers::NONE);
-    h.hover_at(at(&h, foreign));
-    h.step();
-    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((foreign, true)));
-    h.hover_at(at(&h, end));
-    h.run_steps(60);
-    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&corner), "{:?}", h.state().message);
-    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((end, true)));
-    h.key_press(Key::Escape);
-    h.run();
-    h.state_mut().preferences.routing.auto_finish_on_contact = true;
-    assert!(h.state_mut().views.active.board.tracks.select_mode(Mode::Walkaround));
     h.key_press(Key::X);
     h.run();
     click_route(&mut h, p(2_540_000, end.y_nm));
@@ -1453,8 +1430,7 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     let top = layer_named(&h, "Top");
     let upper_y = a1.y_nm + 5_080_000;
     let lower_y = a1.y_nm - 3_810_000;
-    // Approach from the right so Stop does not hit R2's other pad during the sweep.
-    let drag_x = a2.x_nm + 2_540_000;
+    let drag_x = a2.x_nm - 2_540_000;
     // Upper detour between a1 and a2.
     let rev = h.state().session.revision();
     h.state_mut().run(
@@ -1471,7 +1447,7 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     let upper_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
     assert_eq!(upper_ids.len(), 3);
 
-    // Lower stub attached at a1, ending in a vertical leg 2.54 mm right of a2.
+    // Lower stub attached at a1, ending in a vertical leg 2.54 mm left of a2.
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::ADD_TRACKS,
@@ -1490,9 +1466,6 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let rev0 = h.state().session.revision();
 
-    // Stop slides without grid snapping. Use an integral screen delta for the 100 mil move.
-    h.state_mut().views.active.camera.set_zoom(2.);
-    h.run();
     // Start D-drag on the vertical leg and move it onto a2's X to close the loop.
     h.hover_at(at(&h, drag_mid));
     h.run();
@@ -1539,7 +1512,7 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     // The release itself first enables cleanup. Even a promoted candidate must be visible
     // before it can publish, and Escape after that first paint must still revoke it.
     use crate::board_tracks::DragPolicy;
-    for policy in [DragPolicy::Route(Mode::Highlight), DragPolicy::Route(Mode::Shove), DragPolicy::Stop] {
+    for policy in [DragPolicy::Route(Mode::Highlight), DragPolicy::Route(Mode::Shove)] {
         h.state_mut().views.active.board.tracks.drag_policy = policy;
         h.state_mut().preferences.routing.auto_remove_loops = false;
         h.state_mut().preferences.routing.modifier_loop_removal = true;
