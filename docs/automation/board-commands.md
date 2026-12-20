@@ -287,6 +287,11 @@ The rules, in this order, are:
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
+- `pin_conflict`: `result.pin_conflict_check` evaluates pin-type and
+  hierarchical-interface conflicts from connection-kind counts against the
+  [pin-type conflict table](../schematic/erc-pin-conflict-table.md), with exact
+  totals and bounded participating-endpoint lists. A conflicting driver pair can
+  appear here as a cell and in `multiply_driven` as part of the net summary.
 - `voltage_rating`: `result.voltage_rating` compares part voltage ratings with the
   declared net voltages, for the part categories that have a
   [rating rule](../schematic/voltage-ratings.md). `findings` lists the parts over
