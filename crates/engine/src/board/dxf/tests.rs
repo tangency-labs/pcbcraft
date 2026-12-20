@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, REFILL_ZONES,
     board::{
+        slot::MechanicalSlot,
         track::tests::{copper_layers, routed_fixture, view},
         zones,
     },
@@ -26,7 +27,7 @@ impl Entity {
         if self.kind == "CIRCLE" {
             return PI * self.values(40)[0].powi(2);
         }
-        let vertices = self.vertices();
+        let vertices = self.closed_vertices();
         let mut area = 0.;
         for (index, [x, y, bulge]) in vertices.iter().enumerate() {
             let [next_x, next_y, _] = vertices[(index + 1) % vertices.len()];
@@ -38,6 +39,15 @@ impl Entity {
             }
         }
         area.abs()
+    }
+
+    fn closed_vertices(&self) -> Vec<[f64; 3]> {
+        assert_eq!(self.kind, "LWPOLYLINE");
+        assert_eq!(self.values(70), [1.], "open boundary: {self:?}");
+        let vertices = self.vertices();
+        assert!(vertices.len() >= 2);
+        assert_eq!(self.values(90), [vertices.len() as f64]);
+        vertices
     }
 
     /// The X, Y and bulge of each vertex in file order. A vertex without a bulge has zero; a
@@ -133,6 +143,19 @@ fn rounded_outline(s: &mut Session) {
 #[test]
 fn outline_holes_and_copper_are_exact_and_apart() {
     let mut s = routed_fixture();
+    let slot = MechanicalSlot {
+        center: Point { x_nm: 0, y_nm: -2_000_000 },
+        width_nm: 700_000,
+        length_nm: 2_500_000,
+        rotation_mdeg: 0,
+        mounting_mask: false,
+        opposite_mask: false,
+    };
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    Arc::make_mut(board.definitions.get_mut(&key).unwrap()).mechanical_slots.push(slot);
+    s.open_snapshot(Arc::new(project));
     rounded_outline(&mut s);
     edit(&mut s, ADD_VIA, json!({"at":{"x_nm":4_000_000,"y_nm":3_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_001}));
     let copper = copper_layers(&s);
@@ -151,6 +174,27 @@ fn outline_holes_and_copper_are_exact_and_apart() {
 
     let via = found.iter().find(|entity| entity.layer == PLATED_HOLES && entity.values(40) == [0.1500005]).unwrap();
     assert_eq!((via.values(10), via.values(20)), (vec![4.], vec![-3.]));
+    let slots: Vec<_> = found.iter().filter(|entity| entity.layer == OTHER_HOLES).collect();
+    assert!(!slots.is_empty());
+    assert_eq!(slots.len(), view(&s).footprints().map(|fp| fp.mechanical_slots.len()).sum::<usize>());
+    for opening in slots {
+        // Each semicircle's chord is the finished width. Both caps together add one width to the straight run.
+        let mut vertices = opening.closed_vertices();
+        assert_eq!(vertices.len(), 4);
+        let first_cap = vertices.iter().position(|v| v[2] != 0.).unwrap();
+        vertices.rotate_left(first_cap);
+        let distance = |i: usize, j: usize| (vertices[i][0] - vertices[j][0]).hypot(vertices[i][1] - vertices[j][1]);
+        for i in [0, 2] {
+            assert_eq!(vertices[i][2].abs(), 1.);
+            assert_eq!(vertices[i + 1][2], 0.);
+            let width = distance(i, i + 1);
+            let length = distance(i + 1, (i + 2) % 4) + width;
+            assert!((width * 1e6 - slot.width_nm as f64).abs() < 1.);
+            assert!((length * 1e6 - slot.length_nm as f64).abs() < 1.);
+            // Inward-facing caps have the same chords but subtract area.
+            assert!((opening.area() - (width * (length - width) + PI * width.powi(2) / 4.)).abs() < 1e-6);
+        }
+    }
     let names: BTreeSet<_> = found.iter().map(|entity| entity.layer.clone()).collect();
     for id in copper.iter().take(2) {
         assert!(names.contains(&view(&s).layers().iter().find(|layer| layer.id == *id).unwrap().name), "{names:?}");
@@ -180,9 +224,7 @@ fn overlapping_copper_is_joined() {
     assert_eq!(found.len(), only(&s, json!({"layers":[copper],"holes":false})).len() + 1);
 }
 
-/// A filled zone is written from the current fill, and refused while there is none.
-#[test]
-fn zones_need_a_current_fill() {
+fn board_for_zone() -> (Session, Uuid, Value) {
     let mut s = routed_fixture();
     let outline = layer(&s, LayerPurpose::Outline).id;
     let at = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
@@ -192,6 +234,15 @@ fn zones_need_a_current_fill() {
     let copper = copper_layers(&s)[0];
     let key = view(&s).footprints().find_map(|f| f.pads.iter().find(|pad| pad.net.is_some()).map(|pad| format!("{}:{}", f.id, pad.number))).unwrap();
     let target = view(&s).net_class_target_for_copper(&key).unwrap().unwrap();
+    (s, copper, json!(target))
+}
+
+/// A filled zone is written from the current fill, and refused while there is none.
+#[test]
+fn zones_need_a_current_fill() {
+    let (mut s, copper, target) = board_for_zone();
+    let outline = layer(&s, LayerPurpose::Outline).id;
+    let at = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
     edit(
         &mut s,
         zones::ADD_ZONE,
@@ -204,6 +255,73 @@ fn zones_need_a_current_fill() {
     s.execute(REFILL_ZONES, &json!({})).unwrap();
     let found = only(&s, json!({"layers":[copper],"holes":false}));
     assert!(found.iter().map(Entity::area).fold(0., f64::max) > 3_000., "{}", found.len());
+}
+
+/// Match this fixture's disjoint boundaries by their vertices, independent of entity order
+/// and starting corner. Its only circular boundary is the isolated via.
+fn matches_loop(entity: &Entity, edges: &[Edge]) -> bool {
+    if entity.kind == "CIRCLE" {
+        return edges.iter().all(|edge| {
+            matches!(edge, Edge::Arc { center_nm, radius_nm, .. }
+            if (center_nm[0] * 1e-6 - entity.values(10)[0]).abs() < 1e-6
+                && (center_nm[1] * 1e-6 + entity.values(20)[0]).abs() < 1e-6
+                && (radius_nm * 1e-6 - entity.values(40)[0]).abs() < 1e-6)
+        });
+    }
+    let vertices = entity.closed_vertices();
+    edges.iter().all(|edge| {
+        let (Edge::Line { start_nm } | Edge::Arc { start_nm, .. }) = edge;
+        vertices.iter().any(|[x, y, _]| (x * 1e6 - start_nm[0]).hypot(y * 1e6 + start_nm[1]) < 1.)
+    })
+}
+
+#[test]
+fn poured_top_copper_round_trips_as_closed_boundaries() {
+    let (mut s, top, target) = board_for_zone();
+    let at = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
+    // A stroke overlapping at the elbow, a separate circle and a pour with an empty window.
+    edit(&mut s, ADD_TRACKS, json!({"layer":top,"width_nm":800_000,"points":[at(20,20),at(22,20),at(22,22)]}));
+    edit(&mut s, ADD_VIA, json!({"at":at(15,15),"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    edit(
+        &mut s,
+        zones::ADD_ZONE,
+        json!({"target":target,"layer":top,"points":[at(-10,-20),at(10,-20),at(10,-10),at(-10,-10)],
+            "holes":[[at(-2,-17),at(2,-17),at(2,-14),at(-2,-14)]],"options":zones::Options::default()}),
+    );
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+
+    // Measure the board itself, before DXF conversion. This fixture has pads, straight tracks,
+    // one via and one zone, with no etched graphics. Union removes the shared track material.
+    let board = view(&s);
+    let (geometry, _, _) = BoardGeometry::try_with_physical_islands(board).unwrap();
+    let mut parts: Vec<_> =
+        geometry.items.iter().filter(|item| !item.mechanical && item.layers.contains(&top)).map(|item| region(&item.contour, 0).unwrap()).collect();
+    let bare = Regions::union_all(&parts).unwrap().area().unwrap().value_nm2;
+    let fill = board.filled_zones().unwrap().unwrap();
+    parts.extend(fill.zones.iter().filter(|z| z.layer == top).flat_map(|z| &z.islands).map(|island| island.region.clone()));
+    let source = Regions::union_all(&parts).unwrap();
+    let expected = source.area().unwrap().value_nm2;
+    assert!(expected - bare > 180e12, "the pour must dominate the comparison");
+
+    let mut outlines = only(&s, json!({"layers":[top],"holes":false}));
+    let name = layer(&s, LayerPurpose::Copper).name;
+    assert!(outlines.iter().all(|entity| entity.layer == name));
+    assert!(outlines.iter().any(|entity| entity.kind == "CIRCLE" && entity.values(40) == [0.3]));
+    // Require one file entity per actual loop. Only the sign comes from the source topology;
+    // the shoelace terms, arc segments and circle areas all come from the drawing.
+    let mut drawn = 0.;
+    let boundaries = source.boundaries().unwrap();
+    assert_eq!(boundaries.iter().map(|b| b.holes.len()).sum::<usize>(), 1);
+    for Boundary { outer, holes } in boundaries {
+        for (index, edges) in std::iter::once(&outer).chain(&holes).enumerate() {
+            let position = outlines.iter().position(|entity| matches_loop(entity, edges)).unwrap_or_else(|| panic!("missing {edges:?}"));
+            let area = outlines.swap_remove(position).area();
+            drawn += if index == 0 { area } else { -area };
+        }
+    }
+    assert!(outlines.is_empty(), "extra boundaries: {outlines:?}");
+    let relative_error = (drawn * 1e12 - expected).abs() / expected;
+    assert!(relative_error <= 0.0001, "DXF {drawn} mm², board {} mm²", expected / 1e12);
 }
 
 /// Inches, another origin and files per layer change the numbers and files, never the shapes.
