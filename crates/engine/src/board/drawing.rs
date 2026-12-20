@@ -576,6 +576,9 @@ impl Drawings {
 impl Session {
     /// Create, replace or delete one layer graphic atomically. No view state, footprint placement
     /// or connectivity changes; stale/unknown addresses and invalid paths preserve undo and bytes.
+    /// `pcb.add_drawing` refuses a `layer` that isn't one of this board's layers (another board's or
+    /// a stale ID) with a message naming that ID, and a copper layer with a pointer to
+    /// `pcb.add_tracks`. Both refusals are `InvalidParams` and change nothing.
     /// Returns the new drawing's ID when `pcb.add_drawing` published one, otherwise `None`.
     /// `pcb.set_drawing` replaces the arc list as a whole: omitting `arcs` clears existing
     /// arcs, so callers that change only vertices must resend the arcs they want to keep.

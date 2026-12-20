@@ -219,7 +219,8 @@ fn check_step(bytes: &[u8]) -> Result<(), String> {
 
 /// Refuse an import into `library` that would silently become a new revision of an existing
 /// model: with `latest > 0` an ID derived from the name is refused (pass `id`), and an explicit
-/// `id` needs `base_revision` equal to `latest` or `allow_older`. Each refusal names the
+/// `id` needs a `base_revision` of at least `latest`, or `allow_older`. A `base_revision` newer
+/// than `latest` also passes, and the import still becomes revision `latest + 1`. Each refusal names the
 /// parameter to pass and the revision the import would become. Cheap; hosts may run it before
 /// reading the file, against the revisions they know of.
 pub fn check_revision(metadata: &Metadata, library: &str, latest: u32, base: Option<u32>, allow_older: bool) -> Result<(), String> {

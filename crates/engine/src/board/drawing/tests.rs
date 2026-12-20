@@ -78,6 +78,8 @@ fn edge_geometry_is_layer_addressed_persistent_and_atomic() {
 }
 
 /// Unknown/copper layers, stale edits and invalid references are refused without touching history.
+/// A layer from another board and a copper layer get separate messages: the first names the layer
+/// ID as not belonging to this board, the second asks for a non-copper layer.
 #[test]
 fn invalid_geometry_and_storage_are_rejected() {
     let mut s = session(true, false);
