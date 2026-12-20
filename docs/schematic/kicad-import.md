@@ -336,7 +336,11 @@ Supported copper zone outlines become editable native zones on their declared
 copper layers. KiCad zones spanning multiple layers become one outline per
 layer, sharing a net resolved through verified schematic pad membership.
 The importer preserves priority, clearance, thermal gap and spoke width, pad
-connection style and island removal. KiCad island removal mode 0 (or no mode)
+connection style and island removal. A zone clearance of zero imports as unset,
+so the design rules set the spacing in both programs. An outline that crosses or
+retraces itself imports without the stray loop when that loop fits within the
+zone's minimum fill width, and the report names the zone. A retrace drawn in
+short steps counts by its full extent. A larger crossing leaves the zone out. KiCad island removal mode 0 (or no mode)
 removes every isolated island, and mode 1 keeps them all. Mode 2 removes only
 isolated islands smaller than `island_area_min`, read in mm²; it maps to the
 native [unconnected-island area limit](../pcb/copper-zone-outlines.md#island-removal),
@@ -361,7 +365,9 @@ board's `pour_keepouts` field in `project.inspect`.
 
 A zone's minimum fill thickness becomes its
 [**Minimum copper width**](../pcb/copper-zone-outlines.md), so the pour drops the same thin
-necks and slivers. A value outside 0.01–10 mm, or one that is not a single
+necks and slivers. Thermal spokes, including a pad's narrower spoke-width
+override, are drawn at least that wide, so the trim keeps each pad's thermal
+connection. A value outside 0.01–10 mm, or one that is not a single
 non-negative length, is reported and left out; the zone itself is still imported.
 
 The import carries authored intent. Cached KiCad fill and outline smoothing are
@@ -492,7 +498,9 @@ What blocks and what is left out:
   power symbol, local power symbol), such as a global label `+3V3` beside a
   `+3V3` power symbol.
   PCBcraft joins every marker of a name on a sheet; KiCad's rule across those
-  kinds isn't confirmed.
+  kinds isn't confirmed. A local label beside a power symbol of the same name
+  imports: KiCad 10.0.9 netlists join the two on that sheet, and keep the label
+  a separate net on a sheet without the power symbol.
 - In a file that doesn't say it comes from KiCad 8 or later (through its
   `generator_version`), a power symbol whose Value differs from its power pin's
   name: KiCad 6 and 7 name the net after the pin, KiCad 8 and later after the

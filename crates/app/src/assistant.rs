@@ -10,7 +10,7 @@ mod host;
 mod settings;
 mod transcript;
 
-pub(crate) use chat::{Answer, Approval, Source, Verdict, gate};
+pub(crate) use chat::{Answer, Approval, Source, Verdict, approval_scope, gate};
 pub(super) use settings::{Form as AgentForm, Request as SettingsRequest};
 
 use std::{
@@ -504,15 +504,15 @@ impl Assistant {
         agents::mode_for(&self.settings.agents, id.as_deref().unwrap_or_default())
     }
 
-    /// Whether the person always allows `command` for the connected agent.
-    pub(super) fn always_allowed(&self, command: &str) -> bool {
-        self.chat.agent.as_ref().is_some_and(|agent| agents::always_allowed(&self.settings.agents, &agent.id, command))
+    /// Whether the person always allows `scope` for the connected agent.
+    pub(super) fn always_allowed(&self, scope: &str) -> bool {
+        self.chat.agent.as_ref().is_some_and(|agent| agents::always_allowed(&self.settings.agents, &agent.id, scope))
     }
 
     /// Remember an "always allow" answer for the connected agent.
-    fn remember(&mut self, command: &str) {
+    fn remember(&mut self, scope: &str) {
         if let Some(agent) = self.chat.agent.as_ref().map(|agent| agent.id.clone()) {
-            agents::remember(&mut self.settings.agents, &agent, command);
+            agents::remember(&mut self.settings.agents, &agent, scope);
             self.settings_changed = true;
         }
     }
@@ -560,8 +560,8 @@ impl Assistant {
     }
 
     /// Hold a tool call from the chat's endpoint for the person's answer.
-    pub(super) fn hold(&mut self, request: crate::live_control::Request, command: String, detail: String) {
-        self.chat.hold(request, command, detail);
+    pub(super) fn hold(&mut self, request: crate::live_control::Request, command: String, scope: String, detail: String) {
+        self.chat.hold(request, command, scope, detail);
         if self.visibility != Visibility::Open {
             self.visibility = Visibility::Open;
         }
@@ -610,10 +610,10 @@ impl Assistant {
                 };
                 self.chat.answer_agent(*key, option);
             }
-            chat::Source::Tool { command, .. } => {
+            chat::Source::Tool { scope, .. } => {
                 if answer == Answer::AlwaysAllow {
-                    let command = command.clone();
-                    self.remember(&command);
+                    let scope = scope.clone();
+                    self.remember(&scope);
                 }
                 self.answers.push((approval, answer));
             }
@@ -676,14 +676,16 @@ impl Assistant {
                     ui.label(dim(&approval.detail));
                 }
                 ui.horizontal_wrapped(|ui| match &approval.source {
-                    chat::Source::Tool { .. } => {
+                    chat::Source::Tool { command, scope, .. } => {
                         if pcbcraft_chrome::controls::button(ui, "Allow").clicked() {
                             answered = Some((approval.id, Answer::Allow));
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Always allow")
-                            .on_hover_text("Allow this command for this agent from now on")
-                            .clicked()
-                        {
+                        let hover = if scope == command {
+                            "Allow this command for this agent from now on"
+                        } else {
+                            "Allow part-group rebind removal for this agent from now on"
+                        };
+                        if pcbcraft_chrome::controls::button(ui, "Always allow").on_hover_text(hover).clicked() {
                             answered = Some((approval.id, Answer::AlwaysAllow));
                         }
                         if pcbcraft_chrome::controls::button(ui, "Deny").clicked() {
@@ -1355,11 +1357,20 @@ mod chat_tests {
         params: Value,
         answer: Option<&str>,
     ) -> Result<Value, pcbcraft_mcp::Failure> {
+        bridge_call(harness, endpoint, "engine.execute", json!({"command": command, "params": params, "inspect": false}), answer)
+    }
+
+    fn bridge_call(
+        harness: &mut Harness<'_, PcbApp>,
+        endpoint: &(u16, std::path::PathBuf),
+        method: &str,
+        params: Value,
+        answer: Option<&str>,
+    ) -> Result<Value, pcbcraft_mcp::Failure> {
         thread::scope(|scope| {
-            let request = json!({"command": command, "params": params, "inspect": false});
             let worker = scope.spawn(move || {
                 let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(30);
-                remote.call("engine.execute", request)
+                remote.call(method, params)
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut answered = answer.is_none();
@@ -1374,7 +1385,7 @@ mod chat_tests {
                 }
                 thread::sleep(Duration::from_millis(2));
             }
-            assert!(worker.is_finished(), "the chat endpoint did not answer {command}");
+            assert!(worker.is_finished(), "the chat endpoint did not answer {method}");
             // Draw what the answer changed, such as the edit's note.
             harness.run_steps(2);
             worker.join().unwrap_or_else(|_| Err("worker panicked".into()))
@@ -1554,6 +1565,41 @@ mod chat_tests {
         Ok(())
     }
 
+    /// Ending the reply releases even an uncollected design check. A later reply may start its
+    /// own check, but cannot collect the previous reply's report.
+    #[test]
+    fn design_check_tickets_retire_when_the_assistant_turn_ends() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut harness, script, endpoint) = harness_with_agent()?;
+        let session = &mut harness.state_mut().session;
+        session.apply("pcb.create_board", &json!({"expected_revision":session.revision()}))?;
+        let revision = session.revision();
+        let snapshot = session.snapshot().ok_or("missing project")?;
+        let inspected = session.inspect();
+        let method = pcbcraft_mcp::design_check::METHOD;
+        open_turn(&mut harness);
+        for reason in ["cancelled", "end_turn"] {
+            let started = bridge_call(&mut harness, &endpoint, method, json!({"action":"start"}), None)?;
+            assert_eq!(started["state"], "running");
+            let poll = json!({"action":"poll","job":started["job"].as_str().ok_or("missing ticket")?});
+            if reason == "cancelled" {
+                harness.state_mut().assistant.chat.stop();
+                harness.run_steps(4);
+                assert!(harness.state().remote_check.idle());
+            }
+            push(&script, Event::TurnEnded { reason: reason.to_owned() });
+            harness.run_steps(4);
+            assert!(harness.state().remote_check.idle());
+            assert_eq!(bridge_call(&mut harness, &endpoint, method, poll.clone(), None).unwrap_err().code(), "cancelled");
+            open_turn(&mut harness);
+            assert_eq!(bridge_call(&mut harness, &endpoint, method, poll, None).unwrap_err().code(), "not_found");
+        }
+        let session = &harness.state().session;
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().ok_or("missing project after check")?));
+        assert_eq!(session.inspect(), inspected);
+        Ok(())
+    }
+
     /// A request that reached the endpoint before Stop doesn't run in the next reply, even when
     /// the person sends a new message before the window serves it: each reply has a generation
     /// of its own, checked right before a request runs.
@@ -1695,6 +1741,130 @@ mod chat_tests {
             assert_eq!(error.code(), "unavailable");
             assert!(error.message().contains("nothing to undo"), "{error}");
         }
+        Ok(())
+    }
+
+    /// Under Ask, a remembered "Always allow" for `part_groups.remove` still prompts before
+    /// rebinding memberships to another group; Allow covers only that request, while Always allow
+    /// on rebind remembers the distinct rebind scope without auto-allowing plain removal.
+    #[test]
+    fn remembered_part_group_removal_still_asks_before_rebinding() -> Result<(), Box<dyn std::error::Error>> {
+        use chat::PART_GROUP_REBIND_APPROVAL;
+        use pcbcraft_engine::part_groups::{CREATE, INSPECT, INSPECT_GROUPS, REMOVE, SET_GROUPS};
+
+        let (mut harness, _script, endpoint) = harness_with_agent()?;
+        open_turn(&mut harness);
+
+        let create_group = |harness: &mut Harness<'_, PcbApp>, name: &str| -> Result<String, Box<dyn std::error::Error>> {
+            let rev = harness.state().session.revision();
+            harness.state_mut().session.apply(CREATE, &json!({"name": name, "expected_revision": rev}))?;
+            let report = harness.state_mut().session.execute(INSPECT, &json!({}))?;
+            let id = report["part_groups"]["groups"]
+                .as_array()
+                .and_then(|groups| groups.iter().rev().find(|g| g["name"] == name))
+                .and_then(|group| group["id"].as_str())
+                .ok_or("created group missing")?
+                .to_owned();
+            Ok(id)
+        };
+
+        let empty_a = create_group(&mut harness, "Empty A")?;
+        let empty_b = create_group(&mut harness, "Empty B")?;
+        let source_a = create_group(&mut harness, "Source A")?;
+        let source_b = create_group(&mut harness, "Source B")?;
+        let source_c = create_group(&mut harness, "Source C")?;
+        let dest = create_group(&mut harness, "Dest")?;
+
+        let part = harness.state().session.project().ok_or("project")?.part_instance_addresses().next().ok_or("part instance")?;
+        let rev = harness.state().session.revision();
+        harness
+            .state_mut()
+            .session
+            .apply(SET_GROUPS, &json!({"part_instance": part, "groups": [source_a, source_b, source_c], "expected_revision": rev}))?;
+        harness.run_steps(2);
+
+        harness.state_mut().assistant.settings.agents.ai_permissions = craft_agents::agents::Mode::Ask;
+
+        // Grant "Always allow" for plain `part_groups.remove` (no rebind).
+        let rev = harness.state().session.revision();
+        call(&mut harness, &endpoint, REMOVE, json!({"group": empty_a, "expected_revision": rev}), Some("Always allow"))?;
+        assert!(harness.state().assistant.always_allowed(REMOVE));
+        assert!(!harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
+
+        // A read-only dry_run preview (even with `rebind`) stays covered by plain removal and does not edit.
+        let rev = harness.state().session.revision();
+        let preview_params = json!({"group": source_a, "rebind": dest, "dry_run": true, "expected_revision": rev});
+        let preview = call(&mut harness, &endpoint, REMOVE, preview_params, None)?;
+        assert_eq!(preview["revision"], rev);
+        assert_eq!(harness.state().session.revision(), rev);
+
+        // A real rebind must still prompt despite the remembered plain removal grant; denying leaves state unchanged.
+        let before = harness.state().session.inspect();
+        let denied = thread::scope(|scope| {
+            let request = json!({"command": REMOVE, "params": {"group": source_a, "rebind": dest, "expected_revision": rev}, "inspect": false});
+            let endpoint = &endpoint;
+            let worker = scope.spawn(move || {
+                let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(30);
+                remote.call("engine.execute", request)
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while harness.state().assistant.chat.approvals.is_empty() && Instant::now() < deadline {
+                harness.run_steps(1);
+                thread::sleep(Duration::from_millis(2));
+            }
+            harness.run_steps(2);
+            harness.get_by_label("Allow `part_groups.remove` (rebind members)?");
+            click(&mut harness, "Deny");
+            while !worker.is_finished() && Instant::now() < deadline {
+                harness.run_steps(1);
+                thread::sleep(Duration::from_millis(2));
+            }
+            harness.run_steps(2);
+            worker.join().unwrap_or_else(|_| Err("worker panicked".into()))
+        })
+        .unwrap_err();
+        assert_eq!(denied.code(), "denied");
+        assert_eq!(harness.state().session.inspect(), before);
+        assert!(!harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
+
+        // One-time "Allow" executes that exact rebind through the background worker without remembering the rebind scope.
+        let rev = harness.state().session.revision();
+        let rebound_a = call(&mut harness, &endpoint, REMOVE, json!({"group": source_a, "rebind": dest, "expected_revision": rev}), Some("Allow"))?;
+        assert_eq!(rebound_a["revision"], rev + 1);
+        assert!(!harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
+
+        // Because Allow was one-time, the next rebind still prompts; "Always allow" remembers only the rebind scope.
+        let rev = harness.state().session.revision();
+        let rebind_b = json!({"group": source_b, "rebind": dest, "expected_revision": rev});
+        let rebound_b = call(&mut harness, &endpoint, REMOVE, rebind_b, Some("Always allow"))?;
+        assert_eq!(rebound_b["revision"], rev + 1);
+        assert!(harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
+
+        // Subsequent rebinds run without prompting.
+        let rev = harness.state().session.revision();
+        let rebound_c = call(&mut harness, &endpoint, REMOVE, json!({"group": source_c, "rebind": dest, "expected_revision": rev}), None)?;
+        assert_eq!(rebound_c["revision"], rev + 1);
+
+        // All three source groups were removed and every membership moved to `dest`.
+        let groups_report = harness.state_mut().session.execute(INSPECT_GROUPS, &json!({"part_instance": part}))?;
+        assert_eq!(groups_report["part_instance_memberships"], json!([{"part_instance": part, "groups": [dest]}]));
+
+        // Saved settings round-trip both remembered scopes.
+        let saved = serde_json::to_string(&harness.state().assistant.settings)?;
+        let reloaded = Settings::load(Some(&saved));
+        assert!(agents::always_allowed(&reloaded.agents, "fake", REMOVE));
+        assert!(agents::always_allowed(&reloaded.agents, "fake", PART_GROUP_REBIND_APPROVAL));
+
+        // Having only the rebind scope remembered still asks for plain removal.
+        if let Some(list) = harness.state_mut().assistant.settings.agents.agent_always_allow.get_mut("fake") {
+            list.retain(|scope| scope != REMOVE);
+        }
+        assert!(!harness.state().assistant.always_allowed(REMOVE));
+        assert!(harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
+        let rev = harness.state().session.revision();
+        let denied_plain = call(&mut harness, &endpoint, REMOVE, json!({"group": empty_b, "expected_revision": rev}), Some("Deny")).unwrap_err();
+        assert_eq!(denied_plain.code(), "denied");
+        assert_eq!(harness.state().session.revision(), rev);
         Ok(())
     }
 

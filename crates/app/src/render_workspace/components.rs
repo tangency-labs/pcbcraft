@@ -1,20 +1,22 @@
 //! Physical component surfaces shared by the desktop raster and ray-traced views.
+#[cfg(not(target_arch = "wasm32"))]
 mod cache;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::model_preview::geometry;
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) use cache::Cache as MeshCache;
+#[cfg(not(target_arch = "wasm32"))]
+use pcbcraft_engine::Project;
+#[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::library::parts::ModelRecord;
 use pcbcraft_engine::{
-    Project,
     board::model_states::{ModelGroupKey, ModelPlacement, PlacedModel},
     library::sources::Catalog,
 };
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Cap expanded geometry across the board, including repeated placements.
 const MAX_TRIANGLES: usize = 1_000_000;
@@ -23,9 +25,11 @@ type Triangle = ([Vec3; 3], Option<[u8; 4]>);
 
 #[derive(Clone)]
 struct Group {
+    #[cfg(not(target_arch = "wasm32"))]
     record: Arc<ModelRecord>,
     local: Arc<Vec<Triangle>>,
     /// The box around `local`, in the model's own frame, for culling picks and framing parts.
+    #[cfg(not(target_arch = "wasm32"))]
     local_bounds: Bounds,
     placements: Vec<ModelPlacement>,
 }
@@ -40,6 +44,7 @@ pub(super) struct Bodies {
 }
 
 /// Read linked files even on cache hits. A removed or changed library asset must disappear.
+#[cfg(not(target_arch = "wasm32"))]
 fn local_mesh(
     model: &PlacedModel,
     catalog: &Catalog,
@@ -63,9 +68,13 @@ fn local_mesh(
     Some(Arc::new(local))
 }
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
+
 impl Bodies {
     /// Read each pinned record once on the scene worker. A failed model never leaves
     /// partial geometry behind or prevents the rest of the board from rendering.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn build(
         project: &Project,
         catalog: Option<&Catalog>,
@@ -155,6 +164,7 @@ impl Bodies {
     }
 
     /// Visit one occurrence at a time in board/1, before viewport recentering.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn visit_meshes<E>(&self, mut visit: impl FnMut(&BoardMesh) -> Result<(), E>) -> Result<(), E> {
         for group in self.groups.values() {
             for &placement in &group.placements {
@@ -190,9 +200,12 @@ impl Bodies {
             }
         }
     }
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Bodies {
     /// The footprints that show at least one body.
-    pub(super) fn footprints(&self) -> BTreeSet<u64> {
+    pub(super) fn footprints(&self) -> std::collections::BTreeSet<u64> {
         self.groups
             .values()
             .filter(|group| !group.local_bounds.is_empty())
@@ -247,6 +260,7 @@ impl Bodies {
 }
 
 /// The eight corners of a non-empty box.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn corners(bounds: &Bounds) -> [Vec3; 8] {
     let Bounds { min, max } = *bounds;
     std::array::from_fn(|i| {
@@ -257,7 +271,7 @@ pub(super) fn corners(bounds: &Bounds) -> [Vec3; 8] {
 /// The reader has applied the source frame. Apply T · Rz · side · alignment
 /// in board/1 millimetres, then recenter exactly as for the substrate.
 fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
-    let mut alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
+    let mut alignment = crate::model_frame::alignment_transform(p.alignment);
     if p.kicad_rotation {
         // KiCad's Rz(-z) · Ry(-y) · Rx(-x) is the transpose of the native
         // Rx(x) · Ry(y) · Rz(z). The offset stays in the footprint frame.

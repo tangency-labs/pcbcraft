@@ -525,6 +525,7 @@ impl PcbApp {
             ratsnest_nets: view.board.ratsnest_nets.clone(),
             ratsnest_classes: view.board.ratsnest_classes.clone(),
             selection: selected.footprints.clone(),
+            preview_selection: true,
             ..Default::default()
         };
         state.tracks.selected = selected.tracks.iter().chain(&selected.vias).chain(&selected.arcs).copied().collect();
@@ -559,6 +560,7 @@ impl PcbApp {
             &self.keymap,
             None,
             None,
+            self.preferences.hatch_unconfirmed_previews,
         );
         if pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);

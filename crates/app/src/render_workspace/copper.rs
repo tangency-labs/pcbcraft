@@ -22,6 +22,7 @@ use solidcore_record::Vec3;
 pub(super) const MM_PER_NM: f64 = 1e-6;
 /// Preserve depth separation in the raster pass. Ray tracing can keep copper closer to the laminate.
 pub(super) const RASTER_OFFSET_MM: f64 = 0.035;
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const RAYTRACE_OFFSET_MM: f64 = 0.001;
 /// Maximum chord error for round details in both the laminate and copper.
 pub(super) const CHORD_NM: i64 = 500;
