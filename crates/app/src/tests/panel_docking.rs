@@ -137,7 +137,7 @@ fn contextual_card_menus_and_live_docking_preserve_document_state() {
         h.get_by_label("PCB canvas").rect(),
         h.state().browser.rect(),
         &h.state().views.active.panels,
-        [true, true, true, false],
+        [true, true, true, false, false, false, false],
         false,
     );
     assert!(slots[LAYERS].bottom() <= slots[PROPERTIES].top());
@@ -394,22 +394,28 @@ fn library_properties_use_the_same_docking_controls() {
     }
 }
 
-/// The Net Inspector replaces Properties without inheriting a floating card's full-height
-/// slot, and closing it restores the stored Properties placement.
-#[test]
-fn net_inspector_reserves_space_above_filters_without_moving_properties() {
+/// The Net Inspector opens in its own slot above Selection filters, beside Properties rather
+/// than in its place, whatever the stored Properties position.
+fn net_inspector_keeps_properties(board: bool) {
     for position in [Position::Left, Position::Floating, Position::Right] {
-        let mut h = fixture(false);
+        let mut h = fixture(board);
         h.state_mut().views.active.panels[PROPERTIES].set_position(position, None);
+        if !board {
+            h.state_mut().properties_open = true;
+        }
         let before = document(&h);
         h.state_mut().net_inspector.open = true;
         h.run();
-        h.get_by_label("Search nets or pins");
-        assert!(h.query_by_label("Move Properties").is_none());
+        if !board {
+            h.get_by_label("Search nets or pins");
+        }
+        let properties = h.get_by_label("Move Properties").rect();
         let inspector = h.state().net_inspector.rect;
         let filters = h.get_by_label("Move Selection filters").rect();
         assert!(inspector.is_positive());
+        assert!(!inspector.contains(properties.center()), "{position:?}: {inspector:?} covers {properties:?}");
         assert!(inspector.bottom() <= filters.top(), "{position:?}: {inspector:?} {filters:?}");
+        assert_eq!(h.state().views.active.panels[PROPERTIES].position(), position);
         h.state_mut().net_inspector.open = false;
         h.run();
         h.get_by_label("Move Properties");
@@ -418,27 +424,40 @@ fn net_inspector_reserves_space_above_filters_without_moving_properties() {
     }
 }
 
-/// In PCB Layout the Net Inspector also takes a right-docked slot above Selection filters,
-/// whatever the stored Properties position, and closing it restores that position.
+#[test]
+fn net_inspector_reserves_space_above_filters_without_moving_properties() {
+    net_inspector_keeps_properties(false);
+}
+
 #[test]
 fn board_net_inspector_reserves_space_above_filters_without_moving_properties() {
-    for position in [Position::Left, Position::Floating, Position::Right] {
-        let mut h = fixture(true);
-        h.state_mut().views.active.panels[PROPERTIES].set_position(position, None);
-        let before = document(&h);
-        h.state_mut().net_inspector.open = true;
-        h.run();
-        assert!(h.query_by_label("Move Properties").is_none());
-        let inspector = h.state().net_inspector.rect;
-        let filters = h.get_by_label("Move Selection filters").rect();
-        assert!(inspector.is_positive());
-        assert!(inspector.bottom() <= filters.top(), "{position:?}: {inspector:?} {filters:?}");
-        h.state_mut().net_inspector.open = false;
-        h.run();
-        h.get_by_label("Move Properties");
-        assert_eq!(h.state().views.active.panels[PROPERTIES].position(), position);
-        assert_eq!(document(&h), before);
-    }
+    net_inspector_keeps_properties(true);
+}
+
+/// Each inspector has its own placement: floating and resizing the Net Inspector leaves
+/// Properties docked, and the size and position survive a saved arrangement.
+#[test]
+fn inspectors_float_resize_and_save_independently() {
+    use crate::workspace_panels::{COMMENTS, NETS, POURS, SavedPanels};
+    let mut h = fixture(true);
+    h.state_mut().net_inspector.open = true;
+    h.run();
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let state = pcbcraft_chrome::workspace::panels::PanelState { position: Position::Floating, at: Some([40., 40.]), size: Some([420., 380.]) };
+    h.state_mut().views.active.panels[NETS] = pcbcraft_chrome::workspace::panels::Panel::from_state(state);
+    h.run();
+    let inspector = h.state().net_inspector.rect;
+    assert!((inspector.width() - 420.).abs() <= 1., "{inspector:?}");
+    assert!((inspector.left() - canvas.left() - 40.).abs() <= 1., "{inspector:?} {canvas:?}");
+    assert_eq!(h.state().views.active.panels[PROPERTIES].position(), Position::Right);
+    let saved = SavedPanels::capture(&h.state().views.active.panels);
+    let restored = saved.restore();
+    assert_eq!(restored[NETS].saved_state(), state);
+    assert_eq!(restored[COMMENTS].position(), Position::Right);
+    assert_eq!(restored[POURS].position(), Position::Right);
+    // Records from before the inspectors had their own panels still load, with defaults.
+    let old: SavedPanels = serde_json::from_value(serde_json::json!({"properties": {"position": "left"}})).unwrap();
+    assert_eq!(old.restore()[NETS].position(), Position::Right);
 }
 
 /// Exhausting a short Compact column hides DRC without changing its open state or dock intent.

@@ -25,16 +25,38 @@ pub(super) fn mark_property_edit(ui: &Ui) {
     ui.data_mut(|data| data.insert_temp(key, true));
 }
 
+/// What the board's side cards drew this frame.
+pub(super) struct Drawn {
+    /// Browser, Layers, Properties, Router Settings, Net Inspector and Comments, for hit exclusion.
+    pub(super) covered: [Rect; 6],
+    /// Each card's dock slot before Compact stacking, indexed like the view's panels.
+    pub(super) slots: [Rect; crate::workspace_panels::PANEL_COUNT],
+    /// Each card's shown rectangle, indexed like the view's panels. Pour Inspector and Selection
+    /// filters are drawn later by the workspace, so theirs are empty here.
+    pub(super) cards: [Rect; crate::workspace_panels::PANEL_COUNT],
+}
+
+impl Drawn {
+    fn nothing() -> Self {
+        Self {
+            covered: [Rect::NOTHING; 6],
+            slots: [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT],
+            cards: [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT],
+        }
+    }
+}
+
 impl PcbApp {
     /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
     /// Browsing explicitly selects and centers a placement; layer and collapse changes are local.
     /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
-    /// Dock slots keep Layers, Properties, Router Settings and Selection filters separate on either edge.
-    pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect) -> ([Rect; 4], Rect) {
+    /// Dock slots keep Layers, Properties, Router Settings, Net Inspector, Comments, Pour Inspector
+    /// and Selection filters separate on either edge, so opening one never replaces another.
+    pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect) -> Drawn {
         self.views.active.board.editing_property = false;
         let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
         let Some(project) = self.session.snapshot() else {
-            return ([Rect::NOTHING; 4], Rect::NOTHING);
+            return Drawn::nothing();
         };
         let view_id = self.views.active.id();
         let input = self.views.active.input(&self.session);
@@ -45,7 +67,7 @@ impl PcbApp {
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
         let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
-            return ([Rect::NOTHING; 4], Rect::NOTHING);
+            return Drawn::nothing();
         };
         let host = Id::unique(("board_panels", self.views.host));
         let mut browser_area = area;
@@ -87,20 +109,23 @@ impl PcbApp {
         if collapse {
             state.browser_collapsed = !state.browser_collapsed;
         }
-        // The Net Inspector or Comments takes a right-docked Properties slot while open, as in the schematic,
-        // so a floating Properties card neither gives it the whole canvas nor lets it overlap
-        // the cards below. The saved Properties position is untouched and returns when it closes.
-        let mut slot_panels = self.views.active.panels.clone();
-        if self.net_inspector.open || self.comments.open {
-            slot_panels[crate::workspace_panels::PROPERTIES] = workspace::panels::Panel::new(workspace::panels::Position::Right);
-        }
+        let slot_panels = self.views.active.panels.clone();
         let slots = crate::workspace_panels::areas(
             area,
             browser,
             &slot_panels,
-            [true, true, self.views.active.filters_open, state.router_settings_open],
+            [
+                true,
+                true,
+                self.views.active.filters_open,
+                state.router_settings_open,
+                self.net_inspector.open,
+                self.comments.open,
+                state.pour_inspector.open,
+            ],
             false,
         );
+        let mut cards = [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT];
         let compact = self.preferences.panel_style == workspace::PanelStyle::Compact;
         let can_isolate = state.active_layer.is_some();
         let mut ratsnest_visible = !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY);
@@ -197,6 +222,7 @@ impl PcbApp {
         if collapse {
             state.layers_collapsed = !state.layers_collapsed;
         }
+        cards[crate::workspace_panels::LAYERS] = layers;
         state.set_ratsnest_visibility(ratsnest_visible);
         state.set_net_names_visibility(net_names_visible);
         state.set_net_colors_visible(net_colors_visible);
@@ -212,11 +238,10 @@ impl PcbApp {
             || !state.tracks.selected.is_empty()
             || pad.is_some()
             || self.net_inspector.open;
-        let properties_dock = {
-            use crate::workspace_panels::{LAYERS, PROPERTIES, follow, on_side};
-            let side = slot_panels[PROPERTIES].position();
-            follow(slots[PROPERTIES], [on_side(&slot_panels, LAYERS, side, layers)], compact)
+        let dock = |index: usize, cards: &[Rect; crate::workspace_panels::PANEL_COUNT]| {
+            crate::workspace_panels::follow(slots[index], crate::workspace_panels::above(&slot_panels, index, cards), compact)
         };
+        let properties_dock = dock(crate::workspace_panels::PROPERTIES, &cards);
         let unit = self.preferences.units;
         let net_presentation = state.copper_connectivity(target, input, with_net_ids);
         let net_presentation = match net_presentation {
@@ -237,14 +262,14 @@ impl PcbApp {
                     self.begin_board_setup(view_id);
                 }
                 // Comments need no connectivity.
-                let mut comments = Rect::NOTHING;
-                if self.comments.open && !self.net_inspector.open {
-                    let author = &mut self.preferences.comment_author;
-                    self.comments.show(ui, view_id, properties_dock, author, unit, comments_enabled);
-                    comments = self.comments.rect;
-                }
-                let router = self.router_settings_panel(ui, area, slots[crate::workspace_panels::ROUTER]);
-                return ([browser, layers, comments, router], Rect::NOTHING);
+                use crate::workspace_panels::{COMMENTS, ROUTER};
+                let comments_dock = dock(COMMENTS, &cards);
+                let author = &mut self.preferences.comment_author;
+                self.comments.show(ui, view_id, &mut self.views.active.panels[COMMENTS], area, comments_dock, author, unit, comments_enabled);
+                cards[COMMENTS] = self.comments.rect;
+                let router_dock = dock(ROUTER, &cards);
+                cards[ROUTER] = self.router_settings_panel(ui, area, router_dock);
+                return Drawn { covered: [browser, layers, Rect::NOTHING, cards[ROUTER], Rect::NOTHING, cards[COMMENTS]], slots, cards };
             }
         };
         let names_pending = net_presentation.names_pending;
@@ -271,25 +296,7 @@ impl PcbApp {
         let mut via_net_pick = None;
         let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
         let mut decoupling_edit: Option<serde_json::Value> = None;
-        // The Net Inspector or Comments takes the Properties slot while open, as in the schematic.
-        let mut inspector_action = None;
-        let (properties, collapse) = if self.net_inspector.open {
-            inspector_action = self.net_inspector.show_board(
-                ui,
-                view_id,
-                target,
-                &net_presentation,
-                ratsnest.as_ref().filter(|_| target.has_accepted_connectivity()),
-                &state.ratsnest_nets,
-                &state.ratsnest_classes,
-                properties_dock,
-            );
-            (self.net_inspector.rect, false)
-        } else if self.comments.open {
-            let author = &mut self.preferences.comment_author;
-            self.comments.show(ui, view_id, properties_dock, author, unit, comments_enabled);
-            (self.comments.rect, false)
-        } else {
+        let (properties, collapse) = {
             self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
                 ui,
                 host.with("properties"),
@@ -558,6 +565,33 @@ impl PcbApp {
         if collapse {
             state.properties_collapsed = !state.properties_collapsed;
         }
+        cards[crate::workspace_panels::PROPERTIES] = properties;
+        // Net Inspector and Comments stack in their own slots, beside Properties rather than in its place.
+        let inspector_action = {
+            use crate::workspace_panels::NETS;
+            let nets_dock = dock(NETS, &cards);
+            let action = self.net_inspector.show_board(
+                ui,
+                view_id,
+                target,
+                &net_presentation,
+                ratsnest.as_ref().filter(|_| target.has_accepted_connectivity()),
+                &state.ratsnest_nets,
+                &state.ratsnest_classes,
+                &mut self.views.active.panels[NETS],
+                area,
+                nets_dock,
+            );
+            cards[NETS] = self.net_inspector.rect;
+            action
+        };
+        {
+            use crate::workspace_panels::COMMENTS;
+            let comments_dock = dock(COMMENTS, &cards);
+            let author = &mut self.preferences.comment_author;
+            self.comments.show(ui, view_id, &mut self.views.active.panels[COMMENTS], area, comments_dock, author, unit, comments_enabled);
+            cards[COMMENTS] = self.comments.rect;
+        }
         match inspector_action {
             Some(crate::net_inspector::BoardAction::Ratsnest(change)) => {
                 // The same view-local handler as the board context menu and `view.set_ratsnest_net`.
@@ -645,21 +679,10 @@ impl PcbApp {
         if setup_open {
             self.begin_board_setup(view_id);
         }
-        use crate::workspace_panels::{FILTERS, LAYERS, PROPERTIES, ROUTER, follow, on_side};
-        let router_dock = {
-            let (panels, side) = (&slot_panels, slot_panels[ROUTER].position());
-            follow(slots[ROUTER], [on_side(panels, LAYERS, side, layers), on_side(panels, PROPERTIES, side, properties)], compact)
-        };
-        let router = self.router_settings_panel(ui, area, router_dock);
-        let filters = {
-            let (panels, side) = (&slot_panels, slot_panels[FILTERS].position());
-            follow(
-                slots[FILTERS],
-                [on_side(panels, LAYERS, side, layers), on_side(panels, PROPERTIES, side, properties), on_side(panels, ROUTER, side, router)],
-                compact,
-            )
-        };
-        ([browser, layers, properties, router], filters)
+        use crate::workspace_panels::{COMMENTS, NETS, ROUTER};
+        let router_dock = dock(ROUTER, &cards);
+        cards[ROUTER] = self.router_settings_panel(ui, area, router_dock);
+        Drawn { covered: [browser, layers, properties, cards[ROUTER], cards[NETS], cards[COMMENTS]], slots, cards }
     }
 }
 

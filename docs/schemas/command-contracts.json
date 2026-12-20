@@ -43085,7 +43085,10 @@
               "layers",
               "properties",
               "selection_filters",
-              "preview"
+              "preview",
+              "net_inspector",
+              "comments",
+              "pour_inspector"
             ],
             "type": "string"
           },

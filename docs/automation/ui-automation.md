@@ -261,6 +261,10 @@ include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
 under the sheet prefix.
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
+Net Inspector, Comments and Pour Inspector use these too; Pour Inspector
+collapses through `panel:Pour Inspector:collapse` and keeps its rows, overview
+and close under `pour_inspector:VIEW_ID:`. Resizable panels add `:expand` and
+`:reset_size` to the Position menu where they apply.
 Wire appearance and bulk class edits use `net_properties:VIEW_ID:` followed
 by the typed net selection. Discover the current prefix with `ui.handles`
 after selecting the nets. Definition editors use

@@ -11,11 +11,25 @@ pub(super) const LAYERS: usize = 0;
 pub(super) const PROPERTIES: usize = 1;
 pub(super) const FILTERS: usize = 2;
 pub(super) const ROUTER: usize = 3;
-pub(super) const PANEL_COUNT: usize = 4;
+/// Net Inspector, Comments and Pour Inspector each have their own slot, so opening one
+/// never replaces or moves Properties.
+pub(super) const NETS: usize = 4;
+pub(super) const COMMENTS: usize = 5;
+pub(super) const POURS: usize = 6;
+pub(super) const PANEL_COUNT: usize = 7;
 
-/// Fresh contextual cards reproduce the FigCraft left/right arrangement.
+/// Fresh contextual cards reproduce the FigCraft left/right arrangement. The inspectors start
+/// on the right, stacked under Properties above Selection filters.
 pub(super) fn defaults() -> [Panel; PANEL_COUNT] {
-    [Panel::new(Position::Left), Panel::new(Position::Right), Panel::new(Position::Right), Panel::new(Position::Floating)]
+    [
+        Panel::new(Position::Left),
+        Panel::new(Position::Right),
+        Panel::new(Position::Right),
+        Panel::new(Position::Floating),
+        Panel::new(Position::Right),
+        Panel::new(Position::Right),
+        Panel::new(Position::Right),
+    ]
 }
 
 /// Older arrangement records have the same edge defaults as new views.
@@ -31,6 +45,10 @@ pub(super) struct SavedPanels {
     properties: PanelState,
     selection_filters: PanelState,
     router_settings: PanelState,
+    /// Absent from records saved before the inspectors had their own slots; they take the defaults.
+    net_inspector: PanelState,
+    comments: PanelState,
+    pour_inspector: PanelState,
 }
 
 impl Default for SavedPanels {
@@ -47,11 +65,16 @@ impl SavedPanels {
             properties: panels[PROPERTIES].saved_state(),
             selection_filters: panels[FILTERS].saved_state(),
             router_settings: panels[ROUTER].saved_state(),
+            net_inspector: panels[NETS].saved_state(),
+            comments: panels[COMMENTS].saved_state(),
+            pour_inspector: panels[POURS].saved_state(),
         }
     }
     /// Refuse invalid saved coordinates before adopting any part of the arrangement.
     pub(super) fn valid(&self) -> bool {
-        self.layers.valid() && self.properties.valid() && self.selection_filters.valid() && self.router_settings.valid()
+        [self.layers, self.properties, self.selection_filters, self.router_settings, self.net_inspector, self.comments, self.pour_inspector]
+            .iter()
+            .all(PanelState::valid)
     }
     /// Recreate runtime cards in their initial slot order with no drag ownership.
     pub(super) fn restore(&self) -> [Panel; PANEL_COUNT] {
@@ -60,8 +83,23 @@ impl SavedPanels {
             Panel::from_state(self.properties),
             Panel::from_state(self.selection_filters),
             Panel::from_state(self.router_settings),
+            Panel::from_state(self.net_inspector),
+            Panel::from_state(self.comments),
+            Panel::from_state(self.pour_inspector),
         ]
     }
+}
+
+/// Top-to-bottom order of the cards that share an edge, which is also the order they are drawn
+/// in, so a Compact card can start below the cards drawn above it. Selection filters always
+/// take the bottom of its edge.
+pub(super) const STACK: [usize; PANEL_COUNT - 1] = [LAYERS, PROPERTIES, NETS, COMMENTS, ROUTER, POURS];
+
+/// The shown rectangles of the cards stacked above `index` on its edge, for [`follow`].
+pub(super) fn above(panels: &[Panel; PANEL_COUNT], index: usize, drawn: &[Rect; PANEL_COUNT]) -> Vec<Rect> {
+    let side = panels[index].position();
+    let before: Vec<usize> = if index == FILTERS { STACK.to_vec() } else { STACK.iter().copied().take_while(|i| *i != index).collect() };
+    before.into_iter().map(|i| on_side(panels, i, side, drawn[i])).collect()
 }
 
 /// Split edge slots between visible cards, keeping filters at the bottom and Browser above
@@ -75,7 +113,7 @@ pub(super) fn areas(
 ) -> [Rect; PANEL_COUNT] {
     let mut result = [canvas; PANEL_COUNT];
     for side in [Position::Left, Position::Right] {
-        let members: Vec<_> = (0..PANEL_COUNT).filter(|i| visible[*i] && panels[*i].position() == side).collect();
+        let members: Vec<_> = STACK.iter().copied().chain([FILTERS]).filter(|i| visible[*i] && panels[*i].position() == side).collect();
         if members.is_empty() {
             continue;
         }
@@ -94,9 +132,10 @@ pub(super) fn areas(
         } else {
             0.0
         };
-        let each = if ordinary > 0 { (height - filter_height) / ordinary as f32 } else { 0.0 };
+        let ordinary: Vec<usize> = members.iter().copied().filter(|i| *i != FILTERS).collect();
+        let heights = share(height - filter_height, &ordinary.iter().map(|i| panels[*i].wanted_height()).collect::<Vec<_>>());
         let mut y = top;
-        for id in members.into_iter().filter(|i| *i != FILTERS) {
+        for (id, each) in ordinary.into_iter().zip(heights) {
             result[id] = Rect::from_min_max(egui::pos2(canvas.left(), y), egui::pos2(canvas.right(), y + each));
             y += each;
         }
@@ -105,6 +144,31 @@ pub(super) fn areas(
         }
     }
     result
+}
+
+/// Share `height` between cards stacked in one column. A card whose wanted height fits within an
+/// even share gets exactly that, and what it leaves is shared again among the rest, so short
+/// cards stop clipping their neighbours while long ones split the remaining room evenly. A card
+/// with no wanted height takes an even share of what is left. Room nobody wants is left below
+/// the stack.
+fn share(height: f32, wanted: &[Option<f32>]) -> Vec<f32> {
+    let mut heights = vec![0.0; wanted.len()];
+    let mut open: Vec<usize> = (0..wanted.len()).collect();
+    let mut room = height.max(0.0);
+    while !open.is_empty() {
+        let even = room / open.len() as f32;
+        let fits: Vec<usize> = open.iter().copied().filter(|i| wanted[*i].is_some_and(|wanted| wanted <= even)).collect();
+        if fits.is_empty() {
+            open.iter().for_each(|i| heights[*i] = even);
+            break;
+        }
+        for i in fits {
+            heights[i] = wanted[i].unwrap_or_default();
+            room -= heights[i];
+            open.retain(|open| *open != i);
+        }
+    }
+    heights
 }
 
 /// In the Compact panel style, start a docked card directly beneath the cards already drawn
@@ -144,6 +208,9 @@ impl PcbApp {
             Some("properties") => PROPERTIES,
             Some("preview") if view.library.is_some() => PROPERTIES,
             Some("selection_filters") if view.library.is_none() && view.definition.is_none() => FILTERS,
+            Some("net_inspector") if view.library.is_none() && view.definition.is_none() => NETS,
+            Some("comments") if view.library.is_none() && view.definition.is_none() => COMMENTS,
+            Some("pour_inspector") if view.library.is_none() && view.definition.is_none() && view.workspace == Workspace::Board => POURS,
             _ => return Err("That panel is unavailable in this workspace".into()),
         };
         let position = match params["position"].as_str() {
@@ -162,10 +229,13 @@ impl PcbApp {
         };
         let size = match (params.get("width"), params.get("height")) {
             (None, None) => view.panels[panel].saved_state().size,
-            (Some(width), Some(height)) if view.library.is_some() && panel == PROPERTIES && position == Position::Floating => {
+            (Some(width), Some(height))
+                if position == Position::Floating
+                    && ((view.library.is_some() && panel == PROPERTIES) || [NETS, COMMENTS, POURS].contains(&panel)) =>
+            {
                 Some([width.as_f64().ok_or("width must be a number")? as f32, height.as_f64().ok_or("height must be a number")? as f32])
             }
-            _ => return Err("Dimensions require a floating Library Preview and both width and height".into()),
+            _ => return Err("Dimensions require both width and height, for a floating Library Preview or inspector".into()),
         };
         let state = PanelState { position, at, size };
         if !state.valid() {
@@ -195,13 +265,29 @@ impl PcbApp {
 /// Inspection uses stable panel identities, with placement expressed in logical host coordinates.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn inspect(panels: &[Panel; PANEL_COUNT]) -> Value {
-    json!({"layers":panels[LAYERS].saved_state(),"properties":panels[PROPERTIES].saved_state(),"selection_filters":panels[FILTERS].saved_state()})
+    json!({
+        "layers": panels[LAYERS].saved_state(),
+        "properties": panels[PROPERTIES].saved_state(),
+        "selection_filters": panels[FILTERS].saved_state(),
+        "net_inspector": panels[NETS].saved_state(),
+        "comments": panels[COMMENTS].saved_state(),
+        "pour_inspector": panels[POURS].saved_state(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::pos2;
+
+    /// Short cards keep their own height and the rest share what they leave.
+    #[test]
+    fn a_column_gives_spare_room_to_the_cards_that_need_it() {
+        assert_eq!(share(600., &[None, None, None]), vec![200., 200., 200.]);
+        assert_eq!(share(600., &[Some(100.), None, Some(500.)]), vec![100., 250., 250.]);
+        assert_eq!(share(600., &[Some(100.), Some(50.), Some(80.)]), vec![100., 50., 80.], "unwanted room stays free");
+        assert_eq!(share(300., &[Some(400.), Some(400.)]), vec![150., 150.]);
+    }
 
     /// Compact columns close up under the card drawn above; Floating keeps the shared split.
     #[test]

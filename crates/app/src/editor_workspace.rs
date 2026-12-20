@@ -1858,20 +1858,26 @@ impl PcbApp {
         self.refresh_comments();
         let board_panel = board.then(|| self.board_panels(ui, area));
         let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
-        let mut slot_panels = self.views.active.panels.clone();
-        if self.net_inspector.open || self.comments.open {
-            slot_panels[crate::workspace_panels::PROPERTIES] =
-                pcbcraft_chrome::workspace::panels::Panel::new(pcbcraft_chrome::workspace::panels::Position::Right);
-        }
-        let slots = crate::workspace_panels::areas(
-            area,
-            self.browser.rect(),
-            &slot_panels,
-            [false, self.properties_open || self.net_inspector.open || self.comments.open, self.views.active.filters_open, false],
-            true,
+        // Every side card has its own dock slot. The board's were laid out by `board_panels`.
+        let slot_panels = self.views.active.panels.clone();
+        let slots = board_panel.as_ref().map_or_else(
+            || {
+                crate::workspace_panels::areas(
+                    area,
+                    self.browser.rect(),
+                    &slot_panels,
+                    [false, self.properties_open, self.views.active.filters_open, false, self.net_inspector.open, self.comments.open, false],
+                    true,
+                )
+            },
+            |drawn| drawn.slots,
         );
-        let properties_area = slots[crate::workspace_panels::PROPERTIES];
-        let filters_area = board_panel.as_ref().map_or(slots[crate::workspace_panels::FILTERS], |(_, slot)| *slot);
+        let mut cards = board_panel.as_ref().map_or([Rect::NOTHING; crate::workspace_panels::PANEL_COUNT], |drawn| drawn.cards);
+        let compact = self.preferences.panel_style == pcbcraft_chrome::workspace::PanelStyle::Compact;
+        // A card's slot, closed up beneath the cards drawn above it in Compact style.
+        let dock = |index: usize, cards: &[Rect; crate::workspace_panels::PANEL_COUNT]| {
+            crate::workspace_panels::follow(slots[index], crate::workspace_panels::above(&slot_panels, index, cards), compact)
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let assistant = if self.views.host != self.views.main { Rect::NOTHING } else { self.assistant.covered_rect(workspace) };
         #[cfg(target_arch = "wasm32")]
@@ -1879,16 +1885,24 @@ impl PcbApp {
             let _ = workspace;
             Rect::NOTHING
         };
-        let mut covered = board_panel.map_or_else(
+        let mut covered = board_panel.as_ref().map_or_else(
             || if project_focus { vec![self.browser.rect(), self.parts.rect()] } else { vec![Rect::NOTHING; 2] },
-            |(panels, _)| panels.to_vec(),
+            |drawn| drawn.covered.to_vec(),
         );
         covered.push(assistant);
-        let compact = self.preferences.panel_style == pcbcraft_chrome::workspace::PanelStyle::Compact;
-        let mut properties_rect = Rect::NOTHING;
         if project_focus && !board {
-            let inspector_area = properties_area;
-            if let Some((sheet, endpoint)) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
+            use crate::workspace_panels::{COMMENTS, NETS, PROPERTIES};
+            self.drop_stale_graphic_draft();
+            cards[PROPERTIES] = if self.views.active.is_simulation() && !self.views.active.any_selected() {
+                Rect::NOTHING
+            } else {
+                self.selection_properties(ui, area, dock(PROPERTIES, &cards))
+            };
+            let snapshot = self.views.active.snapshot(&self.session);
+            let nets_dock = dock(NETS, &cards);
+            let picked = self.net_inspector.show(ui, snapshot, &mut self.views.active.panels[NETS], area, nets_dock);
+            cards[NETS] = self.net_inspector.rect;
+            if let Some((sheet, endpoint)) = picked
                 && !self.home
                 && !self.project_action_pending()
                 && matches!(self.dialog, Dialog::None)
@@ -1907,27 +1921,24 @@ impl PcbApp {
                     .err();
                 self.repaint_editors(ui.ctx());
             }
-            self.drop_stale_graphic_draft();
             let enabled = self.comments_enabled();
-            self.comments.show(ui, self.views.active.id(), properties_area, &mut self.preferences.comment_author, self.preferences.units, enabled);
-            properties_rect = if self.net_inspector.open {
-                self.net_inspector.rect
-            } else if self.comments.open {
-                self.comments.rect
-            } else if self.views.active.is_simulation() && !self.views.active.any_selected() {
-                Rect::NOTHING
-            } else {
-                self.selection_properties(ui, area, properties_area)
-            };
-            covered.push(properties_rect);
+            let view = self.views.active.id();
+            let comments_dock = dock(COMMENTS, &cards);
+            let (author, unit) = (&mut self.preferences.comment_author, self.preferences.units);
+            self.comments.show(ui, view, &mut self.views.active.panels[COMMENTS], area, comments_dock, author, unit, enabled);
+            cards[COMMENTS] = self.comments.rect;
+            covered.extend([cards[PROPERTIES], cards[NETS], cards[COMMENTS]]);
         }
-        // Compact columns close up beneath the Properties or Net Inspector card drawn above.
-        let filters_area = if board {
-            filters_area
-        } else {
-            use crate::workspace_panels::{FILTERS, PROPERTIES, follow, on_side};
-            follow(filters_area, [on_side(&slot_panels, PROPERTIES, slot_panels[FILTERS].position(), properties_rect)], compact)
-        };
+        // Pour Inspector stacks below the board's other cards and above Selection filters.
+        if board && project_focus && self.views.active.board.pour_inspector.open {
+            use crate::workspace_panels::POURS;
+            // Consumes Up/Down stepping before the board pane's nudge handler runs in the same frame.
+            cards[POURS] = self.pour_inspector_panel(ui, area, dock(POURS, &cards));
+            covered.push(cards[POURS]);
+        }
+        let properties_rect = cards[crate::workspace_panels::PROPERTIES];
+        // Compact columns close up beneath every card drawn above Selection filters.
+        let filters_area = dock(crate::workspace_panels::FILTERS, &cards);
         // Filters are drawn before DRC so a Compact DRC card can start below a right-docked
         // Selection filters card, which stacks directly under Properties.
         let filters_rect = if project_focus && self.views.active.filters_open {
@@ -1941,13 +1952,14 @@ impl PcbApp {
         let mut reference_focus = None;
         #[cfg(not(target_arch = "wasm32"))]
         let mut compare_focus = None;
-        if board && let Some((panels, _)) = board_panel {
-            use crate::workspace_panels::{FILTERS, ROUTER, follow, on_side};
+        if board && board_panel.is_some() {
+            use crate::workspace_panels::{COMMENTS, FILTERS, NETS, POURS, PROPERTIES, ROUTER, follow, on_side};
             use pcbcraft_chrome::workspace::panels::Position;
-            // The DRC card floats on the right below Properties, leaving Layers and Properties clear.
+            // The DRC card floats on the right below Properties and the right-docked cards, leaving them clear.
             let mut drc_area = area;
-            let router = on_side(&self.views.active.panels, ROUTER, Position::Right, panels[3]);
-            drc_area.min.y = drc_area.min.y.max(panels[2].bottom().max(router.bottom()) + if compact { 0. } else { 8. });
+            let right = [ROUTER, NETS, COMMENTS, POURS].map(|i| on_side(&self.views.active.panels, i, Position::Right, cards[i]).bottom());
+            let bottom = right.into_iter().fold(cards[PROPERTIES].bottom(), f32::max);
+            drc_area.min.y = drc_area.min.y.max(bottom + if compact { 0. } else { 8. });
             // In Compact it also follows a right-docked Selection filters card instead of overlapping it.
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
             let target = self.views.active.board.target;
@@ -2008,18 +2020,12 @@ impl PcbApp {
                 let trial_area = workspace::catalog::uncovered(area, &covered);
                 covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
             }
-
-            if self.views.active.board.pour_inspector.open {
-                // Keep Pour Inspector clear of existing board cards and consume Up/Down stepping
-                // before the board pane's nudge handler runs in the same frame.
-                let pour_area = workspace::catalog::uncovered(area, &covered);
-                covered.push(self.pour_inspector_panel(ui, pour_area));
-            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.is_simulation() {
             let mut simulation_area = area;
-            for obstacle in [self.browser.rect(), self.parts.rect(), properties_rect, filters_rect] {
+            let (nets, comments) = (cards[crate::workspace_panels::NETS], cards[crate::workspace_panels::COMMENTS]);
+            for obstacle in [self.browser.rect(), self.parts.rect(), properties_rect, nets, comments, filters_rect] {
                 if obstacle.is_positive() && obstacle.left() < area.left() + (area.width() * 0.4).min(270.0) {
                     simulation_area.min.y = simulation_area.top().max(obstacle.bottom());
                 }

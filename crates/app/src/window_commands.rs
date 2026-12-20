@@ -37,12 +37,16 @@ impl PcbApp {
             }
             Panel::Parts => self.parts.close(ctx),
             Panel::Nets => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::NETS].cancel_drag();
+                }
                 self.net_inspector.open = open;
-                self.comments.open &= !open;
             }
             Panel::Comments => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::COMMENTS].cancel_drag();
+                }
                 self.comments.open = open;
-                self.net_inspector.open &= !open;
             }
             Panel::Properties => {
                 if !open {
@@ -1727,20 +1731,20 @@ mod live {
         WindowCommand {
             id: "view.set_panel_position",
             title: "Panel Position",
-            summary: "Float or dock Layers, Properties or Selection filters in this view.",
+            summary: "Float or dock Layers, Properties, Selection filters, Net Inspector, Comments or Pour Inspector in this view.",
             params: &[
                 VIEW,
                 Param {
                     name: "panel",
                     summary: "Which contextual card",
                     required: true,
-                    kind: Kind::Choice(&["layers", "properties", "selection_filters", "preview"]),
+                    kind: Kind::Choice(&["layers", "properties", "selection_filters", "preview", "net_inspector", "comments", "pour_inspector"]),
                 },
                 Param { name: "position", summary: "Edge anchor or floating", required: true, kind: Kind::Choice(&["left", "right", "floating"]) },
                 setting("x", "Floating offset from the canvas left, in logical points", Kind::Integer { min: -100000, max: 100000, step: 1 }),
                 setting("y", "Floating offset from the canvas top, in logical points", Kind::Integer { min: -100000, max: 100000, step: 1 }),
-                setting("width", "Floating Library Preview width; requires height", Kind::Integer { min: 1, max: 100000, step: 1 }),
-                setting("height", "Floating Library Preview height; requires width", Kind::Integer { min: 1, max: 100000, step: 1 }),
+                setting("width", "Floating Library Preview or inspector width; requires height", Kind::Integer { min: 1, max: 100000, step: 1 }),
+                setting("height", "Floating Library Preview or inspector height; requires width", Kind::Integer { min: 1, max: 100000, step: 1 }),
             ],
         },
         WindowCommand {

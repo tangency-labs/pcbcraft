@@ -1360,7 +1360,8 @@ fn move_preview_bridges_two_tracks_with_unmapped_footprint_pad() {
 #[test]
 fn net_inspector_visibility_controls_fit_at_default_panel_width() {
     let mut h = harness();
-    h.set_size(egui::vec2(1280., 800.));
+    // Tall enough that every net row shows below Properties, which shares the column.
+    h.set_size(egui::vec2(1280., 1400.));
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
     let revision = h.state().session.revision();
     h.state_mut().files.open_path_for_test(&path, revision);
