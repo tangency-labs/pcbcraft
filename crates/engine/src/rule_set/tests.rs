@@ -564,6 +564,11 @@ fn a_scoped_rule_is_not_loosened_unless_asked() {
         let changed = with(&with(&document, &format!("/scoped_rules/0/{field}"), value.clone()), "/scoped_rules/0/priority", json!(7));
         let review = preview(&mut session, &changed, &json!({}));
         let priority = (json!("priority"), json!(2), json!(7));
+        let mut whole = vec![(json!(field), before, value.clone()), priority.clone()];
+        if field == "enabled" {
+            // Rows are in the order of the rule's fields.
+            whole.reverse();
+        }
         match &kept {
             Some(kept) => {
                 assert_eq!(rows(&review, "kept"), [(json!(field), kept.clone(), kept.clone())], "{field} {value}");
@@ -574,12 +579,12 @@ fn a_scoped_rule_is_not_loosened_unless_asked() {
             }
             None => {
                 assert_eq!(rows(&review, "kept"), [], "{field} {value}");
-                assert_eq!(rows(&review, "changed"), [(json!(field), before.clone(), value.clone()), priority.clone()], "{field} {value}");
+                assert_eq!(rows(&review, "changed"), whole, "{field} {value}");
             }
         }
         let review = preview(&mut session, &changed, &json!({"apply_looser_limits":true}));
         assert_eq!(rows(&review, "kept"), []);
-        assert_eq!(rows(&review, "changed"), [(json!(field), before, value), priority]);
+        assert_eq!(rows(&review, "changed"), whole, "{field} {value}");
     }
 
     // Switching one check off and another on keeps the first and takes the second.
