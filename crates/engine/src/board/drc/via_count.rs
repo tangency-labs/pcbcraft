@@ -71,6 +71,8 @@ pub(super) struct ViaCountCheck {
     /// Board slots of the target nets' tracks, arcs and vias, found once so each step resolves
     /// only the nets it finishes.
     slots: BTreeMap<Uuid, CopperSlot>,
+    /// Findings for limited nets with no accepted membership, reported by the first step.
+    unaccepted: Vec<Violation>,
 }
 
 impl ViaCountCheck {
@@ -87,6 +89,7 @@ impl ViaCountCheck {
                 next: 0,
                 scan: None,
                 slots: BTreeMap::new(),
+                unaccepted: Vec::new(),
             };
         }
         let Ok(classified_terminals) = project.classified_terminals() else {
@@ -99,6 +102,7 @@ impl ViaCountCheck {
                 next: 0,
                 scan: None,
                 slots: BTreeMap::new(),
+                unaccepted: Vec::new(),
             };
         };
         let baseline = project.board.baseline.as_ref().filter(|b| b.project == view.target.project && b.board == view.target.board);
@@ -106,14 +110,20 @@ impl ViaCountCheck {
         let graph = accepted.is_none().then(|| project.electrical_connectivity());
 
         let mut by_membership = BTreeMap::<usize, BTreeSet<Uuid>>::new();
+        let mut without_membership = BTreeSet::<Uuid>::new();
         for ((component, terminal), persistent_id) in classified_terminals {
             let membership = if let Some(accepted) = &accepted {
                 accepted.get(&(component, terminal.as_str())).copied()
             } else {
                 project.component_terminal(component, &terminal).and_then(|t| graph.as_ref()?.net_index_for(t))
             };
-            if let Some(membership) = membership {
-                by_membership.entry(membership).or_default().insert(persistent_id);
+            match membership {
+                Some(membership) => {
+                    by_membership.entry(membership).or_default().insert(persistent_id);
+                }
+                None => {
+                    without_membership.insert(persistent_id);
+                }
             }
         }
         let intent = project.board_intent_memberships();
@@ -146,6 +156,9 @@ impl ViaCountCheck {
                 }
             }
         }
+
+        let measured: BTreeSet<Uuid> = by_membership.values().flatten().copied().collect();
+        let unaccepted = Self::unaccepted(view, without_membership.difference(&measured).copied());
 
         let mut targets = Vec::new();
         for (membership, persistent_ids) in by_membership {
@@ -191,6 +204,7 @@ impl ViaCountCheck {
                 next: 0,
                 scan: None,
                 slots: BTreeMap::new(),
+                unaccepted,
             };
         }
 
@@ -231,7 +245,7 @@ impl ViaCountCheck {
         }
 
         let slots = graph::copper_slots(view, geometry, target_items.values().flatten().copied());
-        Self { targets, shorted, incomplete, target_items, next: 0, scan: None, slots }
+        Self { targets, shorted, incomplete, target_items, next: 0, scan: None, slots, unaccepted }
     }
 
     /// Total target nets queued for this pass (at least 1 so progress bars never divide by zero).
@@ -242,6 +256,29 @@ impl ViaCountCheck {
     /// Target nets finished so far.
     pub(super) fn done(&self) -> usize {
         self.next
+    }
+
+    /// A `ViaCountUnavailable` finding for each of `ids` whose classes set a limit. These nets have
+    /// classified terminals but no accepted membership, so they have no copper of their own to
+    /// measure and must not borrow another net's.
+    fn unaccepted(view: BoardView<'_>, ids: impl Iterator<Item = Uuid>) -> Vec<Violation> {
+        let project = view.project();
+        let records = &project.net_registry.records;
+        ids.filter_map(|id| {
+            let index = records.iter().position(|record| record.id == id)?;
+            let classes: BTreeSet<Uuid> = records[index].class_bindings.iter().map(|binding| binding.class).collect();
+            project.resolve_class_via_count(&classes.into_iter().collect::<Vec<_>>()).ok().flatten()?;
+            let name = project.pair_chooser_identity(index).map_or_else(|| id.to_string(), |(_, _, name)| name);
+            Some(Violation {
+                kind: Kind::ViaCountUnavailable,
+                message: format!("Net {name} is not in the board's accepted connectivity, so its via count was not measured."),
+                at: Point { x_nm: 0, y_nm: 0 },
+                items: Vec::new(),
+                clearance: None,
+                nets: Vec::new(),
+            })
+        })
+        .collect()
     }
 
     /// Check target nets until the copper pairs they examined reach `budget`, returning `true`
@@ -255,6 +292,7 @@ impl ViaCountCheck {
         budget: usize,
         found: &mut Findings,
     ) -> bool {
+        self.unaccepted.drain(..).for_each(|finding| found.push(finding));
         let mut next = self.next;
         let mut scan = self.scan.take();
         {

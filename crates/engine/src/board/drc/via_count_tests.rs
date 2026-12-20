@@ -632,3 +632,34 @@ fn max_via_count_persistence_format_and_validation() {
     assert!(s.apply(net_classes::CREATE, &json!({"name":"Bad2","rules":{},"max_via_count":-1,"expected_revision":s.revision()})).is_err());
     assert!(s.apply(net_classes::CREATE, &json!({"name":"Bad3","rules":{},"max_via_count":"2","expected_revision":s.revision()})).is_err());
 }
+
+/// A limited net whose terminals are missing from the accepted connectivity (added to the
+/// schematic after the board's last accepted update) is reported as not measured, never passed,
+/// and borrows no other net's copper. The resumable job reports the same.
+#[test]
+fn limited_net_missing_from_accepted_connectivity_is_not_measured() {
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let (from, to, target, net, _) = two_pad_net(&s);
+    route_with_vias(&mut s, from, to, from.y_nm.max(to.y_nm) + 3_000_000, 2);
+    let class_id = create_class(&mut s, "MaxOne", Some(1));
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
+    assert_eq!(findings(&s.check_design(&json!({})).unwrap(), "via_count").len(), 1);
+
+    // Drop the net's terminals from the accepted baseline, as if the net were added after it.
+    let mut pending = s.snapshot().unwrap().as_ref().clone();
+    let board = std::sync::Arc::make_mut(&mut pending.board);
+    let baseline = std::sync::Arc::make_mut(board.baseline.as_mut().unwrap());
+    baseline.nets[net].terminals.clear();
+    s.open_snapshot(std::sync::Arc::new(pending));
+
+    let report = s.check_design(&json!({})).unwrap();
+    assert!(findings(&report, "via_count").is_empty(), "{report}");
+    let unavailable = findings(&report, "via_count_unavailable");
+    assert_eq!(unavailable.len(), 1, "{report}");
+    assert!(unavailable[0]["message"].as_str().unwrap().contains("accepted connectivity"), "{report}");
+
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while !job.step(5) {}
+    assert_eq!(json!(job.take_report().unwrap()), report);
+}
