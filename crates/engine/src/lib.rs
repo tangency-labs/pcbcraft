@@ -92,7 +92,7 @@ pub use board::test_point_report::EXPORT_TEST_POINTS;
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
-    ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH,
+    ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, SET_VIA_SPAN, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH,
     UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
@@ -633,6 +633,10 @@ enum ParamKind {
     TestPointCount,
     /// A via protection name, or null to follow the board default.
     ViaProtection,
+    /// The first and last copper layer of a blind or buried via.
+    ViaSpan,
+    /// The same, or null for a via through the whole board.
+    ViaSpanOrThrough,
     /// An assembly profile UUID from inspection.
     AssemblyProfileId,
     /// Immutable assembly profile content, or null to retire the addressed profile.
@@ -1124,6 +1128,8 @@ impl ParamKind {
             Self::TestPointFace => json!({"type":"string","enum":["top","bottom"]}),
             Self::TestPointCount => json!({"type":"integer","minimum":1,"maximum":board::test_points::choose::MAX_PER_NET,"default":1}),
             Self::ViaProtection => board::via_protection::schema(),
+            Self::ViaSpan => board::via_span::schema(false),
+            Self::ViaSpanOrThrough => board::via_span::schema(true),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
             Self::VariantId => non_nil_uuid_schema(),
@@ -2105,6 +2111,10 @@ impl ParamKind {
             Self::TestPointCount => Err("must be a whole number from 1 to 100"),
             Self::ViaProtection if value.is_null() || value.as_str().and_then(board::via_protection::ViaProtection::parse).is_some() => Ok(()),
             Self::ViaProtection => Err("must be open, tented_top, tented_bottom, tented, plugged, filled, filled_capped or null"),
+            Self::ViaSpan if board::via_span::parse_ends(value).is_some() => Ok(()),
+            Self::ViaSpan => Err("must be an object with the start and end copper layer UUIDs"),
+            Self::ViaSpanOrThrough if value.is_null() || board::via_span::parse_ends(value).is_some() => Ok(()),
+            Self::ViaSpanOrThrough => Err("must be an object with the start and end copper layer UUIDs, or null"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::OutputRecipeId => Err("must identify an output recipe by non-nil UUID"),
             Self::VariantId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -5775,7 +5785,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: ADD_VIA,
         title: "Place Via",
-        summary: "Place one standalone through via, in one undo step. Refused if its pad would join two different nets or enter a footprint rule area that forbids vias. Returns the new via ID as `via_id`.",
+        summary: "Place one standalone via, through the whole board or between two copper layers, in one undo step. Refused if its pad would join two different nets or enter a footprint rule area that forbids vias. Returns the new via ID as `via_id`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5793,12 +5803,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Via drill diameter in integer nanometers, smaller than the pad",
                 kind: ParamKind::ViaDrill,
             },
+            Param {
+                name: "span",
+                required: false,
+                summary: "Copper layers a blind or buried via runs between, by layer UUID; omit for a via through the whole board",
+                kind: ParamKind::ViaSpan,
+            },
         ],
     },
     Command {
         id: ADD_VIA_ARRAY,
         title: "Place Via Array",
-        summary: "Place standalone through vias in a straight line or evenly around a circle. The whole array is one undo step; a bad position or new short refuses the whole array.",
+        summary: "Place standalone vias in a straight line or evenly around a circle. The whole array is one undo step; a bad position or new short refuses the whole array.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5827,6 +5843,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "Drill diameter of every via in integer nanometers, smaller than the pad",
                 kind: ParamKind::ViaDrill,
+            },
+            Param {
+                name: "span",
+                required: false,
+                summary: "Copper layers a blind or buried via runs between, by layer UUID; omit for a via through the whole board",
+                kind: ParamKind::ViaSpan,
             },
         ],
     },
@@ -6364,6 +6386,22 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "Via drill diameter in integer nanometers, smaller than the pad",
                 kind: ParamKind::ViaDrill,
+            },
+        ],
+    },
+    Command {
+        id: SET_VIA_SPAN,
+        title: "Set Via Span",
+        summary: "Set the copper layers that addressed vias run between, or make them go through the whole board, in one undo step. Refused if it would join two different nets. Tracks on layers the via no longer reaches stay and lose their connection to it.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "vias", required: true, summary: "Unique via UUIDs from board inspection", kind: ParamKind::TrackIds },
+            Param {
+                name: "span",
+                required: true,
+                summary: "The first and last copper layer by UUID, in either order, or null for a via through the whole board",
+                kind: ParamKind::ViaSpanOrThrough,
             },
         ],
     },
@@ -9822,6 +9860,7 @@ impl Session {
             | SET_TRACK_WIDTH
             | SET_VIA_NET
             | SET_VIA_SIZE
+            | SET_VIA_SPAN
             | DELETE_TRACKS
             | UNROUTE_CONNECTION
             | ESCAPE_PADS
@@ -11416,6 +11455,7 @@ impl Session {
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
                 | SET_VIA_SIZE
+                | SET_VIA_SPAN
                 | DELETE_TRACKS
                 | UNROUTE_CONNECTION
                 | ESCAPE_PADS
@@ -12194,7 +12234,8 @@ impl Session {
             ESCAPE_PADS | FANOUT_PADS => {
                 self.plan_pads(id, params)?;
             }
-            ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
+            ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | SET_VIA_SPAN
+            | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?;
             }
             "edit.undo" => self.step(false),

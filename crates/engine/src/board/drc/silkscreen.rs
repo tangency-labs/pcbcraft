@@ -257,7 +257,8 @@ impl Capture {
     /// Append the via openings fabrication plots to each mask face: a round opening at the
     /// via pad diameter, named by the via ID, on every face its protection leaves open. Open
     /// vias open both faces and a one-sided tent opens only its uncovered face; vias that are
-    /// tented, plugged, filled or of unspecified protection open neither. Each via is one
+    /// tented, plugged, filled or of unspecified protection open neither, and a blind or buried via
+    /// opens no face that its span does not reach. Each via is one
     /// owner, so its two faces are never measured against each other.
     fn vias(&mut self, view: BoardView<'_>) {
         for via in view.vias() {
@@ -265,7 +266,7 @@ impl Capture {
             let owner = self.owner();
             let item: Arc<str> = Arc::from(via.id.to_string());
             for side in [Side::Front, Side::Back] {
-                if protection.opens_mask(side == Side::Back) {
+                if protection.opens_mask(side == Side::Back) && view.via_on_face(via, side == Side::Back) {
                     let contour = Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
                     self.openings[face(side)].push(Shape { item: Arc::clone(&item), owner, contour });
                 }

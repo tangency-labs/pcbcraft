@@ -39,6 +39,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | crate::board::circular_guide::ROUTE_GUIDE
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
+            | SET_VIA_SPAN
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
@@ -118,6 +119,21 @@ pub struct CopperPreparation {
     defer_net_reconciliation: bool,
     replacement_source: Arc<Mutex<crate::board::clearance::preparation::Preparation>>,
 }
+
+/// What to call `command` in a refusal, when it plans with through vias only and so needs a board
+/// without blind or buried vias.
+fn through_vias_only(command: &str) -> Option<&'static str> {
+    Some(match command {
+        super::pair_route::ROUTE_PAIR => "Differential pair routing",
+        super::bundle_route::ROUTE_BUNDLE => "Group routing",
+        fanout::FANOUT_PADS => "Fan-out",
+        ESCAPE_PADS => "Signal escape",
+        super::tune::TUNE_TRACK_LENGTH | super::tune_pair::TUNE_PAIR_LENGTH => "Length tuning",
+        crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE => "Routing along a guide",
+        _ => return None,
+    })
+}
+
 impl std::fmt::Debug for CopperPreparation {
     /// Do not format project contents or lock a worker's projection state for diagnostics.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1367,6 +1383,7 @@ impl CopperEditJob {
                 | REPLACE_TRACK_PATH
                 | SET_TRACK_WIDTH
                 | SET_VIA_SIZE
+                | SET_VIA_SPAN
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
                 | super::straighten::STRAIGHTEN_TRACKS
@@ -1526,6 +1543,13 @@ impl CopperEditJob {
     /// through the synchronous command's `move_candidate`, then needs only relation contacts.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
         // Radius authoring reuses the source query across superseded pointer requests.
+        if self.phase == 0
+            && let Some(operation) = through_vias_only(self.command)
+        {
+            let source = &self.context.source;
+            let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            view.require_through_vias(operation).map_err(CommandError::Unavailable)?;
+        }
         if matches!(self.command, crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE) && self.phase == 0 {
             let query = match self.context.replacement_source.try_lock() {
                 Ok(mut pending) => pending.step(budget)?,
@@ -3003,6 +3027,7 @@ mod tests {
                 diameter_nm: 500_000,
                 drill_nm: 300_000,
                 protection: None,
+                span: None,
                 test_points: Default::default(),
                 stitch_group: None,
             }];
