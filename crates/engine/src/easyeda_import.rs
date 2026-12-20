@@ -1794,8 +1794,11 @@ fn convert_pad(pad: &Pad, rules: &Rules, report: &mut Report) -> Result<Converte
             return Ok(());
         }
         let margin_nm = geometry::length_nm(margin)?;
-        let opening =
-            crate::board::pad_process::offset_aperture(land.clone(), margin_nm, 0.0).map_err(|why| format!("solder mask expansion: {why}"))?;
+        let opening = if fully_eroded(&land, margin_nm) {
+            None
+        } else {
+            crate::board::pad_process::offset_aperture(land.clone(), margin_nm, 0.0).map_err(|why| format!("solder mask expansion: {why}"))?
+        };
         let feature = match opening {
             Some(geometry) => LayerFeature::Shape { land: OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } } },
             None => LayerFeature::Omitted,
@@ -1813,8 +1816,11 @@ fn convert_pad(pad: &Pad, rules: &Rules, report: &mut Report) -> Result<Converte
         // Paste aperture exists only for surface pads; it follows the copper land unless overridden.
         if let Some(margin) = paste_top.filter(|margin| margin.abs() > 1e-9) {
             let margin_nm = geometry::length_nm(margin)?;
-            let opening =
-                crate::board::pad_process::offset_aperture(land.clone(), margin_nm, 0.0).map_err(|why| format!("paste expansion: {why}"))?;
+            let opening = if fully_eroded(&land, margin_nm) {
+                None
+            } else {
+                crate::board::pad_process::offset_aperture(land.clone(), margin_nm, 0.0).map_err(|why| format!("paste expansion: {why}"))?
+            };
             stack.mounting_paste = Some(match opening {
                 Some(geometry) => LayerFeature::Shape { land: OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } } },
                 None => LayerFeature::Omitted,
@@ -1887,6 +1893,15 @@ fn pad_process(pad: &Pad) -> Result<Option<Process>, String> {
         process.thermal_spoke_angle_mdeg = Some(geometry::angle_mdeg(angle)?);
     }
     Ok((process != Process::default()).then_some(process))
+}
+
+/// Whether a negative expansion of `margin_nm` shrinks the land's opening to nothing.
+///
+/// A polygon is eroded away once its narrower extent is no more than twice the margin, because
+/// its largest inscribed circle is at most half that extent. The opening is then omitted, as
+/// for any other land shape, rather than refused as an erosion the native pad can't hold.
+fn fully_eroded(land: &LandGeometry, margin_nm: i64) -> bool {
+    margin_nm < 0 && land.shape.is_polygon() && land.width_nm.min(land.height_nm).saturating_add(margin_nm.saturating_mul(2)) <= 0
 }
 
 /// The most points a native polygon pad outline holds.
@@ -3133,6 +3148,23 @@ mod tests {
         // A 25 mil radius is about 0.635 mm, so the land spans about 1.27 mm around the pad center.
         assert!((1_200_000..=1_300_000).contains(&width) && (1_200_000..=1_300_000).contains(&height), "{width} x {height}");
         assert_eq!(report.notes().filter(|(what, _)| what.contains("polygon pad outlines simplified")).count(), 1);
+    }
+
+    /// A polygon land whose narrow side is no wider than twice a negative expansion has no opening
+    /// left; a wider one still has a (smaller) opening to compute.
+    #[test]
+    fn a_polygon_land_eroded_past_its_narrow_side_has_no_opening() {
+        let square = vec![Point { x_nm: -800_000, y_nm: -1_450_000 }, Point { x_nm: 800_000, y_nm: -1_450_000 }, Point { x_nm: 0, y_nm: 1_450_000 }];
+        let land = LandGeometry {
+            width_nm: 1_600_000,
+            height_nm: 2_900_000,
+            rotation: 0,
+            shape: PadShape::Polygon { points: square.into(), stroke_nm: 0 },
+            corner_radius_nm: 0,
+        };
+        assert!(fully_eroded(&land, -1_000_000));
+        assert!(!fully_eroded(&land, -500_000));
+        assert!(!fully_eroded(&land, 1_000_000), "a positive expansion never erodes");
     }
 
     /// A multi-layer fill is a hole through the board: it is drawn as a closed outline contour.
