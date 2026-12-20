@@ -9559,6 +9559,24 @@
             "minimum": 0,
             "type": "integer"
           },
+          "span": {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "start": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
           "target": {
             "oneOf": [
               {
@@ -9738,6 +9756,24 @@
             "maximum": 987300000,
             "minimum": 1,
             "type": "integer"
+          },
+          "span": {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "start": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
           },
           "step": {
             "additionalProperties": false,
@@ -30764,6 +30800,58 @@
           "vias",
           "via_diameter_nm",
           "via_drill_nm"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.set_via_span": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "span": {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "start": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "expected_revision",
+          "vias",
+          "span"
         ],
         "type": "object"
       }
