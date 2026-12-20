@@ -22,6 +22,7 @@ use pcbcraft_board_solid::{
 use pcbcraft_engine::{
     Project,
     board::{
+        fill::{Fill, ProblemKind},
         model_states::{ModelPlacement, PlacedModel, Row, State},
         setup::{Side, Stratum},
         view::{BoardTarget, BoardView, CopperLayers, PadLand},
@@ -459,6 +460,22 @@ fn land_region(land: &PadLand) -> GeometryResult<Regions> {
     land.analytic_material().map_or_else(|| land.contour().planar_region(board1_xy, 0), Regions::reflect_y)
 }
 
+/// A completed fill can still omit individual zones, for example after a net disappears.
+fn check_pours(pours: &super::snapshot::Pours, fill: Option<&Fill>) -> Result<(), AssemblyError> {
+    let reason = match pours {
+        super::snapshot::Pours::Unavailable(reason) => Some(reason),
+        _ => fill
+            .into_iter()
+            .flat_map(|fill| &fill.problems)
+            .find(|p| matches!(p.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable))
+            .map(|p| &p.message),
+    };
+    if let Some(reason) = reason {
+        return Err(AssemblyError::Copper(format!("zone fill failed: {reason}")));
+    }
+    Ok(())
+}
+
 /// One solid per outer copper layer with copper on it, named after the layer, top first: its
 /// tracks, arcs, pads, copper artwork, via lands and current zone fill, less every drill and
 /// slot, as thick as the stackup's foil (else [`DEFAULT_COPPER_NM`]) and standing on the board
@@ -473,9 +490,7 @@ fn copper_solids<S: Stop>(board: BoardView<'_>, thickness_nm: i64, stop: &S) -> 
     stop.check().map_err(StopOr::Cancelled)?;
     board.require_no_teardrops().map_err(AssemblyError::Copper)?;
     let (fill, pours) = super::snapshot::current_fill(board);
-    if let super::snapshot::Pours::Unavailable(reason) = pours {
-        return Err(AssemblyError::Copper(format!("zone fill failed: {reason}")).into());
-    }
+    check_pours(&pours, fill.as_deref())?;
     let mut solids = Vec::new();
     for side in [Side::Front, Side::Back] {
         for stratum in &setup.stackup().strata {

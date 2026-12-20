@@ -190,6 +190,15 @@ fn copper_is_written_per_outer_layer() {
 }
 
 #[test]
+fn unavailable_pours_are_not_absent_or_intentionally_removed() {
+    use crate::render_workspace::snapshot::Pours;
+    super::check_pours(&Pours::None, None).unwrap();
+    super::check_pours(&Pours::Removed, None).unwrap();
+    let error = super::check_pours(&Pours::Unavailable("invalid zone geometry".into()), None).unwrap_err();
+    assert_eq!(error, AssemblyError::Copper("zone fill failed: invalid zone geometry".into()));
+}
+
+#[test]
 fn via_teardrops_refuse_only_copper_even_without_zones() {
     use pcbcraft_engine::board::{
         rules::Values,
