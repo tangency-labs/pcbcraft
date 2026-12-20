@@ -452,22 +452,25 @@ impl PcbApp {
                             .max_height(pcbcraft_chrome::properties::form_body_height(area))
                             .show(ui, |ui| {
                                 ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
-                                    if let Some(zone) =
-                                        target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string()))
+                                    let zone = target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string()));
+                                    let active_zone = zone.filter(|zone| target.zone_net_state(zone.net) == "active");
+                                    if let Some(zone) = zone
+                                        && ui
+                                            .add_enabled_ui(active_zone.is_some(), |ui| pcbcraft_chrome::controls::button(ui, "Net color…"))
+                                            .inner
+                                            .clicked()
                                     {
-                                        let active_net = target.zone_net_state(zone.net) == "active";
-                                        if ui.add_enabled_ui(active_net, |ui| pcbcraft_chrome::controls::button(ui, "Net color…")).inner.clicked() {
-                                            net_color_pick = Some((zone.net, zone.layers.first().copied()));
-                                        }
-                                        if active_net {
-                                            let mut mode = self.board_appearance.net_loop_override(target.target, zone.net);
-                                            if net_loop_override_row(ui, &mut mode, &format!("board_properties:{}:zone:net_loop_override", view_id.0))
-                                            {
-                                                net_loop_change = Some((zone.net, mode));
-                                            }
+                                        net_color_pick = Some((zone.net, zone.layers.first().copied()));
+                                    }
+                                    // Keep the zone's own fields visible before the optional net-wide override.
+                                    let edit = crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision);
+                                    if let Some(zone) = active_zone {
+                                        let mut mode = self.board_appearance.net_loop_override(target.target, zone.net);
+                                        if net_loop_override_row(ui, &mut mode, &format!("board_properties:{}:zone:net_loop_override", view_id.0)) {
+                                            net_loop_change = Some((zone.net, mode));
                                         }
                                     }
-                                    crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision)
+                                    edit
                                 })
                                 .inner
                             })
