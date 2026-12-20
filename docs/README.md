@@ -73,6 +73,7 @@ before treating an older plan as implemented behavior.
 | Outer-layer trace impedance, effective Dk and delay | [Impedance estimate](pcb/impedance.md) · [Solder mask entries](pcb/board-materials.md#solder-mask-entries) |
 | Review routed copper for detours, loops and avoidable vias | [Route quality report](pcb/route-quality.md) |
 | Read board size, hole and part counts and smallest features for a quote | [Board statistics](pcb/board-statistics.md) |
+| Estimate what the assembled board weighs | [Board mass](pcb/board-mass.md) |
 | Round track and differential-pair corners into arcs | [Round track corners](pcb/round-corners.md) |
 | Leave review comments on parts, nets and tracks | [Review comments](review-comments.md) |
 | Select every object like one, such as vias of one size | [Select objects that match](pcb/select-matching.md) |
@@ -89,6 +90,7 @@ before treating an older plan as implemented behavior.
 | Import SVG or DXF artwork or a board outline | [Artwork import](pcb/artwork-import.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |
 | Board rules and materials | [Board rules](pcb/board-rules.md) · [Scoped design rules](pcb/design-rules.md) · [Decoupling distance](pcb/decoupling.md) · [Materials and dielectric construction](pcb/board-materials.md) |
+| Waived design check findings | [Waive a finding, stale waivers and commands](pcb/waivers.md) |
 | Create classes, assign nets and inspect effective rules | [Shared net-class editor](pcb/net-class-editor.md) |
 | Parts, sources and definition editing | [Native library sources](libraries/native-library-sources.md) · [Parts Library workspace](libraries/library-workspace.md) · [Properties and library editors](libraries/properties-and-library-editors.md) |
 | Included and example definitions | [Bundled symbol libraries](libraries/builtin-symbol-libraries.md) · [Symbol libraries](libraries/symbol-library.md) · [Starter footprints](libraries/footprint-library.md) · [Native-parts example](../examples/native-parts/README.md) · [Simulation library](../libraries/simulation/README.md) |

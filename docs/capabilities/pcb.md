@@ -173,6 +173,7 @@
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
   the distance from [decoupling capacitors](../pcb/decoupling.md) to the pins they are tied to,
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+  A reviewed finding can be [waived](../pcb/waivers.md) with a reason.
 - `pcb.census` counts footprints, pads, tracks, vias, drawings and zones without editing the board.
   Layer counts cover pads, tracks, vias, drawings and zones; net counts cover pads, tracks, vias
   and zones. `by_net` contains only resolved names, including a literal `no net`; `unresolved`
@@ -350,7 +351,7 @@
   also from Modify › **Copy Layout to Matching Blocks…**.
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
-- The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
+- The view-only ruler (Analyze › Measure, Ctrl+Shift+M on desktop) snaps to pads, track ends and vias.
   Design › Flip view and `view.set_board_flipped` give a mirrored bottom view.
 - Place › Dimension picks the board origin or a feature of a part, then a feature of another part,
   and adds a [placement dimension](../pcb/placement-dimensions.md#dimension-tool) through

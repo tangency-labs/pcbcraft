@@ -47,6 +47,7 @@ mod board_tracks;
 mod board_update;
 mod board_via_nets;
 pub(super) mod board_views;
+mod board_waivers;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
@@ -3549,6 +3550,6 @@ fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() ->
 }
 
 // Compile the native integration predicate here so app tests exercise the shipped patch.
-#[path = "../../../vendor/eframe/src/native/canvas_shortcut.rs"]
+#[path = "../../../vendor/egui-winit/src/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
 mod schematic_pdf_export;

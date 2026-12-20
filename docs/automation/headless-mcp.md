@@ -130,7 +130,8 @@ project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
 
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
-representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
+representative `at` point and `items`), `counts` per kind and the `total`.
+[Waived findings](../pcb/waivers.md) are listed in `waived` and are not counted. `counts` and
 `total` always cover every finding, while `violations` lists one page of them in a
 deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
 sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
@@ -454,7 +455,10 @@ by tracks. Routing does not check clearance; use `pcb.check_design` for that.
 
 `pcb.plan_route` plans a route without editing: `from`, `to` and a copper `layer`, with
 optional `width_nm`, `posture` (`diagonal` or `orthogonal`), `flipped`, `previous`,
-`budget` and `expected_revision`. `execute` returns `route_plan` with the resolved
+`trace`, `budget` and `expected_revision`. A `trace` of recorded pointer samples plans in
+[trace mode](../pcb/route-planning.md#trace-mode): the generated 45° mitred guide stays
+within one track width of the samples, while obstacle walkaround detours can leave that band
+before rejoining the guide. `execute` returns `route_plan` with the resolved
 width, `points`, an `outcome` (`reached`, `blocked` with `last_legal`, `incomplete`,
 `canceled` or `stale`), any `blocker` and the `probes` charged, also with
 `inspect: false`. The points go round existing copper with the effective width,
