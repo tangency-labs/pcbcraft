@@ -686,7 +686,7 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     h.state_mut().preferences.routing.auto_remove_loops = false;
     h.state_mut().preferences.routing.post_placement_loop_removal = true;
-    h.state_mut().preferences.routing.post_placement_shortcut = CustomShortcut { ctrl_or_cmd: false, shift: false, alt: true, key: ShortcutKey::L };
+    h.state_mut().preferences.routing.post_placement_shortcut = CustomShortcut { key: ShortcutKey::B, ..CustomShortcut::default() };
 
     let before_route = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let original = tracks(&h);
@@ -703,9 +703,10 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
     let rev_after_route = h.state().session.revision();
     assert!(h.state().views.active.board.tracks.last_route.is_some());
 
-    // Invoke post-placement shortcut (Alt+L): removes old middle span in a separate undo step.
-    h.key_press_modifiers(Modifiers::ALT, Key::L);
+    // Exact Alt+B must win over the modifier-tolerant B (Pour copper).
+    h.key_press_modifiers(Modifiers::ALT, Key::B);
     h.run_steps(40);
+    assert!(h.state().copper_pour_host().is_none());
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), rev_after_route + 1);
     assert!(h.state().views.active.board.tracks.last_route.is_none());
@@ -717,7 +718,8 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_route);
 
-    // Invoking post-placement shortcut with no eligible last route does nothing and shows a brief status hint.
+    // Restore the default Alt+L and check the no-route hint and invalidation paths.
+    h.state_mut().preferences.routing.post_placement_shortcut = CustomShortcut::default();
     let rev_idle = h.state().session.revision();
     h.key_press_modifiers(Modifiers::ALT, Key::L);
     h.run();
@@ -757,6 +759,17 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
     h.run();
     assert_eq!(h.state().session.revision(), rev_after_undo);
     assert!(h.state().loop_notice.as_deref().is_some_and(|n| n.contains("No recent route")));
+}
+
+#[test]
+fn post_placement_shortcut_yields_to_an_exact_board_binding() {
+    let TwoNetBoard { mut h, .. } = two_net_board();
+    h.state_mut().preferences.routing.post_placement_loop_removal = true;
+    h.state_mut().keymap.bind(crate::keymap::BOARD_ROUTE, "Alt+L", false).unwrap();
+    h.key_press_modifiers(Modifiers::ALT, Key::L);
+    h.run();
+    assert!(h.state().views.active.board.tracks.tool);
+    assert!(h.state().loop_notice.is_none());
 }
 
 /// Remove loops with vias OFF preserves an old via loop; ON removes the redundant internal via and span.

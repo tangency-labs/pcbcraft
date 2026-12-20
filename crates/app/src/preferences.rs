@@ -359,6 +359,22 @@ impl CustomShortcut {
         ctx.format_shortcut(&self.egui_shortcut())
     }
 
+    pub(super) fn consume_exact(self, input: &mut egui::InputState) -> bool {
+        // Keep AltGr text and other chords on the same letter for their own handlers.
+        let mut chords = crate::keymap::chord_keys(input).into_iter();
+        let mut consumed = false;
+        input.events.retain(|event| {
+            if !matches!(event, egui::Event::Key { .. }) {
+                return true;
+            }
+            let take =
+                chords.next().is_some_and(|chord| chord.pressed && chord.key == self.key.egui_key() && chord.raw.matches_exact(self.modifiers()));
+            consumed |= take;
+            !take
+        });
+        consumed
+    }
+
     /// The canonical keymap chord of this binding (`Alt+L`, `Ctrl+Shift+K`).
     pub fn chord(self) -> String {
         let modifiers = egui::Modifiers { ctrl: self.ctrl_or_cmd, command: self.ctrl_or_cmd, shift: self.shift, alt: self.alt, mac_cmd: false };
@@ -369,6 +385,11 @@ impl CustomShortcut {
     /// board and global actions, or the fixed routing keys).
     pub fn conflict_warning(self, keymap: &crate::keymap::Keymap) -> Option<String> {
         let chord = self.chord();
+        if crate::keymap::is_reserved(&chord)
+            || (cfg!(target_arch = "wasm32") && eframe::web_shortcuts::reserved(self.key.egui_key(), self.modifiers()))
+        {
+            return Some(format!("{chord} is reserved."));
+        }
         if let Some(id) =
             keymap.commands_for(&chord).into_iter().find(|id| crate::keymap::scopes_clash(crate::keymap::scope(id), crate::keymap::Scope::Board))
         {

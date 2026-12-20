@@ -3438,6 +3438,33 @@ impl PcbApp {
     /// On Home, Escape returns to the workspace and the canvas keys do nothing. In the workspace,
     /// Escape closes the expanded catalog or releases compact search focus before cancelling
     /// a canvas tool, after popups have priority.
+    // This preference lives outside the editable keymap. Dispatch its exact chord before
+    // modifier-tolerant fallbacks (e.g. Alt+B as Pour copper), but yield to exact bindings.
+    fn post_placement_shortcut(&mut self, ctx: &egui::Context) {
+        let routing = self.preferences.routing;
+        let shortcut = routing.post_placement_shortcut;
+        if routing.post_placement_loop_removal
+            && !self.home
+            && self.views.active.workspace == Workspace::Board
+            && ctx.input(|i| i.focused && i.key_pressed(shortcut.key.egui_key()))
+            && !self.project_action_pending()
+            && matches!(self.dialog, Dialog::None)
+            && !self.parts.is_modal()
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.egui_wants_keyboard_input()
+            && self.views.active.schematic.text_edit.is_none()
+            && !self.views.active.schematic.clipboard.active()
+            && !self.views.active.board.clipboard.active()
+            && !self.views.active.board.editing_footprint()
+            && !self.views.active.board.tracks.routing()
+            && !self.views.active.board.tracks.committing()
+            && shortcut.conflict_warning(&self.keymap).is_none()
+            && ctx.input_mut(|input| shortcut.consume_exact(input))
+        {
+            self.trigger_post_placement_loop_removal();
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context, assistant_keys: bool, view: ViewId) {
         if view != self.views.active.id() || !ctx.input(|input| input.focused) || self.project_action_pending() {
             return;
@@ -3704,14 +3731,6 @@ impl PcbApp {
                 || (self.views.active.board.tracks.bundle.tool && self.views.active.board.tracks.bundle.progress().0 == 0)
             {
                 self.pair_tool_keys(ctx, route_keys);
-            }
-            if !self.views.active.board.editing_footprint()
-                && !self.views.active.board.tracks.routing()
-                && !self.views.active.board.tracks.committing()
-                && self.preferences.routing.post_placement_loop_removal
-                && ctx.input_mut(|i| i.consume_shortcut(&self.preferences.routing.post_placement_shortcut.egui_shortcut()))
-            {
-                self.trigger_post_placement_loop_removal();
             }
             if self.views.active.board.zones.tool == Some(board_drawing::Tool::Lines) {
                 self.views.active.board.zones.finish_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -4859,6 +4878,7 @@ impl PcbApp {
         let had_dialog = !matches!(self.dialog, Dialog::None);
         let was_home = self.home;
         self.pointer = self.pointer_next.take();
+        self.post_placement_shortcut(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         let assistant_keys = main && self.assistant_shortcuts(&ctx, &[]);
         #[cfg(target_arch = "wasm32")]
