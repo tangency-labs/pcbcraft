@@ -553,7 +553,7 @@ impl Values {
         Field::ALL.iter().any(|field| HOLE_DRILL_LIMIT_FIELDS.contains(&field.as_str()) && field.value(self) != field.value(&defaults))
     }
 
-    fn saved_format(&self) -> &'static str {
+    pub(crate) fn saved_format(&self) -> &'static str {
         if self.has_hole_limits() { "pcbcraft-rules/2" } else { "pcbcraft-rules/1" }
     }
 }

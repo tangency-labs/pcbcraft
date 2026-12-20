@@ -91,7 +91,7 @@ pub const DECOUPLING_PROJECT_FORMAT: &str = "pcbcraft-project/80";
 /// Project/80 with optional decoupling and a required plated drill or slot override on a net class.
 pub(crate) const CLASS_HOLE_PROJECT_FORMAT: &str = "pcbcraft-project/81";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
-const COMMENT_FLAG_FORMATS: &[&str] = &[DECOUPLING_PROJECT_FORMAT, CLASS_HOLE_PROJECT_FORMAT];
+pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[DECOUPLING_PROJECT_FORMAT, CLASS_HOLE_PROJECT_FORMAT];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";

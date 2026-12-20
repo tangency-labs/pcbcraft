@@ -546,8 +546,18 @@ fn ambiguous_meeting_outlines_report_ambiguity_with_drawing_ids() {
 /// Build a validated library footprint holding plated circular drills, a plated slot, an SMD pad,
 /// non-plated circular holes and non-plated mechanical slots, and place it on a board.
 fn mixed_holes_board(setup_layers: bool) -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    if setup_layers {
+        s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    }
+    place_mixed_holes(&mut s, 2_000_000);
+    s
+}
+
+fn place_mixed_holes(s: &mut Session, x_nm: i64) {
     use crate::{
-        ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
+        ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
         board::{
             definition::{CURRENT_FORMAT, CircularNpth, CopperBinding, FootprintDefinition, PadShape, RectPad, Source},
             slot::{MechanicalSlot, PlatedSlot},
@@ -696,8 +706,6 @@ fn mixed_holes_board(setup_layers: bool) -> Session {
         courtyard_required: false,
     };
     let manifest = json!({"format":crate::library::LIBRARY_FORMAT,"id":library_id,"name":"Mixed Holes Lib","license":"MIT"});
-    let mut s = Session::default();
-    s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.execute(
         "library.load_source",
         &json!({"source":"mixed-holes-test","documents":{
@@ -706,9 +714,6 @@ fn mixed_holes_board(setup_layers: bool) -> Session {
         }}),
     )
     .unwrap();
-    if setup_layers {
-        s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
-    }
     s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let component = s.project().unwrap().components().next().unwrap().id();
     s.apply(
@@ -716,8 +721,44 @@ fn mixed_holes_board(setup_layers: bool) -> Session {
         &json!({"component":component,"library":library_id,"definition":"mixed-holes-test","definition_revision":1,"mapping":{"1":["1","3","4"],"2":"2"},"expected_revision":s.revision()}),
     )
     .unwrap();
-    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":2_000_000,"y_nm":3_000_000,"expected_revision":s.revision()})).unwrap();
-    s
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x_nm,"y_nm":3_000_000,"expected_revision":s.revision()})).unwrap();
+}
+
+#[test]
+fn a_merged_drill_waiver_follows_the_renumbered_footprint() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let base = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let params = json!({"board":board,"min_non_plated_drill_nm":300_000});
+    let hole = |report: &Value| report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "non_plated_drill").unwrap().clone();
+    let add = |x_nm: i64, reference: &str, waive: bool| {
+        let mut copy = Session::default();
+        copy.open_snapshot(decode_documents(&base).unwrap());
+        place_mixed_holes(&mut copy, x_nm);
+        let symbol = copy.project().unwrap().symbols()[0].id();
+        copy.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"10k","expected_revision":copy.revision()}))
+            .unwrap();
+        let finding = hole(&copy.check_design(&params).unwrap());
+        if waive {
+            let accept = json!({"board":board,"finding":finding,"reason":"Agreed","expected_revision":copy.revision()});
+            copy.apply(super::waivers::WAIVE_FINDING, &accept).unwrap();
+        }
+        (encode_documents(copy.snapshot().unwrap()).unwrap(), finding)
+    };
+    let (ours, first) = add(2_000_000, "R50", false);
+    let (theirs, second) = add(52_000_000, "R60", true);
+    assert_eq!(first["items"], second["items"]);
+    assert_ne!(first["at"], second["at"]);
+    let merged = crate::project_merge::merge(&base, &ours, &theirs, None).unwrap();
+    s.open_snapshot(decode_documents(&merged.documents).unwrap());
+    let report = s.check_design(&params).unwrap();
+    assert_eq!(hole(&report), first);
+    let waived = &report["waived"][0]["finding"];
+    assert_eq!(waived["at"], second["at"]);
+    assert_ne!(waived["items"], first["items"]);
 }
 
 /// A waived request-only limit needs the new board vocabulary even without a saved rule.
