@@ -444,7 +444,7 @@ impl PcbApp {
             Some(_) => false,
             None => {
                 let Some(item) = self.views.active.schematic.selected_bus else { return false };
-                if key(Key::Delete) || key(Key::Backspace) {
+                if self.keymap.consume_schematic_delete(ctx) {
                     self.delete_bus_item(item);
                 } else if key(Key::Escape) {
                     self.views.active.schematic.selected_bus = None;
