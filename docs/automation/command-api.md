@@ -19,6 +19,22 @@ by static usage rank in three tiers:
    Should those lines not fit, or crowd top commands out of tier 1, they fold
    into one `{"more": N, "summary": "N more commands: use search"}` line.
 
+To walk the catalog, collect only entries with both `id` and `summary`.
+When more summaries remain, `structuredContent.next_cursor` is an opaque
+string. Pass it as `cursor` to `list_commands` (no filter, `detail: false`
+or omitted). The overview's text parts do not change. Each further page
+uses the same 40,000-character text budget and contains only tier-1-style
+entries, starting with the title-only previews, then the folded commands.
+The last page omits `next_cursor`. The cursor remembers `allowed_only`;
+omit it or repeat the same value. A cursor takes precedence over
+`if_none_match`. A change to the catalog revision, session scope or ordered
+list of eligible command IDs (even a change in discovery order that breaks
+a rank tie without changing the revision) returns
+`{"catalog_changed":true,"catalog_revision":"...","message":"..."}`
+instead of commands: discard the walk and restart without a cursor or
+cache validator. Malformed cursors and incompatible arguments return
+`invalid_params`.
+
 Folded lines carry no `id`. Searching with `filter` (a command's ID, or for
 example `"pcb."` for a namespace) finds every command, folded ones included,
 and `describe_commands` describes them. While the whole catalog fits, every
@@ -185,6 +201,14 @@ meaning still needs review, and it cannot tell whether a raise was the right
 decision; a review must still read
 every change to `command-contracts.json`.
 
+For [class-to-class clearance](../formats/net-classes.md#class-to-class-clearance),
+`net_classes.create` and `net_classes.update` accept optional `clearance_to`,
+and pair results include `class_pairs` only when an entry applies.
+`net_classes.remove` refuses to remove a class named by another class's
+`clearance_to` even with `rebind`, which rebinds net assignments and parallel run limits. Because
+the refusal applies only to these new references, the command API
+version does not change.
+
 A field added to a command's result is compatible: clients ignore result
 fields they do not know, and existing fields keep their meaning. For example,
 `pcb.add_tracks` returns `track_ids` (the route's segments in path order),
@@ -294,7 +318,7 @@ a malformed reply from another editor may omit the facts it describes.
 | Code | Meaning |
 | --- | --- |
 | `unknown_command` | No command has the requested id. |
-| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals). When a board edit (adding, moving or pasting copper, moving footprints or changing a pad) is refused because it would connect two nets, `details` says where: `nets` (the two net names), `edited` (`id` and `kind` of the edited track, via, arc or pad, plus `segment` for a `pcb.add_tracks` track or `vertex` for its via), `obstacle` (`id` and `kind` of the copper it touches), `layer` (the copper layer ID, or `null` when the contact spans several layers) and `at` (a point on both objects' copper, or `null` when none was found). The nets in `details` and in the message are the two that this touch joins. A join that cannot be traced to one touch, or lies in a very large copper island, keeps empty `details`. A `pcb.reshape_tracks` drag in `highlight`, `shove` or `shove_vias` mode that also violates clearance reports its clearance `blockers` instead. A `pcb.add_via` without `target` inside zones of several nets has `details.reason` `choose_via_net` and the active nets in `details.choices` (see [via net assignments](../pcb/via-net-assignments.md)). Other refusals have empty details. |
+| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals). When a board edit (adding, moving or pasting copper, moving footprints or changing a pad) is refused because it would connect two nets, `details` says where: `nets` (the two net names), `edited` (`id` and `kind` of the edited track, via, arc or pad, plus `segment` for a `pcb.add_tracks` track or `vertex` for its via), `obstacle` (`id` and `kind` of the copper it touches), `layer` (the copper layer ID, or `null` when the contact spans several layers) and `at` (a point on both objects' copper, or `null` when none was found). The nets in `details` and in the message are the two that this touch joins. A join that cannot be traced to one touch, or lies in a very large copper island, keeps empty `details`. A `pcb.reshape_tracks` drag in `highlight`, `shove` or `shove_vias` mode that also violates clearance reports its clearance `blockers` instead. A `pcb.add_via` without `target` inside zones of several nets has `details.reason` `choose_via_net` and the active nets in `details.choices` (see [via net assignments](../pcb/via-net-assignments.md)). When net assignments or part memberships block `net_classes.remove` or `part_groups.remove`, `details.references` lists those records. Other refusals have empty details. |
 | `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar; also a headless-only command sent to an open editor. When the refusal is because the open editor is held, `details.blocker` is `dialog`, `file_operation` or `project_action`, and a dialog adds `details.dialog` (`kind`, `title`, `window`, `dismiss`, as `inspect_editor` reports it). A refusal for an earlier reason, such as an inline text edit in progress, has no `details.blocker`. |
 | `stale_revision` | The request was prepared against an earlier revision. `details.current_revision` gives the current one. For annotation, `details.part_instances` names affected parts; preview again instead of retrying a stale token. |
 | `not_found` | An ID names nothing in the project, such as a deleted wire, symbol, net label, sheet or footprint. Some commands report an ID that is not of the expected form the same way, others as `invalid_params`. |

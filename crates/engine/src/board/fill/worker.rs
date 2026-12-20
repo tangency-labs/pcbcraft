@@ -93,6 +93,15 @@ impl FillJob {
         self.accept_response(response, false)?.fill.map(Some)
     }
 
+    /// [`Self::accept_worker_response`] for a job that only needs the copper in some cases: a
+    /// refused calculation is the inner error, which the job reports if it needs the fill.
+    ///
+    /// # Errors
+    /// A malformed, foreign, obsolete or canceled response.
+    pub(in crate::board) fn accept_worker_fill(&mut self, response: &str) -> Result<Result<Arc<Fill>, String>, String> {
+        Ok(self.accept_response(response, false)?.fill)
+    }
+
     /// Return canonical geometry with diagnostics for that same material, or unavailable-zone
     /// findings for a calculation failure. Malformed, mismatched and stale responses fail.
     pub(crate) fn accept_worker_diagnostics(&mut self, response: &str) -> Result<(Option<Arc<Fill>>, Vec<Problem>), String> {

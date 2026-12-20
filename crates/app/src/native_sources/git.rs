@@ -1,6 +1,8 @@
 //! Desktop Git acquisition shares the folder worker slot and catalog generation guard.
 use super::*;
+mod picker;
 use pcbcraft_storage::library::git::{Selection, Snapshot, fetch_with_cache_status};
+pub(super) use picker::Picker;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -20,6 +22,7 @@ pub(super) enum WorkerMode {
 #[derive(Default, Debug)]
 pub(crate) struct State {
     pub(super) retry_generation: Option<u64>,
+    pub(super) picker_busy: Arc<AtomicBool>,
     lease: Option<CacheLease>,
     protected: Vec<Snapshot>,
     pub(super) staged_preview: Option<Snapshot>,
@@ -77,7 +80,7 @@ pub(super) const SHARED_ORIGIN_NOTE: &str = "Shared project files record this re
 /// Validated Git snapshot ready to save when the user confirms the connection preview.
 #[derive(Debug)]
 pub(crate) struct StagedConnection {
-    snapshot: Snapshot,
+    pub(super) snapshot: Snapshot,
     locator: String,
     name: String,
     generation: u64,
@@ -91,7 +94,7 @@ impl StagedConnection {
 }
 
 pub(super) fn default_selection() -> Selection {
-    Selection { origin: String::new(), reference: "refs/heads/main".into(), folder: String::new() }
+    Selection { origin: String::new(), reference: String::new(), folder: String::new() }
 }
 
 /// Parse the saved personal Git snapshot metadata for display in the Library workspace.
@@ -103,9 +106,6 @@ pub(crate) fn snapshot_details(path: &str) -> Option<Snapshot> {
 /// Uses the shared chrome text adapter and publishes enabled-aware live MCP targets.
 pub(super) fn form_fields(ui: &mut egui::Ui, form: &mut Selection, enabled: bool) {
     ui.add_enabled_ui(enabled, |ui| {
-        let origin_label = ui.label("Repository URL or absolute path (no credentials)");
-        let origin = pcbcraft_chrome::controls::text(ui, &mut form.origin).labelled_by(origin_label.id);
-        pcbcraft_chrome::automation::publish_enabled(ui, &origin, "add_connection:git:origin", enabled);
         let ref_label = ui.label("Branch (refs/heads/…) or tag (refs/tags/…)");
         let reference = pcbcraft_chrome::controls::text(ui, &mut form.reference).labelled_by(ref_label.id);
         pcbcraft_chrome::automation::publish_enabled(ui, &reference, "add_connection:git:reference", enabled);

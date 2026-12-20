@@ -18,8 +18,7 @@ pub(crate) struct ThemeImport {
 }
 
 impl ThemeImport {
-    /// Whether a picker is open. Tests use it to see the slot freed.
-    #[cfg(test)]
+    /// Whether a picker is open, even if its Preferences window has closed.
     pub(crate) fn busy(&self) -> bool {
         self.pending.is_some()
     }

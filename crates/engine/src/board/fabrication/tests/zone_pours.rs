@@ -57,7 +57,7 @@ fn add_pours(s: &mut Session, connection: Connection, pour: bool) {
     }
 }
 
-fn pour_board(connection: Connection) -> Session {
+pub(in crate::board::fabrication) fn pour_board(connection: Connection) -> Session {
     let mut s = notched_board();
     add_pours(&mut s, connection, true);
     s
@@ -911,6 +911,8 @@ fn read_only_recipe_export_pours_a_missing_fill_in_memory() {
 
     let refused = reader.export_fabrication_archive(&params).map(|_| ()).unwrap_err().to_string();
     assert!(refused.contains("Copper zones are not poured for the current board yet."), "{refused}");
+    let refused_run = reader.export_fabrication_recipe(&params).map(|_| ()).unwrap_err().to_string();
+    assert!(refused_run.contains("Copper zones are not poured for the current board yet."), "{refused_run}");
     assert_eq!(state(&mut reader), "pending");
 
     let report = reader.execute(EXPORT_FABRICATION, &params).unwrap_or_else(|error| panic!("{error}"));

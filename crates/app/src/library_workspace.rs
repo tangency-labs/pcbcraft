@@ -73,6 +73,15 @@ impl State {
     pub(crate) fn selected_key(&self) -> Option<&Key> {
         self.selected.as_ref()
     }
+    /// Whether either workspace column sash is currently being dragged.
+    pub(super) fn is_resizing(&self) -> bool {
+        self.browser.is_resizing() || self.preview_width.is_resizing()
+    }
+    /// Restore column widths if focus or host ownership changes during a sash drag.
+    pub(super) fn cancel_resize(&mut self) {
+        self.browser.cancel_resize();
+        self.preview_width.cancel_resize();
+    }
     pub(crate) fn expand_preview(&mut self) {
         self.preview_collapsed = false;
     }
@@ -366,9 +375,9 @@ impl PcbApp {
         // A source tool that cannot act names why in its tooltip and accessible name.
         let is_git = self.is_git_source(source);
         let add_connection_refusal = if crate::IN_BROWSER {
-            Some("Add connection +: Needs the desktop app")
+            Some("Add connection: Needs the desktop app")
         } else if !(idle && self.library_sources.can_add()) {
-            Some("Add connection +: Wait for the current library operation to finish")
+            Some("Add connection: Wait for the current library operation to finish")
         } else {
             None
         };
@@ -387,8 +396,8 @@ impl PcbApp {
             (
                 Action::AddConnection,
                 ToolIcon::Shared("plus"),
-                "Add connection +",
-                add_connection_refusal.unwrap_or("Add connection +"),
+                "Add connection",
+                add_connection_refusal.unwrap_or("Add connection"),
                 add_connection_refusal.is_none(),
             ),
             (
@@ -511,7 +520,7 @@ impl PcbApp {
                         }
                     })
                 {
-                    // Add library and Add connection + open their anchored menus directly;
+                    // Add library and Add connection open their anchored menus directly;
                     // caption-menu activation uses their dialog fallbacks below.
                     let handled_by_popup = shown == 0 && ((index == 0 && add_triggered) || (index == 1 && connection_triggered));
                     if !handled_by_popup {
@@ -887,11 +896,13 @@ impl PcbApp {
                 if self.library_mutation_busy() || self.library_sources.busy() || self.library_editors.busy() {
                     return Err("Finish the current library operation first.".into());
                 }
+                self.dismiss_unapplied_preferences();
                 self.dialog = Dialog::NewLibrary(Default::default());
                 Ok(())
             }
             Action::Add if path.is_some() => self.acquire_library(ctx, None, true, path),
             Action::Add => {
+                self.dismiss_unapplied_preferences();
                 self.dialog = Dialog::AddLibrary(None);
                 Ok(())
             }
@@ -937,6 +948,7 @@ impl PcbApp {
             Action::Refresh | Action::Relocate => {
                 #[cfg(target_arch = "wasm32")]
                 if matches!(action, Action::Refresh) {
+                    self.dismiss_unapplied_preferences();
                     self.dialog = Dialog::AddLibrary(source);
                     return Ok(());
                 }
@@ -1262,27 +1274,49 @@ impl PcbApp {
     /// Project pins and the two source groups share the pinned toolkit tree presentation.
     /// Within each group, sources are ordered by their shown name, case-insensitively. An open
     /// source lists its kinds with identity counts; an open kind lists its item names (#619).
-    fn library_tree(&self, ui: &mut egui::Ui, state: &mut State, ids: &BTreeSet<String>, loaded: &Value) {
+    fn library_tree(&mut self, ui: &mut egui::Ui, state: &mut State, ids: &BTreeSet<String>, loaded: &Value) {
         egui::ScrollArea::vertical().id_salt("library_source_tree").auto_shrink([false, false]).show(ui, |ui| {
             self.project_library_tree(ui, state, loaded);
             for (builtin, title) in [(true, "Built-in"), (false, "Sources")] {
                 let open = !state.closed.contains(title);
-                let (_, fold) = chrome::tree(
-                    ui,
-                    ui.make_persistent_id(title),
-                    chrome::Node {
-                        label: title,
-                        depth: 0,
-                        fold: Some(open),
-                        selected: false,
-                        count: "",
-                        readonly: false,
-                        problem: None,
-                        icon: ToolIcon::Shared("library"),
-                        accessible: title,
-                        target: None,
-                    },
-                );
+                let header = |ui: &mut egui::Ui| {
+                    chrome::tree(
+                        ui,
+                        ui.make_persistent_id(title),
+                        chrome::Node {
+                            label: title,
+                            depth: 0,
+                            fold: Some(open),
+                            selected: false,
+                            count: "",
+                            readonly: false,
+                            problem: None,
+                            icon: ToolIcon::Shared("library"),
+                            accessible: title,
+                            target: None,
+                        },
+                    )
+                };
+                #[cfg(target_arch = "wasm32")]
+                let (_, fold) = header(ui);
+                #[cfg(not(target_arch = "wasm32"))]
+                let (_, fold) = if builtin {
+                    header(ui)
+                } else {
+                    ui.horizontal(|ui| {
+                        let size = egui::vec2((ui.available_width() - 42.).max(0.), ui.spacing().interact_size.y);
+                        let row = ui.allocate_ui(size, header).inner;
+                        let enabled = !self.library_sources.busy() && !self.library_mutation_busy();
+                        let trigger = controls::named_button(ui, enabled, "+", "library:add_connection").on_hover_text("Add connection");
+                        egui::Popup::menu(&trigger).frame(menu::frame()).show(|ui| {
+                            if let Some(choice) = chrome::connection_choices(ui, &crate::native_sources::connection::PROVIDER_CHOICES) {
+                                self.open_connection_flow(crate::native_sources::connection::PROVIDERS.get(choice).copied());
+                            }
+                        });
+                        row
+                    })
+                    .inner
+                };
                 if fold {
                     toggle(&mut state.closed, title.to_owned());
                 }
@@ -1513,10 +1547,8 @@ impl PcbApp {
                 ui.label(egui::RichText::new("Loaded in session").small().color(pcbcraft_chrome::Tokens::get().text_dim));
             }
             if let Some(snapshot) = &git_snapshot {
-                let saved_line = format!(
-                    "Saved Git connection: Revision {} ({}) · Superseded by live source",
-                    snapshot.commit, snapshot.selection.reference
-                );
+                let saved_line =
+                    format!("Saved Git connection: Revision {} ({}) · Superseded by live source", snapshot.commit, snapshot.selection.reference);
                 let saved_hover = if snapshot.selection.folder.is_empty() {
                     format!("{}\n{saved_line}", snapshot.selection.origin)
                 } else {
@@ -1575,9 +1607,7 @@ impl PcbApp {
             };
             ui.add(egui::Label::new(egui::RichText::new(&revision_line).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
                 .on_hover_text(revision_line);
-        } else if !live_occupies_saved_git
-            && let Some(path) = registration.map(|r| r.path.as_str()).filter(|s| !s.is_empty())
-        {
+        } else if !live_occupies_saved_git && let Some(path) = registration.map(|r| r.path.as_str()).filter(|s| !s.is_empty()) {
             ui.add(egui::Label::new(egui::RichText::new(path).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate()).on_hover_text(path);
         }
         let previous_kind = state.kind;

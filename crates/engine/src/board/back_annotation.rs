@@ -1,4 +1,10 @@
-//! Read-only proposals for changing schematic references from a physical board.
+//! Review schematic reference proposals from a physical board.
+mod batch;
+
+/// Review all placed parts in board position order.
+pub const PREVIEW_REFERENCE_RENUMBER: &str = "pcb.preview_reference_renumber";
+/// Commit the exact reviewed batch in one undo step.
+pub const APPLY_REFERENCE_RENAME: &str = "pcb.apply_reference_rename";
 
 use serde_json::{Value, json};
 

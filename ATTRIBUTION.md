@@ -2,6 +2,23 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Browser board viewport
+
+The browser's board shaders and render passes in `crates/app/src/native_viewport/`
+adapt the plain triangle lighting, vertex layout, depth bias and supersampling
+resolve from SolidCraft's `crates/viewport-gpu/shaders/viewport.wgsl` and
+`crates/viewport-gpu/src/view.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09`
+(MIT OR Apache-2.0). The browser draws the shared board mesh without preparing
+the studio lighting tables used for material finishes.
+
+## Electronics icons
+
+The five SVGs in `crates/chrome/assets/electronics` are original artwork by
+@travle1 and Codex for the [Electronics preview](https://github.com/travle1/solidcraft/blob/deab64b67ad0518819d02b0777b48cda2cbafeb2/attribution/pending/electronics-preview.md)
+(MIT OR Apache-2.0). PCBcraft registers the unchanged workspace and copper tool
+masters from `crates/look/icons/design/svg/{workspace,model}` through the pinned
+toolkit's icon extension because its standard set lacks these electronics symbols.
+
 ## Split view presentation
 
 The focused canvas, compact view label and inset peer cards adapt the layout
@@ -45,21 +62,25 @@ log composes the shared list frame and scroll area because the release's
 `report_list` owns table columns. Ribbon overflow adapts the shared `Item` model
 while keeping host command identities and icon painters.
 
-## Centralized keyboard shortcut registry
+## Centralized keyboard shortcut registry and editor UI
 
-The non-UI keymap core in `crates/app/src/keymap.rs` (sparse override model,
-`MAX_KEYS` cap, canonical chord parsing and formatting, Windows AltGr
-normalization, workspace-scoped conflict rules, reserved-key guards, binding
-mutations, and sparse JSON persistence) is ported from
-[SolidCraft](https://github.com/tangency-labs/solidcraft)
-(`crates/ui-egui/src/keymap.rs`) at commit
+The keymap core and interactive Preferences → Shortcuts editor in
+`crates/app/src/keymap.rs` (sparse override model, `MAX_KEYS` cap, canonical
+chord parsing and formatting, Windows AltGr normalization, workspace-scoped
+conflict rules, reserved-key guards, binding mutations, sparse JSON persistence,
+`Recorder` click-to-record state machine, and grouped `keymap::page` UI) and
+its Preferences snapshot/footer lifecycle in `crates/app/src/preferences.rs`
+are ported from [SolidCraft](https://github.com/tangency-labs/solidcraft)
+(`crates/ui-egui/src/keymap.rs` and `crates/ui-egui/src/prefs.rs`) at commit
 `7cfef2ea6af42414ab48dc1e182523439ec364c3` (Copyright (c) 2026 SolidCraft
 contributors, MIT OR Apache-2.0), using the already-pinned `solidcraft-ui-kit`
-`chord_label` formatter (`de3c68956eebed3aa0ac0ba26e91492fa6adaea8`). PCBCraft
-adapts the scopes to `Everywhere`, `Schematic`, `Board`, and `LibraryEditor`,
-supplies its own shortcut catalog and `pcbcraft.shortcuts` storage key, omits
-SolidCraft's CAD keyboard profiles, profile import/export, and interactive
-recorder UI, and copies no `LICENSE-BRAND` artwork or SVGs.
+exports (now the v0.62.0 release pin above,
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09`) through
+`crates/chrome/src/shortcuts.rs`. PCBCraft adapts the scopes to `Everywhere`,
+`Schematic`, `Board`, and `LibraryEditor`, supplies its own shortcut catalog
+and `pcbcraft.shortcuts` storage key, omits SolidCraft's CAD keyboard profiles,
+profile import/export, and CAD-only options, and copies no `LICENSE-BRAND`
+artwork or SVGs.
 
 ## Blacksmith sponsorship banner
 
@@ -360,6 +381,7 @@ flat-bar treatment; no external source, artwork or dependency was added.
 | `crates/mcp/src/backend.rs`, `crates/mcp/src/tools.rs` | same paths | Kept the `Backend` seam and tool annotations. Wrote new tools over PCBCraft's commands. |
 | `apps/pcbcraft-web/` | `apps/solidcraft-web/` | Kept the Trunk setup, page layout and web runner start. Dropped offline use, installing, files and URL launch options. |
 | `apps/pcbcraft-web/index.html` loading screen, `dismiss_loading` in `apps/pcbcraft-web/src/main.rs` | `assets/styles/web/loading.css`, `dismiss_loading` in `apps/solidcraft-web/src/main.rs` at `de3c68956eebed3aa0ac0ba26e91492fa6adaea8` | Kept the fade-out class, the minimum time before dismissal and the timed removal. Inlined PCBCraft's own animated logo; SolidCraft's artwork is not used. |
+| `crates/engine/src/board/dxf/writer.rs` | `crates/io/src/dxf_out.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09` | Kept the AutoCAD 2000 file skeleton: classes, symbol tables, blocks and objects. Entities, layers, units and number formatting are PCBCraft's own. |
 | `.github/workflows/`, `deny.toml`, `rustfmt.toml`, `clippy.toml` | same paths | Cut down to what PCBCraft needs. `deny.toml` adds the license allow list. |
 | `crates/storage/src/recovery.rs` | `crates/engine/src/recovery.rs` at `73bdb6cdd39efc3899fb54e7217289a630a89efe` | Kept the per-user recovery folder rules, the override variable and the `<id>` entry with its held lock. Added the edit journal; dropped the legacy folder copy and reopen marker. |
 
@@ -568,7 +590,7 @@ mark adapted its original `assets/original/pcbcraft.svg`. The current logo in
 `assets/branding/pcbcraft.svg` is original PCBcraft vector artwork selected by
 @travle1 on December 7, 2026, under MIT OR Apache-2.0. It depicts three rounded
 green/gold boards without traces. The title bar embeds that master; the desktop
-SVG, 256 px PNG and macOS ICNS are generated from it. No external artwork or
+SVG, 256 px PNG, macOS ICNS and Windows ICO are generated from it. No external artwork or
 SolidCraft brand mark is included. See [the asset guide](assets/branding/README.md).
 The right-side utilities follow SolidCraft's `toolbar.rs::app_bar`. The File
 popup follows PCBcraft Next's `src/desktop/controls.rs` and `src/desktop/mod.rs`.
@@ -768,6 +790,14 @@ The Parts collapse control uses the chevron and accessible naming of the
 collapsing card header in Next's `src/desktop/panels.rs` at the same revision.
 Applying that control to the Parts card, preserving its search/view/position,
 and expanding it on **A** are upstream additions.
+
+## Windows executable icon
+
+`apps/pcbcraft/build.rs` follows SolidCraft's `apps/solidcraft/build.rs` at revision
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09` (MIT OR Apache-2.0, SolidCraft contributors):
+it writes a one-line `.rc` naming the icon and compiles it into the desktop executable
+with the `embed-resource` build dependency (MIT), only for Windows targets. The icon is
+PCBcraft's own logo; no SolidCraft artwork, stack size or version resource is included.
 
 ## Box selection and group editing
 
@@ -1290,6 +1320,14 @@ the notice's SHA-256 is
 `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2`.
 This preserves the emoji coverage supplied by egui before 0.37 moved it to
 platform providers. Fonts are data, and no egui 0.36 code dependency is retained.
+
+The shortcut symbol fallback uses John Slegers’ Emoji Icon Font from
+`epaint_default_fonts` 0.37.0 in the pinned SolidCraft revision
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09`. The unmodified
+`emoji-icon-font.ttf` (SHA-256
+`f426bec371f484646d002717e2c555a95cd5145e635d83a48bbef83f3abf18ca`)
+is provided by the crate. Its [MIT notice](crates/chrome/assets/fonts/emoji-icon-font-mit-license.txt)
+is also available in the About dialog.
 
 Shared Preferences dropdowns draw their chevron from `solidcraft-look`'s
 embedded icon set at the same pinned revision, under the licence recorded above.

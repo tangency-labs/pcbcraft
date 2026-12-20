@@ -5,7 +5,7 @@ use pcbcraft_engine::{persistence::encode_documents, schematic::Point};
 
 /// Create a resolved starter placement through the same engine commands as MCP. Panels are
 /// closed so point clicks exercise the canvas instead of an overlaid card.
-pub(super) fn board_harness<'a>() -> Harness<'a, PcbApp> {
+pub(crate) fn board_harness<'a>() -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400.0, 900.0));
     resistor_with_board_at_origin(&mut h);
@@ -2282,6 +2282,48 @@ fn pcb_box_selection_cancels_and_respects_filters() {
     );
     board_box_release(&mut h, to, Primary, Modifiers::NONE);
     assert!(h.state().views.active.board.selection.is_empty());
+}
+
+/// The legacy reference has no local text turn or Gerber ink. Its Layout baseline should
+/// match the assembly page when enabled, and return to the horizontal UI label when disabled.
+#[test]
+fn editor_reference_follows_assembly_reading_direction() {
+    use pcbcraft_engine::board::silkscreen::{Settings, TextReadability};
+    let mut h = board_harness();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let footprint = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+    assert!(!footprint.physical_reference);
+    let (id, text) = (footprint.id.clone(), footprint.reference.to_string());
+    for (side, mirrored) in [("front", false), ("back", true)] {
+        h.state_mut().views.active.camera.set_mirrored(mirrored);
+        for rotation in [90, 180] {
+            let revision = h.state().session.revision();
+            h.state_mut().run(
+                pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+                &json!({"footprint":id,"x_nm":0,"y_nm":0,"rotation":rotation,"side":side,"expected_revision":revision}),
+            );
+            for (text_readability, vertical) in [(TextReadability::BottomOrRight, -1), (TextReadability::BottomOrLeft, 1), (TextReadability::Off, 0)]
+            {
+                let revision = h.state().session.revision();
+                let settings = Settings { text_readability, ..Default::default() };
+                h.state_mut().run(pcbcraft_engine::SET_SILKSCREEN, &json!({"settings":settings,"expected_revision":revision}));
+                h.run();
+                let canvas = h.get_by_label("PCB canvas").rect();
+                let angle = h
+                    .output()
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if shape.clip_rect == canvas && t.galley.text() == text => Some(t.angle),
+                        _ => None,
+                    })
+                    .expect("editor reference on the PCB canvas");
+                let expected = if rotation == 90 && vertical != 0 { (0, vertical) } else { (1, 0) };
+                assert_eq!((angle.cos().round() as i32, angle.sin().round() as i32), expected, "{side} {rotation} {text_readability:?}");
+            }
+        }
+    }
 }
 
 /// The editor-only reference grows with zoom, and the visibility cull uses that grown size: a

@@ -62,6 +62,15 @@ impl Connectivity {
         self.pad_nets.get(&key).copied().or_else(|| self.island_identity(*self.copper.pads.get(&key)?))
     }
 
+    /// Accepted net membership of a pad at its physical board address, even for unnamed nets.
+    pub(super) fn pad_membership(&self, footprint: &str, number: &str) -> Option<usize> {
+        let key = (footprint.to_owned(), number.to_owned());
+        self.pad_nets
+            .get(&key)
+            .map(|&(_, membership)| membership)
+            .or_else(|| self.net_memberships.get(*self.copper.pads.get(&key)?).copied().flatten())
+    }
+
     /// The persistent net and accepted membership of a routed track, via or arc.
     pub(super) fn copper_identity(&self, id: &Uuid) -> Option<(Uuid, usize)> {
         self.island_identity(self.copper.island_for(id)?)
@@ -80,6 +89,17 @@ impl Connectivity {
     /// The persistent net of an airwire; see [`Self::airwire_identity`].
     pub(super) fn airwire_net(&self, line: &pcbcraft_engine::board::ratsnest::Airwire) -> Option<Uuid> {
         self.airwire_identity(line).map(|(net, _)| net)
+    }
+
+    /// Persistent net UUID for an accepted net membership index, matching [`Self::airwire_net`]
+    /// so visibility checks can skip building live MST airwires for hidden nets.
+    pub(super) fn membership_net(&self, membership: usize) -> Option<Uuid> {
+        self.pad_nets.values().find_map(|&(net, pad_membership)| (pad_membership == membership).then_some(net)).or_else(|| {
+            self.net_memberships
+                .iter()
+                .zip(&self.net_ids)
+                .find_map(|(island_membership, id)| (*island_membership == Some(membership)).then_some(*id).flatten())
+        })
     }
 
     /// Every persistent net with pads on this board, with its accepted membership and pad count.
@@ -126,7 +146,7 @@ impl NetColors<'_> {
 /// The contact a route started from. A trace or via without a logical net can still have an island.
 #[derive(Clone, Debug)]
 pub(super) enum RouteContact {
-    Pad(Option<String>),
+    Pad { net: Option<String>, membership: Option<usize>, footprint: String, number: String },
     Copper(Uuid),
 }
 
@@ -148,7 +168,7 @@ impl<'a> CopperFocus<'a> {
     /// Prefer the current route's net or island, then fall back to the explicit net highlight.
     pub(super) fn new(connectivity: &'a Connectivity, route: Option<&'a RouteContact>, net: Option<usize>) -> Option<Self> {
         let route = match route {
-            Some(RouteContact::Pad(net)) => net.as_deref().map(FocusTarget::Net),
+            Some(RouteContact::Pad { net, .. }) => net.as_deref().map(FocusTarget::Net),
             Some(RouteContact::Copper(id)) => {
                 connectivity.nets.get(id).map(|net| FocusTarget::Net(net)).or_else(|| connectivity.copper.island_for(id).map(FocusTarget::Island))
             }
@@ -544,11 +564,18 @@ pub(super) fn hex(color: egui::Color32) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
-/// A disposable color draft captures its view authority. Apply records a local history entry.
+#[derive(Debug)]
+enum DialogTarget {
+    Appearance(ColorAddress),
+    RatsnestClass { board: BoardTarget, class: Uuid },
+}
+
+/// A disposable color draft captures its view authority. Apply records a local history entry
+/// for appearance overrides, or updates the view's per-class ratsnest color in place.
 #[derive(Debug)]
 pub(super) struct Edit {
     source: ViewInput,
-    address: ColorAddress,
+    target: DialogTarget,
     return_rules: Option<Box<crate::net_class_editor::Edit>>,
     label: String,
     rgb: [u8; 3],
@@ -557,14 +584,17 @@ pub(super) struct Edit {
 }
 
 impl Edit {
-    /// The live target prefix `board_color:<view>:<board>:layer:<layer>|net:<net>` of this
-    /// dialog's controls.
+    /// The live target prefix `board_color:<view>:<board>:layer:<layer>|net:<net>|ratsnest_class:<class>`
+    /// of this dialog's controls.
     fn scope(&self) -> String {
-        let key = match &self.address.target {
-            ColorTarget::Layer(layer) => format!("layer:{layer}"),
-            ColorTarget::Net(net) => format!("net:{net}"),
+        let (board, key) = match &self.target {
+            DialogTarget::Appearance(address) => match &address.target {
+                ColorTarget::Layer(layer) => (address.board.board, format!("layer:{layer}")),
+                ColorTarget::Net(net) => (address.board.board, format!("net:{net}")),
+            },
+            DialogTarget::RatsnestClass { board, class } => (board.board, format!("ratsnest_class:{class}")),
         };
-        format!("board_color:{}:{}:{key}", self.source.view().0, self.address.board.board)
+        format!("board_color:{}:{board}:{key}", self.source.view().0)
     }
 
     /// The dialog's Cancel target, which `editor.inspect` reports as its dismiss. Cancelling a
@@ -650,6 +680,52 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Set or clear a per-view ratsnest airwire colour for a net class without editing project
+    /// data, revision or undo history. Setting a colour requires a defined net class; resetting
+    /// with `None` is also accepted for a deleted class still stored in this view's colour map.
+    pub(super) fn set_ratsnest_class_color(&mut self, view: ViewId, class: Uuid, rgb: Option<[u8; 3]>) -> Result<(), String> {
+        let target = self
+            .views
+            .view(view)
+            .filter(|editor| editor.workspace == Workspace::Board)
+            .and_then(|editor| editor.board.target)
+            .ok_or("The addressed view must show a board")?;
+        let board = self.session.project().and_then(|project| project.board_view(target)).ok_or("The view's board is unavailable")?;
+        let defined = board.net_classes().get(class).is_some();
+        let editor = self.views.view_mut(view).ok_or("Unknown view")?;
+        let stored = rgb.is_none() && editor.board.ratsnest_classes.has_color(class);
+        if !defined && !stored {
+            return Err("Unknown net class in this project.".into());
+        }
+        if rgb.is_some() {
+            editor.board.ratsnest_classes.prune_undefined_colors(board.net_classes());
+        }
+        editor.board.ratsnest_classes.set_color(class, rgb)
+    }
+
+    /// Open the shared color picker for a net class's ratsnest airwire colour in this view.
+    pub(super) fn begin_ratsnest_class_color(&mut self, view: ViewId, class: Uuid) {
+        if !matches!(self.dialog, crate::Dialog::None) || self.files.busy() || self.project_action_pending() {
+            return;
+        }
+        let Some(editor) = self.views.view(view) else { return };
+        let Some(source) = editor.input(&self.session) else { return };
+        let Some(DocumentTarget::Board(target)) = editor.target() else { return };
+        let Some(board) = self.session.project().and_then(|project| project.board_view(target)) else { return };
+        let Some(def) = board.net_classes().get(class) else { return };
+        let color = editor.board.ratsnest_classes.class_color(class).unwrap_or_else(|| pcbcraft_chrome::canvas_scheme::active().ratsnest);
+        let [r, g, b, _] = color.to_array();
+        self.dialog = crate::Dialog::BoardColor(Edit {
+            source,
+            target: DialogTarget::RatsnestClass { board: target, class },
+            return_rules: None,
+            label: def.name.clone(),
+            rgb: [r, g, b],
+            hex: hex(color),
+            error: None,
+        });
+    }
+
     /// Open the same themed picker from the ribbon or a swatch without changing the active layer.
     pub(super) fn begin_layer_color(&mut self, view: ViewId, layer: String) {
         if !matches!(self.dialog, crate::Dialog::None) || self.files.busy() || self.project_action_pending() {
@@ -664,7 +740,7 @@ impl PcbApp {
         let [r, g, b, _] = color.to_array();
         self.dialog = crate::Dialog::BoardColor(Edit {
             source,
-            address: ColorAddress { board: board.target, target: ColorTarget::Layer(layer) },
+            target: DialogTarget::Appearance(ColorAddress { board: board.target, target: ColorTarget::Layer(layer) }),
             return_rules: None,
             label: record.name,
             rgb: [r, g, b],
@@ -736,7 +812,7 @@ impl PcbApp {
         let [r, g, b, _] = color.to_array();
         Some(Edit {
             source,
-            address: ColorAddress { board: target, target: ColorTarget::Net(net) },
+            target: DialogTarget::Appearance(ColorAddress { board: target, target: ColorTarget::Net(net) }),
             return_rules: None,
             label,
             rgb: [r, g, b],
@@ -747,9 +823,12 @@ impl PcbApp {
 
     /// Reject a stale draft before applying local sRGB settings or a reset.
     pub(super) fn board_color_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
-        let current = self.views.view(edit.source.view()).is_some_and(|view| match edit.address.target {
-            ColorTarget::Layer(_) => view.layer_color_input(&self.session) == Some((edit.source, edit.address.board)),
-            ColorTarget::Net(_) => view.accepts(edit.source, &self.session),
+        let current = self.views.view(edit.source.view()).is_some_and(|view| match &edit.target {
+            DialogTarget::Appearance(address) => match address.target {
+                ColorTarget::Layer(_) => view.layer_color_input(&self.session) == Some((edit.source, address.board)),
+                ColorTarget::Net(_) => view.accepts(edit.source, &self.session),
+            },
+            DialogTarget::RatsnestClass { .. } => view.accepts(edit.source, &self.session),
         });
         if !current {
             if let Some(rules) = edit.return_rules {
@@ -757,9 +836,12 @@ impl PcbApp {
             }
             return;
         }
-        let (title, reset) = match &edit.address.target {
-            ColorTarget::Layer(_) => ("Layer Color", "Reset to default"),
-            ColorTarget::Net(_) => ("Net Color", "Use layer color"),
+        let (title, reset) = match &edit.target {
+            DialogTarget::Appearance(address) => match &address.target {
+                ColorTarget::Layer(_) => ("Layer Color", "Reset to default"),
+                ColorTarget::Net(_) => ("Net Color", "Use layer color"),
+            },
+            DialogTarget::RatsnestClass { .. } => ("Ratsnest Class Color", "Use default color"),
         };
         let scope = edit.scope();
         let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref(), &scope);
@@ -783,21 +865,23 @@ impl PcbApp {
             board::LayerColorAction::Apply => parse_color(&edit.hex).map(Some),
             board::LayerColorAction::Reset => Ok(None),
         };
-        let result = value.and_then(|rgb| match &edit.address.target {
-            ColorTarget::Layer(layer) => {
-                let purpose = self.set_board_layer_color(edit.address.board, layer, rgb)?;
-                #[cfg(not(target_arch = "wasm32"))]
-                if purpose == LayerPurpose::Copper
-                    && rgb.is_some()
-                    && let Some(render) = self.views.view_mut(edit.source.view()).and_then(|view| view.render.as_mut())
-                {
-                    render.show_layout_copper_colors();
+        let result = value.and_then(|rgb| match &edit.target {
+            DialogTarget::Appearance(address) => match &address.target {
+                ColorTarget::Layer(layer) => {
+                    let purpose = self.set_board_layer_color(address.board, layer, rgb)?;
+                    if purpose == LayerPurpose::Copper
+                        && rgb.is_some()
+                        && let Some(render) = self.views.view_mut(edit.source.view()).and_then(|view| view.render.as_mut())
+                    {
+                        render.show_layout_copper_colors();
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = purpose;
+                    Ok(())
                 }
-                #[cfg(target_arch = "wasm32")]
-                let _ = purpose;
-                Ok(())
-            }
-            ColorTarget::Net(net) => self.set_board_net_color(edit.source.view(), edit.address.board, *net, rgb),
+                ColorTarget::Net(net) => self.set_board_net_color(edit.source.view(), address.board, *net, rgb),
+            },
+            DialogTarget::RatsnestClass { class, .. } => self.set_ratsnest_class_color(edit.source.view(), *class, rgb),
         });
         match result {
             Ok(()) => {

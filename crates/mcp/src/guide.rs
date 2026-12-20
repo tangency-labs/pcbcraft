@@ -35,7 +35,11 @@ const STEPS: &[(&str, &[&str], &str)] = &[
         &[board::identity::CREATE_BOARD, INITIALIZE_BOARD_SETUP, ADD_DRAWING],
         "Create the board, give it copper layers, then draw a closed outline on its Board Outline layer.",
     ),
-    ("Update the board from the schematic", &[PREVIEW_UPDATE, APPLY_UPDATE], "Preview the update, then apply it with the preview's plan token."),
+    (
+        "Update the board from the schematic",
+        &[PREVIEW_UPDATE, APPLY_UPDATE],
+        "Preview the update, then apply it with the preview's plan token. A preview with blockers is applied only in part, and only when Preview or Apply names `exclude_changes` (an empty list is enough); Apply's `board_update_result` says how many changes remain.",
+    ),
     (
         "Place footprints",
         &[PLACE_ASSIGNED_FOOTPRINTS, SET_FOOTPRINT_TRANSFORM],

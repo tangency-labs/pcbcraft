@@ -13,6 +13,12 @@ pub(crate) fn courtyard_bounds(footprint: &FootprintView<'_>) -> Option<[i64; 4]
     Courtyard::capture(footprint).map(|courtyard| courtyard.bounds())
 }
 
+/// The placement's courtyard as contours in board nanometers: exact polygons, plus one rectangle
+/// for graphics that can only be bounded. Empty when the footprint has no courtyard.
+pub(crate) fn courtyard_contours(footprint: &FootprintView<'_>) -> Vec<Contour> {
+    Courtyard::capture(footprint).map(|courtyard| courtyard.contours()).unwrap_or_default()
+}
+
 /// How a footprint names itself in a refusal: its reference and stable ID, or the ID alone.
 fn label(footprint: &FootprintView<'_>) -> String {
     if footprint.reference.is_empty() { footprint.id.clone() } else { format!("{} ({})", footprint.reference, footprint.id) }

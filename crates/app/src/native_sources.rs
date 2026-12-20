@@ -560,11 +560,8 @@ impl Sources {
                             !preserve && (job.startup || job.git_locator.is_some()) && session.libraries().has_available_source(&job.source);
                         #[cfg(not(target_arch = "wasm32"))]
                         if occupied_startup {
-                            let verified_git = if startup_git_cache {
-                                if let Ok(Some((source, _, _))) = result { Some(source) } else { None }
-                            } else {
-                                None
-                            };
+                            let verified_git =
+                                if startup_git_cache { if let Ok(Some((source, _, _))) = result { Some(source) } else { None } } else { None };
                             self.park_occupied_startup(&job.source, verified_git, job.previous_status);
                             ctx.request_repaint();
                             return;

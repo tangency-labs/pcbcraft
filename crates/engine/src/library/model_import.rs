@@ -197,10 +197,11 @@ pub fn check_size(len: usize) -> Result<(), String> {
 }
 
 /// Read the STEP bytes and refuse a file the reader rejects, one with no solid, or one with any
-/// refused solid (the contract's `unreadable`: a partial read is never used). Slow on large
+/// refused solid (the contract's `unreadable`: a partial read is never used). It is the reader the
+/// 3D views use, so an edge trim may be fitted within the file's tolerance. Slow on large
 /// files; never call it on the editor loop.
 fn check_step(bytes: &[u8]) -> Result<(), String> {
-    let read = pcbcraft_geometry::read_step(bytes).map_err(|error| format!("The STEP file cannot be imported ({error})."))?;
+    let read = pcbcraft_geometry::read_step_preview(bytes).map_err(|error| format!("The STEP file cannot be imported ({error})."))?;
     if let Some(first) = read.refused.first() {
         return Err(format!(
             "The STEP file cannot be imported (unreadable): {} solid item(s) were refused, the first #{} ({}: {}).",
