@@ -124,9 +124,9 @@ By default, the import keeps a limit that the file would make less strict:
   of the file's version is taken, except when the kind differs: then the whole rule stays.
 
 This covers the board's saved rules, the limits of a class the project already has, with its
-spacing to other classes, and the design rules the project already has. A board that still uses the built-in defaults has no limits of its own to
-keep, so it takes the file's. The preview then lists each limit that gets looser than its default as
-`changed`, next to the `added` board rules.
+spacing to other classes, and the design rules the project already has. A board that still uses the
+built-in defaults has no limits of its own to keep, so it takes the file's. The preview then lists
+each limit that gets looser than its default as `changed`, next to the `added` board rules.
 Preferred sizes, thermal settings and design rules with both checks off are not limits and take the
 file's value.
 
@@ -142,9 +142,9 @@ the import is refused with the reason.
 
 Classes and design rules that only the project has stay. Set `remove_missing` to remove them, in the
 sections the file has. A design rule that limits something is listed as `kept` and stays, unless
-`apply_looser_limits` is set too. A class that still has nets, or that a remaining rule, class or parallel run
-limit names, is never removed: the import is refused, and the message names the class and what uses
-it. Parallel run limits do not depend on this option.
+`apply_looser_limits` is set too. A class that still has nets, or that a remaining rule, class or
+parallel run limit names, is never removed: the import is refused, and the message names the class
+and what uses it. Parallel run limits do not depend on this option.
 
 ## Commands
 
