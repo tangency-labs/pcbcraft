@@ -136,23 +136,29 @@ hands over only the finished project.
   quarter-turn, not mirrored-and-turned, with a name the native value accepts). Any run of the
   wire that no such port reaches (other than for automatic names starting with `$`) gets a local
   net label with that name, one per run. A port of that name on a different net does not count.
-  A name EasyEDA wrote as a zero-length wire on a pin is labeled at that point.
+  A name EasyEDA wrote as a zero-length wire on a pin is labeled at that point. A label is
+  skipped, and the name listed as `left out:`, when the sheet already has 256 net labels, the
+  native label command refuses the name, or the run has no usable point; the net then stays
+  connected but unnamed.
 - **Wires**: horizontal and vertical wires, split where another wire ends on them and
   joined at pins that meet a wire end. A source wire end that touches a pin is refused when
   the rounded wire endpoint and the native placed terminal differ, because the contact
   cannot be preserved exactly. A pin under the middle of a wire does not connect in EasyEDA
-  and the native wire would connect it, so that case is refused. Pins of two parts at one
-  point connect without a wire only when rounding neither creates nor removes that contact.
+  and the native wire would connect it, so the wire through that pin is left out. Pins of two
+  parts at one point connect without a wire only when rounding neither creates nor removes that
+  contact. A contact that rounding moves is reported, but the placed symbols and drawn wires stay,
+  so check those nets in the imported sheet.
 
 Left out and reported: sheet frames and title blocks (symbols with no pins), page text,
 graphics, images and other page records, symbol primitives with no counterpart, and text
 that is multi-line or longer than 128 characters. Each of these is also left out, listed as
-`left out: ...`, while the rest imports: diagonal wires, other than quarter-turn rotations, a
-mirror with a quarter turn, a component with no or an unknown symbol, two `SYMBOL`
+`left out: ...`, while the rest imports: each diagonal wire piece (the page's other wires are
+kept, so a net the diagonal joined may be split), a component turned by anything but a quarter
+turn, a mirror with a quarter turn, a component with no or an unknown symbol, two `SYMBOL`
 documents with one UUID (neither is kept, so their components are left out), a symbol with
 more pins than the native limit (1024), pin numbers the native format cannot hold, a power or
-net port on the middle of a wire, a wire endpoint contact whose placed pin terminal rounds
-apart from it, and a symbol the symbol loader refuses (left out with its components).
+net port on the middle of a wire (the wire through it is left out), a wire endpoint contact
+whose placed pin terminal rounds apart from it (reported, not repaired), and a symbol the symbol loader refuses (left out with its components).
 
 The connectivity was compared with the file's own geometry on two private multi-page
 projects (72 and 66 nets): every net matched. Those projects are not committed; the tests
@@ -219,8 +225,8 @@ Also converted instead of refused:
 - **Multi-layer (layer 12) fills** are holes through the board: each closed contour is drawn on
   the outline layer, where the native outline reads a contour inside the board as a cutout.
   A rotated rectangle contour is left out.
-- **Wire names** that no power or net port carries become local net labels at a wire end. A
-  name EasyEDA wrote as a zero-length wire on a pin is labeled at that point.
+- **Wire names** that no power or net port carries become local net labels, one per run of the
+  wire, when they can be placed (see Named wires above for what skips one).
 
 The desktop import shows a progress bar once conversion starts, counting components placed
 and wire routes drawn. Only failures that cannot be

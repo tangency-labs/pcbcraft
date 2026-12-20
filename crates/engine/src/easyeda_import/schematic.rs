@@ -499,6 +499,9 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     // A UUID in two SYMBOL documents can't say which one a component uses: neither is kept, so
     // its components are left out and the unique-part lookup can't pick it.
     let mut ambiguous_symbols = BTreeSet::<String>::new();
+    // Every symbol document's part ids, duplicates included: the part-id fallback must stay
+    // ambiguous when another document shared the part, even after an ambiguous UUID is dropped.
+    let mut source_parts = Vec::<(String, Vec<String>)>::new();
     let mut devices = BTreeMap::<String, DeviceDocument>::new();
     let mut pages = Vec::<PageDocument>::new();
     for document in &source.documents {
@@ -506,6 +509,7 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
             "SYMBOL" => match sch::symbol_document(document) {
                 Ok(symbol) => {
                     let uuid = symbol.uuid.clone();
+                    source_parts.push((uuid.clone(), symbol.parts.iter().map(|part| part.id.clone()).collect()));
                     if ambiguous_symbols.contains(&uuid) || symbols.insert(uuid.clone(), symbol).is_some() {
                         refusals.skip(format!("symbol {uuid} appears in two SYMBOL documents; which one a component uses is unknown"));
                         ambiguous_symbols.insert(uuid);
@@ -540,9 +544,9 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     }
 
     let mut by_part = BTreeMap::<String, Vec<String>>::new();
-    for symbol in symbols.values() {
-        for part in &symbol.parts {
-            by_part.entry(part.id.clone()).or_default().push(symbol.uuid.clone());
+    for (uuid, parts) in &source_parts {
+        for part in parts {
+            by_part.entry(part.clone()).or_default().push(uuid.clone());
         }
     }
     // Convert each distinct symbol part that a placed component uses.
@@ -1224,24 +1228,35 @@ fn wire_page(
 ) -> Result<(), CommandError> {
     check_wire_pieces(page)?;
     let mut polylines: Vec<Vec<Point>> = Vec::new();
+    // A diagonal piece can't be drawn; it is left out alone and the page's other wires stay.
+    let mut diagonals: Vec<(Point, Point)> = Vec::new();
     for wire in &page.wires {
         for (a, b) in &wire.pieces {
-            polylines.push(vec![point_of(a.0, a.1, shift)?, point_of(b.0, b.1, shift)?]);
+            let (a, b) = (point_of(a.0, a.1, shift)?, point_of(b.0, b.1, shift)?);
+            if a.x_nm != b.x_nm && a.y_nm != b.y_nm {
+                diagonals.push((a, b));
+            } else {
+                polylines.push(vec![a, b]);
+            }
         }
     }
-    let segments = match wiring::segments(&polylines) {
+    for (a, b) in diagonals.iter().take(8) {
+        refusals.skip(format!(
+            "page {:?}: a diagonal wire from ({:.2}, {:.2}) to ({:.2}, {:.2}) mm can't be drawn and is left out; the page's other wires are kept, so nets it joined may be split",
+            page.title,
+            a.x_nm as f64 / 1e6,
+            a.y_nm as f64 / 1e6,
+            b.x_nm as f64 / 1e6,
+            b.y_nm as f64 / 1e6
+        ));
+    }
+    if diagonals.len() > 8 {
+        report.add(&format!("page {:?}: further diagonal wires left out", page.title), diagonals.len() - 8);
+    }
+    let mut segments = match wiring::segments(&polylines) {
         Ok(segments) => segments,
-        Err(diagonal) => {
-            for (a, b) in diagonal.iter().take(8) {
-                refusals.skip(format!(
-                    "page {:?}: a diagonal wire from ({:.2}, {:.2}) to ({:.2}, {:.2}) mm can't be drawn",
-                    page.title,
-                    a.x_nm as f64 / 1e6,
-                    a.y_nm as f64 / 1e6,
-                    b.x_nm as f64 / 1e6,
-                    b.y_nm as f64 / 1e6
-                ));
-            }
+        Err(_) => {
+            refusals.skip(format!("page {:?}: its wires can't be drawn and are left out", page.title));
             return Ok(());
         }
     };
@@ -1252,7 +1267,7 @@ fn wire_page(
         }
     }
     // A pin joins a wire only at a wire end; a pin under a wire's interior stays apart.
-    let ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    let mut ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
     // A source wire end that touches a pin must still touch its placed terminal at the same
     // point, and rounding must not move a terminal onto a wire end it did not touch in source.
     // An unchanged contact or no contact on either side is accepted.
@@ -1272,8 +1287,10 @@ fn wire_page(
         }
     }
     // A native wire attaches every pin on its route, and a native power terminal joins every
-    // route through its point; a pin under a wire's interior stays apart in the source, so it
-    // is refused rather than joined to that wire. The check uses the native terminal positions.
+    // route through its point; a pin under a wire's interior stays apart in the source, so the
+    // wire through it is left out rather than joined to it. The check uses the native terminal
+    // positions.
+    let mut joined: BTreeSet<usize> = BTreeSet::new();
     for (at, here) in &pins_at {
         let inside = |(a, b): &(Point, Point)| {
             let between = |v: i64, p: i64, q: i64| v > p.min(q) && v < p.max(q);
@@ -1283,12 +1300,21 @@ fn wire_page(
         if !ends.contains(at) && segments.iter().any(inside) {
             let what = if here.iter().any(|(_, _, power)| *power) { "a power or net port" } else { "a pin" };
             refusals.skip(format!(
-                "page {:?}: {what} at ({:.2}, {:.2}) mm sits on the middle of a wire, which would join it to that wire",
+                "page {:?}: {what} at ({:.2}, {:.2}) mm sits on the middle of a wire, which would join it to that wire; the wire through it is left out",
                 page.title,
                 at.x_nm as f64 / 1e6,
                 at.y_nm as f64 / 1e6
             ));
+            joined.extend(segments.iter().enumerate().filter(|(_, segment)| inside(segment)).map(|(index, _)| index));
         }
+    }
+    if !joined.is_empty() {
+        let mut index = 0;
+        segments.retain(|_| {
+            index += 1;
+            !joined.contains(&(index - 1))
+        });
+        ends = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
     }
     let cuts: BTreeSet<Point> = pins_at.keys().filter(|point| ends.contains(point)).copied().collect();
     let pieces = wiring::split(&segments, &cuts);
@@ -1368,11 +1394,14 @@ fn wire_page(
     Ok(())
 }
 
-/// Place a local net label for each wire name no port carries, at an end of that wire.
+/// Place a local net label for each wire run whose name no port carries.
 ///
-/// `names` holds `(wire id, net name)`; `ends` the drawn wire ends on the sheet. A name that
-/// can't be placed (no usable end, the per-sheet label limit, or a name the label command
-/// refuses) is left out and reported with its wire, so the net is unnamed but still connected.
+/// Each of `names` is `(wire id, net name, anchors)`: `anchors` holds one source-space point per
+/// run of the wire that no port reaches, which `shift` moves onto the sheet. A wire with no run
+/// is a name EasyEDA wrote as a zero-length stub on a pin, and its stub point is labeled
+/// instead. A name that can't be placed (no usable point, the 256-label sheet limit, or a name
+/// the label command refuses) is left out and reported with its wire, so the net is unnamed
+/// but still connected.
 fn place_wire_name_labels(
     builder: &mut Builder,
     page: &PageDocument,
