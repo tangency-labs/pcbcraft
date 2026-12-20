@@ -2582,6 +2582,24 @@ fn opening_cuts_a_neck_between_sharp_corners_but_not_a_bulge() {
     assert_eq!(islands[0].contains([2_025_000, 1_980_000]).unwrap(), Some(true));
 }
 
+/// The gap between a round clearance and the outline is exactly twice the opening radius, so the
+/// shrunken hole just touches the shrunken outline. The hole must come back at its own size.
+#[test]
+fn opening_keeps_the_size_of_a_clearance_that_just_fits_beside_an_edge() {
+    for gap in [99_997, 99_998, 99_999, 100_000] {
+        let plane = rectangle(0, 0, 4_000_000, 2_000_000);
+        let hole = Regions::circle([2_000_000, 2_000_000 - gap - 400_002], 400_002).unwrap();
+        let material = plane.subtract_independent_enclosed(&[hole]).unwrap().unwrap();
+        let (islands, _) = open_to_width(&material, 100_000, None).unwrap();
+        assert_eq!(islands.len(), 1, "gap {gap}");
+        // Beside and below the hole, where the copper is wide.
+        for point in [[2_430_000, 1_500_000], [1_570_000, 1_500_000], [2_000_000, 1_070_000]] {
+            assert_eq!(islands[0].contains(point).unwrap(), Some(true), "gap {gap} at {point:?}");
+        }
+        assert_eq!(islands[0].contains([2_000_000, 1_500_000]).unwrap(), Some(false));
+    }
+}
+
 /// Track segments that block the north and south spokes of the first same-net pad.
 fn thermal_spoke_blocks(s: &Session) -> (String, Point, [[Point; 2]; 2]) {
     let (pad, [x0, y0, x1, y1]) = {

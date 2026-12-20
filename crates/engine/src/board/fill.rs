@@ -9,7 +9,10 @@ use super::{
     zones::{Connection, PourKeepout, Zone},
 };
 use crate::schematic::Point;
-use pcbcraft_geometry::planar::{DisplayMesh, Operation, Regions};
+use pcbcraft_geometry::{
+    GeometryError,
+    planar::{DisplayMesh, Edge, Operation, Regions},
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -758,7 +761,27 @@ fn open_island(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> 
     }
     check_cancel(canceled).map_err(cancel)?;
     let grown = core.offset_line_arc(radius).map_err(|e| kernel(e.to_string()))?;
+    if !holds_every_boundary(&grown, &core).map_err(|e| kernel(e.to_string()))? {
+        return Err(kernel("The grown copper lost part of its core.".into()));
+    }
     clip(&grown, island, Operation::Intersection).map_err(kernel)
+}
+
+/// Whether `grown` holds a point of every boundary of the core it was grown from. Where a hole of
+/// the core just touches another boundary, the kernel can widen that hole instead of shrinking it.
+///
+/// # Errors
+/// Returns a kernel refusal to read the boundaries or to place a point.
+fn holds_every_boundary(grown: &Regions, core: &Regions) -> Result<bool, GeometryError> {
+    for boundary in core.boundaries()? {
+        for edge in std::iter::once(&boundary.outer).chain(&boundary.holes).filter_map(|edges| edges.first()) {
+            let (Edge::Line { start_nm } | Edge::Arc { start_nm, .. }) = edge;
+            if grown.contains(start_nm.map(|value| value.round() as i64))? == Some(false) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Fill the copper between these holes that is narrower than twice the radius: grow them, shrink
