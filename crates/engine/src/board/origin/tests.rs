@@ -657,6 +657,14 @@ fn saved_recipe_origin_check_and_refusals() {
     let again = reopened.execute(CHECK_OUTPUT_ORIGINS, &json!({"package": asm_b64,"package_name":"assembly.zip","recipe":RECIPE})).unwrap();
     assert_eq!(reply["origin_check"], again["origin_check"]);
 
+    // A saved selection that fabrication cannot generate must not be assumed to use mm.
+    let mut unsupported = content;
+    unsupported["units"] = json!("in");
+    s.apply(crate::SET_OUTPUT_RECIPE, &json!({"recipe":RECIPE,"expected_revision":s.revision(),"content":unsupported})).unwrap();
+    let unknown = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"recipe":RECIPE})).unwrap();
+    assert_eq!(unknown["origin_check"]["status"], "unverified");
+    assert_eq!(unknown["origin_check"]["unverified"], json!(["Fab Recipe"]));
+
     // Malformed requests are refused cleanly.
     assert!(matches!(s.execute(CHECK_OUTPUT_ORIGINS, &json!({})), Err(CommandError::InvalidParams(_))));
     assert!(matches!(s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package_name": "orphan.zip", "recipe": RECIPE})), Err(CommandError::InvalidParams(_))));

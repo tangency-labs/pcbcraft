@@ -223,8 +223,10 @@ impl Session {
             if saved.content.board != target.board {
                 return Err(CommandError::InvalidParams("The output recipe belongs to a different board.".into()));
             }
-            let resolved = view.recipe_origin(saved).map_err(CommandError::Unavailable)?;
-            entries.push(OutputOrigin { name: saved.content.name.clone(), origin: Some(resolved.record()) });
+            // A stale layer, missing outline or unsupported selection cannot establish
+            // the frame of a run. Keep the recipe visible without inventing defaults.
+            let origin = view.recipe_origin(saved).ok().map(|resolved| resolved.record());
+            entries.push(OutputOrigin { name: saved.content.name.clone(), origin });
         }
 
         if let Some(outputs) = outputs {

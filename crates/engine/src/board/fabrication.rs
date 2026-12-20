@@ -1143,7 +1143,9 @@ impl BoardView<'_> {
             snapshot_header: "",
             zone_fill: None,
         }));
-        self.selected_profile(selection, &self.layers()).map(|(origin, _)| origin)
+        let layers = self.layers();
+        Self::validate_selection(selection, &layers)?;
+        self.selected_profile(selection, &layers).map(|(origin, _)| origin)
     }
 
     fn validate_selection(selection: Selection<'_>, layers: &[Layer]) -> Result<(), String> {
