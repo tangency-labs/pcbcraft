@@ -39,18 +39,32 @@ pub(crate) const WOULD_LOSE: &str = "Package completion would lose board relatio
 pub(crate) const REMAP_REQUIRED: &str = "Package completion changes references that board relations pin. \
     Delete the relations listed in the details, complete the packages, then add them again.";
 
-/// Runtime authority for a deferred package completion, independent of display names or boards.
+/// Runtime authority shared by deferred project edits, independent of display names or boards.
 #[derive(Clone, Debug)]
-pub struct PackageCompletionSource {
-    snapshot: Arc<Project>,
+pub struct ProjectEditSource {
+    pub(crate) snapshot: Arc<Project>,
     session: Arc<()>,
     opening: u64,
     revision: u64,
-    defer_net_reconciliation: bool,
-    relation_stage: crate::board::relations::RelationStage,
+    pub(crate) defer_net_reconciliation: bool,
+    pub(crate) relation_stage: crate::board::relations::RelationStage,
 }
 
-impl PackageCompletionSource {
+/// Source captured by a deferred package completion.
+pub type PackageCompletionSource = ProjectEditSource;
+
+impl ProjectEditSource {
+    pub(crate) fn capture(session: &Session, snapshot: Arc<Project>) -> Self {
+        Self {
+            snapshot,
+            session: session.clearance_identity.clone(),
+            opening: session.history_root_revision(),
+            revision: session.revision(),
+            defer_net_reconciliation: session.defer_net_reconciliation,
+            relation_stage: session.relation_stage,
+        }
+    }
+
     /// Revision captured when preparation started.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -197,14 +211,7 @@ impl Session {
             _ => (false, None),
         };
         Ok(PackageCompletionJob {
-            source: PackageCompletionSource {
-                snapshot,
-                session: self.clearance_identity.clone(),
-                opening: self.history_root_revision(),
-                revision: self.revision(),
-                defer_net_reconciliation: self.defer_net_reconciliation,
-                relation_stage: self.relation_stage,
-            },
+            source: ProjectEditSource::capture(self, snapshot),
             params: params.clone(),
             sheet,
             no_op,

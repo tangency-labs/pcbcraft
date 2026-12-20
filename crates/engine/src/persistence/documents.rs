@@ -88,10 +88,24 @@ pub(crate) const COMMENT_PROJECT_FORMAT: &str = "pcbcraft-project/79";
 /// Project/79 with every one of its records optional, plus the required `decoupling` ties. Written
 /// only while the project has ties or a default distance.
 pub const DECOUPLING_PROJECT_FORMAT: &str = "pcbcraft-project/80";
-/// Project/80 with optional decoupling and required BOM-only parts on at least one component.
-pub const BOM_PARTS_PROJECT_FORMAT: &str = "pcbcraft-project/81";
+/// Project/80 with every one of its records optional, plus the required `rating_rules` list. Written
+/// only while the project has rating rules.
+pub const RATING_PROJECT_FORMAT: &str = "pcbcraft-project/81";
+/// Project/81 with every one of its records optional, rating rules included, plus the required
+/// `erc_waivers` list. Written only while the project has ERC waivers.
+pub const WAIVER_PROJECT_FORMAT: &str = "pcbcraft-project/82";
+/// Project/82 with optional ERC waivers and at least one custom recipe placement layout.
+pub(crate) const PLACEMENT_COLUMNS_PROJECT_FORMAT: &str = "pcbcraft-project/83";
+/// Project/83 with optional custom placement columns and required BOM-only parts on at least one component.
+pub const BOM_PARTS_PROJECT_FORMAT: &str = "pcbcraft-project/84";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
-const COMMENT_FLAG_FORMATS: &[&str] = &[DECOUPLING_PROJECT_FORMAT, BOM_PARTS_PROJECT_FORMAT];
+pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
+    DECOUPLING_PROJECT_FORMAT,
+    RATING_PROJECT_FORMAT,
+    WAIVER_PROJECT_FORMAT,
+    PLACEMENT_COLUMNS_PROJECT_FORMAT,
+    BOM_PARTS_PROJECT_FORMAT,
+];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -454,13 +468,16 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | PAGE_REFERENCE_PROJECT_FORMAT
                     | COMMENT_PROJECT_FORMAT
                     | DECOUPLING_PROJECT_FORMAT
+                    | RATING_PROJECT_FORMAT
+                    | WAIVER_PROJECT_FORMAT
+                    | PLACEMENT_COLUMNS_PROJECT_FORMAT
                     | BOM_PARTS_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76`, `/78`, `/79`, `/80` and `/81`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/84`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -470,12 +487,15 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | PAGE_REFERENCE_PROJECT_FORMAT
             | COMMENT_PROJECT_FORMAT
             | DECOUPLING_PROJECT_FORMAT
+            | RATING_PROJECT_FORMAT
+            | WAIVER_PROJECT_FORMAT
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | BOM_PARTS_PROJECT_FORMAT
     )
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/80` and `/81` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/80`, `/81`, `/82`, `/83` and `/84` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -490,8 +510,8 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` and `/81` do when their `comments` field is true. In other projects that folder belongs
-/// to the user.
+/// does, and `/80` to `/84` do when their `comments` field is true. In other projects that folder
+/// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
@@ -528,6 +548,9 @@ struct EnvelopeNeeds {
     page_references: bool,
     comments: bool,
     decoupling: bool,
+    rating_rules: bool,
+    erc_waivers: bool,
+    placement_columns: bool,
     bom_parts: bool,
 }
 
@@ -535,6 +558,12 @@ struct EnvelopeNeeds {
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
     if needs.bom_parts {
         BOM_PARTS_PROJECT_FORMAT
+    } else if needs.placement_columns {
+        PLACEMENT_COLUMNS_PROJECT_FORMAT
+    } else if needs.erc_waivers {
+        WAIVER_PROJECT_FORMAT
+    } else if needs.rating_rules {
+        RATING_PROJECT_FORMAT
     } else if needs.decoupling {
         DECOUPLING_PROJECT_FORMAT
     } else if needs.comments {
@@ -562,6 +591,10 @@ fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
     }
 }
 
+fn has_placement_columns(project: &Project) -> bool {
+    project.output_recipes().iter().any(|recipe| recipe.content.placement_columns.is_some())
+}
+
 /// Detect reserved variable syntax in scalar names. Ordinary strings keep their previous
 /// envelope; the incremental writer gathers this same fact one component/label row at a time.
 fn has_variable_net_names(project: &Project) -> bool {
@@ -586,6 +619,9 @@ fn project_write_format(project: &Project) -> &'static str {
         page_references: project.page_reference_settings.is_some(),
         comments: project.owns_comments,
         decoupling: !project.decoupling.is_empty(),
+        rating_rules: !project.rating_rules.is_empty(),
+        erc_waivers: !project.erc_waivers.is_empty(),
+        placement_columns: has_placement_columns(project),
         bom_parts: project.components.values().any(|part| !part.bom_parts.is_empty()),
     })
 }
@@ -694,9 +730,15 @@ struct ProjectDocument {
     /// After project/79 only: true when the project owns its `comments` folder, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     comments: Option<bool>,
-    /// Required in project/80, optional in project/81: the pins that decoupling capacitors serve.
+    /// Project/80, which requires it, and later: the pins that decoupling capacitors serve.
     #[serde(default, deserialize_with = "present")]
     decoupling: Option<crate::decoupling::Decoupling>,
+    /// Project/81, which requires it, and later: the voltage rating rules.
+    #[serde(default, deserialize_with = "present")]
+    rating_rules: Option<crate::erc::voltage_rating::Rules>,
+    /// Project/82, which requires it, and later: accepted ERC findings.
+    #[serde(default, deserialize_with = "present")]
+    erc_waivers: Option<Vec<crate::erc::waivers::Waiver>>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
@@ -803,6 +845,9 @@ impl ProjectDocument {
             | PAGE_REFERENCE_PROJECT_FORMAT
             | COMMENT_PROJECT_FORMAT
             | DECOUPLING_PROJECT_FORMAT
+            | RATING_PROJECT_FORMAT
+            | WAIVER_PROJECT_FORMAT
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | BOM_PARTS_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
@@ -1136,10 +1181,12 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// reads each `comments/<id>.json` as one review comment. A header without any comment document is
 /// accepted as a project without comments. It is also written after the last comment is deleted,
 /// so a comment that another branch adds is still read after a merge.
-/// Project/80 accepts every project/79 record, each optional, and requires `decoupling`. It owns the
-/// comment documents only when its `comments` field is true; false is refused, and so is the field
-/// in project/79 and earlier. Project/81 keeps the comments flag, permits omitted decoupling
-/// and requires BOM-only parts on at least one component.
+/// Project/80 accepts every project/79 record, each optional, and requires `decoupling`. Project/81
+/// makes that optional too and requires `rating_rules`, and project/82 makes both optional and
+/// requires `erc_waivers`. Project/83 makes waivers optional and requires custom placement columns.
+/// Project/84 makes those optional and requires BOM-only parts on at least one component.
+/// They own the comment documents only when their `comments` field is true;
+/// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
@@ -1191,7 +1238,10 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // a component with alternate parts. Project/78 makes those optional as well and requires
     // `page_references`. Project/79 makes that optional too and owns the review comments. Project/80
     // takes every one of those records as optional, its `comments` field says whether it owns the
-    // review comments, and it requires `decoupling`.
+    // review comments, and it requires `decoupling`. Project/81 does the same with the ties optional
+    // too, and requires `rating_rules`.
+    // Project/82 does the same with the rating rules optional too, and requires `erc_waivers`.
+    // Project/83 requires a custom placement layout and makes waivers optional too.
     // Check BOM ownership before diagnosing missing records from an earlier header.
     let bom_parts_format = project.format == BOM_PARTS_PROJECT_FORMAT;
     match (bom_parts_format, project.components.iter().any(|part| part.bom_parts.is_some())) {
@@ -1199,14 +1249,38 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         (true, false) => return Err(format!("{ENTRY_POINT}: {BOM_PARTS_PROJECT_FORMAT} holds BOM-only parts, and that format requires them.")),
         _ => {}
     }
-    let decoupling_format = project.format == DECOUPLING_PROJECT_FORMAT;
-    let decoupling = match (decoupling_format || bom_parts_format, project.decoupling.take()) {
+    let placement_format = bom_parts_format || project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
+    let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
+        (true, None) if placement_format => Vec::new(),
+        (true, Some(waivers)) if !waivers.is_empty() => {
+            crate::erc::waivers::validate(&waivers).map_err(|error| format!("{ENTRY_POINT}: {error}."))?;
+            waivers
+        }
+        (true, Some(_)) => return Err(format!("{ENTRY_POINT}: erc_waivers must hold at least one waiver.")),
+        (false, None) => Vec::new(),
+        (required, _) => check_project_field(&project.format, "erc_waivers", required, !required).map(|()| Vec::new())?,
+    };
+    let rating_format = waiver_format || project.format == RATING_PROJECT_FORMAT;
+    let rating_rules = match (rating_format, project.rating_rules.take()) {
+        (true, None) if waiver_format => Default::default(),
+        (true, Some(rules)) if !rules.is_empty() => {
+            rules.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?;
+            rules
+        }
+        (true, Some(_)) => return Err(format!("{ENTRY_POINT}: rating_rules must hold at least one rule.")),
+        (false, None) => crate::erc::voltage_rating::Rules::default(),
+        (required, _) => check_project_field(&project.format, "rating_rules", required, !required).map(|()| Default::default())?,
+    };
+    let decoupling_format = rating_format || project.format == DECOUPLING_PROJECT_FORMAT;
+    let decoupling = match (decoupling_format, project.decoupling.take()) {
+        (true, None) if rating_format => crate::decoupling::Decoupling::default(),
         (true, Some(ties)) if !ties.is_empty() => {
             ties.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?;
             ties
         }
         (true, Some(_)) => return Err(format!("{ENTRY_POINT}: decoupling must hold a tie or a default distance.")),
-        (_, None) if !decoupling_format => crate::decoupling::Decoupling::default(),
+        (false, None) => crate::decoupling::Decoupling::default(),
         (required, _) => check_project_field(&project.format, "decoupling", required, !required).map(|()| Default::default())?,
     };
     let comment_format = project.format == COMMENT_PROJECT_FORMAT;
@@ -1221,7 +1295,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     };
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
     // The formats that accept every earlier record, each of them optional.
-    let open_format = page_reference_format || comment_format || decoupling_format || bom_parts_format;
+    let open_format = page_reference_format || comment_format || decoupling_format;
     let page_references = match (open_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
         (false, None) => None,
@@ -1348,6 +1422,19 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
+    let mut has_columns = false;
+    for columns in output_recipes.iter().filter_map(|recipe| recipe.content.placement_columns.as_deref()) {
+        if !placement_format {
+            return Err(format!("{ENTRY_POINT}: placement_columns requires {PLACEMENT_COLUMNS_PROJECT_FORMAT}."));
+        }
+        if crate::board::output_recipe::is_standard_layout(columns) {
+            return Err(format!("{ENTRY_POINT}: omit placement_columns for the standard layout."));
+        }
+        has_columns = true;
+    }
+    if !bom_parts_format && placement_format && !has_columns {
+        return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
+    }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
     let layout_format = project.layout_format().to_owned();
     let incoming_format = std::mem::replace(&mut project.format, layout_format);
@@ -1705,7 +1792,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
     if has_thermal && !class_thermal_format && !alternates_format && !open_format {
         return Err(format!(
-            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}."
+            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}."
         ));
     }
     if class_thermal_format && !has_thermal {
@@ -1961,6 +2048,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         units: Arc::default(),
         page_reference_settings: None,
         decoupling: Arc::default(),
+        rating_rules: Arc::default(),
+        erc_waivers: Arc::default(),
         page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::default(),
@@ -3135,6 +3224,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         ));
     }
     project_data.decoupling = Arc::new(decoupling);
+    project_data.rating_rules = Arc::new(rating_rules);
+    project_data.erc_waivers = Arc::new(erc_waivers);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
     let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
@@ -3547,6 +3638,17 @@ fn write_decoupling_tail(out: &mut Vec<u8>, decoupling: &crate::decoupling::Deco
         out.extend_from_slice(b"    ]");
     }
     out.extend_from_slice(b"\n  },\n");
+}
+
+/// Write a list of project records with one record per line, so a changed record changes one line.
+fn write_records(out: &mut Vec<u8>, name: &str, records: &[impl Serialize]) -> Result<(), String> {
+    writeln!(out, "  \"{name}\": [").map_err(|error| error.to_string())?;
+    for (index, record) in records.iter().enumerate() {
+        let comma = if index + 1 == records.len() { "" } else { "," };
+        writeln!(out, "    {}{comma}", json(record)?).map_err(|error| error.to_string())?;
+    }
+    out.extend_from_slice(b"  ],\n");
+    Ok(())
 }
 
 /// A project document whose format tag names the release that wrote it.
@@ -4004,13 +4106,22 @@ impl DocumentsEncoder {
             .iter()
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
-        // /75, /76, /78, /79, /80 and /81 own the setup document only through this flag; /74 owns it implicitly.
+        if !p.rating_rules.is_empty() {
+            write_records(&mut self.bytes, "rating_rules", &p.rating_rules)?;
+        }
+        if !p.erc_waivers.is_empty() {
+            write_records(&mut self.bytes, "erc_waivers", &p.erc_waivers)?;
+        }
+        // /75, /76 and /78 to /84 own the setup document only through this flag; /74 owns it implicitly.
         if (p.net_classes.has_thermal()
             || self.header.has_alternates
             || p.page_reference_settings.is_some()
             || p.owns_comments
             || self.header.has_bom_parts
-            || !p.decoupling.is_empty())
+            || !p.decoupling.is_empty()
+            || !p.rating_rules.is_empty()
+            || !p.erc_waivers.is_empty()
+            || has_placement_columns(p))
             && !p.simulation_setups.is_empty()
         {
             self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
@@ -4222,6 +4333,9 @@ impl DocumentsEncoder {
                         page_references: p.page_reference_settings.is_some(),
                         comments: p.owns_comments,
                         decoupling: !p.decoupling.is_empty(),
+                        rating_rules: !p.rating_rules.is_empty(),
+                        erc_waivers: !p.erc_waivers.is_empty(),
+                        placement_columns: has_placement_columns(p),
                         bom_parts: self.header.has_bom_parts,
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
@@ -4293,8 +4407,14 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 and /81 own the `comments` folder only through this flag; /79 owns it implicitly.
-                    if p.owns_comments && (self.header.has_bom_parts || !p.decoupling.is_empty()) {
+                    // /80 to /84 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    if p.owns_comments
+                        && (self.header.has_bom_parts
+                            || !p.decoupling.is_empty()
+                            || !p.rating_rules.is_empty()
+                            || !p.erc_waivers.is_empty()
+                            || has_placement_columns(p))
+                    {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }
                     let ties = !p.decoupling.is_empty();

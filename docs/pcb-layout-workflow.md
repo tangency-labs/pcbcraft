@@ -43,7 +43,7 @@ both PCB Layout and the 3D viewer for that layer.
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete. [Circular arcs](pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout) are selected, moved, rotated, deleted and given a width or layer the same way | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
 | Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Output Setup |
-| View | Mirrored bottom view, layer visibility and colors, [placement dimensions and relations](pcb/placement-dimensions.md#on-the-canvas) | View › Navigate › Flip view, View › Display, Layers |
+| View | Mirrored bottom view, layer visibility and colors, [placement dimensions and relations](pcb/placement-dimensions.md#on-the-canvas), [test points](pcb/test-points.md#see-the-marked-points) | View › Navigate › Flip view, View › Display, Layers |
 
 When items overlap, hover over them and press **Shift+Space** to cycle through
 the selectable items at that point. A click on overlapping tracks starts with
@@ -194,11 +194,16 @@ silkscreen, the board outline, drill hits and the assembly layers.
 
 ## Preview the board in 3D
 
-On desktop, choose **3D render** from the workspace picker. Open it beside
+Choose **3D render** from the workspace picker. Open it beside
 PCB Layout to watch outline and hole changes as you edit or undo. The left
 **Browser** lists the project's boards and highlights the one shown in this pane.
 
-You can orbit the board while its components load. PCBcraft caches component
+You can orbit the board while its components load. In the browser, the
+preview uses STEP models embedded in the project. A Web Worker builds the
+board first, then adds the components. Turn off **Visibility filters →
+Components** to inspect the bare board.
+
+On desktop, PCBcraft also reads linked models and supports ray tracing. It caches component
 geometry locally between launches and checks the STEP source before reusing it.
 If a linked model is missing or has changed, the preview omits it. Ray tracing
 waits for the preview to finish loading.

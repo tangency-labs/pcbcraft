@@ -2051,6 +2051,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Composed pin-number column list and optional separator (#916).
             crate::library::sources::PREVIEW_PIN_TABLE => {
+                // Optional captured symbol for the pin-table re-import difference preview.
+                assert_eq!(props.remove("item"), Some(json!({"type": "object"})), "{name}");
                 let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
                 assert_eq!(mapping.remove("number_separator"), Some(json!({"type": "string", "maxLength": 8})));
                 let col = json!({"type": "integer", "minimum": 0, "maximum": 63});
@@ -2066,6 +2068,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(severity.remove("symbol.contact.mixed").is_some());
                 // The optional missing-courtyard warning adds one more override the same way.
                 assert!(severity.remove("footprint.courtyard.missing").is_some());
+                for rule in ["pad.annular_ring.plated", "hole.annular_ring.non_plated", "pad.paste.area_ratio"] {
+                    assert!(severity.remove(rule).is_some(), "missing optional rule {rule}");
+                }
             }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
@@ -2075,6 +2080,17 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
                 assert!(props.remove("exclude_changes").is_some());
+            }
+            crate::netlist::COMPARE_NETLIST => {
+                assert!(props.remove("inputs").is_some());
+                assert!(props.remove("pin_map").is_some());
+                assert!(props.remove("report").is_some());
+                let params = now["params"].as_object_mut().unwrap();
+                assert_eq!(params.remove("oneOf"), Some(json!([{"required":["netlist"]}, {"required":["inputs"]}])));
+                assert_eq!(params.remove("if"), Some(json!({"required":["pin_map"]})));
+                assert_eq!(params.remove("then"), Some(json!({"properties":{"inputs":{"maxItems":2},"report":{"const":"summary"}}})));
+                assert_eq!(now["params"]["required"], json!([]));
+                now["params"]["required"] = json!(["netlist"]);
             }
             board::track::ADD_TRACKS => {
                 for flag in ["remove_loops", "remove_vias", "dry_run"] {
@@ -2112,6 +2128,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("recipe").is_some());
                 // The optional bare-board test netlist (#1425) adds one switch to the export settings.
                 let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(configuration.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
                 assert_eq!(configuration.remove("test_netlist"), Some(json!({"type": "boolean"})));
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
@@ -2120,6 +2137,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             // The saved export settings take the same optional test netlist switch (#1425).
             crate::SET_OUTPUT_RECIPE => {
                 let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(content.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
                 assert_eq!(content.remove("test_netlist"), Some(json!({"type": "boolean"})));
             }
             // Optional solder mask entries added to the shared stackup schema (#907) and optional
@@ -2234,6 +2252,14 @@ fn a_eco_compat_exact_base_command_contracts() {
                     },
                 });
                 assert_eq!(props.remove("thermal"), Some(thermal), "{name}");
+            }
+            // Optional removal reference preview and part-group rebind; nothing else changes.
+            crate::net_classes::REMOVE => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+            }
+            crate::part_groups::REMOVE => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+                assert_eq!(props.remove("rebind"), Some(json!({"type": "string", "format": "uuid"})), "{name}");
             }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {

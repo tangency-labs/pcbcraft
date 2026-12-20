@@ -23,9 +23,10 @@ that value follows too, and other text stays; read them back with
 [library data in instance fields](../libraries/part-schema.md#library-data-in-instance-fields).
 
 `library.check` takes transported `documents` with an optional footprint `item`
-or generic part `record` and returns typed findings for repeated pad numbers and
-incomplete or inconsistent package maps, each with its severity, plus counts per
-severity, totals per rule and `blocks_publish`, even with `inspect: false`. A
+or generic part `record` and returns typed findings for repeated pad numbers,
+incomplete or inconsistent package maps, annular rings and paste area ratios,
+each with its severity, plus counts per severity, totals per rule and
+`blocks_publish`, even with `inspect: false`. A
 report lists at most 4 MiB of findings, the first in report order; `truncated`
 and `omitted` say how many more it counted. Optional `stage` and
 per-rule `severity` parameters choose which rules run and how much their
@@ -117,7 +118,7 @@ that joins those nets), then retry package completion.
 step, for a component table or an agent. `edits` holds one row per
 `component-…` ID, so a multi-unit part is one row and all its units show the
 result. Each row takes optional `reference`, `value`, `tolerance`, `fields`,
-`alternates` and `footprint`; what a row omits is kept. `tolerance` is percent text such as
+`alternates`, `bom_parts` and `footprint`; what a row omits is kept. `tolerance` is percent text such as
 `1%`, `0.1 %` or `±5%` for a library part whose category declares
 [`pcbcraft:tolerance`](../libraries/part-schema.md#standard-tolerance-field).
 It is stored as an at-most requirement (`1%` as the ratio `0.01`), so an
@@ -134,6 +135,10 @@ part fixes a different tolerance, refuses the row. Percent text in
 Fields a row does not name keep their content.
 `alternates` is the whole ranked list of [alternate parts](#alternate-parts) and
 replaces the stored one; an empty list clears it.
+`bom_parts` replaces the component's list of up to 32 BOM-only parts; `[]` clears it.
+For example, `"bom_parts":[{"value":"M3 screw","quantity":4}]` adds one row of four
+screws to the BOM without placing them on the board. Quantities are integers from
+1 to 10,000. Deleting the component removes its attached parts.
 `footprint` takes the `library`, `definition`, `definition_revision`, `mapping`
 and optional `unconnected_pads` of `pcb.assign_footprint` and follows its rules,
 so changing a placed package still needs a reviewed board update. Reference,
@@ -142,8 +147,8 @@ unique in the complete result, so two parts can swap references in one edit. A
 refused row refuses the whole edit; its message starts with the row's component
 ID. The reply is `{revision, changes}`: each change names `component`, its
 `reference` before the edit, `field` (`reference`, `value`,
-`pcbcraft:tolerance` with percent text, a field ID, `alternates` or `footprint`) and `old` and `new`, null when absent
-(`alternates` lists are `[]` when empty). `dry_run: true` validates the
+`pcbcraft:tolerance` with percent text, a field ID, `alternates`, `bom_parts` or `footprint`) and `old` and `new`, null when absent
+(`alternates` and `bom_parts` lists are `[]` when empty). `dry_run: true` validates the
 same edit and returns the same list without changing the revision, history or
 saved files. Both modes check the native save limits. If the change report would
 exceed the 16 MiB live reply limit, the editor refuses the request before
@@ -156,7 +161,7 @@ references per repeated sheet occurrence are not part of this command.
 read-only session. The reply is `{revision, components}` in project order, one entry
 per physical component: `component`, `reference`, `value` (as the symbol inspector
 shows it), `tolerance` (percent text, only when the part states one), `units` (placed schematic units), `fields` (field ID to `{name, value}`),
-`alternates` (only when the part lists some)
+`alternates` and `bom_parts` (only when the respective list is nonempty)
 and `footprint` (`library`, `definition`, `definition_revision` and the definition's
 `name`, or null when no package is assigned). The editor's component table shows these
 rows.

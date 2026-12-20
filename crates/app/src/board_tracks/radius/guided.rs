@@ -439,7 +439,17 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
 
 /// Emphasize the selected source and paint the same native arc and tangent leads the worker
 /// validates. No tessellated graphic path is used as authored routing geometry.
-pub(super) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
+/// With `hatch_unconfirmed_previews` on, the arc and its tangent leads (placed by the next
+/// click) are hatched.
+pub(super) fn paint(
+    p: &egui::Painter,
+    response: &Response,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &State,
+    appearance: &Appearance,
+    hatch_unconfirmed_previews: bool,
+) {
     let guide = &state.radius.guide;
     let circle = guide.selected.as_ref().map(|(_, _, c)| c).or(guide.hovered.as_ref());
     let Some(circle) = circle else { return };
@@ -455,15 +465,17 @@ pub(super) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, vie
     let (Some(plan), Some((_, layer, _))) = (&guide.preview, &guide.selected) else { return };
     let color =
         if state.preparation.refusal().is_some() { pcbcraft_chrome::canvas_scheme::active().collision } else { layer_color(view, appearance, layer) };
-    paint_arc(p, camera, response.rect, &plan.arc, color, &mut pcbcraft_chrome::board::TrackLabels::new(p.clone()));
+    let preview_state = pcbcraft_chrome::board::PreviewState::commit(hatch_unconfirmed_previews);
+    paint_arc(p, camera, response.rect, &plan.arc, color, &mut pcbcraft_chrome::board::TrackLabels::new(p.clone()), preview_state);
     for t in &plan.leads {
-        pcbcraft_chrome::board::track(
+        pcbcraft_chrome::board::track_with_state(
             p,
             [camera.screen(t.start, response.rect), camera.screen(t.end, response.rect)],
             (t.width_nm as f32 * scale).max(1.),
             color,
             false,
             true,
+            preview_state,
         );
     }
 }
@@ -472,6 +484,62 @@ pub(super) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, vie
 mod tests {
     use super::*;
     use crate::editor_view::{EditorView, ViewId, Workspace};
+
+    /// The guided arc and its tangent lead, both placed by the next click, are hatched with
+    /// the preference on and keep their solid copper strokes with the preference off.
+    #[test]
+    fn guided_preview_arc_and_lead_hatch_only_when_enabled() {
+        let mut s = pcbcraft_engine::Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let mut editor = EditorView::new(ViewId(784));
+        editor.bind_opened_project(&s);
+        editor.switch(Workspace::Board, &s);
+        let source = editor.input(&s).unwrap();
+        let view = s.project().unwrap().board_view(editor.board.target.unwrap()).unwrap();
+        let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+        let circle = Circle {
+            board: view.target,
+            address: circular_guide::Address::Drawing { drawing: Uuid::from_u128(1) },
+            center: Point { x_nm: 0, y_nm: 3_000_000 },
+            radius_nm: 2_000_000.,
+            physical_hole: false,
+            material_inside: None,
+            label: String::new(),
+            layer: Some(layer),
+        };
+        let arc = ArcTrack {
+            id: Uuid::from_u128(9),
+            layer,
+            width_nm: 500_000,
+            center: circle.center,
+            start: Point { x_nm: 0, y_nm: 0 },
+            end: Point { x_nm: 3_000_000, y_nm: 3_000_000 },
+            direction: Direction::Clockwise,
+        };
+        let lead = pcbcraft_engine::board::track::Track {
+            id: Uuid::from_u128(10),
+            locked: false,
+            layer,
+            width_nm: 500_000,
+            start: Point { x_nm: -3_000_000, y_nm: 0 },
+            end: Point { x_nm: 0, y_nm: 0 },
+        };
+        let mut state = State::default();
+        state.radius.active = true;
+        state.radius.guided = true;
+        state.radius.guide = Guide {
+            selected: Some((source, layer.to_string(), circle)),
+            preview: Some(Plan { arc, leads: vec![lead], radius_nm: 3_000_000., clearance_nm: 500_000. }),
+            ..Default::default()
+        };
+        let (hatches, solid) = super::super::tests::preview_strokes(&state, view, &layer.to_string(), false);
+        assert_eq!(hatches, 0, "off: the guided arc and lead are not hatched");
+        assert!(solid >= 2, "off: the guided arc and lead keep their solid copper strokes, got {solid}");
+        let (hatches, solid) = super::super::tests::preview_strokes(&state, view, &layer.to_string(), true);
+        assert!(hatches >= 8, "on: the guided arc and lead are hatched, got {hatches} strokes");
+        assert_eq!(solid, 0, "on: no solid copper stroke is left for the guided arc or lead");
+    }
 
     /// Automatic pickup skips a nearer circle with no room at the head; manual selection
     /// continues to choose by pointer distance without imposing an existing route head.
