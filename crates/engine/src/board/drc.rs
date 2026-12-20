@@ -126,7 +126,9 @@ impl Fingerprint {
     /// Add one finding's digest; the result does not depend on the order findings arrive in.
     fn add(&mut self, violation: &Violation) {
         use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(serde_json::to_vec(violation).unwrap_or_default());
+        let mut bytes = Vec::new();
+        violation.serialize_fields(&mut serde_json::Serializer::new(&mut bytes), false).expect("finding serializes to JSON");
+        let digest = Sha256::digest(bytes);
         for (lane, chunk) in self.0.iter_mut().zip(digest.as_chunks::<8>().0) {
             *lane = lane.wrapping_add(u64::from_be_bytes(*chunk));
         }
@@ -214,6 +216,10 @@ impl Page {
 }
 
 pub use super::relations::advisory::RelationAdvisory;
+mod reporting;
+pub(crate) use reporting::Origin;
+#[cfg(test)]
+mod finding_tests;
 pub mod waivers;
 pub use waivers::Measure;
 
@@ -359,22 +365,20 @@ pub(crate) struct ClearanceMeasurement {
 /// openings (`footprint-N:npth:index`, 1-based in the pinned definition), or track/via UUIDs.
 /// A copper item or non-plated hole inside a board cut-out also lists the cut-out's Board
 /// Outline drawing UUID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Violation {
+    pub(crate) origin: Origin,
     pub kind: Kind,
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    #[serde(skip)]
     pub(crate) clearance: Option<ClearanceMeasurement>,
     /// Conflicting memberships for short and solder-mask bridge findings, the one membership of an
     /// unconnected finding when it resolves, or the two nets of a parallel run; absent from other
     /// kinds. Copper item references above and logical terminals here belong to the checked board
     /// snapshot.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
     /// The measured value and the limit it missed, for findings that have one.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub measure: Option<Measure>,
 }
 
@@ -517,7 +521,11 @@ impl Findings {
             if key.0 == Kind::SolderMaskBridge { Cursor((key.0, key.1, key.2, Cursor::bridge_tag(violation), key.4)) } else { Cursor(key.clone()) }
         });
         let complete = !self.counts.keys().any(|kind| kind.is_incomplete());
-        let (waived, stale_waivers) = self.waivers.finish(view, complete);
+        let (mut waived, stale_waivers) = self.waivers.finish(view, complete);
+        let mut violations: Vec<_> = listed.into_iter().map(|(_, violation)| violation).collect();
+        for finding in violations.iter_mut().chain(waived.iter_mut().map(|entry| &mut entry.finding)) {
+            finding.identify(effective.values);
+        }
         Report {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
@@ -525,7 +533,7 @@ impl Findings {
             parallel_runs: effective.parallel_runs,
             sources: effective.sources,
             class_rules,
-            violations: listed.into_iter().map(|(_, violation)| violation).collect(),
+            violations,
             counts: self.counts,
             total: self.total,
             waived,
@@ -562,6 +570,7 @@ fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest
         Err(reason) => {
             if view.footprints().next().is_some() {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::UnconnectedUnavailable,
                     message: format!("Unrouted connections were not checked: {reason}"),
                     at: Point { x_nm: 0, y_nm: 0 },
@@ -594,6 +603,7 @@ fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation 
     terminals.sort();
     terminals.dedup();
     Violation {
+        origin: Origin::Standard,
         kind: Kind::Unconnected,
         message: name.as_ref().map_or_else(|| "Unrouted connection".into(), |name| format!("Unrouted connection on net {name}")),
         at: midpoint(line.from.position, line.to.position),
@@ -701,7 +711,9 @@ fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Op
     let mut names = vec![a.name.clone(), b.name.clone()];
     names.sort();
     let clearance = Some(ClearanceMeasurement { gap_nm_bits: decision.gap_nm.to_bits(), required_nm: decision.clearance_nm });
+    let pad_limit = !a.mechanical && !b.mechanical && decision.clearance_nm == a.local_clearance_nm.max(b.local_clearance_nm);
     Some(Violation {
+        origin: if pad_limit { Origin::Pad } else { Origin::Standard },
         kind: Kind::Clearance,
         message,
         at: clearance_marker(a, b),
@@ -732,6 +744,7 @@ fn capture_class_rules(
         Ok(_) => return None,
         Err(error) => {
             found.push(Violation {
+                origin: Origin::Standard,
                 kind: Kind::UnsupportedNetClasses,
                 message: error.to_string(),
                 at: Point { x_nm: 0, y_nm: 0 },
@@ -769,7 +782,16 @@ fn capture_class_rules(
     }
     for ((_, message), items) in conflicts {
         let at = geometry.items.iter().find(|item| items.contains(&item.name)).map_or(Point { x_nm: 0, y_nm: 0 }, |item| item.at);
-        found.push(Violation { kind: Kind::NetClassConflict, message, at, items, clearance: None, nets: Vec::new(), measure: None });
+        found.push(Violation {
+            origin: Origin::Standard,
+            kind: Kind::NetClassConflict,
+            message,
+            at,
+            items,
+            clearance: None,
+            nets: Vec::new(),
+            measure: None,
+        });
     }
     Some(context)
 }
@@ -864,6 +886,7 @@ impl BoardView<'_> {
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);
             found.push(Violation {
+                origin: Origin::Standard,
                 kind,
                 message: problem.message,
                 at: problem.at,
@@ -943,6 +966,7 @@ impl BoardView<'_> {
     fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, message: String) -> Report {
         let mut found = Findings::with_waivers(page, self);
         found.push(Violation {
+            origin: Origin::Standard,
             kind: Kind::UnsupportedGeometry,
             message,
             at: Point { x_nm: 0, y_nm: 0 },
@@ -1034,6 +1058,7 @@ impl BoardView<'_> {
             for hit in keepouts.matches(&item.contour, &item.layers, restriction, &item.intended_nets, None) {
                 match hit {
                     Ok(hit) => found.push(Violation {
+                        origin: Origin::Standard,
                         kind: Kind::RuleArea,
                         message: format!("Restricted copper overlaps {}.", hit.text()),
                         at: item.at,
@@ -1050,6 +1075,7 @@ impl BoardView<'_> {
 
     fn rule_area_error(message: String, found: &mut Findings) {
         found.push(Violation {
+            origin: Origin::Standard,
             kind: Kind::UnsupportedGeometry,
             message,
             at: Point { x_nm: 0, y_nm: 0 },
@@ -1070,6 +1096,7 @@ impl BoardView<'_> {
             let rules = context.map_or(rules, |context| context.limits_for(&id.to_string(), rules));
             if width < rules.min_track_width_nm {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::TrackWidth,
                     message: format!("Track is {} wide, below the {} minimum", mm(width as f64), mm(rules.min_track_width_nm as f64)),
                     at,
@@ -1083,6 +1110,7 @@ impl BoardView<'_> {
         for zone in self.zones() {
             let Some(hatch) = zone.options.hatch.filter(|hatch| hatch.line_width_nm < rules.min_track_width_nm) else { continue };
             found.push(Violation {
+                origin: Origin::Standard,
                 kind: Kind::TrackWidth,
                 message: format!(
                     "Hatch lines are {} wide, below the {} minimum",
@@ -1104,6 +1132,7 @@ impl BoardView<'_> {
             ] {
                 if !(min..=max).contains(&value) {
                     found.push(Violation {
+                        origin: Origin::Standard,
                         kind,
                         message: format!("{name} is {}, outside {} to {}", mm(value as f64), mm(min as f64), mm(max as f64)),
                         at: via.at,
@@ -1117,6 +1146,7 @@ impl BoardView<'_> {
             let ring = (via.diameter_nm - via.drill_nm) / 2;
             if ring < rules.min_annular_ring_nm {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::AnnularRing,
                     message: format!("Via annular ring is {}, below the {} minimum", mm(ring as f64), mm(rules.min_annular_ring_nm as f64)),
                     at: via.at,
@@ -1138,6 +1168,7 @@ impl BoardView<'_> {
                 let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
                 if mouth.ring_nm < minimum as f64 {
                     found.push(Violation {
+                        origin: Origin::Standard,
                         kind: Kind::AnnularRing,
                         message: format!("Plated recess annular ring is {}, below the {} minimum", mm(mouth.ring_nm), mm(minimum as f64)),
                         at: mouth.center,
@@ -1161,6 +1192,7 @@ impl BoardView<'_> {
             let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
             if ring < minimum as f64 {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::AnnularRing,
                     message: format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
                     at: land.center,
@@ -1237,6 +1269,7 @@ impl BoardView<'_> {
         for via in self.vias() {
             if let Some(address) = via.net_assignment.filter(|a| project.via_net_state(*a) != "active") {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::ViaNetUnresolved,
                     message: format!(
                         "Via net assignment is {}; review or clear its target.",
@@ -1269,6 +1302,7 @@ impl BoardView<'_> {
                     None => "Assigned via island has no physical pad connection.".into(),
                 };
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::Unconnected,
                     message,
                     at: via.at,
@@ -1339,6 +1373,7 @@ impl BoardView<'_> {
             names_of_items.sort();
             if let Some(at) = at {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::Short,
                     message: format!("Copper island connects intended nets {}", names.join(", ")),
                     at,
@@ -1361,6 +1396,7 @@ impl BoardView<'_> {
         let Outline { drawn, polygons, ambiguous, edges, .. } = outline;
         if let Some((at, ids, message)) = &outline.cutout_error {
             found.push(Violation {
+                origin: Origin::Standard,
                 kind: Kind::AmbiguousOutline,
                 message: message.clone(),
                 at: *at,
@@ -1373,6 +1409,7 @@ impl BoardView<'_> {
         if polygons.is_empty() {
             if !items.is_empty() || *drawn {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::NoOutline,
                     message: "The board has no closed Board Outline".into(),
                     at: Point { x_nm: 0, y_nm: 0 },
@@ -1386,6 +1423,7 @@ impl BoardView<'_> {
         }
         for (at, drawings) in ambiguous {
             found.push(Violation {
+                origin: Origin::Standard,
                 kind: Kind::AmbiguousOutline,
                 message: "Closed Board Outline drawings meet; their nesting is ambiguous and they are treated as one union".into(),
                 at: *at,
@@ -1406,7 +1444,16 @@ impl BoardView<'_> {
                     names.extend(outline.blocking_edge(&item.contour, true).map(|(drawing, _, _)| drawing.to_string()));
                     format!("{subject} lies inside a board cut-out")
                 };
-                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, clearance: None, nets: Vec::new(), measure: None });
+                found.push(Violation {
+                    origin: Origin::Standard,
+                    kind: Kind::OutsideBoard,
+                    message,
+                    at,
+                    items: names,
+                    clearance: None,
+                    nets: Vec::new(),
+                    measure: None,
+                });
                 continue;
             }
             let (distance, crosses) = edge_gap(edges, &item.contour);
@@ -1418,6 +1465,7 @@ impl BoardView<'_> {
             };
             if crosses || below {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::EdgeClearance,
                     message: if crosses {
                         format!("{subject} crosses the Board Outline")

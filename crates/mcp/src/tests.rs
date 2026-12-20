@@ -812,6 +812,11 @@ fn design_check_job_completes_and_refuses_stale_or_invalid_requests() {
     let tool = crate::design_check::METHOD;
     call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}}));
     let blocking = body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN})));
+    let rows = blocking["design_check"]["violations"].as_array().unwrap();
+    let outline = rows.iter().find(|row| row["kind"] == "no_outline").unwrap();
+    assert_eq!(outline["rule_id"], "outline_presence");
+    assert_eq!(outline["rule_source"], "implicit");
+    assert!(outline.get("measure").is_none());
     let start = json!({"action":"start"});
     let active = body(&call(&mut s, tool, start.clone()));
     let ticket = &active["job"];

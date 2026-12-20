@@ -66,11 +66,13 @@ fn a_waived_finding_leaves_the_count_and_survives_reopen() {
     assert!(before.get("waived").is_none() && before.get("stale_waivers").is_none());
     let ring = finding(&before, "annular_ring", &a);
     assert_eq!(ring["measure"], json!({"value":75_000,"limit":100_000}));
+    assert_eq!(ring["rule_id"], "min_annular_ring_nm");
 
     let id = waive(&mut s, &ring, "  Agreed with the fabricator ").unwrap();
     let after = report(&s);
     assert_eq!((rings(&after), after["total"].as_u64()), (2, before["total"].as_u64().map(|total| total - 1)));
     assert_eq!(after["waived"], json!([{"waiver":id,"reason":"Agreed with the fabricator","finding":ring}]));
+    crate::board::drc::finding_tests::validate_report(&after);
     assert!(after.get("stale_waivers").is_none());
 
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -151,6 +153,7 @@ fn a_waiver_stops_applying_when_the_finding_changes() {
 #[test]
 fn unmeasured_findings_are_matched_by_position_and_one_at_a_time() {
     let violation = |kind, x_nm, measure| Violation {
+        origin: Default::default(),
         kind,
         message: String::new(),
         at: Point { x_nm, y_nm: 0 },
@@ -248,6 +251,7 @@ fn the_tightest_covering_waiver_is_used() {
         reason: "Accepted".into(),
     };
     let finding = |value| Violation {
+        origin: Default::default(),
         kind: Kind::AnnularRing,
         message: String::new(),
         at,
@@ -274,6 +278,7 @@ fn a_parallel_run_waiver_follows_its_gap_limit() {
     let waiver =
         Waiver { id: Uuid::from_u128(1), kind: Kind::ParallelRun, items: items.clone(), measure: measure(300_000), at, reason: "Accepted".into() };
     let finding = |gap| Violation {
+        origin: Default::default(),
         kind: Kind::ParallelRun,
         message: String::new(),
         at,
@@ -302,6 +307,7 @@ fn an_edge_contact_waiver_does_not_cover_a_crossing() {
         reason: "Accepted".into(),
     };
     let finding = |crosses| Violation {
+        origin: Default::default(),
         kind: Kind::EdgeClearance,
         message: String::new(),
         at,
@@ -327,6 +333,7 @@ fn a_thermal_waiver_keeps_to_its_layer() {
     let waiver =
         Waiver { id: Uuid::from_u128(1), kind: Kind::ThermalSpokes, items: sorted(&items), measure: measure(inner), at, reason: "Accepted".into() };
     let finding = |layer| Violation {
+        origin: Default::default(),
         kind: Kind::ThermalSpokes,
         message: String::new(),
         at,
