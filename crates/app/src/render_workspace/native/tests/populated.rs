@@ -543,6 +543,11 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
     assert_eq!(old_boxes.len(), 1);
     assert_eq!(h.state().views.active.render.as_ref().unwrap().pick_at(canvas, old_screen), Some(bare));
 
+    // Request a zoom against the retained preview, but let the partial frame arrive before paint.
+    let render = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "view.select_footprints", &json!({"view":render.0,"footprints":[bare_id]})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.zoom_to_selection", &json!({"view":render.0})).unwrap();
+
     // Move the unbodied footprint to an intermediate position and capture a snapshot for a partial frame.
     edit(
         &mut h.state_mut().session,
@@ -602,6 +607,11 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
     let partial_boxes = state.selection_boxes(&BTreeSet::from([bare]));
     assert_eq!(partial_boxes.len(), 1);
     assert!((partial_boxes[0].center().x - mid_pt.x).abs() < 2.0, "{partial_boxes:?} vs {mid_pt:?}");
+
+    let state = h.state_mut().views.active.render.as_mut().unwrap();
+    let parts = state.frame.take().unwrap();
+    assert_ne!(partial_boxes, old_boxes);
+    assert_eq!(state.selection_frame(&parts), Some(partial_boxes[0]), "zoom follows the displayed pad, not the old or latest position");
 
     // Drop the synthetic pending job and let the real preview rebuild settle to the final revision.
     {

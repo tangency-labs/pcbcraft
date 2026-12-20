@@ -150,8 +150,8 @@ pub(crate) struct State {
     /// The displayed substrate's box before centring, for picking and highlighting parts.
     #[cfg(not(target_arch = "wasm32"))]
     stock: Bounds,
-    /// Selected parts' box to frame on the next paint, clear of the cards and the bar.
-    frame: Option<Bounds>,
+    /// Parts to frame on the next paint. A replacement preview can move them before then.
+    frame: Option<BTreeSet<u64>>,
     empty: bool,
     error: Option<String>,
     pipeline: Option<gpu::Pipeline>,
@@ -449,6 +449,12 @@ impl State {
         pick::footprint_boxes(self.bodies.as_deref(), &pads, footprints)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn selection_frame(&self, highlight: &BTreeSet<u64>) -> Option<Bounds> {
+        let bounds = pick::union(&self.selection_boxes(highlight));
+        (!bounds.is_empty()).then_some(bounds)
+    }
+
     /// Describe this read-only presentation to live clients.
     #[cfg(not(target_arch = "wasm32"))]
     fn inspect(&self, progress: Option<&str>) -> serde_json::Value {
@@ -729,13 +735,12 @@ impl PcbApp {
             return Err("Select something in this view first".into());
         }
         let state = self.views.view_mut(id).and_then(|view| view.render.as_mut()).ok_or("The addressed view closed")?;
-        let frame = pick::union(&state.selection_boxes(&highlight));
-        if frame.is_empty() {
+        if state.selection_frame(&highlight).is_none() {
             return Err("The 3D view has not shown the selected parts yet".into());
         }
         state.fit = false;
         state.partial_fit = None;
-        state.frame = Some(frame);
+        state.frame = Some(highlight);
         state.trace.clear_frames();
         self.repaint_editors(ctx);
         Ok(())
@@ -1274,9 +1279,14 @@ impl PcbApp {
             if std::mem::take(&mut state.fit) {
                 fit_clear(&mut state.camera, bounds, canvas, clear);
                 state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
-            } else if let Some(frame) = state.frame.take() {
-                fit_selection(&mut state.camera, &frame, canvas, &cards);
-                state.partial_fit = None;
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(parts) = state.frame.take()
+                    && let Some(frame) = state.selection_frame(&parts)
+                {
+                    fit_selection(&mut state.camera, &frame, canvas, &cards);
+                    state.partial_fit = None;
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
@@ -1537,6 +1547,7 @@ fn update_trace(
 }
 
 /// Unlike board Fit, a selection can move off the canvas centre to clear floating controls.
+#[cfg(not(target_arch = "wasm32"))]
 fn fit_selection(camera: &mut Camera, bounds: &Bounds, canvas: Rect, cards: &[Rect]) {
     let clear = workspace::catalog::uncovered(canvas, cards);
     let frame = if clear.is_positive() { clear } else { canvas };
@@ -2011,6 +2022,8 @@ mod tests {
         app.preferences.selection_follow = SelectionFollow::Both;
         let params = json!({"view":layout.0,"footprints":[pick::footprint_id(front)]});
         app.run_window_command(&ctx, "view.select_footprints", &params).unwrap();
+        assert_eq!(app.zoom_render_to_selection(&ctx, render).unwrap_err(), "The 3D view has not shown the selected parts yet");
+        assert!(app.views.active.render.as_ref().unwrap().frame.is_none());
         assert!(app.views.reveal_needs_repaint(), "wake a recipient painted before its source");
         for _ in 0..2 {
             assert!(!app.views.take_render_reveal(render, &app.session, SelectionFollow::Both));
@@ -2244,7 +2257,8 @@ mod tests {
         let camera = app.views.view(render).unwrap().render.as_ref().unwrap().camera;
         run(app, "view.zoom_to_selection", json!({"view":render.0})).unwrap();
         let state = app.views.view(render).unwrap().render.as_ref().unwrap();
-        assert_eq!(state.frame, Some(state.bodies.as_ref().unwrap().footprint_bounds(back)));
+        assert_eq!(state.frame, Some(BTreeSet::from([back])));
+        assert_eq!(state.selection_frame(state.frame.as_ref().unwrap()), Some(state.bodies.as_ref().unwrap().footprint_bounds(back)));
         assert!(!state.fit);
         assert_eq!(state.camera, camera);
         run(app, "view.fit", json!({"view":render.0})).unwrap();
@@ -2253,7 +2267,7 @@ mod tests {
         assert!(state.frame.is_none(), "view.fit must clear a pending Zoom to Selection frame");
         run(app, "view.zoom_to_selection", json!({"view":render.0})).unwrap();
         let state = app.views.view(render).unwrap().render.as_ref().unwrap();
-        assert_eq!(state.frame, Some(state.bodies.as_ref().unwrap().footprint_bounds(back)));
+        assert_eq!(state.frame, Some(BTreeSet::from([back])));
         assert!(!state.fit, "view.zoom_to_selection must clear a pending board fit");
         assert!(state.partial_fit.is_none());
         // Direct State::fit (used by compass Home, nav bar Fit and F key) also clears state.frame.
