@@ -1095,6 +1095,15 @@ fn place_components(
                     continue;
                 }
             }
+        } else if let Some(value) = component.attrs.get("Name").map(|name| name.trim()).filter(|name| !name.is_empty()) {
+            // An ordinary part's `Name` is its printed value (the schematic export writes it
+            // there). Keep it when the native value contract takes it unchanged; otherwise the
+            // part keeps the symbol's default value and the loss is reported.
+            if crate::schematic::check_value(value).is_ok() {
+                params["value"] = json!(value);
+            } else {
+                report.note("component values that are not 1 to 64 characters on one line were replaced by the symbol's default value");
+            }
         }
         builder.apply(PLACE_SYMBOL, params, &format!("placing component {}", component.id))?;
         let project = builder.project()?;
@@ -1278,11 +1287,12 @@ fn wire_page(
             }
         }
     }
-    // Ordinary pins of different parts connect without a wire only where they meet. Rounding
+    // Pins of different parts connect without a wire only where they meet. Rounding
     // must not join pins whose source points differ or separate pins whose source points match.
     let mut native_sources: BTreeMap<Point, (BTreeSet<Point>, BTreeSet<u64>)> = BTreeMap::new();
     let mut source_natives: BTreeMap<Point, (BTreeSet<Point>, BTreeSet<u64>)> = BTreeMap::new();
-    for p in placed.iter().filter(|p| !p.power) {
+    // Power ports join coincident ordinary terminals natively, so they take part too.
+    for p in placed {
         for ((_, native), (_, source)) in p.pins.iter().zip(&p.source_pins) {
             let native_entry = native_sources.entry(*native).or_default();
             native_entry.0.insert(*source);
@@ -1295,7 +1305,7 @@ fn wire_page(
     for (at, (sources, symbols)) in &native_sources {
         if sources.len() > 1 && symbols.len() > 1 {
             refusals.add(format!(
-                "page {:?}: ordinary pins of multiple symbols meet at ({:.2}, {:.2}) mm on the placed sheet but not at one point in the EasyEDA source; rounding would join them, so the contact cannot be represented exactly",
+                "page {:?}: pins of multiple symbols meet at ({:.2}, {:.2}) mm on the placed sheet but not at one point in the EasyEDA source; rounding would join them, so the contact cannot be represented exactly",
                 page.title,
                 at.x_nm as f64 / 1e6,
                 at.y_nm as f64 / 1e6
@@ -1305,7 +1315,7 @@ fn wire_page(
     for (source, (natives, symbols)) in &source_natives {
         if natives.len() > 1 && symbols.len() > 1 {
             refusals.add(format!(
-                "page {:?}: ordinary pins of multiple symbols meet at ({:.2}, {:.2}) mm in the EasyEDA source but not at one point on the placed sheet; rounding would separate them, so the contact cannot be represented exactly",
+                "page {:?}: pins of multiple symbols meet at ({:.2}, {:.2}) mm in the EasyEDA source but not at one point on the placed sheet; rounding would separate them, so the contact cannot be represented exactly",
                 page.title,
                 source.x_nm as f64 / 1e6,
                 source.y_nm as f64 / 1e6
@@ -1449,6 +1459,14 @@ mod tests {
         assert!(notes.iter().any(|note| note.contains("sheet frames and title blocks")), "{notes:?}");
         let named: Vec<String> = project.netlist().unwrap().netlist.nets.iter().flat_map(|net| net.names.clone()).collect();
         assert_eq!(named, vec!["GND".to_owned()]);
+    }
+
+    #[test]
+    fn an_ordinary_components_name_becomes_its_placed_value() {
+        let text = page(r#"{"type":"ATTR","ticket":60,"id":"c1n"}||{"parentId":"c1","key":"Name","value":"10k"}|"#.to_owned().as_str());
+        let imported = import_standalone("Demo", &format!("{text}\n")).unwrap();
+        let values: Vec<String> = imported.project.netlist().unwrap().netlist.components.iter().map(|c| c.value.clone()).collect();
+        assert!(values.contains(&"10k".to_owned()), "{values:?}");
     }
 
     #[test]

@@ -225,10 +225,10 @@ footprint's definition, and the mounting-face mask and paste expansions of a bot
 placement are taken from the pad's bottom overrides as well as the board's bottom
 rules.
 
-Known limit: re-importing the source of a native project that was edited and saved
-produces a project with the same identities, so saving it targets the original
-project's storage baseline. Open the import under a new name or location before
-saving.
+A re-import replaces the open project as one undoable change and marks the session as
+replaced (`Session::project_was_replaced`), so a host retires the previous saved
+location even though the same source regenerates the same identities. Save the
+replacement under a new name or location with Save As.
 
 Unknown record types and documentation-layer graphics that cannot be represented are
 not refused; the import reports them as omissions.
