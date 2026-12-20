@@ -858,10 +858,17 @@ requires a nonempty array. Format 98 also accepts a nonempty array. All other he
 board format is 96 or lower report such a board as saved by a newer release, and removing the last
 waiver returns the board to the format its other records need.
 
+### Jumper waivers
+
+`pcbcraft-board/100` requires at least one saved `jumper_nets` waiver, active or stale. Running
+DRC alone does not change the format. Format 100 allows the other format 99 records, including
+via spans and drill limits, but does not require them. Earlier formats reject both the new
+waiver kind and its `jumper_conflict` field.
+
 A `jumper_nets` waiver adds `jumper_conflict`, a 32-byte SHA-256 digest of the ordered compact
 JSON `nets` entries (index, name, terminals, pad numbers and `network`). The `network` digest
 binds the full accepted net record, live symbol-pin membership and names, or stable board-local
-membership, tagged by source. Missing and pre-binding digests cannot waive a conflict. Earlier readers of format 97 that do not recognize `jumper_nets` reject the board.
+membership, tagged by source. Missing and pre-binding digests cannot waive a conflict.
 To downgrade, open it in a supporting build, remove all `jumper_nets` waivers (including stale
 ones) in the DRC card or with `pcb.remove_waiver`, and save before returning to the older build.
 

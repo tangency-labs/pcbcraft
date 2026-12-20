@@ -46,9 +46,10 @@ A jumper waiver checks the whole accepted net, not just the pins on the jumper. 
 PCB update it checks live schematic membership instead; board-only pads use local net IDs.
 Changing a remote connection can require fresh approval even if the net name stays the same.
 Changing the source from live to accepted or renumbering a net can also require a new review. Waiving a jumper does not allow conflicting copper to be exported.
-Before opening the project in a build without `jumper_nets` support, use a supporting build to
-remove **both active and stale** jumper waivers and save again. Otherwise the older build can
-reject the whole board. Running DRC alone does not save a waiver.
+
+Saving a jumper waiver requires `pcbcraft-board/100`. Running DRC alone does not change the
+board format. To return to an older build, remove **both active and stale** jumper waivers
+and save again. The board then uses the format required by its remaining features.
 
 ## What cannot be waived
 
