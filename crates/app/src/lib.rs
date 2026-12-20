@@ -29,6 +29,7 @@ mod board_dimensions;
 mod board_drawing;
 mod board_drc;
 mod board_dxf;
+mod board_fanout;
 mod board_fills;
 mod board_mass;
 mod board_measure;
@@ -462,6 +463,8 @@ enum Dialog {
     OutlineCorners(Box<board_outline_corners::Edit>),
     /// The length and corner change of each net before Straighten Tracks is applied.
     StraightenTracks(Box<board_straighten::Edit>),
+    /// Preview of the selected pads' proposed plane connections.
+    Fanout(Box<board_fanout::Edit>),
     /// Choice of the properties other board objects must share to be selected.
     SelectMatching(Box<board_select_matching::Edit>),
     /// Settings of a new QR code, before the click that places it.
@@ -1703,6 +1706,7 @@ impl PcbApp {
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
+            Dialog::Fanout(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -3988,6 +3992,7 @@ impl PcbApp {
             Dialog::Versions(edit) => self.versions_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::StraightenTracks(edit) => self.straighten_tracks_dialog(ctx, edit),
+            Dialog::Fanout(edit) => self.fanout_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
