@@ -1145,6 +1145,9 @@ impl Keymap {
                 continue;
             }
             let raw = *modifiers;
+            if suppress_altgr_key(*key, raw, altgr, windows) {
+                continue;
+            }
             let normalized = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
             let chord_key = ChordKey { key: *key, pressed: true, repeat: *repeat, raw, modifiers: normalized };
             if let Some(id_index) = ids.iter().position(|id| self.matches_chord_key(id, chord_key)) {
@@ -3746,6 +3749,29 @@ mod tests {
         assert!(!keys[1].pressed);
         assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_ADD_TEXT, true, false, &[]));
         assert!(!km.matches_with_mode_on(SCHEMATIC_DRAW_WIRE, &input, MatchMode::Logical, true));
+    }
+
+    #[test]
+    fn nav_mode_leaves_windows_altgr_chords_unconsumed_even_with_raw_ctrl_alt() {
+        let ids = [VIEW_PAN_MODE, VIEW_ORBIT_MODE, VIEW_ZOOM_MODE];
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(VIEW_PAN_MODE, "Ctrl+Alt+F9", true), Ok(()));
+        let ctrl_alt = egui::Modifiers::CTRL | egui::Modifiers::ALT | egui::Modifiers::COMMAND;
+        for already_down in [true, false] {
+            let mut input = input_with(vec![pressed(egui::Key::F9, ctrl_alt)]);
+            if already_down {
+                input.keys_down.insert(egui::Key::AltRight);
+            } else {
+                input.events.insert(0, pressed(egui::Key::AltRight, egui::Modifiers::NONE));
+            }
+            let events = input.events.clone();
+            assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), None);
+            assert_eq!(input.events, events);
+        }
+
+        let mut input = input_with(vec![pressed(egui::Key::F9, ctrl_alt)]);
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), Some((0, false)));
+        assert!(input.events.is_empty());
     }
 
     #[test]
