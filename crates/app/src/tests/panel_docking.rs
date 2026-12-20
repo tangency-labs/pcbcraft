@@ -188,6 +188,43 @@ fn compact_drc_card_stacks_below_right_docked_selection_filters() {
     assert!((drc.top() - filters.bottom()).abs() < 1.0, "DRC starts right under the filters: {filters:?} {drc:?}");
 }
 
+/// The same per-view inspector follows the available pane, not the monitor.
+#[test]
+fn drc_embedded_lower_sash_and_explicit_dock_survive_workspace_resize() {
+    let mut h = fixture(true);
+    h.state_mut().preferences.panel_style = PanelStyle::Compact;
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
+    h.state_mut().views.active.board.drc.open = true;
+    h.run();
+    let wide = card_rect(&h, "Collapse DRC");
+    assert!(wide.width() < 400.);
+    let board = h.state().views.active.id();
+    h.state_mut().views.open_at(board, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
+    h.state_mut().views.bind(board);
+    h.set_size(egui::vec2(1160., 940.));
+    h.run();
+    let lower = card_rect(&h, "Collapse DRC");
+    assert!(lower.width() > wide.width());
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(lower.top() > canvas.center().y - 0.11 * canvas.height());
+    assert!((lower.bottom() - canvas.bottom()).abs() < 1.);
+    h.get_by_label("Resize DRC height").focus();
+    h.run();
+    h.key_press(egui::Key::ArrowDown);
+    h.run();
+    let resized = card_rect(&h, "Collapse DRC");
+    assert!(resized.height() < lower.height());
+    click(&mut h, "Collapse DRC");
+    assert!(card_rect(&h, "Expand DRC").height() < resized.height());
+    click(&mut h, "Expand DRC");
+    assert_eq!(card_rect(&h, "Collapse DRC"), resized);
+    click(&mut h, "DRC position");
+    click(&mut h, "Dock right");
+    h.set_size(egui::vec2(1100., 900.));
+    h.run();
+    assert_eq!(card_rect(&h, "Collapse DRC").width(), wide.width());
+}
+
 /// The whole card around the header control labelled `label`: the smallest visible area holding it.
 fn card_rect(h: &Harness<'_, PcbApp>, label: &str) -> egui::Rect {
     let header = h.get_by_label(label).rect();

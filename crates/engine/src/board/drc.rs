@@ -701,7 +701,7 @@ impl Findings {
         let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
         let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
         let end = offset.saturating_add(listed.len());
-        let more = end < self.total;
+        let more = !missing_boundary && end < self.total;
         let next = listed.last().filter(|_| more).map(|(key, violation)| Cursor::boundary(key, violation));
         let total: usize = self.overall_counts.values().sum();
         let warnings: usize = self.overall_counts.iter().filter(|(kind, _)| kind.is_incomplete()).map(|(_, n)| n).sum();

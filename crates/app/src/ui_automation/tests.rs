@@ -1545,6 +1545,12 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     finish_card_check(&mut h);
     assert_eq!(listed(&h).0, 0);
     assert!(h.query_by_label(&format!("{MAX_LISTED} of {total}")).is_some());
+    let last_row = format!("{prefix}finding:{}", MAX_LISTED - 1);
+    assert_eq!(enabled(&mut h, &last_row), Some(true));
+    click_handle(&mut h, "board_drc:collapse");
+    click_handle(&mut h, "board_drc:collapse");
+    assert_eq!(enabled(&mut h, &last_row), Some(true), "reopening preserves the scrolled page");
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(MAX_LISTED - 1));
     h.key_press(egui::Key::F3);
     h.run();
     finish_card_check(&mut h);

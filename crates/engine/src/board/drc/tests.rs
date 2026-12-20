@@ -249,6 +249,45 @@ fn filtered_clearance_pages_match_across_reruns() {
     assert_eq!(run(json!({"kinds":["clearance","short"],"nets":["missing","N1"]}))["violations"], all["violations"]);
 }
 
+/// Identical coordinates and a long common item prefix must not conflate
+/// two islands, nor two rows distinguished only by discovery order.
+#[test]
+fn compact_unconnected_boundaries_restore_item_and_ordinal_ties() {
+    let s = routed_fixture();
+    let board = view(&s);
+    let stream = |page| {
+        let mut found = Findings::new(page);
+        found.filter.kinds.insert(Kind::Unconnected);
+        for (ordinal, suffix) in ["b", "a", "a", "c"].into_iter().enumerate() {
+            let mut items: Vec<_> = (0..400).map(|i| Uuid::from_u128(i).to_string()).collect();
+            items.push(suffix.into());
+            found.push(Violation {
+                kind: Kind::Unconnected,
+                message: ordinal.to_string(),
+                at: Point { x_nm: 0, y_nm: 0 },
+                items,
+                clearance: None,
+                nets: vec![],
+                measure: None,
+            });
+        }
+        found
+    };
+    let mut page = Page { limit: 1, ..Page::default() };
+    for (offset, expected) in [1, 2, 0, 3].into_iter().enumerate() {
+        let mut found = stream(page);
+        if offset > 0 {
+            assert!(found.listed.is_empty());
+            found = stream(found.replay().unwrap());
+        }
+        let report = found.finish(board, board.effective_rules(), None);
+        assert_eq!(report.offset, offset);
+        assert_eq!(report.violations[0].message, expected.to_string());
+        assert_eq!(report.next.is_none(), offset == 3);
+        page = report.next.map_or_else(Page::default, |next| Page::from_params(&json!({"limit":1,"after":next})).unwrap());
+    }
+}
+
 /// The short's UUIDs alone would overflow the wire limit. The continuation must
 /// recover its full key, not compare a digest or truncated prefix against item IDs.
 #[test]
