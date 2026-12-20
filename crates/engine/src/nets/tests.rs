@@ -11,6 +11,7 @@ mod appearance;
 mod codec;
 mod numbering;
 mod pair_commands;
+mod pair_proposal;
 mod pairs;
 mod properties;
 mod reconciliation;

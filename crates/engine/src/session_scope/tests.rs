@@ -212,6 +212,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | part_groups::INSPECT_GROUPS
             | part_instances::INSPECT_FIELDS
             | INSPECT_LAYER_GROUPS
+            | board::preroute::PREROUTE_CHECK
             | board::census::CENSUS
             | sources::LIST
             | sources::AVAILABLE_REVISIONS
@@ -236,7 +237,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             crate::review_comments::LIST => json!({}),
             parameters::LIST => json!({"scope":"project"}),
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
-            annotation::PREVIEW => json!({"expected_revision":revision}),
+            annotation::PREVIEW | nets::PROPOSE_PAIRS => json!({"expected_revision":revision}),
             sheet_split::PREVIEW => json!({"items":{"symbols":[symbol.id()],"wires":[]},"name":"Split","expected_revision":revision}),
             sheet_split::PREVIEW_MERGE => {
                 // A read: this one-sheet fixture has no child sheet to merge, so both hosts must
@@ -426,6 +427,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
+            sources::PART_PIN_MAP => json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"package":"0603"}),
             sources::REVIEW_PACKAGE_MAP => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
             sources::READ_SYMBOL => json!({"symbol":symbol.id()}),
             sources::PARSE_QUANTITY => json!({"quantity":"resistance","value":"100 mΩ"}),
@@ -623,6 +625,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             assert_eq!(actual["wire_cleanup"]["after"]["bends"], 0);
             assert_eq!(actual["wire_cleanup"]["wires"].as_array().map(Vec::len), Some(1));
         }
+        if id == sources::PART_PIN_MAP {
+            assert_eq!(actual["rows"].as_array().map(Vec::len), Some(2));
+            assert_eq!(actual["rows"][0]["pads"], json!(["1"]));
+            assert_eq!(actual["unconnected_pads"], json!([]));
+        }
         if id == sources::PREVIEW_PIN_REMAP {
             assert_eq!(actual["changes"][0]["after"], "7");
             assert_eq!(actual["saved"], false);
@@ -662,8 +669,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             // The closed outline drawing supplies the native board datum.
             assert_eq!(actual["features"].as_array().map(Vec::len), Some(1), "{actual}");
         }
-        // Assembly profile preview returns its data only via execute, including in MCP.
-        if id != PREVIEW_ASSEMBLY_PROFILE {
+        // Assembly profile preview and pair suggestions return data only via execute, including in MCP.
+        if id == nets::PROPOSE_PAIRS {
+            let result = reader.apply(id, &params).err().map(|error| error.code());
+            assert_eq!(result, Some(ErrorCode::Unavailable), "{id}");
+        } else if id != PREVIEW_ASSEMBLY_PROFILE {
             assert_eq!(reader.apply(id, &params).unwrap_or_else(|error| panic!("apply {id}: {error}")), revision, "{id}");
         }
     }

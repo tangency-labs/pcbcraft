@@ -45,7 +45,7 @@ pub enum Connection {
 
 impl Process {
     /// Require nonempty, bounded overrides before storing process intent.
-    pub(super) fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         self != Self::default()
             && self.thermal_spoke_angle_mdeg.is_none_or(|angle| angle < 360_000)
             && self.clearance_nm.is_none_or(|value| (0..=MAX_OFFSET_NM).contains(&value))
@@ -96,7 +96,7 @@ impl Process {
     /// Resolve an affected inherited face in footprint coordinates. Explicit apertures and
     /// separate paste openings outrank the process defaults. The nested option distinguishes
     /// inherited behavior from an opening that an offset closes.
-    pub(super) fn derived_aperture(self, pad: &RectPad, mounting: bool, paste: bool) -> Result<Option<Option<OffsetLand>>, &'static str> {
+    pub(crate) fn derived_aperture(self, pad: &RectPad, mounting: bool, paste: bool) -> Result<Option<Option<OffsetLand>>, &'static str> {
         let (margin, ratio) = if paste {
             (self.paste_margin_nm.unwrap_or(0), f64::from(self.paste_ratio_ppm.unwrap_or(0)) / 1_000_000.)
         } else {

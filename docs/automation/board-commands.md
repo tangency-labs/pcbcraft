@@ -308,6 +308,32 @@ dialog is open; edits remain blocked by the dialog.
 
 ## Differential pairs
 
+`nets.propose_pairs` reads `expected_revision` (encoded as an unsigned 64-bit
+JSON integer token without a fraction or exponent) and returns `revision` and
+`pair_proposal` even with `inspect: false`. It is also available in a
+`--read-only` session and runs through the live editor's deferred worker queue
+without consuming a commit grant. The proposal has `pairs` (each with `name`,
+`positive` and `negative` net UUIDs, and the two literal suffixes in `pattern`)
+and `skipped` (each with a matched `name`, `net` UUID or `null`, typed `anchor`,
+and `reason`). Omit both suffix arguments for `_P`/`_N`, `+`/`-`, `_DP`/`_DN`;
+supply both `positive_suffix` and `negative_suffix` to replace the defaults with
+one custom pattern. Suffixes are case-sensitive literal text of 1–32 Unicode
+code points, without surrounding Unicode whitespace or control characters, and
+neither suffix can end with the other. Names without a matching suffix are not
+listed. Local labels and ports match only within their declaring sheet
+occurrence; explicitly global labels and power names use the project-wide
+namespace.
+
+Skipped reasons are `missing_partner`, `already_paired`, `partner_already_paired`,
+`needs_persistent_id`, `partner_needs_persistent_id`, `ambiguous_match` or
+`invalid_pair_name`. Competing spellings and distinct electrical partners are
+ambiguous, even when one partner is local and the other is global. Equivalent
+local, hierarchical cross-sheet, or global declarations for the same two
+electrical nets count as one match. More than 4096 matching nets returns
+`cap_exceeded` instead of an incomplete list. The query never creates a pair,
+changes history, or promotes a derived net; create any reviewed pair separately
+with `nets.create_pair` and a current revision.
+
 `nets.create_pair`, `nets.update_pair` and `nets.remove_pair` take
 `expected_revision` and a `pair` UUID. Encode the revision as an unsigned
 64-bit JSON integer token without a fraction or exponent: for instance, `1`,

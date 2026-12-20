@@ -953,6 +953,14 @@
                 ],
                 "type": "string"
               },
+              "hole.annular_ring.non_plated": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
               "package.pad.not_in_footprint": {
                 "enum": [
                   "error",
@@ -981,10 +989,26 @@
                 ],
                 "type": "string"
               },
+              "pad.annular_ring.plated": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
               "pad.number.repeated": {
                 "enum": [
                   "error",
                   "warning"
+                ],
+                "type": "string"
+              },
+              "pad.paste.area_ratio": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
                 ],
                 "type": "string"
               },
@@ -1909,6 +1933,40 @@
         "required": [
           "quantity",
           "value"
+        ],
+        "type": "object"
+      }
+    },
+    "library.part_pin_map": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "definition_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "library": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "package": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "library",
+          "definition",
+          "definition_revision",
+          "package"
         ],
         "type": "object"
       }
@@ -3946,6 +4004,46 @@
         "required": [
           "expected_revision",
           "anchor"
+        ],
+        "type": "object"
+      }
+    },
+    "nets.propose_pairs": {
+      "params": {
+        "additionalProperties": false,
+        "dependentRequired": {
+          "negative_suffix": [
+            "positive_suffix"
+          ],
+          "positive_suffix": [
+            "negative_suffix"
+          ]
+        },
+        "properties": {
+          "expected_revision": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "negative_suffix": {
+            "maxLength": 32,
+            "minLength": 1,
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+            },
+            "type": "string"
+          },
+          "positive_suffix": {
+            "maxLength": 32,
+            "minLength": 1,
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision"
         ],
         "type": "object"
       }
@@ -18145,6 +18243,28 @@
           "units",
           "closed"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.preroute_check": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "grid_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -40316,6 +40436,115 @@
         },
         "required": [
           "part"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.part_pin_map": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "action": {
+                "enum": [
+                  "preview",
+                  "apply"
+                ]
+              }
+            },
+            "required": [
+              "edit"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "edit"
+              ]
+            },
+            "properties": {
+              "action": {
+                "const": "cancel"
+              }
+            }
+          }
+        ],
+        "properties": {
+          "action": {
+            "enum": [
+              "preview",
+              "apply",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "document": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "edit": {
+            "additionalProperties": false,
+            "properties": {
+              "new_pad": {
+                "maxLength": 8,
+                "minLength": 1,
+                "not": {
+                  "pattern": "[^A-Za-z0-9+_-]"
+                },
+                "type": "string"
+              },
+              "old_pad": {
+                "maxLength": 8,
+                "minLength": 1,
+                "not": {
+                  "pattern": "[^A-Za-z0-9+_-]"
+                },
+                "type": "string"
+              },
+              "package": {
+                "maxLength": 64,
+                "minLength": 1,
+                "not": {
+                  "pattern": "[^a-z0-9-]"
+                },
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "released": {
+                "enum": [
+                  "swap",
+                  "unconnected"
+                ]
+              },
+              "terminal": {
+                "maxLength": 8,
+                "minLength": 1,
+                "not": {
+                  "pattern": "[^A-Za-z0-9+_-]"
+                },
+                "type": "string"
+              }
+            },
+            "required": [
+              "package",
+              "terminal",
+              "old_pad",
+              "new_pad",
+              "released"
+            ],
+            "type": "object"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document",
+          "expected_revision",
+          "action"
         ],
         "type": "object"
       },
