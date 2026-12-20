@@ -176,8 +176,9 @@ Passing an existing symbol `item` to `library.preview_pin_table` (or reopening t
 dialog on an existing symbol) previews the re-import without editing the symbol. The diff
 matches pins by terminal number and reports added, removed and modified pins (name, electrical
 type, unit, side or alternate functions), unit additions and removals, and existing `(unit, object)`
-primitive references. The first unit in the table becomes the default, and units are drawn in
-order of first appearance. The preview reports changes to the default and drawing order even
+primitive references. The first unit in the table becomes both the active drawing in the editor
+and the default for new placements. Units are drawn in order of first appearance. The preview
+reports changes to the active drawing, placement default and drawing order separately, even
 when no pins change. Generating the symbol removes alternate pin functions even when the table
 is unchanged. The dialog lists affected terminal numbers above the change rows.
 `has_terminal_number_changes` flags additions or removals so renumbering can be reviewed

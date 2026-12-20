@@ -873,6 +873,9 @@ impl PcbApp {
                                 diff.unchanged_count,
                             ));
                         }
+                        if let Some(change) = &diff.active_unit_change {
+                            ui.label(format!("Active unit: {} → {}", change.before, change.after));
+                        }
                         if let Some(change) = &diff.default_unit_change {
                             ui.label(format!("Default unit: {} → {}", change.before, change.after));
                         }
@@ -2481,7 +2484,15 @@ mod tests {
         h.run();
         click(&mut h, "Generate symbol");
         h.run();
+        let rev = h.state().library_editors.documents.get(&doc_id).unwrap().session.revision();
+        h.state_mut().library_editors.edit(doc_id, rev, Action::SelectUnit { unit: "io".into() }).unwrap();
         h.state_mut().begin_library_pin_table(doc_id).unwrap();
+        h.run();
+        h.get_by_label("Unit changes only · 4 unchanged pins").scroll_to_me();
+        h.run();
+        h.get_by_label("Active unit: io → power");
+        assert!(h.query_by_label_contains("Default unit:").is_none());
+
         let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
             panic!("expected pin table dialog");
         };
@@ -2492,6 +2503,7 @@ mod tests {
         h.run();
         h.get_by_label("Unit changes only · 4 unchanged pins").scroll_to_me();
         h.run();
+        assert!(h.query_by_label_contains("Active unit:").is_none());
         h.get_by_label("Default unit: power → io");
         h.get_by_label("Unit order: power, io → io, power");
     }

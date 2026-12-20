@@ -63,17 +63,45 @@ fn default_and_drawing_order_are_compared_independently_of_pin_changes() {
     assert_eq!(order.before, ["bank-1", "bank-3", "bank-2"]);
     assert_eq!(order.after, ["bank-1", "bank-2", "bank-3"]);
 
-    symbol.unit_order.swap(1, 2);
-    let other = symbol.other_units.remove("bank-2").unwrap();
-    symbol.other_units.insert(symbol.unit.clone(), std::mem::replace(&mut symbol.objects, other));
-    symbol.unit = "bank-2".into();
-    let default_only = parsed.diff_against(&symbol).unwrap().unwrap();
-    assert!(!default_only.is_empty());
-    assert!(default_only.changes.is_empty());
-    assert!(default_only.unit_order_change.is_none());
-    let default = default_only.default_unit_change.unwrap();
-    assert_eq!(default.before, "bank-2");
-    assert_eq!(default.after, "bank-1");
+    assert!(order_only.active_unit_change.is_none());
+}
+
+#[test]
+fn selecting_a_drawing_does_not_change_the_placement_default() {
+    let csv = "Number,Name,Type,Unit,Side\n1,VCC,power_in,power,top\n2,TX,output,io,right\n";
+    let mut editor = Editor::new(generate_symbol(csv), false).unwrap();
+    editor.execute(editor.revision(), Action::SelectUnit { unit: "io".into() }).unwrap();
+    let symbol = editor.snapshot();
+    assert_eq!(symbol.unit, "io");
+    assert_eq!(symbol.symbol().unwrap().unit_id(), "power");
+
+    let same = preview(csv, Delimiter::Comma, true, None).diff_against(&symbol).unwrap().unwrap();
+    assert!(!same.is_empty());
+    assert!(same.changes.is_empty());
+    assert!(same.default_unit_change.is_none());
+    assert!(same.unit_order_change.is_none());
+    let active = same.active_unit_change.unwrap();
+    assert_eq!(active.before, "io");
+    assert_eq!(active.after, "power");
+
+    let reversed = "Number,Name,Type,Unit,Side\n2,TX,output,io,right\n1,VCC,power_in,power,top\n";
+    let diff = preview(reversed, Delimiter::Comma, true, None).diff_against(&symbol).unwrap().unwrap();
+    assert!(diff.changes.is_empty());
+    assert!(diff.active_unit_change.is_none());
+    let default = diff.default_unit_change.unwrap();
+    assert_eq!(default.before, "power");
+    assert_eq!(default.after, generate_symbol(reversed).symbol().unwrap().unit_id());
+    let order = diff.unit_order_change.unwrap();
+    assert_eq!(order.before, ["power", "io"]);
+    assert_eq!(order.after, ["io", "power"]);
+
+    // With no explicit order, native export uses sorted keys even if power is active.
+    let mut legacy = generate_symbol(csv);
+    legacy.unit_order.clear();
+    assert_eq!(legacy.symbol().unwrap().unit_id(), "io");
+    let diff = preview(csv, Delimiter::Comma, true, None).diff_against(&legacy).unwrap().unwrap();
+    assert!(diff.active_unit_change.is_none());
+    assert_eq!(diff.default_unit_change.unwrap().before, "io");
 }
 
 #[test]

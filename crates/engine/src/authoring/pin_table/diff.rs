@@ -78,7 +78,7 @@ pub struct PinChange {
     pub existing_objects: Vec<ExistingPinRef>,
 }
 
-/// A change to the default unit or the ordered list of drawings.
+/// A change to the active drawing, placement default or ordered list of drawings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UnitChange<T> {
     pub before: T,
@@ -97,6 +97,7 @@ pub struct SymbolDiff {
     pub has_terminal_number_changes: bool,
     pub added_units: Vec<String>,
     pub removed_units: Vec<String>,
+    pub active_unit_change: Option<UnitChange<String>>,
     pub default_unit_change: Option<UnitChange<String>>,
     pub unit_order_change: Option<UnitChange<Vec<String>>>,
     pub changes: Vec<PinChange>,
@@ -109,6 +110,7 @@ impl SymbolDiff {
         self.changes.is_empty()
             && self.added_units.is_empty()
             && self.removed_units.is_empty()
+            && self.active_unit_change.is_none()
             && self.default_unit_change.is_none()
             && self.unit_order_change.is_none()
     }
@@ -315,10 +317,6 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
         }
     }
 
-    // Generation makes the first unit named in the table the default. The current
-    // default can differ from the first drawing, so compare them independently.
-    let default_unit_change =
-        incoming_units.first().filter(|unit| **unit != item.unit).map(|unit| UnitChange { before: item.unit.clone(), after: unit.clone() });
     let added_units = incoming_units.iter().filter(|unit| !existing_unit_set.contains(unit.as_str())).cloned().collect();
     let removed_units = existing_unit_order
         .iter()
@@ -332,6 +330,14 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
     if item.unit_order.is_empty() {
         existing_unit_order.sort_unstable();
     }
+    // Generation selects the first incoming drawing and makes it the placement default.
+    // Selecting a drawing in the editor does not change the existing placement default.
+    let change_to_first = |before: &str| {
+        let after = incoming_units.first()?;
+        (before != after).then(|| UnitChange { before: before.to_owned(), after: after.clone() })
+    };
+    let active_unit_change = change_to_first(&item.unit);
+    let default_unit_change = existing_unit_order.first().copied().and_then(change_to_first);
     let unit_order_change = (existing_unit_order != incoming_units)
         .then(|| UnitChange { before: existing_unit_order.into_iter().map(str::to_owned).collect(), after: incoming_units });
 
@@ -345,6 +351,7 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
         has_terminal_number_changes: added_count > 0 || removed_count > 0,
         added_units,
         removed_units,
+        active_unit_change,
         default_unit_change,
         unit_order_change,
         changes,
