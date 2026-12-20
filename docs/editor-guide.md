@@ -1591,7 +1591,8 @@ names; review what you are sharing before sending files to a fabricator.
 
 In Output Setup, select **Replace Gerber net names** for a one-off ZIP from the
 displayed configuration, or call `pcb.export_fabrication` with `neutral_net_names: true`.
-The option defaults to off and is not saved in recipes. The manifest records
+The option defaults to off and is not saved in recipes. **Publish as folder…**
+is disabled while it is selected because folders use saved recipes. The manifest records
 `neutral_net_names: true` without the mapping. A separate IPC-D-356A test netlist
 still uses design names. Each distinct net name on the
 board's copper is then written as `N1`, `N2`, ... in ascending order of the

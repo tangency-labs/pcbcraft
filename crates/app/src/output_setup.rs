@@ -398,13 +398,17 @@ impl PcbApp {
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            let (can_publish, tooltip) = folder_publish_state(
-                                board_outputs::package::FOLDER_PUBLICATION_SUPPORTED,
-                                valid,
-                                supported,
-                                self.fabrication_exports.busy() || self.files.busy(),
-                                saved_unmodified,
-                            );
+                            let (can_publish, tooltip) = if draft.neutral_net_names {
+                                (false, Some(NEUTRAL_ZIP_ONLY))
+                            } else {
+                                folder_publish_state(
+                                    board_outputs::package::FOLDER_PUBLICATION_SUPPORTED,
+                                    valid,
+                                    supported,
+                                    self.fabrication_exports.busy() || self.files.busy(),
+                                    saved_unmodified,
+                                )
+                            };
                             let mut folder = controls::form_button(ui, can_publish, "Publish as folder…", format!("{scope}:publish_folder"));
                             if let Some(tip) = tooltip {
                                 folder = folder.on_disabled_hover_text(tip);
@@ -595,7 +599,10 @@ impl PcbApp {
     /// Capture one saved, unmodified recipe run and publish it as an atomic folder through the
     /// existing single export slot. Unsaved or modified drafts are refused before capture.
     #[cfg(not(target_arch = "wasm32"))]
-    fn publish_output_folder(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
+    pub(super) fn publish_output_folder(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
+        if draft.neutral_net_names {
+            return Err(NEUTRAL_ZIP_ONLY.into());
+        }
         if !board_outputs::package::FOLDER_PUBLICATION_SUPPORTED {
             return Err(board_outputs::package::UNSUPPORTED_PLATFORM_REASON.into());
         }
@@ -636,6 +643,9 @@ impl PcbApp {
         Ok(())
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+const NEUTRAL_ZIP_ONLY: &str = "Replace Gerber net names applies to Generate ZIP only.";
 
 /// Enable "Publish as folder…" only on Linux for a valid, supported, saved and unmodified recipe
 /// while the export slot is idle. Non-Linux native targets show the stub's own refusal reason;

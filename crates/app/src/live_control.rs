@@ -3102,10 +3102,10 @@ mod fabrication_tests {
         app.start_remote_fabrication(&ctx, second, false);
         assert_eq!(busy_reply.try_recv().unwrap()["code"], "busy");
 
-        // Polling to completion yields the exact same neutral report as synchronous execute.
+        // A hidden window must finish the same export without another painted frame.
         let mut polls = 1usize;
         let wire = loop {
-            app.poll_remote_fabrication(&ctx);
+            app.native_project_tick(&ctx, Duration::ZERO);
             polls += 1;
             if let Ok(wire) = reply.try_recv() {
                 break wire;
@@ -5770,6 +5770,7 @@ pub(crate) mod timing_tests {
         while !done.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "live MCP client thread did not finish in time");
             app.poll_remote_check(ctx);
+            app.poll_remote_fabrication(ctx);
             app.poll_remote_copper(ctx);
             app.poll_remote_pair(ctx);
             app.poll_remote_package_completion(ctx);

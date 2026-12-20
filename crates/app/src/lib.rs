@@ -4605,6 +4605,7 @@ impl PcbApp {
         self.discard_stale_package_replacement();
         self.autosave_tick(ctx, now);
         self.poll_remote_check(ctx);
+        self.poll_remote_fabrication(ctx);
         self.poll_remote_copper(ctx);
         self.poll_remote_pair(ctx);
         self.poll_remote_package_completion(ctx);

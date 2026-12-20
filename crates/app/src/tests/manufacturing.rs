@@ -661,6 +661,24 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     click(&mut h, "Save recipe");
     assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "saved unmodified recipe enables folder publish");
 
+    // A one-off ZIP option cannot silently fall back to design names in a folder.
+    click(&mut h, "Replace Gerber net names");
+    assert!(h.get_by_label("Publish as folder…").accesskit_node().is_disabled());
+    h.get_by_label("Publish as folder…").hover();
+    h.run();
+    h.run();
+    let reason = "Replace Gerber net names applies to Generate ZIP only.";
+    assert!(h.query_by_label(reason).is_some());
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let Dialog::OutputSetup(draft) = std::mem::replace(&mut app.dialog, Dialog::None) else { panic!("expected Output Setup") };
+    let content = app.session.project().unwrap().output_recipes()[0].content.clone();
+    assert_eq!(app.publish_output_folder(&ctx, &draft, &content).unwrap_err(), reason);
+    assert!(!app.fabrication_exports.busy());
+    app.dialog = Dialog::OutputSetup(draft);
+    click(&mut h, "Replace Gerber net names");
+    assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled());
+
     // Modifying a field disables folder publish until saved again.
     click(&mut h, "Excellon drill files");
     assert!(h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "modified recipe disables folder publish");
