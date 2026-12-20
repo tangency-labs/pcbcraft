@@ -1618,14 +1618,23 @@ pub(crate) fn verify_publication(request: Request) -> Result<Completion, String>
 /// publication. Otherwise, whether the record is missing, renamed, holds other bytes or can't
 /// be read, the capture is released and the destination reloaded. Writing it later could use
 /// a registration or revision allocation that changed since the capture, and importing again
-/// judges every symbol afresh, reporting saved ones as available.
+/// judges every symbol afresh, reporting saved ones as available. The reload is offered for
+/// adoption only while the folder still holds the captured library; a folder that now holds
+/// another library is left to the person to check and refresh.
 #[cfg(not(target_arch = "wasm32"))]
 fn verify_kicad_symbol(request: Request) -> Completion {
     let root = std::path::Path::new(&request.path);
     match pcbcraft_storage::library::publishing::confirm(root, &request.prepared) {
         Ok(()) => refresh_publication(request),
         Err(error) => {
-            let refresh = pcbcraft_storage::library::load(root).map(Arc::new);
+            let captured = request.prepared.reference().library;
+            let refresh = pcbcraft_storage::library::load(root).map(Arc::new).and_then(|source| {
+                if source.library() == captured {
+                    Ok(source)
+                } else {
+                    Err("the destination folder now holds another library; check it, then refresh the source".into())
+                }
+            });
             Completion::KicadReleased { request, error, refresh }
         }
     }

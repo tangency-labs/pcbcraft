@@ -149,7 +149,7 @@ a registered writable native library, in the desktop app:
 | Parameter | Value |
 | --- | --- |
 | `source` | The destination's source ID |
-| `path` | Absolute path of a `.kicad_sym` file or `.kicad_symdir` folder |
+| `path` | Absolute path of a `.kicad_sym` file or `.kicad_symdir` folder; a `.kicad_sym` file inside a `.kicad_symdir` folder selects the whole folder, so its symbols can extend symbols of the other files |
 | `symbols` | 1 to 500 symbols by KiCad name, each with an optional `copy_as` native ID |
 | `dry_run` | `true` reports what the import would do and writes nothing |
 
@@ -185,17 +185,22 @@ give it a `copy_as` ID that the destination doesn't use yet.
 
 A symbol is also refused when the KiCad library has no symbol of that name,
 when its `copy_as` isn't a valid native ID or is already used in the
-destination, and when another chosen symbol is imported under the same ID.
+destination, and when another chosen symbol is imported under the same ID. So
+repeating an import that saved a symbol under `copy_as` refuses that choice,
+because the copy now uses the ID; it isn't reported as `available`.
 
 While a symbol is `unconfirmed`, the next call, with or without `dry_run`,
 verifies that symbol and imports nothing else, and other publications are
-refused until it is verified. Verifying never writes. When the symbol's file
-holds exactly what the import wrote, the symbol is confirmed. Otherwise, for
+refused until it is verified. Verifying never writes. The symbol is confirmed
+only when the destination's manifest is unchanged and the symbol's file holds
+exactly what the import wrote, and both can be synced to disk. Otherwise, for
 example when the file is missing, was renamed or holds something else, the
 symbol is released and the destination is reloaded, so symbols saved earlier in
-the same import appear in the library. Import again to see what the library
-holds: saved symbols are reported as `available`. The summary is cleared when
-the verification starts; the notice reports its result.
+the same import appear in the library. When the reload fails, the folder now
+holds another library or the library sources changed meanwhile, the notice asks
+you to refresh the source first. Import again to see what the library holds:
+saved symbols are reported as `available`. The summary is cleared when the
+verification starts; the notice reports its result.
 
 ## Coverage
 

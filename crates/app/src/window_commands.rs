@@ -1230,7 +1230,12 @@ mod live {
             summary: "Import chosen symbols of a KiCad symbol library from a local path into a registered writable native source, each as revision 1 of a new native symbol that records its KiCad file, name and content revision. A symbol the destination already holds is reported as available when its content is the same and skipped as different otherwise; copy_as imports it under a new ID instead. Existing symbols never get a new revision. The library is read off the editor loop; the summary arrives in library_editors.publication.kicad_import. While a symbol of an earlier import is unconfirmed, the call, dry run or not, only verifies it without writing: it is confirmed when its record holds the captured bytes and released otherwise.",
             params: &[
                 Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
-                Param { name: "path", summary: "Absolute path of a .kicad_sym file or .kicad_symdir folder", required: true, kind: Kind::Path },
+                Param {
+                    name: "path",
+                    summary: "Absolute path of a .kicad_sym file or .kicad_symdir folder; a .kicad_sym file inside a .kicad_symdir folder selects the whole folder",
+                    required: true,
+                    kind: Kind::Path,
+                },
                 Param {
                     name: "symbols",
                     summary: "The symbols to import by KiCad name, each with an optional copy_as native ID",

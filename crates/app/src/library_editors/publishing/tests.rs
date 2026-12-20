@@ -1491,7 +1491,8 @@ fn an_unwritten_kicad_symbol_is_released_without_writing() {
 }
 
 /// A captured path that holds other bytes is never confirmed or replaced: the capture is
-/// released and the file stays as it is, so later publications go ahead (review of #1471).
+/// released and the file stays as it is, and later imports go ahead and publish new symbols
+/// (review of #1471).
 #[test]
 fn a_kicad_capture_whose_path_holds_other_bytes_is_released() {
     let (mut app, temp) = fixture();
@@ -1515,4 +1516,39 @@ fn a_kicad_capture_whose_path_holds_other_bytes_is_released() {
     live_command(&mut app, &ctx, "app.library_import_kicad_symbols", import).unwrap();
     finish(&mut app, &ctx);
     assert_eq!(kicad_statuses(&app), vec![("R_TEST".into(), "differs".into())]);
+    let new = json!({"source":"workshop-source","path":file,"symbols":[{"name":"R_TEST_1K"}]});
+    live_command(&mut app, &ctx, "app.library_import_kicad_symbols", new).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(kicad_statuses(&app), vec![("R_TEST_1K".into(), "imported".into())]);
+    assert!(root.join("symbols/r-test-1k-r1.json").is_file());
+}
+
+/// When the captured folder now holds another library, the capture is released without
+/// writing, and the reload isn't installed in place of the registered library (review of
+/// #1471).
+#[test]
+fn a_kicad_release_leaves_a_folder_holding_another_library_alone() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let root = temp.path().join("workshop");
+    let library = |app: &PcbApp| {
+        let loaded = app.session.libraries().inspect();
+        loaded.as_array().unwrap().iter().find(|entry| entry["source"] == "workshop-source").unwrap()["library"].clone()
+    };
+    let before = library(&app);
+    app.library_editors.publisher.recovery = Some(kicad_request(&app, &root, "R_TEST", false));
+    let other = pcbcraft_engine::authoring::publishing::new_library("other", "Other", "MIT").unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    pcbcraft_storage::library::publishing::create(&root, &other).unwrap();
+
+    let file = temp.path().join("bench.kicad_sym");
+    std::fs::write(&file, KICAD_SYMBOLS).unwrap();
+    let import = json!({"source":"workshop-source","path":file,"symbols":[{"name":"R_TEST"}]});
+    live_command(&mut app, &ctx, "app.library_import_kicad_symbols", import).unwrap();
+    finish(&mut app, &ctx);
+    let notice = app.library_editors.notice.clone().unwrap_or_default();
+    assert!(notice.contains("now holds another library"), "{notice}");
+    assert!(app.library_editors.publisher.recovery.is_none());
+    assert_eq!(library(&app), before);
+    assert!(!root.join("symbols").exists() || std::fs::read_dir(root.join("symbols")).unwrap().count() == 0);
 }
