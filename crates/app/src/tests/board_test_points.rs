@@ -431,7 +431,7 @@ fn a_mark_keeps_the_unapplied_fields_of_its_pad() {
     assert!(staged(&h), "the mark left the typed width alone");
 
     let revision = h.state().session.revision();
-    let refused = json!({"board":target.board,"target":pad,"purpose":"assembly","sides":"bottom","expected_revision":revision});
+    let refused = json!({"board":target.board,"target":pad,"purpose":"assembly","sides":null,"expected_revision":revision - 1});
     h.state_mut().run(pcbcraft_engine::SET_TEST_POINT, &refused);
     h.run();
     assert!(h.state().message.is_some() && h.state().session.revision() == revision);
