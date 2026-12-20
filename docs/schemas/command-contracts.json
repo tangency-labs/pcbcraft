@@ -22494,6 +22494,65 @@
         "type": "object"
       }
     },
+    "pcb.resolve_bus_connections": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "bus": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "sheet": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "label": {
+                    "pattern": "^net-label-[1-9][0-9]*$",
+                    "type": "string"
+                  },
+                  "sheet": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "sheet",
+                  "label"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bus"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.round_track_corners": {
       "params": {
         "additionalProperties": false,
@@ -28805,6 +28864,49 @@
           "expected_revision",
           "drawing",
           "dimension"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.set_outline_from_drawings": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "drawings": {
+            "items": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "type": "string"
+            },
+            "maxItems": 512,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "drawings"
         ],
         "type": "object"
       }

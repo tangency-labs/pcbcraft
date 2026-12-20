@@ -48,6 +48,7 @@ pub mod phase_timing;
 pub mod pin_functions;
 #[cfg(feature = "plugins")]
 pub mod plugin_host;
+pub mod project_merge;
 pub mod query;
 pub mod review_comments;
 pub mod schematic;
@@ -71,7 +72,7 @@ pub use board::assembly::variants::{
     CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, SET_VARIANT_SUBSTITUTION,
 };
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
-pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION};
+pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION, SET_OUTLINE_FROM_DRAWINGS};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
@@ -415,6 +416,8 @@ enum ParamKind {
     MatchObject,
     /// Unique properties two board objects can share.
     MatchProperties,
+    /// Bus selector: `{name, sheet?}` or `{sheet, label}`.
+    BusSelectionTarget,
     /// Unique item kinds of a schematic sheet inspection.
     SheetKinds,
     /// Zero-based record offset of a paged reply.
@@ -433,6 +436,10 @@ enum ParamKind {
     FillPointLimit,
     /// The most findings and net rows one route-quality report lists.
     RouteQualityLimit,
+    /// 1 to [`board::drawing::MAX_ITEMS`] distinct non-nil drawing UUIDs.
+    DrawingIds,
+    /// A non-nil Board Outline layer UUID.
+    OutlineLayerId,
     DrawingPoints,
     /// The 2 to [`board::zones::reshape::MAX_LINE_POINTS`] vertices of a zone's dividing line.
     SplitLine,
@@ -864,6 +871,7 @@ impl ParamKind {
                 let names = board::matching_objects::Property::ALL.map(board::matching_objects::Property::as_str);
                 json!({"type":"array","minItems":1,"maxItems":names.len(),"uniqueItems":true,"items":{"enum":names}})
             }
+            Self::BusSelectionTarget => board::bus_selection::target_schema(),
             Self::SheetKinds => {
                 let kinds = schematic::sheet_inspect::KINDS;
                 json!({"type":"array","minItems":1,"maxItems":kinds.len(),"uniqueItems":true,"items":{"enum":kinds}})
@@ -885,6 +893,10 @@ impl ParamKind {
             }
             Self::FillPointLimit => json!({"type":"integer","minimum":1,"maximum":board::fill::inspect::MAX_POINTS}),
             Self::RouteQualityLimit => json!({"type":"integer","minimum":1,"maximum":board::route_quality::MAX_LIMIT}),
+            Self::DrawingIds => {
+                json!({"type":"array","minItems":1,"maxItems":board::drawing::MAX_ITEMS,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
+            Self::OutlineLayerId => non_nil_uuid_schema(),
             Self::DrawingPoints => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS);
                 schema["minItems"] = json!(1);
@@ -1719,6 +1731,7 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must list unique properties from net, net_class, layer, width, diameter, drill, footprint, value and side"),
+            Self::BusSelectionTarget => board::bus_selection::validate_target(value),
             Self::SheetKinds => value
                 .as_array()
                 .filter(|kinds| {
@@ -1782,6 +1795,18 @@ impl ParamKind {
             Self::PrintStyle => Err("must be monochrome or color"),
             Self::RouteQualityLimit if value.as_u64().is_some_and(|n| (1..=board::route_quality::MAX_LIMIT as u64).contains(&n)) => Ok(()),
             Self::RouteQualityLimit => Err("must be a whole number from 1 to 500"),
+            Self::DrawingIds => value
+                .as_array()
+                .filter(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= board::drawing::MAX_ITEMS
+                        && ids.iter().all(|id| Self::DrawingId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                })
+                .map(|_| ())
+                .ok_or("must contain 1–512 unique non-nil drawing UUIDs"),
+            Self::OutlineLayerId if Self::DrawingId.validate(value).is_ok() => Ok(()),
+            Self::OutlineLayerId => Err("must identify a Board Outline layer by non-nil UUID"),
             Self::ArcTracks => {
                 if !value.as_array().is_some_and(|arcs| arcs.len() <= board::arc::MAX_ARCS) {
                     return Err("must contain at most 4096 exact circular arc records");
@@ -4983,6 +5008,33 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: SET_OUTLINE_FROM_DRAWINGS,
+        title: "Set Board Outline from Selection",
+        summary: "Set the board outline from selected drawings. Join selected non-copper graphics at exact endpoints into one outer outline with optional cut-outs. Keep true arcs and the source graphics. Invalid topology is refused, with gap ends or branch points named. One undo step; dry_run validates and reports the loops without changes.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "drawings",
+                required: true,
+                summary: "Unique drawing UUIDs on non-copper layers other than Board Outline",
+                kind: ParamKind::DrawingIds,
+            },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Board Outline layer UUID; defaults to the existing closed outline's layer, required if closed contours span layers",
+                kind: ParamKind::OutlineLayerId,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Report the loops and replaced graphics without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: EDIT_OUTLINE_CORNERS,
         title: "Edit Outline Corners",
         summary: "Chamfer or round selected or all straight corners on a closed drawing in one undo step. Round uses tangent arcs on Board Outline. dry_run previews points and arcs.",
@@ -6371,6 +6423,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Only search these physical objects; omit for the whole board",
                 kind: ParamKind::BoardSelection,
+            },
+        ],
+    },
+    Command {
+        id: board::bus_selection::RESOLVE_BUS,
+        title: "Resolve Bus Connections",
+        summary: "Resolve a schematic bus to its board connections and pads. Uses bus name or label ID and preserves written bus order; edits nothing.",
+        params: &[
+            BOARD,
+            Param {
+                name: "bus",
+                required: true,
+                summary: "Bus selector: {\"name\", \"sheet\"?} or {\"sheet\", \"label\"}",
+                kind: ParamKind::BusSelectionTarget,
+            },
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Optional revision to guard against stale reads",
+                kind: ParamKind::Revision,
             },
         ],
     },
@@ -9011,6 +9083,7 @@ impl Session {
             | EDIT_OUTLINE_CORNERS
             | board::artwork_import::IMPORT_ARTWORK
             | SET_OUTLINE_DIMENSION
+            | SET_OUTLINE_FROM_DRAWINGS
             | ALIGN_FOOTPRINTS
             | SWAP_FOOTPRINTS
             | COPY_BLOCK_LAYOUT
@@ -9031,6 +9104,7 @@ impl Session {
             | board::circular_guide::INSPECT_GUIDES
             | board::region::INSPECT_REGION
             | board::matching_objects::FIND_MATCHING
+            | board::bus_selection::RESOLVE_BUS
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
@@ -9619,6 +9693,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.matching_objects(params);
         }
+        if id == board::bus_selection::RESOLVE_BUS {
+            self.validate_project_command(id, params)?;
+            return self.resolve_bus_connections(params);
+        }
         if id == board::via_nets::INSPECT_VIA_CONTACTS {
             self.validate_project_command(id, params)?;
             return self.inspect_via_contacts(params);
@@ -9885,6 +9963,15 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(reply);
+        }
+        if id == SET_OUTLINE_FROM_DRAWINGS {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let result = self.set_outline_from_drawings(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(result);
         }
         if id == APPLY_UPDATE {
             let outcome = self.board_update_apply_outcome(params);
@@ -10500,6 +10587,7 @@ impl Session {
                 | EDIT_OUTLINE_CORNERS
                 | board::artwork_import::IMPORT_ARTWORK
                 | SET_OUTLINE_DIMENSION
+                | SET_OUTLINE_FROM_DRAWINGS
                 | ALIGN_FOOTPRINTS
                 | SWAP_FOOTPRINTS
                 | COPY_BLOCK_LAYOUT
@@ -10519,6 +10607,7 @@ impl Session {
                 | board::circular_guide::INSPECT_GUIDES
                 | board::region::INSPECT_REGION
                 | board::matching_objects::FIND_MATCHING
+                | board::bus_selection::RESOLVE_BUS
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
@@ -11107,6 +11196,9 @@ impl Session {
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => {
                 self.edit_board_drawing(id, params)?;
             }
+            SET_OUTLINE_FROM_DRAWINGS => {
+                self.set_outline_from_drawings(params)?;
+            }
             EDIT_OUTLINE_CORNERS => {
                 self.edit_outline_corners(params)?;
             }
@@ -11165,6 +11257,9 @@ impl Session {
             }
             board::matching_objects::FIND_MATCHING => {
                 self.matching_objects(params)?;
+            }
+            board::bus_selection::RESOLVE_BUS => {
+                self.resolve_bus_connections(params)?;
             }
             board::via_nets::INSPECT_VIA_CONTACTS => {
                 self.inspect_via_contacts(params)?;

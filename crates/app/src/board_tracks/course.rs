@@ -2,11 +2,17 @@
 //! pointer, drawing the centerline up to it, and reading rounded corners from a command's report.
 use super::planning::Bend;
 use super::*;
-use pcbcraft_engine::board::track::{MIN_WIDTH_NM, SidewaysStep, pair_centerline, run_direction, step_ahead};
+use pcbcraft_engine::board::track::{MIN_WIDTH_NM, SidewaysStep, pair_centerline, run_direction, step_ahead_exact};
 use serde_json::Value;
 
-/// A pointer this near the route's line goes straight on instead of stepping sideways: one micrometre.
+/// A pointer this near the route's line goes straight on instead of stepping sideways: one
+/// micrometre, for exact targets such as end pads.
 const SMALLEST_STEP_NM: f64 = 1_000.;
+
+/// Which fraction of the pitch a free pointer may lie beside the route's line and still go
+/// straight on: a quarter, about half a track width. A step that small is barely visible, and a
+/// snapped pointer often lies that far off a centerline that left the grid at the join.
+const SETTLE_PITCH_FRACTION: f64 = 0.25;
 
 /// One pad a track runs from or to: its `{footprint, pad}` address and centre.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,9 +294,10 @@ pub(super) fn centerline_to(points: &[Point], to: Point, bend: Bend, sizes: Size
 
 /// The fixed vertices and sideways steps extended to `to` in `style`: an angle as
 /// [`centerline_to`] draws it, or a step sideways (see [`stepped_to`]). A point that does not lie
-/// ahead can not be reached by a step, so it gets an angle.
-pub(super) fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
-    course_along(points, steps, to, style, extend, None)
+/// ahead can not be reached by a step, so it gets an angle. `free` is a pointer's free point rather
+/// than end pads: the route may then stop short of it, on its own line, but never runs past it.
+pub(super) fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, free: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    course_along(points, steps, to, style, free, None)
 }
 
 /// As [`course_to`]; a step keeps to `along` instead of the run's direction when given, as after a
@@ -300,11 +307,11 @@ fn course_along(
     steps: &[SidewaysStep],
     to: Point,
     style: Style,
-    extend: bool,
+    free: bool,
     along: Option<(f64, f64)>,
 ) -> (Vec<Point>, Vec<SidewaysStep>) {
     if style.offset
-        && let Some(course) = stepped_to(points, steps, to, style, extend, along)
+        && let Some(course) = stepped_to(points, steps, to, style, free, along)
     {
         return course;
     }
@@ -322,11 +329,12 @@ pub(super) fn incoming(points: &[Point], steps: &[SidewaysStep], sizes: Sizes) -
 
 /// As [`course_to`], from a last vertex that has a via pair. A route runs straight on or straight
 /// back from one, so the other leg order is taken when only that runs straight on, and a free point
-/// (`extend`) beside the line, ahead of the via pair or behind it, moves onto it. End pads stay where
-/// they are; the command explains why a turn there is refused.
-pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
-    let Some(d) = incoming(points, steps, style.sizes) else { return course_to(points, steps, to, style, extend) };
-    let chosen = course_along(points, steps, to, style, extend, Some(d));
+/// (`free`) beside the line, ahead of the via pair or behind it, moves onto it: to its projection on
+/// the line, never past it. End pads stay where they are; the command explains why a turn there is
+/// refused.
+pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, free: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    let Some(d) = incoming(points, steps, style.sizes) else { return course_to(points, steps, to, style, free) };
+    let chosen = course_along(points, steps, to, style, free, Some(d));
     let at = points.len().saturating_sub(1);
     let straight_on = |(line, steps): &(Vec<Point>, Vec<SidewaysStep>)| {
         // An early step with sharp corners bends at its own start, so the drawn line decides.
@@ -341,13 +349,13 @@ pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Poin
         return chosen;
     }
     let flipped = Style { bend: Bend { flipped: !style.bend.flipped, ..style.bend }, ..style };
-    let other = course_along(points, steps, to, flipped, extend, Some(d));
+    let other = course_along(points, steps, to, flipped, free, Some(d));
     if straight_on(&other) {
         return other;
     }
     let (unit, last) = ((d.0.round() as i64, d.1.round() as i64), points[at]);
     let ahead = ((to.x_nm - last.x_nm) * unit.0 + (to.y_nm - last.y_nm) * unit.1) / (unit.0.abs() + unit.1.abs());
-    if !extend || ahead == 0 {
+    if !free || ahead == 0 {
         return chosen;
     }
     let on_line = Point { x_nm: last.x_nm + unit.0 * ahead, y_nm: last.y_nm + unit.1 * ahead };
@@ -355,16 +363,22 @@ pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Poin
 }
 
 /// The fixed vertices extended to `to` without a change of direction: straight on, with one step
-/// sideways when `to` lies beside that line. With `extend` the new vertex moves ahead until the
-/// step's bends fit, so a small shift needs no aiming; end pads stay where they are. `None` when `to`
-/// is not ahead of the last vertex. `along`, when given, is the direction to keep instead of the
-/// run's own.
+/// sideways when `to` lies beside that line. `None` when `to` is not ahead of the last vertex.
+/// `along`, when given, is the direction to keep instead of the run's own.
+///
+/// The new vertex never lies farther along the run than `to`. For a `free` point (not end pads):
+/// - one less than [`SETTLE_PITCH_FRACTION`] of the pitch beside the line goes straight on;
+/// - one whose step has no room for its bends before it also goes straight on, to its projection
+///   on the line, so the step comes once the pointer is far enough ahead.
+///
+/// End pads stay where they are, so a step to them is planned even where its bends do not fit, and
+/// the command explains why it is refused.
 fn stepped_to(
     points: &[Point],
     steps: &[SidewaysStep],
     to: Point,
     style: Style,
-    extend: bool,
+    free: bool,
     along: Option<(f64, f64)>,
 ) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
     let last = *points.last()?;
@@ -385,20 +399,19 @@ fn stepped_to(
     if ahead <= 0. {
         return None;
     }
-    let mut end = to;
+    let settle = if free { SMALLEST_STEP_NM.max(style.sizes.pitch_nm as f64 * SETTLE_PITCH_FRACTION) } else { SMALLEST_STEP_NM };
+    let fits = || ahead >= step_ahead_exact(beside, style.sizes.span_nm, style.sizes.radius_nm) as f64 + 2.;
     let (mut points, mut steps) = (points.to_vec(), steps.to_vec());
-    if beside.abs() < SMALLEST_STEP_NM {
-        // Straight on, exactly in the direction of the route.
-        let whole = (ahead / length).round() as i64;
-        end = Point { x_nm: last.x_nm + unit.0 * whole, y_nm: last.y_nm + unit.1 * whole };
+    let end = if beside.abs() < settle || (free && !fits()) {
+        // Straight on, exactly in the direction of the route, to the pointer's projection on it
+        // rounded back towards the last vertex. The allowance keeps an exact projection on a 45°
+        // run, which the square root leaves a hair short, from losing a nanometre.
+        let whole = (ahead / length + 1e-6).floor() as i64;
+        Point { x_nm: last.x_nm + unit.0 * whole, y_nm: last.y_nm + unit.1 * whole }
     } else {
-        let needed = step_ahead(beside.round() as i64, style.sizes.span_nm, style.sizes.radius_nm) as f64 + 2.;
-        if extend && ahead < needed {
-            let farther = ((needed - ahead) / length).ceil() as i64;
-            end = Point { x_nm: end.x_nm + unit.0 * farther, y_nm: end.y_nm + unit.1 * farther };
-        }
         steps.push(SidewaysStep { at: points.len() - 1, early: style.bend.flipped });
-    }
+        to
+    };
     if end != last {
         points.push(end);
     }
@@ -479,6 +492,7 @@ pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pcbcraft_engine::board::track::step_ahead;
 
     /// A point in whole nanometres.
     fn p(x_nm: i64, y_nm: i64) -> Point {
@@ -563,19 +577,22 @@ mod tests {
         assert_eq!(centerline_to(&fixed, p(9_000_000, 3_900_000), across, sizes).len(), 4, "a leg near 45° keeps its corner");
     }
 
-    /// A step keeps the direction, moves ahead until its bends fit, and leaves the next leg going
-    /// the same way. Behind the route and without `offset` the leg is an angle.
+    /// A step keeps the direction and leaves the next leg going the same way; until the pointer is
+    /// far enough ahead for its bends, the route runs straight on to the pointer's projection on its
+    /// line instead of past the pointer. Behind the route and without `offset` the leg is an angle.
     #[test]
     fn a_step_sideways_keeps_the_direction_of_the_route() {
         let style = Style { bend: Bend::default(), offset: true, sizes: sizes(500_000) };
         let fixed = [p(0, 0), p(2_000_000, 0)];
-        let (points, steps) = course_to(&fixed, &[], p(2_100_000, 100_000), style, true);
-        assert_eq!(steps, [SidewaysStep { at: 1, early: false }]);
+        let (short, steps) = course_to(&fixed, &[], p(2_100_000, 100_000), style, true);
+        assert_eq!((short[2..].to_vec(), steps), (vec![p(2_100_000, 0)], vec![]), "no room for the step's bends: straight on to the pointer");
         let needed = step_ahead(100_000, 400_000, 500_000);
-        assert!(points[2].y_nm == 100_000 && (points[2].x_nm - 2_000_000 - needed).abs() < 5, "{points:?}");
+        let far = p(2_000_000 + needed + 10, 100_000);
+        let (points, steps) = course_to(&fixed, &[], far, style, true);
+        assert_eq!((points[2], steps.as_slice()), (far, [SidewaysStep { at: 1, early: false }].as_slice()), "the step ends at the pointer");
         assert!(pair_centerline(&points, &steps, 400_000, 500_000).is_ok());
-        let pads = course_to(&fixed, &[], p(2_100_000, 100_000), style, false).0;
-        assert_eq!(pads[2], p(2_100_000, 100_000), "end pads stay where they are");
+        let (pads, steps_to_pads) = course_to(&fixed, &[], p(2_100_000, 100_000), style, false);
+        assert_eq!((pads[2], steps_to_pads.len()), (p(2_100_000, 100_000), 1), "end pads stay where they are");
 
         let (on, steps) = course_to(&points, &steps, p(9_000_000, 100_200), style, true);
         assert_eq!((on[3], steps.len()), (p(9_000_000, 100_000), 1), "straight on along the new line");
@@ -597,8 +614,81 @@ mod tests {
         assert!(drawn[1].y_nm == 0 && drawn[1].x_nm > 0, "the step still leaves the pads horizontally: {drawn:?}");
 
         let diagonal = [p(0, 0), p(2_000_000, 2_000_000)];
+        let (points, steps) = course_to(&diagonal, &[], p(4_000_000, 3_500_000), style, true);
+        assert_eq!((points[2], steps.len()), (p(4_000_000, 3_500_000), 1));
+        // 71 µm beside a 45° run is less than a quarter pitch: straight on, short of the pointer.
         let (points, steps) = course_to(&diagonal, &[], p(4_000_000, 3_900_000), style, true);
-        assert_eq!((points[2], steps.len()), (p(4_000_000, 3_900_000), 1));
+        assert_eq!((points[2], steps.len()), (p(3_950_000, 3_950_000), 0));
+    }
+
+    /// How far `point` lies along the run that leaves `from` in `direction`, in nanometres.
+    fn along(from: Point, direction: (i64, i64), point: Point) -> f64 {
+        let length = ((direction.0 * direction.0 + direction.1 * direction.1) as f64).sqrt();
+        ((point.x_nm - from.x_nm) * direction.0 + (point.y_nm - from.y_nm) * direction.1) as f64 / length
+    }
+
+    /// User report on 0.3.0: with a sideways step planned for a pointer a few micrometres beside
+    /// the pair's line, the route ran on until the step's rounded bends fitted, millimetres past
+    /// the pointer. The planned end and every point of the drawn centerline now stay at or before
+    /// the pointer along the run, for straight and 45° runs, either step order and any radius;
+    /// a pointer that close goes straight on.
+    #[test]
+    fn a_route_never_runs_past_a_free_pointer() {
+        let runs = [([p(0, 0), p(2_000_000, 0)], (1, 0)), ([p(0, 0), p(-2_000_000, -2_000_000)], (-1, -1))];
+        for (fixed, direction) in runs {
+            let last = fixed[1];
+            for radius in [0, 100_000, 500_000, 1_000_000] {
+                for flipped in [false, true] {
+                    let style = Style { bend: Bend { flipped, ..Bend::default() }, offset: true, sizes: sizes(radius) };
+                    for ahead in [10_000, 200_000, 1_000_000, 5_000_000] {
+                        for beside in [3_000, -3_000, 37_000, 99_000, 150_000, -400_000, 1_200_000] {
+                            // `ahead` along the run and `beside` square to it, on the 45° run per axis.
+                            let to = Point {
+                                x_nm: last.x_nm + direction.0 * ahead - direction.1 * beside,
+                                y_nm: last.y_nm + direction.1 * ahead + direction.0 * beside,
+                            };
+                            let case = format!("radius {radius}, flipped {flipped}, ahead {ahead}, beside {beside}");
+                            let (points, steps) = course_to(&fixed, &[], to, style, true);
+                            let limit = along(last, direction, to) + 1e-6;
+                            let end = *points.last().unwrap();
+                            assert!(along(last, direction, end) <= limit, "{case}: the end {end:?} lies past the pointer {to:?}");
+                            // Per axis on the 45° run, so √2 times farther from the line there.
+                            let scale = ((direction.0 * direction.0 + direction.1 * direction.1) as f64).sqrt();
+                            if (beside.abs() as f64) * scale < 100_000. {
+                                assert!(steps.is_empty(), "{case}: a pointer that close goes straight on: {points:?}");
+                            }
+                            let drawn = pair_centerline(&points, &steps, 400_000, radius);
+                            let drawn = drawn.unwrap_or_else(|error| panic!("{case}: {error}: {points:?} {steps:?}"));
+                            for point in drawn {
+                                assert!(along(last, direction, point) <= limit, "{case}: {point:?} is drawn past the pointer {to:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same rule for a bundle of three tracks, whose outermost tracks are two pitches apart:
+    /// a pointer a few micrometres beside its line, or too close ahead for a step's bends, ends the
+    /// route on its line at the pointer.
+    #[test]
+    fn a_track_group_never_runs_past_a_free_pointer() {
+        let sizes = Sizes { pitch_nm: 400_000, span_nm: 800_000, radius_nm: 500_000 };
+        let style = Style { bend: Bend::default(), offset: true, sizes };
+        let fixed = [p(0, 0), p(0, -2_540_000)];
+        for (to, end) in
+            [(p(3_000, -3_810_000), p(0, -3_810_000)), (p(-5_000, -2_600_000), p(0, -2_600_000)), (p(635_000, -3_000_000), p(0, -3_000_000))]
+        {
+            let (points, steps) = course_to(&fixed, &[], to, style, true);
+            assert_eq!((points[2..].to_vec(), steps), (vec![end], vec![]), "pointer {to:?}");
+        }
+        let needed = step_ahead(635_000, sizes.span_nm, sizes.radius_nm);
+        let to = p(635_000, -2_540_000 - needed - 10);
+        let (points, steps) = course_to(&fixed, &[], to, style, true);
+        assert_eq!((points[2], steps.len()), (to, 1), "with room the step ends at the pointer");
+        let drawn = pair_centerline(&points, &steps, sizes.span_nm, sizes.radius_nm).unwrap();
+        assert!(drawn.iter().all(|point| point.y_nm >= to.y_nm), "{drawn:?}");
     }
 
     /// GUI regression (#85): the start midpoint 37 µm off a 0.127 mm grid with a vertex clicked
