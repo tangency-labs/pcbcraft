@@ -9,7 +9,7 @@ use std::{
 
 use pcbcraft_engine::{
     Session,
-    persistence::{decode, encode_packed},
+    persistence::{decode_packed, encode_packed},
 };
 use serde_json::{Value, json};
 
@@ -91,7 +91,7 @@ fn a_looser_limit_needs_the_option() {
         let import = run(dir.path(), &args);
         assert!(import.status.success(), "{}", text(&import.stderr));
         assert_eq!(text(&import.stdout).contains("kept: board, clearance_nm stays 250000"), options.is_empty(), "{}", text(&import.stdout));
-        let saved = decode(&fs::read(path(output)).unwrap()).unwrap();
+        let saved = decode_packed(&fs::read(path(output)).unwrap()).unwrap().project;
         let board = saved.board_view(saved.board_target().unwrap()).unwrap();
         assert_eq!(board.effective_rules().values.clearance_nm, clearance_nm);
     }
