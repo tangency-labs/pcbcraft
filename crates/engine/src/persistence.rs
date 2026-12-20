@@ -22,14 +22,15 @@ pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_p
 mod documents;
 #[cfg(test)]
 pub(crate) use documents::{
-    BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT,
-    MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
-    POUR_KEEPOUT_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT,
-    ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT, historical_documents, take_board_record_writes,
+    BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, HATCHED_ZONE_BOARD_FORMAT,
+    LOCAL_NETS_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT,
+    PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, READABLE_TEXT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT,
+    STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT,
+    decode_documents_with_relation_policy, historical_documents, take_board_record_writes,
 };
 pub(crate) use documents::{
-    BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, check_board_document_size, check_documents_size,
-    document_row_framing_bytes,
+    BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size, check_documents_size,
+    document_row_framing_bytes, newest_format, oldest_written_format, simulation_setup_flagged,
 };
 pub mod layout;
 mod part_group_storage;
@@ -173,10 +174,19 @@ struct Document {
     #[serde(default, deserialize_with = "present")]
     numeric_id_high_water: Option<u64>,
     /// One saved copy per definition the components use: a symbol file plus its `library`.
+    #[serde(deserialize_with = "read_inline_symbol_json")]
     symbol_definitions: Vec<serde_json::Value>,
     components: Vec<ComponentRecord<'static>>,
     sheet: Sheet,
     board: Option<BoardRecords>,
+}
+
+/// Apply the pinned symbol JSON checks to original bytes in historical inline projects too.
+fn read_inline_symbol_json<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error> {
+    Vec::<&serde_json::value::RawValue>::deserialize(deserializer)?
+        .into_iter()
+        .map(|raw| crate::library::parse_symbol_json(raw.get().as_bytes()).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 /// A format 2 or 3 document, which named starter definitions without saving copies; read only
@@ -555,6 +565,9 @@ impl Encoder {
         }
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
+        }
+        if !project.decoupling.is_empty() {
+            return Err("Decoupling ties require split documents or a packed archive.".into());
         }
         if project.owns_comments {
             return Err("Review comments require split documents or a packed archive.".into());
@@ -1194,6 +1207,7 @@ fn validate_with_hierarchy(
         pin_functions: Arc::default(),
         units: Arc::new(units),
         page_reference_settings: None,
+        decoupling: Arc::default(),
         page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),

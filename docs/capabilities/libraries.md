@@ -149,10 +149,28 @@ header maps by a value heuristic: a `Bank` column maps only when its values look
 names (a numeric `Bank` column never maps), and a `Part`, `Section` or `Group` column maps when
 its values look like unit names or small 1-based contiguous counts such as `1,2`, even when
 they are really I/O banks. The reply includes `guessed_columns` (each auto-detected field mapped
-to its column index and header) so clients can override guesses. Staging keeps the validated plan in memory with the
-open symbol, without creating pins, altering symbol history or writing to disk; it is
-the input for multi-unit symbol generation, which with re-import diffing remains a
-subsequent step.
+to its column index and header) so clients can override guesses. Staging keeps the validated plan
+in memory with the open symbol, without creating pins, altering symbol history or writing to disk.
+**Generate symbol** in the same dialog, and the live `app.library_edit` operation
+`generate_from_pin_table`, replace the symbol's units with one unit per table unit
+(in table order) as one undo step: a body rectangle and every pin on its stated side
+with its stated electrical type. Pins stay on the 1.27 mm grid within 12.7 mm of the
+unit center, so a unit side holds at most 17 pins (21 when the neighboring sides
+are empty); a larger side is refused with the unit and side named, and the preview
+reply reports it as `generation_error` with `can_generate` false. Headless
+`library.generate_symbol_from_pin_table` takes the same input as
+`library.preview_pin_table` and runs **Generate symbol** on a new in-memory symbol.
+The reply includes the unsaved authoring `item` with a fresh ID (`saved: false`)
+and a `draft` showing the unit order, bodies, pin sides, positions, pitch and lead lengths.
+Generation validates the pin table and authoring symbol, but does not run `library.check`:
+`library.check`'s `item` parameter accepts footprint drafts only, so to run library checks on
+the generated symbol, prepare its native symbol document with `library.prepare_publication`
+(against destination `documents` containing a `library.json` for a non-reserved library
+matching the symbol's license) and pass that `library.json` together with the prepared symbol
+document in `library.check`'s `documents` parameter (in headless MCP; `library.check` is not
+offered through live editor MCP). No open symbol is edited and no file is written. Preview
+findings return both `item` and `draft` as null. If a side is too full, the command names the
+unit and side just as the editor does.
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only
 `library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from

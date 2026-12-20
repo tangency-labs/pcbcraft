@@ -13,6 +13,7 @@ pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub(crate) mod back_annotation;
+pub mod bus_selection;
 pub mod census;
 pub mod circular_guide;
 pub mod class_rules;
@@ -324,7 +325,7 @@ impl Footprint {
         Some((self.library.clone()?, self.definition.clone(), self.definition_revision))
     }
     /// Enumerate every physical land belonging to a logical terminal; NC pads have no terminal.
-    fn pads_for(&self, pin: &str) -> Vec<PinNumber> {
+    pub(crate) fn pads_for(&self, pin: &str) -> Vec<PinNumber> {
         if let Some(mapping) = &self.mapping {
             return mapping.get(pin).into_iter().flat_map(|pads| pads.pads()).filter_map(|pad| PinNumber::new(pad)).collect();
         }
