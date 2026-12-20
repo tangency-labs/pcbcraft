@@ -123,9 +123,8 @@ its visible copper pad lands on the displayed frame (respecting pad visibility
 filters, visible copper layers, per-layer padstack overrides and drill or slot
 openings). The substrate hides parts and pads behind it unless **Substrate** is
 hidden; cut-outs in the outline don't let a click through. Selection is view
-state only: it doesn't change the project or add an undo step. Selecting from 3D
-needs a PCB Layout pane of that board in the project window; otherwise the pane
-says so.
+state only: it doesn't change the project or add an undo step. To select from
+3D, open a PCB Layout pane for the same board.
 
 ## Headless CLI and MCP snapshots
 
