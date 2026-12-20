@@ -193,7 +193,7 @@ impl Sources {
 
     /// Allow one folder or bundle read at a time; the number of registrations is not capped.
     pub(super) fn can_add(&self) -> bool {
-        self.job.is_none() && self.mutation.is_none()
+        !self.busy() && self.mutation.is_none()
     }
 
     /// Start exactly one folder read. The same parsed snapshot is installed by the source command
@@ -205,7 +205,7 @@ impl Sources {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn load_path_inner(&mut self, source: String, path: String, ctx: &egui::Context, generation: u64, startup: bool) -> Result<(), String> {
-        if self.job.is_some() || self.mutation.is_some() {
+        if !self.can_add() {
             return Err("A library read is already running".into());
         }
         let git_locator = path.starts_with(git::PREFIX).then(|| path.clone());
@@ -246,7 +246,7 @@ impl Sources {
         offer_create: bool,
         folder: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
-        if self.job.is_some() || self.mutation.is_some() {
+        if !self.can_add() {
             return Err("A library read is already running".into());
         }
         let (send, receive) = mpsc::channel();

@@ -53,7 +53,8 @@ fn run_fetch(manager: &mut Sources, session: &Session, cancel: bool) {
     let ctx = egui::Context::default();
     manager.start_part_fetch(session, &ctx).unwrap();
     if cancel {
-        manager.fetch.worker.as_ref().unwrap().cancel.store(true, Ordering::Relaxed);
+        assert!(!manager.can_add());
+        manager.cancel_git().unwrap();
     }
     let start = Instant::now();
     while manager.fetch.running() {
@@ -84,6 +85,7 @@ fn round_trip(split: bool) {
     let part = register(manager, root, "parts", !split, true);
     let symbol = if split { register(manager, root, "symbols", true, false) } else { part.clone() };
     fs::remove_dir_all(root.join("cache")).unwrap();
+    manager.git.lease = Some(git::CacheLease::open(root.join("cache")).unwrap());
     let original = app.session.snapshot().unwrap();
     if split {
         manager.fetch.chosen.remove("symbols");
@@ -130,8 +132,52 @@ fn round_trip(split: bool) {
     app.library_sources.accept_part(&mut app.session).unwrap();
     assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), saved);
     assert_eq!(app.session.execute("library.resolve_part", &params).unwrap(), resolved);
+    drop(h);
     dir.close().unwrap();
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+}
+
+#[test]
+fn missing_or_unsupported_unselected_footprint_and_conflicting_sources_do_not_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    let before = app.session.snapshot().unwrap();
+    let manager = &mut app.library_sources;
+    manager.git.lease = Some(git::CacheLease::open(root.join("cache")).unwrap());
+    register(manager, root, "parts", true, true);
+    let repo = root.join("parts");
+    let saved = manager.registered[0].path.clone();
+    let selection = git::snapshot_details(&saved).unwrap().selection;
+    let acquire = || fetch(&root.join("cache"), selection.clone(), None, &AtomicBool::new(false), |_| {});
+    fs::write(repo.join("native/library.json"), include_str!("../../../../../examples/native-parts/library.json")).unwrap();
+    let alternate = repo.join("native/footprints/alternate.json");
+    let text = fs::read_to_string(&alternate).unwrap();
+    fs::write(&alternate, text.replace("rounded_rectangle", "unsupported_geometry")).unwrap();
+    revision(&repo, None);
+    assert!(acquire().is_err());
+    fs::remove_file(&alternate).unwrap();
+    revision(&repo, None);
+    let (_, snapshot) = acquire().unwrap();
+    manager.registered[0].path = format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap());
+    run_fetch(manager, &app.session, false);
+    assert!(manager.fetch.message.contains("alternate"), "{}", manager.fetch.message);
+    manager.registered[0].path = saved;
+    fs::write(&alternate, text).unwrap();
+    let mut symbol: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/symbols/resistor.json")).unwrap();
+    symbol["name"] = json!("Changed symbol");
+    fs::write(repo.join("native/symbols/resistor.json"), symbol.to_string()).unwrap();
+    revision(&repo, None);
+    let (_, changed) = acquire().unwrap();
+    let path = format!("git-snapshot:{}", serde_json::to_string(&changed).unwrap());
+    manager.registered.push(Registration { source: "peer".into(), path, name: "Peer".into(), writable: false });
+    manager.fetch.chosen.insert("peer".into());
+    run_fetch(manager, &app.session, false);
+    assert!(manager.fetch.message.contains("Conflicting"), "{}", manager.fetch.message);
+    assert!(manager.fetch.preview.is_none());
+    assert!(!app.session.libraries().has_available_source("parts"));
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
 }
 
 #[test]
@@ -139,7 +185,7 @@ fn ambiguous_part_fetch_requires_one_provider_and_rejects_changed_registration()
     let dir = tempfile::tempdir().unwrap();
     let mut manager = Sources::default();
     let mut session = Session::default();
-    manager.git.test_cache = Some(dir.path().join("cache"));
+    manager.git.lease = Some(git::CacheLease::open(dir.path().join("cache")).unwrap());
     register(&mut manager, dir.path(), "first", true, true);
     register(&mut manager, dir.path(), "second", true, false);
     run_fetch(&mut manager, &session, false);

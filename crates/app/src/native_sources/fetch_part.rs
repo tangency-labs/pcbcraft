@@ -1,5 +1,6 @@
 //! Explicit desktop fetch. The saved connections, not URLs in library records, authorize transport.
 use super::*;
+use pcbcraft_chrome::controls;
 use pcbcraft_engine::Session;
 #[cfg(test)]
 mod tests;
@@ -25,6 +26,12 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn cancel(&self) -> bool {
+        let Some(worker) = &self.worker else { return false };
+        worker.cancel.store(true, Ordering::Relaxed);
+        true
+    }
+
     pub(super) fn running(&self) -> bool {
         self.worker.is_some()
     }
@@ -41,7 +48,7 @@ impl Sources {
         if self.busy() || self.mutating() {
             return Err("Finish the current library operation first".into());
         }
-        let cache = self.git.cache_root()?;
+        let lease = self.git.lease.clone().ok_or("Git cache coordination unavailable")?;
         let mut connections = Vec::new();
         for id in &self.fetch.chosen {
             let snapshot = self
@@ -63,10 +70,12 @@ impl Sources {
         std::thread::Builder::new()
             .name("fetch-part".into())
             .spawn(move || {
+                let cache_lease = lease;
                 let result = (|| {
                     let mut providers = BTreeMap::new();
                     for (id, snapshot) in connections {
-                        let source = snapshot.fetch_exact(&cache, &flag).map_err(|error| format!("{id} @ {}: {error}", snapshot.commit))?;
+                        let source =
+                            snapshot.fetch_exact(&cache_lease.root, &flag).map_err(|error| format!("{id} @ {}: {error}", snapshot.commit))?;
                         providers.insert(id, Arc::new(source));
                     }
                     if flag.load(Ordering::Relaxed) {
@@ -142,7 +151,7 @@ impl PcbApp {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Checking saved commits and packages…");
-                    if ui.button("Cancel fetch").clicked() {
+                    if controls::named_button(ui, true, "Cancel fetch", "library:cancel_part_fetch").clicked() {
                         worker.cancel.store(true, Ordering::Relaxed);
                     }
                 });
@@ -154,12 +163,13 @@ impl PcbApp {
                 for r in &manager.registered {
                     let Some(pin) = git::snapshot_details(&r.path) else { continue };
                     let mut checked = manager.fetch.chosen.contains(&r.source);
-                    if ui
-                        .checkbox(
-                            &mut checked,
-                            format!("{} ({}) · {} / {} @ {}", r.name, r.source, pin.selection.origin, pin.selection.folder, pin.commit),
-                        )
-                        .changed()
+                    if controls::named_checkbox(
+                        ui,
+                        &mut checked,
+                        &format!("{} ({}) · {} / {} @ {}", r.name, r.source, pin.selection.origin, pin.selection.folder, pin.commit),
+                        format!("library:fetch_connection:{}", r.source),
+                    )
+                    .changed()
                     {
                         if checked {
                             manager.fetch.chosen.insert(r.source.clone());
@@ -171,7 +181,7 @@ impl PcbApp {
                     }
                 }
             });
-            if ui.add_enabled(idle, egui::Button::new("Fetch and preview")).clicked()
+            if controls::named_button(ui, idle, "Fetch and preview", "library:fetch_part").clicked()
                 && let Err(error) = manager.start_part_fetch(&self.session, ui.ctx())
             {
                 manager.fetch.message = error;
@@ -195,7 +205,7 @@ impl PcbApp {
                                 ui.label(row);
                             }
                         });
-                        if ui.add_enabled(idle, egui::Button::new("Use connections in Parts Catalog")).clicked()
+                        if controls::named_button(ui, idle, "Use connections in Parts Catalog", "library:accept_part_fetch").clicked()
                             && let Err(error) = manager.accept_part(&mut self.session)
                         {
                             manager.fetch.message = error;

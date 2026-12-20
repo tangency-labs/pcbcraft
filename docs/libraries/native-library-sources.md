@@ -94,6 +94,30 @@ Before a fetch, cleanup can reclaim unused snapshots. It keeps the registrations
 read at startup and any submitted for saving during this session. If desktop
 instances overlap, cleanup waits until a later launch with no other instance.
 
+### Fetch part with dependencies (desktop)
+
+In **Parts Library**, expand **Fetch part with dependencies**. Select the saved
+Git connection for the generic part and the ones supplying its symbol, category,
+package footprints and any bound model records (up to 32 connections together).
+If a source is missing, use **Add connection** first. For a new split library,
+connect the providers before the part. Descriptive links in the records are
+not download addresses.
+
+Choose **Fetch and preview**. PCBcraft verifies each selected snapshot or, if
+missing, asks that repository for the saved commit, not today's branch head.
+A server that no longer provides that commit, an edited cache or a snapshot
+whose prior revision history cannot be reconstructed requires restoring the
+original cache or reconnecting. Select the exact part revision and review the
+records, commits, fingerprints and packages. If two selected sources supply
+the same record, select just the intended provider and retry. If the catalog
+already takes that record from a different source, select that connection or
+disconnect it first.
+
+**Use connections in Parts Catalog** makes the validated connections available
+together. It doesn't place a part, publish a definition or update any project
+pins. Place the part as usual and save to carry its definitions offline. The
+workspace, Parts Catalog and `library.resolve_part` use the same catalog.
+
 Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients with an enabled local connection and credential use `app.library_source`
 with the required `view` ID (from `inspect_editor`), `action: git`, `origin`, `reference` and optional `folder` to register a Git source directly without the GUI preview (bounded by the desktop account's Git access and the connector's transport checks); `action: refresh` (with `view` and `source`) and `action: cancel_git` (with `view`) also require `view` to refresh a registered connection or stop the active fetch. Follow `inspect_editor.library_git`
 and `library.list_sources`. One worker reads at most 128 levels of Git history,

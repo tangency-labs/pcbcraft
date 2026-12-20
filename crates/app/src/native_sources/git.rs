@@ -23,7 +23,7 @@ pub(super) enum WorkerMode {
 pub(crate) struct State {
     pub(super) retry_generation: Option<u64>,
     pub(super) picker_busy: Arc<AtomicBool>,
-    lease: Option<CacheLease>,
+    pub(super) lease: Option<CacheLease>,
     protected: Vec<Snapshot>,
     pub(super) staged_preview: Option<Snapshot>,
     skip_cleanup: bool,
@@ -129,7 +129,7 @@ fn cache() -> Result<std::path::PathBuf, String> {
 #[derive(Clone, Debug)]
 pub struct CacheLease {
     _active: Arc<std::fs::File>,
-    root: std::path::PathBuf,
+    pub(super) root: std::path::PathBuf,
 }
 
 impl CacheLease {
@@ -245,10 +245,16 @@ impl Sources {
             .chain(active.and(self.job.as_ref()).map(|job| &job.source));
         let sources: std::collections::BTreeMap<_, _> =
             ids.filter_map(|id| self.statuses.get(id).map(|text| (id, text.chars().take(512).collect::<String>()))).collect();
-        json!({"progress":active.and_then(|p|p.stage.lock().ok().map(|s|s.clone())), "sources":sources})
+        let progress = active
+            .and_then(|p| p.stage.lock().ok().map(|s| s.clone()))
+            .or_else(|| self.fetch.running().then(|| "Fetching part dependencies".to_owned()));
+        json!({"progress":progress, "sources":sources})
     }
 
     pub(crate) fn cancel_git(&self) -> Result<(), String> {
+        if self.fetch.cancel() {
+            return Ok(());
+        }
         let progress = self.git.active.as_ref().ok_or("No Git operation is running")?;
         progress.cancelled.store(true, Ordering::Relaxed);
         Ok(())
