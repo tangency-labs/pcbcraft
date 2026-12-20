@@ -956,3 +956,23 @@ The orbit reuses the uploaded scene, moving the camera eight horizontal drag
 units per frame. It waits for each submission and divides 60 completed frames
 by the elapsed seconds. This is serialized offscreen throughput without vsync,
 not the refresh rate of a display. Compare runs only on matching configurations.
+
+#### Software Vulkan reference
+
+One optimized release run on `windows-wsl WSL2 Intel Core i9-11900F` used
+Vulkan with **CPU rendering**, not a hardware GPU: `llvmpipe (LLVM 20.1.2, 256 bits)`,
+Mesa `25.2.8-0ubuntu0.24.04.5`. It drew 30,896 component triangles. To reproduce
+on that machine, set `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` and
+use the machine label above with `render3d_probe` (the run used `nice -n 10`).
+
+| Cached tessellation, 1280 × 720 | Measured | Reference pass |
+| --- | ---: | ---: |
+| First completed frame | 46,339.431736 ms | ≤ 58,000 ms |
+| Orbit, 60 frames in 105.757368959 s | 0.567336 FPS | ≥ 0.45 FPS |
+
+The limits allow 25% more elapsed time than this single sample, rounding the
+first-frame ceiling up to whole seconds and the FPS floor down to hundredths.
+They are initial regression checks, not estimates of hardware GPU performance
+or portable CI requirements. `reference_check.pass` requires both limits. The
+field `reference_check` is null when the machine label, adapter, device type,
+backend or driver information differs, or when debug assertions are enabled.

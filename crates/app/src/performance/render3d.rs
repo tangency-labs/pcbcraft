@@ -213,7 +213,27 @@ pub fn probe(machine: &str) -> Result<Value> {
     report["machine"] = json!(machine);
     report["debug_assertions"] = json!(cfg!(debug_assertions));
     report["board"] = json!({"recipe": RECIPE, "parts": PARTS, "layers": COPPER_LAYERS, "size_nm": [WIDTH_NM, HEIGHT_NM]});
+    report["reference_check"] = reference_check(&report);
     Ok(report)
+}
+
+// Allow 25% more time than the software Vulkan sample, rounded outwards.
+// Do not grade hardware GPUs, debug runs or other machines against this sample.
+fn reference_check(report: &Value) -> Value {
+    const MAX_FIRST_MS: f64 = 58_000.0;
+    const MIN_ORBIT_FPS: f64 = 0.45;
+    if report["machine"] != "windows-wsl WSL2 Intel Core i9-11900F"
+        || report["debug_assertions"] != false
+        || report["backend"] != "Vulkan"
+        || report["device_type"] != "Cpu"
+        || report["adapter"] != "llvmpipe (LLVM 20.1.2, 256 bits)"
+        || report["driver_info"] != "Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)"
+    {
+        return Value::Null;
+    }
+    let pass = report["first_frame_ms"].as_f64().is_some_and(|ms| ms <= MAX_FIRST_MS)
+        && report["orbit_fps"].as_f64().is_some_and(|fps| fps >= MIN_ORBIT_FPS);
+    json!({"max_first_frame_ms": MAX_FIRST_MS, "min_orbit_fps": MIN_ORBIT_FPS, "pass": pass})
 }
 
 /// Time the desktop 3D view's CPU work on a saved, populated board. Every iteration builds the
@@ -357,6 +377,29 @@ mod tests {
             profile: "test".into(),
             power: "unknown".into(),
             notes: String::new(),
+        }
+    }
+
+    #[test]
+    fn reference_limits_apply_only_to_the_measured_configuration() {
+        let mut report = json!({
+            "machine": "windows-wsl WSL2 Intel Core i9-11900F", "debug_assertions": false,
+            "adapter": "llvmpipe (LLVM 20.1.2, 256 bits)", "backend": "Vulkan", "device_type": "Cpu",
+            "driver_info": "Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)",
+            "first_frame_ms": 46_339.431736, "orbit_fps": 0.567336352923651,
+        });
+        assert_eq!(reference_check(&report)["pass"], true);
+        report["first_frame_ms"] = json!(58_001);
+        assert_eq!(reference_check(&report)["pass"], false);
+        report["first_frame_ms"] = json!(58_000);
+        report["orbit_fps"] = json!(0.45);
+        assert_eq!(reference_check(&report)["pass"], true);
+        report["orbit_fps"] = json!(0.44);
+        assert_eq!(reference_check(&report)["pass"], false);
+        for key in ["machine", "debug_assertions", "adapter", "backend", "device_type", "driver_info"] {
+            let mut other = report.clone();
+            other[key] = Value::Null;
+            assert!(reference_check(&other).is_null());
         }
     }
 
