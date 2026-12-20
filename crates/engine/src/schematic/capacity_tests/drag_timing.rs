@@ -7,12 +7,13 @@
 //! builds also require 60 frames per second at the median and the 95th percentile.
 use super::connectivity_timing::fixture;
 use crate::{
-    Project,
+    DELETE_WIRE, Project, Session,
     schematic::WireEndpoint,
     selection::Selection,
     wire::{Healing, Landing, Reshape},
 };
-use std::{error::Error, time::Instant};
+use serde_json::json;
+use std::{error::Error, sync::Arc, time::Instant};
 
 /// Steps per drag; a release build samples enough moves for a stable p95.
 fn steps() -> usize {
@@ -68,6 +69,16 @@ fn middle_leg(project: &Project) -> Result<(String, crate::schematic::Point), Bo
     Ok((wire.id(), crate::schematic::Point { x_nm: a.x_nm, y_nm: (a.y_nm + b.y_nm) / 2 }))
 }
 
+/// The oversized sheet without its last eight wires, through the shared delete command.
+fn with_wire_room(project: &Arc<Project>) -> Result<Arc<Project>, Box<dyn Error>> {
+    let mut session = Session::default();
+    session.open_snapshot(project.clone());
+    for wire in project.wires().iter().rev().take(8) {
+        session.apply(DELETE_WIRE, &json!({"wire":wire.id(),"expected_revision":session.revision()}))?;
+    }
+    Ok(session.snapshot().ok_or("missing trimmed snapshot")?)
+}
+
 /// Drag four ways across the oversized sheet, one snapped grid step to four steps from home in
 /// turn: a mid-sheet symbol (`transformed_symbol`), the same one held on another symbol's pin, a selected trunk leg (`Selection::transformed`)
 /// and a segment reshape of that leg (`reshaped` then `healed_with_connections`), all with
@@ -97,7 +108,10 @@ fn drag_preview_frames_on_an_oversized_sheet() -> Result<(), Box<dyn Error>> {
     report("symbol_move", &project, samples, failed, routes);
 
     // The same symbol held with its first pin on another symbol's last one, which compares the nets that
-    // would join.
+    // would join. Landing adds a wire, so this drag runs on the sheet with a few far wires removed to
+    // leave room under the wire limit.
+    let full = project.clone();
+    let project = with_wire_room(&project)?;
     let own = symbol.pins().first().copied().ok_or("missing pin")?;
     let other = project.symbols().first().and_then(|symbol| symbol.pins().last().copied()).ok_or("missing pin")?;
     let to = crate::schematic::Point { x_nm: home.x_nm + other.x_nm - own.x_nm, y_nm: home.y_nm + other.y_nm - own.y_nm };
@@ -113,6 +127,7 @@ fn drag_preview_frames_on_an_oversized_sheet() -> Result<(), Box<dyn Error>> {
         }
     }
     report("symbol_on_pin", &project, samples, failed, routes);
+    let project = full;
 
     // Selected-wire drag: Tool::MoveItems previews `Selection::transformed` with the pointer delta.
     let (leg, at) = middle_leg(&project)?;
