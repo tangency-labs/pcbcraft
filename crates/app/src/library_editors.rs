@@ -865,6 +865,7 @@ impl Document {
         properties_modal: bool,
         panel: &mut pcbcraft_chrome::workspace::panels::Panel,
         keymap: &crate::keymap::Keymap,
+        hatch_unconfirmed_previews: bool,
     ) -> bool {
         let mut expanded = false;
         self.collapsed = authoring::workspace(ui, self.collapsed, panel, |ui, region| match region {
@@ -877,7 +878,9 @@ impl Document {
                 };
                 expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
-            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active, keymap),
+            authoring::Region::Canvas { area, covered } => {
+                self.canvas(ui, area, covered, navigation, grid, active, keymap, hatch_unconfirmed_previews)
+            }
         });
         expanded || std::mem::take(&mut self.details_requested)
     }

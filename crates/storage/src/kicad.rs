@@ -3,14 +3,15 @@
 mod model_dirs;
 mod model_refs;
 pub use model_dirs::configured_model_directories;
-pub use model_refs::restore_links;
+pub use model_refs::{MAX_DIRECTORIES, restore_links};
 
 /// Link external files by default. Only explicit embedding copies STEP bytes.
-/// An unset stock directory uses KiCad preferences, then the matching environment variable.
+/// The chosen directories are searched in order for stock, relative and absolute references.
+/// Stock models they don't hold use KiCad preferences, then the matching environment variable.
 #[derive(Clone, Debug, Default)]
 pub struct ModelOptions {
     pub embed: bool,
-    pub directory: Option<std::path::PathBuf>,
+    pub directories: Vec<std::path::PathBuf>,
 }
 
 use pcbcraft_engine::kicad_import::Imported;
@@ -634,7 +635,7 @@ mod tests {
             (model "${KICAD10_3DMODEL_DIR}/body 1.step") (model "${KICAD10_3DMODEL_DIR}/missing.step")))"#,
         )
         .unwrap();
-        let options = ModelOptions { embed: false, directory: Some(stock.clone()) };
+        let options = ModelOptions { embed: false, directories: vec![stock.clone()] };
         let imported = import_with_models(&board, None, None, Some(&options)).unwrap();
         assert!(imported.report.notes().any(|(note, n)| note.contains("resolved through a KiCad") && n == 1));
         assert!(imported.report.notes().any(|(note, n)| note.contains("without resolving") && n == 1));
@@ -651,7 +652,7 @@ mod tests {
         let reopen = || {
             let mut project = decode_packed(&archive).unwrap().project;
             assert!(project.placed_models().is_empty());
-            restore_links(&mut project, &board, Some(&stock));
+            restore_links(&mut project, &board, std::slice::from_ref(&stock));
             assert_eq!(encode_packed(project.clone()).unwrap(), archive);
             project
         };
@@ -685,7 +686,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(import_project(&board, None).unwrap().project.placed_models()[0].placements.len(), 1);
-        let options = ModelOptions { embed: true, directory: Some(stock) };
+        let options = ModelOptions { embed: true, directories: vec![stock] };
         let schematic = folder.join("Board.kicad_sch");
         let manifest = folder.join("Board.kicad_pro");
         std::fs::write(&manifest, "{}").unwrap();

@@ -96,6 +96,17 @@ pub struct RunRecord {
     pub manifest: Manifest,
 }
 
+impl RunRecord {
+    /// Derive the capture identity from its runtime revision and binary logical document digest.
+    pub fn snapshot_fingerprint(revision: u64, digest: &[u8; 32]) -> String {
+        let mut capture = Sha256::new();
+        capture.update(b"pcbcraft:fabrication-capture:1\0");
+        capture.update(revision.to_be_bytes());
+        capture.update(digest);
+        format!("{:x}", capture.finalize())
+    }
+}
+
 /// In-memory fabrication files and their source record, with no publication side effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratedRun {
@@ -186,11 +197,7 @@ impl Session {
             .map_err(|error| CommandError::Unavailable(format!("The fabrication source could not be identified: {error}")))?;
         let snapshot_sha256 = format!("{snapshot_digest:x}");
         let source_revision = snapshot_sha256.chars().take(24).collect();
-        let mut capture = Sha256::new();
-        capture.update(b"pcbcraft:fabrication-capture:1\0");
-        capture.update(editor_revision.to_be_bytes());
-        capture.update(snapshot_digest);
-        let snapshot_id = format!("{:x}", capture.finalize());
+        let snapshot_id = RunRecord::snapshot_fingerprint(editor_revision, &snapshot_digest.into());
         Ok(CapturedRun {
             project,
             target,

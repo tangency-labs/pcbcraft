@@ -79,11 +79,15 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
+       pcbcraft-cli import-altium SCHEMATIC DESTINATION
+                        Import one self-contained Altium ASCII .SchDoc into a new .pc package or folder.
        pcbcraft-cli import-kicad SOURCE DESTINATION
                         Import a KiCad project, root schematic or standalone board as a new project at
                         DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli import-kicad --models FOLDER [--models FOLDER]... [--board BOARD] SOURCE DESTINATION
+                        Link 3D models from these folders first, then from KiCad's configured ones.
        pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
                         Write a PNG of the board in a named 3D view: top, bottom, front, back,
                         left, right, iso or isometric. The project is read without a lock and never changed.
@@ -156,9 +160,11 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 println!("Converted project written to {}", destination.display());
             })
         }
-        [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), None, Path::new(destination)),
+        [command, source, destination] if command == "import-altium" => import_altium(Path::new(source), Path::new(destination)),
+        [command, rest @ ..] if command == "import-kicad" && rest.first().is_some_and(|flag| flag == "--models") => import_kicad_with_models(rest),
+        [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), None, Path::new(destination), Vec::new()),
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
-            import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
+            import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination), Vec::new())
         }
         [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
             Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
@@ -657,11 +663,65 @@ impl Backend for CliHeadless {
     }
 }
 
+/// Read `--models FOLDER` options, in search order, before the usual import arguments. Folders
+/// must exist, so a mistyped path isn't mistaken for models KiCad doesn't have.
+fn import_kicad_with_models(arguments: &[std::ffi::OsString]) -> Result<(), String> {
+    let mut directories = Vec::new();
+    let mut rest = arguments;
+    while let [flag, folder, after @ ..] = rest
+        && flag == "--models"
+    {
+        let directory = std::fs::canonicalize(folder).map_err(|error| format!("{}: {error}", Path::new(folder).display()))?;
+        if !directory.is_dir() {
+            return Err(format!("{}: --models needs a folder", Path::new(folder).display()));
+        }
+        directories.push(directory);
+        rest = after;
+    }
+    if directories.len() > pcbcraft_storage::kicad::MAX_DIRECTORIES {
+        return Err(format!("import-kicad takes at most {} model folders", pcbcraft_storage::kicad::MAX_DIRECTORIES));
+    }
+    match rest {
+        [source, destination] => import_kicad(Path::new(source), None, Path::new(destination), directories),
+        [flag, board, source, destination] if flag == "--board" => {
+            import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination), directories)
+        }
+        _ => Err("import-kicad --models FOLDER needs SOURCE and DESTINATION".into()),
+    }
+}
+
+/// Validate the one-file conversion before asking native storage to create a new destination.
+fn import_altium(source: &Path, destination: &Path) -> Result<(), String> {
+    use pcbcraft_engine::altium_import::{MAX_TEXT_BYTES, import};
+    use std::io::Read;
+
+    if !source.is_file() {
+        return Err("the source must be a regular ASCII schematic file".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(source)
+        .and_then(|file| file.take(MAX_TEXT_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err("An Altium schematic may be at most 8 MiB.".into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "the Altium schematic is not UTF-8 text")?;
+    let name = source.file_stem().and_then(|stem| stem.to_str()).filter(|name| !name.is_empty()).unwrap_or("Imported");
+    let imported = import(text, name).map_err(|error| error.to_string())?;
+    pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
+    println!("Imported project written to {}", destination.display());
+    for (note, count) in imported.report.notes() {
+        println!("  left out or changed: {note} ({count}×)");
+    }
+    Ok(())
+}
+
 /// Import a KiCad schematic file through the shared engine command and write the result as a
 /// new project; what the import left out is printed. Nothing is written when the file is
 /// refused, too large or the destination is taken.
-fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Result<(), String> {
-    let imported = pcbcraft_storage::kicad::import_project(source, board)?;
+fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path, directories: Vec<std::path::PathBuf>) -> Result<(), String> {
+    let models = pcbcraft_storage::kicad::ModelOptions { embed: false, directories };
+    let imported = pcbcraft_storage::kicad::import_with_models(source, board, None, Some(&models))?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
     println!("Imported project written to {}", destination.display());
     for (note, count) in imported.report.notes() {

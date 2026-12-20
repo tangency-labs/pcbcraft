@@ -543,9 +543,10 @@ impl Project {
         &self.decoupling
     }
 
-    /// Every tie in capacitor order: measured on the project's board, or listed as not placed
-    /// while there is none.
-    fn decoupling_rows(&self) -> Vec<Row> {
+    /// Every tie in capacitor order: measured on the project's only board, or listed as not placed
+    /// while there is none. For clients without a board of their own, such as the schematic; use
+    /// [`BoardView::decoupling`] for a given board.
+    pub fn decoupling_rows(&self) -> Vec<Row> {
         match self.board_target().and_then(|target| self.board_view(target)) {
             Some(view) => view.decoupling(),
             None => self.decoupling.ties.iter().filter_map(|tie| self.tie_row(tie, State::NotPlaced)).collect(),

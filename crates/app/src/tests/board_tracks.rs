@@ -2051,6 +2051,43 @@ fn preserving_preview_matches_the_committed_move() {
     }
 }
 
+#[test]
+fn via_moves_hatch_the_follower_but_not_stationary_copper() {
+    for drag in [false, true] {
+        let (mut h, _, _, far, joint) = via_track_board();
+        let control = [far, joint].map(|pt| Point { y_nm: pt.y_nm - 5_080_000, ..pt });
+        add_track(&mut h, control[0], control[1]);
+        let target = Point { x_nm: 6_350_000, y_nm: -5_080_000 };
+        if drag {
+            hold_drag(&mut h, joint, target);
+        } else {
+            let grab = at(&h, joint);
+            click_canvas_at(&mut h, grab);
+            h.hover_at(grab);
+            h.run();
+            h.key_press(Key::M);
+            h.run();
+            h.hover_at(at(&h, target));
+        }
+        h.run_steps(5);
+        assert!(stroke_between(&h, far, target));
+        h.state_mut().preferences.hatch_unconfirmed_previews = true;
+        h.run_steps(3);
+        let hatched = |a, b| {
+            let mid = at(&h, a).lerp(at(&h, b), 0.5);
+            h.output().shapes.iter().any(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01
+                        && points[0].lerp(points[1], 0.5).distance(mid) < 6.
+                }
+                _ => false,
+            })
+        };
+        assert!(hatched(far, target));
+        assert!(!hatched(control[0], control[1]));
+    }
+}
+
 /// M on a selected via behaves like the drag: the track end on the via follows, in one undo step.
 #[test]
 fn m_moving_a_via_keeps_its_track_end_attached() {

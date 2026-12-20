@@ -119,6 +119,62 @@ fn a_group_routes_like_the_command_in_one_step() {
     assert_eq!(geometry(&tracks(&h)), routed);
 }
 
+#[test]
+fn group_spacing_and_backspace_hatch_only_the_tentative_leg() {
+    let mut h = armed();
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    pick_left(&mut h);
+    let (above, across) = (p(0, -2_540_000), p(PITCH, -2_540_000));
+    choose(&mut h, above, "Keep pad spacing");
+    previewed(&mut h, above);
+    assert_eq!(group(&h).requested().unwrap()["keep_start_spacing"], json!(true));
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
+    let stripes =
+        |h: &Harness<'_, PcbApp>, a, b| super::preview_style::hatch_strokes_in(h, egui::Rect::from_two_pos(at(h, a), at(h, b)), Some(copper));
+    // Sample the straight runs away from the corner that changes as the route turns.
+    let rise = |h: &Harness<'_, PcbApp>| stripes(h, p(-1_000_000, -400_000), p(1_000_000, -1_400_000));
+    let run = |h: &Harness<'_, PcbApp>| stripes(h, p(PITCH / 3, -1_500_000), p(2 * PITCH / 3, -3_500_000));
+    assert!(rise(&h) > 0);
+    for point in [above, across] {
+        click_board(&mut h, point);
+        settled(&mut h);
+    }
+    h.key_press(Key::Backspace);
+    h.run();
+    previewed(&mut h, across);
+    assert!(group(&h).fixed_tracks().is_some());
+    assert_eq!(rise(&h), 0, "the retained run stays solid");
+    assert!(run(&h) > 0, "the undone leg is tentative again");
+}
+
+#[test]
+fn undo_rebuilds_group_preview_ink_before_rehover() {
+    let mut h = armed();
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    pick_left(&mut h);
+    let first = p(0, -2_540_000);
+    let second = p(PITCH, -2_540_000);
+    let owned = |paths: Vec<&[Point]>| paths.into_iter().map(<[Point]>::to_vec).collect::<Vec<_>>();
+    previewed(&mut h, first);
+    click_board(&mut h, first);
+    settled(&mut h);
+    let prefix = owned(group(&h).fixed_tracks().unwrap());
+    previewed(&mut h, second);
+    click_board(&mut h, second);
+    settled(&mut h);
+    let extended = owned(group(&h).fixed_tracks().unwrap());
+    assert_ne!(extended, prefix);
+    h.key_press(Key::Backspace);
+    h.run();
+    previewed(&mut h, second);
+    assert_eq!(owned(group(&h).fixed_tracks().unwrap()), prefix);
+    assert_eq!(owned(group(&h).preview_tracks().unwrap()), extended);
+    h.key_press(Key::Backspace);
+    h.run();
+    previewed(&mut h, first);
+    assert_eq!(group(&h).fixed_tracks(), None, "picked pads alone must not make the first run solid");
+}
+
 /// A box picks the pads in it, a click on a picked pad takes it out, and Backspace takes back vertices
 /// before pads. Escape first drops the group, then the tool. Nothing of it edits the board.
 #[test]
