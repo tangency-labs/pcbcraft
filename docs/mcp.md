@@ -677,6 +677,10 @@ smallest track, drill, annular ring and clearance with their location and
 objects. `format` (`csv` or `json`) adds the report as file text; see
 [Board statistics](pcb/board-statistics.md).
 
+`pcb.board_mass` estimates the mass of the bare board, its parts and the
+assembled board for Base or one assembly variant. Parts without a mass are
+listed and mark the total incomplete; see [Board mass](pcb/board-mass.md).
+
 `pcb.measure_routes` reports one addressed net's routed length: total and per
 copper layer, track, arc and via counts, and via barrel lengths per layer pair
 from the stackup. Given `from` and `to` pads of the net, it also reports the
@@ -792,6 +796,17 @@ apart, in one undo step. `starts` lists a pad, via or track end for each net and
 `ends` optionally the matching far ends. Tracks keep the order of their starts; an
 order that would make two nets cross is refused and names them. See
 [Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).
+
+`pcb.resolve_bus_connections` resolves a schematic bus (by `{"name", "sheet"?}`
+or `{"sheet", "label"}`) to its board member connections (airwires) and pads in
+written bus order. Each airwire endpoint carries `{"footprint", "pad", "at"}`
+so callers can orient `starts` and `ends` consistently, then project each chosen
+endpoint to `{"footprint", "pad"}` (dropping `at`, which `pcb.route_bundle`
+rejects) for `pcb.route_bundle`. Members without a matched board net stay in the
+list with an explicit `status` (`matched`, `pending_update`, `unavailable` or
+`no_net`), and nets outside the bus are never included. It is read-only, works
+headless and live, and keeps its result with `inspect: false`. See
+[Select a bus for routing](pcb/route-planning.md#select-a-bus-for-routing).
 
 ## Board regions
 

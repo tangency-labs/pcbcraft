@@ -209,7 +209,7 @@ null or invalid rule record is refused before adoption. Removing the record
 returns to the format required by the board's remaining data.
 
 A non-default plated or non-plated drill diameter or slot width limit selects
-`pcbcraft-rules/2` inside `pcbcraft-board/97`. Only non-default bounds are written.
+`pcbcraft-rules/2` inside `pcbcraft-board/98`. Only non-default bounds are written.
 Older rule records reject these keys, even when set to their default values. Resetting
 all eight bounds restores `pcbcraft-rules/1` and the board format required by the
 remaining data. Via limits alone do not change the format.

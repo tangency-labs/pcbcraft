@@ -720,6 +720,29 @@ fn mixed_holes_board(setup_layers: bool) -> Session {
     s
 }
 
+/// A waived request-only limit needs the new board vocabulary even without a saved rule.
+#[test]
+fn hole_limit_waivers_select_board_98_without_saved_limits() {
+    use crate::persistence::{decode_documents, encode_documents, test_board_path};
+    let mut s = mixed_holes_board(true);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let params = json!({"board":board,"min_non_plated_drill_nm":300_000});
+    let report = s.check_design(&params).unwrap();
+    let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "non_plated_drill").unwrap();
+    assert_eq!(finding["measure"], json!({"value":200_000,"limit":300_000}));
+    let accept = json!({"board":board,"finding":finding,"reason":"Agreed","expected_revision":s.revision()});
+    s.apply(super::waivers::WAIVE_FINDING, &accept).unwrap();
+    assert_eq!(s.check_design(&params).unwrap()["waived"][0]["finding"], *finding);
+    let mut saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&saved);
+    let mut record: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(record["format"], "pcbcraft-board/98");
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    record["format"] = json!("pcbcraft-board/97");
+    saved.insert(path, serde_json::to_vec(&record).unwrap());
+    assert!(decode_documents(&saved).unwrap_err().contains("drill and slot limits require pcbcraft-board/98"));
+}
+
 /// Piece done test and per-hole-kind drill range enforcement:
 /// - 0.4 mm NPTH under 0.5 mm min and 0.12 mm via under 0.15 mm min each produce 1 finding (no duplicate via finding).
 /// - 0.2 mm NPTH < 0.3 mm min, 6 mm PTH > 5 mm max, plated slot measured by width (not length), NPTH max.

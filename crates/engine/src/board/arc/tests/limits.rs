@@ -169,6 +169,7 @@ fn arc_format_retains_zones_rules_and_placement_origin() {
     s.apply(
         super::super::super::zones::ADD_ZONE,
         &json!({"board":board,"layer":arc.layer,"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]},
+            "options":crate::board::zones::Options::default(),
             "points":[{"x_nm":0,"y_nm":0},{"x_nm":10000000,"y_nm":0},{"x_nm":10000000,"y_nm":10000000},{"x_nm":0,"y_nm":10000000}],
             "expected_revision":s.revision()}),
     )

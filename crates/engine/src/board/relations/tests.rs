@@ -417,13 +417,13 @@ fn a_format_relations_select_board_96_and_reopen() {
     reopened.apply(crate::board::rules::SET_RULES, &params).unwrap();
     let combined = bytes(&reopened);
     let mut mixed: Value = serde_json::from_slice(&combined[&path]).unwrap();
-    assert_eq!(mixed["format"], "pcbcraft-board/97");
+    assert_eq!(mixed["format"], "pcbcraft-board/98");
     assert_eq!(mixed["relations"], board["relations"]);
     assert_eq!(crate::persistence::encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
     mixed["format"] = json!(crate::persistence::RELATIONS_BOARD_FORMAT);
     let mut mislabeled = combined;
     mislabeled.insert(path.clone(), serde_json::to_vec(&mixed).unwrap());
-    assert!(decode_documents(&mislabeled).unwrap_err().contains("drill and slot limits require pcbcraft-board/97"));
+    assert!(decode_documents(&mislabeled).unwrap_err().contains("drill and slot limits require pcbcraft-board/98"));
     reopened.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(bytes(&reopened), docs);
 
@@ -583,9 +583,19 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
         assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 96 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/98"));
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/99"));
             assert!(decode(&raised).unwrap_err().contains("newer"));
         }
+        // The waiver format keeps reference dimensions, and is written ahead of format 96.
+        let waived = edited(&docs, &|board| {
+            board["format"] = json!("pcbcraft-board/97");
+            board["waivers"] = json!([{"id":Uuid::from_u128(7),"kind":"courtyard_overlap","items":["footprint-1","footprint-2"],"at":{"x_nm":0,"y_nm":0},"reason":"Agreed"}]);
+        });
+        let project = decode(&waived).unwrap();
+        assert!(project.board.relations.is_some() && project.board.waivers.len() == 1);
+        let saved = encode_documents(project).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&saved[&path]).unwrap()["format"], "pcbcraft-board/97");
+        assert_eq!(decode(&saved).unwrap().board.relations, s.project().unwrap().board.relations);
     }
 }
 
@@ -2287,6 +2297,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 } else {
                     assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
                 }
+            }
+            // Optional recorded pointer samples for trace-mode routing; shares the `previous`
+            // path schema, and omission keeps ordinary walkaround/shove planning.
+            board::route::PLAN_ROUTE => {
+                assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
             }
             _ => {}
         }

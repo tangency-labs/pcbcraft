@@ -700,7 +700,7 @@ fn newer_document_formats_are_refused_as_newer() {
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::HOLE_LIMIT_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
-        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
+        path if path.starts_with("library/symbols/") => crate::library::SWAP_GROUP_FORMAT,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
     };
@@ -2035,6 +2035,7 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
         json!({
             "layer": copper_layer,
             "target": {"kind": "derived", "anchor": net_anchor},
+            "options": crate::board::zones::Options::default(),
             "points": zone_exterior,
             "holes": [zone_hole]
         }),
