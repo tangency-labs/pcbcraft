@@ -91,8 +91,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Write the board and each placed part's bound 3D model as one STEP assembly
                         whose parts are named by reference designator. --no-components writes the
                         board alone, --copper adds the outer copper layers, and --exclude-dnp
-                        leaves out do-not-populate parts and placements waiting for removal. The
-                        board needs a Board Outline and a finished thickness in Board Setup. Parts
+                        leaves out do-not-populate parts and placements waiting for removal.
+                        With --copper, unavailable pours or via teardrops stop the export.
+                        The board needs a Board Outline and a finished thickness in Board Setup. Parts
                         with no readable model are listed. The project is read without a lock and
                         never changed; the same project always gives the same file. Use a new
                         output path outside the input project folder, if any.
@@ -347,7 +348,7 @@ impl CliHeadless {
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Absolute path of the new .step file"},
                     "board": {"type": "string", "description": "Board UUID when the project has multiple boards; defaults to the sole board"},
                     "include_components": {"type": "boolean", "default": true, "description": "Place each footprint's bound 3D model"},
-                    "include_copper": {"type": "boolean", "default": false, "description": "Add the outer copper layers as solids on the board faces"},
+                    "include_copper": {"type": "boolean", "default": false, "description": "Add outer copper as solids on the board faces. Refuse unavailable pours or via teardrops; intentionally removed pours stay unfilled."},
                     "origin_nm": {"type":"array", "items":{"type":"integer"}, "minItems":3, "maxItems":3, "default":[0,0,0], "description":"Board/1 point [X,Y,Z] in nm mapped to STEP zero (+Y up, +Z above board)"},
                     "exclude_dnp": {"type": "boolean", "default": false, "description": "Leave out do-not-populate parts and placements waiting for removal"}
                 }
