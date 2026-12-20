@@ -117,6 +117,9 @@ pub(super) fn properties_form(
     let mut draft = ui.data_mut(|data| data.get_temp::<Draft>(key)).unwrap_or_else(|| Draft::from_code(saved, unit));
     let code = form(ui, &mut draft, view, drawing.points.first().copied(), unit, "board_code_properties");
     properties::named_rotation(ui, &mut draft.rotation_deg, "board_code_properties:rotation");
+    if draft != Draft::from_code(saved, unit) {
+        crate::board_panels::mark_property_edit(ui);
+    }
     let rotation_deg = draft.rotation_deg;
     ui.data_mut(|data| data.insert_temp(key, draft));
     let code = code.map(|code| Code { rotation_deg, ..code }).filter(|code| code != saved);

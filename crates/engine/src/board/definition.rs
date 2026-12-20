@@ -40,11 +40,9 @@ pub(crate) const WINDOWED_PASTE_FORMAT: &str = "pcbcraft-footprint/15";
 /// Historical format 15 content, with paste openings optional and per-layer pad stacks in
 /// place of legacy opposite copper, plus optional assembly label settings.
 pub(crate) const ASSEMBLY_LABEL_FORMAT: &str = "pcbcraft-footprint/21";
-/// The write format for every definition without filled artwork: format 21 plus optional
-/// courtyard height bands and the courtyard requirement flag.
+/// Default format without filled artwork, pad-net areas, finished-hole metadata or castellated pads.
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/22";
-/// Format 22 plus solid fill on closed silkscreen artwork, which it requires. It is written only
-/// for a definition with such a fill, so every other definition keeps format 22 and its bytes.
+/// Format 22 plus required solid fill on closed silkscreen artwork.
 pub(crate) const FILLED_SILK_FORMAT: &str = "pcbcraft-footprint/23";
 /// Format 22 plus rule areas that let the nets of named pads through, which it requires. Filled
 /// silkscreen artwork is optional here. Every definition without such an area keeps its format.
@@ -52,10 +50,12 @@ pub(crate) const PAD_NET_AREA_FORMAT: &str = "pcbcraft-footprint/24";
 /// Format 22 plus pads or non-plated holes with a finished-hole tolerance or press-fit, which it
 /// requires. Filled silkscreen artwork and rule areas that allow pad nets are optional here.
 pub(crate) const FINISHED_HOLE_FORMAT: &str = "pcbcraft-footprint/25";
+/// Format 26 requires a castellated pad and allows all format 25 features.
+pub(crate) const CASTELLATED_FORMAT: &str = "pcbcraft-footprint/26";
 /// Highest courtyard height above the board surface that a footprint may record: 100 mm.
 pub(crate) const MAX_HEIGHT_NM: i64 = MAX_OFFSET_NM;
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 15] = [
+pub(crate) const FORMATS: [&str; 16] = [
     LEGACY_FORMAT,
     NPTH_FORMAT,
     SLOT_FORMAT,
@@ -71,8 +71,9 @@ pub(crate) const FORMATS: [&str; 15] = [
     FILLED_SILK_FORMAT,
     PAD_NET_AREA_FORMAT,
     FINISHED_HOLE_FORMAT,
+    CASTELLATED_FORMAT,
 ];
-const MAX_MECHANICAL_HOLES: usize = 128;
+pub(crate) const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 20] = [
     "resistor-0402",
     "resistor-0603",
@@ -152,6 +153,19 @@ pub struct RectPad {
     /// Tolerance and press-fit of the plated drill or slot.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub finished_hole: Option<super::finished_hole::FinishedHole>,
+    /// Circular plated through-hole pad intended to straddle and be half-cut by the board outline.
+    #[serde(default, skip_serializing_if = "is_false", deserialize_with = "present_castellation")]
+    pub castellated: bool,
+}
+
+/// Omit the default `false` castellation flag so footprints without castellations keep identical bytes.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The native schema represents intent by true or omission, never by explicit false.
+fn present_castellation<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? { Ok(true) } else { Err(serde::de::Error::custom("omit castellated on an ordinary pad")) }
 }
 
 /// A slot field must contain actual slot geometry; omit the field for other pad types.
@@ -546,7 +560,7 @@ pub const FILL_REFUSAL: &str = "Only closed silkscreen artwork can be filled";
 
 impl Artwork {
     /// Whether this artwork asks for any fill. Only a closed silkscreen shape may be solid-filled,
-    /// and only in [`FILLED_SILK_FORMAT`].
+    /// in [`FILLED_SILK_FORMAT`], [`PAD_NET_AREA_FORMAT`], [`FINISHED_HOLE_FORMAT`] or [`CASTELLATED_FORMAT`].
     pub fn filled(&self) -> bool {
         self.graphic.fill != crate::library_graphics::Fill::None
     }
@@ -617,7 +631,7 @@ impl Artwork {
     }
 }
 
-/// The oldest write format that holds these records: [`FINISHED_HOLE_FORMAT`] when a pad or hole
+/// Use [`CASTELLATED_FORMAT`] for castellated pads, otherwise [`FINISHED_HOLE_FORMAT`] when a pad or hole
 /// has a tolerance or press-fit, [`PAD_NET_AREA_FORMAT`] when an area lets pad nets through,
 /// [`FILLED_SILK_FORMAT`] when any artwork is filled, otherwise [`CURRENT_FORMAT`], so a
 /// definition without any of them keeps writing format 22 byte for byte.
@@ -627,7 +641,9 @@ pub(crate) fn write_format(
     artwork: &[Artwork],
     areas: &[super::footprint_rule_area::RuleArea],
 ) -> &'static str {
-    if has_finished_holes(pads, holes) {
+    if pads.iter().any(|pad| pad.castellated) {
+        CASTELLATED_FORMAT
+    } else if has_finished_holes(pads, holes) {
         FINISHED_HOLE_FORMAT
     } else if areas.iter().any(|area| !area.allow_pad_nets.is_empty()) {
         PAD_NET_AREA_FORMAT
@@ -735,7 +751,7 @@ pub struct CircularNpth {
 
 impl CircularNpth {
     /// Bound the centre and finished diameter to the same envelope as existing footprint geometry.
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         rectangle(self.center, self.diameter_nm, self.diameter_nm, 0)
     }
 }
@@ -1009,6 +1025,7 @@ impl RectPad {
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            castellated: false,
             finished_hole: None,
         };
         if pad.valid() { Ok(pad) } else { Err("The polygon exceeds footprint pad bounds.".into()) }
@@ -1073,6 +1090,31 @@ impl RectPad {
         }
     }
 
+    /// Land centers and land-local contours for the external faces (mounting and, when distinct
+    /// on a through-hole pad, opposite). Deliberately omitted faces produce `None`.
+    pub(crate) fn external_copper_contours(&self) -> [Option<(Point, super::geometry::Contour)>; 2] {
+        use super::padstack::{CopperSelector, LayerFeature};
+        let mounting = self.mounting_land().and_then(|land| land.geometry.native_contour(land.center(self.center)?));
+        let opposite = if self.copper != CopperBinding::AllCopper {
+            None
+        } else if let Some(opposite) = &self.opposite_copper {
+            opposite.native_contour(self.center)
+        } else if let Some(entry) =
+            self.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == CopperSelector::Opposite))
+        {
+            match &entry.feature {
+                LayerFeature::Omitted => None,
+                LayerFeature::Shape { land } => land.center(self.center).and_then(|center| land.geometry.native_contour(center)),
+            }
+        } else if self.pad_stack.as_ref().is_some_and(|stack| stack.copper.iter().any(|entry| entry.layer == CopperSelector::Mounting)) {
+            // An unlisted opposite face still inherits the shared land when mounting was overridden.
+            self.land().native_contour(self.center)
+        } else {
+            None
+        };
+        [mounting, opposite]
+    }
+
     /// Carry a saved opposite-face land into the general per-layer editor model.
     pub fn adopt_legacy_stack(&mut self) {
         use super::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
@@ -1092,6 +1134,9 @@ impl RectPad {
 
     /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
     pub(crate) fn valid(&self) -> bool {
+        if self.castellated && (self.copper != CopperBinding::AllCopper || self.drill_nm.is_none()) {
+            return false;
+        }
         let land = self.land();
         if !land.continuous_copper()
             || self.shape.has_paste_anchor_addback()
@@ -1455,8 +1500,13 @@ impl FootprintDefinition {
         })
     }
 
+    /// Whether any physical pad is marked castellated (half-cut plated through-hole).
+    pub fn has_castellated_pads(&self) -> bool {
+        self.pads.iter().any(|pad| pad.castellated)
+    }
+
     /// Keep historical feature requirements while allowing any supported mix in formats 6 and
-    /// later. Formats 7 through 10, 14, 15 and 21 through 25 allow orientation; format 8 requires
+    /// later. Formats 7 through 10, 14, 15 and 21 through 26 allow orientation; format 8 requires
     /// legacy opposite copper; format 9 requires a per-layer pad stack; format 10 requires convex polygon
     /// geometry; format 14 accepts the extended records and either land representation; format 15
     /// is format 14 that requires separate paste openings on a pad face; format 21 is format 15
@@ -1465,8 +1515,8 @@ impl FootprintDefinition {
     /// plus optional courtyard height bands and courtyard requirements. Format 23 is format 22
     /// that requires filled artwork. Format 24 is format 22 that requires a rule area letting pad
     /// nets through, with filled artwork optional. Format 25 is format 24 that requires a tolerance
-    /// or press-fit on a pad or hole, with such rule areas optional. Only formats 23 to 25 may hold
-    /// filled artwork.
+    /// or press-fit on a pad or hole, with such rule areas optional. Format 26 requires a castellated pad
+    /// and allows all three features.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
         self.validate_format_with(false)
     }
@@ -1477,9 +1527,18 @@ impl FootprintDefinition {
         if !FORMATS.contains(&self.format.as_str()) {
             return Err(format!("unsupported footprint format {}", self.format));
         }
+        let has_castellated = self.has_castellated_pads();
+        if has_castellated != (self.format == CASTELLATED_FORMAT) {
+            return Err(if has_castellated {
+                format!("castellated pads require footprint format {CASTELLATED_FORMAT}")
+            } else {
+                let expected = write_format(&self.pads, &self.non_plated_holes, &self.artwork, &self.rule_areas);
+                format!("footprint format {CASTELLATED_FORMAT} requires a castellated pad; write {expected} without one")
+            });
+        }
         let has_fill = self.artwork.iter().any(Artwork::filled);
         let has_finished_hole = has_finished_holes(&self.pads, &self.non_plated_holes);
-        if has_finished_hole != (self.format == FINISHED_HOLE_FORMAT) {
+        if !has_castellated && has_finished_hole != (self.format == FINISHED_HOLE_FORMAT) {
             return Err(if has_finished_hole {
                 format!("a hole tolerance or press-fit requires footprint format {FINISHED_HOLE_FORMAT}")
             } else {
@@ -1487,14 +1546,14 @@ impl FootprintDefinition {
             });
         }
         let has_pad_net_area = self.rule_areas.iter().any(|area| !area.allow_pad_nets.is_empty());
-        if has_pad_net_area != (self.format == PAD_NET_AREA_FORMAT) && !has_finished_hole {
+        if !has_castellated && has_pad_net_area != (self.format == PAD_NET_AREA_FORMAT) && !has_finished_hole {
             return Err(if has_pad_net_area {
                 format!("a rule area that allows pad nets requires footprint format {PAD_NET_AREA_FORMAT}")
             } else {
                 format!("footprint format {PAD_NET_AREA_FORMAT} requires a rule area that allows pad nets")
             });
         }
-        if has_fill != (self.format == FILLED_SILK_FORMAT) && !has_pad_net_area && !has_finished_hole {
+        if !has_castellated && has_fill != (self.format == FILLED_SILK_FORMAT) && !has_pad_net_area && !has_finished_hole {
             return Err(if has_fill {
                 format!("filled silkscreen artwork requires footprint format {FILLED_SILK_FORMAT}")
             } else {
@@ -1502,7 +1561,8 @@ impl FootprintDefinition {
             });
         }
         // Each later format holds everything the one before it does.
-        let with_heights = matches!(self.format.as_str(), CURRENT_FORMAT | FILLED_SILK_FORMAT | PAD_NET_AREA_FORMAT | FINISHED_HOLE_FORMAT);
+        let with_heights =
+            matches!(self.format.as_str(), CURRENT_FORMAT | FILLED_SILK_FORMAT | PAD_NET_AREA_FORMAT | FINISHED_HOLE_FORMAT | CASTELLATED_FORMAT);
         let with_labels = with_heights || self.format == ASSEMBLY_LABEL_FORMAT;
         if (self.has_height_content() || null_height_present) && !with_heights {
             return Err(format!("courtyard height bands and courtyard requirements require {CURRENT_FORMAT}"));
@@ -1565,7 +1625,7 @@ impl FootprintDefinition {
                 return Err(format!("footprint format must be {ORIENTATION_FORMAT} or later for a definition with an orientation statement"));
             }
             MIXED_HOLES_FORMAT | ORIENTATION_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
-            ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT | FILLED_SILK_FORMAT | PAD_NET_AREA_FORMAT | FINISHED_HOLE_FORMAT => true,
+            ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT | FILLED_SILK_FORMAT | PAD_NET_AREA_FORMAT | FINISHED_HOLE_FORMAT | CASTELLATED_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             NPTH_FORMAT => !self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             SLOT_FORMAT => self.has_plated_slots(),
@@ -1669,6 +1729,7 @@ impl FootprintDefinition {
                             | FILLED_SILK_FORMAT
                             | PAD_NET_AREA_FORMAT
                             | FINISHED_HOLE_FORMAT
+                            | CASTELLATED_FORMAT
                     ) || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())

@@ -32,15 +32,43 @@ impl Project {
         }
         Ok(candidate)
     }
+
+    /// Build an unpublished candidate. Only matching rows replace their shared group set.
+    pub(super) fn removed_group(&self, source: Uuid, replacement: Option<Uuid>, cancelled: impl Fn() -> bool) -> Result<Option<Self>, CommandError> {
+        if cancelled() {
+            return Ok(None);
+        }
+        let mut candidate = self.group_candidate()?;
+        let catalog = Arc::make_mut(&mut candidate.part_groups);
+        catalog.groups.retain(|group| group.id != source);
+        catalog.validate().map_err(CommandError::InvalidParams)?;
+        if let Some(replacement) = replacement
+            && !Arc::make_mut(&mut candidate.part_group_memberships).rebind(source, replacement, cancelled)
+        {
+            return Ok(None);
+        }
+        Ok(Some(candidate))
+    }
 }
 
 impl Session {
     /// Author one atomic part-group catalog transaction. Stale, invalid and no-op requests
-    /// publish no catalog or history change. Removing a group that any part instance belongs to
-    /// is refused and names those part instances.
+    /// publish no catalog or history change. Used groups require an explicit rebind; refusal
+    /// lists referencing part instances, and rebind preserves unrelated memberships. Preview
+    /// and protection refusal return before copying the catalog or membership index.
     pub(crate) fn edit_part_group(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
+        let removal = if command == REMOVE { Some(self.prepare_class_removal(command, params)?) } else { None };
+        if removal.is_some() && params["dry_run"].as_bool() == Some(true) {
+            return Ok(());
+        }
         let original = self.open_project()?;
+        if let Some(removal) = removal {
+            let candidate = original
+                .removed_group(removal.source, removal.replacement, || false)?
+                .ok_or_else(|| CommandError::Unavailable("Group removal canceled.".into()))?;
+            return self.change(candidate);
+        }
         let mut catalog = (*original.part_groups).clone();
         let id = if command == CREATE {
             if catalog.groups.len() >= MAX_GROUPS {
@@ -50,38 +78,19 @@ impl Session {
         } else {
             parse_group(&params["group"])?
         };
-        if command == REMOVE {
-            if catalog.get(id).is_none() {
-                return Err(CommandError::InvalidParams("Unknown part group.".into()));
-            }
-            let members: Vec<_> = original
-                .part_group_memberships
-                .iter()
-                .filter(|membership| membership.group == id)
-                .map(|membership| part_instance_address(membership.part_instance))
-                .collect();
-            if !members.is_empty() {
-                return Err(CommandError::InvalidParams(format!(
-                    "The part group still has members ({}); remove them from the group first.",
-                    members.join(", ")
-                )));
-            }
-            catalog.groups.retain(|group| group.id != id);
+        let name = params["name"].as_str().ok_or_else(|| CommandError::InvalidParams("Missing group name.".into()))?.to_owned();
+        crate::named_catalog::validate_name("group", &name).map_err(CommandError::InvalidParams)?;
+        let revision = if command == CREATE {
+            1
         } else {
-            let name = params["name"].as_str().ok_or_else(|| CommandError::InvalidParams("Missing group name.".into()))?.to_owned();
-            crate::named_catalog::validate_name("group", &name).map_err(CommandError::InvalidParams)?;
-            let revision = if command == CREATE {
-                1
-            } else {
-                let previous = catalog.get(id).ok_or_else(|| CommandError::InvalidParams("Unknown part group.".into()))?;
-                if previous.name == name {
-                    return Ok(());
-                }
-                previous.revision.checked_add(1).ok_or_else(|| CommandError::Unavailable("Group revision exhausted.".into()))?
-            };
-            catalog.groups.retain(|group| group.id != id);
-            catalog.groups.push(PartGroup { id, revision, name });
-        }
+            let previous = catalog.get(id).ok_or_else(|| CommandError::InvalidParams("Unknown part group.".into()))?;
+            if previous.name == name {
+                return Ok(());
+            }
+            previous.revision.checked_add(1).ok_or_else(|| CommandError::Unavailable("Group revision exhausted.".into()))?
+        };
+        catalog.groups.retain(|group| group.id != id);
+        catalog.groups.push(PartGroup { id, revision, name });
         catalog.groups.sort_by_key(|group| group.id);
         catalog.validate().map_err(CommandError::InvalidParams)?;
         let mut candidate = original.group_candidate()?;

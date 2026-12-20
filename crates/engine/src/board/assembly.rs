@@ -81,7 +81,8 @@ impl Session {
     /// Base when `variant` is absent or null, else for that variant of the board. An unknown
     /// variant or one with stale choices is refused. An `assembly_profile` UUID applies that
     /// profile's revision adopted by the board to the placement rows; a profile the board has
-    /// not adopted is refused. Without it the placement rows are the generic ones.
+    /// not adopted is refused. Without it the placement rows are the generic ones. Pass the
+    /// fabrication `configuration` to measure them in the selected Gerber profile's frame.
     pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
         self.assembly(params).map(|(_, files)| files)
     }
@@ -101,9 +102,7 @@ impl Session {
     /// Resolve the board, its placement origin, the build and the optional adopted profile, then
     /// generate the three files from that one snapshot. Edits nothing.
     fn assembly(&self, params: &Value) -> Result<(Resolved, Vec<Output>), CommandError> {
-        let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let (view, content) = self.output_board(params)?;
         let profile = match params.get("assembly_profile") {
             Some(value) => {
                 let id = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
@@ -111,7 +110,7 @@ impl Session {
             }
             None => None,
         };
-        let origin = view.placement_origin().map_err(CommandError::Unavailable)?;
+        let origin = view.assembly_origin(content.as_ref()).map_err(CommandError::Unavailable)?;
         let project = view.project();
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
@@ -601,7 +600,7 @@ enum Contents {
 const CUSTOM_FIELD_MARK: &str = " (custom field)";
 
 /// Whether a field ID is a custom field rather than one with a fixed column.
-fn is_custom(id: &str) -> bool {
+pub(super) fn is_custom(id: &str) -> bool {
     !ORDERING.contains(&id) && !NAMED.iter().any(|(named, _)| *named == id)
 }
 

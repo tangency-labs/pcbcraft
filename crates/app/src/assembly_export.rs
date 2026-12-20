@@ -547,10 +547,10 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (send, result) = mpsc::sync_channel(1);
-            let ctx = ctx.clone();
+            let picker = crate::native_picker::NativePicker::start(ctx);
             let started = std::thread::Builder::new().name("bom-file".into()).spawn(move || {
                 let _ = send.send(pick_bom_file());
-                ctx.request_repaint();
+                drop(picker);
             });
             started.map_err(|error| format!("Could not open the file chooser: {error}"))?;
             self.bom_file = Some(FileJob { project: opened(&self.session), result });
@@ -614,7 +614,7 @@ impl PcbApp {
         let source = board_outputs::Source { board, opening: self.session.history_root_revision(), kind: board_outputs::Kind::Assembly };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
-        self.fabrication_exports.start(ctx, source, name, archive, directory)
+        self.fabrication_exports.start(ctx, source, name, archive, directory, false)
     }
 }
 

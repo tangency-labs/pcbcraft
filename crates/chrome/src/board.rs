@@ -473,6 +473,29 @@ pub fn drc_marker(p: &Painter, at: Pos2, focused: bool) {
     }
 }
 
+/// The stroke of a test point ring, over its halo.
+pub fn test_point_stroke() -> Stroke {
+    Stroke::new(2., Tokens::get().accent)
+}
+
+/// Ring a test point just outside the round land of `radius` screen pixels that a probe meets,
+/// with a smallest size that stays visible when zoomed out; a long pad reaches past it. A thin
+/// halo in the canvas background separates the ring from copper without cutting its track off. A `proposed` point, not marked yet, is dashed.
+pub fn test_point_ring(p: &Painter, center: Pos2, radius: f32, proposed: bool) {
+    let radius = radius.max(3.) + 2.;
+    let stroke = test_point_stroke();
+    p.circle_stroke(center, radius, Stroke::new(stroke.width + 1., canvas_scheme::active().background));
+    if !proposed {
+        p.circle_stroke(center, radius, stroke);
+        return;
+    }
+    // Eight dashes keep the same look at every size.
+    for dash in 0..8 {
+        let at = |part: f32| center + radius * Vec2::angled((dash as f32 + part) * std::f32::consts::TAU / 8.);
+        p.add(Shape::line((0..=4).map(|step| at(step as f32 * 0.15)).collect(), stroke));
+    }
+}
+
 /// Distinguish the snapped drawing target from authored vertices without changing its position.
 pub fn drawing_target(p: &Painter, point: Pos2) {
     p.circle_stroke(point, 5., Stroke::new(1., canvas_scheme::active().selection));
@@ -1358,6 +1381,19 @@ pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
     zone_hatch_with_holes(p, points, &[], color);
 }
 
+/// Highlight a pour's closed outline or hole ring on the board canvas while stepping through
+/// the Pour Inspector. Draws a translucent halo under a crisp selection-accented stroke without
+/// edit handles so highlighting reads clearly over copper fills and never implies a mutable edit
+/// selection.
+pub fn pour_highlight_outline(p: &Painter, points: Vec<Pos2>, color: Color32) {
+    if points.len() < 2 {
+        return;
+    }
+    let accent = selected_copper(color, canvas_scheme::active().selection);
+    p.add(egui::Shape::closed_line(points.clone(), Stroke::new(5.0, accent.gamma_multiply(0.32))));
+    p.add(egui::Shape::closed_line(points, Stroke::new(2.2, accent)));
+}
+
 /// Hatch the material between the exterior and any interior zone boundaries.
 pub fn zone_hatch_with_holes(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], color: Color32) {
     zone_hatch_segments_with_holes(points, holes, p.clip_rect(), |segment| {
@@ -1448,6 +1484,32 @@ mod selection_tests {
     fn selected_copper_keeps_lightening_when_the_layer_is_the_selection_colour() {
         let phosphor = Color32::from_rgb(0x4d, 0xff, 0x79);
         assert_eq!(selected_copper(phosphor, phosphor), copper_emphasis(phosphor, Some(true)));
+    }
+
+    /// A marked test point is one closed ring over a halo in both themes; a proposed one is dashed.
+    #[test]
+    fn test_point_rings_tell_marked_from_proposed() {
+        for dark in [true, false] {
+            for proposed in [false, true] {
+                let ctx = egui::Context::default();
+                crate::install(&ctx);
+                crate::theme::apply(&ctx, dark);
+                let mut inks = None;
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    inks = Some((test_point_stroke(), canvas_scheme::active().background));
+                    test_point_ring(ui.painter(), egui::pos2(50., 50.), 10., proposed);
+                });
+                out.textures_delta.clear();
+                let (ink, halo) = inks.unwrap();
+                assert_ne!(ink.color, halo);
+                let circles = |color: Color32| {
+                    let hits = |shape: &&egui::epaint::ClippedShape| matches!(&shape.shape, Shape::Circle(circle) if circle.stroke.color == color);
+                    out.shapes.iter().filter(hits).count()
+                };
+                let dashes = out.shapes.iter().filter(|shape| matches!(shape.shape, Shape::Path(_))).count();
+                assert_eq!((circles(halo), circles(ink.color), dashes), if proposed { (1, 0, 8) } else { (1, 1, 0) });
+            }
+        }
     }
 
     /// A many-sided outline keeps its line visible: handles shrink as it is zoomed out, then

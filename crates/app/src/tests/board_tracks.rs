@@ -46,10 +46,10 @@ fn radius_tool_places_a_true_arc_and_cancels_the_next_pickup() {
     assert_eq!(arc.radius_squared_nm2().unwrap(), 2_540_000_i128.pow(2));
     let after = encode_documents(snapshot).unwrap();
     click_route(&mut h, Point { x_nm: 1_270_000, y_nm: -7_620_000 });
-    assert!(h.state().views.active.board.tracks.radius.has_start());
+    assert!(h.state().views.active.board.tracks.radius.has_pending_input());
     h.key_press(Key::Escape);
     h.run();
-    assert!(!h.state().views.active.board.tracks.radius.has_start());
+    assert!(!h.state().views.active.board.tracks.radius.has_pending_input());
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after);
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
@@ -223,18 +223,18 @@ fn routable_with<'a>(definition: &str) -> Harness<'a, PcbApp> {
 
 /// Resolve the same command-created board at a chosen footprint pitch for routing channels.
 fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
-    routable_connected(definition, pitch_nm, &["1"])
+    routable_connected(definition, pitch_nm, &["1"], 2)
 }
 
 /// Two 0402 resistors on the routable board with two accepted nets: terminal 1 to terminal 1
 /// and terminal 2 to terminal 2, so copper can be refused for joining them.
 fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
-    routable_connected("resistor-0402", 10_160_000, &["1", "2"])
+    routable_connected("resistor-0402", 10_160_000, &["1", "2"], 2)
 }
 
 /// The routable board, connecting each listed terminal of the first resistor to the same
 /// terminal of the second before board setup and the accepted baseline.
-fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -> Harness<'a, PcbApp> {
+fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str], layers: usize) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -259,7 +259,7 @@ fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -
         assert_eq!(h.state().message, None, "connect terminal {terminal}");
     }
     let revision = h.state().session.revision();
-    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":layers,"resolve_existing_footprints":true,"expected_revision":revision}));
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
     assert_eq!(h.state().message, None);
@@ -482,6 +482,12 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
     h.run();
     h.get_by_label(notice);
     assert!(h.query_all_by_label("PCB canvas").next().is_none());
+    // Comments need no copper, so their card still opens.
+    h.state_mut().comments.open = true;
+    h.run();
+    h.get_by_label("Add comment…");
+    h.state_mut().comments.open = false;
+    h.run();
     assert!(
         h.query_all_by_label("Exact arc records are preserved. Board display, picking and edits are unavailable until circular copper is supported.")
             .next()
@@ -1657,6 +1663,42 @@ fn backspace_undoes_a_via_and_vias_select_and_delete() {
     h.run();
     assert!(vias(&h).is_empty());
     assert_eq!(tracks(&h).len(), 2, "deleting the via keeps its tracks");
+}
+
+/// Both the marquee release and the final ruler click must release deferred review.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_marquee_release_or_ruler_end() {
+    for ruler in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = manufacturing::pending_canvas_export();
+        let board = h.state().views.active.id();
+        if ruler {
+            let line = airwires(&h)[0].clone();
+            h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
+            h.run();
+            assert!(!h.state().views.active.board.measure.awaiting_end());
+            let start = at(&h, line.from.position);
+            click_canvas_at(&mut h, start);
+            manufacturing::finish_canvas_export(&mut h, dir.path());
+            assert!(h.state().views.active.board.measure.awaiting_end());
+            let end = at(&h, line.to.position);
+            click_canvas_at(&mut h, end);
+        } else {
+            let from = at(&h, Point { x_nm: 2_540_000, y_nm: -1_270_000 });
+            let to = at(&h, Point { x_nm: 5_080_000, y_nm: -3_810_000 });
+            h.hover_at(from);
+            h.run();
+            h.drag_at(from);
+            h.run();
+            h.hover_at(to);
+            h.run();
+            manufacturing::finish_canvas_export(&mut h, dir.path());
+            assert!(h.state().views.active.board.box_drag.is_some());
+            h.drop_at(to);
+        }
+        manufacturing::assert_canvas_review(&mut h, board);
+    }
 }
 
 /// Delete pressed while track input is disabled is dropped, not replayed later. A box-selection
@@ -3366,10 +3408,64 @@ fn finish_drc(h: &mut Harness<'_, PcbApp>) {
     panic!("checker did not complete");
 }
 
-/// Inspect › DRC checks the board without editing it and lists its findings; clicking one
-/// frames its objects. An edit marks the result out of date until it is run again.
+/// Deliver a save before the first checker poll. Only completion or explicit Escape may
+/// release focus for the one-shot review, and a published report must survive the switch.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
+fn automatic_review_waits_for_drc_completion_or_escape() {
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = manufacturing::pending_canvas_export();
+        let ctx = h.ctx.clone();
+        h.run();
+        let app = h.state_mut();
+        let board = app.views.active.id();
+        app.run_drc();
+        let path = dir.path().join("canvas.zip");
+        std::fs::write(&path, app.fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+        app.fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+        app.fabrication_exports.poll().unwrap();
+        app.open_saved_fabrication_when_ready(&ctx);
+        assert_eq!(app.views.active.id(), board);
+        assert!(app.fabrication_exports.auto_open_pending());
+        assert!(app.views.active.board.drc.pending());
+        if cancel {
+            h.key_press(Key::Escape);
+        }
+        finish_drc(&mut h);
+        manufacturing::assert_canvas_review(&mut h, board);
+        assert_eq!(h.state().views.active.board.drc.report().is_some(), !cancel);
+    }
+}
+
+#[test]
+fn drc_unfill_revokes_footprint_probe_without_a_revision_change() {
+    let mut h = routable();
+    poured_drag_board(&mut h);
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
+    h.run();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let pcb = app.views.active.id();
+    let board = app.views.active.board.target.unwrap();
+    let revision = app.session.revision();
+    assert!(!app.views.board_highlight_for(pcb, &app.session).is_empty());
+    app.queue_zone_unfill(&ctx, &json!({"board":board.board})).unwrap();
+    assert_eq!(app.session.revision(), revision);
+    assert!(app.views.board_highlight_for(pcb, &app.session).is_empty(), "before polling");
+    h.run();
+    let app = h.state();
+    assert!(app.views.active.board.drc.report().is_none());
+    assert!(app.views.board_highlight_for(pcb, &app.session).is_empty(), "after polling");
+}
+
+/// Inspect › DRC checks the board without editing it and lists its findings; clicking one
+/// frames its objects. An edit removes the result until it is run again.
+#[test]
+fn drc_drops_displayed_and_pending_findings_after_edits() {
     let mut h = routable();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let revision = h.state().session.revision();
@@ -3394,22 +3490,28 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     h.run();
     assert_ne!(h.state().views.active.camera.screen(finding, rect), camera_before, "the view moved to the finding");
 
+    h.state_mut().run_drc();
+    assert!(h.state().views.active.board.drc.pending());
     add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
-    assert!(h.query_by_label_contains("out of date").is_some());
-    let stale = h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap();
-    assert!(stale.accesskit_node().is_disabled());
-    let centered = h.state().views.active.camera.screen(finding, rect);
-    stale.click();
-    h.run();
-    assert_eq!(h.state().views.active.camera.screen(finding, rect), centered);
+    let edited = h.state().session.revision();
+    assert_ne!(edited, revision);
+    let view = &h.state().views.active.board;
+    assert!(!view.drc.pending());
+    assert!(view.drc.report().is_none());
+    assert!(view.drc.markers(view.target, &h.state().session).is_empty());
+    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+    assert!(h.query_by_label_contains("DRC 2 issues").is_none());
+    // Poll runs at frame end; render the resulting notice before interacting with the card.
+    h.step();
+    assert!(h.get_all_by_label_contains("Board changed; check discarded").next().is_some());
     click(&mut h, "Run again");
     finish_drc(&mut h);
-    assert!(h.query_by_label_contains("out of date").is_none());
+    assert!(h.get_all_by_label_contains(&format!("Revision {edited}")).next().is_some());
     let board = h.state().views.active.board.target;
-    assert!(!h.state().views.active.board.drc.markers(board).is_empty(), "open findings mark the canvas");
+    assert!(!h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "open findings mark the canvas");
     click(&mut h, "Close");
     assert!(h.query_by_label_contains("Unrouted connection").is_none());
-    assert!(h.state().views.active.board.drc.markers(board).is_empty(), "closing the card clears its markers");
+    assert!(h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "closing the card clears its markers");
 }
 
 /// The model point at each placed footprint's origin, by footprint ID.
@@ -3478,13 +3580,12 @@ fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
     assert_eq!(state(&h), before, "selecting a finding edits nothing");
 
     add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
-    assert!(h.query_by_label_contains("out of date").is_some());
+    assert!(h.state().views.active.board.drc.report().is_none());
     h.state_mut().views.active.camera.center_on(far);
     h.run();
     let camera = |h: &Harness<'_, PcbApp>| (h.state().views.active.camera.center(), h.state().views.active.camera.zoom());
     let (stale_camera, selection, stale_state) = (camera(&h), h.state().views.active.board.selection.clone(), state(&h));
-    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
-    h.run();
+    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
     let board = h.state().views.active.board.target.unwrap();
     h.state_mut().focus_drc_finding(footprints[0].1, board, 0);
     h.run();
@@ -3559,7 +3660,7 @@ fn drc_shows_and_focuses_an_existing_short() {
     h.get_by_label(&label).click();
     h.run();
     let app = h.state();
-    assert!(app.views.active.board.drc.markers(Some(board)).iter().any(|(_, focused)| *focused));
+    assert!(app.views.active.board.drc.markers(Some(board), &app.session).iter().any(|(_, focused)| *focused));
     assert_eq!(app.views.active.id(), pcb);
     let project = app.session.project().unwrap();
     assert_eq!(app.views.board_highlight_for(pcb, &app.session), project.board_view(board).unwrap().footprint_ids().collect());
@@ -3672,10 +3773,10 @@ fn drc_pad_finding_frames_only_pad_and_track_tighter_than_whole_footprint() {
     assert_eq!(state(&h), before, "focusing a pad finding edits nothing");
 }
 
-/// A DRC finding referencing an arc track UUID frames the arc's full geometric extent rather
-/// than centering on its marker point alone, without adding the arc to editable selection.
+/// A DRC finding referencing an arc track UUID selects the arc and frames its full geometric
+/// extent rather than centering on its marker point alone.
 #[test]
-fn drc_arc_track_finding_frames_arc_extent_without_selecting_arc() {
+fn drc_arc_track_finding_selects_the_arc_and_frames_its_extent() {
     use pcbcraft_engine::board::arc::{ArcTrack, Direction, SET_ARCS, geometry::ArcGeometry};
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
@@ -3722,7 +3823,7 @@ fn drc_arc_track_finding_frames_arc_extent_without_selecting_arc() {
     h.get_all_by_label_contains("Track width ·").next().unwrap().click();
     h.run();
     let app = h.state();
-    assert!(!crate::board_clipboard::any_selected(&app.views.active.board), "arc track is never added to editable selection");
+    assert_eq!(app.views.active.board.tracks.selected, BTreeSet::from([arc.id]), "the arc is selected for editing");
     let camera = &app.views.active.camera;
     for point in [arc.start, midpoint, arc.end] {
         assert!(camera_shows(camera, point), "arc point {point:?} must be framed");
@@ -4229,6 +4330,15 @@ fn drc_browser_zoom_pick_survives_closing_drc_card() {
     assert!(h.state().views.active.camera.has_pending_frame());
     assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
 
+    // So does a place chosen in another report.
+    h.state_mut().focus_reported_items(fp_pos, board, std::slice::from_ref(&fp));
+    assert!(h.state().views.active.camera.has_pending_frame(), "the report keeps its own deferred frame");
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint(), "the report takes the deferred frame over");
+    h.run();
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+
     // A zoomed Browser footprint pick in the same covered pane replaces the pending frame and
     // drops DRC's ownership of it.
     let ctx = h.ctx.clone();
@@ -4582,14 +4692,14 @@ fn drc_escape_cancel_clears_focus_cue_and_cancels_deferred_frame() {
     assert!(h.state().views.active.board.drc.pending());
     assert!(h.state().views.active.camera.has_pending_frame());
     assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
-    assert!(h.state().views.active.board.drc.markers(Some(board)).iter().any(|(_, focused)| *focused));
+    assert!(h.state().views.active.board.drc.markers(Some(board), &h.state().session).iter().any(|(_, focused)| *focused));
 
     h.key_press(Key::Escape);
     h.step();
     assert!(!h.state().views.active.board.drc.pending());
     assert!(!h.state().views.active.camera.has_pending_frame(), "Escape cancel drops the DRC-owned deferred frame");
     assert!(!h.state().views.active.board.drc.has_deferred_frame_hint());
-    assert!(h.state().views.active.board.drc.markers(Some(board)).iter().all(|(_, focused)| !focused));
+    assert!(h.state().views.active.board.drc.markers(Some(board), &h.state().session).iter().all(|(_, focused)| !focused));
 
     // Widening and syncing afterwards must neither move the camera nor recreate the Bottom cue.
     h.set_size(egui::vec2(1400., 900.));
@@ -4681,6 +4791,7 @@ fn mixed_via_sizes_are_read_only_in_properties() {
 #[test]
 fn outputs_export_one_archive_of_fabrication_files() {
     let mut h = routable();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     click(&mut h, "Manufacture");
     click(&mut h, "Configure fabrication outputs");
     click(&mut h, "Generate ZIP");
@@ -4782,6 +4893,7 @@ fn recipe_harness<'a>() -> Harness<'a, PcbApp> {
 #[test]
 fn manufacture_menu_exports_saved_output_recipe_archive() {
     let mut h = recipe_harness();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     click(&mut h, "Manufacture");
     click(&mut h, "Fabrication menu");
@@ -4822,6 +4934,7 @@ fn manufacture_menu_exports_saved_output_recipe_archive() {
 #[test]
 fn manufacturing_pane_opens_a_saved_recipe_archive() {
     let mut h = recipe_harness();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     click(&mut h, "Manufacture");
     click(&mut h, "Fabrication menu");
     click(&mut h, "Prototype");
@@ -5910,6 +6023,104 @@ fn modify_menu_merges_selected_straight_run_in_one_undo_step() {
     h.run();
     assert_eq!(h.state().message, None);
     assert_eq!(tracks(&h), segments, "one Undo restores the original segments");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Both selection forms preview the command's proposal. Only accepting publishes copper.
+#[test]
+fn fanout_canvas_reviews_pads_and_footprint_before_one_undoable_edit() {
+    use engine::board::{
+        Pad,
+        correspondence::{PadTarget, Source},
+    };
+    let mut h = routable_connected("resistor-0402", 4_000_000, &["1", "2"], 4);
+    let project = h.state().session.project().unwrap();
+    let board = project.board_target().unwrap();
+    let id = project.board_view(board).unwrap().footprints().next().unwrap().id.to_string();
+    let nets = project.inspect_net_registry().unwrap();
+    let corners = |r: i64| [(-r, -r), (r, -r), (r, r), (-r, r)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let outline = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_DRAWING, &json!({"layer":outline,"points":corners(10_000_000),"closed":true,"expected_revision":revision}));
+    for (index, name) in ["Inner 1", "Inner 2"].into_iter().enumerate() {
+        let layer = layer_named(&h, name);
+        let revision = h.state().session.revision();
+        let target = json!({"kind":"derived","anchor":nets["nets"][index]["anchor"]});
+        h.state_mut().run("pcb.add_zone", &json!({"layer":layer,"target":target,"points":corners(9_000_000),"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    // Selected reference text beside pads or the footprint hides the action; pads alone keep it.
+    {
+        let view = &mut h.state_mut().views.active;
+        view.inspection = vec![Source::Pad(PadTarget { board, pad: Pad::parse(&id, "1").unwrap().on_board(board.board) })];
+        view.board.reference.selected = Some(id.clone());
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_none());
+    }
+    h.run();
+    right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+    assert_eq!(h.state().views.active.board.reference.selected.as_deref(), Some(id.as_str()));
+    assert_eq!(h.state().views.active.inspection.len(), 1);
+    assert!(h.query_by_label("Select all").is_some());
+    assert!(h.query_by_label("Fan out to planes").is_none());
+    h.key_press(Key::Escape);
+    h.run();
+    {
+        let view = &mut h.state_mut().views.active;
+        view.inspection.clear();
+        view.board.reference.selected = Some(id.clone());
+        view.board.selection.insert(id.clone());
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_none());
+    }
+    h.run();
+    right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+    assert_eq!(h.state().views.active.board.reference.selected.as_deref(), Some(id.as_str()));
+    assert!(h.query_by_label("Select all").is_some());
+    assert!(h.query_by_label("Fan out to planes").is_none());
+    h.key_press(Key::Escape);
+    h.run();
+    {
+        let view = &mut h.state_mut().views.active;
+        view.board.reference.selected = None;
+        view.board.selection.clear();
+        view.inspection = vec![Source::Pad(PadTarget { board, pad: Pad::parse(&id, "1").unwrap().on_board(board.board) })];
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_some());
+        view.inspection.clear();
+    }
+    for button in ["Cancel", "Apply"] {
+        let view = &mut h.state_mut().views.active;
+        let mut params = json!({"board":board.board,"expected_revision":revision,"dry_run":true});
+        if button == "Cancel" {
+            view.inspection =
+                ["2", "1"].map(|number| Source::Pad(PadTarget { board, pad: Pad::parse(&id, number).unwrap().on_board(board.board) })).to_vec();
+            params["pads"] = json!([{"footprint":id,"pad":"2"},{"footprint":id,"pad":"1"}]);
+        } else {
+            view.inspection.clear();
+            view.board.selection.insert(id.clone());
+            params["footprint"] = json!(id);
+        }
+        let result = h.state_mut().session.execute(engine::FANOUT_PADS, &params).unwrap();
+        let hash = result["fanout"]["proposal_hash"].as_str().unwrap();
+        assert_eq!(result["fanout"]["fanned"].as_array().unwrap().len(), 2, "{result}");
+        h.run();
+        right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+        click(&mut h, "Fan out to planes");
+        h.run_steps(100);
+        assert!(h.query_by_label(&format!("Proposal: {hash}")).is_some());
+        assert_eq!(h.state().session.revision(), revision);
+        click(&mut h, button);
+        h.run_steps(100);
+        assert!(matches!(h.state().dialog, Dialog::None));
+        if button == "Cancel" {
+            assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        }
+    }
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(tracks(&h).len(), 2);
+    assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().vias().len(), 2);
+    h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
@@ -9556,6 +9767,38 @@ fn circular_board_demo_routes_the_edge_and_the_hole() {
     let view = h.state().session.project().unwrap().board_view(target).unwrap();
     assert_eq!(view.arc_tracks().len(), 1);
     assert_eq!(view.arc_tracks()[0].center, Point { x_nm: 20_000_000, y_nm: 20_000_000 });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_a_picked_circle_before_the_first_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = manufacturing::pending_canvas_export();
+    let board = h.state().views.active.id();
+    // Curved drawings cannot be exported yet. Add a circular cutout after queueing the ZIP.
+    let layer = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    let center = Point { x_nm: 20_000_000, y_nm: 20_000_000 };
+    h.state_mut().run(
+        engine::ADD_DRAWING,
+        &json!({"layer":layer,"expected_revision":revision,"closed":true,"stroke_nm":100_000,
+            "points":[{"x_nm":17_000_000,"y_nm":20_000_000},{"x_nm":23_000_000,"y_nm":20_000_000}],
+            "arcs":[{"edge":0,"center":center,"direction":"clockwise"},{"edge":1,"center":center,"direction":"clockwise"}]}),
+    );
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    click_tab(&mut h, "Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().start_circle_route();
+    h.run();
+    click(&mut h, "Close");
+    assert!(!h.state().views.active.board.tracks.has_pending_edit());
+    click_route(&mut h, Point { x_nm: 23_000_000, y_nm: 20_000_000 });
+    manufacturing::finish_canvas_export(&mut h, dir.path());
+    assert!(h.state().views.active.board.tracks.has_pending_edit());
+    h.key_press(Key::Escape);
+    manufacturing::assert_canvas_review(&mut h, board);
 }
 
 /// Free clicks place concentric copper and continue from its endpoint without another
