@@ -2508,7 +2508,15 @@ impl PcbApp {
         };
         let mut grid_changed = false;
         let mut unit = self.preferences.units;
-        let message_unit = unit;
+        // The refusal in the display units, kept as written where a net's name reads like a length.
+        let session = &self.session;
+        let shown_message = message.as_deref().map(|message| {
+            self.status_text
+                .get(message, unit, session.revision(), || {
+                    session.project().map(|project| project.net_identity_names().into_values().collect()).unwrap_or_default()
+                })
+                .to_owned()
+        });
         let pointer = self.pointer.filter(|_| grid_view.is_some());
         let units_shortcut = self.keymap.display_or_empty(keymap::VIEW_SWITCH_UNITS);
         let mut board_status =
@@ -2603,11 +2611,7 @@ impl PcbApp {
                     if self.views.active.board.dimension.offered(&message) {
                         add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
                     }
-                    let session = &self.session;
-                    let shown = self.status_text.get(&message, message_unit, session.revision(), || {
-                        session.project().map(|project| project.net_identity_names().into_values().collect()).unwrap_or_default()
-                    });
-                    ui.label(shell::error(shown));
+                    ui.label(shell::error(shown_message.as_deref().unwrap_or(message.as_str())));
                     if let Some(notice) = &self.file_notice {
                         ui.label(dim(notice.as_str()));
                     }
