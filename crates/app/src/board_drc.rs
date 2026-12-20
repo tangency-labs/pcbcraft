@@ -973,6 +973,7 @@ mod tests {
         assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
     }
 
+    /// Check the label, focus pad addresses and marker before and after baseline initialization.
     #[test]
     fn jumper_nets_finding_shows_label_marker_and_focus_items() {
         assert_eq!(label(Kind::JumperNets), "Jumper joins nets");

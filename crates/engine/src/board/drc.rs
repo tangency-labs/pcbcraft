@@ -351,7 +351,7 @@ impl Kind {
 /// accepted or logical membership, extended by explicit via-only intent, never a persisted ID.
 /// Names are display text only; component-terminal keys identify the involved logical objects
 /// (an unrouted connection lists its two endpoint terminals, an assigned via island none).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortNet {
     /// Index in this checked snapshot's membership projection, never a saved net ID.
     pub net: usize,
@@ -359,6 +359,9 @@ pub struct ShortNet {
     pub name: String,
     /// Involved logical terminals, sorted and deduplicated by component identity and pin text.
     pub terminals: Vec<TerminalKey>,
+    /// Jumper pad numbers on this net, including board-only pads without schematic terminals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pads: Vec<String>,
 }
 
 /// Unrounded clearance inputs for comparing findings across snapshots. Preserve the
@@ -618,7 +621,7 @@ fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation 
             format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
         ],
         clearance: None,
-        nets: vec![ShortNet { net: line.net, name: name.unwrap_or_default(), terminals }],
+        nets: vec![ShortNet { net: line.net, name: name.unwrap_or_default(), terminals, pads: Vec::new() }],
         measure: None,
     }
 }
@@ -1291,7 +1294,10 @@ impl BoardView<'_> {
                     at: via.at,
                     items: island.iter().map(|n| items[*n].name.clone()).collect(),
                     clearance: None,
-                    nets: net.map(|net| ShortNet { net, name: name.unwrap_or_default(), terminals: Vec::new() }).into_iter().collect(),
+                    nets: net
+                        .map(|net| ShortNet { net, name: name.unwrap_or_default(), terminals: Vec::new(), pads: Vec::new() })
+                        .into_iter()
+                        .collect(),
                     measure: None,
                 });
             }
@@ -1327,7 +1333,7 @@ impl BoardView<'_> {
                         .cloned()
                         .or_else(|| baseline.and_then(|baseline| baseline.net_name(net)))
                         .or_else(|| graph.as_ref().map(|graph| graph.net_name(net)));
-                    ShortNet { net, name: name.unwrap_or_default(), terminals }
+                    ShortNet { net, name: name.unwrap_or_default(), terminals, pads: Vec::new() }
                 })
                 .collect()
         };
@@ -1420,6 +1426,8 @@ impl BoardView<'_> {
             live: Option<BTreeMap<String, crate::Terminal>>,
             footprint_id: String,
         }
+        /// Only schematic placements have an owner and a pad-to-terminal map. Resolve live
+        /// terminals for those owners only when `need_live` (no accepted baseline) is set.
         fn placement_jumpers<'a>(project: &crate::Project, footprint: &'a super::Footprint, need_live: bool) -> PlacementJumpers<'a> {
             let owner = footprint.schematic_owner();
             PlacementJumpers {
@@ -1435,6 +1443,7 @@ impl BoardView<'_> {
                         component: &super::pad_groups::JumperComponent<'_>,
                         placement: &PlacementJumpers<'_>| {
             let mut nets = BTreeMap::<usize, Vec<TerminalKey>>::new();
+            let mut pads = BTreeMap::<usize, Vec<String>>::new();
             let mut anchor = None;
             for &pad in &component.pads {
                 let resolved = if let Some(net) = board.local_nets.pad_net(footprint.id, pad) {
@@ -1452,6 +1461,7 @@ impl BoardView<'_> {
                     None
                 };
                 if let Some((net, terminal)) = resolved {
+                    pads.entry(net).or_default().push(pad.to_owned());
                     let entry = nets.entry(net).or_default();
                     if let Some(terminal) = terminal {
                         entry.push(terminal);
@@ -1464,7 +1474,10 @@ impl BoardView<'_> {
                 }
             }
             let at = anchor.filter(|_| nets.len() > 1)?;
-            let nets = short_nets(nets);
+            let mut nets = short_nets(nets);
+            for net in &mut nets {
+                net.pads = pads.remove(&net.net).unwrap_or_default();
+            }
             let names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
             let items: Vec<_> = component.pads.iter().map(|pad| format!("{}:{pad}", placement.footprint_id)).collect();
             let message = match component.groups.as_slice() {

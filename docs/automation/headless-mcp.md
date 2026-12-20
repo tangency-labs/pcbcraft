@@ -178,7 +178,9 @@ but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported f
 say). `short`, `jumper_nets`, `solder_mask_bridge`, `unconnected` and `parallel_run` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. A `jumper_nets` finding lists all pads in one connected set of internal
-jumper groups as `items` and all conflicting nets in `nets`. It uses accepted connectivity when
+jumper groups as `items` and all conflicting nets in `nets`. Each jumper net lists its pad
+numbers in `pads`, including board-only pads without terminals. Pass the complete `nets` list
+back when waiving the finding. The check uses accepted connectivity when
 available and project connectivity otherwise. An unrouted connection lists its one net and both endpoint terminals,
 and its message names the net, such as "Unrouted connection on net GND". When the net has no
 resolvable name, its `name` is empty and the message stays "Unrouted connection". An

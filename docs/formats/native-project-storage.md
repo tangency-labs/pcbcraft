@@ -851,6 +851,12 @@ requires a nonempty array. Every other header refuses the array, even an empty o
 board format is 96 or lower report such a board as saved by a newer release, and removing the last
 waiver returns the board to the format its other records need.
 
+A `jumper_nets` waiver adds `jumper_conflict`, a 32-byte SHA-256 digest of the ordered compact
+JSON `nets` entries (index, name, terminals and pad numbers). A missing digest cannot waive a
+conflict. Earlier readers of format 97 that do not recognize `jumper_nets` reject the board.
+To downgrade, open it in a supporting build, remove all `jumper_nets` waivers (including stale
+ones) in the DRC card or with `pcb.remove_waiver`, and save before returning to the older build.
+
 ### Straight-via teardrop intents
 
 Board format `pcbcraft-board/37` requires a copper board setup and a nonempty

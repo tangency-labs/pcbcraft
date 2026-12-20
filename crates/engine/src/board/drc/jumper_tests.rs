@@ -226,6 +226,64 @@ fn jumper_conflict_names_export_pads_and_clears_after_net_repair() {
     assert!(view(&s).etched_footprint_copper().is_ok());
 }
 
+/// Approval survives a round trip, but not a different short at the same pads and position,
+/// even if the jumper briefly stopped shorting anything between accepted updates.
+#[test]
+fn jumper_waiver_is_bound_to_the_reported_conflict() {
+    let mut s = fixture(&two_pad_footprint("jumper-2", 5_000_000, true), &[["GND", "+5V"]], true, true);
+    super::tests::outline(&mut s);
+    let board = view(&s).target.board;
+    let before = s.check_design(&json!({})).unwrap();
+    let original = findings(&before)[0];
+    let waive = |s: &mut Session, finding: &Value| {
+        s.apply(waivers::WAIVE_FINDING, &json!({"board":board,"finding":finding,"reason":"Reviewed","expected_revision":s.revision()}))
+    };
+    let mut missing = original.clone();
+    missing.as_object_mut().unwrap().remove("nets");
+    assert!(waive(&mut s, &missing).is_err());
+    waive(&mut s, original).unwrap();
+    let accepted = s.check_design(&json!({})).unwrap();
+    assert_eq!(accepted["waived"][0]["finding"], *original);
+    assert!(view(&s).etched_footprint_copper().is_err());
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut reader = Session::default();
+    reader.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(reader.check_design(&json!({})).unwrap(), accepted);
+    let mut legacy = reader.project().unwrap().clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut legacy.board).waivers)[0].jumper_conflict = None;
+    let unbound = encode_documents(Arc::new(legacy)).unwrap();
+    reader.open_snapshot(decode_documents(&unbound).unwrap());
+    let stale = reader.check_design(&json!({})).unwrap();
+    assert_eq!(stale["counts"]["jumper_nets"], 1);
+    assert_eq!(stale["stale_waivers"][0]["status"], "nets_changed");
+
+    for name in ["GND", "+3V3"] {
+        let label = s.project().unwrap().net_labels()[1].clone();
+        s.apply(
+            net_labels::SET,
+            &json!({"id":label.object_id(),"name":name,"style":"global","x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        accept_update(&mut s);
+        let report = s.check_design(&json!({})).unwrap();
+        if name == "GND" {
+            assert_eq!(report["stale_waivers"][0]["status"], "resolved", "{report}");
+            continue;
+        }
+        let changed = findings(&report)[0];
+        assert_eq!(changed["items"], original["items"]);
+        assert_eq!(changed["at"], original["at"]);
+        assert_eq!(report["counts"]["jumper_nets"], 1);
+        assert_eq!(report["stale_waivers"][0]["status"], "nets_changed");
+        assert!(report.get("waived").is_none());
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        reader.open_snapshot(decode_documents(&saved).unwrap());
+        assert_eq!(reader.check_design(&json!({})).unwrap(), report);
+        waive(&mut s, changed).unwrap();
+        assert_eq!(s.check_design(&json!({})).unwrap()["waived"][0]["finding"], *changed);
+    }
+}
+
 #[test]
 fn only_the_conflicting_disjoint_jumper_group_is_reported() {
     let pads = [("1", -3_000_000, 0), ("2", -1_000_000, 0), ("3", 1_000_000, 0), ("4", 3_000_000, 0)];
@@ -432,6 +490,9 @@ fn board_only_local_nets_conflict_across_jumper_group_emits_finding() {
     assert_eq!(found.len(), 1, "{found:#?}");
     let names: BTreeSet<_> = found[0]["nets"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap()).collect();
     assert_eq!(names, BTreeSet::from(["LOCAL_A", "LOCAL_B"]));
+    for net in found[0]["nets"].as_array().unwrap() {
+        assert_eq!(net["pads"], if net["name"] == "LOCAL_A" { json!(["1"]) } else { json!(["2"]) });
+    }
     assert_eq!(found[0]["items"], json!([format!("footprint-{fp_num}:1"), format!("footprint-{fp_num}:2")]));
     let mut job = s.design_check_job(&json!({})).unwrap();
     assert!((0..1_000).any(|_| job.step(1)));

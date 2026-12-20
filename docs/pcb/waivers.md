@@ -24,6 +24,7 @@ leaves only the stale waiver, with the status `resolved` or `object_missing`:
 | `worse` | The value is further from the limit than was accepted. |
 | `limit_changed` | The rule now has another limit. For a parallel run, either the length or the gap. |
 | `moved` | A finding without a measured value, such as a courtyard overlap, is in another place. |
+| `nets_changed` | The jumper's reported nets, terminals or pad assignments changed, or the old waiver lacks this information. |
 | `object_missing` | An object it names is no longer on the board. |
 | `resolved` | The board no longer has the finding. |
 | `not_checked` | Part of the check could not be done, so the finding may be missing for that reason. |
@@ -40,6 +41,12 @@ short or an unconnected via island names all copper of its island, so adding cop
 count again. A solder-mask bridge names every opening and exposed copper item of its merged opening
 in the same way, and like a courtyard overlap it has no measured value, so it is matched by position. Silkscreen clearance reports the first place where a drawing and a mask opening are too
 close, so its value is that of the first place.
+
+A jumper waiver also checks the reported net names and snapshot indices. Even renumbering a
+net can require a new review. Waiving a jumper does not allow conflicting copper to be exported.
+Before opening the project in a build without `jumper_nets` support, use a supporting build to
+remove **both active and stale** jumper waivers and save again. Otherwise the older build can
+reject the whole board. Running DRC alone does not save a waiver.
 
 ## What cannot be waived
 

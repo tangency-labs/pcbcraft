@@ -163,6 +163,7 @@ fn unmeasured_findings_are_matched_by_position_and_one_at_a_time() {
         id: Uuid::from_u128(1),
         kind,
         items: vec!["footprint-1".into(), "footprint-2".into()],
+        jumper_conflict: None,
         measure,
         at: Point { x_nm: 0, y_nm: 0 },
         reason: "Accepted".into(),
@@ -243,6 +244,7 @@ fn the_tightest_covering_waiver_is_used() {
         id: Uuid::from_u128(id),
         kind: Kind::AnnularRing,
         items: items.clone(),
+        jumper_conflict: None,
         measure: measure(value),
         at,
         reason: "Accepted".into(),
@@ -271,8 +273,15 @@ fn a_parallel_run_waiver_follows_its_gap_limit() {
     let at = Point { x_nm: 0, y_nm: 0 };
     let measure = |gap| Some(Measure { value: 10 * MM, limit: 5 * MM, gap_limit: Some(gap), layer: None, crosses: false });
     let items = vec!["a".to_owned(), "b".to_owned()];
-    let waiver =
-        Waiver { id: Uuid::from_u128(1), kind: Kind::ParallelRun, items: items.clone(), measure: measure(300_000), at, reason: "Accepted".into() };
+    let waiver = Waiver {
+        id: Uuid::from_u128(1),
+        kind: Kind::ParallelRun,
+        items: items.clone(),
+        measure: measure(300_000),
+        jumper_conflict: None,
+        at,
+        reason: "Accepted".into(),
+    };
     let finding = |gap| Violation {
         kind: Kind::ParallelRun,
         message: String::new(),
@@ -298,6 +307,7 @@ fn an_edge_contact_waiver_does_not_cover_a_crossing() {
         kind: Kind::EdgeClearance,
         items: items.clone(),
         measure: measure(crosses),
+        jumper_conflict: None,
         at,
         reason: "Accepted".into(),
     };
@@ -324,8 +334,15 @@ fn a_thermal_waiver_keeps_to_its_layer() {
     let [inner, outer] = [Uuid::from_u128(10), Uuid::from_u128(11)];
     let measure = |layer| Some(Measure { value: 1, limit: 2, gap_limit: None, layer: Some(layer), crosses: false });
     let items = vec!["footprint-1:1".to_owned(), Uuid::from_u128(20).to_string()];
-    let waiver =
-        Waiver { id: Uuid::from_u128(1), kind: Kind::ThermalSpokes, items: sorted(&items), measure: measure(inner), at, reason: "Accepted".into() };
+    let waiver = Waiver {
+        id: Uuid::from_u128(1),
+        kind: Kind::ThermalSpokes,
+        items: sorted(&items),
+        measure: measure(inner),
+        jumper_conflict: None,
+        at,
+        reason: "Accepted".into(),
+    };
     let finding = |layer| Violation {
         kind: Kind::ThermalSpokes,
         message: String::new(),
