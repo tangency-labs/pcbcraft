@@ -57,6 +57,33 @@ fn an_imported_board_round_trips_through_the_export() {
     assert_eq!(export.file.contents, first.project.boards().next().unwrap().easyeda_pro().unwrap().file.contents);
 }
 
+/// Mask and paste expansions on pads become pad-stack features on import and are written back as
+/// the same expansions, so a board with them exports and reads back with identical pad stacks.
+#[test]
+fn pad_mask_and_paste_expansions_round_trip() {
+    let source = SOURCE
+        .replacen(
+            r#""relativeAngle":0,"padType":"NORMAL""#,
+            r#""relativeAngle":0,"topSolderExpansion":2,"topPasteExpansion":-1,"padType":"NORMAL""#,
+            1,
+        )
+        .replacen(r#""num":"2","#, r#""num":"2","topSolderExpansion":1.5,"bottomSolderExpansion":3,"#, 1);
+    let first = import_standalone("Round Trip", &source).unwrap();
+    let a = first.project.boards().next().unwrap();
+    let fa = a.footprints().next().unwrap();
+    assert!(
+        fa.pads.iter().all(|pad| pad.stack.is_some()),
+        "the import should carry the expansions as pad stacks: {:?} {:?}",
+        fa.pads.iter().map(|pad| pad.stack.is_some()).collect::<Vec<_>>(),
+        first.report
+    );
+    let export = a.easyeda_pro().expect("a pad stack made only of expansions exports");
+    let second = import_standalone("Round Trip", &export.file.contents).unwrap();
+    let b = second.project.boards().next().unwrap();
+    let fb = b.footprints().next().unwrap();
+    assert_eq!(fa.pads.iter().map(|pad| pad.stack.clone()).collect::<Vec<_>>(), fb.pads.iter().map(|pad| pad.stack.clone()).collect::<Vec<_>>());
+}
+
 /// The file name part of a board name, as the export writes it.
 fn file_part_of(name: &str) -> String {
     crate::board::fabrication::file_part(name)

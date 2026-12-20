@@ -62,9 +62,13 @@ via whose effective protection requires plugging, filling or capping (set on the
 inherited from the board default), any board-local pad override, a board whose copper zones
 would join otherwise separate routed copper islands, a track on a layer that is not copper,
 and a pad it cannot express exactly: plated slots, polygon or compound lands, per-layer pad
-stacks, machining, or copper other than a top surface land or a round plated through-hole. A
+stacks beyond the ones below, machining, or copper other than a top surface land or a round plated through-hole. A
 round plated pad with finished-hole tolerance or press-fit data, or a castellated pad, is
-refused too, because only the nominal drill is written. Net names on tracks and vias come
+refused too, because only the nominal drill is written. A footprint pad's own solder-mask and
+paste expansions and unused inner layers (what the importer makes of a pad's expansions) are
+written as the pad's `topSolderExpansion`, `bottomSolderExpansion`, `topPasteExpansion` and
+`unusedInnerLayers`, so an imported board keeps them; an opening that is not a uniform
+expansion of its pad, or any other per-layer feature, is refused. Net names on tracks and vias come
 from direct pad contacts, local net assignments on imported standalone tracks and vias
 (which can name copper that touches no pad or authored via), and authored via assignments on
 routed copper alone, so a completed zone fill does not change the file. Any board-local pad

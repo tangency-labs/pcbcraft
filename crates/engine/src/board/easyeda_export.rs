@@ -12,6 +12,8 @@
 use super::{
     definition::{CopperBinding, PadShape},
     fabrication::{Output, file_part},
+    pad_process::offset_aperture,
+    padstack::{CopperSelector, LandGeometry, LayerFeature, PadStack},
     setup::{LayerPurpose, Stratum},
     user_artwork::{Artwork, LayerRef},
     via_protection::ViaProtection,
@@ -305,7 +307,9 @@ impl BoardView<'_> {
                         || view.drill_nm != pad.drill_nm
                         || view.shape != pad.shape
                         || view.corner_radius_nm != pad.corner_radius_nm
-                        || view.stack.is_some()
+                        // A stack the footprint definition itself carries is written with the
+                        // definition; one the placement adds on its own is an override.
+                        || (view.stack.is_some() && pad.pad_stack.is_none())
                     {
                         refused.push(format!(
                             "{} pad {} differs from its library footprint (a board-local pad override), which this export cannot write yet",
@@ -421,7 +425,7 @@ fn footprint_pad(pad: &super::definition::RectPad) -> Result<Value, String> {
     if pad.finished_hole.is_some() || pad.castellated {
         return Err("finished-hole tolerance, press-fit and castellated (half-cut) pads are not supported".into());
     }
-    if pad.pad_stack.is_some() || pad.opposite_copper.is_some() || !pad.machining.is_empty() {
+    if pad.opposite_copper.is_some() || !pad.machining.is_empty() {
         return Err("per-layer pad stacks and machining are not supported".into());
     }
     let (width, height) = (mil(pad.width_nm), mil(pad.height_nm));
@@ -441,9 +445,90 @@ fn footprint_pad(pad: &super::definition::RectPad) -> Result<Value, String> {
         (None, CopperBinding::ComponentSide) => (TOP_COPPER, Value::Null),
         _ => return Err("only surface pads and round plated through-hole pads are supported".into()),
     };
-    Ok(json!({"layerId": layer, "num": pad.number, "centerX": x, "centerY": y, "padAngle": pad.rotation, "hole": hole,
+    let land = LandGeometry {
+        width_nm: pad.width_nm,
+        height_nm: pad.height_nm,
+        rotation: pad.rotation,
+        shape: pad.shape.clone(),
+        corner_radius_nm: pad.corner_radius_nm,
+    };
+    let expansions = pad.pad_stack.as_deref().map(|stack| stack_expansions(stack, &land, pad.copper == CopperBinding::ComponentSide)).transpose()?;
+    let mut body = json!({"layerId": layer, "num": pad.number, "centerX": x, "centerY": y, "padAngle": pad.rotation, "hole": hole,
         "defaultPad": default_pad, "specialPad": [], "padOffsetX": 0, "padOffsetY": 0, "relativeAngle": 0,
-        "plated": layer == MULTI_LAYER, "padType": "NORMAL", "unusedInnerLayers": []}))
+        "plated": layer == MULTI_LAYER, "padType": "NORMAL", "unusedInnerLayers": []});
+    if let Some(expansions) = expansions {
+        for (key, value) in expansions {
+            body[key] = value;
+        }
+    }
+    Ok(body)
+}
+
+/// The pad-record fields that say what `stack` says, as the importer reads them back: per-pad
+/// solder-mask and paste expansions and the unused inner layers. A stack that holds anything
+/// else, or an opening that is not a uniform expansion of the land, has no exact form here and
+/// is refused.
+fn stack_expansions(stack: &PadStack, land: &LandGeometry, surface: bool) -> Result<Vec<(&'static str, Value)>, String> {
+    let unsupported = "per-layer pad stacks and machining are not supported";
+    if stack.opposite_paste.is_some() || !stack.mounting_paste_openings.is_empty() || !stack.opposite_paste_openings.is_empty() {
+        return Err(unsupported.into());
+    }
+    if !surface && stack.mounting_paste.is_some() {
+        return Err(unsupported.into());
+    }
+    let mut fields = Vec::new();
+    for (key, feature) in
+        [("topSolderExpansion", &stack.mounting_mask), ("bottomSolderExpansion", &stack.opposite_mask), ("topPasteExpansion", &stack.mounting_paste)]
+    {
+        if let Some(feature) = feature {
+            fields.push((key, json!(expansion_of(land, feature)?)));
+        }
+    }
+    let mut unused = Vec::new();
+    for copper in &stack.copper {
+        match (copper.layer, &copper.feature) {
+            (CopperSelector::Inner { index }, LayerFeature::Omitted) => unused.push(u32::from(index) + 14),
+            _ => return Err(unsupported.into()),
+        }
+    }
+    if !unused.is_empty() {
+        fields.push(("unusedInnerLayers", json!(unused)));
+    }
+    Ok(fields)
+}
+
+/// The expansion in mil that turns `land` into `feature`'s opening, or the reason there is none.
+///
+/// The margin is read back from the opening and checked by growing the land with it, so only a
+/// uniform expansion that survives the mil rounding is written. A removed opening is written as
+/// the smallest margin that erodes the land.
+fn expansion_of(land: &LandGeometry, feature: &LayerFeature) -> Result<f64, String> {
+    let inexact = || "a solder-mask or paste opening that is not a uniform expansion of its pad cannot be written exactly".to_owned();
+    let to_nm = |margin_mil: f64| (margin_mil * NM_PER_MIL).round() as i64;
+    match feature {
+        LayerFeature::Shape { land: opening } => {
+            if opening.offset != (Point { x_nm: 0, y_nm: 0 }) {
+                return Err(inexact());
+            }
+            let geometry = &opening.geometry;
+            [(geometry.width_nm - land.width_nm) / 2, (geometry.height_nm - land.height_nm) / 2]
+                .into_iter()
+                .map(|margin_nm| mil(margin_nm))
+                .find(|margin_mil| offset_aperture(land.clone(), to_nm(*margin_mil), 0.0).ok().flatten().as_ref() == Some(geometry))
+                .ok_or_else(inexact)
+        }
+        LayerFeature::Omitted => {
+            let smallest = land.width_nm.min(land.height_nm) as f64 / 2.0 / NM_PER_MIL;
+            let margin_mil = -((smallest * 10_000.0).ceil() + 1.0) / 10_000.0;
+            let margin_nm = to_nm(margin_mil);
+            let eroded = land.width_nm.min(land.height_nm) + 2 * margin_nm <= 0;
+            if eroded && (land.shape.is_polygon() || matches!(offset_aperture(land.clone(), margin_nm, 0.0), Ok(None))) {
+                Ok(margin_mil)
+            } else {
+                Err(inexact())
+            }
+        }
+    }
 }
 
 impl Session {
