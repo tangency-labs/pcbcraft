@@ -39,6 +39,10 @@ pub(super) struct Draft {
     user_layers: Vec<Layer>,
     /// The chosen notes layer; never saved in a recipe.
     notes: Option<Uuid>,
+    /// The project's assembly variants by name, offered as the assembly drawing's build.
+    variants: Vec<(Uuid, String)>,
+    /// The build to draw, `None` for Base; never saved in a recipe.
+    build: Option<Uuid>,
     /// Whether to open the Manufacturing workspace once the ZIP finishes saving; saved per user,
     /// never in a recipe or project.
     open_in_viewer: bool,
@@ -189,6 +193,13 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
     let notes: Vec<_> = std::iter::once((None, "none", "None"))
         .chain(draft.user_layers.iter().zip(&keys).map(|(layer, key)| (Some(layer.id), key.as_str(), layer.name.as_str())))
         .collect();
+    if !draft.variants.is_empty() {
+        let keys: Vec<_> = draft.variants.iter().map(|(id, _)| id.to_string()).collect();
+        let builds: Vec<_> = std::iter::once((None, "base", "Base"))
+            .chain(draft.variants.iter().zip(&keys).map(|((id, name), key)| (Some(*id), key.as_str(), name.as_str())))
+            .collect();
+        settings::named_choice(ui, "Build", &mut draft.build, &builds, &format!("{scope}:build"));
+    }
     settings::named_choice(ui, "Notes layer", &mut draft.notes, &notes, &format!("{scope}:notes_layer"));
     let generate = ui.horizontal_wrapped(|ui| {
         let clicked = controls::named_button(ui, idle, "Generate assembly drawing", format!("{scope}:assembly_drawing")).clicked();
@@ -284,6 +295,8 @@ impl PcbApp {
             feedback: None,
             user_layers,
             notes: None,
+            variants: project.assembly_variants().iter().map(|variant| (variant.id, variant.name.clone())).collect(),
+            build: None,
             open_in_viewer: self.preferences.open_manufacturing_after_export,
         }));
     }
@@ -399,13 +412,17 @@ impl PcbApp {
     }
 
     /// Draw the form's board with the functions behind `pcb.export_fabrication_drawing` and
-    /// `pcb.export_assembly_drawing`, the latter with the chosen notes layer, then hand the PDF
-    /// to the export slot. A refusal returns the engine's reason; nothing is saved or edited.
+    /// `pcb.export_assembly_drawing`, the latter with the chosen notes layer and build, then hand
+    /// the PDF to the export slot. A refusal returns the engine's reason; nothing is saved or edited.
     fn generate_drawing(&mut self, ctx: &Context, draft: &Draft, printed: Printed) -> Result<(), String> {
-        let board = self.session.project().and_then(|project| project.board_view(draft.board)).ok_or("The board is no longer available.")?;
+        let project = self.session.project().ok_or("No project is open.")?;
+        let board = project.board_view(draft.board).ok_or("The board is no longer available.")?;
         let (kind, name, bytes) = match printed {
             Printed::Fabrication => board.fabrication_drawing().map(|drawing| (board_outputs::Kind::FabricationDrawing, drawing.name, drawing.bytes)),
-            Printed::Assembly => board.assembly_drawing(draft.notes).map(|drawing| (board_outputs::Kind::Drawing, drawing.name, drawing.bytes)),
+            Printed::Assembly => {
+                let variant = draft.build.map(|id| project.usable_variant(id)).transpose().map_err(|error| error.to_string())?;
+                board.assembly_drawing(draft.notes, variant).map(|drawing| (board_outputs::Kind::Drawing, drawing.name, drawing.bytes))
+            }
         }
         .map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
