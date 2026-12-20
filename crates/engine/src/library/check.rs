@@ -2842,9 +2842,7 @@ fn exposed_mounting_land(pad: &RectPad, footprint_process: Option<Process>, work
                 }
             }
             // Independent mask and copper offsets can leave only part of either shape exposed.
-            let material = |contour: &Contour| {
-                contour.resolved_regions().cloned().or_else(|| contour.planar_region(|p| [p.x_nm, p.y_nm], 0).ok())
-            };
+            let material = |contour: &Contour| contour.resolved_regions().cloned().or_else(|| contour.planar_region(|p| [p.x_nm, p.y_nm], 0).ok());
             let (Some(metal), Some(opening)) = (material(&metal), material(&opening)) else { return Ok(None) };
             let Ok(exposed) = metal.boolean(&opening, Operation::Intersection) else { return Ok(None) };
             MeasuredLand::from_regions(exposed, work)
