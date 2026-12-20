@@ -268,8 +268,8 @@ impl HoleCheck {
 
     /// Record copper candidate `candidate` in `nearest` when it is of another net, or of no
     /// net, and closer than the hole-to-copper limit to hole `index`. The hole's own lands and
-    /// barrel, and copper on the same physical island or the same single resolved net as
-    /// them, are excluded. Only the nearest land of each copper object is kept.
+    /// barrel, copper on the same physical island or the same single resolved net as them, and
+    /// copper on layers the hole does not pass through are excluded. Only the nearest land of each copper object is kept.
     fn measure_copper(&self, index: usize, candidate: usize, geometry: &BoardGeometry, nearest: &mut BTreeMap<String, (f64, usize)>) {
         let hole = &self.holes[index];
         let Some(limit) = self.hole_to_copper else { return };
@@ -278,6 +278,8 @@ impl HoleCheck {
         if item.mechanical
             || !matches!(item.kind, ObjectKind::Pad | ObjectKind::Track | ObjectKind::Via)
             || item.name == hole.name
+            // The index also returns copper on other layers for an object that spans several.
+            || hole.layers.as_ref().is_some_and(|layers| !item.layers.iter().any(|layer| layers.contains(layer)))
             || owners.iter().any(|&owner| same_net(&geometry.items[owner], item))
         {
             return;

@@ -254,7 +254,11 @@ impl BoardCensusCapture {
         }
         if !proposed_vias.is_empty() {
             for layer in &self.copper_layers {
-                expected_by_layer.entry(layer.to_string()).or_default().vias += proposed_vias.iter().filter(|via| via.reaches(*layer)).count();
+                let reached = proposed_vias.iter().filter(|via| via.reaches(*layer)).count();
+                // A layer without objects has no entry, so a via that passes it must not add one.
+                if reached > 0 {
+                    expected_by_layer.entry(layer.to_string()).or_default().vias += reached;
+                }
             }
         }
         if after.census.by_layer != expected_by_layer {

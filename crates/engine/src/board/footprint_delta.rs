@@ -171,8 +171,8 @@ thread_local! {
 }
 
 impl Ends {
-    /// Index straight tracks, circular track caps and through vias. The shared bounds
-    /// lookup prunes unrelated copper without a net or DRC pass.
+    /// Index straight tracks, circular track caps and vias, each on the layers it has copper on.
+    /// The shared bounds lookup prunes unrelated copper without a net or DRC pass.
     fn new(board: &Board) -> Self {
         #[cfg(test)]
         INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);

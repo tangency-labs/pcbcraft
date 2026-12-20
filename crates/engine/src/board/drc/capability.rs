@@ -564,7 +564,7 @@ impl BoardView<'_> {
                 spans.iter().any(|span| (Some(usize::from(span.start_copper_index)), Some(usize::from(span.end_copper_index))) == ends)
             };
             if !offers(&blind.permitted_spans) && offers(micro) {
-                for limit in [Limit::BlindVias, Limit::BlindSpans] {
+                for limit in [Limit::BlindVias, Limit::BlindSpans, Limit::BlindHole, Limit::BlindLand, Limit::BlindRing] {
                     outcome.leave_open(limit, "Vias between layers the profile offers for microvias only are not compared.");
                 }
                 continue;

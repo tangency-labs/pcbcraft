@@ -2360,7 +2360,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             if !view.teardrops().is_empty() {
                 return Err(CommandError::Unavailable(super::teardrop::EXPLICIT_DIMENSIONS.into()));
             }
-            view.route_rules_at(at, layer)?.filter(|policy| policy.has_dimensions())
+            let found = if command == ADD_VIA {
+                view.via_rules_at(at, super::via_span::param(&project, params)?.as_ref())?
+            } else {
+                view.route_rules_at(at, layer)?
+            };
+            found.filter(|policy| policy.has_dimensions())
         }
     } else {
         None

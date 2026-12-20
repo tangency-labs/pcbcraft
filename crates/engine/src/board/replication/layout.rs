@@ -289,7 +289,7 @@ impl Session {
     /// dimensions move along with the paired ones are in `moved` and also listed in `followed`
     /// with their references, so a client can show them before the copy. Refuses parts that differ,
     /// nets that do not correspond, locked parts and routing, and copper that would join two nets
-    /// or lie on the wrong one.
+    /// or lie on the wrong one, and a board with blind or buried vias.
     pub(crate) fn copied_block_layout(&self, params: &Value) -> Result<(PlannedMove, Value), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;

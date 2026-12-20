@@ -316,5 +316,7 @@ fn blind_vias_are_compared_with_their_own_limits() {
     let micro = json!({"supported":true,"permitted_spans":[{"start_copper_index":1,"end_copper_index":2}],
         "min_diameter_nm":100_000,"min_land_diameter_nm":250_000,"max_aspect_ratio":"1"});
     let open = check(json!({"blind_buried":blind(2, 3, 200_000),"microvia":micro}));
-    assert!(matches!(verdict(&open, Limit::BlindSpans), Verdict::Incomplete { count: 0, .. }));
+    for limit in [Limit::BlindSpans, Limit::BlindHole, Limit::BlindLand] {
+        assert!(matches!(verdict(&open, limit), Verdict::Incomplete { count: 0, .. }), "{limit:?}");
+    }
 }

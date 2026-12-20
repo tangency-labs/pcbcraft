@@ -1042,7 +1042,7 @@ impl PourScan {
 
     /// Old (not `added`) island tracks and vias whose copper touches the outline of a zone that
     /// may carry this island's net. A track is checked against zones on its own layer; a via
-    /// against every zone. A zone is skipped only when the island's net is known and differs
+    /// against the zones on the layers it reaches, which is every zone for a through via. A zone is skipped only when the island's net is known and differs
     /// from the zone's net; an outline or contact error counts as touching. Yields every
     /// [`WORK_CHUNK`] item-zone checks; a board without zones returns at once.
     async fn old_items_in_pours_async(

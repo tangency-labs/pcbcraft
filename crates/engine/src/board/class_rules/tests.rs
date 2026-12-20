@@ -532,6 +532,22 @@ fn classified_preparation_yields_and_cancellation_preserves_the_source() {
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }
 
+/// A blind via takes its default sizes from the copper on the layers it reaches. The classified pad
+/// is on the front only, so a via that stays below it finds no class.
+#[test]
+fn rules_at_a_point_follow_the_layers_asked_for() {
+    let (session, _, _) = classified();
+    let at = pad(&session, 0, "1").1;
+    let [front, back] = crate::board::track::tests::copper_layers(&session)[..] else { panic!("two copper layers") };
+    let classified = |layers: Option<&[Uuid]>| {
+        let found = view(&session).contact_rules(&[at], layers).unwrap().pop().flatten();
+        found.is_some_and(|policy| policy.has_dimensions())
+    };
+    assert!(classified(None) && classified(Some(&[front])) && classified(Some(&[front, back])));
+    assert!(!classified(Some(&[back])));
+    assert!(view(&session).contact_rules(&[at], Some(&[Uuid::from_u128(1)])).is_err());
+}
+
 /// A single explicit via operand may repair a preferred pair, but cannot select a winner
 /// among differing class preferences or weaken any hard bound. Commands retain the same rule.
 #[test]

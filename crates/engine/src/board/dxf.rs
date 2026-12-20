@@ -406,8 +406,8 @@ impl BoardView<'_> {
     ///
     /// # Errors
     /// Refuses a choice without layers and holes, only holes on a board that has none, an unknown or unsupported layer, a missing
-    /// origin, copper with teardrops or without a current fill, and shapes the geometry kernel
-    /// cannot join. Nothing is returned then.
+    /// origin, copper with teardrops or without a current fill, holes on a board with blind or buried
+    /// vias, and shapes the geometry kernel cannot join. Nothing is returned then.
     pub fn dxf(self, options: &Options) -> Result<Export, String> {
         let layers = self.dxf_layers();
         if let Some(id) = options.layers.iter().find(|id| !layers.iter().any(|layer| layer.id == **id)) {

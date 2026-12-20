@@ -730,6 +730,9 @@ impl BoardFragment {
             if via.protection.is_some() {
                 return Err(invalid("via protection is not supported by the board clipboard format"));
             }
+            if via.span.is_some() {
+                return Err(invalid("blind and buried vias are not supported by the board clipboard format"));
+            }
             if !uuids.insert(via.id) {
                 return Err(invalid("duplicate copied via"));
             }

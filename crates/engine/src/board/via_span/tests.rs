@@ -111,10 +111,41 @@ fn unsupported_outputs_and_layer_removal_are_refused() {
         setup
     };
     let before = s.snapshot().unwrap();
-    let setup = without(&s, stack[0]);
-    assert!(run(&mut s, crate::SET_BOARD_SETUP, json!({"setup": setup})).is_err());
+    let setup = without(&s, stack[2]);
+    let error = run(&mut s, crate::SET_BOARD_SETUP, json!({"setup": setup})).unwrap_err().to_string();
+    assert!(error.contains("a copper layer that is not on the board"), "{error}");
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     let setup = without(&s, stack[1]);
     run(&mut s, crate::SET_BOARD_SETUP, json!({"setup": setup})).unwrap();
     assert_eq!(vias(&s)[0].span_layers(), Some(vec![stack[0], stack[2]]));
+}
+
+/// A track end on a layer the via does not reach stays when the via moves, both in the command and in
+/// its preview; one on a reached layer follows.
+#[test]
+fn only_tracks_on_reached_layers_follow_a_moved_via() {
+    let (mut s, stack) = four_layers();
+    let at = Point { x_nm: 0, y_nm: 0 };
+    for (layer, x) in [(0, 5), (3, -5)] {
+        run(&mut s, ADD_TRACKS, json!({"layer": stack[layer], "width_nm": 250_000, "points": [at, Point { x_nm: x * MM, y_nm: 0 }]})).unwrap();
+    }
+    run(&mut s, ADD_VIA, json!({"at": at, "span": span(stack[0], stack[1])})).unwrap();
+    let id = vias(&s)[0].id;
+    let moved = Point { x_nm: 0, y_nm: MM };
+    let start = |s: &Session, layer: Uuid| s.project().unwrap().board.tracks.iter().find(|track| track.layer == layer).unwrap().start;
+    let preview = {
+        let board = &s.project().unwrap().board;
+        let preview = crate::board::movement::ContactPreview::capture(&board.tracks, &board.vias, &BTreeSet::from([id])).unwrap().unwrap();
+        let ends = preview.ends((0, MM));
+        board.tracks.iter().map(|track| (track.layer, ends.get(&track.id).map(|ends| ends[0]))).collect::<Vec<_>>()
+    };
+    assert_eq!(preview, [(stack[0], Some(moved)), (stack[3], None)]);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    run(
+        &mut s,
+        crate::board::movement::MOVE_ITEMS,
+        json!({"board": board, "items": {"vias": [id]}, "dx_nm": 0, "dy_nm": MM, "preserve_contacts": true}),
+    )
+    .unwrap();
+    assert_eq!((start(&s, stack[0]), start(&s, stack[3])), (moved, at));
 }

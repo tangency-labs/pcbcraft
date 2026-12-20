@@ -318,7 +318,7 @@ impl Graph {
             for node in grid.near(track.start, track.end) {
                 let (at, reach) = match graph.nodes[node] {
                     Node::Point(layer, at) if layer == track.layer => (at, half),
-                    Node::Via(index) => (net.vias[index].at, net.vias[index].diameter_nm as f64 / 2. + half),
+                    Node::Via(index) if net.vias[index].reaches(track.layer) => (net.vias[index].at, net.vias[index].diameter_nm as f64 / 2. + half),
                     _ => continue,
                 };
                 if node == start || node == end {
