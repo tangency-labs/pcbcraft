@@ -132,3 +132,31 @@ fn an_update_refuses_a_different_model_loaded_after_the_preview() {
     assert!(error.contains("no longer matches the reviewed changes"), "{error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
+
+/// An update that keeps a package's model also keeps the pinned record: when the library holds
+/// other content at the same address, and when it no longer holds the record at all.
+#[test]
+fn an_update_keeps_the_model_records_already_pinned() {
+    let mut raised = bound("resistor-body");
+    raised["alignment"] = json!({"offset":{"x_nm":0,"y_nm":0,"z_nm":500_000}});
+    let rename: fn(&mut Json) = |part| part["name"] = json!("Renamed resistor");
+    for (after, edit) in [(raised, (|_| {}) as fn(&mut Json)), (bound("resistor-body"), rename)] {
+        for reloaded in [&[("resistor-body", TALL)][..], &[]] {
+            let before = Some(bound("resistor-body"));
+            let mut session = placed(before.clone(), Some(after.clone()), &[("resistor-body", BODY)], edit);
+            let pinned = encode_documents(session.snapshot().unwrap()).unwrap()[BODY_RECORD].clone();
+            session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+            install(&mut session, before, Some(after.clone()), reloaded, edit);
+
+            let mut params = selection(&session);
+            let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+            assert!(preview["changes"][0].get("models_digest").is_none(), "{preview}");
+            params["preview"] = preview["preview"].clone();
+            session.execute(APPLY_ADOPTION, &params).unwrap();
+            let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+            assert_eq!(saved[BODY_RECORD], pinned);
+            assert_eq!(saved.get(&asset(BODY)).map(Vec::as_slice), Some(BODY));
+            assert_eq!(session.snapshot().unwrap().components().next().unwrap().part.as_ref().unwrap().resolved.definition.revision, 2);
+        }
+    }
+}

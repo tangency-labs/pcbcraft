@@ -77,8 +77,8 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
         }
         let (replacement, fields) = if let Some(selection) = &instance.part {
             let part = loaded.part().ok_or("The candidate is not a generic part.")?;
-            let resolved = catalog.resolve_part(&part.reference())?;
             let old = &selection.resolved;
+            let resolved = &keep_pinned_models(old, catalog.resolve_part(&part.reference())?);
             let symbol = redrawn_symbol(old, resolved).map_err(|reason| invalid(&reason))?;
             if !same_connections(old, resolved) {
                 return Err(invalid(
@@ -185,9 +185,22 @@ fn same_connections(old: &ResolvedPart, next: &ResolvedPart) -> bool {
     comparable == *old.definition && next.category == old.category && next.footprints == old.footprints
 }
 
+/// The candidate with every model record the old part already pins. A model address names one
+/// immutable record, so an update neither swaps it for another one loaded at that address nor
+/// drops it when no library holds it any more. Records the candidate does not bind stay out.
+fn keep_pinned_models(old: &ResolvedPart, next: &ResolvedPart) -> ResolvedPart {
+    let mut kept = next.clone();
+    for reference in next.definition.packages.values().filter_map(|package| package.model.as_ref().and_then(ModelBinding::definition)) {
+        if let Some(record) = old.models.get(reference) {
+            kept.models.insert(reference.clone(), record.clone());
+        }
+    }
+    kept
+}
+
 /// The before/after text of every package whose 3D model or its alignment differs. Refuses a
-/// changed binding whose model record is not loaded: the project could not pin that record, so
-/// the part would lose its body.
+/// changed binding whose model record is neither pinned nor loaded: the project could not pin
+/// that record, so the part would lose its body.
 fn changed_models(old: &ResolvedPart, next: &ResolvedPart) -> Result<Vec<Value>, String> {
     let mut changes = Vec::new();
     for (id, package) in &next.definition.packages {

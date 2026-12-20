@@ -420,7 +420,8 @@ part's own symbol, which follows the same rules as a plain symbol, and new 3D mo
 alignments for its packages; its dependencies and
 requirements otherwise stay identical. Each changed model is listed in `fields` as `model` with its
 `package`, and the project pins and stores it as it does for a newly placed part. The update is refused
-when a changed model's record is not loaded. A different, older, added or removed
+when a changed model's record is neither pinned by the part nor loaded; a record the part already pins
+is kept as it is. A different, older, added or removed
 symbol or any other part change is refused. The change record then also carries
 the new symbol's `symbol_digest`, so Apply refuses a different drawing loaded at
 the same address after the preview. `models_digest` does the same for newly pinned model records. Explicit manufacturer selections still
