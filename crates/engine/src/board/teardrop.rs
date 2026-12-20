@@ -22,7 +22,7 @@ pub(crate) const UNSUPPORTED: &str = "straight via teardrops are stored but unsu
 pub(super) const EXPLICIT_DIMENSIONS: &str = "supply explicit copper dimensions on boards with straight via teardrops";
 pub(super) use regeneration::Regeneration;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Requested axial extension past the via's outer land, before applying any cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

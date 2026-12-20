@@ -521,19 +521,8 @@ fn rule_sets_need_a_board() {
 /// preview gives that reason and no acceptance, and the import changes nothing.
 #[test]
 fn what_the_edit_refuses_is_refused_in_the_preview() {
-    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED};
-    let mut session = routed_fixture();
-    let layer = crate::board::track::tests::copper_layers(&session)[0];
-    let (via, end) = (json!({"x_nm":0,"y_nm":20_000_000}), json!({"x_nm":1_000_000,"y_nm":20_000_000}));
-    edit(&mut session, crate::ADD_VIA, json!({"at":via,"via_diameter_nm":500_000,"via_drill_nm":300_000})).unwrap();
-    edit(&mut session, crate::ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[via,end]})).unwrap();
-    let project = session.project().unwrap();
-    let view = project.board_view(project.board_target().unwrap()).unwrap();
-    let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
-    let record = Record { id: Uuid::from_u128(7), via: view.vias()[0].id, track: view.tracks()[0].id, parameters };
-    let params = json!({"board":board(&session),"edits":{"add":[record],"remove":[]}});
-    edit(&mut session, EDIT_TEARDROPS, params).unwrap();
-
+    use crate::board::teardrop::{UNSUPPORTED, tests::regeneration::checked_site};
+    let (mut session, _) = checked_site();
     let mut other = empty();
     set_board(&mut other, Values { clearance_nm: 250_000, ..Values::default() }, json!({}));
     let document = export(&mut other);
