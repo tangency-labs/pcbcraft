@@ -29,7 +29,9 @@ mod board_dimensions;
 mod board_drawing;
 mod board_drc;
 mod board_dxf;
+mod board_fanout;
 mod board_fills;
+mod board_mass;
 mod board_measure;
 mod board_move;
 mod board_nudge;
@@ -53,6 +55,7 @@ mod board_tracks;
 mod board_update;
 mod board_view_presets;
 mod board_voltage_drop;
+mod board_waivers;
 mod board_workspace;
 mod board_zones;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -66,6 +69,7 @@ mod clipboard;
 mod command_search;
 mod comments;
 mod component_table;
+mod decoupling_ties;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
@@ -76,6 +80,7 @@ mod editor_layout;
 mod editor_view;
 mod editor_windows;
 mod editor_workspace;
+mod erc_waivers;
 mod example_projects;
 mod external_clipboard;
 mod fabrication_check;
@@ -100,6 +105,7 @@ mod live_control;
 mod live_editor;
 mod manufacturing;
 mod matching_group_editor;
+mod model_frame;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
 #[cfg(not(target_arch = "wasm32"))]
@@ -110,7 +116,6 @@ mod native_picker;
 mod native_sources;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_sources::git::CacheLease as GitCacheLease;
-#[cfg(not(target_arch = "wasm32"))]
 mod native_viewport;
 mod net_appearance;
 mod net_class_editor;
@@ -141,6 +146,7 @@ mod project_thumbnail;
 #[cfg(not(target_arch = "wasm32"))]
 mod project_versions;
 mod properties;
+mod rating_rules;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod recovery_offer;
@@ -385,6 +391,10 @@ enum Dialog {
     #[default]
     None,
     NoConnects(Box<no_connect::Inspection>),
+    /// Which category field holds the voltage rating, and how much of it may be used.
+    RatingRules(Box<rating_rules::Edit>),
+    /// The reason for accepting one ERC finding.
+    WaiveErc(Box<erc_waivers::Draft>),
     #[cfg(not(target_arch = "wasm32"))]
     KiCadImport(kicad_import_ui::Status),
     /// Name and title block values of a new project started from a template.
@@ -398,6 +408,8 @@ enum Dialog {
     Bom(Box<assembly_export::Table>),
     /// Board size, counts and smallest features, captured when the window opened.
     Statistics(Box<board_statistics::Report>),
+    /// What the board and its parts weigh, for the chosen build.
+    Mass(Box<board_mass::Report>),
     /// The board's results against fabrication profiles opened from files.
     FabricationCheck(Box<fabrication_check::Edit>),
     /// Lists a junction's branches and previews detaching the chosen one, for its opening view and revision.
@@ -443,7 +455,6 @@ enum Dialog {
     /// Reviews the engine's annotation proposal and applies only that reviewed token.
     Annotate(Box<annotation_review::Edit>),
     BoardColor(board_appearance::Edit),
-    #[cfg(not(target_arch = "wasm32"))]
     BrowseRenderBoard(render_workspace::Browse),
     Zone(Box<board_zones::Edit>),
     CopperPour(board_fills::PourDialog),
@@ -452,6 +463,8 @@ enum Dialog {
     ViaZoneNet(Box<board_net_choice::ZoneChoice>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
+    /// The reason for accepting one design check finding.
+    Waive(Box<board_waivers::Draft>),
     ViewPreset(board_view_presets::Edit),
     /// The saved versions of the open project: its Local History and Git History tabs.
     #[cfg(not(target_arch = "wasm32"))]
@@ -460,6 +473,8 @@ enum Dialog {
     OutlineCorners(Box<board_outline_corners::Edit>),
     /// The length and corner change of each net before Straighten Tracks is applied.
     StraightenTracks(Box<board_straighten::Edit>),
+    /// Preview of the selected pads' proposed plane connections.
+    Fanout(Box<board_fanout::Edit>),
     /// Choice of the properties other board objects must share to be selected.
     SelectMatching(Box<board_select_matching::Edit>),
     /// Settings of a new QR code, before the click that places it.
@@ -479,6 +494,7 @@ enum Dialog {
     },
     /// Places around a circle for the selected footprints, before they are applied.
     ArrangeCircle(Box<arrange_circle::Edit>),
+    Decoupling(Box<decoupling_ties::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -575,7 +591,6 @@ pub struct PcbApp {
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
     manufacturing_checks: manufacturing::Checks,
-    #[cfg(not(target_arch = "wasm32"))]
     render_worker: render_workspace::Worker,
     #[cfg(not(target_arch = "wasm32"))]
     model_preview_worker: model_preview::Worker,
@@ -601,6 +616,8 @@ pub struct PcbApp {
     remote_pair: live_control::RemotePair,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_netlist_comparison: live_control::RemoteNetlistComparison,
     #[cfg(not(target_arch = "wasm32"))]
     remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
@@ -787,7 +804,7 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
             multiple_views: true,
             title: "3D render",
             description: "Inspect the PCB outline, thickness and drill holes",
-            tabs: if IN_BROWSER { None } else { Some("View") },
+            tabs: Some("View"),
             icon: workspace::WorkspaceIcon::Render,
             current: false,
         },
@@ -867,7 +884,6 @@ impl PcbApp {
             ),
             views,
             renderer_label,
-            #[cfg(not(target_arch = "wasm32"))]
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             model_preview_worker: model_preview::Worker::new(cc.wgpu_render_state.clone()),
@@ -1042,12 +1058,18 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
         let revision_before = self.session.revision();
-        let selected_pad = if id == pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES
+        // An edit of the selected pad's own properties or test point keeps it selected.
+        let edited_pad = match id {
+            pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES => Some(&params),
+            pcbcraft_engine::SET_TEST_POINT => Some(&params["target"]),
+            _ => None,
+        };
+        let selected_pad = if let Some(edited) = edited_pad
             && let [source @ pcbcraft_engine::board::correspondence::Source::Pad(pad)] = self.views.active.inspection.as_slice()
         {
             let address = pad.pad.inspect();
-            (address["footprint"] == params["footprint"]
-                && address["pad"] == params["pad"]
+            (address["footprint"] == edited["footprint"]
+                && address["pad"] == edited["pad"]
                 && (params["board"].is_null() || address["board"] == params["board"]))
                 .then_some((self.views.active.id(), *source))
         } else {
@@ -1684,15 +1706,19 @@ impl PcbApp {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
             Dialog::Statistics(report) => self.views.owner(report.view),
+            Dialog::Mass(report) => self.views.owner(report.view),
             Dialog::FabricationCheck(edit) => self.views.owner(edit.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::TestPoints(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::OutlinePreview { view, .. } => self.views.owner(*view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
+            Dialog::Decoupling(edit) => self.views.owner(edit.view()),
+            Dialog::Waive(draft) => self.views.owner(draft.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
+            Dialog::Fanout(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -1719,7 +1745,6 @@ impl PcbApp {
             .or_else(|| self.paste_options_host())
             .or_else(|| self.board_paste_options_host())
             .or_else(|| self.external_paste_options_host());
-        #[cfg(not(target_arch = "wasm32"))]
         let owned = owned.or_else(|| self.render_browse_host());
         owned.or_else(|| self.window_dialog_host()).unwrap_or(self.views.main)
     }
@@ -1991,10 +2016,16 @@ impl PcbApp {
     /// so the ribbon reserves room for each: the layer, then the track width and via size, plus the
     /// corner radius while the track tool is armed and the via net while the via tool is. While
     /// Route › Pair or Track group is armed it is the layer and that tool's width, gap and corner
-    /// radius.
+    /// radius, plus a group's gap within pairs and its wide gap while it has such nets.
     fn pinned_board_fields(&self) -> usize {
         let tracks = &self.views.active.board.tracks;
-        if tracks.pair.tool || tracks.bundle.tool { 4 } else { 3 + usize::from(tracks.tool) + usize::from(tracks.via_tool) }
+        if tracks.bundle.tool {
+            4 + usize::from(tracks.bundle.has_pairs()) + usize::from(tracks.bundle.has_wide())
+        } else if tracks.pair.tool {
+            4
+        } else {
+            3 + usize::from(tracks.tool) + usize::from(tracks.via_tool)
+        }
     }
 
     /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
@@ -2019,8 +2050,8 @@ impl PcbApp {
             active: self.preferences.grid_visible(!schematic),
             menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
         }];
-        // PCB Layout lists the board's placement dimensions and relations as menu rows, so the
-        // ribbon row keeps its width.
+        // PCB Layout lists the board's placement dimensions, relations and test points as menu
+        // rows, so the ribbon row keeps its width.
         let board = &self.views.active.board;
         let overlays = [
             RibbonTool {
@@ -2041,6 +2072,15 @@ impl PcbApp {
                 active: board.relations_visible(),
                 menu_check: Some(CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Pad,
+                label: "Show test points",
+                description: "Show marked test points",
+                shortcut: "",
+                enabled: board_nets,
+                active: board.test_points_visible(),
+                menu_check: Some(CheckKind::Toggle),
+            },
         ];
         let overlays: &[RibbonTool<'_>] = if schematic { &[] } else { &overlays };
         match workspace::ribbon_group_with_menu(ui, "Display", &grid, overlays) {
@@ -2052,6 +2092,10 @@ impl PcbApp {
             Some(2) => {
                 let board = &mut self.views.active.board;
                 board.set_relations_visible(!board.relations_visible());
+            }
+            Some(3) => {
+                let board = &mut self.views.active.board;
+                board.set_test_points_visible(!board.test_points_visible());
             }
             _ => {}
         }
@@ -2607,8 +2651,14 @@ impl PcbApp {
                     let count = self.views.active.schematic.selection.len();
                     ui.label(dim(format!("{count} no-connect marker{} selected · Del delete", if count == 1 { "" } else { "s" })));
                 } else if self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1 {
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                     ui.label(dim(format!("{} items selected · Drag to move · Del delete", self.views.active.schematic.selection.len())));
                 } else if let (None, Some(reference)) = (&self.views.active.schematic.tool, self.selected_reference()) {
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                     ui.label(dim(format!("{reference} selected · R rotate · E edit fields · Del delete")));
                 } else if let Some(status) = self.bus_status() {
                     ui.label(dim(status));
@@ -2967,6 +3017,8 @@ impl PcbApp {
                             edited.as_ref(),
                             &self.keymap,
                             Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
+                            false,
+                            &Default::default(),
                         );
                         #[cfg(not(target_arch = "wasm32"))]
                         if let Some(flow) = &self.views.active.simulation {
@@ -3343,12 +3395,17 @@ impl PcbApp {
         self.select(selected);
     }
 
-    /// Read the armed pair or bundle tool's keys into its requests: the sideways step, corner
+    /// Read the armed pair or bundle tool's keys into its requests: a group's track gap, the sideways step, corner
     /// radius and corner shortcuts, then Enter or End to finish, as KiCad's pair router does,
     /// Backspace and `/`. V requests a via pair or explains the single-layer limit for a group.
     /// A pair in progress or a group with a picked pad gets these keys before board shortcuts.
     fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
         let group = self.views.active.board.tracks.bundle.tool;
+        if group {
+            let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_GAP_UP, true));
+            let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_GAP_DOWN, true));
+            self.views.active.board.tracks.bundle.gap.steps += i32::from(larger) - i32::from(smaller);
+        }
         if ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_ROUTE_OFFSET, true)) {
             let tracks = &mut self.views.active.board.tracks;
             if group { tracks.bundle.toggle_offset(ctx) } else { tracks.pair.toggle_offset(ctx) }
@@ -3868,12 +3925,15 @@ impl PcbApp {
         }
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
+            Dialog::RatingRules(edit) => self.rating_rules_dialog(ctx, edit),
+            Dialog::WaiveErc(draft) => self.waive_erc_dialog(ctx, draft),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
             Dialog::Variants(table) => self.variants_dialog(ctx, table),
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
             Dialog::Statistics(report) => self.statistics_dialog(ctx, report),
+            Dialog::Mass(report) => self.mass_dialog(ctx, report),
             Dialog::FabricationCheck(edit) => self.fabrication_check_dialog(ctx, edit),
             Dialog::DetachBranch(edit) => self.detach_branch_dialog(ctx, *edit),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
@@ -3957,14 +4017,15 @@ impl PcbApp {
             Dialog::BoardRenumber(edit) => self.board_renumber_dialog(ctx, edit),
             Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
+            Dialog::Waive(draft) => self.waive_dialog(ctx, draft),
             Dialog::ViewPreset(edit) => self.view_preset_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Versions(edit) => self.versions_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::StraightenTracks(edit) => self.straighten_tracks_dialog(ctx, edit),
+            Dialog::Fanout(edit) => self.fanout_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3993,6 +4054,7 @@ impl PcbApp {
                 }
             }
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
+            Dialog::Decoupling(edit) => self.decoupling_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::Dxf(draft) => self.dxf_dialog(ctx, draft),
@@ -4365,6 +4427,10 @@ impl PcbApp {
             self.start_remote_package_completion(ctx, request, false);
             return;
         }
+        if self.defer_netlist_comparison(request.body()) {
+            self.start_remote_netlist_comparison(ctx, request, false);
+            return;
+        }
         let revision = self.session.revision();
         let result = request.dispatch(self, ctx);
         if let Some(live) = &self.live_control {
@@ -4391,7 +4457,6 @@ impl PcbApp {
     /// a logic-only native pass. Repaint hosts when adoption or finishing a job changes them.
     fn project_file_tick(&mut self, ctx: &egui::Context) {
         self.handle_close_request(ctx);
-        #[cfg(not(target_arch = "wasm32"))]
         self.poll_render(ctx);
         // The desktop command line's open starts once, before this frame's poll can report it.
         #[cfg(not(target_arch = "wasm32"))]
@@ -4484,6 +4549,7 @@ impl PcbApp {
         self.poll_remote_copper(ctx);
         self.poll_remote_pair(ctx);
         self.poll_remote_package_completion(ctx);
+        self.poll_remote_netlist_comparison(ctx);
         self.poll_remote_screenshots(ctx);
         // Finish library and zone fill workers a hidden window started, before the next request.
         self.poll_library_sources(ctx);
@@ -4556,6 +4622,7 @@ impl PcbApp {
             self.poll_remote_copper(&ctx);
             self.poll_remote_pair(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_netlist_comparison(&ctx);
             self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
         }
@@ -4741,7 +4808,6 @@ impl PcbApp {
         {
             self.open_command_search(&ctx);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.render.is_some() && !(main && self.home) {
             return self.render_frame(ui, integrated_titlebar);
         }

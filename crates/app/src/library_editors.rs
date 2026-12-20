@@ -409,7 +409,7 @@ impl Editors {
                 entry
             })
             .collect();
-        json!({"part_documents":self.parts.iter().map(|(id, doc)|json!({"document":id,"state":doc.session.inspect(),"pending_fields":doc.pending,"source":doc.source})).collect::<Vec<_>>(),"active":self.active,"file_operation":self.busy(),"publication":self.publisher.inspect(),"pin_remap":pin_remap,"notice":self.notice,"documents":documents})
+        json!({"part_documents":self.parts.iter().map(|(id, doc)|json!({"document":id,"state":doc.session.inspect(),"pending_fields":doc.pending,"pin_map_review":doc.pin_map_review(),"source":doc.source})).collect::<Vec<_>>(),"active":self.active,"file_operation":self.busy(),"publication":self.publisher.inspect(),"pin_remap":pin_remap,"notice":self.notice,"documents":documents})
     }
     /// Admit a validated item with fresh runtime identity; duplicate portable IDs never replace
     /// unsaved open documents. Opening files and forks use this same ownership boundary.
@@ -865,6 +865,7 @@ impl Document {
         properties_modal: bool,
         panel: &mut pcbcraft_chrome::workspace::panels::Panel,
         keymap: &crate::keymap::Keymap,
+        hatch_unconfirmed_previews: bool,
     ) -> bool {
         let mut expanded = false;
         self.collapsed = authoring::workspace(ui, self.collapsed, panel, |ui, region| match region {
@@ -877,7 +878,9 @@ impl Document {
                 };
                 expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
-            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active, keymap),
+            authoring::Region::Canvas { area, covered } => {
+                self.canvas(ui, area, covered, navigation, grid, active, keymap, hatch_unconfirmed_previews)
+            }
         });
         expanded || std::mem::take(&mut self.details_requested)
     }
@@ -1997,6 +2000,9 @@ impl PcbApp {
         let (target, kind, body) = if let Some(doc) = self.library_editors.parts.get(&id) {
             if doc.has_unapplied() {
                 return Err("Apply or reset part fields before saving.".into());
+            }
+            if doc.has_pending_pin_map() {
+                return Err("Apply or cancel the pending pin-map remap before saving.".into());
             }
             let record = doc.session.record();
             (doc.local.as_ref(), record.kind(), serde_json::to_value(record).map_err(|e| e.to_string())?)

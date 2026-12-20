@@ -171,6 +171,9 @@ pub struct Preferences {
     /// Display style for every PCB view. Off is the default, including for older saved settings.
     /// Schematic views retain their dot grid; snap spacing stays independent in each view.
     pub board_grid_style: grid::Style,
+    /// Distinguish unconfirmed click-to-place previews with screen-space diagonal hatching across
+    /// PCB Layout, Schematic Editor, and Footprint & Symbol Editors. Off by default.
+    pub hatch_unconfirmed_previews: bool,
     /// The schematic snap spacing last chosen in any schematic view, in nanometres. Every
     /// schematic view starts from it when the app starts; after that each view keeps its own
     /// spacing through focus changes, splitting and reopening files. It is never saved in the
@@ -253,6 +256,7 @@ impl Default for Preferences {
             schematic_canvas_color_dark: None,
             board_grid_visible: true,
             board_grid_style: grid::Style::Off,
+            hatch_unconfirmed_previews: false,
             schematic_grid_nm: grid::SCHEMATIC_SPACING_DEFAULT_NM,
             board_grid_nm: grid::BOARD_SPACING_DEFAULT_NM,
             schematic_grid_snap: true,
@@ -358,6 +362,7 @@ impl Preferences {
             opacity: self.grid_opacity(false),
             outside_paper: self.schematic_grid_outside_paper,
             appearance: self.paper(),
+            hatch_unconfirmed_previews: self.hatch_unconfirmed_previews,
         }
     }
 
@@ -1199,6 +1204,7 @@ fn restore_page_defaults(preferences: &mut Preferences, handle: &str) {
             preferences.schematic_canvas_color_dark = defaults.schematic_canvas_color_dark;
             preferences.board_grid_visible = defaults.board_grid_visible;
             preferences.board_grid_style = defaults.board_grid_style;
+            preferences.hatch_unconfirmed_previews = defaults.hatch_unconfirmed_previews;
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
             preferences.panel_placement = defaults.panel_placement;
@@ -1418,6 +1424,12 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             grid::opacity_control(ui, &mut preferences.grid_opacity_percent);
         });
         settings::hint(ui, "Only the grid fades. Snapping still follows the grid at 0%.");
+        settings::row_with_keywords(ui, "Hatch previews", &["preview", "hatch", "placed", "routing", "drawing", "appearance"], |ui| {
+            settings::checkbox(ui, "Enabled", "Hatch previews", &mut preferences.hatch_unconfirmed_previews).on_hover_text(
+                "Placed geometry stays solid. The next click places the hatched preview. \
+                 Hold Shift while routing to place only the first section and leave the dimmed sections for later.",
+            );
+        });
         settings::row_with_keywords(ui, "Units", &["mil", "mm", "millimetres", "millimeters", "metric", "imperial", "inch"], |ui| {
             settings::segmented(ui, &mut preferences.units, &[(Unit::Mil, "mil"), (Unit::Mm, "mm")]);
         });
@@ -1902,6 +1914,7 @@ mod tests {
             schematic_canvas_color_dark: Some([35, 40, 50]),
             board_grid_visible: true,
             board_grid_style: grid::Style::Dots,
+            hatch_unconfirmed_previews: true,
             schematic_grid_nm: 25 * grid::NM_PER_MIL,
             board_grid_nm: 10 * grid::NM_PER_MIL,
             schematic_grid_snap: false,
@@ -1926,6 +1939,9 @@ mod tests {
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
         assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::FocusedPane);
+        assert!(!Preferences::default().hatch_unconfirmed_previews);
+        assert!(!Preferences::parse("{}").hatch_unconfirmed_previews);
+        assert!(Preferences::parse(r#"{"hatch_unconfirmed_previews":true}"#).hatch_unconfirmed_previews);
         // Settings saved before the keep-wires choice get its default, and a saved Off stays Off.
         assert!(Preferences::default().keep_wires_on_delete && Preferences::parse("{}").keep_wires_on_delete);
         let removing = Preferences { keep_wires_on_delete: false, ..Preferences::default() };
@@ -2320,6 +2336,7 @@ mod tests {
             schematic_canvas_color_dark: Some([35, 40, 50]),
             board_grid_visible: false,
             board_grid_style: grid::Style::Lines,
+            hatch_unconfirmed_previews: true,
             schematic_grid_nm: 10 * grid::NM_PER_MIL,
             board_grid_nm: 25 * grid::NM_PER_MIL,
             schematic_grid_snap: true,

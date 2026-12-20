@@ -774,6 +774,10 @@ or BOM export is, edits nothing and lists what the file renames or leaves out in
 using or changing the board's rules; see
 [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md).
 
+`rules.export_set` returns a board's limits, the net classes and the scoped design rules as one
+document. `rules.preview_set_import` compares such a document with the open project, and
+`rules.import_set` applies it in one undo step; see [Rule sets](formats/rule-sets.md).
+
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to
@@ -792,7 +796,9 @@ with via barrels and each net's routed length; see
 [Differential pairs](pcb/route-planning.md#differential-pairs).
 
 `pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`
-apart, in one undo step. `starts` lists a pad, via or track end for each net and
+apart, in one undo step. `pair_gap_nm` gives the two nets of each saved differential pair
+a gap of their own, `wide_gap_nm` goes on both sides of the nets in `wide_starts`, and
+`keep_start_spacing` keeps the spacing of the starts until the tracks close up for their ends. `starts` lists a pad, via or track end for each net and
 `ends` optionally the matching far ends. Tracks keep the order of their starts; an
 order that would make two nets cross is refused and names them. See
 [Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).

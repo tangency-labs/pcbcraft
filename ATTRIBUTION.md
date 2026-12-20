@@ -2,6 +2,15 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Browser board viewport
+
+The browser's board shaders and render passes in `crates/app/src/native_viewport/`
+adapt the plain triangle lighting, vertex layout, depth bias and supersampling
+resolve from SolidCraft's `crates/viewport-gpu/shaders/viewport.wgsl` and
+`crates/viewport-gpu/src/view.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09`
+(MIT OR Apache-2.0). The browser draws the shared board mesh without preparing
+the studio lighting tables used for material finishes.
+
 ## Split view presentation
 
 The focused canvas, compact view label and inset peer cards adapt the layout

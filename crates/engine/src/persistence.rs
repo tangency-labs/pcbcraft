@@ -29,8 +29,8 @@ pub(crate) use documents::{
     decode_documents_with_relation_policy, historical_documents, take_board_record_writes,
 };
 pub(crate) use documents::{
-    BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size, check_documents_size,
-    document_row_framing_bytes, newest_format, oldest_written_format, simulation_setup_flagged,
+    BoardSizeCheck, COMMENT_FLAG_FORMATS, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size,
+    check_documents_size, document_row_framing_bytes, newest_format, oldest_written_format, simulation_setup_flagged,
 };
 pub mod layout;
 mod part_group_storage;
@@ -558,7 +558,8 @@ impl Encoder {
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
     /// occurrence IDs, sheet paper, sheet drawings, net classes, part groups, buses and bus
-    /// entries require split documents or an archive; refuse loss.
+    /// entries, simulation setups, ERC waivers, voltage rating rules, page references and binary
+    /// assets require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
         if project.sheets.iter().any(|sheet| !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()) {
             return Err("legacy single-file encoding cannot represent buses or bus entries; use split documents or a packed archive".into());
@@ -568,6 +569,12 @@ impl Encoder {
         }
         if !project.decoupling.is_empty() {
             return Err("Decoupling ties require split documents or a packed archive.".into());
+        }
+        if !project.erc_waivers.is_empty() {
+            return Err("ERC waivers require split documents or a packed archive.".into());
+        }
+        if !project.rating_rules.is_empty() {
+            return Err("Voltage rating rules require split documents or a packed archive.".into());
         }
         if project.owns_comments {
             return Err("Review comments require split documents or a packed archive.".into());
@@ -1208,6 +1215,8 @@ fn validate_with_hierarchy(
         units: Arc::new(units),
         page_reference_settings: None,
         decoupling: Arc::default(),
+        rating_rules: Arc::default(),
+        erc_waivers: Arc::default(),
         page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
