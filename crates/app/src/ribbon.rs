@@ -85,6 +85,7 @@ enum Action {
     Slice,
     Heal,
     CleanUp,
+    ReplaceText,
     LabelPins,
     AutoHeal,
     OpenLibraryItem,
@@ -274,6 +275,13 @@ const CAPTURE: &[Group] = &[
             tool(Action::Heal, "Heal", Icon::Heal, "Heal selected wires", None),
             tool(Action::LabelPins, "Label Pins…", Icon::NetLabel, "Add a wire and a label to the pins of the selected symbol", None),
             tool(Action::CleanUp, "Clean Up Wires…", Icon::Heal, "Review and redraw selected wires around symbols and labels", None),
+            tool(
+                Action::ReplaceText,
+                "Find and Replace…",
+                Icon::Text,
+                "Replace text in labels, notes and fields, on one sheet or all of them",
+                Some(keymap::SCHEMATIC_FIND_REPLACE),
+            ),
             arrange_tool(Arrange::Left),
             arrange_tool(Arrange::Right),
             arrange_tool(Arrange::Top),
@@ -374,6 +382,7 @@ impl Action {
                 | Self::Slice
                 | Self::Heal
                 | Self::CleanUp
+                | Self::ReplaceText
                 | Self::LabelPins
                 | Self::AutoHeal
                 | Self::Sync
@@ -460,6 +469,7 @@ impl Action {
                 schematic && app.views.active.schematic.tool.is_none() && arrange.available(app.views.active.schematic.selection.symbols.len())
             }
             Self::Slice => schematic && app.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.split.is_some()),
+            Self::ReplaceText => schematic && app.session.project().is_some() && app.views.active.schematic.tool.is_none(),
             Self::LabelPins => {
                 schematic && app.views.active.schematic.tool.is_none() && app.views.active.schematic.selection.single_symbol().is_some()
             }
@@ -752,6 +762,7 @@ impl PcbApp {
                 }
             }
             Action::CleanUp => self.begin_wire_cleanup(),
+            Action::ReplaceText => self.begin_replace_text(),
             Action::LabelPins => self.begin_label_pins(),
             Action::Arrange(arrange) => self.arrange_symbols(arrange),
             Action::AutoHeal => self.preferences.auto_heal_wires = !self.preferences.auto_heal_wires,
@@ -762,6 +773,15 @@ impl PcbApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The browser help names the ribbon path that replaces Ctrl+Alt+F there.
+    #[test]
+    fn browser_find_and_replace_help_names_the_capture_modify_menu() {
+        let modify = CAPTURE.iter().find(|group| group.title == "Modify").expect("Capture has a Modify group");
+        let tool = modify.tools.iter().chain(modify.extras).find(|tool| tool.action == Action::ReplaceText).expect("Modify offers Find and Replace");
+        let path = format!("{} → {} → {}", crate::RIBBON_TABS[0], modify.title, tool.label);
+        assert!(crate::preferences::BROWSER_SHORTCUT_HELP.contains(&path), "{path}");
+    }
 
     /// Editing and project actions have one tab owner, even when planned controls are disabled.
     #[test]

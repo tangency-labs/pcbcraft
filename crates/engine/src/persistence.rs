@@ -22,12 +22,16 @@ pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_p
 mod documents;
 #[cfg(test)]
 pub(crate) use documents::{
-    BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT,
-    MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
-    POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
-    ZONE_MIN_WIDTH_BOARD_FORMAT, historical_documents, take_board_record_writes,
+    BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, HATCHED_ZONE_BOARD_FORMAT,
+    LOCAL_NETS_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT,
+    PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, READABLE_TEXT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT,
+    STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT,
+    decode_documents_with_relation_policy, historical_documents, take_board_record_writes,
 };
-pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
+pub(crate) use documents::{
+    BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size, check_documents_size,
+    document_row_framing_bytes, newest_format, oldest_written_format, simulation_setup_flagged,
+};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
@@ -35,7 +39,8 @@ pub use documents::{
     MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT,
     SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
     document_format, document_limit, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path,
-    project_instances_path, project_layout_root, project_owns_simulation_setup, project_owns_variants, project_registered_board_id,
+    project_instances_path, project_layout_root, project_owns_comments, project_owns_simulation_setup, project_owns_variants,
+    project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -169,10 +174,19 @@ struct Document {
     #[serde(default, deserialize_with = "present")]
     numeric_id_high_water: Option<u64>,
     /// One saved copy per definition the components use: a symbol file plus its `library`.
+    #[serde(deserialize_with = "read_inline_symbol_json")]
     symbol_definitions: Vec<serde_json::Value>,
     components: Vec<ComponentRecord<'static>>,
     sheet: Sheet,
     board: Option<BoardRecords>,
+}
+
+/// Apply the pinned symbol JSON checks to original bytes in historical inline projects too.
+fn read_inline_symbol_json<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error> {
+    Vec::<&serde_json::value::RawValue>::deserialize(deserializer)?
+        .into_iter()
+        .map(|raw| crate::library::parse_symbol_json(raw.get().as_bytes()).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 /// A format 2 or 3 document, which named starter definitions without saving copies; read only
@@ -395,7 +409,7 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(des
 
 /// Accept a flag that is written only when set: `true` reads as set, and an explicit `false`
 /// is malformed, so an older format cannot carry the member by spelling it as unset.
-fn only_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+pub(crate) fn only_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     if bool::deserialize(deserializer)? { Ok(true) } else { Err(serde::de::Error::custom("an unset flag is omitted, not written as false")) }
 }
 
@@ -552,6 +566,12 @@ impl Encoder {
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
         }
+        if !project.decoupling.is_empty() {
+            return Err("Decoupling ties require split documents or a packed archive.".into());
+        }
+        if project.owns_comments {
+            return Err("Review comments require split documents or a packed archive.".into());
+        }
         if project.page_reference_settings.is_some() {
             return Err("Page references require split documents or a packed archive.".into());
         }
@@ -628,6 +648,7 @@ impl Encoder {
             || !project.board.tracks.is_empty()
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
+            || !project.design_rules.is_empty()
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
@@ -640,7 +661,7 @@ impl Encoder {
                 .any(|f| f.rotation != 0 || f.bottom || f.locked || f.reference_offset.is_some() || f.reference_text.is_some())
         {
             return Err(
-                "legacy single-file encoding cannot represent board setup, board rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
+                "legacy single-file encoding cannot represent board setup, board rules, design rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
             );
         }
         let name = serde_json::to_string(&project.name).map_err(|error| error.to_string())?;
@@ -947,7 +968,6 @@ fn validate_with_hierarchy(
     // Components have their own ID namespace. Placement/wire/footprint IDs retain the old namespace.
     let mut component_ids = BTreeSet::new();
     let mut references = BTreeSet::new();
-    let mut shown = BTreeSet::new();
     let mut components = BTreeMap::new();
     for record in records {
         if record.pin_functions.is_some() {
@@ -982,9 +1002,6 @@ fn validate_with_hierarchy(
         }
         crate::schematic::check_reference(&record.reference)?;
         crate::schematic::check_value(&record.value)?;
-        if !shown.insert(record.reference.clone()) {
-            return Err("two components show the same reference".to_owned());
-        }
         let metadata = record.metadata.unwrap_or_default();
         metadata.validate()?;
         if record.simulation_source.is_some() && !definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source()) {
@@ -1190,11 +1207,13 @@ fn validate_with_hierarchy(
         pin_functions: Arc::default(),
         units: Arc::new(units),
         page_reference_settings: None,
+        decoupling: Arc::default(),
         page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        linked_steps: Arc::default(),
         model_storage: Arc::default(),
         rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
@@ -1206,11 +1225,15 @@ fn validate_with_hierarchy(
         net_registry: Arc::default(),
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
+        design_rules: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
+        review_comments: Arc::default(),
+        owns_comments: false,
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
@@ -1595,8 +1618,8 @@ mod tests {
         assert!(error(&|d| d["symbol_definitions"][0]["library"] = json!("Bad Library")).contains("library ID"));
     }
 
-    /// Part instance fields and unit rotation survive a save, while invalid rotations and
-    /// duplicate component references are refused.
+    /// Part instance fields and unit rotation survive a save, invalid rotations are refused,
+    /// and duplicate displayed component references open with the duplicate reported.
     #[test]
     fn rotation_and_edited_fields_round_trip() {
         let mut session = fixture();
@@ -1618,7 +1641,11 @@ mod tests {
         let bad_rotation = text.replace("\"rotation\":180", "\"rotation\":45");
         assert!(decode(bad_rotation.as_bytes()).unwrap_err().contains("rotation"));
         let duplicate = text.replace("\"reference\":\"D7\"", "\"reference\":\"R1\"");
-        assert!(decode(duplicate.as_bytes()).unwrap_err().contains("same reference"));
+        let loaded = decode(duplicate.as_bytes()).unwrap();
+        assert_eq!(
+            loaded.duplicate_references(),
+            vec![crate::annotation::DuplicateReference { reference: "R1".into(), part_instances: vec!["component-2".into(), "component-3".into()] }]
+        );
     }
 
     /// Reopen retains IDs and wiring. Moving a symbol edits exactly one record and shares connectivity.
@@ -1791,7 +1818,8 @@ mod tests {
         let valid: serde_json::Value = serde_json::from_slice(CURRENT_FIXTURE).unwrap();
         for (path, value) in [
             ("/components/1/id", json!(2)),
-            ("/components/1/reference", json!("R1")),
+            ("/components/1/reference", json!("R 1")),
+            ("/components/1/reference_number", json!(0)),
             ("/sheet/symbols/0/component", json!(999)),
             ("/sheet/symbols/1/component", json!(2)),
             ("/sheet/symbols/0/unit", json!("missing")),

@@ -559,6 +559,8 @@ impl PcbApp {
                 Err(error) => edit.error = Some(error),
             }
         }
+        self.views.active.schematic.properties.changed_inspector =
+            (edit.read().as_ref() != Ok(&current.graphic)).then(|| (edit.source, self.views.active.schematic.selection.clone()));
         self.views.active.schematic.properties.graphic_draft = Some(edit);
         Some(rect)
     }

@@ -331,6 +331,62 @@ fn footprint_editor_fills_closed_silkscreen_artwork() {
     assert_eq!(editor.snapshot().export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
 }
 
+/// The shared editor treats the role as one revision, including when another feature needs format 24.
+#[test]
+fn castellated_pad_history_copy_and_offline_round_trip() {
+    use crate::board::{
+        footprint_rule_area::{Restriction, RuleArea},
+        padstack::CopperSelector,
+    };
+    let definition = footprint::basic_components("header-1x02-254").unwrap();
+    let mut editor = Session::new(Item::edit_footprint(&definition).unwrap(), false).unwrap();
+    let area = RuleArea {
+        id: "shield".into(),
+        name: None,
+        boundary: vec![p(-1_000_000, -1_000_000), p(1_000_000, -1_000_000), p(0, 1_000_000)],
+        holes: Vec::new(),
+        layers: vec![CopperSelector::Mounting],
+        disallow: vec![Restriction::Tracks],
+        allow_pad_nets: vec!["1".into()],
+    };
+    apply(&mut editor, Action::SetFootprintRuleAreas { rule_areas: vec![area] });
+    let before = editor.snapshot();
+    let (object, mut pad) = before
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            Primitive::Pad { pad } => Some((id, pad.clone())),
+            _ => None,
+        })
+        .expect("header has a plated pad");
+    pad.castellated = true;
+    let revision = editor.revision();
+    assert_eq!(editor.execute(revision, Action::Replace { object, primitive: Primitive::Pad { pad } }).unwrap(), revision + 1);
+    let marked = editor.snapshot();
+    assert!(editor.execute(revision, Action::Undo).is_err());
+    assert_eq!(editor.snapshot(), marked);
+    apply(&mut editor, Action::Undo);
+    // Undo restores the definition, not the draft's non-rewinding allocation watermark.
+    assert_eq!(editor.snapshot().export_native().unwrap(), before.export_native().unwrap());
+    assert_eq!(editor.snapshot().format, PAD_NET_AREA_ITEM_FORMAT);
+    apply(&mut editor, Action::Redo);
+    let bytes = marked.encode().unwrap();
+    assert_eq!(editor.snapshot().encode().unwrap(), bytes);
+    assert_eq!(Item::decode(&bytes).unwrap().encode().unwrap(), bytes);
+    // The earlier pad-net format cannot carry the role, even when it supports the rest of the draft.
+    let mut downgraded: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(downgraded["format"], CASTELLATED_ITEM_FORMAT);
+    downgraded["format"] = json!(PAD_NET_AREA_ITEM_FORMAT);
+    assert!(Item::decode(&serde_json::to_vec(&downgraded).unwrap()).is_err());
+    let native = footprint::write_saved(&marked.footprint().unwrap()).unwrap();
+    let reopened = footprint::read_saved(&native).unwrap();
+    assert_eq!(footprint::write_saved(&reopened).unwrap(), native);
+    assert_eq!(reopened.format, footprint::CASTELLATED_FORMAT);
+    assert_eq!(Item::from_footprint(&reopened).unwrap().footprint().unwrap().pads, reopened.pads);
+    apply(&mut editor, Action::Duplicate { objects: vec![object], offset: p(5_000_000, 0) });
+    assert_eq!(editor.snapshot().footprint().unwrap().pads.iter().filter(|pad| pad.castellated).count(), 2);
+}
+
 /// A rule area that allows pad nets moves the draft to item format 17 and exports footprint
 /// format 24. The pad it names cannot be removed while the area needs it.
 #[test]

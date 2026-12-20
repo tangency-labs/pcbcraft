@@ -109,8 +109,13 @@ membership is reported.
 
 Use `pcb.inspect_via_contacts` with `vias` (UUIDs from board inspection), and an
 optional `board` and `expected_revision`, for board-profile-clipped pad contact.
-Ordinary inspection and edit replies use the authored island answer. The opt-in
-query reports `revision`, `board`, `fill_state`, and one `vias` row per requested
+Ordinary project inspection (including paged inspection) and edit replies that
+recompute routed islands use ready zone fill when available, otherwise authored
+copper and pads. Prepared edits can instead return their captured candidate
+contacts. In particular, `connected_to_pad` can change at the same revision
+when a pour completes or is removed. This is derived connectivity, not a change
+to `net_assignment` or a guarantee of board-profile-clipped contact.
+The opt-in query reports `revision`, `board`, `fill_state`, and one `vias` row per requested
 UUID. Each row contains `id` and `connected_to_pad`, plus `geometry_error` if
 the geometry cannot be resolved. The physical model requires an authored or
 footprint-owned Board Outline, clips copper to the resolved stock, subtracts

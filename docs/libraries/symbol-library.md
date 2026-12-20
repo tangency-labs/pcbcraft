@@ -160,7 +160,7 @@ The native parser and placement commands support:
   with exclusive pad ownership. Multiple pads may map to one terminal, and other
   pads can be explicitly unconnected;
   the starter NPN uses three SOT-23 pads.
-- **1 to 32 units in formats 4–8**, including shared supply-terminal appearances.
+- **1 to 32 units in formats 4–12**, including shared supply-terminal appearances.
   Each unit is placed once per part, and units on different sheets retain one
   reference, Value and physical package. Formats 1–3 retain one unit and therefore hold at most 441 terminals. See the
   [multi-unit contract](symbol-schema.md#multiple-schematic-units).
@@ -203,7 +203,10 @@ identity, instance behavior and removal of the old power-marker representation.
 ## Published schemas and explicit categories (`pcbcraft-symbol/3`)
 
 [The symbol schema contract](symbol-schema.md) publishes machine-readable schemas
-for versions 1–5. New exports and published revisions use version 5. Version 3 adds an explicit default category and optional primary
+for versions 1–12. New exports and published revisions normally use version 5,
+or version 12 when [swap groups](symbol-schema.md#pin-and-gate-swap-groups) are declared.
+Edited symbols in versions 6–11 retain their format on export and publication
+when no swap groups are declared. Version 3 adds an explicit default category and optional primary
 quantity-field binding, retained by native loading, authoring export and pinned
 symbol save/reopen. Versions 1–2 reject that field and preserve their existing
 encodings. Category lookup uses exact native identities; names/drawings never

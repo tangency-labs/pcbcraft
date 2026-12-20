@@ -264,6 +264,8 @@ the same `VCC` net name, which can be changed before placement.
    On the desktop, **Preferences → Saving** sets how often unsaved work is
    copied to your recovery folder and whether a project that already has a
    folder or file is saved on a timer. Both are off by default.
+   To retrieve a previous **saved** version, use the [local history CLI commands](formats/native-project-storage.md#local-history-of-saved-versions)
+   to restore a copy, then open it. This is separate from recovery of unsaved edits.
 
 The status bar shows the grid point under the pointer; click its unit, or press
 **Ctrl+U**, to read coordinates and the grid in mm instead of mil. The wheel zooms
@@ -636,16 +638,23 @@ layout use **Layout → Board → Update PCB**. **Create board** explicitly adds
 the first PCB when needed. Existing footprints without recorded accepted state
 first require **Use current state**, which adopts today's schematic, packages and
 connections as the starting point rather than reconstructing earlier history.
-Resolve missing footprint choices in **Changes to Be Applied**, review the report, then
-choose **Update PCB**. The PCB opens with new footprints together on the cursor;
+Review **Changes to Be Applied** and uncheck anything that should wait. Related
+rows are checked together. Missing packages and pad-override conflicts skip only
+the related choices;
+uncheck the removal of a locked footprint, or Update PCB refuses and names it. Choose **Update PCB** to accept the remaining checked changes; reopen
+the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
-**Place footprints** to resume. Package assignment returns directly to the review.
+**Place footprints** to resume. Package assignment returns to the review; if
+changes were unchecked, choose **Review again**. This checks unblocked rows again,
+so uncheck any changes you still want to defer before applying.
 Compatible pad mappings are preselected, including named terminals. The starter
 LED defaults to terminal 1 (Anode) → pad 2 and terminal 2 (Cathode) → pad 1 from
 revision-qualified library data. Saved package mappings take precedence, and
-you can change any default before assigning. Click a change message to reveal its
-parts in open schematic and PCB panes without approving the update. Only existing
+you can change any default before assigning. Use **Reveal affected parts** on a
+selectable change row, or activate the message on non-selectable rows, to reveal
+its parts in open schematic and PCB panes without approving the update; clicking
+a selectable row's text toggles its checkbox. Only existing
 footprints can be highlighted on the PCB. The report includes full mapping and
 connection changes; Show filters control visibility while totals always count
 every warning/error.
@@ -715,6 +724,11 @@ fields; each page's Save/Apply action saves that page and keeps other drafts.
 Cancel discards fields that have not been saved. The dialog stays in its originating
 window.
 
+To review name-based differential pair suggestions, open **Analyze → Rules →
+Differential pairs…**, then **Review pair suggestions… → Build review list**. No
+pairs are created by this review. See [Differential pairs](pcb/net-class-editor.md#differential-pairs)
+for suffix patterns and manual creation.
+
 **Board defaults…** in Rules opens the board form with the same bounded fields and
 dimension drawings as the class editor. Clear **Use built-in
 defaults** to author values, then Apply; checking it restores built-in values.
@@ -753,7 +767,8 @@ adoption, so establish that starting point before editing its schematic.
 Share the entire project folder or its `.pc` archive, rather than the entry
 point alone. Used symbol definitions are pinned so the recipient does not need
 your source library. The folder is the Git-friendly working form; opening and
-saving a current project without edits preserves its document bytes. The
+saving a current project without edits preserves its document bytes. Each split JSON
+file can be up to 18 MiB in either form; older readers refuse documents over 16 MiB. The
 [storage guide](formats/native-project-storage.md) explains the compatibility break and failed
 or interrupted saves.
 
@@ -856,6 +871,10 @@ In the live editor the resistor and attached wire move, the project becomes
 unsaved, and GUI **Undo**/**Redo** use the same history. Inspect after each step
 to verify the result. If another edit changed the revision, inspect again before
 retrying. The live editor runs the same project commands as a headless session.
+For a long board design check, the [design check job](mcp.md#design-check-progress-and-cancellation)
+reports progress and lets you cancel without writing the project.
+For a large project, use [paged inspection](mcp.md#inspecting-large-projects)
+to get terminal addresses, tracks or vias without returning the whole project.
 
 To check existing part pins against native libraries already loaded in the session,
 call `execute` with:
@@ -963,7 +982,9 @@ For a round plated hole, choose **Through hole** and enter a positive drill
 smaller than the land. For an obround cut-out, choose **Plated slot**, then set
 its finished width, overall length and independent rotation (in degrees, up to 3 decimal places).
 The entire opening must fit inside the copper. Corner radius is zero for
-rectangular and circular lands. Fabrication export does not yet machine slots.
+rectangular and circular lands. Fabrication export writes slots to the drill files.
+**Hole tolerance** and **Press-fit** state what a hole must hold after plating; see
+[hole tolerance and press-fit](libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
 
 For a symbol, **Library → Remap pins…** renumbers logical terminals. To swap two
 pins, enter each other's numbers and choose **Preview current nets** before
@@ -1039,7 +1060,7 @@ In PCB Layout, open **Output Setup** from **Layout → Board** or **Manufacture 
 Fabrication**. Choose what to include and select **Generate ZIP**. You can save
 the settings as a project recipe for later use. The same form is available
 under **Manufacturing → Review → Package**. Gerber profile output uses closed
-Board Outline loops, and the embedded manifest records the byte size and SHA-256
+Board Outline loops, preserving curved edges as circular arcs, and the embedded manifest records the byte size and SHA-256
 of every included file. Desktop asks where to save the ZIP, and the browser
 requests one download.
 

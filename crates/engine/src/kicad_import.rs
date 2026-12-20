@@ -313,6 +313,21 @@ fn kicad_pin_position(symbol: &PlacedSymbol, at: Point) -> Option<Point> {
     Some(Point { x_nm: symbol.at.x_nm.checked_add(x)?, y_nm: symbol.at.y_nm.checked_sub(y)? })
 }
 
+/// Work completed in the current conversion pass, independent of elapsed time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Sheet(usize, usize),
+    Symbols(usize, usize),
+    Wires(usize, usize),
+    Labels(usize, usize),
+    CheckSchematic,
+    Models(usize, usize),
+    Footprints(usize, usize),
+    Routes(usize, usize),
+    CheckCopper,
+    Zones,
+}
+
 /// A sheet point as a command parameter.
 fn at(p: Point) -> Value {
     json!({"x_nm": p.x_nm, "y_nm": p.y_nm})
@@ -335,7 +350,7 @@ pub fn import_with_settings(text: &str, name: &str, settings: Option<&Value>) ->
     let schematic =
         pcbcraft_kicad::read_schematic(text).map_err(|e| CommandError::InvalidParams(format!("The KiCad schematic can't be read: {e}")))?;
     text_variables::validate_source(&schematic, settings, true)?;
-    let (mut imported, _) = import_sheet(schematic, name, None, &[], &mut PlacementState::default()).map_err(Blocked::into_error)?;
+    let (mut imported, _) = import_sheet(schematic, name, None, &[], &mut PlacementState::default(), &mut |_| {}).map_err(Blocked::into_error)?;
     text_variables::finish(&mut imported, settings)?;
     Ok(imported)
 }
@@ -355,6 +370,7 @@ fn import_sheet(
     scope: Option<(Arc<Project>, SheetTarget)>,
     moved: &[hierarchy::MovedPin],
     placement: &mut PlacementState,
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<(Imported, SheetNets), Blocked> {
     let mut interface_labels = Vec::new();
     let mut interface_pins = Vec::new();
@@ -526,9 +542,10 @@ fn import_sheet(
     }
 
     let mut builder = Builder::new(name, &converted, scope)?;
-    let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report)?;
+    let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report, progress)?;
     hierarchy::check_stubs(&schematic, moved, &placed, &interface_pins, &interface_labels)?;
-    builder.wire(&schematic, &segments, &placed, &converted, &pins, &bus_plan.entry_wire_ends(), &mut report)?;
+    builder.wire(&schematic, &segments, &placed, &converted, &pins, &bus_plan.entry_wire_ends(), &mut report, progress)?;
+    progress(Progress::CheckSchematic);
     let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
     builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
     let room = crate::sheet_graphics::MAX_GRAPHICS.saturating_sub(builder.project()?.graphics().len());
@@ -603,6 +620,9 @@ fn file_nets(
                     contacts.labels.push(("local", value.to_owned(), at));
                 } else {
                     contacts.power.push(((index, number.clone()), value.to_owned()));
+                    if has_local_label(schematic, value) {
+                        contacts.labels.push(("local", value.to_owned(), at));
+                    }
                 }
             }
             cuts.insert(at);
@@ -720,10 +740,18 @@ fn is_power_flag(symbol: &pcbcraft_kicad::schematic::LibSymbol) -> bool {
     symbol.power && only.is_some_and(|p| p.electrical == pcbcraft_kicad::schematic::Electrical::PowerOut && symbols::valid_number(&p.number))
 }
 
+/// Whether the sheet has a local label of this name. Netlists exported by KiCad 10.0.9 join such
+/// a label to the power symbols of the same name on its own sheet, and so to that net everywhere.
+/// On a sheet without the power symbol, the label names a separate net.
+fn has_local_label(schematic: &Schematic, name: &str) -> bool {
+    schematic.labels.iter().any(|label| label.kind == LabelKind::Local && label.name == name)
+}
+
 /// Refuse a net name used by more than one kind of named marker: local labels, global labels,
 /// power symbols and local power symbols (KiCad 10's `(power local)`). The hierarchy importer
-/// handles per-occurrence naming for local and global labels and local power symbols. Other
-/// mixes keep the existing conservative check.
+/// handles per-occurrence naming for local and global labels and local power symbols. A local
+/// label beside a power symbol joins it on that sheet only ([`has_local_label`]). Other mixes
+/// keep the existing conservative check.
 fn refuse_name_clashes(schematic: &Schematic, converted: &BTreeMap<&str, symbols::Converted>, hierarchical: bool, refusals: &mut Refusals) {
     let mut kinds: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for label in &schematic.labels {
@@ -740,6 +768,9 @@ fn refuse_name_clashes(schematic: &Schematic, converted: &BTreeMap<&str, symbols
     for (name, kinds) in kinds.iter().filter(|(_, kinds)| kinds.len() > 1) {
         if hierarchical && !kinds.contains("power symbol") {
             // Verified against KiCad's export: these markers join by name within one occurrence.
+            continue;
+        }
+        if kinds.iter().eq(&["local label", "power symbol"]) {
             continue;
         }
         let kinds: Vec<&str> = kinds.iter().copied().collect();
@@ -1038,6 +1069,7 @@ impl Builder {
     }
 
     /// Place every symbol, each component's further units, and set references, values and fields.
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &mut self,
         schematic: &Schematic,
@@ -1046,6 +1078,7 @@ impl Builder {
         poses: &[Option<(u8, bool)>],
         placement: &mut PlacementState,
         report: &mut Report,
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Placed>, CommandError> {
         let mut incoming_units = BTreeMap::<_, BTreeSet<_>>::new();
         for symbol in &schematic.symbols {
@@ -1056,7 +1089,8 @@ impl Builder {
         let mut unit_copies = BTreeMap::new();
         let mut local_parts = BTreeMap::new();
         let mut placed = Vec::new();
-        for source in placement_order(schematic) {
+        for (done, source) in placement_order(schematic).into_iter().enumerate() {
+            progress(Progress::Symbols(done, schematic.symbols.len()));
             let (Some(symbol), Some(pose)) = (schematic.symbols.get(source), poses.get(source)) else { continue };
             let (Some(c), Some((turns, mirrored))) = (converted.get(symbol.lib_symbol.as_str()), *pose) else { continue };
             let unit = c.units.get(&symbol.unit).cloned().unwrap_or_else(|| "main".into());
@@ -1200,6 +1234,7 @@ impl Builder {
         pins: &LibraryPins,
         entry_ends: &BTreeSet<Point>,
         report: &mut Report,
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<(), Blocked> {
         // Where each pin connects, and the pins that share a point.
         let mut pins_at: BTreeMap<Point, Vec<(u64, u64, String)>> = BTreeMap::new();
@@ -1307,7 +1342,9 @@ impl Builder {
             .into());
         }
         let mut junctions: BTreeMap<Point, u64> = BTreeMap::new();
-        for route in routes {
+        let routed = routes.len();
+        for (done, route) in routes.into_iter().enumerate() {
+            progress(Progress::Wires(done, edge_count));
             let ends = [route.from, route.to];
             let anchors: Vec<Value> = ends
                 .iter()
@@ -1330,12 +1367,14 @@ impl Builder {
             }
         }
 
-        for [from, to] in touching {
+        for (done, [from, to]) in touching.into_iter().enumerate() {
+            progress(Progress::Wires(routed + done, edge_count));
             let endpoint = |(symbol, number)| json!({"symbol": crate::schematic::symbol_id(symbol), "terminal": number});
             self.apply(crate::CONNECT_PINS, json!({"from": endpoint(from), "to": endpoint(to)}), "connecting touching pins")?;
         }
 
-        for label in &schematic.labels {
+        for (done, label) in schematic.labels.iter().enumerate() {
+            progress(Progress::Labels(done, schematic.labels.len()));
             let rotation = label_rotation(label, report);
             let global = label.kind == LabelKind::Global;
             let style = if global { "global" } else { "local" };
@@ -1633,6 +1672,9 @@ fn check_nets(
                 && let Some(value) = symbol.property("Value")
             {
                 contacts.power.push(((part, number.clone()), value.to_owned()));
+                if has_local_label(schematic, value) {
+                    contacts.labels.push(("local", value.to_owned(), *at));
+                }
             }
         }
     }

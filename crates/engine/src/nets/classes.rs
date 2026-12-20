@@ -205,7 +205,7 @@ impl Project {
             .iter()
             .filter(|record| matches!(record.state, State::Active {}))
             .flat_map(|record| &record.class_bindings)
-            .any(|binding| self.net_classes.get(binding.class).is_some_and(|class| !class.rules.is_empty()))
+            .any(|binding| self.net_classes.get(binding.class).is_some_and(|class| !class.rules.is_empty() || !class.clearance_to.is_empty()))
     }
 }
 

@@ -57,6 +57,27 @@ vertices (at least three when closed), without a repeated closing vertex. Only
 Board Outline layers accept these graphics in this slice. Open paths are allowed,
 without a manufacturing or clearance claim.
 
+`pcb.set_outline_from_drawings` turns drawn graphics into the board outline. It
+takes `board`, `expected_revision` and `drawings`, a list of unique drawing UUIDs on
+non-copper layers other than Board Outline, such as a mechanical layer. Open
+graphics join end to end where their end points are exactly equal, with no
+snapping; closed graphics are loops already. Straight and circular-arc edges
+are preserved. The loops must form one simple exterior and zero or more
+non-overlapping cut-outs strictly inside it, without touching or nesting.
+The command replaces every Board Outline graphic in one undo step. By default
+it keeps the layer of the existing closed contours, or uses the first Board
+Outline layer if there are none. If closed contours span multiple layers,
+specify the destination `layer` UUID. Check saved Gerber recipes before moving
+an outline: they select layers by UUID. The sources stay where they are;
+the new outline keeps the first source's stroke width. An open chain reports
+its unjoined ends and a branch reports its junction. The new outline is also
+checked together with the footprint-owned Board Outline cut-outs and paths that
+fabrication outputs add to it: a cut-out left outside the board, or footprint
+paths beside a curved outline, is refused with the footprint path's location.
+Refusals leave the existing outline and undo history untouched. `dry_run: true` performs the same
+validation and returns the ordered `loops` of points, parallel `arcs` arrays
+(`edge`, `center` and `direction`), and the graphics they would replace.
+
 `pcb.add_tracks` and `pcb.delete_tracks` use the same transactions as the PCB
 route tool. Each takes `board` and `expected_revision`. Routing also takes a copper
 `layer` UUID from `project.boards[].layers`, optional `width_nm` (10,000 to 10,000,000) and
@@ -93,6 +114,12 @@ report without changing copper, revision or undo. A stale revision returns `stal
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
+`pcb.escape_pads` takes `board`, `expected_revision` and an ordered list of
+`pads`. It returns `escape.escaped` with `exit_layer`, `endpoint` and track
+geometry, and `escape.refused` with reasons, even with inspection disabled.
+[Preview and apply signal escapes](../pcb/fanout.md#escape-picked-signal-pads)
+without targeting a plane.
+
 `pcb.fanout_pads` takes `board`, `expected_revision`, and either `pads` (pad
 addresses) or `footprint` with optional `nets`. It adds a stub and a through via
 from each pad to its net's inner-layer zone in one undo step. `execute` returns
@@ -103,7 +130,8 @@ project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
 
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
-representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
+representative `at` point and `items`), `counts` per kind and the `total`.
+[Waived findings](../pcb/waivers.md) are listed in `waived` and are not counted. `counts` and
 `total` always cover every finding, while `violations` lists one page of them in a
 deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
 sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
@@ -118,7 +146,9 @@ report also gives `fingerprint`, 32 hex digits that digest every finding, listed
 so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
 the revision but can change the findings: pass the first page's `fingerprint` with each
 later page request, and the report adds `stale`, which is `true` when this check's
-findings differ from that page's. Read again from the first page then. A `fingerprint`
+findings differ from that page's. A solder-mask bridge cursor also returns `stale: true`
+if its opening index no longer identifies the same finding, even without a requested
+fingerprint. Discard a stale page and read again from the first page. A `fingerprint`
 that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
 `next`, is refused as `invalid_params`. A page at or past `total` is empty. A
 non-integer, negative or out-of-range `offset` or `limit` is
@@ -137,14 +167,15 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 `hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
-`zone_fabrication`, `silkscreen_clearance`, `mask_sliver` (only when the optional
-[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set) and `parallel_run`
-(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)). A
+`zone_fabrication`, `silkscreen_clearance`, `solder_mask_bridge`, `mask_sliver` (only when the optional
+[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set), `parallel_run`
+(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)), and `decoupling_distance` and
+`decoupling_unavailable` (only with [decoupling ties](../pcb/decoupling.md)). A
 `silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints
 but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported from KiCad,
-say). `short`, `unconnected` and `parallel_run` findings also carry `nets`: each
+say). `short`, `solder_mask_bridge`, `unconnected` and `parallel_run` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
 and its message names the net, such as "Unrouted connection on net GND". When the net has no
@@ -261,6 +292,15 @@ that holds a relation's footprint is shorted, the merge is refused with
 lost reference would be refused with `remap_required` or `would_lose` and
 `details.rows`.
 
+`pcb.straighten_tracks` takes an explicit `board`, `expected_revision` and either
+`tracks` (unique UUIDs) or `target` (a net class target, for every track of that net),
+and removes detours and needless corners in one undo step. With `dry_run` true it only
+reports. The result is `revision` plus `straighten_tracks`: `nets`, one entry per net
+(nets that share a name are listed apart), with `name` and `before` and `after` objects of `length_nm`, `corners` and `segments`, the `removed`, `reshaped` and
+`added` UUIDs, `after` track records, `skipped` tracks with a `reason`, `changed` and
+`dry_run`. A dry run leaves `added` empty and gives new tracks no `id`. See
+[Straighten tracks](../pcb/straighten-tracks.md).
+
 `pcb.set_via_stitch_group` requires an explicit `board` UUID, `expected_revision`
 and `vias` (unique UUIDs of existing vias), plus exactly one of `group` (a non-nil
 UUID the caller chooses) or `clear: true`. It puts the vias into that stitch group,
@@ -299,40 +339,80 @@ or unsupported net classes), the request is refused as `unavailable` and nothing
 changes. When copper pours are removed, stitching returns `unavailable` until pours
 are refilled.
 
-`pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
+`pcb.add_tracks` also accepts optional `remove_loops`, `remove_vias` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
-copper on the same island removes the redundant old segments, straight and circular (and redundant
-internal vias, plus any authored teardrops attached to removed copper) in the
-same undo step while keeping pad connectivity and copper outside the cycle
-unchanged. A ring that already had two old paths before the route keeps both and
+copper on the same island removes the redundant old span (and redundant
+internal vias when `remove_vias` is true or omitted, plus any authored teardrops
+attached to removed copper) in the same undo step while keeping pad connectivity
+and copper outside the cycle unchanged. When the new route starts or ends at an
+interior point on an existing straight segment, that segment is split at the
+contact point(s): only the redundant sub-span is removed and the surviving outer
+tail(s) keep their layer, width and net with fresh UUIDs; a teardrop on a split
+segment moves to the surviving tail that still ends at its via instead of being
+removed. A ring that already had two old paths before the route keeps both and
 is not listed as kept. Old paths wider than the new route are kept and listed in
 `kept_narrower`. Locked copper and vias with an explicit net assignment
 (including board-local net assignments) or a test-point mark protect the old
 path and are listed in `kept_locked`. So is an old segment whose board-local
 net assignment no pad, via or new copper on the same island also carries, so
-the island never loses its only board-local net. So is old copper that touches
+the island never loses its only board-local net; a segment that is only split
+keeps its assignment on the surviving tails and is not protected. So is old copper that touches
 the outline of a copper pour (filled or not) whose net is the island's net or
-cannot be confirmed to differ: the pour may join that copper to pads the route
-does not reach, such as a remote pad on the pour's layer. The lock takes precedence: a
-wider old path that also holds locked or protected copper is kept, with only
-those IDs listed in `kept_locked` and nothing listed in `kept_narrower`. If
+cannot be confirmed to differ, whether it would be deleted whole or only split: the pour may
+join that copper to pads the route does not reach, such as a remote pad on the pour's layer.
+When `remove_vias` is false, a chain that would require deleting an internal
+old via is kept. If the chain contains no locked or protected copper, the
+report lists those via IDs in `kept_vias` and, if the chain is wider than the
+new route, its track IDs in `kept_narrower`. Locked or protected copper takes
+precedence: only those IDs are listed in `kept_locked`, and the chain adds
+nothing to `kept_narrower` or `kept_vias`. If
 removing the planned paths would disconnect any surviving pad, via or
-segment (for example an old spur that touched only a removed end cap), the
-island keeps all its old copper and still lists the reasons above. Overly dense contact clusters that exceed
-the loop-removal contact or expansion bound are refused with `cap_exceeded`
-without mutating the board.
-When `remove_loops` or `dry_run` is true, the response is `revision` plus
+segment (for example an old spur that touched only a removed end cap), if a
+materialized split tail would touch copper outside the island (including a
+split tail already accepted on an earlier island), or if that split-tail
+external-copper check reaches its narrow-phase pair cap, the island keeps all
+its old copper and still lists the reasons above (without returning
+`cap_exceeded`). If the island's splits would exceed the 65,536-track board
+limit after accounting for whole tracks removed on that island, the new route
+stays but none of that island's tracks or vias are removed. The external check
+conservatively includes earlier islands' original copper as well as accepted
+tails. If a materialized split tail newly violates a footprint rule area,
+the entire route is refused in preview and on apply, even when the routed
+legs miss the area.
+An exact subsegment can keep an existing violation but cannot lose a pad-net
+exception where it still overlaps the area. If rounding the cut to whole
+nanometres moves the tail off the original segment, the entire tail is
+checked like a new track on its layer and net.
+Overly dense contact clusters that exceed the loop-removal
+contact or expansion bound are refused with `cap_exceeded` without mutating the
+board.
+When `remove_loops` is true without `dry_run`, the response is `revision`,
 `loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`, `removed_arcs`,
-`removed_vias`, `removed_teardrops`, `kept_narrower`, `kept_locked`, `changed`,
-`dry_run`), plus `track_ids`, `via_ids` and `replacement_track_ids` when
-published. Previewing loop removals requires both `dry_run: true` and
-`remove_loops: true` (`dry_run: true` alone reports added copper without
-planning removals); with `dry_run` true, revision and history stay unchanged and
-nothing is published. When either `remove_loops` or `dry_run` is true, callers
-must omit `replacements` and `via_moves` completely, including empty arrays,
-because loop removal would treat displaced copper as old copper. `remove_loops: true`
-cannot be combined with `corner_radius_nm` either, because loop removal does not
-follow arcs.
+`removed_vias`, `removed_teardrops`, `split_tracks`, `kept_narrower`,
+`kept_locked`, `kept_vias`, `changed`, `dry_run`), and the created-copper ID
+fields (`track_ids`, `via_ids`, `replacement_track_ids`). A dry run returns
+`revision` and `loop_removal` without changing revision or history. It omits
+`track_ids`, `via_ids`, `replacement_track_ids`, and `arc_ids`. If you supply
+`corner_radius_nm`, the preview also returns `reduced_corners`. You cannot
+combine `corner_radius_nm` with `remove_loops: true`.
+Previewing loop removals requires both
+`dry_run: true` and `remove_loops: true` (`dry_run: true` alone skips loop
+removal and reports added copper plus any teardrops dropped by regeneration). `removed_tracks` includes the original UUID
+of any split old track, while `split_tracks` lists `{original, kept_tracks}` for
+each split track and `added_tracks` / `added_vias` list only the newly routed
+copper. Newly allocated IDs in a preview are provisional. Use the applied
+response for the actual `kept_tracks` IDs. `remove_loops` and `dry_run` also
+work alongside `replacements` and `via_moves` (including empty arrays):
+displaced neighbor tracks and moved vias are excluded from old-loop removal
+and from `added_tracks` / `added_vias`.
+When `replacements` is present (even empty) or `via_moves` is nonempty,
+compound clearance checks run before cleanup. If rounding any surviving tail
+endpoint moves it off the original segment, the island keeps all its old copper
+so the split cannot reduce clearance to other copper or the board edge. The
+route and displacements still apply. Exact subsegments remain eligible.
+Circular tracks participate in cleanup but can only be removed whole;
+`removed_arcs` lists their UUIDs.
+Do not combine `remove_loops: true` with `corner_radius_nm` on the new route.
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a
@@ -396,7 +476,10 @@ by tracks. Routing does not check clearance; use `pcb.check_design` for that.
 
 `pcb.plan_route` plans a route without editing: `from`, `to` and a copper `layer`, with
 optional `width_nm`, `posture` (`diagonal` or `orthogonal`), `flipped`, `previous`,
-`budget` and `expected_revision`. `execute` returns `route_plan` with the resolved
+`trace`, `budget` and `expected_revision`. A `trace` of recorded pointer samples plans in
+[trace mode](../pcb/route-planning.md#trace-mode): the generated 45° mitred guide stays
+within one track width of the samples, while obstacle walkaround detours can leave that band
+before rejoining the guide. `execute` returns `route_plan` with the resolved
 width, `points`, an `outcome` (`reached`, `blocked` with `last_legal`, `incomplete`,
 `canceled` or `stale`), any `blocker` and the `probes` charged, also with
 `inspect: false`. The points go round existing copper with the effective width,
@@ -434,6 +517,10 @@ uses the same handler as **View → Display → Show dimensions / Show relations
 or hides the board's [placement dimensions](../pcb/placement-dimensions.md#on-the-canvas)
 in that view only, without changing project revision or undo; `inspect_editor` reports
 `board.dimensions_visible` and `board.relations_visible`.
+`view.set_test_point_visibility` takes `view` and `visible` and uses the same handler as
+**View → Display → Show test points**. It shows or hides the rings round
+[marked test points](../pcb/test-points.md#see-the-marked-points) in that view only;
+`inspect_editor` reports `board.test_points_visible`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective
@@ -588,6 +675,42 @@ failures, such as a missing parent folder elsewhere, return `unavailable`. The
 opened project is never written, and `file.save` keeps writing to the opened
 project, not to the copy.
 
+#### Restore a version from Git
+
+When the project `P` is in a Git repository, an editable headless session started with
+`--project P` can list the commits that changed it and return to one of them:
+
+```json
+{"command":"file.versions","params":{"limit":20}}
+{"command":"file.restore_version","params":{"commit":"<commit>","expected_revision":7}}
+```
+
+`file.versions` lists the checked-out branch, newest first, with the full `commit` ID,
+`date`, `author`, `message` (its first line) and `tags` of each commit. `limit` is 50 unless
+given and at most 1000; `truncated` says that older commits were left out. Commits that only
+changed other files are not listed, including files of your own in the project's folders, such
+as a `variants/README.md`. Commits of merged branches are listed even when the merge kept the
+other side's project; a merge is listed when it changed the project against its first parent.
+Listing needs Git 2.31 or later.
+
+`file.restore_version` replaces the session's project, edits that are not saved included,
+with its content in that commit. This is one edit, which `edit.undo` takes back, and no file
+changes until `file.save`. Where the project is stored does not change, and later objects get
+new numbers even if the version had fewer. The reply has the `commit`, the `revision` and
+`changed`, which is false when the content was already the same.
+
+Both commands use the installed `git` to read the local repository. They create no commit, change
+no branch or index, and use no network. Git that is not installed, a project outside a
+repository, a branch or commit that cannot be read, an ID that is not a commit of the
+checked-out branch's history and a commit without the project return `unavailable`. A new
+branch without commits lists none. A Git command that runs longer than 60 seconds, for example
+on a disk that stopped answering, is killed and returns `unavailable`. A Git process caught in
+a disk read that the system cannot interrupt ends only when that read returns, so the session
+can wait longer in that case. A commit that holds a different
+project in the same place returns `invalid_params`.
+
+#### Compare with an earlier copy
+
 To see what changed on the board since an earlier version, compare it with
 another saved copy of the project:
 
@@ -602,9 +725,9 @@ default, and `counts` is complete either way. A copy that cannot be opened retur
 `unavailable`; a project without this board returns `invalid_params`.
 
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
-`describe_command` and `describe_commands` list `file.save`, `file.save_as` and
-`file.compare_board` with the session's scope; a `--read-only` session refuses all
-three with `out_of_scope`.
+`describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
+`file.restore_version` and `file.compare_board` with the session's scope; a `--read-only`
+session refuses them with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -633,8 +756,8 @@ Queries, data exports and transient previews remain available, including
 session, `pcb.export_fabrication` pours a missing zone fill in memory, as
 `pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
 ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
-Undo/Redo, Cut, library-source changes, `file.save`, `file.save_as` and
-`file.compare_board` return `out_of_scope` without changing the snapshot or writing a file. Startup does
+Undo/Redo, Cut, library-source changes and the `file.` commands of an editable session return
+`out_of_scope` without changing the snapshot or writing a file. Startup does
 not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
@@ -693,6 +816,29 @@ their `route` points, so the next join can target the piece that covers its
 point without reading the project back. The first piece of a split wire usually
 keeps its ID, but healing can merge it into a neighbouring wire and drop that
 ID, so use the IDs the reply returns.
+`schematic.inspect_junction` is read-only. Given a `junction`, it returns the
+`revision`, the `junction` ID, its point `at`, and `branches`: one entry per wire
+end there with its `wire`, which `end` (`from` or `to`), the `heading` from the
+junction (`left`, `right`, `up`, `down`, or null), the wire's `far_end` reference,
+its point `far_at` and a readable `far_label`. If you also supply `wire` and
+another net identity is needed but the net registry is full, inspection returns
+an error without `branches`. Retry without `wire` to list the branches.
+A successful inspection with `wire` adds
+`detach_preview` with that `wire`, the `new_end` junction ID that
+`schematic.detach_junction_branch` will create, `still_connected` when another
+route still joins the branch to the junction (including authored contact markers,
+symbol-declared shared contacts, multi-unit terminal aliases and named or
+cross-sheet links), and two sides, `stays` (what remains connected at the
+junction) and `separates` (what the branch takes with it). Each side lists this
+sheet's `wires`, part-pin `terminals`, `interfaces` (net labels, hierarchical
+labels and sheet pins), junction and free-end IDs in `junctions`, and short
+`names` of the pins and labels reached.
+The edit takes `junction`, `wire` and `expected_revision`, needs two or more wire
+ends at the junction, moves nothing and is one undo step. In multi-sheet projects,
+pass the junction's `sheet` ID to both commands. Use the inspection's `revision_exact`
+decimal string as `expected_revision` to avoid rounding in JSON clients. Both commands
+also accept the exact integer `revision`; the check is optional on inspection.
+If a save changes resolved electrical names, inspect again before detaching.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 
@@ -711,6 +857,19 @@ deleted net label, are still removed. The editor passes the person's **Keep wire
 on delete** preference, on by default; other clients choose per request, and the
 preference itself is `keep_wires_on_delete` in `app.set_preferences`.
 
+`schematic.capture_block` and `schematic.insert_block` are headless-only commands
+for standalone [reusable schematic blocks](../schematic/reusable-blocks.md)
+(`.pcblock`, `pcbcraft-block/1`). `schematic.capture_block` is read-only
+(available with `--read-only`) and returns `block` text with `revision` even
+when `inspect: false`; omit `items` to capture the addressed sheet subtree, or
+supply `items` and optional `objects` to capture a selection.
+`schematic.insert_block` takes `text`, `x_nm`, `y_nm`, `expected_revision` and
+optional `sheet` and `dry_run`. With `dry_run: true`, it validates and prepares
+the exact candidate without editing and retains `block_preview` even when
+`inspect: false`; committing inserts an independent copy with fresh references
+and isolated local nets in one undo step. Live editors omit both commands from
+their catalogs and refuse them with `unavailable`.
+
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
 `axis` so their origins line up or are evenly spaced, with attached wiring kept
 orthogonal and connected, as one undo step. Targets snap to `grid_nm` when given, as the
@@ -726,6 +885,8 @@ such as a pin leaving the sheet or wire healing failing, do not depend on the fl
 change the arrangement instead. See
 [align and distribute symbols](../schematic/align-distribute.md#through-mcp).
 
+`schematic.replace_text` replaces text in labels, notes and part fields across sheets and
+reports the nets that join or split; see [find and replace text](../schematic/find-and-replace.md).
 `schematic.label_pins` labels many pins of one symbol in one step; see
 [label pins](../schematic/label-pins.md).
 
@@ -876,6 +1037,21 @@ by default, and:
 | `board` | Board UUID. Required when the project has several boards. |
 | `layers` | UUIDs of the layers to show. By default all except fabrication and courtyard, as in a new board view. |
 | `side` | `top` (default) or `bottom`. From the bottom, x runs from right to left. |
+| `compare_to` | Absolute path to an earlier copy of this project (folder or `.pc` archive). Edit scope only, because this opens another file. |
+
+For example, to see changes including unsaved edits, call `execute` with:
+
+```json
+{"command":"pcb.render_layout","params":{"compare_to":"/absolute/path/earlier.pc"}}
+```
+
+This draws the [board comparison](../pcb/board-object-diff.md) over the current
+layout without saving either copy. The view still fits the current board; use
+`region` to include old positions outside it. In a comparison, `layers` accepts
+UUIDs from either copy. Selecting only a removed layer shows its change marks
+but leaves the result's current-board `layers` list empty.
+Omit `compare_to` or set it to `null`
+for an ordinary layout picture, also available in `--read-only` sessions.
 
 The shown copper layer nearest to the viewer is drawn in front; the result names
 it as `active_layer` and lists the shown `layers`. Zones are filled for the

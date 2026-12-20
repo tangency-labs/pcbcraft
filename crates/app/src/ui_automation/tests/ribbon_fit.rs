@@ -8,7 +8,23 @@ const CAPTURE: &[(&str, usize, &[&str])] = &[
     ("Place", 3, &["Symbol", "Ground", "Text"]),
     ("Connect", 4, &["Wire", "No connect", "Bus", "Net label"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
-    ("Modify", 4, &["Move", "Rotate", "Mirror X", "Mirror Y", "Delete", "Slice", "Heal", "Label Pins…", "Clean Up Wires…", "Auto-heal wires"]),
+    (
+        "Modify",
+        4,
+        &[
+            "Move",
+            "Rotate",
+            "Mirror X",
+            "Mirror Y",
+            "Delete",
+            "Slice",
+            "Heal",
+            "Label Pins…",
+            "Clean Up Wires…",
+            "Find and Replace…",
+            "Auto-heal wires",
+        ],
+    ),
     ("PCB", 1, &["Update PCB"]),
 ];
 
@@ -16,9 +32,9 @@ const CAPTURE: &[(&str, usize, &[&str])] = &[
 const LAYOUT: &[(&str, usize, &[&str])] = &[
     ("Place", 2, &["Footprint", "Zone"]),
     ("Route", 3, &["Track", "Via", "Router Settings", "Follow circle", "Radius track", "Pair", "Track group", "Tune"]),
-    ("Board", 5, &["Update PCB", "Setup", "Pour copper", "Remove pours", "Output Setup"]),
+    ("Board", 5, &["Update PCB", "Setup", "Pour copper", "Remove pours", "Output Setup", "Renumber by position…"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
-    ("Modify", 3, &["Move", "Rotate", "Flip", "Delete", "Merge Tracks", "Arrange on Circle…"]),
+    ("Modify", 3, &["Move", "Rotate", "Flip", "Delete", "Merge Tracks", "Straighten Tracks…", "Arrange on Circle…"]),
 ];
 
 /// What `ui.handles` lists under a prefix: visible names with their centre's x, and folded
