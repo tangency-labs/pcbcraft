@@ -28,8 +28,17 @@ pub struct Gaps {
     pub partners: Vec<Option<usize>>,
     /// Whether each track has the wide gap on both sides. One track of a pair stands for the pair.
     pub wide: Vec<bool>,
-    /// Where each track starts across the route, when the tracks keep the distances of their starts.
-    starts: Option<Vec<f64>>,
+    /// The places the tracks keep, when they keep the distances of their starts.
+    starts: Option<Starts>,
+}
+
+/// Where tracks that keep the distances of their starts lie across the route.
+#[derive(Clone, Debug, PartialEq)]
+struct Starts {
+    /// Where the tracks start.
+    across: Vec<f64>,
+    /// The same, with every pair closed up to its own gap.
+    places: Vec<f64>,
 }
 
 impl Gaps {
@@ -81,14 +90,24 @@ impl Gaps {
             let half = pitch.min((a - b).abs()) / 2. * (a - b).signum();
             (places[track], places[partner]) = ((a + b) / 2. + half, (a + b) / 2. - half);
         }
-        self.starts = Some(places);
+        self.starts = Some(Starts { across: across.to_vec(), places });
+    }
+
+    /// The same tracks with other gaps asked for, in the order of [`GapKind::ALL`]. Tracks that keep the
+    /// distances of their starts still do, around pairs with their new gap.
+    pub fn asking(&self, asked_nm: [i64; 3], widths_nm: &[i64]) -> Self {
+        let mut gaps = Self { asked_nm, ..self.clone() };
+        if let Some(Starts { across, .. }) = &self.starts {
+            gaps.keep_starts(across, widths_nm);
+        }
+        gaps
     }
 
     /// How far the middle between the outermost tracks moves to the left when pairs close up at the edge
     /// of the bundle, for tracks that keep the places of their starts at `across`. Zero otherwise. The
     /// command lays the tracks that far to the left of the centerline it is given.
     pub fn middle_shift(&self, across: &[f64]) -> f64 {
-        let Some(places) = &self.starts else { return 0. };
+        let Some(Starts { places, .. }) = &self.starts else { return 0. };
         let moved = |outermost: Option<usize>| outermost.and_then(|track| Some(places.get(track)? - across.get(track)?)).unwrap_or(0.);
         let by_place = |a: &usize, b: &usize| across[*a].total_cmp(&across[*b]);
         (moved((0..across.len()).max_by(by_place)) + moved((0..across.len()).min_by(by_place))) / 2.
@@ -102,8 +121,8 @@ impl Gaps {
     /// The distance between the starts of two neighbours, centre to centre, that their tracks keep.
     /// `None` within a pair, and when the tracks do not keep it.
     pub fn start_pitch(&self, first: usize, second: usize) -> Option<f64> {
-        let starts = self.starts.as_ref().filter(|_| self.kind(first, second) != GapKind::Pair)?;
-        Some((starts.get(first)? - starts.get(second)?).abs())
+        let Starts { places, .. } = self.starts.as_ref().filter(|_| self.kind(first, second) != GapKind::Pair)?;
+        Some((places.get(first)? - places.get(second)?).abs())
     }
 
     /// How far apart two neighbours of these widths are laid, centre to centre. `widen_nm` is added to

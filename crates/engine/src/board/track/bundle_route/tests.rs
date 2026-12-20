@@ -719,6 +719,10 @@ fn gaps_between_neighbours_follow_pairs_wide_tracks_and_starts() {
     assert_eq!((gaps.start_pitch(1, 2), gaps.start_pitch(3, 4)), (None, Some(250.)));
     assert_eq!(gaps.pitch([3, 4], [100; 2], 6), 306., "rounding widens only the gap asked for");
     assert_eq!(gaps.pitch([0, 1], [100; 2], 6), 1_400.);
+    // A pair with a wider gap leaves less to its neighbours, as it would from the start.
+    let wider = gaps.asking([200, 300, 500], &widths);
+    assert_eq!(wider.between_neighbours(&across, &widths), [1_200, 300, 1_200, 200]);
+    assert_eq!(wider.asking(gaps.asked_nm, &widths), gaps);
 }
 
 /// Issue #1731: eight nets from a connector row keep the spacing of the row for most of the route, around

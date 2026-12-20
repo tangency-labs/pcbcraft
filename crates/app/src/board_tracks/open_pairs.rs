@@ -413,7 +413,7 @@ impl OpenGroup {
         // The gap of each kind that the ends ask for, the smallest one; `None` where no two ends are that kind
         // of neighbours. Start pads as far apart as two ends lay their tracks there with any gap up to the
         // one between those ends, so such ends only limit the gap.
-        let old_nm = GapKind::ALL.map(|wanted| {
+        let old_nm = |wanted: GapKind, gaps: &Gaps| {
             let smallest = |kept: bool| {
                 let old = across.windows(2).filter(|pair| kind(pair) == wanted).filter_map(|pair| {
                     let pitch = pair[1].beside - pair[0].beside;
@@ -424,7 +424,12 @@ impl OpenGroup {
             };
             let limit = smallest(true).filter(|gap| *gap < asked_nm[wanted as usize] + widen_nm);
             smallest(false).or(limit)
-        });
+        };
+        // Pads keep their distance from a pair with the gap it is laid with, so that gap comes first.
+        let [tracks_nm, pair_nm, wide_nm] = asked_nm;
+        let pair_nm = old_nm(GapKind::Pair, gaps).map_or(pair_nm, |old_nm| old_nm - widen_nm);
+        let around = gaps.asking([tracks_nm, pair_nm, wide_nm], &wanted.widths_nm);
+        let old_nm = GapKind::ALL.map(|kind| old_nm(kind, &around));
         let middle = self.middle();
         let uneven = (self.ends.iter().map(|end| -along_and_beside(middle, *end, self.onward).0).max()? as f64 / scale).ceil() as i64;
         let ends = uneven > self.width_nm;
@@ -444,7 +449,7 @@ impl OpenGroup {
         // Start pads that keep the tracks farther apart than the ends take them off the ends.
         let laid = |pair: &[Across]| {
             let pitch = laid_nm[kind(pair) as usize] as f64 + half_widths(pair);
-            gaps.start_pitch(pair[0].net, pair[1].net).map_or(pitch, |start| start.max(pitch))
+            around.start_pitch(pair[0].net, pair[1].net).map_or(pitch, |start| start.max(pitch))
         };
         if like_asked && off(&laid).0 <= 2. {
             let close = (0..3).find(|kind| want_nm[*kind].is_some_and(|want_nm| want_nm <= 0 || want_nm < clearances_nm[*kind]));
@@ -914,6 +919,16 @@ mod tests {
         let gaps_nm = widened.meet(&all_tracks(1_000_000.)).unwrap().unwrap().gaps_nm;
         assert_eq!(gaps_nm[GapKind::Tracks as usize] + widened.width_nm, 1_000_006);
         assert_eq!(spread.meet(&Wanted { widen_nm: 6, ..all_tracks(1_000_000.) }), meeting(false, 0), "rounded bends keep the pads' distance");
+        // Pads keep the tracks beside a pair as far from it as the gap it is laid with leaves, not the one
+        // asked for: the old half has 100 µm in the pair, and 50 nm less is asked for.
+        let half = OpenGroup { ends: [0, 1_350_000, 1_650_000, 3_000_000].map(|x_nm| p(x_nm, 0)).to_vec(), ..even.clone() };
+        let mut gaps = Gaps::new([200_000, 99_950, 600_000], vec![None, Some(2), Some(1), None], Vec::new());
+        gaps.keep_starts(&[0., 1_000_000., 2_000_000., 3_000_000.], &[200_000; 4]);
+        let asked = Wanted { gaps, ..wanted.clone() };
+        let laid = half.meet(&Wanted { clearances_nm: [100_000; 3], ..asked.clone() }).unwrap().unwrap();
+        assert_eq!((laid.gaps_nm[GapKind::Pair as usize], laid.ends), (100_000, false));
+        let gaps = asked.gaps.asking(laid.gaps_nm, &[200_000; 4]);
+        assert_eq!([[0, 1], [1, 2], [2, 3]].map(|pair| gaps.pitch(pair, [200_000; 2], 0)), [1_350_000., 300_000., 1_350_000.]);
         // Lanes 1 mm apart reach 1.5 mm to either side, and the ends 1 mm.
         assert_eq!(group.meet(&kept(1_000_000.)), meeting(true, 500_000));
     }

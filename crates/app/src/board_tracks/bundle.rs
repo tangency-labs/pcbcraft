@@ -588,11 +588,11 @@ impl BundleTool {
     }
 
     /// How far to the left of the centerline `points` with its sideways `steps` the command lays the
-    /// middle of the tracks; see [`Gaps::middle_shift`].
-    fn middle_shift(&self, (points, steps): (&[Point], &[SidewaysStep])) -> f64 {
+    /// middle of the tracks with the gaps `asked_nm`; see [`Gaps::middle_shift`].
+    fn middle_shift(&self, (points, steps): (&[Point], &[SidewaysStep]), asked_nm: [i64; 3]) -> f64 {
         let Some((draft, direction)) = self.draft.as_ref().zip(run_direction(points, steps, 0)) else { return 0. };
         let across = draft.across_run(direction);
-        self.gaps_from(&across).middle_shift(&across)
+        self.gaps_from(&across).asking(asked_nm, &self.widths()).middle_shift(&across)
     }
 
     /// The gaps between the neighbours of the picked tracks, from left to right.
@@ -843,7 +843,7 @@ fn course(tool: &BundleTool, target: &Target, style: Style) -> Option<(Vec<Point
             let mut left_nm = 0.;
             for _ in 0..3 {
                 let line = reach(left_nm);
-                let wanted = tool.middle_shift((&line.0, &line.1));
+                let wanted = tool.middle_shift((&line.0, &line.1), meeting.gaps_nm);
                 if (wanted - left_nm).abs() <= 1. {
                     return Some(line);
                 }
