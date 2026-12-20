@@ -90,6 +90,7 @@ mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
+mod preview_style;
 mod project_template;
 mod rating_rules;
 #[cfg(not(target_arch = "wasm32"))]
