@@ -570,6 +570,7 @@ enum ParamKind {
     CopperGap,
     /// A design-check page start in the canonical finding order, from 0.
     FindingOffset,
+    FindingSeverities,
     FindingKinds,
     FindingNets,
     /// Most findings one design-check page lists, from 1 to its listing cap.
@@ -1147,6 +1148,7 @@ impl ParamKind {
             Self::PairSuffix => nets::pair_suffix_schema(),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
+            Self::FindingSeverities => json!({"type":"array","items":{"type":"string","enum":["error","warning"]}}),
             Self::FindingKinds => json!({"type":"array","items":{"type":"string","enum":board::drc::FINDING_KINDS}}),
             Self::FindingNets => json!({"type":"array","items":board::drc::net_schema()}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
@@ -2117,6 +2119,7 @@ impl ParamKind {
             Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::CopperGap => Err("must be a length above 0, within the board coordinate range; the tracks may not touch"),
+            Self::FindingSeverities => board::drc::parse_severities(value).map(drop),
             Self::FindingKinds => board::drc::parse_kinds(value).map(drop),
             Self::FindingNets => board::drc::parse_nets(value).map(drop),
             Self::FindingOffset if value.as_u64().is_some_and(|n| n <= board::drc::MAX_PAGE_OFFSET) => Ok(()),
@@ -7028,6 +7031,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
+            Param {
+                name: "severities",
+                required: false,
+                summary: "Only report these severities; empty means all",
+                kind: ParamKind::FindingSeverities,
+            },
             Param { name: "kinds", required: false, summary: "Only report these finding kinds; empty means all", kind: ParamKind::FindingKinds },
             Param { name: "nets", required: false, summary: "Only report these exact net names; empty means all", kind: ParamKind::FindingNets },
             Param {

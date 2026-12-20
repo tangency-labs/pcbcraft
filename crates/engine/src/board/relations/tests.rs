@@ -2101,6 +2101,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             // Optional report filters, paging (#276), drill-spacing (#906) and solder mask
             // sliver (#1217) inputs; every other check field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
+                assert_eq!(props.remove("severities"), Some(json!({"type":"array","items":{"type":"string","enum":["error","warning"]}})));
                 assert_eq!(props.remove("kinds"), Some(json!({"type":"array","items":{"type":"string","enum":board::drc::FINDING_KINDS}})));
                 assert_eq!(props.remove("nets"), Some(json!({"type":"array","items":board::drc::net_schema()})));
                 for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {

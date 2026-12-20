@@ -7,7 +7,7 @@ use pcbcraft_engine::{
     board::{
         clipboard::BoardSelection,
         definition::GraphicPurpose,
-        drc::{CheckSource, Cursor, FINDING_KINDS, Filter, Kind, Report},
+        drc::{CheckSource, Cursor, FINDING_KINDS, Filter, Kind, Report, Severity},
         setup::{Layer, LayerPurpose, Side},
         view::{BoardTarget, BoardView, CopperLayers, PadView},
     },
@@ -201,6 +201,19 @@ impl Drc {
     }
 
     fn filters(&mut self, ui: &mut Ui) -> bool {
+        let severities = &mut self.draft.severities;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Severity");
+            if ui.selectable_label(severities.is_empty(), "All").clicked() {
+                severities.clear();
+            }
+            for (severity, title) in [(Severity::Error, "Error"), (Severity::Warning, "Warning")] {
+                if ui.selectable_label(severities.contains(&severity), title).clicked() {
+                    severities.clear();
+                    severities.insert(severity);
+                }
+            }
+        });
         let kinds = &mut self.draft.kinds;
         let selected = match kinds.len() {
             0 => "All kinds".to_owned(),
@@ -215,7 +228,7 @@ impl Drc {
             // available so a filtered or empty report cannot hide a choice.
             for present in [true, false] {
                 for &kind in FINDING_KINDS {
-                    if self.result.as_ref().is_some_and(|ran| ran.report.counts.contains_key(&kind)) != present {
+                    if self.result.as_ref().is_some_and(|ran| ran.report.overall.counts.contains_key(&kind)) != present {
                         continue;
                     }
                     if ui.selectable_label(kinds.contains(&kind), label(kind)).clicked() && !kinds.remove(&kind) {
@@ -231,12 +244,29 @@ impl Drc {
                 self.draft.nets.insert(std::mem::take(&mut self.net));
             }
             self.draft.nets.retain(|name| !ui.button(format!("{name} ×")).clicked());
-            if self.result.as_ref().is_some_and(|ran| ran.report.filter != self.criteria()) {
+            if pcbcraft_chrome::controls::button(ui, "Clear filters").clicked() {
+                self.draft = Filter::default();
+                self.net.clear();
+                apply = true;
+            } else if self.result.as_ref().is_some_and(|ran| ran.report.filter != self.criteria()) {
                 apply = pcbcraft_chrome::controls::button(ui, "Apply filters").clicked();
                 ui.label(shell::dim("Filters not yet applied"));
             }
         });
         apply
+    }
+
+    /// Only the active board dispatches shortcuts, outside popups and text entry.
+    pub(super) fn shortcuts(&mut self, ctx: &egui::Context, keymap: &crate::keymap::Keymap) {
+        if !self.open || self.collapsed || self.waiting || self.destination.is_some() {
+            return;
+        }
+        let Some(ran) = &self.result else { return };
+        let report = &ran.report;
+        let back = keymap.consume(ctx, crate::keymap::BOARD_PREVIOUS_FINDING);
+        if back || keymap.consume(ctx, crate::keymap::BOARD_NEXT_FINDING) {
+            self.destination = step_index(self.focus, report.offset, report.violations.len(), report.total, !back);
+        }
     }
 
     /// Capture read-only checker work for the first page without preparing geometry on the
@@ -269,7 +299,7 @@ impl Drc {
     /// any outstanding request for this view. The displayed result stays until the new one
     /// completes.
     fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>, filter: Filter) -> Result<(), String> {
-        let mut params = serde_json::json!({"board":target.board,"kinds":filter.kinds,"nets":filter.nets});
+        let mut params = serde_json::json!({"board":target.board,"severities":filter.severities,"kinds":filter.kinds,"nets":filter.nets});
         if let Some(after) = trail.last() {
             params["after"] = serde_json::to_value(after).map_err(|e| e.to_string())?;
         }
@@ -310,6 +340,7 @@ impl Drc {
     pub(super) fn poll(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
         let obsolete = self.result.as_ref().is_some_and(|ran| !ran.current(session, target));
         if obsolete {
+            self.destination = None;
             self.result = None;
             self.focus = None;
             self.clear_focus_hints();
@@ -478,7 +509,7 @@ impl Drc {
                     0 => String::new(),
                     count => format!(", {count} waived"),
                 };
-                match ran.report.total {
+                match ran.report.overall.total {
                     0 => format!("DRC clean{waived}"),
                     1 => format!("DRC 1 issue{waived}"),
                     total => format!("DRC {total} issues{waived}"),
@@ -584,16 +615,20 @@ impl Drc {
                 }
                 return;
             };
-            ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
             let report = &ran.report;
-            if report.filter.active() {
-                ui.label(format!("{} matching (filtered)", report.total));
-            } else if report.total == 0 {
-                ui.label("No problems found with the current rules.");
-            } else {
-                let summary: Vec<_> = report.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
-                ui.label(format!("{} issue{}: {}", report.total, if report.total == 1 { "" } else { "s" }, summary.join(", ")));
-            }
+            let overall = &report.overall;
+            let status = if overall.passed { "Clean" } else { "Not passed" };
+            ui.label(format!("{status} · {} errors · {} warnings", overall.errors, overall.warnings));
+            ui.label(format!("{} matching of {} overall", report.total, overall.total));
+            let short = area.height() < 360.;
+            let header = if report.filter.active() { "Filters (active)" } else { "Filters" };
+            egui::CollapsingHeader::new(header).id_salt("finding_filters").default_open(!short && area.width() >= 300.).show(ui, |ui| {
+                if self.filters(ui) {
+                    action = Action::Rerun;
+                }
+            });
+            let Some(ran) = &self.result else { return };
+            let report = &ran.report;
             let mut rules = format!(
                 "Clearance {} · track ≥ {} · edge {} · ring ≥ {}",
                 units::label(report.rules.clearance_nm, unit),
@@ -610,7 +645,6 @@ impl Drc {
                     rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
                 }
             }
-            ui.label(shell::dim(rules));
             if let Some(hint) = &self.hidden_layers_hint {
                 ui.label(shell::dim(hint));
             }
@@ -649,16 +683,14 @@ impl Drc {
             let mut scroll_to = None;
             ui.add_enabled_ui(enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let previous = pcbcraft_chrome::controls::button(ui, "Previous finding").on_hover_text("Shift+F3");
-                    let next = pcbcraft_chrome::controls::button(ui, "Next finding").on_hover_text("F3");
-                    if let Some(index) = self.focus {
-                        ui.label(format!("{} of {}", index + 1, report.total));
-                    }
+                    let previous = pcbcraft_chrome::controls::button(ui, "Previous").on_hover_text("Previous finding");
+                    ui.label(format!("{} of {}", self.focus.map_or(0, |index| index + 1), report.total));
+                    let next = pcbcraft_chrome::controls::button(ui, "Next").on_hover_text("Next finding");
                     if !enabled || !matches!(action, Action::None) {
                         return;
                     }
-                    let back = previous.clicked() || ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F3));
-                    let forward = next.clicked() || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F3));
+                    let back = previous.clicked();
+                    let forward = next.clicked();
                     let target = self.destination.take().or_else(|| {
                         if !back && !forward {
                             return None;
@@ -667,6 +699,7 @@ impl Drc {
                     });
                     let Some(index) = target else { return };
                     if let Some(row) = index.checked_sub(report.offset).and_then(|i| report.violations.get(i)) {
+                        self.waiver = None;
                         scroll_to = Some(index);
                         action = Action::Focus { at: row.at, board: ran.source.target(), index };
                     } else {
@@ -726,7 +759,8 @@ impl Drc {
                     action = picked;
                 }
             });
-
+            ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
+            ui.label(shell::dim(rules));
         });
         self.rect = rect;
         if collapse {

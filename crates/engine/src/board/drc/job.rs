@@ -541,6 +541,7 @@ mod tests {
         #[derive(Serialize)]
         struct NativeEnvelope<'a> {
             filter: Filter,
+            overall: &'a Overall,
             rules: Rules,
             sources: &'a BTreeMap<String, crate::board::rules::Source>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -572,6 +573,7 @@ mod tests {
                 let report = job.take_report().unwrap();
                 let native = NativeEnvelope {
                     filter: Filter::default(),
+                    overall: &report.overall,
                     rules: report.rules,
                     sources: &report.sources,
                     class_rules: report.class_rules.as_ref(),

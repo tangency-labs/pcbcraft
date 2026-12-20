@@ -334,9 +334,24 @@ impl Kind {
 
 pub const FINDING_KINDS: &[Kind] = &Kind::ALL;
 
-/// Optional exact alternatives within each dimension; both dimensions must match.
+/// Review severity does not change the board verdict: an incomplete check is not a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Kind {
+    pub fn severity(self) -> Severity {
+        if self.is_incomplete() { Severity::Warning } else { Severity::Error }
+    }
+}
+
+/// Exact alternatives within each dimension; all active dimensions must match.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Filter {
+    pub severities: BTreeSet<Severity>,
     pub kinds: BTreeSet<Kind>,
     pub nets: BTreeSet<String>,
 }
@@ -344,14 +359,30 @@ pub struct Filter {
 impl Filter {
     /// Empty lists leave that dimension unrestricted.
     pub fn active(&self) -> bool {
-        !self.kinds.is_empty() || !self.nets.is_empty()
+        !self.severities.is_empty() || !self.kinds.is_empty() || !self.nets.is_empty()
     }
 
     fn from_params(params: &Value) -> Result<Self, CommandError> {
         let kinds = params.get("kinds").map(parse_kinds).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
         let nets = params.get("nets").map(parse_nets).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
-        Ok(Self { kinds, nets })
+        let severities =
+            params.get("severities").map(parse_severities).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
+        Ok(Self { severities, kinds, nets })
     }
+}
+
+pub(crate) fn parse_severities(value: &Value) -> Result<BTreeSet<Severity>, &'static str> {
+    let error = "severities must be an array of error or warning";
+    value
+        .as_array()
+        .ok_or(error)?
+        .iter()
+        .map(|v| match v.as_str() {
+            Some("error") => Ok(Severity::Error),
+            Some("warning") => Ok(Severity::Warning),
+            _ => Err(error),
+        })
+        .collect()
 }
 
 pub(crate) fn parse_kinds(value: &Value) -> Result<BTreeSet<Kind>, &'static str> {
@@ -436,12 +467,23 @@ pub struct Violation {
     pub measure: Option<Measure>,
 }
 
+/// Whole-board outcome after waivers, before any review filters or paging.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Overall {
+    pub counts: BTreeMap<Kind, usize>,
+    pub total: usize,
+    pub errors: usize,
+    pub warnings: usize,
+    pub passed: bool,
+}
+
 /// The result of one check. `violations` lists one page of the canonical finding order;
-/// `counts` and `total` cover every finding.
+/// `counts` and `total` cover every matching finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     /// Criteria applied before counting, fingerprinting and paging.
     pub filter: Filter,
+    pub overall: Overall,
     pub rules: Rules,
     /// Drill-spacing minimums used by this check; omitted when neither is set.
     #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
@@ -460,7 +502,7 @@ pub struct Report {
     /// At most `limit` findings starting at canonical position `offset`.
     pub violations: Vec<Violation>,
     pub counts: BTreeMap<Kind, usize>,
-    /// Every finding, listed or not. Waived findings are not counted.
+    /// Every match, listed or not. Waived findings are not counted.
     pub total: usize,
     /// Findings the board's waivers cover, on every page.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -501,6 +543,7 @@ type Key = (Kind, i64, i64, Vec<String>, usize);
 /// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
 #[derive(Default)]
 struct Findings {
+    overall_counts: BTreeMap<Kind, usize>,
     filter: Filter,
     net_items: BTreeSet<String>,
     row: usize,
@@ -568,7 +611,7 @@ impl Findings {
     /// Retain bounded detail without losing totals; board-level outline findings are reported
     /// once. A finding at or before the page's cursor is counted but never retained.
     fn push(&mut self, violation: Violation) {
-        if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
+        if violation.kind == Kind::NoOutline && self.overall_counts.contains_key(&Kind::NoOutline) {
             return;
         }
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
@@ -582,6 +625,10 @@ impl Findings {
     /// the board's waivers cover is set aside here, so bridges are waived like other findings.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
         let Some(violation) = self.waivers.take(violation) else { return };
+        *self.overall_counts.entry(violation.kind).or_default() += 1;
+        if !self.filter.severities.is_empty() && !self.filter.severities.contains(&violation.kind.severity()) {
+            return;
+        }
         if !self.filter.kinds.is_empty() && !self.filter.kinds.contains(&violation.kind) {
             return;
         }
@@ -624,9 +671,11 @@ impl Findings {
         let next = listed.last().filter(|_| more).map(|(key, violation)| {
             if key.0 == Kind::SolderMaskBridge { Cursor((key.0, key.1, key.2, Cursor::bridge_tag(violation), key.4)) } else { Cursor(key.clone()) }
         });
-        let complete = !self.counts.keys().any(|kind| kind.is_incomplete());
-        let (waived, stale_waivers) = self.waivers.finish(view, complete);
+        let total: usize = self.overall_counts.values().sum();
+        let warnings: usize = self.overall_counts.iter().filter(|(kind, _)| kind.is_incomplete()).map(|(_, n)| n).sum();
+        let (waived, stale_waivers) = self.waivers.finish(view, warnings == 0);
         Report {
+            overall: Overall { counts: self.overall_counts, total, errors: total - warnings, warnings, passed: total == 0 },
             filter: self.filter,
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
@@ -2417,7 +2466,7 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "after", "limit", "fingerprint", "kinds", "nets"] {
+            for name in ["board", "offset", "after", "limit", "fingerprint", "kinds", "nets", "severities"] {
                 fields.remove(name);
             }
         }

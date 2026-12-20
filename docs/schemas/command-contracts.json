@@ -11807,6 +11807,8 @@
                 "mask_sliver_unavailable",
                 "parallel_run",
                 "parallel_run_unavailable",
+                "decoupling_distance",
+                "decoupling_unavailable",
                 "rule_area"
               ],
               "type": "string"
@@ -11868,6 +11870,16 @@
             "maximum": 9000,
             "minimum": 0,
             "type": "integer"
+          },
+          "severities": {
+            "items": {
+              "enum": [
+                "error",
+                "warning"
+              ],
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [],

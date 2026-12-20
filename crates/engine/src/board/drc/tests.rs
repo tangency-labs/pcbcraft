@@ -211,9 +211,17 @@ fn filtered_clearance_pages_match_across_reruns() {
         report
     };
     assert_eq!(run(json!({"kinds":["clearance"]}))["total"], 4);
-    let filter = json!({"kinds":["clearance"],"nets":["N1"]});
+    let filter = json!({"severities":["error"],"kinds":["clearance"],"nets":["N1"]});
     let all = run(filter.clone());
     assert_eq!(all["filter"], filter);
+    let whole = s.check_design(&json!({})).unwrap();
+    assert_eq!(all["overall"]["total"], whole["total"]);
+    assert_eq!(all["overall"]["counts"], whole["counts"]);
+    assert_eq!(all["overall"]["passed"], false);
+    let hidden = run(json!({"severities":["warning"],"kinds":["clearance"],"nets":["N1"]}));
+    assert_eq!(hidden["overall"], all["overall"]);
+    assert_eq!(hidden["total"], 0);
+    assert!(hidden["next"].is_null());
     assert_eq!(all["counts"], json!({"clearance":2}));
     assert_eq!(all["total"], 2);
     assert_eq!(all["violations"].as_array().unwrap().len(), 2);
@@ -225,6 +233,7 @@ fn filtered_clearance_pages_match_across_reruns() {
         params["fingerprint"] = first["fingerprint"].clone();
         params["after"] = first["next"].clone();
         let last = run(params.clone());
+        assert_eq!(last["overall"], whole["overall"]);
         assert_eq!(last["total"], 2);
         assert_eq!(last["stale"], false);
         assert_eq!(last["offset"], 1);

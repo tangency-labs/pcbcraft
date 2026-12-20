@@ -3538,12 +3538,15 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
         assert_eq!(h.state().message, None);
     }
     let revision = h.state().session.revision();
-    let expected = h.state().session.check_design(&json!({"kinds":["clearance"],"nets":["N1"]})).unwrap();
+    let expected = h.state().session.check_design(&json!({"severities":["error"],"kinds":["clearance"],"nets":["N1"]})).unwrap();
+    assert!(expected["overall"]["errors"].as_u64().unwrap() >= 2);
+    assert!(expected["overall"]["warnings"].as_u64().unwrap() > 0);
     assert_eq!(expected["total"], 2);
     h.run();
     click(&mut h, "Analyze");
     click(&mut h, "Run design rules check");
     finish_drc(&mut h);
+    click(&mut h, "Error");
     h.get_by_role_and_label(Role::ComboBox, "Kind").click();
     h.run();
     click(&mut h, "Clearance");
@@ -3564,6 +3567,13 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
         assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
         assert!(h.query_by_label_contains(&format!("{} of 2", index + 1)).is_some());
     }
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+    h.key_press(egui::Key::F3);
+    h.run();
+    assert!(h.query_by_label("2 of 2").is_some());
+    h.key_press(egui::Key::F8);
+    h.run();
+    assert!(h.query_by_label("1 of 2").is_some());
     click(&mut h, "Run again");
     finish_drc(&mut h);
     assert_eq!(report(&h), expected);
@@ -3578,7 +3588,12 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     finish_drc(&mut h);
     assert_eq!(report(&h)["total"], 0);
     assert_eq!(report(&h)["violations"], json!([]));
-    assert!(h.query_by_label("0 matching (filtered)").is_some());
+    assert_eq!(report(&h)["overall"], expected["overall"]);
+    assert!(h.query_by_label_contains("0 matching of").is_some());
+    assert!(h.query_by_label_contains("Not passed ·").is_some());
+    click(&mut h, "Clear filters");
+    finish_drc(&mut h);
+    assert_eq!(report(&h)["total"], expected["overall"]["total"]);
     assert_eq!(h.state().session.revision(), revision);
 }
 

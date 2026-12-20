@@ -85,6 +85,8 @@ pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
 pub const BOARD_REMOVE_POURS: &str = "board.remove_pours";
 pub const BOARD_FRONT_LAYER: &str = "board.front_layer";
 pub const BOARD_BACK_LAYER: &str = "board.back_layer";
+pub const BOARD_NEXT_FINDING: &str = "board.next_finding";
+pub const BOARD_PREVIOUS_FINDING: &str = "board.previous_finding";
 pub const BOARD_NEXT_LAYER: &str = "board.next_layer";
 pub const BOARD_PREV_LAYER: &str = "board.prev_layer";
 pub const BOARD_MOVE: &str = "board.move";
@@ -388,6 +390,9 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_REMOVE_POURS, "Board", "Remove pours", &["Ctrl+B"], Scope::Board),
     spec(BOARD_FRONT_LAYER, "Board", "Front copper layer", &["PageUp"], Scope::Board),
     spec(BOARD_BACK_LAYER, "Board", "Back copper layer", &["PageDown"], Scope::Board),
+    // Browsers reserve F3 for Find next.
+    spec(BOARD_NEXT_FINDING, "Board", "Next finding", if cfg!(target_arch = "wasm32") { &["F8"] } else { &["F3"] }, Scope::Board),
+    spec(BOARD_PREVIOUS_FINDING, "Board", "Previous finding", if cfg!(target_arch = "wasm32") { &["Shift+F8"] } else { &["Shift+F3"] }, Scope::Board),
     spec(BOARD_NEXT_LAYER, "Board", "Next layer", &["Plus"], Scope::Board),
     spec(BOARD_PREV_LAYER, "Board", "Previous layer", &["Minus"], Scope::Board),
     spec(BOARD_MOVE, "Board", "Move", &["M"], Scope::Board),

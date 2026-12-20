@@ -4129,12 +4129,21 @@ fn design_check_filters_are_available_through_mcp() {
     let mut server = server();
     let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
     let run = |server: &mut _, params| call(server, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":params,"inspect":false}));
-    let filter = json!({"kinds":["clearance"],"nets":["N1"]});
+    let filter = json!({"severities":["error"],"kinds":["clearance"],"nets":["N1"]});
     let response = body(&run(&mut server, filter.clone()));
     assert_eq!(response["revision"], created["revision"]);
     assert_eq!(response["design_check"]["filter"], filter);
     assert_eq!(response["design_check"]["total"], 0);
-    for params in [json!({"kinds":["unknown"]}), json!({"kinds":"short"}), json!({"nets":[" "]}), json!({"nets":[null]}), json!({"nets":["N\n1"]})] {
+    assert_eq!(response["design_check"]["overall"]["passed"], false);
+    for params in [
+        json!({"severities":["unknown"]}),
+        json!({"severities":"warning"}),
+        json!({"kinds":["unknown"]}),
+        json!({"kinds":"short"}),
+        json!({"nets":[" "]}),
+        json!({"nets":[null]}),
+        json!({"nets":["N\n1"]}),
+    ] {
         assert_eq!(run(&mut server, params)["isError"], true);
     }
 }
