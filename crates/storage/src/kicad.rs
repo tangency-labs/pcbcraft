@@ -242,7 +242,9 @@ fn read_board(board: &Path) -> Result<String, String> {
 /// a file that isn't a valid symbol file refuses only its own symbol. A packed library must be
 /// a regular file: a link, folder, pipe or device is refused before it is opened, so a read
 /// can't wait on it. Nothing is written or locked. Call from a worker.
-pub fn load_symbol_library(path: &Path) -> Result<(pcbcraft_engine::kicad_import::symbol_library::import::KicadSymbolLibrary, std::path::PathBuf), String> {
+pub fn load_symbol_library(
+    path: &Path,
+) -> Result<(pcbcraft_engine::kicad_import::symbol_library::import::KicadSymbolLibrary, std::path::PathBuf), String> {
     use pcbcraft_engine::{
         kicad_import::symbol_library::import::{KicadSymbolLibrary, MAX_BYTES},
         library::sources::MAX_FILES,

@@ -281,7 +281,15 @@ impl SymbolIndex {
                 Err(error) => {
                     let name = file.strip_suffix(".kicad_sym").unwrap_or(&file).to_owned();
                     let problem = Some(unreadable(&file, &error));
-                    index.symbols.push(IndexedSymbol { name, extends: None, description: None, keywords: None, footprint: None, problem, place: None });
+                    index.symbols.push(IndexedSymbol {
+                        name,
+                        extends: None,
+                        description: None,
+                        keywords: None,
+                        footprint: None,
+                        problem,
+                        place: None,
+                    });
                 }
             }
         }
