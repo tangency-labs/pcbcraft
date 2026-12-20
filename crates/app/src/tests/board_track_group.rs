@@ -5,7 +5,11 @@ use super::board_tracks::{at, tracks};
 use super::*;
 use crate::board_tracks::bundle::{BundleTool, Size};
 use pcbcraft_chrome::units::Unit;
-use pcbcraft_engine::{DELETE_TRACKS, ROUTE_BUNDLE, persistence::encode_documents, schematic::Point};
+use pcbcraft_engine::{
+    DELETE_TRACKS, ROUTE_BUNDLE,
+    persistence::{decode_packed, encode_documents, prepare_opened},
+    schematic::Point,
+};
 
 /// The tool's state in the active view.
 fn group<'h>(h: &'h Harness<'_, PcbApp>) -> &'h BundleTool {
@@ -683,7 +687,8 @@ fn a_pair_at_the_edge_meets_its_other_half_with_kept_spacing() {
     // Three rows 2 mm apart from x = 5 mm to x = 25 mm; the nets of the upper two are a pair.
     let bytes = include_bytes!("../../../../examples/track-group-spacing.pc");
     let mut h = pair_board(false);
-    h.state_mut().session.open_snapshot(pcbcraft_engine::persistence::decode(bytes).unwrap());
+    let board = decode_packed(bytes).and_then(|packed| prepare_opened(packed.project)).unwrap();
+    h.state_mut().session.open_snapshot(board);
     h.run();
     h.query_all_by_label("Fit board").next().unwrap().click();
     h.run();
