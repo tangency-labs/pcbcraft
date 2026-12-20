@@ -4863,7 +4863,6 @@ impl PcbApp {
         }
         let over_workspace_card = host.is_some_and(|host| host.workspace_cards.iter().any(|card| card.contains(pos)));
         let background_layer = ctx.layer_id_at(pos).is_none_or(|layer| layer.order == egui::Order::Background);
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(render) = &active.render {
             return render.mesh_ready_rect().is_some_and(|canvas| canvas.contains(pos))
                 && !render.cards.into_iter().flatten().any(|card| card.is_positive() && card.contains(pos))

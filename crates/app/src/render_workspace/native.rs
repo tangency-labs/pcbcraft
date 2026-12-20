@@ -2395,6 +2395,32 @@ mod tests {
         assert_eq!(state.camera, camera);
     }
 
+    #[test]
+    fn nav_mode_hit_testing_uses_the_new_render_pane_without_a_2d_canvas() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1800., 900.));
+        resistor_with_board_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        outline(&mut app.session, [[-7_000_000, -5_000_000], [7_000_000, -5_000_000], [7_000_000, 5_000_000], [-7_000_000, 5_000_000]]);
+        let pcb = app.views.active.id();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        wait_for_preview(&mut h);
+
+        let app = h.state();
+        assert_ne!(app.views.active.id(), pcb);
+        assert!(app.views.active.camera.painted_rect().is_none());
+        let render = app.views.active.render.as_ref().unwrap();
+        let canvas = render.mesh_ready_rect().unwrap();
+        let [_, _, _, compass] = render.cards.unwrap();
+        let host = &app.views.hosts[&app.views.host];
+        let bar = host.navigation_bars.iter().find(|bar| canvas.contains(bar.center())).unwrap();
+        assert!(app.pointer_can_start_nav_mode(&ctx, canvas.center()));
+        assert!(!app.pointer_can_start_nav_mode(&ctx, compass.center()));
+        assert!(app.pointer_can_start_nav_mode(&ctx, bar.center()));
+    }
+
     /// Named-view and fit keyboard shortcuts orient or fit only the focused 3D render pane
     /// matching `StandardView`, ignore modified chords, dialogs, text fields and unfocused panes,
     /// and never edit the project.
