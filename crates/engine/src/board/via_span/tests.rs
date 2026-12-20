@@ -90,3 +90,32 @@ fn a_via_connects_only_the_layers_it_reaches() {
         assert!(run(&mut s, SET_VIA_SPAN, json!({"vias": [id], "span": bad})).is_err());
     }
 }
+
+/// Operations that only know through vias stop and name the via, and a layer that a via starts or
+/// ends on cannot be removed. A layer between its ends can.
+#[test]
+fn unsupported_outputs_and_layer_removal_are_refused() {
+    let (mut s, stack) = four_layers();
+    run(&mut s, ADD_VIA, json!({"at": Point { x_nm: 0, y_nm: 0 }, "span": span(stack[0], stack[2])})).unwrap();
+    let id = vias(&s)[0].id;
+    let view = s.project().unwrap().boards().next().unwrap();
+    let error = view.specctra_dsn().map(|_| ()).unwrap_err();
+    assert!(error.contains("blind or buried") && error.contains(&id.to_string()), "{error}");
+
+    let without = |s: &Session, layer: Uuid| {
+        let mut setup = json!(s.project().unwrap().board_setup().unwrap());
+        let strata = setup["stackup"]["strata"].as_array_mut().unwrap();
+        let index = strata.iter().position(|stratum| stratum["layer"] == json!(layer)).unwrap();
+        // Copper and dielectric alternate, so the dielectric below the layer goes with it.
+        strata.drain(index..index + 2);
+        setup["layers"].as_array_mut().unwrap().retain(|entry| entry["id"] != json!(layer));
+        setup
+    };
+    let before = s.snapshot().unwrap();
+    let setup = without(&s, stack[0]);
+    assert!(run(&mut s, crate::SET_BOARD_SETUP, json!({"setup": setup})).is_err());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let setup = without(&s, stack[1]);
+    run(&mut s, crate::SET_BOARD_SETUP, json!({"setup": setup})).unwrap();
+    assert_eq!(vias(&s)[0].span_layers(), Some(vec![stack[0], stack[2]]));
+}
