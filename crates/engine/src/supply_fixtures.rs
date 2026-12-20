@@ -207,6 +207,8 @@ impl Session {
             }
         }
         self.supply_fixtures = fixtures.map(|map| map.into_iter().map(|(key, snapshot)| (key, Some(snapshot))).collect());
+        // Fixture changes affect inspection without advancing the authored revision.
+        self.inspection_summary_cache = std::sync::Mutex::new(None);
         Ok(())
     }
 
@@ -231,6 +233,7 @@ impl Session {
                 fixtures.insert(reference.clone(), None);
             }
         }
+        self.inspection_summary_cache = std::sync::Mutex::new(None);
         Ok(())
     }
 

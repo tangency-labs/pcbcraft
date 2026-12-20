@@ -2,6 +2,18 @@ use super::*;
 use crate::supply_fixtures::Snapshot;
 use std::collections::BTreeMap;
 
+/// Warm the summary cache on each read and check it against the uncached inspection.
+fn components(session: &Session) -> Json {
+    let page = session.inspect_page(&json!({"kind": "summary"})).unwrap();
+    assert!(page["next_cursor"].is_null());
+    let (pairs, remainder) = page["chunk_hex"].as_str().unwrap().as_bytes().as_chunks::<2>();
+    assert!(remainder.is_empty());
+    let bytes: Vec<_> = pairs.iter().map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect();
+    let inspection = session.inspect();
+    assert_eq!(serde_json::from_slice::<Json>(&bytes).unwrap(), inspection);
+    inspection["project"]["components"].clone()
+}
+
 /// Only the exact orderable revision gets an observation, separate from encoded bytes and history.
 #[test]
 fn fixture_observations_do_not_change_authored_bytes_or_history() {
@@ -15,7 +27,6 @@ fn fixture_observations_do_not_change_authored_bytes_or_history() {
     let initial = session.snapshot().unwrap();
     let docs = encode_documents(initial.clone()).unwrap();
     let rev = session.revision();
-    let components = |session: &Session| session.inspect()["project"]["components"].clone();
     assert!(components(&session)[0].get("supply_snapshot").is_none());
     let newer = Reference { revision: exact.revision + 1, ..exact.clone() };
     let partial = Snapshot::new("2026-11-12", "Test supplier", None, Some(0), None).unwrap();
@@ -98,7 +109,7 @@ fn independent_offers_refresh_and_expire_without_touching_history() {
         .set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), capture("10", None).unwrap()), (other.clone(), capture("11", None).unwrap())])))
         .unwrap();
     unchanged(&session);
-    let inspect = |s: &Session| s.inspect()["project"]["components"][0]["supply_snapshot"].clone();
+    let inspect = |s: &Session| components(s)[0]["supply_snapshot"].clone();
     let initial = inspect(&session);
     assert_eq!(initial["lifecycle"], "Discontinued");
     assert_eq!(initial["offers"][0]["stock"], 90);
