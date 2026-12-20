@@ -383,6 +383,8 @@ mod live {
         PinMapEdit,
         /// Model record metadata, as `library.prepare_model_import` takes it.
         ModelMetadata,
+        /// KiCad symbols chosen for import, each a name and an optional copy ID.
+        KicadSymbols,
         PlacementFilter,
         PartReference,
         PartReferenceField,
@@ -472,6 +474,7 @@ mod live {
                     json!({"type":"object","description":"A bounded native reusable or manufacturer part record; inspection returns the current draft."})
                 }
                 Self::ModelMetadata => pcbcraft_engine::library::model_import::metadata_schema(),
+                Self::KicadSymbols => pcbcraft_engine::kicad_import::symbol_library::import::publication::choices_schema(),
                 Self::LibraryAction => {
                     let pad_groups = json!({
                         "type": "array",
@@ -650,6 +653,9 @@ mod live {
             let fits = match self {
                 Self::PlacementFilter => return crate::placement_filters::filter_from_value(value).map(|_| ()),
                 Self::ModelMetadata => return pcbcraft_engine::library::model_import::Metadata::parse(value).map(|_| ()),
+                Self::KicadSymbols => {
+                    return pcbcraft_engine::kicad_import::symbol_library::import::publication::parse_choices(value).map(|_| ());
+                }
                 Self::PinMapEdit => {
                     return serde_json::from_value::<pcbcraft_engine::library::parts::PinMapEdit>(value.clone())
                         .map_err(|error| error.to_string())?
@@ -724,6 +730,7 @@ mod live {
                 Self::PartRecord => "must contain a bounded native part or manufacturer record".into(),
                 Self::PlacementFilter => "must contain valid bounded placement criteria".into(),
                 Self::ModelMetadata => "must contain valid model record metadata".into(),
+                Self::KicadSymbols => "must list 1 to 500 distinct KiCad symbol names, each with an optional copy_as ID".into(),
                 Self::LibraryAction => "must be a bounded native authoring Action".into(),
                 Self::LibraryDocument => "must be a library document ID from inspect_editor.library_editors".into(),
                 Self::LibraryRevision => "must be the library document revision from inspect_editor.library_editors".into(),
@@ -1274,6 +1281,27 @@ mod live {
             params: &[],
         },
         WindowCommand {
+            id: "app.library_import_kicad_symbols",
+            title: "Import KiCad Symbols",
+            summary: "Import chosen symbols of a KiCad symbol library from a local path into a registered writable native source, each as revision 1 of a new native symbol that records its KiCad file, name and content revision. A symbol the destination already holds is reported as available when its content is the same and skipped as different otherwise; copy_as imports it under a new ID instead. Existing symbols never get a new revision. The library is read off the editor loop; the summary arrives in library_editors.publication.kicad_import. While a symbol of an earlier import is unconfirmed, the call, dry run or not, only verifies it without writing: it is confirmed when its record holds the captured bytes and released otherwise.",
+            params: &[
+                Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
+                Param {
+                    name: "path",
+                    summary: "Absolute path of a .kicad_sym file or .kicad_symdir folder; a .kicad_sym file inside a .kicad_symdir folder selects the whole folder",
+                    required: true,
+                    kind: Kind::Path,
+                },
+                Param {
+                    name: "symbols",
+                    summary: "The symbols to import by KiCad name, each with an optional copy_as native ID",
+                    required: true,
+                    kind: Kind::KicadSymbols,
+                },
+                Param { name: "dry_run", summary: "Only report what the import would do; write nothing", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
             id: "app.library_copy",
             title: "Copy Library Draft",
             summary: "Create a derivative draft under a fresh item identity using the same editor Edit copy action.",
@@ -1521,6 +1549,27 @@ mod live {
                 VIEW,
                 Param { name: "card", summary: "Render pane card", required: true, kind: Kind::Choice(&["browser", "layers", "visibility_filters"]) },
                 Param { name: "collapsed", summary: "Whether the card is collapsed", required: true, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_render_opacity",
+            title: "Set 3D Render Opacity",
+            summary: "Set the opacity of one layer or geometry category in a 3D Render pane. Layer and category percentages multiply.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "filter",
+                    summary: "Geometry category instead of a layer",
+                    required: false,
+                    kind: Kind::Choice(&["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating", "components"]),
+                },
+                Param { name: "layer", summary: "Renderable layer UUID instead of a category", required: false, kind: Kind::Object },
+                Param {
+                    name: "percent",
+                    summary: "Opacity from transparent to opaque",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: 100, step: 1 },
+                },
             ],
         },
         WindowCommand {
@@ -1894,7 +1943,7 @@ mod live {
         WindowCommand {
             id: "view.highlight_net",
             title: "Highlight Net",
-            summary: "Highlight a net across schematic and PCB views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
+            summary: "Highlight a net across schematic, PCB and 3D views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
             params: &[
                 VIEW,
                 Param { name: "target", summary: "Wire, sheet net index, pad, routed copper, or clear", required: true, kind: Kind::NetHighlight },
@@ -2663,7 +2712,7 @@ mod live {
                         .and_then(|target| app.session.project()?.board_view(target))
                         .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
                 }
-                entry["highlighted_net"] = view.target().and_then(|target| {
+                entry["highlighted_net"] = crate::net_highlight::probe_target(view).and_then(|target| {
                     app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
                 }).unwrap_or(Value::Null);
                 Some(entry)
@@ -2901,6 +2950,8 @@ mod live {
                         "view.set_render_orientation"
                             | "view.set_render_card"
                             | "view.set_render_visibility"
+                            | "view.highlight_net"
+                            | "view.set_render_opacity"
                             | "view.set_layer"
                             | "view.zoom_to_selection"
                             | "view.select_footprints"
@@ -3005,7 +3056,11 @@ mod live {
                         self.fit_view(view);
                     }
                 }
-                ("view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility", Some((view, _)), _) => {
+                (
+                    "view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility" | "view.set_render_opacity",
+                    Some((view, _)),
+                    _,
+                ) => {
                     return self.set_render_presentation(ctx, view, id, params);
                 }
                 ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,

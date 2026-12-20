@@ -188,7 +188,7 @@ pub struct ClassPairContribution {
 
 /// Evaluate relationships only where authored operands exist, except supported geometry bounds.
 /// Missing preferences remain unspecified; this never inserts board/built-in policy into a class.
-pub(super) fn relationships(values: &Rules) -> Vec<(Vec<Property>, &'static str)> {
+pub(crate) fn relationships(values: &Rules) -> Vec<(Vec<Property>, &'static str)> {
     use Property::*;
     let mut result = Vec::new();
     for (min, max) in [

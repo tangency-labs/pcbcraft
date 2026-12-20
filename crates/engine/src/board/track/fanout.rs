@@ -671,6 +671,7 @@ fn through_via(at: Point, diameter_nm: i64, drill_nm: i64) -> Result<Via, Comman
         net_assignment: None,
         locked: false,
         protection: None,
+        span: None,
         at,
         diameter_nm,
         drill_nm,

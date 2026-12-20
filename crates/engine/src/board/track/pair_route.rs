@@ -1176,6 +1176,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
                 net_assignment: None,
                 locked: false,
                 protection: None,
+                span: None,
                 at: via.centers[index],
                 diameter_nm: via_diameter_nm,
                 drill_nm: via_drill_nm,

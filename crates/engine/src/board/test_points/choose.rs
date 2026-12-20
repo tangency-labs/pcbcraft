@@ -255,7 +255,10 @@ impl Survey {
             }
             // A via on copper that reaches no pad belongs to no net a fixture could test.
             let Some(net) = members.get(&via.id).and_then(|member| survey.nets.get_mut(member)) else { continue };
-            let open = |side: Side| view.via_protection(via).is_some_and(|protection| protection.opens_mask(side == Side::Back));
+            let open = |side: Side| {
+                view.via_on_face(via, side == Side::Back)
+                    && view.via_protection(via).is_some_and(|protection| protection.opens_mask(side == Side::Back))
+            };
             if mark.is_some_and(|sides| [Side::Front, Side::Back].into_iter().any(|side| covers(sides, side) && open(side))) {
                 net.kept += 1;
                 continue;
