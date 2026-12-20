@@ -1,6 +1,8 @@
-//! Opt-in CPU hooks for the `render3d` performance workload. Each hook runs the desktop 3D
+//! Opt-in desktop hooks for the `render3d` performance workload. Each hook runs the desktop 3D
 //! view's own substrate, scene, component, cache and ray-trace paths on an immutable project,
-//! without a window or GPU device. Callers own the timers; checks on the results stay outside.
+//! without a window. Only the explicit viewport probe requests a GPU device.
+
+mod viewport;
 
 use super::{Mesh, Request, SceneInput, build_progressive};
 use crate::{

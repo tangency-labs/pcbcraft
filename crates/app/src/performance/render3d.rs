@@ -1,8 +1,7 @@
 //! CPU service cost of the desktop 3D board view on a populated board: the display substrate,
 //! the first complete scene from cold and cached STEP tessellation, a warm rebuild, component
 //! reuse, the ray tracer's scene, a headless snapshot, drill measurement and a mid-plane
-//! section. GPU upload, presentation and orbit frame rate are outside these boundaries, and no
-//! timing threshold is asserted.
+//! section. A separate viewport probe measures upload, drawing and orbit offscreen.
 
 use super::*;
 use crate::{
@@ -199,6 +198,20 @@ fn install_library(session: &mut Session) -> Result<String> {
     session.install_library_source("native-parts", Arc::new(source)).map_err(|e| e.to_string())?;
     let reference = Reference { library: LIBRARY.into(), id: "resistor".into(), revision: 1 };
     Ok(sources::part_digest(session.libraries().resolve_part(&reference)?))
+}
+
+/// Generate the full board and measure the native viewport on the named machine.
+pub fn probe(machine: &str) -> Result<Value> {
+    if machine.trim().is_empty() {
+        return Err("name the reference machine".into());
+    }
+    let artifact = load_artifact(&super::generate(RECIPE, "render3d-probe")?)?;
+    let project = decode_packed(&artifact.project)?.project;
+    let mut report = Workload::new(project, artifact.board)?.viewport(MODELS.len())?;
+    report["machine"] = json!(machine);
+    report["debug_assertions"] = json!(cfg!(debug_assertions));
+    report["board"] = json!({"recipe": RECIPE, "parts": PARTS, "layers": COPPER_LAYERS, "size_nm": [WIDTH_NM, HEIGHT_NM]});
+    Ok(report)
 }
 
 /// Time the desktop 3D view's CPU work on a saved, populated board. Every iteration builds the
