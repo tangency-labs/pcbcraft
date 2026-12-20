@@ -506,7 +506,7 @@ MCP reads the same report. ERC checks no-connect markers and open endpoints,
 undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
 and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
 against the declared net voltages. Parts it cannot compare are listed as not checked.
-A finding can be [accepted with a reason](schematic/erc-waivers.md), which takes it out of the count.
+**Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
 or hierarchical label. For a component pin it also selects the symbol. The row summarizes

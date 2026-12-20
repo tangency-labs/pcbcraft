@@ -4,12 +4,24 @@ Accept one finding of the electrical rules check (ERC) with a reason, such as a 
 open on purpose. The finding leaves the counts and stays in the report with its reason, so a clean
 result means that nothing new was found.
 
+## Waive a finding
+
+1. Choose **Analyze → ERC**.
+2. Choose **Waive…** under the finding and enter the reason. The check runs again.
+
+If a save changes net names while the form is open, for example a label that uses
+`${PROJECTNAME}` after the project takes its file name, **Waive** asks you to run the check again
+instead of accepting the finding.
+
+Waived findings stay at the end of the list with their reasons. **Remove waiver** counts a finding
+again. Each is one Undo step.
+
 ## When a waiver stops applying
 
 A waiver accepts the finding together with what the table below lists for it. When any of that
-changes, the finding counts again and the waiver is listed as stale. Other changes keep the waiver:
-a part rewired to another net with the same declared voltage, for example, keeps its voltage rating
-waiver.
+changes, the finding counts again and the waiver is listed as stale. **Waive…** then offers the old
+reason. Other changes keep the waiver: a part rewired to another net with the same declared voltage,
+for example, keeps its voltage rating waiver.
 
 | Finding | What the waiver depends on |
 | --- | --- |
@@ -55,6 +67,10 @@ waived, and the part stays listed as not checked for the nets that could not.
 
 For a bus finding, add `sheet` with the sheet's UUID from the finding.
 
+The waiver records the circuit as it is when the command runs. A save can change net names that use
+project variables without a new revision, so run the check again after a save before waiving a
+finding listed earlier.
+
 `schematic.run_erc` leaves waived findings out of every rule's list and counts. It lists them in
 `waived`, each with its `id`, `reason` and the `finding`, and stale waivers in `stale_waivers`,
 each with its `status` and `waiver`. Both lists are omitted when empty. When a report is too
@@ -64,6 +80,15 @@ no-connect rule and ignores waivers, so it still reports a waived no-connect fin
 decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
 hierarchy, driver, pin conflict or voltage rating rules. For a count of every rule that ignores waivers, use
 `schematic.run_erc` and add the entries in `waived` to `total_findings`, unless `waived_truncated` is true.
+
+In the ERC dialog, live MCP clients can use these targets, where `KEY` is the finding's key. For a
+bus finding, `@` and the sheet's UUID follow the key.
+
+| Target | Control |
+| --- | --- |
+| `dialog:no_connect_check:waive:KEY` | **Waive…** |
+| `dialog:no_connect_check:remove_waiver:KEY` | **Remove waiver** |
+| `dialog:waive_erc_finding:reason`, `:waive`, `:cancel` | The fields and buttons of the Waive Finding form |
 
 A project holds up to 1000 waivers. They are
 [saved with the project](../formats/native-project-storage.md), one per line.
