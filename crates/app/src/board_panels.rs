@@ -129,7 +129,15 @@ impl PcbApp {
         let (mut show_all, mut isolate) = (false, false);
         let slot_panels = self.views.active.panels.clone();
         // Reserve space on the chosen edge before Layers or Properties can fill it.
-        let drc = if state.drc.open && state.drc.lower_strip(area).is_none() { (area.height() / 2.).min(380.) } else { 0. };
+        let drc = if state.drc.open && state.drc.lower_strip(area).is_none() {
+            // The leading Browser is measured before slot allocation. Split only the
+            // remaining column, otherwise Browser and DRC can squeeze Layers out.
+            let browser_on_edge = browser.is_positive() && slot_panels[crate::workspace_panels::BROWSER].position() == state.drc.panel.position();
+            let top = if browser_on_edge { browser.bottom() } else { area.top() };
+            ((area.bottom() - top).max(0.) / 2.).min(380.)
+        } else {
+            0.
+        };
         let (left, reserve) = match state.drc.panel.position() {
             workspace::panels::Position::Left => (drc, 0.),
             workspace::panels::Position::Right => (0., drc),
