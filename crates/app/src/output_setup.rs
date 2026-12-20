@@ -174,19 +174,19 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
     });
     ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
     let mut enabled = draft.content.panel.is_some();
-    if controls::named_checkbox(ui, &mut enabled, "Repeat board in a panel", format!("{scope}:panel")).changed() {
-        draft.content.panel = enabled.then(|| Panel { rows: 2, columns: 2, spacing_nm: 2_000_000, ..Default::default() });
-        changed = true;
-    }
+    ui.horizontal_wrapped(|ui| {
+        if controls::named_checkbox(ui, &mut enabled, "Repeat board in a panel", format!("{scope}:panel")).changed() {
+            draft.content.panel = enabled.then(|| Panel { rows: 2, columns: 2, spacing_nm: 2_000_000, ..Default::default() });
+            changed = true;
+        }
+        if !crate::IN_BROWSER {
+            controls::named_checkbox(ui, &mut draft.open_in_viewer, "Open in Manufacturing after an output run", format!("{scope}:open_in_viewer"));
+        }
+    });
     if let Some(panel) = &mut draft.content.panel {
         let before = panel.clone();
         panel_form(ui, panel, &scope);
         changed |= *panel != before;
-    }
-    if !crate::IN_BROWSER {
-        ui.horizontal_wrapped(|ui| {
-            controls::named_checkbox(ui, &mut draft.open_in_viewer, "Open in Manufacturing after an output run", format!("{scope}:open_in_viewer"));
-        });
     }
     if changed {
         draft.feedback = None;

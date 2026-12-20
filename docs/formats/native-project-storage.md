@@ -993,7 +993,7 @@ resolved snapshot; changes to those records do not invalidate a native save.
 Unknown members and null values inside the record are refused.
 
 An optional [bare-board `panel`](../manufacturing/fabrication-mcp.md) stores
-`rows`, `columns`, signed `spacing_nm`, row-major `rotations`, `rails_nm`
+`rows`, `columns`, signed `spacing_nm`, `min_gap_nm` (default zero), row-major `rotations`, `rails_nm`
 (top, right, bottom, left), and `fiducials` and `tooling_holes` as lists of
 `[x_nm, y_nm, diameter_nm]`. The last four fields default to no rotations,
 zero widths and empty lists. The recipe's `board` is the only source reference;

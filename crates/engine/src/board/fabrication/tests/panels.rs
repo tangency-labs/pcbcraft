@@ -67,6 +67,13 @@ fn repeated_recipe_rebuilds_profile_drills_and_copper_after_an_edit() {
 }
 
 #[test]
+fn shared_configuration_cannot_silently_export_single_board_placement_for_a_panel() {
+    let (mut s, config) = fixture();
+    let error = s.execute(crate::EXPORT_ASSEMBLY, &json!({"configuration":config})).unwrap_err();
+    assert!(error.to_string().contains("Clear the panel"), "{error}");
+}
+
+#[test]
 fn rotated_circular_profile_uses_arc_extrema_for_spacing_and_output() {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();

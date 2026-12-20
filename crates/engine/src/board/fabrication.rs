@@ -1168,6 +1168,9 @@ impl BoardView<'_> {
     /// Resolve the same frame for a separate placement file without generating the Gerbers.
     pub(super) fn assembly_origin(self, content: Option<&Content>) -> Result<Resolved, String> {
         let Some(content) = content else { return self.placement_origin() };
+        if content.panel.is_some() {
+            return Err("Assembly placement is for one board. Clear the panel before exporting assembly files.".into());
+        }
         let selection = Selection::output_setup(Some(content));
         let layers = self.layers();
         Self::validate_selection(selection, &layers)?;
