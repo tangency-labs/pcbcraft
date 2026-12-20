@@ -191,7 +191,8 @@ fn flash(center: [f64; 2], aperture: &Aperture) -> Artwork {
         },
         Aperture::Polygon { vertices, stroke_nm, .. } => {
             let points: Vec<_> = vertices.iter().map(|&point| offset(center, point)).collect();
-            Artwork::Grown(points, *stroke_nm)
+            // PDF line width zero paints a device hairline, not an absent stroke.
+            if *stroke_nm == 0 { Artwork::Area(vec![points]) } else { Artwork::Grown(points, *stroke_nm) }
         }
     }
 }

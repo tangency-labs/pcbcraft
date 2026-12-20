@@ -130,6 +130,37 @@ fn painted(objects: &[&str], page: usize) -> Vec<Painted> {
     out
 }
 
+#[test]
+fn selected_polygon_copper_only_strokes_positive_widths() {
+    use crate::board::definition::{POLYGON_PAD_FORMAT, PadShape};
+
+    let (mut s, layers) = fixture();
+    let mut snapshot = s.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    for definition in board.definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.format = POLYGON_PAD_FORMAT.into();
+        for (pad, stroke_nm) in definition.pads.iter_mut().zip([0, 100_000]) {
+            let points = [Point { x_nm: -150_000, y_nm: -150_000 }, Point { x_nm: 150_000, y_nm: -150_000 }, Point { x_nm: 0, y_nm: 150_000 }];
+            pad.shape = PadShape::Polygon { points: points.into(), stroke_nm };
+            pad.corner_radius_nm = 0;
+            pad.update_polygon_envelope();
+        }
+    }
+    s.open_snapshot(snapshot);
+    let content = two_pages(&s, &layers);
+    set(&mut s, ID, &content).unwrap();
+    let (_, bytes) = export(&mut s, ID).unwrap();
+    let parts = objects(&bytes);
+    let paths = painted(&parts, kids(&parts)[0]);
+    let red = ink([200, 30, 30]);
+    let pads: Vec<_> = paths.iter().filter(|path| path.ink == red).collect();
+    assert_eq!(pads.len(), 2);
+    assert!(pads.iter().any(|pad| pad.op == "f*"), "fill only: {pads:?}");
+    let stroked = pads.iter().find(|pad| pad.op == "B").unwrap();
+    close(stroked.width, 0.1 * POINTS_PER_MM, "polygon stroke at 1:1");
+}
+
 /// The width and height of the points' bounding box.
 fn extent(points: &[[f64; 2]]) -> [f64; 2] {
     let span = |axis: usize| {
