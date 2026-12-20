@@ -1,6 +1,6 @@
 //! Offscreen equivalent of the preview's prepare and paint callbacks. Wait for each
 //! submission so the reported rate cannot include frames still queued on the device.
-use super::{Tessellation, Workload};
+use super::{BodySummary, Tessellation, Workload};
 use crate::native_viewport;
 use eframe::wgpu;
 use serde_json::{Value, json};
@@ -84,6 +84,9 @@ impl Workload {
             draw(&camera)?;
         }
         let seconds = orbit.elapsed().as_secs_f64();
+        if frame.mesh.bodies.as_deref().map(BodySummary::of) != Some(bodies) {
+            return Err("cached viewport component counts differ from warm-up".into());
+        }
         Ok(json!({
             "adapter": info.name, "backend": format!("{:?}", info.backend), "device_type": format!("{:?}", info.device_type),
             "driver": info.driver, "driver_info": info.driver_info,

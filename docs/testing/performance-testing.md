@@ -930,9 +930,28 @@ of stored tessellations.
 Tessellated models go to a temporary directory, never the user's cache, but opening a
 preview cache still prunes the user's `step-meshes` directory as the desktop does.
 
-The report does not measure GPU upload, compositor presentation, orbit frame rate,
-intermediate progressive frames, ray-trace convergence or process memory. A
-first-frame or orbit target on a reference GPU therefore needs a separate rendered
-run; these CPU samples bound only the work before upload. No `render3d` samples are
-recorded here yet; record them from a release run with the environment metadata
-described in [Record native evidence](#record-native-evidence).
+The `render3d` report stops before GPU upload. It does not measure orbit frame rate,
+intermediate progressive frames, ray-trace convergence or process memory.
+
+### First rendered frame and camera orbit
+
+Run the release example on the machine you want to measure. Supply a machine
+label including the OS and CPU; the probe reads adapter and driver details from
+wgpu and writes a single JSON line to stdout.
+
+```sh
+target/release/examples/board_perf render3d_probe 'machine, OS, CPU'
+```
+
+The probe generates `populated-3d-v1`, warms both STEP tessellations and creates
+the device and a 1280 × 720 offscreen target before starting the clock. The first
+frame includes a new preview cache, the complete populated scene, viewport
+renderer creation, isometric camera fit, upload, drawing and compositing into
+that target. The timer stops when wgpu confirms the submission has completed.
+This measures opening a pane in a running editor, not application startup or
+presentation by the window system.
+
+The orbit reuses the uploaded scene, moving the camera eight horizontal drag
+units per frame. It waits for each submission and divides 60 completed frames
+by the elapsed seconds. This is serialized offscreen throughput without vsync,
+not the refresh rate of a display. Compare runs only on matching configurations.
