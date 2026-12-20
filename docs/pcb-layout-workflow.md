@@ -86,12 +86,17 @@ every segment's stroke without moving the board edge. A hairline has no
 physical stroke width. Use the button beside **Hairline** to apply the
 current width before editing it.
 
-Select a closed, straight-sided outline to see its overall width and height.
+Select a closed outline to see its overall width and height.
 Click an edge to show its length, or a corner to show X and Y. Click a value
 on the canvas and type a length or expression in the board's units. The preview
 shows what will move. Press **Enter** to apply it in one undo step or **Escape**
 to cancel. Double-click a corner to chamfer it. Width and height also remain
 available in **Properties**.
+
+Width and height also work for a board with rounded corners. The straight edges
+between the corners change length and every radius stays. Dragging an outer straight
+edge does the same and keeps the opposite side in place. A size the corners don't
+fit in is refused, with the smallest one that works.
 
 Drag a dimension line or its value to reposition it in the current view.
 The arrows flip when space gets tight. Click the rim of a circular cutout
