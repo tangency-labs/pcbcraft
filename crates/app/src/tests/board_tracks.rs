@@ -3797,11 +3797,31 @@ fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
 /// Keep a legal routed connection while accepting two independently named schematic nets.
 /// Every fixture edit uses the same engine commands as the app and MCP.
 fn shorted_routable<'a>() -> Harness<'a, PcbApp> {
+    shorted_with_branch(false)
+}
+
+fn shorted_with_branch<'a>(large: bool) -> Harness<'a, PcbApp> {
     let mut h = routable();
     let line = airwires(&h)[0].clone();
     let layer = layer_named(&h, "Top");
     let s = &mut h.state_mut().session;
     let board = line.from.terminal.board.board;
+    if large {
+        let start = line.from.position;
+        for chunk in 0..2 {
+            let points: Vec<_> = (0..=200)
+                .map(|i| {
+                    let step = chunk * 200 + i;
+                    Point { x_nm: start.x_nm + (step % 2) * 500_000, y_nm: start.y_nm + step * 500_000 }
+                })
+                .collect();
+            s.apply(engine::ADD_TRACKS, &json!({"board":board,"layer":layer,"width_nm":250_000,"points":points,"expected_revision":s.revision()}))
+                .unwrap();
+        }
+        let points = [30_000_000, 35_000_000].map(|x_nm| Point { x_nm, y_nm: 20_000_000 });
+        s.apply(engine::ADD_TRACKS, &json!({"board":board,"layer":layer,"width_nm":50_000,"points":points,"expected_revision":s.revision()}))
+            .unwrap();
+    }
     s.apply(
         pcbcraft_engine::ADD_TRACKS,
         &json!({"board":board,"layer":layer,"width_nm":250_000,
@@ -3825,6 +3845,36 @@ fn shorted_routable<'a>() -> Harness<'a, PcbApp> {
     s.apply(pcbcraft_engine::board::update::APPLY_UPDATE, &json!({"board":board,"plan_token":token,"expected_revision":s.revision()})).unwrap();
     h.run();
     h
+}
+
+/// A one-row page puts a large short directly on the card boundary without
+/// requiring a thousand islands. Forward crossing and reverse wrap use its cursor.
+#[test]
+fn drc_large_island_crossing_and_reverse_wrap() {
+    let mut h = shorted_with_branch(true);
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    click(&mut h, "Error");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    let first = h.state().views.active.board.drc.report().unwrap();
+    assert_eq!(first.total, 2);
+    assert!(first.violations[0].items.len() >= 400);
+    for (back, index) in [(false, 0), (false, 1), (false, 0), (true, 1)] {
+        h.key_press_modifiers(if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE }, egui::Key::F3);
+        h.run();
+        finish_drc(&mut h);
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.report().unwrap().offset, index);
+        assert_eq!(drc.focused(), Some(index));
+    }
+    h.state_mut().run_drc();
+    for _ in 0..2 {
+        finish_drc(&mut h);
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(1));
 }
 
 /// A short's pad addresses select their owning footprints for editing and reveal their

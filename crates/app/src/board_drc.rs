@@ -69,6 +69,8 @@ pub(super) struct Drc {
     bookmark: Option<Bookmark>,
     restoring: bool,
     opening: u64,
+    #[cfg(test)]
+    pub(super) page_limit: Option<usize>,
     result: Option<Ran>,
     focus: Option<usize>,
     draft: Filter,
@@ -102,6 +104,8 @@ impl Default for Drc {
             bookmark: None,
             restoring: false,
             opening: 0,
+            #[cfg(test)]
+            page_limit: None,
             result: None,
             focus: None,
             draft: Filter::default(),
@@ -363,6 +367,10 @@ impl Drc {
     /// completes.
     fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>, filter: Filter) -> Result<(), String> {
         let mut params = serde_json::json!({"board":target.board,"severities":filter.severities,"kinds":filter.kinds,"nets":filter.nets});
+        #[cfg(test)]
+        if let Some(limit) = self.page_limit {
+            params["limit"] = serde_json::json!(limit);
+        }
         if let Some(after) = trail.last() {
             params["after"] = serde_json::to_value(after).map_err(|e| e.to_string())?;
         }
