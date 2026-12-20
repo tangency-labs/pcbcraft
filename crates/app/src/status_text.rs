@@ -5,18 +5,56 @@
 use crate::units::{Unit, edit_label};
 
 /// `text` with every `150000 nm` and every position such as `near (19425000, 9187500)` in `unit`.
-/// Names that contain digits, parameter names such as `gap_nm` and positions that already name
-/// their unit stay as they are.
-pub(crate) fn in_units(text: &str, unit: Unit) -> String {
+/// Every whole-word occurrence of a name in `names`, such as a net named `CLK 100 nm`, is kept as
+/// written. Other names that contain digits, parameter names such as `gap_nm` and positions that
+/// already name their unit stay as they are too.
+pub(crate) fn in_units<S: AsRef<str>>(text: &str, unit: Unit, names: &[S]) -> String {
+    let kept = kept_spans(text, names);
     let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end) in kept.into_iter().chain([(text.len(), text.len())]) {
+        convert(&mut out, &text[at..start], unit);
+        out.push_str(&text[start..end]);
+        at = end;
+    }
+    out
+}
+
+/// The byte ranges of `text` that hold a whole-word name from `names`, in order and not
+/// overlapping. A longer name wins where two start at the same place. Names that would not be
+/// changed anyway, those without a digit or an opening parenthesis, are left out.
+fn kept_spans<S: AsRef<str>>(text: &str, names: &[S]) -> Vec<(usize, usize)> {
+    let boundary = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for name in names.iter().map(AsRef::as_ref).filter(|name| name.contains(|c: char| c.is_ascii_digit() || c == '(')) {
+        for (start, _) in text.match_indices(name) {
+            let end = start + name.len();
+            if boundary(text[..start].chars().next_back()) && boundary(text[end..].chars().next()) {
+                spans.push((start, end));
+            }
+        }
+    }
+    spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    for span in spans {
+        if kept.last().is_none_or(|last| span.0 >= last.1) {
+            kept.push(span);
+        }
+    }
+    kept
+}
+
+/// Appends `text` to `out` with its lengths and positions in `unit`. `out` holds what precedes
+/// `text`, so that a number right after a name is not read as a length.
+fn convert(out: &mut String, text: &str, unit: Unit) {
     let mut rest = text;
     while let Some(start) = rest.find(|c: char| c.is_ascii_digit() || c == '(') {
         let (before, tail) = rest.split_at(start);
         out.push_str(before);
         let (shown, used) = if tail.starts_with('(') {
-            position(&out, tail, unit).unwrap_or_else(|| ("(".into(), 1))
+            position(out, tail, unit).unwrap_or_else(|| ("(".into(), 1))
         } else {
-            length(&out, tail, unit).unwrap_or_else(|| {
+            length(out, tail, unit).unwrap_or_else(|| {
                 // Skip the whole number, so that its last digits are not read as one.
                 let end = tail.find(|c: char| !c.is_ascii_digit()).unwrap_or(tail.len());
                 (tail[..end].to_owned(), end)
@@ -26,7 +64,27 @@ pub(crate) fn in_units(text: &str, unit: Unit) -> String {
         rest = &tail[used..];
     }
     out.push_str(rest);
-    out
+}
+
+/// A refusal converted for the status bar, kept while the message, unit and project revision stay
+/// the same, so that the project's names are not read again on every frame.
+#[derive(Debug, Default)]
+pub(crate) struct Cache {
+    key: Option<(String, Unit, u64)>,
+    shown: String,
+}
+
+impl Cache {
+    /// `message` in `unit`, keeping the names that `names` lists. `names` runs only when the
+    /// message, unit or revision changed since the last call.
+    pub(crate) fn get(&mut self, message: &str, unit: Unit, revision: u64, names: impl FnOnce() -> Vec<String>) -> &str {
+        let current = self.key.as_ref().is_some_and(|(text, shown_unit, at)| text == message && *shown_unit == unit && *at == revision);
+        if !current {
+            self.shown = in_units(message, unit, &names());
+            self.key = Some((message.to_owned(), unit, revision));
+        }
+        &self.shown
+    }
 }
 
 /// A whole number of nanometres at the start of `tail`, and the bytes it takes. `None` inside a
@@ -62,19 +120,24 @@ fn position(before: &str, tail: &str, unit: Unit) -> Option<(String, usize)> {
 mod tests {
     use super::*;
 
+    const NONE: &[&str] = &[];
+
     /// A track group's refusal reads in the display units, and the nets and pads keep their names.
     #[test]
     fn refusals_show_lengths_and_positions_in_the_display_units() {
         let text = "the tracks of A1 and 5V would touch near (2540000, -1270000), inside the 150000 nm clearance between them";
         assert_eq!(
-            in_units(text, Unit::Mm),
+            in_units(text, Unit::Mm, NONE),
             "the tracks of A1 and 5V would touch near (2.540, -1.270) mm, inside the 0.15 mm clearance between them"
         );
         assert_eq!(
-            in_units(text, Unit::Mil),
+            in_units(text, Unit::Mil, NONE),
             "the tracks of A1 and 5V would touch near (100.00, -50.00) mil, inside the 5.90551 mil clearance between them"
         );
-        assert_eq!(in_units("would come 99999 nm from pad 12 of U1 (net RX, µ)", Unit::Mm), "would come 0.099999 mm from pad 12 of U1 (net RX, µ)");
+        assert_eq!(
+            in_units("would come 99999 nm from pad 12 of U1 (net RX, µ)", Unit::Mm, NONE),
+            "would come 0.099999 mm from pad 12 of U1 (net RX, µ)"
+        );
     }
 
     /// Numbers that are not lengths, parameter names, and text that already has a unit don't change.
@@ -90,7 +153,29 @@ mod tests {
             "",
             "258",
         ] {
-            assert_eq!(in_units(text, Unit::Mil), text);
+            assert_eq!(in_units(text, Unit::Mil, NONE), text);
         }
+    }
+
+    /// A net whose name reads like a length keeps it, while the clearance beside it is converted.
+    #[test]
+    fn names_that_read_like_lengths_stay() {
+        let text = "the track of CLK 100 nm would come 99999 nm from pad 1 of R5 (net A (12, 3)), inside the 150000 nm clearance";
+        assert_eq!(
+            in_units(text, Unit::Mm, &["CLK 100 nm", "A (12, 3)", "CLK"]),
+            "the track of CLK 100 nm would come 0.099999 mm from pad 1 of R5 (net A (12, 3)), inside the 0.15 mm clearance"
+        );
+        assert_eq!(in_units("XCLK 100 nm", Unit::Mm, &["CLK 100 nm"]), "XCLK 100 nm", "a name inside a longer word is no name");
+        assert_eq!(in_units("of 100 nm", Unit::Mm, &["100 nm"]), "of 100 nm");
+        let mut cache = Cache::default();
+        let mut reads = 0;
+        for revision in [1, 1, 2] {
+            let shown = cache.get(text, Unit::Mm, revision, || {
+                reads += 1;
+                vec!["CLK 100 nm".to_owned()]
+            });
+            assert!(shown.starts_with("the track of CLK 100 nm would come 0.099999 mm"));
+        }
+        assert_eq!(reads, 2, "the names are read again only after an edit");
     }
 }
