@@ -94,6 +94,9 @@
 - V places a through via with an explicit diameter and drill and switches the routing layer.
   Place › Via (Ctrl+Shift+X, or Command+Shift+X on macOS) places a standalone via, with a native
   physical-X fallback for non-Latin keyboards.
+- MCP can place [blind and buried vias](../automation/headless-mcp.md#blind-and-buried-vias) and
+  change which layers a via runs between. The editor has no control for it yet, and fabrication
+  output refuses a board with such a via.
 - MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
   in one edit. Footprint arrays are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
