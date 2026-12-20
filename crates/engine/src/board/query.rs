@@ -133,9 +133,10 @@ impl Session {
             layers: std::slice::from_ref(&arc.layer),
             net: membership.get(&arc.id).copied(),
         });
-        let vias = board.vias().iter().map(|via| Row {
+        let spans: Vec<_> = board.vias().iter().map(super::track::Via::span_layers).collect();
+        let vias = board.vias().iter().zip(&spans).map(|(via, span)| Row {
             object: ObjectMatch { kind: ObjectKind::Via, id: via.id },
-            layers: &copper,
+            layers: span.as_deref().unwrap_or(&copper),
             net: membership.get(&via.id).copied(),
         });
         Ok(Matches {

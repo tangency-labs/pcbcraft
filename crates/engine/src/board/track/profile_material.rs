@@ -59,6 +59,7 @@ pub(super) struct Material {
 pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl FnMut() -> Result<(), String>) -> Result<Material, String> {
     check()?;
     view.require_no_teardrops()?;
+    view.require_through_vias("The board cross-section")?;
     let layers: Vec<_> = view
         .setup()
         .ok_or("Board profile copper requires a configured physical stackup.")?

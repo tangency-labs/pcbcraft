@@ -40,7 +40,8 @@ pub struct KindCounts {
     pub zones: usize,
 }
 
-/// Counts of board objects present on one layer UUID. Through vias span every copper layer.
+/// Counts of board objects present on one layer UUID. A through via counts on every copper layer, a blind
+/// or buried one on those it reaches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct LayerCounts {
     pub pads: usize,
@@ -253,7 +254,7 @@ impl BoardCensusCapture {
         }
         if !proposed_vias.is_empty() {
             for layer in &self.copper_layers {
-                expected_by_layer.entry(layer.to_string()).or_default().vias += proposed_vias.len();
+                expected_by_layer.entry(layer.to_string()).or_default().vias += proposed_vias.iter().filter(|via| via.reaches(*layer)).count();
             }
         }
         if after.census.by_layer != expected_by_layer {
@@ -418,7 +419,7 @@ impl BoardView<'_> {
             if via.locked {
                 locked.vias += 1;
             }
-            for layer in &copper_layers {
+            for layer in copper_layers.iter().filter(|layer| via.reaches(**layer)) {
                 by_layer.entry(layer.to_string()).or_default().vias += 1;
             }
             net_counts(&mut by_net, &mut unresolved, copper.get(&via.id).and_then(|member| names.get(member))).vias += 1;
@@ -643,6 +644,12 @@ fn digest_via_refs(mut sorted: Vec<&Via>) -> Result<String, CommandError> {
         hash_i64(&mut hasher, via.drill_nm);
         hash_json(&mut hasher, &via.net_assignment)?;
         hash_json(&mut hasher, &via.test_points)?;
+        // Boards with through vias only keep their digest.
+        if let Some(span) = &via.span {
+            hasher.update(b"span");
+            hasher.update(span.start().as_bytes());
+            hasher.update(span.end().as_bytes());
+        }
     }
     Ok(finalize_hex(hasher))
 }
