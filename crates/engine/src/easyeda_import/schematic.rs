@@ -2076,7 +2076,7 @@ mod tests {
             "\n",
         ));
         let report = outcome(import_standalone("Demo", &text));
-        assert!(report.contains("middle of a wire") && !report.contains("local net labels (1x)"), "{report}");
+        assert!(report.contains("middle of a wire") && !report.contains("local net labels (1x)") && report.contains("SIG"), "{report}");
     }
 
     #[test]
