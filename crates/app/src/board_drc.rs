@@ -200,6 +200,18 @@ impl Drc {
         filter
     }
 
+    fn filter_section(&mut self, ui: &mut Ui, header: &str, view: crate::ViewId) -> bool {
+        pcbcraft_chrome::controls::named_collapsing_unindented(
+            ui,
+            "finding_filters",
+            header,
+            false,
+            None,
+            format!("board_drc:{}:filters", view.0),
+            |ui| self.filters(ui),
+        ) == Some(true)
+    }
+
     fn filters(&mut self, ui: &mut Ui) -> bool {
         let severities = &mut self.draft.severities;
         ui.horizontal_wrapped(|ui| {
@@ -618,15 +630,19 @@ impl Drc {
             let report = &ran.report;
             let overall = &report.overall;
             let status = if overall.passed { "Clean" } else { "Not passed" };
-            ui.label(format!("{status} · {} errors · {} warnings", overall.errors, overall.warnings));
-            ui.label(format!("{} matching of {} overall", report.total, overall.total));
             let short = area.height() < 360.;
-            let header = if report.filter.active() { "Filters (active)" } else { "Filters" };
-            egui::CollapsingHeader::new(header).id_salt("finding_filters").default_open(!short && area.width() >= 300.).show(ui, |ui| {
-                if self.filters(ui) {
-                    action = Action::Rerun;
-                }
-            });
+            if short {
+                ui.label(format!("{status} · {} matching of {} overall", report.total, overall.total));
+            } else {
+                ui.label(format!("{status} · {} errors · {} warnings", overall.errors, overall.warnings));
+                ui.label(format!("{} matching of {} overall", report.total, overall.total));
+            }
+            let header = if report.filter.active() { "Finding filters (active)" } else { "Finding filters" };
+            // Keep the first row reachable even when a split pane only has room for
+            // the summary and navigation. The card itself scrolls to the controls.
+            if !short && self.filter_section(ui, header, view) {
+                action = Action::Rerun;
+            }
             let Some(ran) = &self.result else { return };
             let report = &ran.report;
             let mut rules = format!(
@@ -759,7 +775,15 @@ impl Drc {
                     action = picked;
                 }
             });
-            ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
+            let revision = ran.source.revision();
+            let summary: Vec<_> = report.overall.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
+            if short && self.filter_section(ui, header, view) {
+                action = Action::Rerun;
+            }
+            if !summary.is_empty() {
+                ui.label(format!("Overall: {}", summary.join(", ")));
+            }
+            ui.label(shell::dim(format!("Revision {revision}")));
             ui.label(shell::dim(rules));
         });
         self.rect = rect;

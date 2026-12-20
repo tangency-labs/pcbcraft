@@ -1566,6 +1566,8 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
 
     // Exclude the missing-outline warning. Start over at the first match, then wrap
     // backwards and forwards across the filtered pages without using a page button.
+    h.get_by_label("Finding filters").click();
+    h.run();
     h.get_by_label("Error").click();
     h.run();
     h.get_by_label("Apply filters").click();

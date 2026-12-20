@@ -3546,6 +3546,7 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     click(&mut h, "Analyze");
     click(&mut h, "Run design rules check");
     finish_drc(&mut h);
+    click(&mut h, "Finding filters");
     click(&mut h, "Error");
     h.get_by_role_and_label(Role::ComboBox, "Kind").click();
     h.run();
