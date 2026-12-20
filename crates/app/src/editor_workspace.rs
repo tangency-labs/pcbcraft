@@ -2327,11 +2327,14 @@ impl PcbApp {
                         view.camera.frame_bounds(bounds);
                     }
                     #[cfg(not(target_arch = "wasm32"))]
+                    // Selecting a change expands its details on the next frame. Keep the
+                    // object centered as the card and uncovered canvas settle.
                     if let Some((owner, bounds)) = compare_focus
                         && owner == id
                         && let Some(view) = self.views.view_mut(id)
+                        && view.camera.request_frame(bounds)
                     {
-                        view.camera.frame_bounds(bounds);
+                        ui.ctx().request_repaint();
                     }
                     self.board_pane(ui, id);
                 } else if self.views.active.id() == id {
