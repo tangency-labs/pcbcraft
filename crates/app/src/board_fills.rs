@@ -318,7 +318,9 @@ pub(super) fn paint(
             (Some(_), _) if is_highlighted => pcbcraft_chrome::board::copper_emphasis(base, Some(true)).gamma_multiply(0.58),
             (Some(_), _) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), Some(false)),
             (None, Some(focus)) => pcbcraft_chrome::board::copper_emphasis(base, Some(focus.contains_zone(zone.net))).gamma_multiply(0.32),
-            (None, None) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), (dim_inactive && !on && active.is_some()).then_some(false)),
+            (None, None) => {
+                pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), (dim_inactive && !on && active.is_some()).then_some(false))
+            }
         };
         for island in &zone.islands {
             let mut mesh = egui::Mesh::default();
