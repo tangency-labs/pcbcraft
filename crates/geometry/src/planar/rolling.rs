@@ -194,11 +194,11 @@ mod tests {
     /// between neighbouring holes go, wider copper stays.
     #[test]
     fn a_plane_with_thousands_of_edges_opens_directly() {
-        let plane = Regions::polygon(&[[0, 0], [62_000_000, 0], [62_000_000, 62_000_000], [0, 62_000_000]]).unwrap();
+        let plane = Regions::polygon(&[[0, 0], [82_000_000, 0], [82_000_000, 62_000_000], [0, 62_000_000]]).unwrap();
         // Pairs of holes 0.1 mm apart, with wide copper around each pair.
-        let holes: Vec<_> = (0..1_800)
+        let holes: Vec<_> = (0..2_400)
             .map(|i| {
-                let (column, row) = (i % 60, i / 60);
+                let (column, row) = (i % 80, i / 80);
                 let x = 1_500_000 + (column / 2) * 2_000_000 + (column % 2) * 900_000;
                 Regions::circle([x, 1_500_000 + row * 2_000_000], 800_000).unwrap()
             })
@@ -207,7 +207,7 @@ mod tests {
         assert!(stock.regions[0].loops().map(|l| l.segs.len()).sum::<usize>() > 4_096);
         let opened = stock.try_open_island(74_999, || false).expect("a large plane uses the direct opening");
         assert_eq!(opened.region_count(), 1);
-        assert_eq!(opened.regions[0].holes.len(), 900, "each pair of holes is joined");
+        assert_eq!(opened.regions[0].holes.len(), 1_200, "each pair of holes is joined");
         assert_eq!(stock.contains([1_950_000, 1_500_000]).unwrap(), Some(true));
         assert_eq!(opened.contains([1_950_000, 1_500_000]).unwrap(), Some(false));
         assert_eq!(opened.contains([2_950_000, 2_500_000]).unwrap(), Some(true));
