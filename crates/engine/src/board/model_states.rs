@@ -289,7 +289,7 @@ impl Project {
     /// and unavailable embedded assets have no geometry to draw. Assigned models come before
     /// footprint defaults, and a record used both ways comes twice with the same group key.
     pub fn placed_models(&self) -> Vec<PlacedModel> {
-        self.model_rows(None, true).1
+        self.model_rows(None, true).1.into_values().collect()
     }
 
     /// Include linked footprint defaults when a library catalog is available.
