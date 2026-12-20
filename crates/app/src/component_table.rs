@@ -218,6 +218,11 @@ fn change_field(change: &Value) -> String {
 }
 
 impl Table {
+    #[cfg(test)]
+    pub(super) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
     fn replacement_toolbar(&mut self, ui: &mut egui::Ui, shown: usize) -> bool {
         let mut preview = false;
         controls::named_collapsing_unindented(

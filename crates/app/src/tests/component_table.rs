@@ -211,12 +211,18 @@ fn inline_double_click_cancels_on_escape_and_refuses_a_stale_draft() {
     h.run();
     h.get_by_label_contains("project changed");
     assert_eq!(bytes(&h), renamed);
-    // A retry must not silently adopt the revision that rejected the first attempt.
+
+    // Remove the first refusal without changing the revision or reopening the editor.
+    let Dialog::ComponentTable(table) = &mut h.state_mut().dialog else { panic!("component table closed") };
+    table.clear_error();
     h.event(egui::Event::Text("R89".into()));
     h.run();
+    assert!(h.query_by_label_contains("project changed").is_none());
     h.key_press(Key::Enter);
     h.run();
     h.get_by_label_contains("project changed");
+    let editor = h.query_all_by_role(egui::accesskit::Role::TextInput).find(|node| node.is_focused()).expect("retry keeps the cell focused");
+    assert_eq!(editor.value().as_deref(), Some("R89"));
     assert_eq!(bytes(&h), renamed);
 }
 
