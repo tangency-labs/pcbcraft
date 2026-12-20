@@ -74,7 +74,7 @@ fn cancellation_reaches_in_flight_mcp_request_by_id() {
             "batch test".into()
         }
         fn call(&mut self, _: &str, _: Value) -> Result<Value, Failure> {
-            unreachable!()
+            Err(Failure::new(ErrorCode::Unavailable, "only batch requests are supported"))
         }
         fn supports_execute_batch(&self) -> bool {
             true
