@@ -1026,7 +1026,7 @@ fields (`reference`, `value`, `footprint`, `x_mm`, `y_mm`, `rotation_deg`,
 `side`, `component_id`) in authored order, each with an optional trimmed
 non-control `title` of 1–64 characters and distinct written CSV headers; omitted
 for the standard order and headers. `pcbcraft-project/83` requires at least one recipe with a custom layout.
-`pcbcraft-project/84` and `/85` accept custom layouts alongside their own records. Setting the standard layout
+`pcbcraft-project/84` accepts custom layouts alongside class drill or slot limits. Setting the standard layout
 explicitly clears the field, just like omitting it from the recipe command. Resetting
 or removing the last custom layout restores the format required by the remaining data.
 A one-off export override never changes the project format.
