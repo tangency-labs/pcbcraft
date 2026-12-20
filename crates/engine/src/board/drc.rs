@@ -127,7 +127,9 @@ impl Fingerprint {
     fn add(&mut self, violation: &Violation) {
         use sha2::{Digest, Sha256};
         let mut bytes = Vec::new();
-        violation.serialize_fields(&mut serde_json::Serializer::new(&mut bytes), false).expect("finding serializes to JSON");
+        if violation.serialize_fields(&mut serde_json::Serializer::new(&mut bytes), false).is_err() {
+            bytes.clear();
+        }
         let digest = Sha256::digest(bytes);
         for (lane, chunk) in self.0.iter_mut().zip(digest.as_chunks::<8>().0) {
             *lane = lane.wrapping_add(u64::from_be_bytes(*chunk));

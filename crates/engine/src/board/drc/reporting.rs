@@ -57,10 +57,10 @@ impl Violation {
         }
     }
 
-    fn rule(&self) -> (&'static str, &'static str) {
+    fn rule(&self) -> Option<(&'static str, &'static str)> {
         use Kind::*;
         let implicit = |id| (id, "implicit");
-        match self.kind {
+        Some(match self.kind {
             Clearance | EdgeClearance | TrackWidth | AnnularRing | ViaDiameter | ViaDrill => {
                 let source = match self.origin {
                     Origin::Pad => "pad",
@@ -68,7 +68,7 @@ impl Violation {
                     _ if self.measure.is_none() => "zone_region",
                     _ => "sources",
                 };
-                (self.property().expect("dimensional rule").as_str(), source)
+                (self.property()?.as_str(), source)
             }
             HoleToHole => ("hole_to_hole_nm", "sources"),
             HoleToCopper => ("hole_to_copper_nm", "sources"),
@@ -98,7 +98,7 @@ impl Violation {
             MaskSliverUnavailable => implicit("sliver_availability"),
             DecouplingUnavailable => implicit("decoupling_availability"),
             RuleArea => implicit("rule_area_restriction"),
-        }
+        })
     }
 
     /// Preserve the pre-metadata fingerprint input byte for byte. No rule lookup,
@@ -118,7 +118,7 @@ impl Violation {
             row.serialize_field("measure", &measure)?;
         }
         if reporting {
-            let (id, source) = self.rule();
+            let (id, source) = self.rule().ok_or_else(|| <S::Error as serde::ser::Error>::custom("missing DRC rule property"))?;
             row.serialize_field("rule_id", id)?;
             row.serialize_field("rule_source", source)?;
             if let Origin::Parallel(index) = self.origin {
