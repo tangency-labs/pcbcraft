@@ -18,6 +18,7 @@ Open **Output Setup** from PCB Layout's **Manufacture → Fabrication** group or
 The editor draws the same PDF as `pcb.export_assembly_drawing` (from the board's
 placement origin) and saves it where the
 fabrication ZIP goes, starting in the project folder; the browser build downloads it.
+In a project with assembly variants, **Build** chooses which one to draw.
 The notes choice is not saved in the output recipe. A refusal keeps Output Setup open
 and shows the reason in the status bar.
 
@@ -39,6 +40,9 @@ without parts has no page. Each page has a bookmark and carries:
   `Origin: placement_origin (-5.000000 mm, 35.000000 mm)`. Drawings made from
   different origins therefore differ, and the origin `pcb.check_output_origins`
   compares is the one printed.
+- a cross over each part that is not fitted, with a line under the title that says so. With
+  `variant`, an assembly variant's UUID, that build decides which parts are fitted and its name is
+  printed on every page and in the file name. Without it, Base and its **Do not populate** parts do.
 
 The bottom page is the view from below: it is mirrored left to right, and its title
 says **Bottom side, viewed from below (mirrored)**. Reference designators on it still
@@ -52,14 +56,16 @@ selection and view do not change the document, and the same board gives the same
 ## Refusals
 
 The command is refused, and returns no file, when the board has no closed Board
-Outline, when no part is placed, when a schematic label is ambiguous, or when
-`notes_layer` is not a User layer of the board. If a placed part shares its
-reference with another live part (even an unplaced one), repair the duplicate
-in **Annotate**. Deleting a symbol can leave its footprint and label on the
-board. If that label repeats another schematic footprint's label, apply
-**Update PCB** to remove the pending footprint before exporting.
+Outline, when no part is placed, when a schematic label is ambiguous, when
+`notes_layer` is not a User layer of the board, when the variant has entries that
+no longer fit the project, or when a placed part was removed from the schematic or
+kept off the board and Update PCB has not removed it yet. Until then the drawing
+could show that part neither as fitted nor as left out. If a placed part shares its
+reference with another live part (even an unplaced one), repair the duplicate in
+**Annotate**. Deleting a symbol can leave its footprint and label on the board; if
+that label repeats another schematic footprint's label, the refusal names the
+duplicate and asks for **Update PCB**.
 
 ## Not yet available
 
 Board text cannot be placed on User layers, so notes print as drawn paths, not searchable text.
-Do-not-populate parts and assembly variants are not marked on the drawing.

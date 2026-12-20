@@ -116,6 +116,18 @@ do not yet provide comparison or connections.
 Desktop New library, New symbol/footprint, Edit and Edit copy use the existing
 authoring workspaces; Publish writes immutable native revisions into writable
 registered folders. Browser publishing remains unavailable.
+
+For a placed footprint linked to a part instance, Layout **Edit copy** remembers
+that instance. Board-only footprints open as copies without an Apply target.
+Footprint Editor **Apply to part instance** and live `app.library_apply_local_footprint`
+apply the variant and return to the layout. The engine commands
+`library.preview_local_footprint` and `library.apply_local_footprint` preview and
+apply respectively. Apply pins a Project-only footprint (and a derived generic
+part for native parts after clearing any MPN selection) in one undoable edit
+without changing external libraries or sibling instances. See
+[Project-only footprint variants](../libraries/native-library-sources.md#project-only-footprint-variants)
+for restrictions and how to return to Layout.
+
 The symbol editor can declare [alternate pin functions](../libraries/symbol-schema.md#alternate-pin-functions)
 with an electrical type. A placed part's **Pin functions** tab and
 `part_instances.set_pin_function` select one per terminal. Inspection, drawn names,
@@ -137,10 +149,28 @@ header maps by a value heuristic: a `Bank` column maps only when its values look
 names (a numeric `Bank` column never maps), and a `Part`, `Section` or `Group` column maps when
 its values look like unit names or small 1-based contiguous counts such as `1,2`, even when
 they are really I/O banks. The reply includes `guessed_columns` (each auto-detected field mapped
-to its column index and header) so clients can override guesses. Staging keeps the validated plan in memory with the
-open symbol, without creating pins, altering symbol history or writing to disk; it is
-the input for multi-unit symbol generation, which with re-import diffing remains a
-subsequent step.
+to its column index and header) so clients can override guesses. Staging keeps the validated plan
+in memory with the open symbol, without creating pins, altering symbol history or writing to disk.
+**Generate symbol** in the same dialog, and the live `app.library_edit` operation
+`generate_from_pin_table`, replace the symbol's units with one unit per table unit
+(in table order) as one undo step: a body rectangle and every pin on its stated side
+with its stated electrical type. Pins stay on the 1.27 mm grid within 12.7 mm of the
+unit center, so a unit side holds at most 17 pins (21 when the neighboring sides
+are empty); a larger side is refused with the unit and side named, and the preview
+reply reports it as `generation_error` with `can_generate` false. Headless
+`library.generate_symbol_from_pin_table` takes the same input as
+`library.preview_pin_table` and runs **Generate symbol** on a new in-memory symbol.
+The reply includes the unsaved authoring `item` with a fresh ID (`saved: false`)
+and a `draft` showing the unit order, bodies, pin sides, positions, pitch and lead lengths.
+Generation validates the pin table and authoring symbol, but does not run `library.check`:
+`library.check`'s `item` parameter accepts footprint drafts only, so to run library checks on
+the generated symbol, prepare its native symbol document with `library.prepare_publication`
+(against destination `documents` containing a `library.json` for a non-reserved library
+matching the symbol's license) and pass that `library.json` together with the prepared symbol
+document in `library.check`'s `documents` parameter (in headless MCP; `library.check` is not
+offered through live editor MCP). No open symbol is edited and no file is written. Preview
+findings return both `item` and `draft` as null. If a side is too full, the command names the
+unit and side just as the editor does.
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only
 `library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from
@@ -180,7 +210,7 @@ sources explicitly, and makes no compatibility or adoption decision; see
 Reviewed [adoption](../libraries/native-library-sources.md#adopt-compatible-revisions)
 moves chosen instances to a newer revision as one undoable edit: a plain symbol may
 change its drawing, name and default value while every connection stays the same, and a
-generic part may change its name. Use `library.preview_adoption` and
+generic part may change its name and redraw its own symbol under the same rule. Use `library.preview_adoption` and
 `library.apply_adoption` or the Parts Library review.
 [Preview footprint pad changes](../libraries/native-library-sources.md#preview-footprint-pad-changes)
 reports altered pads and lost contact for straight and circular track ends and
@@ -188,14 +218,16 @@ through vias on one placed instance. It does not edit the project. A separate [r
 requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
 The shared read-only `library.check` command reports repeated footprint pad
-numbers and incomplete or inconsistent package maps in transported library
-documents, a footprint draft or a part draft. Each finding names its rule, exact
-subject, authored pad occurrences, measured count, limit and basis. On desktop,
-**Check library** in the Parts Library checks the selected native folder on a
-worker. Automation uses headless MCP, including read-only sessions and
-`inspect: false`; the command is not offered through live editor MCP. The check
-changes nothing and does not relax loading or publication; see
-[check library items](../libraries/native-library-sources.md#check-library-items).
+numbers, incomplete or inconsistent package maps, plated and non-plated annular
+rings below the IPC-2221A minimums and resolved paste apertures with an area
+ratio of 0.66 or less (IPC-7525), in transported library documents, a footprint
+draft or a part draft. Each finding names its rule, exact subject, authored pad
+occurrences, measured value, limit and basis, with the standard clause for
+measured rules. On desktop, **Check library** in the Parts Library checks the
+selected native folder on a worker. Automation uses headless MCP, including
+read-only sessions and `inspect: false`; the command is not offered through live
+editor MCP. The check changes nothing and does not relax loading or publication;
+see [check library items](../libraries/native-library-sources.md#check-library-items).
 
 Parts Library Preview and `library.where_used` list actual instances of an exact
 native item revision in the open project, separating footprint assignments from

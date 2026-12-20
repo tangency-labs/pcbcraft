@@ -48,6 +48,8 @@ pub(super) struct Drc {
     pub(super) rect: Rect,
     result: Option<Ran>,
     focus: Option<usize>,
+    /// The selected row of the waived and stale waiver lists.
+    waiver: Option<Uuid>,
     queue: jobs::Queue,
     generation: u64,
     waiting: bool,
@@ -68,6 +70,7 @@ impl Default for Drc {
             rect: Rect::NOTHING,
             result: None,
             focus: None,
+            waiver: None,
             queue: Default::default(),
             generation: 0,
             waiting: false,
@@ -91,6 +94,20 @@ pub(super) enum Action {
         board: BoardTarget,
         index: usize,
     },
+    /// Select and frame the objects of a waived finding.
+    FocusItems {
+        at: Point,
+        board: BoardTarget,
+        items: Vec<String>,
+    },
+    /// Ask for a reason to accept the finding at this global position.
+    Waive {
+        index: usize,
+    },
+    RemoveWaiver {
+        board: BoardTarget,
+        waiver: Uuid,
+    },
     Rerun,
     /// An outstanding check was canceled; callers cancel any DRC-owned deferred camera frame so
     /// newly uncovered canvas space does not frame the cleared finding.
@@ -110,7 +127,7 @@ pub(super) enum Action {
 }
 
 /// A short human label for each finding kind.
-fn label(kind: Kind) -> &'static str {
+pub(super) fn label(kind: Kind) -> &'static str {
     match kind {
         Kind::ZoneNetUnavailable => "Zone net unavailable",
         Kind::ZoneDisconnected => "Disconnected zone island",
@@ -143,6 +160,8 @@ fn label(kind: Kind) -> &'static str {
         Kind::MaskSliverUnavailable => "Solder mask sliver check unavailable",
         Kind::ParallelRun => "Parallel run",
         Kind::ParallelRunUnavailable => "Parallel run check unavailable",
+        Kind::DecouplingDistance => "Decoupling distance",
+        Kind::DecouplingUnavailable => "Decoupling tie not checked",
         Kind::RuleArea => "Rule area",
     }
 }
@@ -184,6 +203,7 @@ impl Drc {
         self.waiting = true;
         self.notice = None;
         self.focus = None;
+        self.waiver = None;
         self.clear_focus_hints();
         self.open = true;
         self.collapsed = false;
@@ -262,6 +282,12 @@ impl Drc {
         self.hidden_layers_hint = hidden_layers_hint;
         self.hidden_layers_synced = Some(hidden_layers.clone());
         self.deferred_frame_hint = deferred_frame_hint;
+    }
+
+    /// Record whether the frame of a waived finding waits for uncovered canvas, so that closing,
+    /// rerunning or invalidating the report cancels it as it does for a focused finding.
+    pub(super) fn set_deferred_frame_hint(&mut self, deferred: bool) {
+        self.deferred_frame_hint = deferred;
     }
 
     /// Whether DRC currently owns a deferred narrow-view frame request.
@@ -355,7 +381,9 @@ impl Drc {
         self.waiting
     }
 
-    /// A status-bar summary: not run, clean, the finding count, or out of date after an edit.
+    /// A status-bar summary: not run, clean or the finding count, with the number of waived
+    /// findings when there are any. A result that is out of date or for another board reads as
+    /// not run.
     pub(super) fn status(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session) -> String {
         if self.waiting {
             return "DRC checking…".into();
@@ -364,11 +392,17 @@ impl Drc {
             return format!("DRC: {notice}");
         }
         match &self.result {
-            Some(ran) if ran.current(session, board) => match ran.report.total {
-                0 => "DRC clean".into(),
-                1 => "DRC 1 issue".into(),
-                total => format!("DRC {total} issues"),
-            },
+            Some(ran) if ran.current(session, board) => {
+                let waived = match ran.report.waived.len() {
+                    0 => String::new(),
+                    count => format!(", {count} waived"),
+                };
+                match ran.report.total {
+                    0 => format!("DRC clean{waived}"),
+                    1 => format!("DRC 1 issue{waived}"),
+                    total => format!("DRC {total} issues{waived}"),
+                }
+            }
             _ => "DRC not run".into(),
         }
     }
@@ -397,6 +431,21 @@ impl Drc {
         Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
     }
 
+    /// Start a waiver for the finding at a global position of the current result for `board`,
+    /// from the card of `view`. `None` when the result is out of date or for another board, does
+    /// not list the position or the finding cannot be waived.
+    pub(super) fn waive_draft(
+        &self,
+        session: &pcbcraft_engine::Session,
+        board: Option<BoardTarget>,
+        index: usize,
+        view: crate::ViewId,
+    ) -> Option<crate::board_waivers::Draft> {
+        let ran = self.result.as_ref().filter(|ran| ran.current(session, board))?;
+        let finding = ran.report.violations.get(index.checked_sub(ran.report.offset)?).filter(|finding| finding.can_be_waived())?;
+        Some(crate::board_waivers::Draft::new(view, ran.source.target(), ran.source.revision(), finding, &ran.report))
+    }
+
     /// Float the results card inside `area`. Only current findings appear.
     /// Run again requests a fresh check from the
     /// first page. Each listed finding publishes the live target
@@ -405,7 +454,8 @@ impl Drc {
     /// names the same finding on every page. When the findings
     /// span more than one page, a wrapping row shows the listed range and total with Previous
     /// and Next page buttons, published as `board_drc:{view}:page:previous` and `:next`; they are
-    /// disabled at the ends and while a check is running.
+    /// disabled at the ends and while a check is running. A focused finding that can be waived
+    /// offers `board_drc:{view}:waive`; the waived findings and stale waivers follow the findings.
     pub(super) fn show(
         &mut self,
         ui: &Ui,
@@ -521,8 +571,25 @@ impl Drc {
                     automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
                     if row.clicked() {
                         self.focus = Some(index);
+                        self.waiver = None;
                         action = Action::Focus { at: violation.at, board: ran.source.target(), index };
                     }
+                    if self.focus == Some(index)
+                        && violation.can_be_waived()
+                        && pcbcraft_chrome::controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0)).clicked()
+                    {
+                        action = Action::Waive { index };
+                    }
+                }
+                let usable = !self.waiting;
+                let before = self.waiver;
+                let picked = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver);
+                // Selecting any waiver row, stale ones included, ends the finding's focus and its Waive… control.
+                if picked.is_some() || self.waiver != before {
+                    self.focus = None;
+                }
+                if let Some(picked) = picked {
+                    action = picked;
                 }
             });
         });
@@ -555,9 +622,9 @@ fn page_range(report: &Report) -> String {
 }
 
 /// Resolve a finding's reported addresses on `board` into an editing selection. Footprint IDs,
-/// pads and mechanical openings select their owning footprint; track, via, zone and board
-/// graphic UUIDs select those objects. Unknown or malformed addresses, and arc tracks, which are
-/// not individually selectable, are skipped, so a finding never selects unrelated objects.
+/// pads and mechanical openings select their owning footprint; track, circular track, via, zone
+/// and board graphic UUIDs select those objects. Unknown or malformed addresses are skipped, so a
+/// finding never selects unrelated objects.
 fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
     let mut selection = BoardSelection::default();
     let mut ids = BTreeSet::new();
@@ -574,6 +641,7 @@ fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
         return selection;
     }
     selection.tracks = board.tracks().iter().map(|track| track.id).filter(|id| ids.contains(id)).collect();
+    selection.arcs = board.arc_tracks().iter().map(|arc| arc.id).filter(|id| ids.contains(id)).collect();
     selection.vias = board.vias().iter().map(|via| via.id).filter(|id| ids.contains(id)).collect();
     selection.zones = board.zones().iter().map(|zone| zone.id).filter(|id| ids.contains(id)).collect();
     selection.drawings = board.drawings_for_ids(&ids).into_iter().map(|drawing| drawing.id).collect();
@@ -724,6 +792,39 @@ fn format_hidden_layers_hint(hidden_layers: &[String]) -> Option<String> {
 }
 
 impl crate::PcbApp {
+    /// Select the objects a report names in the active board view and frame them, or center on
+    /// `at` when they have no drawable bounds. Filters, tools in use and hidden layers are
+    /// treated as for a design check finding. A comparison that shows the earlier board returns to
+    /// the current one, which the report describes. A view that shows another board is left alone.
+    pub(super) fn focus_reported_items(&mut self, at: Point, board: BoardTarget, items: &[String]) {
+        let Some(view) = self.session.project().and_then(|project| project.board_view(board)) else { return };
+        if self.views.active.board.target != Some(board) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.compare.leave_earlier();
+        let mut editable = finding_selection(items, view);
+        let bounds = self.views.active.camera.board_finding_bounds(view, items);
+        let hidden = finding_hidden_layers(items, view, &self.views.active.board.hidden_layers);
+        let filters = self.views.active.filters;
+        let excluded = filters.retain_board(view, &mut editable);
+        if !crate::board_clipboard::busy(&self.views.active.board) {
+            self.select_board_items(editable);
+            self.views.active.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
+        }
+        // A frame that a design check finding still waited for is replaced by this one.
+        self.views.active.board.drc.clear_deferred_frame_hint();
+        let camera = &mut self.views.active.camera;
+        if !bounds.is_finite() {
+            camera.center_on(at);
+        } else if !camera.frame_bounds(bounds) {
+            camera.request_frame(bounds);
+        }
+        if !hidden.is_empty() {
+            self.message = Some(format!("Shown objects are on hidden layers: {}.", hidden.join(", ")));
+        }
+    }
+
     /// Select a finding's objects in the active board view, which owns the results card, and
     /// frame their exact reported bounds with Zoom to selection's margin and zoom limits. The
     /// editable selection keeps only what the view's selection filters allow, with the click
@@ -736,7 +837,8 @@ impl crate::PcbApp {
     /// camera moves. Peer views keep their cameras. A result that is out of date, addresses
     /// another board or was replaced is refused with a status message, leaving the camera and
     /// selection alone. `index` is the finding's global position in the canonical order; a
-    /// position outside the listed page is refused the same way. The project, its revision and
+    /// position outside the listed page is refused the same way. A comparison that shows the
+    /// earlier board returns to the current one. The project, its revision and
     /// history never change.
     pub(super) fn focus_drc_finding(&mut self, at: Point, board: BoardTarget, index: usize) {
         let source = self.views.active.id();
@@ -755,6 +857,8 @@ impl crate::PcbApp {
                 return;
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.compare.leave_earlier();
         if !crate::board_clipboard::busy(&self.views.active.board)
             && let Some(view) = self.session.project().and_then(|project| project.board_view(board))
         {
@@ -805,6 +909,31 @@ mod tests {
         let selection = finding_selection(&items, board);
         assert_eq!(selection, BoardSelection { tracks: BTreeSet::from([track]), ..Default::default() });
         assert!(finding_selection(&[], board).is_empty());
+    }
+
+    /// A circular track is selected like a straight one, and the Tracks filter covers both.
+    #[test]
+    fn a_reported_circular_track_is_selected_under_the_tracks_filter() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+        let at = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+        session
+            .apply(
+                pcbcraft_engine::board::radius_route::ROUTE_RADIUS,
+                &json!({"board":target.board,"layer":top,"width_nm":250_000,"start":at(10, 10),"tangent":at(12, 10),"toward":at(15, 15),
+                    "radius_nm":5_000_000,"dry_run":false,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let arc = board.arc_tracks()[0].id;
+        let mut selection = finding_selection(&[arc.to_string()], board);
+        assert_eq!(selection, BoardSelection { arcs: BTreeSet::from([arc]), ..Default::default() });
+        let filters = crate::selection_filters::Filters { tracks: false, ..Default::default() };
+        assert_eq!(filters.retain_board(board, &mut selection), ["tracks"]);
+        assert!(selection.is_empty());
     }
 
     /// Checks for separate views never share a completion generation or a report slot.

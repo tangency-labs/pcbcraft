@@ -803,6 +803,9 @@ pub(super) fn source_nets(
                     contacts.labels.push(("local", name.to_owned(), *point));
                 } else {
                     contacts.pins.push((Contact::Power(name.to_owned()), *point));
+                    if super::has_local_label(schematic, name) {
+                        contacts.labels.push(("local", name.to_owned(), *point));
+                    }
                 }
             }
             contacts.pins.push((key, *point));

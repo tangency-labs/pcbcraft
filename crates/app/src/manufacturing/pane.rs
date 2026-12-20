@@ -55,8 +55,6 @@ impl PcbApp {
                             ui.label("Selected outputs");
                         }
                         ui.label("Source revision unavailable");
-                        let origin = opened.package.origin_record.map(|origin| format!("Origin: {}", origin.describe()));
-                        ui.label(origin.as_deref().unwrap_or("Origin not recorded"));
                         if reading {
                             ui.label("Opening fabrication ZIP…");
                         }

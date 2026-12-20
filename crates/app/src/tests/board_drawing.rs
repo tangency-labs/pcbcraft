@@ -78,6 +78,82 @@ fn board_text_is_selectable_and_editable_in_properties() {
     assert_eq!(after[0].text.as_ref().unwrap().content, "Rev 2");
 }
 
+/// The Layout action edits through the selected graphics and shared board transaction.
+/// A partial selection reports its gap without changing the board; Undo restores exact bytes.
+#[test]
+fn modify_menu_sets_board_outline_from_selected_graphics() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP};
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let layer = uuid::Uuid::from_u128(0x6d65_6368);
+    let mut setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    setup["layers"].as_array_mut().unwrap().push(json!({"id":layer,"name":"Mechanical 1","purpose":"mechanical"}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":revision}));
+    let outline = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    for (layer, points, closed) in [
+        (outline, vec![p(0, 0), p(5_000_000, 0), p(0, 5_000_000)], true),
+        (layer, vec![p(0, 0), p(10_000_000, 0), p(10_000_000, 10_000_000)], false),
+        (layer, vec![p(10_000_000, 10_000_000), p(0, 10_000_000), p(0, 0)], false),
+    ] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":closed,"stroke_nm":150_000,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    click(&mut h, "Layout");
+    let sources: Vec<_> = drawings(&h).into_iter().filter(|d| d.layer == layer).map(|d| d.id).collect();
+    assert_eq!(sources.len(), 2);
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().views.active.board.drawing.select_many([sources[0]].into());
+    h.run();
+    click(&mut h, "Modify menu");
+    click(&mut h, "Set Board Outline from Selection");
+    assert!(h.state().message.as_deref().is_some_and(|text| text.contains("unjoined ends")));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    h.state_mut().views.active.board.drawing.select_many(sources.iter().copied().collect());
+    h.run();
+    click(&mut h, "Modify menu");
+    click(&mut h, "Set Board Outline from Selection");
+    h.run();
+    h.get_by_label("Proposed outline: 1 outer loop, 0 cut-outs.");
+    h.get_by_label("Replaces the existing Board Outline. Graphics removed: 1.");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Cancel");
+    h.run();
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, "Modify menu");
+    click(&mut h, "Set Board Outline from Selection");
+    h.run();
+    click(&mut h, "Confirm");
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let after = drawings(&h);
+    let edges: Vec<_> = after.iter().filter(|d| d.layer == outline).collect();
+    assert_eq!(edges.len(), 1);
+    assert!(edges[0].closed);
+    assert_eq!(edges[0].points.len(), 4);
+    assert!(sources.iter().all(|id| after.iter().any(|d| d.id == *id)));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Dragging an endpoint onto its own off-grid start forms a closed outline in one edit.
 #[test]
 fn endpoint_drag_closes_an_outline_at_its_own_off_grid_vertex() {
