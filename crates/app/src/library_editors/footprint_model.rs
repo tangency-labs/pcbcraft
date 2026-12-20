@@ -297,9 +297,9 @@ mod tests {
         let fp = inv.entries().find_map(|entry| entry.item.footprint()).unwrap();
         let stored = fp.imported_body_models[0].rotation_mdeg.unwrap();
         let stored = pcbcraft_engine::library::parts::RotationMdeg { x: stored.x, y: stored.y, z: stored.z };
-        let board_axes = crate::model_preview::geometry::alignment_transform(Some(Alignment { offset: None, rotation_mdeg: Some(stored) })).axes;
+        let board_axes = crate::model_frame::alignment_transform(Some(Alignment { offset: None, rotation_mdeg: Some(stored) })).axes;
         let (_, alignment) = project_binding(&fp, &inv).unwrap();
-        let preview_axes = crate::model_preview::geometry::alignment_transform(alignment).axes;
+        let preview_axes = crate::model_frame::alignment_transform(alignment).axes;
         for i in 0..3 {
             for j in 0..3 {
                 assert!((preview_axes[i][j] - board_axes[j][i]).abs() < 1e-4, "{preview_axes:?} vs transpose of {board_axes:?}");
