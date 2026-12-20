@@ -216,6 +216,44 @@ impl Work for pcbcraft_engine::nets::PairEditJob {
     }
 }
 
+impl Work for pcbcraft_engine::nets::PairProposalJob {
+    type Output = Result<pcbcraft_engine::nets::PairProposal, pcbcraft_engine::CommandError>;
+    type Source = pcbcraft_engine::nets::PairEditSource;
+    #[cfg(any(target_arch = "wasm32", test))]
+    const BROWSER_BATCH: usize = 32;
+    fn source(&self) -> &Self::Source {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        let completed = self.work_done();
+        CheckProgress { stage: "Building pair review list", completed, total: completed + usize::from(!self.is_done()) }
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+}
+
+impl Work for pcbcraft_engine::board::matching_groups::MatchingGroupEditJob {
+    type Output = Result<pcbcraft_engine::board::matching_groups::PreparedMatchingGroupEdit, pcbcraft_engine::CommandError>;
+    type Source = CheckSource;
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    /// Keep engine refusals in the completed output, distinct from worker failures.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+}
+
 /// One immutable checker request tagged with its owner's publication generation.
 pub(crate) struct Request<J: Work = CheckJob> {
     pub id: u64,

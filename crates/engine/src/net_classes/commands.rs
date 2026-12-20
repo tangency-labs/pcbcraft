@@ -98,16 +98,24 @@ pub(crate) fn parse_set(value: &Value) -> Result<Vec<Uuid>, CommandError> {
 impl Session {
     /// Author one atomic class transaction. Stale/invalid/no-op requests publish no catalog or
     /// history changes. Legacy storage is adopted only after the complete candidate validates.
+    /// Removal validation and reference collection precede all candidate copies; previews do
+    /// not prepare an edit.
     /// Create and update accept an optional complete `thermal` object; update keeps the class's
     /// thermal settings when it is omitted. A thermal change only replaces the catalog, which
     /// invalidates derived zone fill; zone records and outlines are never touched.
     pub(crate) fn edit_net_class(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
+        let removal = if command == REMOVE { Some(self.prepare_class_removal(command, params)?) } else { None };
+        if removal.is_some() && params["dry_run"].as_bool() == Some(true) {
+            return Ok(());
+        }
         let original = self.open_project()?;
         let mut catalog = (*original.net_classes).clone();
         let mut registry = (*original.net_registry).clone();
         let mut board_rules = None;
-        let id = if command == CREATE {
+        let id = if let Some(removal) = &removal {
+            removal.source
+        } else if command == CREATE {
             if catalog.definitions.len() >= MAX_CLASSES {
                 return Err(CommandError::Unavailable("Net-class catalog is full.".into()));
             }
@@ -115,9 +123,15 @@ impl Session {
         } else {
             serde_json::from_value(params["class"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?
         };
-        if command == REMOVE {
-            if catalog.get(id).is_none() {
-                return Err(CommandError::NotFound("Unknown net class.".into()));
+        if let Some(removal) = removal {
+            // Rebinding never rewrites a rule's scope: the author changes or removes the rule.
+            let rules = crate::design_rules::referencing(original, id);
+            if !rules.is_empty() {
+                let ids: Vec<_> = rules.iter().map(Uuid::to_string).collect();
+                return Err(CommandError::InvalidParams(format!(
+                    "The class is named by design rule scopes; change or remove these rules first: {}.",
+                    ids.join(", ")
+                )));
             }
             let referrers = catalog.clearance_referrers(id);
             if !referrers.is_empty() {
@@ -127,12 +141,7 @@ impl Session {
                     ids.join(", ")
                 )));
             }
-            let referenced = registry.records.iter().any(|record| record.class_bindings.iter().any(|binding| binding.class == id));
-            if let Some(value) = params.get("rebind") {
-                let replacement: Uuid = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-                if replacement == id || catalog.get(replacement).is_none() {
-                    return Err(CommandError::InvalidParams("Choose a different existing replacement class.".into()));
-                }
+            if let Some(replacement) = removal.replacement {
                 for record in Arc::make_mut(&mut registry.records) {
                     for binding in &mut record.class_bindings {
                         if binding.class == id {
@@ -143,10 +152,6 @@ impl Session {
                     record.class_bindings.dedup();
                 }
                 board_rules = original.board.rules.as_ref().and_then(|rules| rules.with_class_replaced(id, replacement));
-            } else if referenced {
-                return Err(CommandError::InvalidParams(
-                    "The class has current or retained net assignments; explicitly rebind it before removal.".into(),
-                ));
             } else if original.board.rules.as_ref().is_some_and(|rules| rules.names_class(id)) {
                 return Err(CommandError::InvalidParams(
                     "A parallel run limit of the board names this class; rebind the class or change the limit before removal.".into(),

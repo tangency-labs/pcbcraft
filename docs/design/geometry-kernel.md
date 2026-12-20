@@ -106,7 +106,10 @@ coincident endpoints. Nested contours alternate material and void regardless of
 winding; crossings, touches and unfinished contours are refused. Board Outline
 drawings with circular-arc edges are refused with `invalid_params` by both
 exact and display substrate generation; graphics on other layers are not
-substrate inputs. Round through pad and via drills are removed at their resolved
+substrate inputs. This limitation concerns solid generation only. The editor and
+`pcb.set_outline_from_drawings` retain circular arcs, including circles drawn as
+complementary arcs, when copying graphics to Board Outline.
+Round through pad and via drills are removed at their resolved
 board centres, using drill rather than copper-land diameters. Circular footprint
 non-plated holes are removed at their resolved board centres using their
 finished diameters. The substrate uses the placed profiles of both plated and
