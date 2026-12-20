@@ -432,6 +432,7 @@ fn plan_moves<'a>(
 
 /// Apply only to a detached candidate. Rewrite exact wire and generated-leg endpoints while keeping
 /// stable geometry; retire desired package choices without changing accepted board placements.
+/// Review comments on a renumbered pin move to its new terminal.
 fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal, Terminal>) {
     let by_symbol: BTreeMap<_, _> = moves.iter().map(|change| (change.symbol.ordinal, change)).collect();
     let retired: BTreeSet<_> = moves.iter().map(|change| change.symbol.component).collect();
@@ -488,5 +489,7 @@ fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal
         packages.definitions.retain(|key, _| used.contains(key));
     }
     Arc::make_mut(&mut next.components).retain(|id, _| !retired.contains(id));
+    // Comments on a renumbered pin follow it in the same edit.
+    crate::review_comments::follow_terminals(&mut next.review_comments, &terminals);
     (next, terminals)
 }

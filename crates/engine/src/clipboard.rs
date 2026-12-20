@@ -29,6 +29,7 @@ const SLOT_FORMAT: &str = "pcbcraft-clipboard/7";
 const RATED_PART_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/10";
 const BINARY_STEP_FORMAT: &str = "pcbcraft-clipboard/16";
+const SWAP_GROUP_FORMAT: &str = "pcbcraft-clipboard/17";
 
 /// Capability of the copied footprint definitions, ordered by the envelope they require.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,6 +43,11 @@ mod hierarchy;
 mod preview;
 pub(crate) use hierarchy::hierarchy_objects;
 pub use preview::SchematicPastePreview;
+
+/// Whether a captured part pins a symbol with authored pin or gate exchange groups.
+pub(crate) fn has_swap_groups(project: &crate::Project) -> bool {
+    project.components.values().any(|part| !part.definition.swap_groups().is_empty())
+}
 
 /// Wire format uses the native codecs for definition qualification and whole-fragment validation.
 #[derive(Serialize, Deserialize)]
@@ -217,10 +223,14 @@ impl Fragment {
         fragment.local_library = Arc::default();
         fragment.linked_steps = Arc::default();
         fragment.net_registry = Arc::default();
+        fragment.design_rules = Arc::default();
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
+        fragment.decoupling = Arc::new(project.decoupling.within(&components));
         fragment.simulation_setups = Arc::default();
+        fragment.review_comments = Arc::default();
+        fragment.owns_comments = false;
         fragment.page_reference_settings = None;
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;
@@ -285,9 +295,9 @@ impl Fragment {
     /// Decode bounded native text: version 1 is flat; version 2 contains a closed hierarchy tree
     /// or root interfaces. Version 3 requires locked parts; version 6 requires pinned non-plated
     /// holes, version 7 plated slots, version 8 device supply ranges, and version 10 both supply
-    /// ranges and slots. These feature envelopes permit locks and use flat scope when
-    /// `root_sheet` is omitted or null. All versions reject board owners, orphan scope and
-    /// invalid records before destination edits or identity allocation.
+    /// ranges and slots. Version 17 requires pinned swap groups without binary STEP payloads.
+    /// These feature envelopes permit locks and use flat scope when `root_sheet` is omitted or
+    /// null. All versions reject board owners, orphan scope and invalid records before edits.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));
@@ -296,7 +306,7 @@ impl Fragment {
             serde_json::from_str(text).map_err(|_| invalid("Clipboard does not contain a supported PCBcraft design fragment."))?;
         let lock_capable = matches!(
             envelope.format.as_str(),
-            DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT | BINARY_STEP_FORMAT
+            DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT | BINARY_STEP_FORMAT | SWAP_GROUP_FORMAT
         );
         if !(lock_capable || matches!(envelope.format.as_str(), FORMAT | HIERARCHY_FORMAT))
             || envelope.kind != "schematic"
@@ -320,10 +330,14 @@ impl Fragment {
             documents.insert(path, bytes);
         }
         let project = crate::persistence::decode_documents(&documents).map_err(invalid)?;
+        let grouped = envelope.format == SWAP_GROUP_FORMAT;
+        if !binary && grouped != has_swap_groups(&project) {
+            return Err(invalid("clipboard swap-group format must match its pinned symbols"));
+        }
         let has_locks = project.components.values().any(|part| part.designator_locked);
         if (envelope.format == DESIGNATOR_LOCK_FORMAT && !has_locks) || (has_locks && !lock_capable) {
             return Err(invalid(
-                "Designator locks require clipboard format 3, 6, 7, 8, 10 or 16, and format 3 requires at least one locked part instance.",
+                "Designator locks require clipboard format 3, 6, 7, 8, 10, 16 or 17, and format 3 requires at least one locked part instance.",
             ));
         }
         let hierarchical = envelope.format == HIERARCHY_FORMAT || (lock_capable && envelope.root_sheet.is_some());
@@ -370,8 +384,16 @@ impl Fragment {
         content
     }
 
-    /// Use the schematic envelope for the copied ratings, holes, locks and hierarchy.
+    /// Determine whether a copied circuit contains explicit swap groups on pinned symbols.
+    pub(crate) fn has_swap_groups(&self) -> bool {
+        has_swap_groups(&self.project)
+    }
+
+    /// Use the schematic envelope for the copied swap groups, ratings, holes, locks and hierarchy.
     fn native_format(&self, hierarchical: bool) -> &'static str {
+        if self.has_swap_groups() {
+            return SWAP_GROUP_FORMAT;
+        }
         match (self.has_rated_parts(), self.hole_content()) {
             (true, HoleContent::Slot) => RATED_SLOT_FORMAT,
             (true, _) => RATED_PART_FORMAT,
@@ -384,7 +406,7 @@ impl Fragment {
     }
 
     /// Serialize just the fragment; no paths, credentials, unused definitions or source files travel.
-    /// Feature envelopes preserve ratings and hole definitions, including their combination.
+    /// Feature envelopes preserve swap groups, ratings and hole definitions, including combinations.
     pub fn to_text(&self) -> Result<String, CommandError> {
         let mut documents = BTreeMap::new();
         let mut binary_steps = BTreeMap::new();
@@ -464,6 +486,7 @@ impl Fragment {
     /// on the addressed destination sheet, returning `CapExceeded` before mutating state. The
     /// error names the first limit exceeded, its scope, the present count and the pasted count.
     /// Report whether this placement inserted any locked owners, excluding reused owners.
+    /// Decoupling ties of capacitors already in `shared_parts` keep their current state here.
     fn placed_with_parts(
         &self,
         destination: &Project,
@@ -579,6 +602,11 @@ impl Fragment {
             if let Some(choices) = self.project.pin_functions.owner(component.ordinal) {
                 Arc::make_mut(&mut next.pin_functions).replace(id, choices.clone()).map_err(invalid)?;
             }
+        }
+        if !self.project.decoupling.ties.is_empty() {
+            let pasted = Arc::make_mut(&mut next.decoupling);
+            pasted.paste(&self.project.decoupling, &components, &retained_parts);
+            pasted.validate().map_err(invalid)?;
         }
         for definition in self.retained_footprints() {
             for asset in crate::persistence::assets::footprint_models(definition) {

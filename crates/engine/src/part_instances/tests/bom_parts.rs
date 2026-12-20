@@ -1,6 +1,6 @@
 //! BOM-only parts attached to components: mechanical/auxiliary items such as screws and standoffs
 //! listed in the live BOM and BOM exports with their quantities, removed with their parent
-//! component, never in the netlist/board/placement, and persisted under `pcbcraft-project/79`.
+//! component, never in the netlist/board/placement, and persisted under `pcbcraft-project/81`.
 use super::fields::{fixture, run};
 use crate::{
     APPLY_UPDATE, CHECK_BOM, COMPARE_BOM, CREATE_VARIANT, CommandError, DELETE_SYMBOL, EXPORT_ASSEMBLY, EXPORT_BOM, PLACE_SYMBOL, PREVIEW_UPDATE,
@@ -271,10 +271,10 @@ fn variants_dnp_and_exclude_from_bom_behave_consistently_with_bom_parts() {
     assert_eq!(lite_grouped.totals.fields["Cost"].value, "$0.05");
 }
 
-/// Validation, trimming, dry-run, undo/redo, and persistence under `pcbcraft-project/79` (including
+/// Validation, trimming, dry-run, undo/redo, and persistence under `pcbcraft-project/81` (including
 /// format enforcement and coexistence with alternates, page references, and simulation setup).
 #[test]
-fn bom_parts_validation_and_persistence_format_79() {
+fn bom_parts_validation_and_persistence_format_81() {
     let mut s = fixture();
     let [r1, _] = [components(&s)[0].clone(), components(&s)[1].clone()];
     let plain = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -320,7 +320,7 @@ fn bom_parts_validation_and_persistence_format_79() {
     assert_eq!(s.revision(), revision);
     assert_eq!(listed(&mut s, &r1), before);
 
-    // Save uses pcbcraft-project/79 and round-trips cleanly.
+    // Save uses pcbcraft-project/81 and round-trips cleanly.
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(entry(&saved)["format"], BOM_PARTS_PROJECT_FORMAT);
     let mut reopened = Session::default();
@@ -330,8 +330,8 @@ fn bom_parts_validation_and_persistence_format_79() {
     refused(&saved, |v| v["components"][0]["bom_parts"] = duplicate, "increase its quantity instead");
 
     // Format boundary refusals.
-    for earlier in ["pcbcraft-project/1", "pcbcraft-project/76", "pcbcraft-project/78"] {
-        refused(&saved, |v| v["format"] = json!(earlier), "BOM-only parts require pcbcraft-project/79");
+    for earlier in ["pcbcraft-project/1", "pcbcraft-project/76", "pcbcraft-project/78", "pcbcraft-project/79", "pcbcraft-project/80"] {
+        refused(&saved, |v| v["format"] = json!(earlier), "BOM-only parts require pcbcraft-project/81");
     }
     refused(
         &saved,
@@ -347,13 +347,28 @@ fn bom_parts_validation_and_persistence_format_79() {
     refused(
         &saved,
         |v| {
-            v["format"] = json!("pcbcraft-project/80");
+            v["format"] = json!("pcbcraft-project/82");
             v["components"][0]["bom_parts"][0]["future"] = json!(true);
         },
-        "saved by a newer PCBCraft in format pcbcraft-project/80; this version reads formats up to pcbcraft-project/79",
+        "saved by a newer PCBCraft in format pcbcraft-project/82; this version reads formats up to pcbcraft-project/81",
     );
 
-    // Coexistence with alternates, page references, and simulation setup in format 79.
+    // Comments and decoupling remain optional and round-trip under the BOM-only header.
+    assert!(!crate::persistence::project_owns_comments(&saved[ENTRY_POINT]));
+    let mut mixed = saved.clone();
+    let mut header = entry(&mixed);
+    header["comments"] = json!(true);
+    header["decoupling"] = json!({"max_distance_nm":3_000_000});
+    mixed.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&header).unwrap());
+    let mut restored = Session::default();
+    restored.open_snapshot(decode_documents(&mixed).unwrap());
+    let written = encode_documents(restored.snapshot().unwrap()).unwrap();
+    assert!(crate::persistence::project_owns_comments(&written[ENTRY_POINT]));
+    assert_eq!(entry(&written)["decoupling"], header["decoupling"]);
+    assert_eq!(entry(&written)["format"], BOM_PARTS_PROJECT_FORMAT);
+    assert_eq!(entry(&written)["components"], header["components"]);
+
+    // Coexistence with alternates, page references, and simulation setup in format 81.
     let sheet = s.project().unwrap().sheet_target().id();
     s.execute(crate::simulation_setup::SET_SETUP, &json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":s.revision()}))
         .unwrap();

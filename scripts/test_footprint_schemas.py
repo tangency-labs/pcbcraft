@@ -60,7 +60,7 @@ class FootprintSchemaTests(unittest.TestCase):
         v24.validate(dict(value, artwork=[filled]))
 
     def test_format_25_requires_a_hole_tolerance_or_press_fit(self):
-        """Accept a tolerance or press-fit only on holes that can have it, and only in format 25."""
+        """Accept a tolerance or press-fit only on holes that can have it, in format 25."""
         schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (5, 10, 14, 15, 21, 22, 23, 24, 25)]
         registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in [self.schema, *schemas])
         v22 = Draft202012Validator(schemas[-4], registry=registry)
@@ -449,6 +449,130 @@ for (const item of cases) {
                     path.write_text(json.dumps(value))
                     result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1)
+
+    def test_castellated_format_26_schema(self):
+        """Format 26 requires at least one castellated circular plated through-hole pad and rejects invalid uses."""
+        import tempfile
+        value = copy.deepcopy(self.definition)
+        value["format"] = "pcbcraft-footprint/26"
+        value["pads"] = [
+            {
+                "number": "1",
+                "center": {"x_nm": 0, "y_nm": 0},
+                "width_nm": 1500000,
+                "height_nm": 1500000,
+                "rotation": 0,
+                "shape": "circle",
+                "copper": "all_copper",
+                "drill_nm": 800000,
+                "castellated": True,
+            }
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "castellated.json"
+            path.write_text(json.dumps(value))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            combined = copy.deepcopy(value)
+            combined["pads"][0]["finished_hole"] = {"press_fit": True}
+            path.write_text(json.dumps(combined))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            # Format 26 retains format 22 courtyard height bands, courtyard_required, and optional format 23 filled silkscreen.
+            with_heights = copy.deepcopy(value)
+            square = {"type": "rectangle", "min": {"x_nm": -1000000, "y_nm": -1000000}, "max": {"x_nm": 1000000, "y_nm": 1000000}}
+            with_heights["artwork"] = [
+                {"purpose": "courtyard", "graphic": {"geometry": square, "stroke_nm": 50000, "fill": "none"}, "height_min_nm": 0, "height_max_nm": 1200000},
+                {"purpose": "silkscreen", "graphic": {"geometry": square, "stroke_nm": 0, "fill": "solid"}},
+            ]
+            with_heights["courtyard_required"] = True
+            path.write_text(json.dumps(with_heights))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            # Non-rounded castellated shapes accept corner_radius_nm: 0 (matching v1/v9 and Rust) and reject > 0.
+            for shape in ("circle", "rectangle", "oval"):
+                zero_radius = copy.deepcopy(value)
+                zero_radius["pads"][0]["shape"] = shape
+                zero_radius["pads"][0]["corner_radius_nm"] = 0
+                path.write_text(json.dumps(zero_radius))
+                result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, f"{shape} corner_radius_nm=0: {result.stderr}")
+
+            nonzero_circle = copy.deepcopy(value)
+            nonzero_circle["pads"][0]["corner_radius_nm"] = 100000
+            path.write_text(json.dumps(nonzero_circle))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+
+            # Rounded rectangle castellated pads require corner_radius_nm >= 1.
+            rounded = copy.deepcopy(value)
+            rounded["pads"][0]["shape"] = "rounded_rectangle"
+            rounded["pads"][0]["corner_radius_nm"] = 100000
+            path.write_text(json.dumps(rounded))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for bad_radius in (0, None):
+                bad = copy.deepcopy(rounded)
+                if bad_radius is None:
+                    del bad["pads"][0]["corner_radius_nm"]
+                else:
+                    bad["pads"][0]["corner_radius_nm"] = bad_radius
+                path.write_text(json.dumps(bad))
+                result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+
+            # Ordinary sibling pads must omit the marker rather than writing false.
+            mixed = copy.deepcopy(value)
+            sibling = dict(mixed["pads"][0], number="2")
+            del sibling["castellated"]
+            mixed["pads"].append(sibling)
+            for explicit_false in (False, True):
+                if explicit_false:
+                    sibling["castellated"] = False
+                path.write_text(json.dumps(mixed))
+                result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, int(explicit_false), result.stderr)
+
+            # Format 26 requires at least one castellated pad.
+            no_flag = copy.deepcopy(value)
+            del no_flag["pads"][0]["castellated"]
+            path.write_text(json.dumps(no_flag))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+
+            # Earlier formats 21 through 25 reject castellated pads.
+            for old_format in ("pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23", "pcbcraft-footprint/24", "pcbcraft-footprint/25"):
+                old = copy.deepcopy(value)
+                old["format"] = old_format
+                path.write_text(json.dumps(old))
+                result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, old_format)
+
+            # Format 26 refuses legacy opposite_copper.
+            opposite = copy.deepcopy(value)
+            opposite["pads"][0]["opposite_copper"] = {"width_nm": 1500000, "height_nm": 1500000, "rotation": 0, "shape": "circle"}
+            path.write_text(json.dumps(opposite))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+
+            # SMD pad marked castellated fails.
+            smd = copy.deepcopy(value)
+            smd["pads"][0]["copper"] = "component_side"
+            del smd["pads"][0]["drill_nm"]
+            path.write_text(json.dumps(smd))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+
+            # Plated slot marked castellated fails.
+            slot = copy.deepcopy(value)
+            del slot["pads"][0]["drill_nm"]
+            slot["pads"][0]["plated_slot"] = {"width_nm": 400000, "length_nm": 800000, "rotation_mdeg": 0}
+            path.write_text(json.dumps(slot))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
 
     def test_missing_dependency_has_a_setup_message(self):
         """A Python environment without site packages receives an installation hint."""

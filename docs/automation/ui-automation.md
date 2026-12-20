@@ -168,6 +168,24 @@ opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
 `pair`, `new`, `remove`, `mark_reviewed`, `name`, `positive`, `negative`, and
 `discard`, with chooser rows keyed by pair or persistent net UUID.
 
+Matching groups opens from `toolbar:Checks:Matching Groups` on the PCB Analyze
+tab, or `net_classes:VIEW_ID:matching_groups` in Rules. It exposes
+`matching_groups:VIEW_ID:group:GROUP_ID` rows, `new`, `remove`, `name`,
+`filter`, `add_net`, `add_pair`, `member:MEMBER_KEY` rows of the selected
+members, `remove_member`, `tolerance`, `basis`, `reference`, `skew:enabled`,
+`skew`, `discard` and the report's `report:MEMBER_KEY` rows, plus
+`dialog:matching_groups:primary` (Apply) and `dialog:matching_groups:cancel`.
+`reference` is drawn only on the reference basis or while the draft names a
+reference, and `skew:enabled` and `skew` only while the draft lists a pair.
+Member keys are `net:UUID`, `pair:UUID` or
+`path:FOOTPRINT:PAD:FOOTPRINT:PAD`; `add_net:NET_UUID` and `add_pair:PAIR_UUID`
+are the chooser rows, `basis:longest` and `basis:reference` the basis choices,
+and `reference:none` or `reference:MEMBER_KEY` the reference choices.
+The group rows, `new`, `remove` and the `report:` rows are in the left column
+and the setup controls in the right; each column scrolls on its own, so a
+`ui.scroll` reveals a control only when its target is in the same column. The
+window opens scrolled to the top.
+
 Routing sizes use `routing_size:VIEW_ID:width` and
 `routing_size:VIEW_ID:via` in the Layout ribbon, and while the route tool is armed
 the text field `routing_size:VIEW_ID:corner_radius`. Open the two sizes to discover
@@ -222,6 +240,13 @@ In PCB Layout the Net Inspector publishes `net_inspector:VIEW_ID:net:NET` for ea
 row and, once the board has accepted connectivity, `net_inspector:VIEW_ID:ratsnest:NET`
 for its ratsnest eye, keyed by persistent net UUID, and
 `net_inspector:VIEW_ID:ratsnest:all` while the filter is not in its default state.
+The Comments card publishes `comments:VIEW_ID:comment:COMMENT` for each listed comment,
+`filter:open`, `filter:resolved`, `filter:all`, `markers` and `add` under the same
+`comments:VIEW_ID:` prefix, `new_text`, `author`, `create` and `cancel` while a comment is
+written, and `reply_text`, `reply`, `resolve` and `delete` for the chosen thread. A bubble on
+the canvas is `comment_marker:VIEW_ID:COMMENT`. When several comments are on one point, their bubble
+is `comment_markers:VIEW_ID:COMMENT`, named after the oldest, and its menu rows have the
+`comment_marker` names.
 Net labels, text, and hierarchy objects expose the same view and object
 scoping. Hierarchy menus use `canvas_menu:VIEW_ID:schematic:hierarchy:OBJECT`,
 where `OBJECT` is `sheet-symbol-N`, or `label-N` for a hierarchical label and
@@ -243,7 +268,11 @@ metadata uses `definition` as the object key.
 
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.
-Update PCB report actions include the current report identity. Output Setup
+Update PCB report actions include the current report identity. Report group
+headings use `REPORT:group:errors`, `:warnings`, `:changes` and `:details`.
+Rows use `REPORT:row:INDEX:choice`, `REPORT:row:INDEX:probe` and
+`REPORT:row:INDEX:action`. The `REPORT:copy` target copies all groups.
+Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,

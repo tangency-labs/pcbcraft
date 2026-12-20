@@ -614,6 +614,10 @@ mod substitution {
     const FOOTPRINT: &str = include_str!("../../../../../../examples/native-parts/footprints/resistor-0603.json");
     const MPN: &str = include_str!("../../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json");
 
+    /// The native library the substitution tests resolve: the demo resistor with its
+    /// manufacturer record, and copies of it that each differ in one respect, such as the maker,
+    /// the rating, a category with a Mass field, the description, fixed parameters, the pad map,
+    /// the terminals, the footprint or alternate pin functions.
     fn documents() -> sources::Documents {
         let mut documents: sources::Documents = [
             ("library.json", include_str!("../../../../../../examples/native-parts/library.json")),
@@ -650,6 +654,19 @@ mod substitution {
             part
         };
         put("parts/resistor-alt.json", part("resistor-alt"));
+        // A resistor in a category with a Mass field, and an orderable of it that supplies 5 mg.
+        let mut weighed = json(include_str!("../../../../../../examples/native-parts/categories/resistor.json"));
+        weighed["id"] = json!("resistor-weighed");
+        weighed["fields"]["parts-demo:mass"] = json!({"name":"Mass","value_type":{"type":"text"}});
+        put("categories/resistor-weighed.json", weighed);
+        let mut heavy = part("resistor-weighed");
+        heavy["category"]["definition"]["id"] = json!("resistor-weighed");
+        put("parts/resistor-weighed.json", heavy);
+        let mut record = json(MPN);
+        record["id"] = json!("test-resistor-weighed");
+        record["part"]["id"] = json!("resistor-weighed");
+        record["specifications"]["parts-demo:mass"] = json!({"type":"text","value":"5 mg"});
+        put("manufacturer-parts/test-resistor-weighed.json", record);
         // The same resistor with a library description.
         let mut described = part("resistor-described");
         described["format"] = json!("pcbcraft-part/6");
@@ -1194,6 +1211,43 @@ mod substitution {
         assert!(!row.contains_key("Alternate 1 MPN"), "{row:?}");
         let base = s.execute(crate::BOM, &json!({})).unwrap();
         assert!(base["rows"].to_string().contains("CRCW060310R0FKEA"), "{base}");
+    }
+
+    /// The mass typed on the Base part is not the substitute's. The variant gives its own.
+    #[test]
+    fn a_substitute_needs_its_own_mass() {
+        const MASS: &str = "00000000-0000-4000-8000-00000000a551";
+        let (mut s, component) = fixture();
+        let symbol = s.project().unwrap().symbols()[0].id();
+        metadata(&mut s, &symbol, json!({MASS:{"name":"Mass","value":"2 mg"}}), &[]);
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, alternative).unwrap();
+        let mut part = |variant: Value| s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":variant})).unwrap()["mass"]["parts"][0].clone();
+        assert_eq!(part(Value::Null)["mass_mg"]["value"], 2.);
+        assert_eq!(part(json!(LITE))["mass_mg"]["unavailable"], "The variant substitutes this part. Override its Mass field.");
+        set_overrides(&mut s, LITE, json!({component:{MASS:"3 mg"}}));
+        let reply = s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":LITE})).unwrap();
+        assert_eq!(reply["mass"]["parts"][0]["mass_mg"]["value"], 3.);
+    }
+
+    /// A Mass the substitute's library alone supplies cannot be overridden, because a variant
+    /// overrides only fields Base has: the reason says to add one to Base, and once Base has it
+    /// the override counts.
+    #[test]
+    fn a_library_mass_on_a_substitute_asks_for_a_base_field() {
+        const MASS: &str = "00000000-0000-4000-8000-00000000a552";
+        let (mut s, component) = fixture();
+        let weighed = request(&s, "resistor-weighed", Some("test-resistor-weighed"));
+        substitute(&mut s, &component, weighed).unwrap();
+        let part = |s: &mut Session| s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":LITE})).unwrap()["mass"]["parts"][0].clone();
+        assert_eq!(
+            part(&mut s)["mass_mg"]["unavailable"],
+            "The variant substitutes this part. Add a Mass field to the Base part, then override it in the variant."
+        );
+        set_base_fields(&mut s, &component, json!({MASS: {"name":"Mass","value":"2 mg"}}));
+        assert_eq!(part(&mut s)["mass_mg"]["unavailable"], "The variant substitutes this part. Override its Mass field.");
+        set_overrides(&mut s, LITE, json!({component:{MASS:"5 mg"}}));
+        assert_eq!(part(&mut s)["mass_mg"]["value"], 5.);
     }
 
     /// A substituted row orders the substitute: its manufacturer and MPN replace Base's, even

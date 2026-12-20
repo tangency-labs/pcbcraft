@@ -101,11 +101,31 @@ pub(crate) struct Overlay {
     report: Arc<Report>,
     shown: Shown,
     chosen: Option<Key>,
+    /// Default pictures use the earlier board's own layer purposes for its marks.
+    earlier_hidden: Option<BTreeSet<String>>,
 }
 
 impl Overlay {
+    /// Both versions, without a selected row, for a single offscreen frame.
+    pub(crate) fn picture(before: &Project, after: &Project, target: BoardTarget, layers: Option<&[uuid::Uuid]>) -> Result<Self, String> {
+        let mut report = compare(before, after, (target, 0))?;
+        // The canvas's hidden layers cannot include layers missing from the current board.
+        let earlier_hidden = if let Some(shown) = layers {
+            for row in &mut report.rows {
+                row.before.retain(|mark| mark.on_layers(shown));
+                row.after.retain(|mark| mark.on_layers(shown));
+            }
+            None
+        } else {
+            let setup = before.board_view(target).and_then(|board| board.setup());
+            Some(setup.into_iter().flat_map(crate::editor_view::default_hidden_layers).collect())
+        };
+        Ok(Self { report: Arc::new(report), shown: Shown::Both, chosen: None, earlier_hidden })
+    }
+
     /// Draw the marks that belong to the version on the canvas, the chosen change last.
     pub(crate) fn paint(&self, painter: &egui::Painter, camera: &crate::canvas_camera::Camera, canvas: Rect, hidden: &BTreeSet<String>) {
+        let earlier_hidden = self.earlier_hidden.as_ref().unwrap_or(hidden);
         for last in [false, true] {
             for row in &self.report.rows {
                 let chosen = self.chosen == Some((row.change.kind, row.change.id));
@@ -118,7 +138,7 @@ impl Overlay {
                     Change::Changed { .. } => (Tone::Before, Tone::After),
                 };
                 if self.shown != Shown::Current {
-                    row.before.iter().for_each(|mark| marks::paint(painter, camera, canvas, hidden, mark, before, chosen));
+                    row.before.iter().for_each(|mark| marks::paint(painter, camera, canvas, earlier_hidden, mark, before, chosen));
                 }
                 if self.shown != Shown::Earlier {
                     row.after.iter().for_each(|mark| marks::paint(painter, camera, canvas, hidden, mark, after, chosen));
@@ -157,6 +177,19 @@ enum Action {
 }
 
 impl State {
+    /// Keep the worker side alive even if closing the card drops the receiver.
+    #[cfg(test)]
+    pub(super) fn hold_picker(&mut self, ctx: &egui::Context) -> impl FnOnce() -> bool + use<> {
+        let (send, receive) = mpsc::sync_channel(1);
+        self.reading = Some(receive);
+        self.open = true;
+        let picker = crate::native_picker::NativePicker::start(ctx);
+        move || {
+            drop(picker);
+            send.send(Ok(None)).is_ok()
+        }
+    }
+
     /// Read a copy on a worker: `path`, or the file the person picks, starting in `directory`.
     /// Refused while another copy is being read. Dismissing the picker keeps the current copy.
     fn read(&mut self, ctx: &egui::Context, path: Option<PathBuf>, directory: Option<PathBuf>) -> Result<(), String> {
@@ -164,11 +197,13 @@ impl State {
             return Err("Finish opening the other copy first.".into());
         }
         let (send, receive) = mpsc::sync_channel(1);
+        let picker = path.is_none().then(|| crate::native_picker::NativePicker::start(ctx));
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("board-compare-read".into())
             .spawn(move || {
                 let path = path.or_else(|| pick(directory.as_deref()));
+                drop(picker);
                 let read = |path: PathBuf| match pcbcraft_storage::preview(&path) {
                     Ok(project) => Ok(Some(Earlier { path, project })),
                     Err(error) => Err(format!("Could not open {}: {error}", path.display())),
@@ -256,16 +291,21 @@ impl State {
         *self = Self::default();
     }
 
+    /// Earlier remains selected while a replacement comparison has no report to draw.
+    pub(crate) fn earlier_selected(&self) -> bool {
+        self.open && self.shown == Shown::Earlier
+    }
+
     /// Whether the canvas shows the earlier board in place of the current one. Editing waits
     /// for that view to end.
     pub(crate) fn shows_earlier(&self) -> bool {
-        self.open && self.shown == Shown::Earlier && self.report.is_some()
+        self.earlier_selected() && self.report.is_some()
     }
 
     /// The marks for a canvas that shows `target`.
     pub(crate) fn overlay(&self, target: BoardTarget) -> Option<Overlay> {
         let report = self.report.as_ref().filter(|report| self.open && report.target == target)?;
-        Some(Overlay { report: report.clone(), shown: self.shown, chosen: self.chosen })
+        Some(Overlay { report: report.clone(), shown: self.shown, chosen: self.chosen, earlier_hidden: None })
     }
 
     /// The card's content for `inspect_editor`: `null` while closed, otherwise the copy, what the
@@ -524,6 +564,7 @@ fn data_name(data: BoardData) -> &'static str {
         BoardData::Setup => "layers and stackup",
         BoardData::Rules => "design rules",
         BoardData::MatchingGroups => "length-matching groups",
+        BoardData::Waivers => "waived findings",
         BoardData::PourKeepouts => "pour keepouts",
         BoardData::ViaProtection => "via protection",
         BoardData::SilkscreenStyle => "silkscreen style",

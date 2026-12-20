@@ -68,7 +68,7 @@ fn export_archive(h: &mut Harness<'_, PcbApp>, params: Value) -> Archive {
 }
 
 /// The PCB fixture with live control running, as an MCP client sees it.
-fn live_harness<'a>() -> Harness<'a, PcbApp> {
+pub(super) fn live_harness<'a>() -> Harness<'a, PcbApp> {
     let mut h = board_harness();
     let ctx = h.ctx.clone();
     h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
