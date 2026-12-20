@@ -68,6 +68,33 @@ class CommandTypes(unittest.TestCase):
         with self.assertRaises(KeyError):
             generator.generate(snapshot({"$ref": "#/$defs/missing"}))
 
+    def test_default_open_record_but_not_required_clause(self):
+        params = {"type": "object", "required": ["id"]}
+        output = generator.generate(snapshot(params))
+        self.assertIn('"id": unknown;', output)
+        self.assertIn("[key: string]: unknown;", output)
+        closed = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"id": {"type": "string"}},
+            "allOf": [{"required": ["id"]}],
+        }
+        self.assertNotIn("[key: string]", generator.generate(snapshot(closed)))
+
+    def test_bare_object_guard_does_not_open_closed_branches(self):
+        branch = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        }
+        for keyword in ("oneOf", "anyOf", "allOf"):
+            with self.subTest(keyword=keyword):
+                output = generator.generate(snapshot({"type": "object", keyword: [branch]}))
+                self.assertIn('"id": string;', output)
+                self.assertNotIn("Record<string, unknown>", output)
+                self.assertNotIn("[key: string]", output)
+
     def test_exclusive_required_keys_keep_their_types(self):
         params = {
             "type": "object",

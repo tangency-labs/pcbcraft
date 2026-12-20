@@ -2183,6 +2183,7 @@ export interface CommandSignatures {
       "revision": unknown;
       "units": unknown;
       "version_date": unknown;
+      [key: string]: unknown;
     };
   }): unknown;
   "pcb.check_design"(options: {
@@ -7172,7 +7173,7 @@ export interface CommandSignatures {
     "expected_revision": number;
     "history_root_revision": number;
     "mode"?: ("replace" | "add" | "toggle");
-    "targets": Array<(Record<string, unknown> & ({
+    "targets": Array<(object & ({
       "board"?: never;
       "footprint"?: never;
       "kind": "terminal";

@@ -21,6 +21,33 @@ client["pcb.waive_finding"]({
 client["pcb.waive_finding"]({ ...waiver, finding: { kind: "short", at: { x_nm: 0, y_nm: 0 }, message: "Short" } });
 // @ts-expect-error only the finding is open, not its coordinates
 client["pcb.waive_finding"]({ ...waiver, finding: { kind: "short", items: ["a"], at: { x_nm: 0, y_nm: 0, z_nm: 0 } } });
+const profile = {
+  format: "pcbcraft-fabrication-profile/1", id: waiver.board, revision: 1,
+  name: "Synthetic", version_date: "2026-11-26", provenance: { document: "Example" },
+  units: { length: "nm", ratio: "1" },
+};
+client["pcb.check_capability"]({ profile: {
+  ...profile, constraints: {}, fabricator: "Example", process: "standard", offered_stackups: [],
+} });
+// @ts-expect-error extra profile keys cannot substitute for constraints
+client["pcb.check_capability"]({ profile: { ...profile, fabricator: "Example" } });
+
+interface TerminalTarget {
+  kind: "terminal";
+  project: string;
+  sheet: string;
+  symbol: string;
+  terminal: string;
+}
+declare const terminal: TerminalTarget;
+const inspection = { view: 1, expected_revision: 1, history_root_revision: 1 };
+const pad = { project: terminal.project, board: waiver.board, footprint: "footprint-1", pad: "1" };
+client["view.select_inspection"]({ ...inspection, targets: [terminal, { ...pad, kind: "pad" }] });
+// @ts-expect-error terminal addresses reject unknown fields
+client["view.select_inspection"]({ ...inspection, targets: [{ ...terminal, extra: true }] });
+// @ts-expect-error pad addresses reject unknown fields
+client["view.select_inspection"]({ ...inspection, targets: [{ ...pad, kind: "pad", extra: true }] });
+
 const edit = { document: 1, expected_revision: 1 };
 client["app.library_edit"]({ ...edit, action: { operation: "generate_courtyard", clearance_nm: 1000 } });
 client["app.library_edit"]({ ...edit, action: { operation: "edit_pins", changes: [{}] } });

@@ -133,7 +133,11 @@ class SchemaTypes:
         if not fields:
             return f"Record<string, {self.render(additional, root)}>"
         variants = list(self.tagged_fields(schema, root)) if additional is True else []
-        if variants or schema.get("additionalProperties") is True:
+        # Objects are open by default, but a typeless required-only clause
+        # must not add an index signature to its enclosing closed record.
+        if additional is True and (
+            variants or "additionalProperties" in schema or schema.get("type") == "object"
+        ):
             fields.append("[key: string]: unknown;")
         record = "{\n" + indent("\n".join(fields), "  ") + "\n}"
         return combine([record, *variants], "&")
@@ -180,7 +184,14 @@ class SchemaTypes:
                 return combine((self.render(dict(schema, type=t), root) for t in kind), "|")
             has_fields = "properties" in schema or "required" in schema
             if kind == "object" or (kind is None and has_fields):
-                parts.append(self.record(schema, root))
+                # A bare object guard must not give closed alternatives an
+                # index signature or require one on interface-typed inputs.
+                if not has_fields and "additionalProperties" not in schema and any(
+                    key in schema for key in ("oneOf", "anyOf", "allOf")
+                ):
+                    parts.append("object")
+                else:
+                    parts.append(self.record(schema, root))
             elif kind == "array":
                 parts.append(f"Array<{self.render(schema.get('items', True), root)}>")
             elif kind is not None:
