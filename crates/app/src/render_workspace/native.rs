@@ -150,7 +150,7 @@ pub(crate) struct State {
     /// The displayed substrate's box before centring, for picking and highlighting parts.
     #[cfg(not(target_arch = "wasm32"))]
     stock: Bounds,
-    /// Parts to frame on the next paint. A replacement preview can move them before then.
+    /// Parts to frame on the next paint that shows them. A partial preview may omit them.
     frame: Option<BTreeSet<u64>>,
     empty: bool,
     error: Option<String>,
@@ -453,6 +453,22 @@ impl State {
     fn selection_frame(&self, highlight: &BTreeSet<u64>) -> Option<Bounds> {
         let bounds = pick::union(&self.selection_boxes(highlight));
         (!bounds.is_empty()).then_some(bounds)
+    }
+
+    /// The worker repaints on the next upload. Wait for it rather than losing a zoom
+    /// during import, but don't let a missing part trigger a surprise zoom on a later edit.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_selection_frame(&mut self) -> Result<Option<Bounds>, &'static str> {
+        let Some(parts) = &self.frame else { return Ok(None) };
+        if let Some(bounds) = self.selection_frame(parts) {
+            self.frame = None;
+            return Ok(Some(bounds));
+        }
+        if self.displayed.is_none() && self.error.is_none() {
+            return Ok(None);
+        }
+        self.frame = None;
+        Err("Could not zoom to the selection: the selected parts are no longer visible in 3D")
     }
 
     /// Describe this read-only presentation to live clients.
@@ -892,6 +908,7 @@ impl PcbApp {
                         state.frame_source = None;
                         state.stock = Bounds::EMPTY;
                     }
+                    state.frame = None;
                     state.error = Some(error);
                 }
             }
@@ -1258,6 +1275,15 @@ impl PcbApp {
             let boxes = state.selection_boxes(&highlight);
             pan_to_selection(&mut state.camera, canvas, &cards, bounds, &boxes);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let selection_frame = if !state.fit && state.mesh.is_some() && state.pipeline.is_some() {
+            state.take_selection_frame().unwrap_or_else(|error| {
+                self.message = Some(error.into());
+                None
+            })
+        } else {
+            None
+        };
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
@@ -1286,9 +1312,7 @@ impl PcbApp {
                 state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(parts) = state.frame.take()
-                    && let Some(frame) = state.selection_frame(&parts)
-                {
+                if let Some(frame) = selection_frame {
                     fit_selection(&mut state.camera, &frame, canvas, &cards);
                     state.partial_fit = None;
                 }

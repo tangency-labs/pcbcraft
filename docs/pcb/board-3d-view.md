@@ -101,6 +101,9 @@ A desktop 3D render pane shares its board's selection with PCB Layout:
 - **Zoom to Selection** on the navigation bar, and `view.zoom_to_selection`
   addressed to the pane, frame the outlined parts in the current orientation.
   The button is disabled if there are no visible bodies or lands to frame.
+  If a preview update temporarily hides the selected parts after you request
+  a zoom, the view waits for them to appear. If the completed preview still
+  shows none of them, you get a message instead of a zoom.
 - `view.select_footprints` addressed to the pane selects in PCB Layout as a
   click does, with the same checks and messages. Reference selection
   (`element: "reference"`) needs a PCB view.

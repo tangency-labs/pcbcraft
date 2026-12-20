@@ -609,9 +609,16 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
     assert!((partial_boxes[0].center().x - mid_pt.x).abs() < 2.0, "{partial_boxes:?} vs {mid_pt:?}");
 
     let state = h.state_mut().views.active.render.as_mut().unwrap();
-    let parts = state.frame.take().unwrap();
+    // A partial upload with no visible lands must not consume the zoom. A later upload
+    // showing the part resolves it once, at the displayed pad rather than its old position.
+    let layers = state.frame_source.as_ref().unwrap().request.visible_layers;
+    state.frame_source.as_mut().unwrap().request.visible_layers = 0;
+    assert_eq!(state.take_selection_frame(), Ok(None));
+    assert_eq!(state.frame, Some(BTreeSet::from([bare])));
+    state.frame_source.as_mut().unwrap().request.visible_layers = layers;
     assert_ne!(partial_boxes, old_boxes);
-    assert_eq!(state.selection_frame(&parts), Some(partial_boxes[0]), "zoom follows the displayed pad, not the old or latest position");
+    assert_eq!(state.take_selection_frame(), Ok(Some(partial_boxes[0])));
+    assert_eq!(state.take_selection_frame(), Ok(None));
 
     // Drop the synthetic pending job and let the real preview rebuild settle to the final revision.
     {
@@ -626,6 +633,13 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
     let final_boxes = state.selection_boxes(&BTreeSet::from([bare]));
     assert_eq!(final_boxes.len(), 1);
     assert!((final_boxes[0].center().x - new_pt.x).abs() < 2.0, "{final_boxes:?} vs {new_pt:?}");
+
+    // A completed preview without the part reports failure instead of leaving a stale zoom.
+    let state = h.state_mut().views.active.render.as_mut().unwrap();
+    state.frame = Some(BTreeSet::from([bare]));
+    state.frame_source.as_mut().unwrap().request.visible_layers = 0;
+    assert!(state.take_selection_frame().unwrap_err().contains("no longer visible"));
+    assert_eq!(state.take_selection_frame(), Ok(None));
 }
 
 /// The box a selection highlights and frames follows its part through a move and its undo.
