@@ -883,7 +883,8 @@ copper layer is saved without the field.
 Format 99 accepts every format 98 record, each optional, drill and slot limits and waivers included, and requires a span.
 Every other header refuses the field. The writer checks for spans first. Builds whose newest board
 format is 98 or lower report such a board as saved by a newer release, and removing the last span
-returns the board to the format its other records need.
+returns the board to the format its other records need. They also refuse unsaved work recorded with
+such a board; the [advice for format 96](#reference-only-board-relations) applies here too.
 
 ### Straight-via teardrop intents
 

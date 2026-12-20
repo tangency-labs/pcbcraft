@@ -31,6 +31,13 @@ fn span(start: Uuid, end: Uuid) -> Value {
     json!({"start": start, "end": end})
 }
 
+/// The format of the saved board, after checking that the project opens again and saves the same.
+fn reopened_format(saved: &crate::persistence::Documents) -> Value {
+    assert_eq!(encode_documents(decode_documents(saved).unwrap()).unwrap(), *saved);
+    let (_, board) = saved.iter().find(|(path, _)| path.ends_with("board.json")).unwrap();
+    serde_json::from_slice::<Value>(board).unwrap()["format"].clone()
+}
+
 /// Either order of the ends gives the same span, the outer layers are no span, and one layer or a layer
 /// that isn't on the board is refused.
 #[test]
@@ -52,6 +59,7 @@ fn a_blind_via_is_saved_and_reopened() {
     run(&mut s, ADD_VIA, json!({"at": Point { x_nm: 0, y_nm: 0 }})).unwrap();
     let through = encode_documents(s.snapshot().unwrap()).unwrap();
     assert!(!through.values().any(|bytes| String::from_utf8_lossy(bytes).contains("\"span\"")));
+    assert_eq!(reopened_format(&through), "pcbcraft-board/59");
     run(&mut s, ADD_VIA, json!({"at": Point { x_nm: 5 * MM, y_nm: 0 }, "span": span(stack[1], stack[0])})).unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_ne!(through, saved);
@@ -84,7 +92,7 @@ fn a_blind_via_keeps_drill_limits() {
     let id = vias(&s)[0].id;
     run(&mut s, SET_VIA_SPAN, json!({"vias": [id], "span": null})).unwrap();
     let without = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(String::from_utf8_lossy(&without[&path]).contains("pcbcraft-board/98"));
+    assert_eq!(reopened_format(&without), "pcbcraft-board/98");
 }
 
 /// A via connects only the tracks on the layers it reaches, so tracks of two nets can cross its place
