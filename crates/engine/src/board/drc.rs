@@ -474,6 +474,12 @@ impl Findings {
     }
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(super) struct ConnectivityCounts {
+    pub airwires: usize,
+    pub missing: usize,
+}
+
 /// Report every unrouted ratsnest edge, each with the accepted net it belongs to. A net's
 /// display name is resolved once per check and reused for all its edges: an older baseline
 /// without stored names falls back to a scan of the net's terminals, which must not repeat
@@ -869,6 +875,11 @@ impl BoardView<'_> {
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
     pub(super) fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
+        self.check_design_with_connectivity(effective, page).0
+    }
+
+    /// Return the actual edge and missing-terminal counts from the same ratsnest used by DRC.
+    pub(super) fn check_design_with_connectivity(self, effective: super::rules::Effective, page: Page) -> (Report, Option<ConnectivityCounts>) {
         let rules = effective.values;
         let mut found = Findings::new(page.clone());
         let geometry = match self
@@ -878,7 +889,7 @@ impl BoardView<'_> {
             .and_then(|()| BoardGeometry::try_with_arcs(self))
         {
             Ok(geometry) => geometry,
-            Err(message) => return self.unsupported_geometry(&effective, page, message),
+            Err(message) => return (self.unsupported_geometry(&effective, page, message), None),
         };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let holes = holes::board_holes(self, &effective.hole_spacing);
@@ -898,7 +909,9 @@ impl BoardView<'_> {
             }
         }
 
-        push_unrouted(self, self.ratsnest(), &mut found);
+        let ratsnest = self.ratsnest();
+        let connectivity = ratsnest.as_ref().ok().map(|result| ConnectivityCounts { airwires: result.lines.len(), missing: result.missing.len() });
+        push_unrouted(self, ratsnest, &mut found);
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
@@ -923,7 +936,7 @@ impl BoardView<'_> {
         while !parallel.step(self, &geometry, 4096, &mut found) {}
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
 
-        found.finish(self, effective, class_rules)
+        (found.finish(self, effective, class_rules), connectivity)
     }
 
     /// Report each copper item in a footprint rule area that forbids its kind, unless the item is
