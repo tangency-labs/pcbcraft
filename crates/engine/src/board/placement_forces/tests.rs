@@ -219,6 +219,32 @@ fn shallow_minimum_is_located_in_position_not_just_cost() {
     }
 }
 
+/// Four unit-weight anchors at (10_000_000, ±1) and (510_000_000, ±2) nm have unique minimum
+/// at x = 176⅔ mm, y = 0. At the first midpoint (260_000_000, 0), naive f64 distance rounds
+/// dx² + dy² back to dx², collapsing the horizontal pull to zero 83⅓ mm away from the optimum.
+#[test]
+fn cancellation_prone_nearly_collinear_minimum_is_located_in_position() {
+    let offsets = [(10_000_000_i128, 1_i128), (10_000_000, -1), (510_000_000, 2), (510_000_000, -2)];
+    let expected = 530_000_000. / 3.;
+    for (a, b) in [(1_i128, 0_i128), (0, 1), (3, 4), (3, 7)] {
+        let anchors = offsets.map(|(x, y)| ((a * x - b * y, b * x + a * y), 1));
+        let (x, y) = optimal_offset(&weighted(&anchors));
+        assert!((x - a as f64 * expected).hypot(y - b as f64 * expected) < 100_000., "rot ({a}, {b}): got ({x}, {y})");
+    }
+    // Razor-edge non-optimal anchor at the origin: pull exceeds its weight by ~3e-16,
+    // so the true minimum lies at (33⅓ mm, 0) rather than at the origin.
+    let razor = weighted(&[
+        ((-100_000_000, 2), 1),
+        ((-100_000_000, -2), 1),
+        ((0, 0), 1),
+        ((100_000_000, 1), 1),
+        ((100_000_000, -1), 1),
+        ((100_000_000, 0), 1),
+    ]);
+    let (x, y) = optimal_offset(&razor);
+    assert!((x - 100_000_000. / 3.).hypot(y) < 100_000., "razor anchor: got ({x}, {y})");
+}
+
 /// Three anchors at the corners of an equilateral triangle meet at its centre.
 #[test]
 fn equilateral_triangle_meets_at_its_centre() {
