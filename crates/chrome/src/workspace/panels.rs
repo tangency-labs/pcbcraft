@@ -946,7 +946,11 @@ mod tests {
             let raw = egui::RawInput { screen_rect: Some(canvas), events, ..egui::RawInput::default() };
             let mut output = ctx.run_ui(raw, |ui| {
                 PanelStyle::Compact.publish(ui.ctx());
-                rect = panel.show_responsive(ui, Id::unique("responsive_drag"), "DRC", canvas, canvas, false, 344., "collapse", None, |_| {}).0;
+                rect = panel
+                    .show_responsive(ui, Id::unique("responsive_drag"), "DRC", canvas, canvas, false, 344., "collapse", None, |ui| {
+                        ui.allocate_space(vec2(100., 240.));
+                    })
+                    .0;
             });
             output.textures_delta.clear();
             rect
@@ -972,6 +976,7 @@ mod tests {
             rect = step(&mut panel, Vec::new());
         }
         assert!((rect.width() - 344.).abs() <= 1., "{rect:?}");
+        assert!(rect.height() >= 200., "{rect:?}");
         assert!(panel.lower_strip(canvas, 344., false).is_none());
         assert!(!panel.is_dragging());
 
