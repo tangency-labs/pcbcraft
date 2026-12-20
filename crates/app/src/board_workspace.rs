@@ -93,6 +93,27 @@ impl PcbApp {
         self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::MERGE_TRACKS, params));
     }
 
+    /// Preview the same selection and revision that confirmation will commit.
+    fn set_outline_from_selection(&mut self) {
+        let Some(target) = self.views.active.board.target else { return };
+        let drawings = self.views.active.board.drawing.selection();
+        if drawings.is_empty() {
+            return;
+        }
+        let mut params = serde_json::json!({"board":target.board,"drawings":drawings,"expected_revision":self.session.revision(),"dry_run":true});
+        match self.session.execute(pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS, &params) {
+            Ok(reply) => {
+                let report = &reply["outline_from_drawings"];
+                let loops = report["loops"].as_array().map_or(0, Vec::len);
+                let replaced = report["replaced"].as_array().map_or(0, Vec::len);
+                params["dry_run"] = false.into();
+                self.message = None;
+                self.dialog = Dialog::OutlinePreview { view: self.views.active.id(), params, loops, replaced };
+            }
+            Err(error) => self.message = Some(error.to_string()),
+        }
+    }
+
     /// Present the requested document here, beside it, or directly in a native window. Target
     /// changes cancel old input and retain each workspace's camera without creating document edits.
     pub(super) fn open_workspace(&mut self, workspace: Workspace, placement: Placement, ctx: &egui::Context) {
@@ -345,6 +366,15 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::StraightenTracks(_)),
             menu_check: None,
         };
+        let set_outline = RibbonTool {
+            icon: ToolIcon::Zone,
+            label: "Set Board Outline from Selection",
+            description: "Replace the board outline with the selected graphics",
+            shortcut: "",
+            enabled: idle && !editing && !self.views.active.board.drawing.selection().is_empty(),
+            active: false,
+            menu_check: None,
+        };
         let count = self.views.active.board.selection.len();
         let aligns: Vec<RibbonTool> = ALIGNMENTS
             .iter()
@@ -394,7 +424,7 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::CopyLayout(_)),
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout]).collect();
+        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout, set_outline]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -407,6 +437,7 @@ impl PcbApp {
             Some(index) if index == 7 + ALIGNMENTS.len() => self.swap_footprints(),
             Some(index) if index == 8 + ALIGNMENTS.len() => self.tidy_reference_text(),
             Some(index) if index == 9 + ALIGNMENTS.len() => self.begin_copy_layout(),
+            Some(index) if index == 10 + ALIGNMENTS.len() => self.set_outline_from_selection(),
             _ => {}
         }
     }
@@ -460,12 +491,25 @@ impl PcbApp {
             },
             self.output_setup_tool(),
         ];
-        match workspace::ribbon_group(ui, "Board", &tools) {
+        let menu = [RibbonTool {
+            icon: ToolIcon::Annotate,
+            label: "Renumber by position…",
+            description: "Preview and apply schematic reference renumbering in board order",
+            shortcut: "",
+            enabled: enabled
+                && self.views.active.input(&self.session).is_some()
+                && !self.views.active.board.editing_footprint()
+                && crate::board_renumber::source_available(&self.views.active),
+            active: matches!(self.dialog, Dialog::BoardRenumber(_)),
+            menu_check: None,
+        }];
+        match workspace::ribbon_group_with_menu(ui, "Board", &tools, &menu) {
             Some(0) => self.message = self.begin_board_update(self.views.active.id()).err(),
             Some(1) => self.begin_board_setup(self.views.active.id()),
             Some(2) => self.refill_zones(ui.ctx()),
             Some(3) => self.unfill_zones(ui.ctx()),
             Some(4) => self.begin_output_setup(),
+            Some(5) => self.message = self.begin_board_renumber(self.views.active.id()).err(),
             _ => {}
         }
     }
@@ -988,7 +1032,7 @@ impl PcbApp {
         }
     }
 
-    /// Expose setup, package review and saved output recipes from the PCB Layout workspace.
+    /// Expose setup, DXF export, package review and saved output recipes from the PCB Layout workspace.
     fn board_manufacture_tab(&mut self, ui: &mut Ui) {
         let board = self.views.active.board.target.map(|target| target.board);
         let setup_tool = self.output_setup_tool();
@@ -1040,11 +1084,22 @@ impl PcbApp {
                 )
             })
             .collect();
-        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, review], &recipe_tools) {
+        let test_points = RibbonTool {
+            icon: ToolIcon::Pad,
+            label: "Test Points",
+            description: "Choose test points for many nets from existing pads and vias",
+            shortcut: "",
+            enabled: board.is_some() && matches!(self.dialog, Dialog::None | Dialog::TestPoints(_)),
+            active: matches!(self.dialog, Dialog::TestPoints(_)),
+            menu_check: None,
+        };
+        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, self.dxf_tool(), review, test_points], &recipe_tools) {
             Some(0) => self.begin_output_setup(),
-            Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
+            Some(1) => self.begin_dxf(),
+            Some(2) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
+            Some(3) => self.begin_choose_test_points(),
             Some(index) => {
-                if let Some((recipe, _, _, _)) = recipes.get(index - 2) {
+                if let Some((recipe, _, _, _)) = recipes.get(index - 4) {
                     self.export_fabrication_recipe(ui.ctx(), *recipe);
                 }
             }
@@ -1514,6 +1569,10 @@ impl PcbApp {
                 .reference_check
                 .location(&self.session, project.target, Self::reference_check_selection(view, project))
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+            test_points: match &self.dialog {
+                Dialog::TestPoints(edit) if edit.view == id => Some(edit),
+                _ => None,
+            },
             straighten: match &self.dialog {
                 // A proposal made from an earlier project snapshot is not drawn.
                 Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {

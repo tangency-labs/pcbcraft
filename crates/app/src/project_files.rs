@@ -301,7 +301,6 @@ pub(super) enum Update {
 
 impl ProjectFiles {
     /// Open recovered work as a new, unsaved history root, with no previous destination.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn adopt_recovery(&mut self, session: &mut Session, prepared: pcbcraft_engine::PreparedOpen) -> bool {
         if !session.open_prepared_if_empty(prepared) {
             return false;
@@ -327,6 +326,13 @@ impl ProjectFiles {
             .as_ref()
             .filter(|saved| saved.target.format() == "folder" && session.project().is_some_and(|project| saved.snapshot.same_document(project)))
             .map(|saved| saved.target.path())
+    }
+
+    /// The folder or archive the open project was opened from or saved to.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn saved_path(&self, session: &Session) -> Option<&std::path::Path> {
+        let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
+        Some(saved.target.path())
     }
 
     /// Supply a local-copy discriminator only after a project has a successfully adopted file.

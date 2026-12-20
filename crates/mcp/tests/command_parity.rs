@@ -17,6 +17,9 @@ use pcbcraft_mcp::{
 };
 use serde_json::{Value, json};
 
+#[path = "command_parity/remainder/mod.rs"]
+mod remainder;
+
 /// An idle editor that owns a separate project session and cannot run window commands.
 struct IdleEditor(Session);
 
@@ -299,6 +302,10 @@ impl Coverage {
             if params.get("expected_revision") == Some(&Value::Null) {
                 params["expected_revision"] = json!(revision);
             }
+            if id == "pcb.apply_reference_rename" {
+                let report = pair.same_reply("engine.execute", json!({"command":"pcb.preview_reference_renumber","params":{"board":params["board"],"expected_revision":revision},"inspect":false}));
+                params["token"] = report["back_annotation_preview"]["token"].clone();
+            }
             let list_parameters = |pair: &mut Pair| {
                 pair.same_reply("engine.execute", json!({"command":"parameter.list","params":{"scope":"project"}}))["parameters"].clone()
             };
@@ -309,6 +316,17 @@ impl Coverage {
             let inspect = matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | CaptureEdit | PreparedClipboard { .. });
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
+                Payload("draft") if id == "library.generate_symbol_from_pin_table" => {
+                    let (mut headless, mut live) = pair.replies("engine.execute", &request);
+                    // Each new symbol gets a fresh authoring ID. Compare everything else.
+                    for reply in [&mut headless, &mut live] {
+                        let item = engine::authoring::Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+                        assert!(item.id.starts_with("item-"));
+                        reply["item"]["id"] = json!("<new-symbol>");
+                    }
+                    assert_eq!(headless, live, "{id} reply");
+                    (headless, None)
+                }
                 Payload(payload @ ("radius_route" | "guide_route")) => {
                     let (mut headless, mut live) = pair.replies("engine.execute", &request);
                     // A dry run allocates a disposable arc UUID. Compare every geometric and
@@ -435,6 +453,11 @@ impl Coverage {
                 Payload(field) => assert!(!reply[field].is_null(), "{id} did not return {field}"),
                 Read | PreparedClipboard { .. } => assert!(!reply.is_null(), "{id} returned no result"),
             }
+            match id {
+                "library.where_used" => assert_eq!(reply["instances"].as_array().map(Vec::len), Some(3)),
+                "pcb.inspect_layer_groups" => assert_eq!(reply["layer_groups"]["outer"].as_array().map(Vec::len), Some(2)),
+                _ => {}
+            }
             assert!(self.0.insert(id), "duplicate parity case: {id}");
         }
     }
@@ -500,6 +523,7 @@ fn schematic_cases(coverage: &mut Coverage) {
     let sheet = &state["project"]["sheets"][0]["id"];
     let label = &state["project"]["schematic"]["net_labels"][0]["id"];
     let wire = &state["project"]["schematic"]["wires"][0]["id"];
+    let comment = seed(&mut s, "comment.add", json!({"object":{"symbol":a},"text":"Check the value","author":"Ada"}))["comment"].clone();
     let line = json!({"kind":"line","points":[{"x_nm":0,"y_nm":20_320_000},{"x_nm":5_080_000,"y_nm":20_320_000}]});
     let drawn = seed(&mut s, "schematic.place_graphic", json!({"shape":line}));
     let graphic = drawn["project"]["schematic"]["graphics"][0]["id"].clone();
@@ -534,6 +558,10 @@ fn schematic_cases(coverage: &mut Coverage) {
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
     let symbols = json!({"symbols":[isolated],"wires":[]});
+    // All three placed resistors pin the same symbol revision.
+    let definition = &project.components().next().unwrap().definition;
+    let where_used = json!({"library":definition.library,"kind":"symbol","definition":definition.id,"definition_revision":definition.revision()});
+    coverage.run(&s, &[("library.where_used", Read, where_used)]);
     let land_pattern_check = json!({
         "library": "basic-components",
         "definition": "resistor-0603",
@@ -560,6 +588,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("library.available_revisions", Read, json!({})),
             ("library.check_land_pattern_deviation", Payload("report"), land_pattern_check),
             ("library.generate_land_pattern_footprint", Payload("item"), land_pattern_footprint),
+            ("library.generate_symbol_from_pin_table", Payload("draft"), json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"})),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
             ("library.review_package_map", Payload("packages"), json!({"record":review_part,"package":"0402"})),
@@ -632,6 +661,9 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("sheet.set_template", Edit, json!({"sheet":sheet,"template":null,"expected_revision":null})),
             ("simulation.set_setup", Edit, json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":null})),
             ("template.list", Read, json!({})),
+            ("comment.delete", EditReport("comment"), json!({"comment":comment,"expected_revision":null})),
+            ("comment.list", Payload("comments"), json!({"resolved":false})),
+            ("comment.set_resolved", EditReport("comment"), json!({"comment":comment,"resolved":true,"expected_revision":null})),
         ],
     );
     // Run history commands against history created by the adapters, not the fixture session.
@@ -801,6 +833,8 @@ fn board_cases(coverage: &mut Coverage) {
         &[
             ("pcb.check_heights", Payload("height_check"), json!({"board":board,"max_nm":2_000_000,"heights":{}})),
             ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
+            ("pcb.inspect_layer_groups", Read, json!({"board":board})),
+            ("pcb.inspect_zone_fill", Read, json!({"board":board})),
             (
                 "pcb.calculate_impedance",
                 Payload("impedance"),
@@ -814,6 +848,7 @@ fn board_cases(coverage: &mut Coverage) {
                 }),
             ),
             ("pcb.board_statistics", Payload("statistics"), json!({"board":board,"format":"csv"})),
+            ("pcb.board_mass", Payload("mass"), json!({"board":board,"laminate_density_kg_m3":1900})),
         ],
     );
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
@@ -846,6 +881,15 @@ fn board_cases(coverage: &mut Coverage) {
         json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":6_000_000,"y_nm":8_000_000}),
     );
     let footprint = &state["project"]["board"]["footprints"][0]["id"];
+    seed(&mut s, "schematic.set_symbol_fields", json!({"symbol":symbol,"reference":"R9"}));
+    coverage.run(
+        &s,
+        &[
+            ("pcb.preview_reference_renumber", Payload("back_annotation_preview"), json!({"board":board,"expected_revision":null})),
+            ("pcb.apply_reference_rename", Edit, json!({"board":board,"expected_revision":null})),
+        ],
+    );
+    seed(&mut s, "schematic.set_symbol_fields", json!({"symbol":symbol,"reference":"R1"}));
     let items = json!({"footprints":[footprint]});
     let mut setup = state["project"]["board"]["setup"].clone();
     setup["layers"].as_array_mut().unwrap().iter_mut().find(|layer| layer["id"] == *copper).unwrap()["name"] = json!("Signal copper");
@@ -864,7 +908,9 @@ fn board_cases(coverage: &mut Coverage) {
                 json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
+            ("pcb.export_dxf", Payload("dxf"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
+            ("pcb.export_fabrication_drawing", Payload("file"), json!({})),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             (
@@ -999,6 +1045,39 @@ fn board_cases(coverage: &mut Coverage) {
         &s,
         &[(pcbcraft_engine::board::via_nets::INSPECT_VIA_CONTACTS, Payload("vias"), json!({"board":board,"vias":[via],"expected_revision":null}))],
     );
+}
+
+/// Resolve a named schematic bus to its board connections and pads through both dispatchers.
+fn bus_selection_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let g = pcbcraft_engine::schematic::GRID_NM;
+    for (row, name) in ["D0", "D1"].into_iter().enumerate() {
+        let y_sch = (row as i64) * 10 * g;
+        seed(&mut s, "schematic.place_resistor", json!({"sheet":sheet.id(),"x_nm":0,"y_nm":y_sch}));
+        let left = s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().clone();
+        seed(&mut s, "schematic.place_resistor", json!({"sheet":sheet.id(),"x_nm":20 * g,"y_nm":y_sch}));
+        let right = s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().clone();
+        for pin in [left.terminals()[1], right.terminals()[0]] {
+            let at = s.project().unwrap().for_sheet(sheet).unwrap().terminal_position(pin).unwrap();
+            seed(&mut s, "schematic.place_net_label", json!({"sheet":sheet.id(),"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+        let y_board = 5_000_000 + (row as i64) * 2_000_000;
+        for (symbol, x_nm) in [(left.id(), 5_000_000_i64), (right.id(), 15_000_000_i64)] {
+            seed(
+                &mut s,
+                "pcb.place_footprint",
+                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":y_board}),
+            );
+        }
+    }
+    seed(&mut s, "schematic.place_net_label", json!({"sheet":sheet.id(),"name":"D[0..1]","style":"bus","x_nm":0,"y_nm":-20 * g}));
+    seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    seed(&mut s, pcbcraft_engine::board::update::INITIALIZE_BASELINE, json!({}));
+    coverage
+        .run(&s, &[("pcb.resolve_bus_connections", Payload("members"), json!({"board":board,"bus":{"name":"D[0..1]"},"expected_revision":null}))]);
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.
@@ -1151,6 +1230,8 @@ fn replication_cases(coverage: &mut Coverage) {
             ("pcb.copy_block_layout", EditWith(&["dragged_tracks", "courtyard_overlaps", "block_layout"]), copy),
         ],
     );
+    let tie = json!({"ties":[{"capacitor":components[0],"part":components[1],"pins":["1"]}],"expected_revision":null});
+    coverage.run(&s, &[("decoupling.edit", EditReport("decoupling"), tie), ("decoupling.inspect", Payload("decoupling"), json!({}))]);
 }
 
 /// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.
@@ -1222,6 +1303,39 @@ fn arc_cases(coverage: &mut Coverage) {
     assert!(coverage.0.insert("pcb.transform_arc_tracks"));
 }
 
+fn pin_function_case(coverage: &mut Coverage) {
+    use pcbcraft_engine::library::{SYMBOL_FORMAT_V5, sources::symbol_digest};
+    let mut symbol: Value = serde_json::from_str(include_str!("../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+    symbol["format"] = json!(SYMBOL_FORMAT_V5);
+    for terminal in symbol["terminals"].as_array_mut().unwrap() {
+        if terminal["id"] == "2" || terminal["id"] == "5" {
+            terminal["alternates"] = json!([{"name":"ADC_IN","electrical_type":"input"}]);
+        }
+    }
+    let mut s = Session::default();
+    s.execute("project.new", &json!({})).unwrap();
+    let documents = json!({"library.json":include_str!("../../../examples/native-parts/library.json"),"symbols/dual.json":symbol.to_string()});
+    s.execute("library.load_source", &json!({"source":"parity-units","documents":documents})).unwrap();
+    let digest = symbol_digest(&s.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap()).unwrap();
+    for (unit, x_nm) in [("a", 0), ("b", 25_400_000)] {
+        seed(
+            &mut s,
+            "schematic.place_symbol",
+            json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+                "definition_digest":digest,"unit":unit,"x_nm":x_nm,"y_nm":0}),
+        );
+    }
+    let part = s.project().unwrap().symbols()[0].component_id();
+    coverage.run(
+        &s,
+        &[(
+            "part_instances.set_pin_function",
+            EditReport("pin_function_change"),
+            json!({"target":{"part":part,"terminal":"2"},"function":"ADC_IN","expected_revision":null}),
+        )],
+    );
+}
+
 // These commands remain outside the paired cases of this partial slice, not necessarily
 // unavailable. Keep the reasons attached to the IDs so gaps cannot go unreported.
 const EXCLUSIONS: &[(&str, &[&str])] = &[
@@ -1234,6 +1348,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.check_design",
             "pcb.check_reference_copper",
             "pcb.delete_tracks",
+            "pcb.escape_pads",
             "pcb.move_tracks",
             "pcb.reshape_tracks",
             "pcb.set_arc_tracks",
@@ -1248,6 +1363,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "project.new",
             "nets.promote",
             "pcb.add_zone",
+            "pcb.set_outline_from_drawings",
             "pcb.apply_plane_zone",
             "pcb.create_board",
             "pcb.initialize_board_setup",
@@ -1329,6 +1445,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.move_wire_segment",
         ],
     ),
+    ("each reply allocates its own ID and time", &["comment.add", "comment.reply"]),
     ("requires each adapter's own reviewed annotation plan", &["annotate.apply"]),
     ("no paired pin-table input and diagnostic expectations", &["library.preview_pin_table"]),
     ("no paired fixture with a net spanning sheets", &["nets.sheet_overview", "project.page_references"]),
@@ -1350,7 +1467,6 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "library.preview_adoption",
             "library.preview_footprint_revision",
             "library.read_symbol",
-            "library.where_used",
             "nets.create_pair",
             "nets.inspect_appearance",
             "nets.remove_pair",
@@ -1358,7 +1474,6 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "nets.set_properties",
             "nets.update_pair",
             "part.inspect_fields",
-            "part_instances.set_pin_function",
             "pcb.add_relation",
             "pcb.analyze_track_capacity",
             "pcb.analyze_voltage_drop",
@@ -1373,10 +1488,8 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.export_assembly",
             "pcb.fanout_pads",
             "pcb.feature_catalog",
-            "pcb.inspect_layer_groups",
             "pcb.inspect_model_states",
             "pcb.inspect_region",
-            "pcb.inspect_zone_fill",
             "pcb.measure_routes",
             "pcb.merge_tracks",
             "pcb.place_near_pad",
@@ -1436,9 +1549,11 @@ fn command_parity_catalog_and_successful_cases() {
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);
+    bus_selection_cases(&mut coverage);
     circular_guide_cases(&mut coverage);
     arc_cases(&mut coverage);
     placement_cases(&mut coverage);
+    pin_function_case(&mut coverage);
     assembly_cases(&mut coverage);
     replication_cases(&mut coverage);
     local_footprint_cases(&mut coverage);
