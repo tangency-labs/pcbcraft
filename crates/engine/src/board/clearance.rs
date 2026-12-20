@@ -607,9 +607,11 @@ impl ClearanceQuery {
     }
     /// Probe and obstacle keep separate class preferences; only their spacing requirements combine.
     pub(super) fn membership_clearance(&self, left: &[usize], right: &[usize]) -> i64 {
-        self.net_rules.as_ref().map_or(self.authority.rules.values.clearance_nm, |rules| {
-            crate::net_classes::pair_clearance(rules.clearance(left), rules.clearance(right))
-        })
+        self.net_rules.as_ref().map_or(self.authority.rules.values.clearance_nm, |rules| rules.between(left, right))
+    }
+    /// Net classes projected onto these memberships, empty when the snapshot has no class rules.
+    pub(super) fn membership_classes(&self, members: &[usize]) -> Vec<Uuid> {
+        self.net_rules.as_ref().map_or_else(Vec::new, |rules| rules.classes(members))
     }
     /// Combine the probe's class rule with the addressed pad or copper obstacle's request.
     pub(super) fn obstacle_clearance(&self, probe: &[usize], obstacle: &Object) -> i64 {

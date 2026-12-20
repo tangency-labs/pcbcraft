@@ -570,6 +570,20 @@ impl Project {
         (at.is_some(), at)
     }
 
+    /// The identity a comment stores for the net that `endpoint` is on. `None` when the endpoint is
+    /// on no net, or on one without a stored identity.
+    pub fn net_identity_at(&self, endpoint: WireEndpoint) -> Option<Uuid> {
+        let row = self.borrowed_electrical_connectivity().net_index_for_endpoint(endpoint)?;
+        self.persistent_net_ids().ok()?.get(row).copied().flatten()
+    }
+
+    /// The names of the nets that have a stored identity.
+    pub fn net_identity_names(&self) -> BTreeMap<Uuid, String> {
+        let graph = self.borrowed_electrical_connectivity();
+        let ids = self.persistent_net_ids().unwrap_or_default();
+        ids.into_iter().enumerate().filter_map(|(row, id)| Some((id?, graph.net_name(row)))).collect()
+    }
+
     /// Whether the net with this stored identity has a pin, label or sheet pin on `sheet`. A net can
     /// be on several sheets.
     pub fn net_is_on_sheet(&self, id: Uuid, sheet: Uuid) -> bool {
