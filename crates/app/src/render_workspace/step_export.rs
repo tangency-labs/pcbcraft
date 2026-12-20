@@ -526,7 +526,7 @@ fn copper_solids<S: Stop>(board: BoardView<'_>, thickness_nm: i64, stop: &S) -> 
                     }
                 }
             }
-            for via in board.vias() {
+            for via in board.vias().iter().filter(|via| via.reaches(*id)) {
                 pieces.push(Regions::circle(board1_xy(via.at), via.diameter_nm)?);
             }
             for zone in fill.iter().flat_map(|fill| fill.zones.iter()).filter(|zone| zone.layer == *id) {
@@ -539,7 +539,11 @@ fn copper_solids<S: Stop>(board: BoardView<'_>, thickness_nm: i64, stop: &S) -> 
             }
             let mut material = Regions::union_all(&pieces)?;
             let depth = if side == Side::Front { 0 } else { thickness_nm };
-            let holes = copper::drill_at_depth(&drills, &recesses, depth, thickness_nm);
+            let mut holes = copper::drill_at_depth(&drills, &recesses, depth, thickness_nm);
+            // The substrate drill set contains through holes only. Open a blind via just on its entry face.
+            for via in board.vias().iter().filter(|via| via.span.is_some() && via.reaches(*id)) {
+                holes.to_mut().insert((board1_xy(via.at), via.drill_nm));
+            }
             let extent = holes.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
             copper::subtract_drills(&mut material, &holes, extent)?;
             copper::subtract_slots(&mut material, &slots)?;

@@ -249,6 +249,38 @@ fn unavailable_pours_are_not_absent_or_intentionally_removed() {
 }
 
 #[test]
+fn outer_copper_only_opens_the_reached_face_of_a_blind_via() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let stack: Vec<_> = setup.copper_stack().map(|copper| copper.layer).collect();
+    let front = setup.layers().iter().find(|layer| layer.id == stack[0]).unwrap().name.clone();
+    for (x, start, end) in [(0, 0, 1), (2_000_000, 1, 2)] {
+        apply(
+            &mut session,
+            pcbcraft_engine::ADD_VIA,
+            json!({"at":{"x_nm":x,"y_nm":0},"span":{"start":stack[start],"end":stack[end]},"via_diameter_nm":600_000,"via_drill_nm":300_000}),
+        );
+    }
+    let solids = super::copper_solids(board_view(&session), 1_600_000, &super::Never).unwrap_or_else(|_| panic!("cannot build via copper"));
+    assert_eq!(solids.len(), 1);
+    assert_eq!(solids[0].0, front);
+    // The sole foil's upper face must be an annulus, not a filled disc or a second buried land.
+    let mesh = pcbcraft_geometry::substrate::tessellate(&solids[0].1, 1_000).unwrap();
+    let mut area = 0.;
+    for triangle in mesh.triangles {
+        let [a, b, c] = triangle.map(|i| mesh.positions_nm[i as usize]);
+        if a[2] > 0 && a[2] == b[2] && b[2] == c[2] {
+            let twice = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            area += twice.abs() as f64 / 2.;
+        }
+    }
+    let expected = std::f64::consts::PI * (300_000_f64.powi(2) - 150_000_f64.powi(2));
+    assert!((area - expected).abs() < expected * 0.02, "{area} vs {expected}");
+}
+
+#[test]
 fn via_teardrops_refuse_only_copper_even_without_zones() {
     use pcbcraft_engine::board::{
         rules::Values,
