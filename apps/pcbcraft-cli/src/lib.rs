@@ -44,6 +44,7 @@ mod inspection;
 mod merge;
 mod new_output;
 mod recovery;
+mod rules;
 
 use new_output::NewOutput;
 
@@ -105,6 +106,18 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         package OURS to replace it. When both copies changed the same thing, the
                         conflicts are listed, nothing is written and the exit status is 3; --ours or
                         --theirs takes that side's version instead.
+       pcbcraft-cli rules export PROJECT OUTPUT.json
+                        Write the board rules, net classes and design rules of a project to a new
+                        file. The project is never changed.
+       pcbcraft-cli rules preview PROJECT RULES.json [--remove-missing] [--looser]
+                        List what importing the rules would change. Exits with 3 when the import
+                        would be refused, after listing why. The project is never changed.
+       pcbcraft-cli rules import PROJECT RULES.json OUTPUT [--remove-missing] [--looser]
+                        Write a copy of the project with the rules to OUTPUT, a new folder or .pc
+                        package, and list what changed. A refused import writes nothing and exits
+                        with 3. --remove-missing also removes net classes and design rules the file
+                        does not have. --looser applies limits looser than the project's, which are
+                        kept otherwise.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]
@@ -171,6 +184,12 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 Err(error) => Err(error),
             }
         }
+        [command, rest @ ..] if command == "rules" => match rules::run(rest) {
+            Some(Ok(true)) => Ok(()),
+            Some(Ok(false)) => return ExitCode::from(checks::FINDINGS_EXIT),
+            Some(Err(error)) => Err(error),
+            None => return usage_error(),
+        },
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
