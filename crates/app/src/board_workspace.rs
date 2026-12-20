@@ -433,11 +433,8 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::FootprintArray(_)),
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge, straighten]
-            .into_iter()
-            .chain(aligns)
-            .chain([circle, swap, tidy, copy_layout, set_outline, footprint_array])
-            .collect();
+        let menu: Vec<_> =
+            [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout, set_outline, footprint_array]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
