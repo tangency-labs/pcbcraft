@@ -137,7 +137,8 @@ enum Bytes {
     Library,
 }
 
-/// A pinned record still to read, where its bytes come from, and the rows it decides.
+/// A pinned record still to read, where its bytes come from, and the rows it decides. A record that
+/// some packages are assigned and others get as a footprint default makes two of these.
 pub struct PlacedModel {
     pub record: Arc<ModelRecord>,
     bytes: Bytes,
@@ -220,15 +221,18 @@ pub(crate) fn imported_record(asset: &super::footprint_assets::Asset, size: u64)
     }
 }
 
+/// Models to read, with those assigned to a package before footprint defaults, so that a 3D view
+/// that can't show everything leaves out defaults first.
+type Reads = BTreeMap<(bool, ModelGroupKey), PlacedModel>;
+
+/// The leading key of an assigned model in [`Reads`], and of a footprint default.
+const ASSIGNED: bool = false;
+const DEFAULT: bool = true;
+
 impl Project {
     /// Group visible footprint bodies by digest while retaining each independent transform.
     /// A native binding or explicitly selected library default takes precedence.
-    fn place_imported(
-        &self,
-        fp: &super::definition::FootprintDefinition,
-        placement: ModelPlacement,
-        reads: &mut BTreeMap<ModelGroupKey, PlacedModel>,
-    ) -> Option<ModelMode> {
+    fn place_imported(&self, fp: &super::definition::FootprintDefinition, placement: ModelPlacement, reads: &mut Reads) -> Option<ModelMode> {
         let mut placed = None;
         for body in &fp.imported_body_models {
             use super::footprint_assets::{MediaType, Storage};
@@ -240,7 +244,7 @@ impl Project {
             let Some(bytes) = (if embedded { self.asset_payloads.get(&asset.path) } else { self.linked_steps.get(&asset.sha256) }) else { continue };
             let record = imported_record(asset, bytes.len() as u64);
             placed = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
-            let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
+            let group = reads.entry((DEFAULT, ModelGroupKey::new(&record, embedded))).or_insert_with(|| PlacedModel {
                 record: Arc::new(record),
                 bytes: if embedded { Bytes::Embedded(bytes.clone()) } else { Bytes::Linked(bytes.clone()) },
                 placements: Vec::new(),
@@ -266,7 +270,8 @@ impl Project {
     }
 
     /// Resolve the board's package bindings once per exact record. Missing records
-    /// and unavailable embedded assets have no geometry to draw.
+    /// and unavailable embedded assets have no geometry to draw. Assigned models come before
+    /// footprint defaults, and a record used both ways comes twice with the same group key.
     pub fn placed_models(&self) -> Vec<PlacedModel> {
         self.model_rows(None, true).1
     }
@@ -286,7 +291,7 @@ impl Project {
     /// where they come from and the rows that wait for it.
     fn model_rows(&self, catalog: Option<&Catalog>, include_packaged: bool) -> (Vec<Row>, Vec<PlacedModel>) {
         let mut rows = Vec::new();
-        let mut reads: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
+        let mut reads = Reads::new();
         for footprint in self.board.footprints() {
             let owner = footprint.schematic_owner();
             // A footprint whose component was deleted keeps its owner and accepted reference
@@ -312,7 +317,7 @@ impl Project {
                 scale_ppm: None,
                 kicad_rotation: false,
             };
-            let (record, alignment, embedded) = match package.and_then(|p| p.model.as_ref()) {
+            let (record, alignment, embedded, rank) = match package.and_then(|p| p.model.as_ref()) {
                 Some(ModelBinding::NoBody {}) => {
                     row.state = State::NoBody;
                     rows.push(row);
@@ -327,7 +332,7 @@ impl Project {
                         continue;
                     };
                     let embedded = self.model_storage.mode(model) == ModelMode::Embed && record.redistribution == Redistribution::Allowed;
-                    (record.clone(), *alignment, embedded)
+                    (record.clone(), *alignment, embedded, ASSIGNED)
                 }
                 None => {
                     let Some(fp) = footprint.key().and_then(|k| self.board.definitions.get(&k)) else {
@@ -350,7 +355,7 @@ impl Project {
                     row.model = Some(link.model.clone());
                     row.mode = Some(ModelMode::Link);
                     match link.resolve(catalog) {
-                        Ok(record) => (record, link.alignment, false),
+                        Ok(record) => (record, link.alignment, false, DEFAULT),
                         Err(reason) => {
                             row.state = State::RecordMissing;
                             row.reason = Some(reason);
@@ -362,7 +367,7 @@ impl Project {
             };
             row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
             let mut place = |bytes| {
-                let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
+                let group = reads.entry((rank, ModelGroupKey::new(&record, embedded))).or_insert_with(|| PlacedModel {
                     record: record.clone(),
                     bytes,
                     placements: Vec::new(),

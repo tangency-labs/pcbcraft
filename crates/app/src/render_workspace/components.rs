@@ -67,6 +67,17 @@ fn local_mesh(
 mod browser;
 
 impl Bodies {
+    /// Add a model's placements, to the ones it already has if it is both assigned and a default.
+    fn place(&mut self, model: &PlacedModel, local: Arc<Vec<Triangle>>, kept: usize) {
+        let group = self.groups.entry(model.group_key()).or_insert_with(|| Group {
+            #[cfg(not(target_arch = "wasm32"))]
+            record: Arc::clone(&model.record),
+            local,
+            placements: Vec::new(),
+        });
+        group.placements.extend_from_slice(&model.placements[..kept]);
+    }
+
     /// Read each pinned record once on the scene worker. A failed model never leaves
     /// partial geometry behind or prevents the rest of the board from rendering.
     #[cfg(not(target_arch = "wasm32"))]
@@ -135,6 +146,8 @@ impl Bodies {
                         progress(&result);
                     }
                     job.join().ok().flatten()
+                } else if let Some(group) = result.groups.get(&model.group_key()) {
+                    Some(Arc::clone(&group.local))
                 } else {
                     local_mesh(model, catalog, previous, disk, || progress(&result))
                 };
@@ -146,8 +159,7 @@ impl Bodies {
                 result.skipped += count - kept;
                 if kept > 0 {
                     remaining -= kept * local.len();
-                    let placements = model.placements[..kept].to_vec();
-                    result.groups.insert(model.group_key(), Group { record: Arc::clone(&model.record), local, placements });
+                    result.place(model, local, kept);
                 }
             }
         });
@@ -243,6 +255,20 @@ fn native_component_axes_follow_both_board_faces() {
         check(Vec3::Y * 2., origin - Vec3::Y * 2.);
         check(Vec3::Z, origin + Vec3::X * sign);
     }
+}
+
+/// A record that is assigned to some packages and the default of others keeps both placements.
+#[test]
+fn a_model_used_twice_keeps_all_its_placements() {
+    let project = crate::example_projects::find("dual-led").unwrap().decode().unwrap();
+    let models = project.placed_models();
+    let (model, count) = (&models[0], models[0].placements.len());
+    let mut bodies = Bodies::default();
+    for _ in 0..2 {
+        bodies.place(model, Arc::default(), count);
+    }
+    assert_eq!(bodies.groups.len(), 1);
+    assert_eq!(bodies.groups[&model.group_key()].placements.len(), 2 * count);
 }
 
 /// Exercise the desktop STEP reader and board placement path after the source disappears.

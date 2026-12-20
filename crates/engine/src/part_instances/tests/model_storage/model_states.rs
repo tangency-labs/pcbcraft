@@ -271,3 +271,34 @@ fn footprint_default_only_fills_packages_without_an_explicit_choice() {
         assert!(group.read(catalog).is_ok());
     }
 }
+
+/// The 3D views show models in this order until their triangles run out, so an assigned model comes
+/// before a footprint default, whatever their libraries are called. A record used both ways comes
+/// twice, so that its defaults don't go before another assigned model.
+#[test]
+fn assigned_models_come_before_footprint_defaults() {
+    let parts = [Part { id: "plain", model: Json::Null }, Part { id: "override", model: bound("box-body") }];
+    let session = board(&parts, &[("box-body", BOX, "allowed")], library(&[BOX]), Arc::default());
+    let catalog = session.libraries();
+    for (source, id) in [("bundled-basic-components", "chip-resistor-0603"), ("native-parts", "box-body")] {
+        let default = catalog.source_items(source).iter().filter_map(|item| item.model()).find(|model| model.id == id).unwrap();
+        let mut project = session.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        for definition in board.definitions.values_mut() {
+            let fp = Arc::make_mut(definition);
+            crate::board::footprint_assets::default_step::replace(&mut fp.assets, &mut fp.imported_body_models, Some((&default, None))).unwrap();
+        }
+        let placed = |component: &str| {
+            let owner =
+                project.components.values().find(|c| c.part.as_ref().is_some_and(|part| part.resolved.definition.id == component)).unwrap().id;
+            let footprint = project.board.footprints().find(|footprint| footprint.schematic_owner() == Some(owner)).unwrap();
+            (footprint.x_nm, footprint.y_nm)
+        };
+        let models = project.placed_models_with_catalog(catalog);
+        let order: Vec<_> = models
+            .iter()
+            .map(|model| (model.record.id.as_str(), model.placements.iter().map(|p| (p.position.x_nm, p.position.y_nm)).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(order, [("box-body", vec![placed("override")]), (id, vec![placed("plain")])]);
+    }
+}

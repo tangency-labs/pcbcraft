@@ -48,7 +48,6 @@ impl Bodies {
             let Some((model, cached, job)) = prefetched.take().or_else(|| jobs.next()) else { break };
             let count = model.placements.len();
             pending_count -= count;
-            let key = model.group_key();
             let local = if let Some(local) = cached {
                 local
             } else {
@@ -80,7 +79,7 @@ impl Bodies {
             if kept > 0 {
                 remaining -= kept * local.len();
                 next.insert(model.group_key(), Arc::clone(&local));
-                result.groups.insert(key, Group { local, placements: model.placements[..kept].to_vec() });
+                result.place(&model, local, kept);
             }
         }
         // The next import may already be running when this model fills the budget

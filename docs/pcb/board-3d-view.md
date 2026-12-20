@@ -51,7 +51,8 @@ Use `pcb.inspect_model_states` to check missing records, unavailable files,
 hash mismatches or STEP reader failures. To bound memory, the viewer limits
 each model to 500,000 triangles and all placed models to 1,000,000 triangles.
 If a placement exceeds the remaining budget, the viewer skips that whole
-occurrence. Headless snapshots still show the bare board.
+occurrence. Models assigned to a package come first, so footprint defaults are
+left out before them. Headless snapshots still show the bare board.
 
 On desktop, **Recent projects** includes the primary board’s embedded STEP
 models in the thumbnail. Home skips linked models so that browsing recent files
