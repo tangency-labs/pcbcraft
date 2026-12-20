@@ -81,6 +81,24 @@ impl Best {
     }
 }
 
+// Adjacent faces can have distinct vertex indices at the same position. A sheet
+// boundary or flipped face leaves an uncancelled directed edge after welding.
+fn is_closed_oriented(mesh: &BoardMesh) -> bool {
+    let mut boundary = std::collections::BTreeMap::new();
+    for indices in &mesh.triangles {
+        let [a, b, c] = indices.map(|i| mesh.positions_nm[i as usize]);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let edge = (u.min(v), u.max(v));
+            let count = boundary.entry(edge).or_insert(0_i32);
+            *count += if u < v { 1 } else { -1 };
+            if *count == 0 {
+                boundary.remove(&edge);
+            }
+        }
+    }
+    boundary.is_empty()
+}
+
 // Signed solid angle: opposite-oriented cavity walls cancel the outer shell.
 // Only used for separated boundaries, where a complete shell may be nested.
 fn inside(p: Point, faces: &[Triangle]) -> bool {
@@ -106,15 +124,15 @@ fn triangles(mesh: &BoardMesh) -> Result<Vec<Triangle>> {
         .collect()
 }
 
-pub(super) fn estimate(a: &BoardMesh, b: &BoardMesh) -> Result<Measurement> {
-    let pairs = a.triangles.len().saturating_mul(b.triangles.len());
+pub(super) fn estimate(subject: &BoardMesh, reference: &BoardMesh) -> Result<Measurement> {
+    let pairs = subject.triangles.len().saturating_mul(reference.triangles.len());
     if pairs == 0 {
         return Err(GeometryError::new(ErrorCode::OperationFailed, "empty distance mesh"));
     }
     if pairs > 2_000_000 {
         return Err(GeometryError::size_limit(ErrorCode::OperationFailed, "distance triangle pair limit exceeded"));
     }
-    let (a, b) = (triangles(a)?, triangles(b)?);
+    let (a, b) = (triangles(subject)?, triangles(reference)?);
     let mut best = Best { squared: f64::INFINITY, pair: [[0.; 3]; 2] };
     'pairs: for &first in &a {
         for &second in &b {
@@ -127,7 +145,10 @@ pub(super) fn estimate(a: &BoardMesh, b: &BoardMesh) -> Result<Measurement> {
     }
     if best.squared > 0. {
         // One sample per triangle also covers disconnected shells.
-        for (source, target) in [(&a, &b), (&b, &a)] {
+        for (source, target, mesh) in [(&a, &b, reference), (&b, &a, subject)] {
+            if !is_closed_oriented(mesh) {
+                continue;
+            }
             if let Some(p) = source.iter().map(|t| t[0]).find(|&p| inside(p, target)) {
                 best.consider(p, p, false);
                 break;
