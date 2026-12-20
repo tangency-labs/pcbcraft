@@ -26,19 +26,12 @@ const NAME_FIELDS: [&str; 5] = ["net ", "nets ", "of ", "and ", "pair "];
 
 /// The byte ranges of `text` that hold a net name, in order and not overlapping. A name counts
 /// where it follows one of [`NAME_FIELDS`], so that a net named `100 nm` keeps its name while a
-/// `100 nm` clearance elsewhere converts; a name that overlaps one of these is kept with it. Only
-/// names that the conversion would change on their own are kept, so that a net named `0` leaves
-/// `near (2540000, 0)` free.
+/// `100 nm` clearance elsewhere converts, and a net named `0` leaves `near (2540000, 0)` free; a
+/// name that overlaps one of these is kept with it.
 fn kept_spans<S: AsRef<str>>(text: &str, names: &[S]) -> Vec<(usize, usize)> {
     let boundary = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-    let changes = |name: &str| {
-        // As if the name followed another word, where a position after `near` would convert.
-        let mut alone = String::from("x ");
-        convert(&mut alone, name, Unit::Mm);
-        alone[2..] != *name
-    };
     let mut spans: Vec<(usize, usize, bool)> = Vec::new();
-    for name in names.iter().map(AsRef::as_ref).filter(|name| !name.is_empty() && changes(name)) {
+    for name in names.iter().map(AsRef::as_ref).filter(|name| !name.is_empty()) {
         for (start, _) in text.match_indices(name) {
             let end = start + name.len();
             if boundary(text[..start].chars().next_back()) && boundary(text[end..].chars().next()) {
