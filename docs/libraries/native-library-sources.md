@@ -97,17 +97,22 @@ instances overlap, cleanup waits until a later launch with no other instance.
 ### Fetch part with dependencies (desktop)
 
 In **Parts Library**, expand **Fetch part with dependencies**. Select the saved
-Git connection for the generic part and the ones supplying its symbol, category,
-package footprints and any bound model records (up to 32 connections together).
+Git connection for the generic part and the ones supplying its symbol, the
+categories bound by the part and symbol, package footprints and any bound
+model records (up to 32 connections together).
 If a source is missing, use **Add connection** first. For a new split library,
 connect the providers before the part. Descriptive links in the records are
 not download addresses.
 
 Choose **Fetch and preview**. PCBcraft verifies each selected snapshot or, if
 missing, asks that repository for the saved commit, not today's branch head.
-A server that no longer provides that commit, an edited cache or a snapshot
-whose prior revision history cannot be reconstructed requires restoring the
-original cache or reconnecting. Select the exact part revision and review the
+On refresh, addresses and fingerprints of records that disappeared from the
+tree are kept separately from the cache in `git-history` in the personal app
+data directory. Keep that history when clearing cached documents. The rebuilt
+snapshot, including revision history, must match the saved digest. If the
+server no longer offers the commit, the cache was edited or the required
+history is missing, restore the original cache or reconnect.
+Select the exact part revision and review the
 records, commits, fingerprints and packages. If two selected sources supply
 the same record, select just the intended provider and retry. If the catalog
 already takes that record from a different source, select that connection or

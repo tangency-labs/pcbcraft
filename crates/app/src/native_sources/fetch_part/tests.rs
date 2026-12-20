@@ -74,6 +74,28 @@ fn split_repository_part_fetch() {
     round_trip(true);
 }
 
+// Refresh A -> B, dropping a record, then move the branch to an unusable C.
+fn refresh_removing_record(manager: &mut Sources, root: &Path) -> String {
+    let repo = root.join("parts");
+    let cache = root.join("cache");
+    let selection = git::snapshot_details(&manager.registered[0].path).unwrap().selection;
+    let manifest = repo.join("native/library.json");
+    fs::write(&manifest, include_str!("../../../../../examples/native-parts/library.json")).unwrap();
+    let old = repo.join("native/footprints/old.json");
+    fs::write(&old, include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json").replace("resistor-0603", "old")).unwrap();
+    let a = revision(&repo, None);
+    let cancel = AtomicBool::new(false);
+    let (_, first) = fetch(&cache, selection.clone(), None, &cancel, |_| {}).unwrap();
+    fs::remove_file(old).unwrap();
+    let b = revision(&repo, Some(&a));
+    let (_, mut pin) = fetch(&cache, selection, Some(&first), &cancel, |_| {}).unwrap();
+    pin.store_retained(&root.join("history")).unwrap();
+    manager.registered[0].path = format!("git-snapshot:{}", serde_json::to_string(&pin).unwrap());
+    fs::write(manifest, "invalid").unwrap();
+    revision(&repo, Some(&b));
+    b
+}
+
 fn round_trip(split: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -83,10 +105,17 @@ fn round_trip(split: bool) {
     let manager = &mut app.library_sources;
     manager.git.test_cache = Some(root.join("cache"));
     let part = register(manager, root, "parts", !split, true);
+    let part = if split { part } else { refresh_removing_record(manager, root) };
     let symbol = if split { register(manager, root, "symbols", true, false) } else { part.clone() };
     fs::remove_dir_all(root.join("cache")).unwrap();
     manager.git.lease = Some(git::CacheLease::open(root.join("cache")).unwrap());
     let original = app.session.snapshot().unwrap();
+    if !split {
+        run_fetch(manager, &app.session, false);
+        assert!(manager.fetch.message.contains("revision history"), "{}", manager.fetch.message);
+        assert!(!app.session.libraries().has_available_source("parts"));
+        manager.git.lease.as_mut().unwrap().history = Some(root.join("history"));
+    }
     if split {
         manager.fetch.chosen.remove("symbols");
         run_fetch(manager, &app.session, false);
@@ -178,6 +207,43 @@ fn missing_or_unsupported_unselected_footprint_and_conflicting_sources_do_not_pu
     assert!(manager.fetch.preview.is_none());
     assert!(!app.session.libraries().has_available_source("parts"));
     assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+}
+
+#[test]
+fn symbol_category_needs_its_own_selected_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut manager = Sources::default();
+    let mut session = Session::default();
+    manager.git.lease = Some(git::CacheLease::open(root.join("cache")).unwrap());
+    register(&mut manager, root, "parts", false, true);
+    let mut symbol: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/symbols/resistor.json")).unwrap();
+    symbol["category"]["definition"]["id"] = json!("drawing");
+    let category = include_str!("../../../../../examples/native-parts/categories/resistor.json").replace("resistor", "drawing");
+    for (id, path, text) in [("symbols", "symbols/resistor.json", symbol.to_string()), ("categories", "categories/drawing.json", category)] {
+        let repo = root.join(id);
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "--template="], "");
+        let file = repo.join("native").join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(repo.join("native/library.json"), include_str!("../../../../../examples/native-parts/library.json")).unwrap();
+        fs::write(file, text).unwrap();
+        revision(&repo, None);
+        let selection = Selection { origin: repo.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+        let (_, pin) = fetch(&root.join("cache"), selection, None, &AtomicBool::new(false), |_| {}).unwrap();
+        let path = format!("git-snapshot:{}", serde_json::to_string(&pin).unwrap());
+        manager.registered.push(Registration { source: id.into(), path, name: id.into(), writable: false });
+        manager.fetch.chosen.insert(id.into());
+        run_fetch(&mut manager, &session, false);
+        if id == "symbols" {
+            assert!(manager.accept_part(&mut session).unwrap_err().contains("drawing"));
+            assert!(!session.libraries().has_available_source("parts"));
+        }
+    }
+    let preview = manager.fetch.preview.as_ref().unwrap();
+    let rows = preview.records(&preview.parts()[0]).unwrap();
+    assert!(rows.iter().any(|row| row.contains("drawing") && row.contains("categories @")));
+    manager.accept_part(&mut session).unwrap();
 }
 
 #[test]

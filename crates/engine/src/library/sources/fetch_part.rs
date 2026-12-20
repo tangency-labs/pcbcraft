@@ -89,6 +89,11 @@ impl PartPreview {
         if let Some(symbol) = &definition.symbol {
             add(Kind::Symbol, symbol);
         }
+        if let Some(binding) = resolved.symbol.as_ref().and_then(|symbol| symbol.category.as_ref()) {
+            let category = self.candidate.category(&binding.definition)?;
+            binding.validate_category(&category)?;
+            add(Kind::Category, &binding.definition);
+        }
         if let Some(category) = &definition.category {
             add(Kind::Category, &category.definition);
         }

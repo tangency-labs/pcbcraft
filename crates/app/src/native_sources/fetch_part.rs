@@ -74,8 +74,9 @@ impl Sources {
                 let result = (|| {
                     let mut providers = BTreeMap::new();
                     for (id, snapshot) in connections {
-                        let source =
-                            snapshot.fetch_exact(&cache_lease.root, &flag).map_err(|error| format!("{id} @ {}: {error}", snapshot.commit))?;
+                        let source = snapshot
+                            .fetch_exact(&cache_lease.root, &flag, cache_lease.history.as_deref())
+                            .map_err(|error| format!("{id} @ {}: {error}", snapshot.commit))?;
                         providers.insert(id, Arc::new(source));
                     }
                     if flag.load(Ordering::Relaxed) {

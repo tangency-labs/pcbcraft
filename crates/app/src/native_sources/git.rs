@@ -130,12 +130,15 @@ fn cache() -> Result<std::path::PathBuf, String> {
 pub struct CacheLease {
     _active: Arc<std::fs::File>,
     pub(super) root: std::path::PathBuf,
+    pub(super) history: Option<std::path::PathBuf>,
 }
 
 impl CacheLease {
     /// Coordinate all desktop instances sharing the personal Git cache.
     pub fn acquire() -> Option<Self> {
-        Self::open(cache().ok()?).ok()
+        let mut lease = Self::open(cache().ok()?).ok()?;
+        lease.history = eframe::storage_dir(crate::APP_ID).filter(|path| path.is_absolute()).map(|path| path.join("git-history"));
+        Some(lease)
     }
 
     fn file(path: std::path::PathBuf) -> std::io::Result<std::fs::File> {
@@ -159,7 +162,7 @@ impl CacheLease {
             Self::file(overlap)?;
         }
         active.lock_shared()?;
-        Ok(Self { _active: Arc::new(active), root })
+        Ok(Self { _active: Arc::new(active), root, history: None })
     }
 
     pub(super) fn prune(&self, roots: &[Snapshot], cancel: &AtomicBool) {
@@ -301,7 +304,10 @@ impl Sources {
                     },
                     &mut cache_verified,
                 )
-                .and_then(|(parsed, snapshot)| {
+                .and_then(|(parsed, mut snapshot)| {
+                    if let Some(directory) = &lease.history {
+                        snapshot.store_retained(directory)?;
+                    }
                     let locator = format!("{PREFIX}{}", serde_json::to_string(&snapshot).map_err(|e| e.to_string())?);
                     if locator.len() > MAX_PATH_BYTES {
                         return Err(PATH_LIMIT_MESSAGE.into());
