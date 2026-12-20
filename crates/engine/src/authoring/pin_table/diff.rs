@@ -317,10 +317,8 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
 
     // Generation makes the first unit named in the table the default. The current
     // default can differ from the first drawing, so compare them independently.
-    let default_unit_change = incoming_units
-        .first()
-        .filter(|unit| **unit != item.unit)
-        .map(|unit| UnitChange { before: item.unit.clone(), after: unit.clone() });
+    let default_unit_change =
+        incoming_units.first().filter(|unit| **unit != item.unit).map(|unit| UnitChange { before: item.unit.clone(), after: unit.clone() });
     let added_units = incoming_units.iter().filter(|unit| !existing_unit_set.contains(unit.as_str())).cloned().collect();
     let removed_units = existing_unit_order
         .iter()
@@ -334,10 +332,8 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
     if item.unit_order.is_empty() {
         existing_unit_order.sort_unstable();
     }
-    let unit_order_change = (existing_unit_order != incoming_units).then(|| UnitChange {
-        before: existing_unit_order.into_iter().map(str::to_owned).collect(),
-        after: incoming_units,
-    });
+    let unit_order_change = (existing_unit_order != incoming_units)
+        .then(|| UnitChange { before: existing_unit_order.into_iter().map(str::to_owned).collect(), after: incoming_units });
 
     Ok(SymbolDiff {
         existing_pin_count: existing_by_number.len(),
