@@ -724,7 +724,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     }
     let gaps = spacing.gaps.between_neighbours(&across, &widths);
     let course = expand(&asked, &steps, centre_radius(bundle_span_nm(&widths, &gaps, radius_nm), radius_nm)).map_err(CommandError::InvalidParams)?;
-    let centerline = course.points;
+    // The lanes are centred on their line, so it moves along when a pair closes up at the edge of the
+    // bundle. The other tracks then stay where their starts are.
+    let centerline = geometry::beside(&course.points, spacing.gaps.middle_shift(&across));
     // A shift that creates fan room can put copper against an obstacle. Validate both
     // layouts against the same query before refusing a previously routable centerline.
     let checked = |shift, round_fans| {

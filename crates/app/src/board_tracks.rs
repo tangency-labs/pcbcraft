@@ -977,9 +977,9 @@ impl State {
 
     /// The end pad's centre and the previewed point of a single track that lies level with it, while
     /// [`paint_draft`] shows the dashed line between them: not with the pointer outside the canvas or
-    /// with the route menu open. The canvas then leaves out the airwire from the route's head to that pad.
+    /// with the route menu open, nor while an arc around a circle is drawn. The canvas then leaves out the airwire from the route's head to that pad.
     pub(super) fn alignment(&self, response: &Response) -> Option<[Point; 2]> {
-        if self.draft.is_none() || menu_anchor(response).is_some() || draft_pointer(response).is_none() {
+        if self.draft.is_none() || self.radius.active || menu_anchor(response).is_some() || draft_pointer(response).is_none() {
             return None;
         }
         Some([self.lined_up?, self.preview_target?.0])
@@ -1346,7 +1346,7 @@ fn route_target(
 /// The target of the next click: [`route_target`], with a free point of a route in progress moved onto
 /// the horizontal or vertical line through the centre of a pad it can end on when the pointer is within
 /// [`SNAP_PX`] of that line, so the track runs straight into the pad. Also returns that centre. Held
-/// Ctrl and copper under the pointer leave the target as it is.
+/// Ctrl, a pane with snapping off and copper under the pointer leave the target as it is.
 fn draft_target(
     draft: Option<&Draft>,
     pointer: Pos2,
@@ -1356,7 +1356,7 @@ fn draft_target(
     (layer, snap_to_grid): (&str, bool),
 ) -> ((Point, Option<RouteContact>), Option<Point>) {
     let (at, contact) = route_target(pointer, camera, rect, view, layer, snap_to_grid, draft.is_none());
-    if contact.is_some() || !snap_to_grid {
+    if contact.is_some() || !snap_to_grid || !camera.snap_enabled() {
         return ((at, contact), None);
     }
     let Some(centre) = draft.and_then(|draft| end_pad(draft, pointer, camera, rect, view, layer)) else { return ((at, None), None) };

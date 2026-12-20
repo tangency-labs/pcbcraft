@@ -3340,8 +3340,8 @@ impl PcbApp {
     fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
         let group = self.views.active.board.tracks.bundle.tool;
         if group {
-            let larger = self.keymap.consume(ctx, keymap::BOARD_GAP_UP);
-            let smaller = self.keymap.consume(ctx, keymap::BOARD_GAP_DOWN);
+            let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_GAP_UP, true));
+            let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_GAP_DOWN, true));
             self.views.active.board.tracks.bundle.gap.steps += i32::from(larger) - i32::from(smaller);
         }
         if ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_ROUTE_OFFSET, true)) {

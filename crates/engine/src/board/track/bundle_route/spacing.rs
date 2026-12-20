@@ -84,6 +84,15 @@ impl Gaps {
         self.starts = Some(places);
     }
 
+    /// How far the middle between the outermost tracks moves to the left when pairs close up at the edge
+    /// of the bundle, for tracks that keep the places of their starts at `across`. Zero otherwise.
+    pub(super) fn middle_shift(&self, across: &[f64]) -> f64 {
+        let Some(places) = &self.starts else { return 0. };
+        let moved = |outermost: Option<usize>| outermost.and_then(|track| Some(places.get(track)? - across.get(track)?)).unwrap_or(0.);
+        let by_place = |a: &usize, b: &usize| across[*a].total_cmp(&across[*b]);
+        (moved((0..across.len()).max_by(by_place)) + moved((0..across.len()).min_by(by_place))) / 2.
+    }
+
     /// Whether the tracks keep the distances of their starts.
     pub fn keeps_starts(&self) -> bool {
         self.starts.is_some()

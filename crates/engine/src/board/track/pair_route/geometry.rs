@@ -325,6 +325,13 @@ pub(crate) fn mitres(points: &[Point]) -> Vec<Vector> {
         .collect()
 }
 
+/// The line `left` nanometres to the left of `points`, with the same turns. Positions round to whole
+/// nanometres.
+pub(crate) fn beside(points: &[Point], left: f64) -> Vec<Point> {
+    let moved = |at: i64, mitre: f64| at + (mitre * left).round() as i64;
+    points.iter().zip(mitres(points)).map(|(at, mitre)| Point { x_nm: moved(at.x_nm, mitre.0), y_nm: moved(at.y_nm, mitre.1) }).collect()
+}
+
 /// Centerline segment `segment` is too short for a track offset around its bends, and the
 /// length it would need.
 #[derive(Debug, PartialEq)]

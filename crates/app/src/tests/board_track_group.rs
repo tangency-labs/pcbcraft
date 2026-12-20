@@ -280,6 +280,12 @@ fn the_track_gap_steps_while_the_preview_is_live() {
     h.run();
     let larger = gap(&h);
     assert!(larger.1 > first.1 && larger.0 != first.0, "{first:?} {larger:?}");
+    h.key_press_modifiers(Modifiers::ALT | Modifiers::CTRL, Key::Period);
+    h.run();
+    assert!(gap(&h).1 > larger.1, "Ctrl held to leave the grid does not block the key");
+    h.key_press_modifiers(Modifiers::ALT | Modifiers::CTRL, Key::Comma);
+    h.run();
+    assert_eq!(gap(&h), larger);
     let (zoom, radius) = (h.state().views.active.camera.zoom(), group(&h).label(Size::Radius, Unit::Mm));
     h.event(egui::Event::MouseWheel {
         source: egui::MouseWheelSource::Unknown,

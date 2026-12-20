@@ -4,7 +4,7 @@
 
 use egui::{Event, MouseWheelUnit, Painter, Pos2, Response};
 use pcbcraft_chrome::units::{self, NM_PER_MIL, NM_PER_MM, Unit};
-use pcbcraft_engine::board::round_corners::MAX_RADIUS_NM;
+use pcbcraft_engine::{board::round_corners::MAX_RADIUS_NM, schematic::MAX_CENTER_NM};
 
 /// Most steps one frame's input may take, so a fast wheel or a replayed burst stays bounded.
 const MAX_STEPS: i32 = 50;
@@ -99,7 +99,8 @@ impl GapSteps {
 /// `smallest_nm`, or stay where they are when a smaller gap was typed.
 pub(super) fn stepped_gap(gap_nm: i64, steps: i32, smallest_nm: i64, unit: Unit) -> i64 {
     let floor = smallest_nm.min(gap_nm);
-    (0..steps.clamp(-MAX_STEPS, MAX_STEPS).abs()).fold(gap_nm, |gap, _| if steps < 0 { below(gap, unit).max(floor) } else { above(gap, unit) })
+    (0..steps.clamp(-MAX_STEPS, MAX_STEPS).abs())
+        .fold(gap_nm, |gap, _| if steps < 0 { below(gap, unit).max(floor) } else { above(gap, unit, MAX_CENTER_NM) })
 }
 
 /// Paint `label` beside the pointer, clear of the crosshair and inside the canvas.
@@ -150,10 +151,10 @@ fn step_above(radius_nm: i64, unit: Unit) -> i64 {
     steps.iter().find(|(below, _)| radius_nm / scale < *below).map_or(scale, |(_, step)| step * scale)
 }
 
-/// The next round radius above `radius_nm` in `unit`, at most the command's limit.
-fn above(radius_nm: i64, unit: Unit) -> i64 {
+/// The next round size above `radius_nm` in `unit`, at most `largest_nm`.
+fn above(radius_nm: i64, unit: Unit, largest_nm: i64) -> i64 {
     let step = step_above(radius_nm, unit);
-    ((radius_nm / step + 1) * step).min(MAX_RADIUS_NM)
+    ((radius_nm / step + 1) * step).min(largest_nm)
 }
 
 /// The next round radius below `radius_nm` in `unit`, or zero.
@@ -178,7 +179,7 @@ pub(super) fn stepped(radius_nm: i64, steps: i32, width_nm: i64, unit: Unit) -> 
                 return 0;
             }
         } else {
-            radius = above(radius.max(smallest - 1), unit);
+            radius = above(radius.max(smallest - 1), unit, MAX_RADIUS_NM);
         }
     }
     radius
@@ -246,6 +247,8 @@ mod tests {
         assert_eq!(stepped_gap(500_000, -50, 127_000, Unit::Mm), 127_000);
         assert_eq!(stepped_gap(90_000, -1, 127_000, Unit::Mm), 90_000);
         assert_eq!(stepped_gap(90_000, 1, 127_000, Unit::Mm), 100_000);
+        assert_eq!(stepped_gap(101 * NM_PER_MM, 1, 127_000, Unit::Mm), 105 * NM_PER_MM, "a gap may be larger than any corner radius");
+        assert_eq!(stepped_gap(MAX_CENTER_NM, 1, 127_000, Unit::Mm), MAX_CENTER_NM);
         assert_eq!(stepped_gap(5 * NM_PER_MIL, 1, 5 * NM_PER_MIL, Unit::Mil), 6 * NM_PER_MIL);
     }
 

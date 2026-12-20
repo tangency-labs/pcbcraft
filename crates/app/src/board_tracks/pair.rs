@@ -944,12 +944,12 @@ fn target_at(
 /// The pointer's free centerline point: the grid point (see [`grid_from`]) moved onto the middle of
 /// a pair of end pads, or onto the horizontal or vertical line through one or through the middle of
 /// the start pads, when the pointer is within [`SNAP_PX`] of it on screen, so the pair leaves its
-/// start pads and runs into its end pads straight. With `snap_to_grid` false (Ctrl held) the exact
+/// start pads and runs into its end pads straight. With `snap_to_grid` false (Ctrl held) or snapping off in the pane the exact
 /// pointer position is used.
 fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> (Point, (bool, bool)) {
     let start = draft.start.midpoint();
     let at = grid_from(pointer, camera, rect, start, snap_to_grid);
-    if !snap_to_grid {
+    if !snap_to_grid || !camera.snap_enabled() {
         return (at, (false, false));
     }
     let (aligned, axes) = to_middles(pointer, camera, rect, at, (&draft.middles, &[start]));

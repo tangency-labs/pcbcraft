@@ -1025,7 +1025,7 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
 }
 
 /// Near the horizontal line through the pad it can end on, a route's free point moves onto that line,
-/// so the last run enters the pad straight. Ctrl and points away from the line leave it alone.
+/// so the last run enters the pad straight. Ctrl, Snap to grid off and points away from the line leave it alone.
 #[test]
 fn a_track_lines_up_with_its_end_pad() {
     let mut h = routable();
@@ -1049,6 +1049,11 @@ fn a_track_lines_up_with_its_end_pad() {
     let (target, lined_up) = hover(&mut h, 5.);
     assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none());
     assert!(preview_ends_at(&h, copper, middle + egui::vec2(0., 5.)));
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    assert_eq!(hover(&mut h, 4.).1, Some(end));
+    h.state_mut().views.active.camera.set_snap_enabled(false);
+    let (target, lined_up) = hover(&mut h, 5.);
+    assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none(), "with Snap to grid off a free point is exact");
 }
 
 /// Held Ctrl updates the preview without pointer movement, places free vertices and vias off-grid,

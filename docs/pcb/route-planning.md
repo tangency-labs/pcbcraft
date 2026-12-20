@@ -703,7 +703,7 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    midpoint it snaps onto the line, which is drawn dashed to the midpoint, so the pair runs straight
    into its end pads. The horizontal and vertical lines through the midpoint of the start pads
    snap the same way, so the pair can leave them straight. **Ctrl** turns this snapping off along
-   with the grid.
+   with the grid, and so does **Snap to grid** off in the Grid menu.
 4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline turns to come in centred on the pads, square to the line between
    them, and splits before them, so each track leaves the coupled run with a 45° leg where the
@@ -919,7 +919,7 @@ on the view's copper worker, and finishing is one undo step.
    route has left its start, and a click on a pad of another net is refused with the name of its net.
    Near the horizontal or vertical line through the middle of the row of these pads nearest the pointer, a free
    point snaps onto the line, which is drawn dashed to that middle, so the group runs straight into the row.
-   **Ctrl** turns this off along with the grid. **Enter**, **End** or a double-click finishes
+   **Ctrl** turns this off along with the grid, and so does **Snap to grid** off in the Grid menu. **Enter**, **End** or a double-click finishes
    at the last vertex without end pads.
 4. To route a group from both sides, finish the first half beside its last vertex and start the second
    at the other pads. Where tracks of all the nets end in the open side by side on this layer, their ends

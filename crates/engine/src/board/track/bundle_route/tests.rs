@@ -826,6 +826,35 @@ fn a_pair_keeps_its_gap_among_kept_starts_and_wide_gaps() {
     assert_clean(&f.s);
 }
 
+/// A pair at the edge of the bundle closes up about its own middle too, so the single tracks run straight
+/// on from their starts, also around a bend and with rounded corners.
+#[test]
+fn a_pair_at_the_edge_leaves_the_other_tracks_at_their_starts() {
+    for radius_nm in [None, Some(MM)] {
+        let mut f = fixture(4, 1_200_000, p(60 * MM, 5 * MM));
+        save_pair(&mut f, "DQS", [0, 1]);
+        let mut params = request(&f, &[p(10 * MM, 6_800_000), p(30 * MM, 6_800_000), p(40 * MM, 16_800_000)]);
+        params["pair_gap_nm"] = json!(200_000);
+        params["keep_start_spacing"] = json!(true);
+        if let Some(radius_nm) = radius_nm {
+            params["corner_radius_nm"] = json!(radius_nm);
+        }
+        let reply = route(&mut f.s, params).unwrap();
+        assert_eq!(reply["route_bundle"]["lane_gaps_nm"], json!([200_000, 1_400_000, MM]));
+        // Where each track crosses the first leg of the centerline, in front of the bend.
+        let level = |index: usize| {
+            let points: Vec<Point> = serde_json::from_value(reply["route_bundle"]["nets"][index]["points"].clone()).unwrap();
+            let pair = points.windows(2).find(|pair| pair[0].x_nm <= 20 * MM && pair[1].x_nm >= 20 * MM).unwrap();
+            assert!(pair[0].y_nm.abs_diff(pair[1].y_nm) <= 1, "{pair:?}");
+            pair[0].y_nm
+        };
+        for (index, asked) in [5_400_000, 5_800_000, 7_400_000, 8_600_000].into_iter().enumerate() {
+            assert!(level(index).abs_diff(asked) <= 20, "track {index} at {radius_nm:?}: {}", level(index));
+        }
+        assert_clean(&f.s);
+    }
+}
+
 /// Where the wider spacing has no room the request is refused with its cause, and so are a wide gap
 /// below the clearance and one without its nets.
 #[test]

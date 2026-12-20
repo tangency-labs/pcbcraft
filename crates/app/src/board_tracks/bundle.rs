@@ -763,10 +763,12 @@ fn nearest_row(rows: &[Point], pointer: Pos2, camera: &Camera, rect: Rect) -> Op
 
 /// The free centerline point under the pointer: the grid point (see [`grid_from`]), moved onto the
 /// [`nearest_row`] or the horizontal or vertical line through it as [`to_middles`] does for a pair. With
-/// `snap_to_grid` false (Ctrl held) the exact pointer position is used.
+/// `snap_to_grid` false (Ctrl held) or snapping off in the pane the exact pointer position is used.
 fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> Target {
     let at = grid_from(pointer, camera, rect, draft.middle(), snap_to_grid);
-    let Some(row) = nearest_row(&draft.rows, pointer, camera, rect).filter(|_| snap_to_grid) else { return Target::Free(at, None) };
+    let Some(row) = nearest_row(&draft.rows, pointer, camera, rect).filter(|_| snap_to_grid && camera.snap_enabled()) else {
+        return Target::Free(at, None);
+    };
     let (at, axes) = to_middles(pointer, camera, rect, at, (&[row], &[]));
     Target::Free(at, (axes != (false, false)).then_some(OnRow { row, axes }))
 }
