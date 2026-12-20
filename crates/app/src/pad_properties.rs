@@ -16,10 +16,9 @@ use serde_json::{Value, json};
 /// Shown when a placed castellated pad is inspected read-only because overrides are unsupported.
 pub(super) const CASTELLATED_OVERRIDE_NOTICE: &str = "Board-local pad overrides do not support castellated pads.";
 
-/// Unapplied fields of a selected pad, with the properties and the revision they were typed over.
+/// Unapplied fields of a selected pad, with the properties they were typed over.
 #[derive(Clone)]
 struct Staged {
-    revision: u64,
     base: RectPad,
     draft: RectPad,
 }
@@ -34,7 +33,6 @@ pub(super) fn placed(
     address: (&str, &str),
     unit: Unit,
     view: crate::editor_view::ViewId,
-    revision: u64,
     enabled: bool,
 ) -> Option<(&'static str, Value)> {
     let (footprint, number) = address;
@@ -45,10 +43,10 @@ pub(super) fn placed(
     let mut draft = if castellated {
         auth.effective.clone()
     } else {
-        // The staged fields were shown one edit ago at most, and that edit left the pad itself
-        // alone: a test point mark, from here or from the context menu.
+        // Edits that left the pad itself alone, such as test point marks, keep the staged fields,
+        // also when the panel was collapsed in the meantime.
         ui.data_mut(|data| data.get_temp::<Staged>(id))
-            .filter(|staged| (staged.revision..=staged.revision + 1).contains(&revision) && staged.base == *auth.effective)
+            .filter(|staged| staged.base == *auth.effective)
             .map_or_else(|| auth.effective.clone(), |staged| staged.draft)
     };
     let placement = board.footprint(footprint)?;
@@ -85,7 +83,7 @@ pub(super) fn placed(
     if draft != *auth.effective {
         crate::board_panels::mark_property_edit(ui);
     }
-    ui.data_mut(|data| data.insert_temp(id, Staged { revision, base: auth.effective.clone(), draft }));
+    ui.data_mut(|data| data.insert_temp(id, Staged { base: auth.effective.clone(), draft }));
     mark.map(|params| (pcbcraft_engine::SET_TEST_POINT, params))
         .or_else(|| action.map(|params| (pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES, params)))
 }

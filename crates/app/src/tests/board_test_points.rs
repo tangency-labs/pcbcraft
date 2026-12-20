@@ -437,6 +437,17 @@ fn a_mark_keeps_the_unapplied_fields_of_its_pad() {
     assert!(h.state().message.is_some() && h.state().session.revision() == revision);
     assert!(staged(&h), "a refused mark changes nothing");
 
+    h.state_mut().views.active.board.properties_collapsed = true;
+    h.run();
+    for purpose in [serde_json::Value::Null, json!("assembly")] {
+        edit(&mut h, pcbcraft_engine::SET_TEST_POINT, json!({"board":target.board,"target":pad,"purpose":purpose,"sides":null}));
+        h.run();
+    }
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 2));
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.run();
+    assert!(staged(&h), "several marks while the panel was collapsed keep the typed width");
+
     let board = h.state().session.project().unwrap().boards().next().unwrap();
     let mut properties = board.pad_properties(&footprint, "1").unwrap().effective.clone();
     properties.width_nm += 20_000;

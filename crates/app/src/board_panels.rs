@@ -311,7 +311,7 @@ impl PcbApp {
                         if let (Some(footprint), Some(number)) = (address["footprint"].as_str(), address["pad"].as_str())
                             && target.pad_properties(footprint, number).is_some()
                         {
-                            copper_edit = crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, revision, settings_enabled);
+                            copper_edit = crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, settings_enabled);
                             return;
                         }
                     }
