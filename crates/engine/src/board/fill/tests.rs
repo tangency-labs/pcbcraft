@@ -2520,6 +2520,95 @@ fn minimum_width_trims_each_layer_of_a_multi_layer_zone() {
     }
 }
 
+/// Two round clearances whose gap is a little under the minimum width. Opening alone leaves a
+/// neck much thinner than the gap, ends that touch or ends a few nanometres apart, depending on
+/// the spacing. Every spacing must give copper that is wide enough or apart, and that exports.
+#[test]
+fn opening_between_round_clearances_leaves_no_thin_neck() {
+    let radius = 49_999_f64;
+    let clearance = 500_000_f64;
+    // At this centre spacing the two round ends just touch.
+    let touching = (2. * (clearance * clearance + 2. * clearance * radius).sqrt()).round() as i64;
+    for offset in [-5_000, -2_000, -1_000, -500, -100, -10, -1, 0, 1, 10, 100, 500, 1_000, 2_000, 3_000] {
+        let spacing = touching + offset;
+        for centers in [[[0, -spacing / 2], [0, spacing - spacing / 2]], [[-spacing / 2, 0], [spacing - spacing / 2, 0]]] {
+            let circles = centers.map(|center| Regions::circle(center, 2 * clearance as i64).unwrap());
+            let plane = rectangle(-2_000_000, -2_000_000, 4_000_000, 4_000_000);
+            let material = plane.subtract_independent_enclosed(&circles).unwrap().unwrap();
+            let (islands, removed) = open_to_width(&material, 100_000, None).unwrap();
+            assert!(removed.is_empty());
+            assert_eq!(islands.len(), 1, "the copper still joins around both circles at {offset}");
+            for island in &islands {
+                let checked = super::super::fabrication::check_pour_island(island, crate::board::origin::Frame::BOARD_ZERO);
+                assert!(checked.is_ok(), "offset {offset}: {:?}", checked.err());
+            }
+            // Opening alone leaves less than 0.09 mm of copper here at every one of these spacings.
+            assert_eq!(islands[0].contains([0, 0]).unwrap(), Some(false), "offset {offset}");
+        }
+    }
+    // Exactly as wide as the setting: the neck stays.
+    let circles = [-550_000, 550_000].map(|y| Regions::circle([0, y], 1_000_000).unwrap());
+    let plane = rectangle(-2_000_000, -2_000_000, 4_000_000, 4_000_000);
+    let material = plane.subtract_independent_enclosed(&circles).unwrap().unwrap();
+    let (islands, _) = open_to_width(&material, 100_000, None).unwrap();
+    assert_eq!(islands[0].contains([0, 0]).unwrap(), Some(true));
+}
+
+/// Sharp corners of two cutouts close together leave a neck that any disc could rest across.
+/// A disc that only bulges between two corners, without copper beyond them, is no neck.
+#[test]
+fn opening_cuts_a_neck_between_sharp_corners_but_not_a_bulge() {
+    let plane = rectangle(0, 0, 4_000_000, 4_000_000);
+    let cutouts = [rectangle(1_000_000, 1_000_000, 1_000_000, 1_000_000), rectangle(2_030_000, 2_030_000, 1_000_000, 1_000_000)];
+    let material = plane.subtract_independent_enclosed(&cutouts).unwrap().unwrap();
+    let (islands, _) = open_to_width(&material, 100_000, None).unwrap();
+    assert_eq!(islands.len(), 1);
+    assert_eq!(islands[0].contains([2_015_000, 2_015_000]).unwrap(), Some(false));
+
+    // A 0.05 mm inlet into one wall: the disc at its mouth bulges in slightly and stays.
+    let inlet = Regions::polygon(&[
+        [0, 0],
+        [4_000_000, 0],
+        [4_000_000, 2_000_000],
+        [2_050_000, 2_000_000],
+        [2_050_000, 3_000_000],
+        [2_000_000, 3_000_000],
+        [2_000_000, 2_000_000],
+        [0, 2_000_000],
+    ])
+    .unwrap();
+    let (islands, _) = open_to_width(&inlet, 100_000, None).unwrap();
+    assert_eq!(islands.len(), 1);
+    assert_eq!(islands[0].contains([2_025_000, 1_980_000]).unwrap(), Some(true));
+}
+
+/// The gap between a round clearance and the outline is exactly twice the opening radius, so the
+/// shrunken hole just touches the shrunken outline. The hole must come back at its own size.
+#[test]
+fn opening_keeps_the_size_of_a_clearance_that_just_fits_beside_an_edge() {
+    for gap in [99_997, 99_998, 99_999, 100_000] {
+        let plane = rectangle(0, 0, 4_000_000, 2_000_000);
+        let hole = Regions::circle([2_000_000, 2_000_000 - gap - 400_002], 2 * 400_002).unwrap();
+        let material = plane.subtract_independent_enclosed(&[hole]).unwrap().unwrap();
+        let (islands, _) = open_to_width(&material, 100_000, None).unwrap();
+        assert_eq!(islands.len(), 1, "gap {gap}");
+        // Beside and below the hole, where the copper is wide.
+        for point in [[2_430_000, 1_500_000], [1_570_000, 1_500_000], [2_000_000, 1_070_000]] {
+            assert_eq!(islands[0].contains(point).unwrap(), Some(true), "gap {gap} at {point:?}");
+        }
+        // The middle of the hole, and 0.01 mm inside its top.
+        for y in [1_500_000, 2_000_000 - gap - 10_000] {
+            assert_eq!(islands[0].contains([2_000_000, y]).unwrap(), Some(false), "gap {gap}, hole at {y}");
+        }
+        // The strip above the hole is exactly as wide as the setting here: it stays, right down to the hole.
+        if gap == 100_000 {
+            for y in [1_910_000, 1_950_000] {
+                assert_eq!(islands[0].contains([2_000_000, y]).unwrap(), Some(true), "strip at {y}");
+            }
+        }
+    }
+}
+
 /// Track segments that block the north and south spokes of the first same-net pad.
 fn thermal_spoke_blocks(s: &Session) -> (String, Point, [[Point; 2]; 2]) {
     let (pad, [x0, y0, x1, y1]) = {
