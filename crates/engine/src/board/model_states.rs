@@ -508,11 +508,12 @@ fn verdict(catalog: &Catalog, cache: &ReadCache, model: &PlacedModel) -> Verdict
     verdict
 }
 
-/// Run the STEP reader on verified bytes. A partial read is never used: one refused solid makes
+/// Run the STEP reader of the 3D views on verified bytes, which may fit an edge trim within the
+/// file's tolerance. A partial read is never used: one refused solid makes
 /// the whole model `unreadable`, and the reason names each refused entity.
 fn read(bytes: &[u8]) -> Verdict {
     let unreadable = |reason: String| Verdict { state: State::Unreadable, reason: Some(reason) };
-    match pcbcraft_geometry::read_step(bytes) {
+    match pcbcraft_geometry::read_step_preview(bytes) {
         Err(error) if error.code() == pcbcraft_geometry::ErrorCode::KernelUnavailable => Verdict { state: State::KernelUnavailable, reason: None },
         Err(error) => unreadable(error.to_string()),
         Ok(read) if !read.refused.is_empty() => {
@@ -527,6 +528,13 @@ fn read(bytes: &[u8]) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pin cut at an angle has an elliptic edge on its side, which the 3D views can show.
+    #[test]
+    fn a_model_the_3d_views_can_show_is_bound() {
+        let verdict = read(include_bytes!("../../../geometry/tests/fixtures/step-fitted/slanted_pin.step"));
+        assert!(matches!(verdict.state, State::Bound), "{:?}", verdict.reason);
+    }
 
     #[test]
     fn read_groups_distinguish_origin_declared_size_and_source_frame() {

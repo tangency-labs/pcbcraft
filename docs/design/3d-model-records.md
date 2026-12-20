@@ -334,10 +334,13 @@ they are mutually exclusive:
 | `hash_mismatch` | Bytes are present but their SHA-256 or size differs |
 | `kernel_unavailable` | The bytes match, but this build has no geometry kernel to read them, as in the browser |
 | `unreadable` | The bytes match, but the STEP reader refused the file or at least one solid in it; the report names each refused entity |
-| `bound` | The bytes match and the reader accepted every solid: the geometry is usable |
+| `bound` | The bytes match and the reader accepted every solid: the 3D views can show it |
 
 A partial read is never used: if any solid is refused, the model is
-`unreadable` and contributes no body.
+`unreadable` and contributes no body. The verdict comes from the display reader
+(`read_step_preview`), which fits an edge that has no closed-form curve on its
+surface within the file's tolerance. The exact reader can still refuse such a
+model, so an export that needs exact bodies must check for itself.
 
 `pcb.inspect_model_states` reports these states for one board, in board order:
 each row names the footprint, its component and reference, the state, the bound
