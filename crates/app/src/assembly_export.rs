@@ -889,7 +889,7 @@ fn recipe_choices(project: &Project, board: Option<BoardTarget>) -> Vec<(String,
     let mut choices = vec![(String::new(), "None (default / custom)".to_owned())];
     let Some(board) = board else { return choices };
     for recipe in project.output_recipes() {
-        if recipe.content.board == board.board {
+        if recipe.content.board == board.board && recipe.content.panel.is_none() {
             choices.push((recipe.id.to_string(), recipe.content.name.clone()));
         }
     }
@@ -897,7 +897,10 @@ fn recipe_choices(project: &Project, board: Option<BoardTarget>) -> Vec<(String,
 }
 
 fn find_recipe<'a>(project: &'a Project, board: BoardTarget, id: &str) -> Option<&'a Recipe> {
-    project.output_recipes().iter().find(|recipe| recipe.content.board == board.board && recipe.id.to_string() == id)
+    project
+        .output_recipes()
+        .iter()
+        .find(|recipe| recipe.content.board == board.board && recipe.content.panel.is_none() && recipe.id.to_string() == id)
 }
 
 /// The comma-separated names in `text` without blank ones. A name in double quotes may contain

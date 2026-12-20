@@ -1181,6 +1181,9 @@ impl BoardView<'_> {
     /// has none, measured against the profile layers the recipe selects, as its Gerbers are. A
     /// recipe that selects no outline layer uses the board-wide profile.
     pub(super) fn recipe_assembly_origin(self, recipe: &Recipe) -> Result<Resolved, String> {
+        if recipe.content.panel.is_some() {
+            return Err("Assembly placement is for one board. Clear the panel before exporting assembly files.".into());
+        }
         let layers = self.layers();
         let selection = Selection(Some(ConfiguredSelection {
             content: &recipe.content,

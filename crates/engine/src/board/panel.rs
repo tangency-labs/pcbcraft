@@ -101,8 +101,35 @@ impl Rect {
     }
 }
 
+/// Scoped to one board in an Output Setup dialog. Reuse its profile across edits
+/// and its messages across repaints, including invalid profiles and recipes.
+#[derive(Debug, Default)]
+pub struct PanelPreview {
+    revision: u64,
+    profile: Option<Result<(Point, Point), String>>,
+    panel: Option<Panel>,
+    messages: Vec<String>,
+}
+
+impl PanelPreview {
+    pub fn messages(&mut self, revision: u64, board: super::view::BoardView<'_>, panel: &Panel) -> &[String] {
+        if self.revision != revision {
+            *self = Self { revision, ..Self::default() };
+        }
+        if self.panel.as_ref() != Some(panel) {
+            let profile = self.profile.get_or_insert_with(|| Panel::profile(board));
+            self.messages = match profile.clone().and_then(|bounds| panel.arrange(bounds, 8)) {
+                Ok(layout) => layout.findings,
+                Err(error) => vec![error],
+            };
+            self.panel = Some(panel.clone());
+        }
+        &self.messages
+    }
+}
+
 impl Panel {
-    /// Preview the same envelope checks used by the fabrication writer, without exporting files.
+    /// Full diagnostics for callers that need one finding per conflicting pair.
     pub fn findings(&self, board: super::view::BoardView<'_>) -> Result<Vec<String>, String> {
         Ok(self.layout(board)?.findings)
     }
@@ -126,11 +153,18 @@ impl Panel {
     }
 
     pub(super) fn layout(&self, board: super::view::BoardView<'_>) -> Result<Layout, String> {
-        self.validate()?;
+        self.arrange(Self::profile(board)?, usize::MAX)
+    }
+
+    fn profile(board: super::view::BoardView<'_>) -> Result<(Point, Point), String> {
         let mut profile = board.profile_drawings()?;
         profile.retain(|drawing| drawing.closed);
-        let (Point { x_nm: x, y_nm: y }, Point { x_nm: right, y_nm: bottom }) =
-            super::view::BoardView::drawing_bounds(&profile).ok_or("Panel generation needs a closed board profile.")?;
+        super::view::BoardView::drawing_bounds(&profile).ok_or_else(|| "Panel generation needs a closed board profile.".into())
+    }
+
+    fn arrange(&self, bounds: (Point, Point), limit: usize) -> Result<Layout, String> {
+        self.validate()?;
+        let (Point { x_nm: x, y_nm: y }, Point { x_nm: right, y_nm: bottom }) = bounds;
         if x >= right || y >= bottom || right.abs_diff(x) > LIMIT as u64 || bottom.abs_diff(y) > LIMIT as u64 {
             return Err("Panel generation needs a closed board profile up to 1 m across.".into());
         }
@@ -149,6 +183,14 @@ impl Panel {
         }
         let [t, r, b, l] = self.rails_nm;
         let mut layout = Layout::default();
+        let mut omitted = 0;
+        let mut report = |message: std::fmt::Arguments<'_>| {
+            if layout.findings.len() < limit {
+                layout.findings.push(message.to_string());
+            } else {
+                omitted += 1;
+            }
+        };
         let mut boxes = Vec::<Rect>::new();
         let mut min_gap = f64::INFINITY;
         let required = self.min_gap_nm;
@@ -163,9 +205,9 @@ impl Panel {
                 for (j, prior) in boxes.iter().enumerate() {
                     let (dx, dy) = rect.gap(*prior);
                     if dx < 0 && dy < 0 {
-                        layout.findings.push(format!("Copies {} and {} overlap.", j + 1, i + 1));
+                        report(format_args!("Copies {} and {} overlap.", j + 1, i + 1));
                     } else if Rect::too_close(dx, dy, required) {
-                        layout.findings.push(format!("Copies {} and {} are closer than the required {required} nm gap.", j + 1, i + 1));
+                        report(format_args!("Copies {} and {} are closer than the required {required} nm gap.", j + 1, i + 1));
                     }
                     min_gap = min_gap.min((dx.max(0) as f64).hypot(dy.max(0) as f64));
                 }
@@ -193,19 +235,19 @@ impl Panel {
             for (i, copy) in boxes.iter().enumerate() {
                 let (dx, dy) = copy.gap(rail);
                 if dx < 0 && dy < 0 {
-                    layout.findings.push(format!("Copy {} overlaps a rail.", i + 1));
+                    report(format_args!("Copy {} overlaps a rail.", i + 1));
                 } else if Rect::too_close(dx, dy, required) {
-                    layout.findings.push(format!("Copy {} is closer to a rail than the required {required} nm gap.", i + 1));
+                    report(format_args!("Copy {} is closer to a rail than the required {required} nm gap.", i + 1));
                 }
             }
             layout.rails.push(vec![at(a, b), at(c, b), at(c, d), at(a, d)]);
         }
         if end_x > LIMIT || end_y > LIMIT || boxes.iter().any(|v| v.0 < l || v.1 < t) {
-            layout.findings.push("Panel exceeds 1 m or extends before its origin.".into());
+            report(format_args!("Panel exceeds 1 m or extends before its origin."));
         }
         let mut feature = |fx, fy, diameter| {
             if !rails.iter().any(|rail| rail.contains(fx, fy, (diameter + 1) / 2)) {
-                layout.findings.push(format!("Feature at {fx}, {fy} nm is not wholly on a rail."));
+                report(format_args!("Feature at {fx}, {fy} nm is not wholly on a rail."));
             }
             (at(fx, fy), diameter)
         };
@@ -215,6 +257,9 @@ impl Panel {
         // Check the actual Excellon tool, which can be wider than the requested hole.
         for &[fx, fy, d] in &self.tooling_holes {
             layout.holes.push(feature(fx, fy, super::fabrication::written_drill_nm(d)));
+        }
+        if omitted > 0 {
+            layout.findings.push(format!("{omitted} more panel findings"));
         }
         layout.invalid = !layout.findings.is_empty();
         if min_gap.is_finite() {

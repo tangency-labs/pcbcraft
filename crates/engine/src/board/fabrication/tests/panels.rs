@@ -69,8 +69,30 @@ fn repeated_recipe_rebuilds_profile_drills_and_copper_after_an_edit() {
 #[test]
 fn shared_configuration_cannot_silently_export_single_board_placement_for_a_panel() {
     let (mut s, config) = fixture();
-    let error = s.execute(crate::EXPORT_ASSEMBLY, &json!({"configuration":config})).unwrap_err();
-    assert!(error.to_string().contains("Clear the panel"), "{error}");
+    let recipe = "11111111-1111-4111-8111-111111111111";
+    s.apply(crate::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"expected_revision":s.revision(),"content":config})).unwrap();
+    for params in [json!({"configuration":config}), json!({"recipe":recipe})] {
+        let error = s.execute(crate::EXPORT_ASSEMBLY, &params).unwrap_err();
+        assert!(error.to_string().contains("Clear the panel"), "{error}");
+    }
+}
+
+#[test]
+fn panel_preview_limits_messages_without_truncating_pair_diagnostics() {
+    use crate::board::panel::{Panel, PanelPreview};
+    let (s, _) = fixture();
+    let project = s.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let mut panel = Panel { rows: 1, columns: 256, spacing_nm: -10_000_000, ..Default::default() };
+    let mut preview = PanelPreview::default();
+    let messages = preview.messages(s.revision(), board, &panel);
+    assert_eq!(messages.len(), 10);
+    assert_eq!(messages[8], "32632 more panel findings");
+    assert_eq!(messages[9], "Minimum copy gap: 0 nm.");
+    assert_eq!(panel.findings(board).unwrap().len(), 32641);
+    panel.columns = 2;
+    panel.spacing_nm = 1_000_000;
+    assert_eq!(preview.messages(s.revision(), board, &panel), ["Minimum copy gap: 1000000 nm."]);
 }
 
 #[test]

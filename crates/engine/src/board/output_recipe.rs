@@ -201,8 +201,10 @@ impl Content {
         }
         if let Some(panel) = &self.panel {
             panel.validate()?;
-            if self.assembly_layers || self.test_netlist {
-                return Err("Panel recipes support bare-board layers only. Clear assembly layers and the test netlist.".into());
+            if self.assembly_layers || self.test_netlist || self.placement_columns.is_some() {
+                return Err(
+                    "Panel recipes support bare-board layers only. Clear assembly layers, custom placement columns and the test netlist.".into()
+                );
             }
         }
         if let Some(anchor) = self.origin {

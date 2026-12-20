@@ -13,7 +13,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::board::{
     fabrication::{archive_name, supports_gerber_layer},
     output_recipe::{self, Content, Recipe, Units},
-    panel::Panel,
+    panel::{Panel, PanelPreview},
     setup::{Layer, LayerPurpose, Side},
     view::BoardTarget,
 };
@@ -27,6 +27,7 @@ pub(super) struct Draft {
     board: BoardTarget,
     opening: u64,
     revision: u64,
+    panel_preview: PanelPreview,
     initialized: bool,
     layers: Vec<Layer>,
     defaults: Content,
@@ -382,6 +383,7 @@ impl PcbApp {
             board: target,
             opening: self.session.history_root_revision(),
             revision: self.session.revision(),
+            panel_preview: PanelPreview::default(),
             initialized: board.setup().is_some(),
             layers,
             output_name: defaults.file_stem.clone(),
@@ -426,15 +428,12 @@ impl PcbApp {
             &mut draft,
             |ui, draft| {
                 drawing = form(ui, draft, idle);
-                if let Some(panel) = &draft.content.panel
+                if !stale
+                    && let Some(panel) = &draft.content.panel
                     && let Some(board) = self.session.project().and_then(|p| p.board_view(draft.board))
                 {
-                    let findings = panel.findings(board).unwrap_or_else(|error| vec![error]);
-                    for finding in findings.iter().take(8) {
+                    for finding in draft.panel_preview.messages(draft.revision, board, panel) {
                         ui.label(finding);
-                    }
-                    if findings.len() > 8 {
-                        ui.label(format!("{} more panel findings", findings.len() - 8));
                     }
                 }
             },

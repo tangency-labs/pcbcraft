@@ -144,7 +144,8 @@ rejects smaller gaps and reports overlaps once per overlapping pair. Each
 Gerber and drill header identifies every copy by its one-based row-major
 number, the transformed board (0, 0) in output nanometres and clockwise
 rotation. These comments do not add artwork. Omit X3 assembly
-layers and the IPC-D-356A test netlist for panel recipes.
+layers, custom placement columns and the IPC-D-356A test netlist for panel recipes.
+`pcb.export_assembly` accepts only single-board configurations and recipes, not panels.
 
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and
