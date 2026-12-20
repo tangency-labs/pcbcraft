@@ -143,6 +143,8 @@ fn label(kind: Kind) -> &'static str {
         Kind::MaskSliverUnavailable => "Solder mask sliver check unavailable",
         Kind::ParallelRun => "Parallel run",
         Kind::ParallelRunUnavailable => "Parallel run check unavailable",
+        Kind::DecouplingDistance => "Decoupling distance",
+        Kind::DecouplingUnavailable => "Decoupling tie not checked",
         Kind::RuleArea => "Rule area",
     }
 }
