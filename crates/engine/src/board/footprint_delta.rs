@@ -16,7 +16,7 @@ use uuid::Uuid;
 // This is a reply budget, not a board capacity. Each compact endpoint row uses less than
 // 256 bytes; the two definitions together contribute at most 256 lands (each with up to
 // 64 layer IDs). That leaves headroom for metadata and the MCP JSON text wrapper.
-const MAX_LOOSE_ENDS: usize = 10_240;
+pub(crate) const MAX_LOOSE_ENDS: usize = 10_240;
 
 /// Deterministic pad rows with no inferred mapping for added or removed identifiers.
 #[derive(Serialize)]
@@ -46,6 +46,7 @@ enum Change {
     Shape,
     CopperLayers,
     Drill,
+    Castellated,
     Mask,
     Paste,
 }
@@ -100,6 +101,7 @@ impl<'a> Land<'a> {
 enum EndKind {
     TrackStart,
     TrackEnd,
+    TrackShaft,
     ArcStart,
     ArcEnd,
     Via,
@@ -119,25 +121,33 @@ struct End {
     id: Uuid,
     layer: Option<Uuid>,
     at: Point,
+    shaft_end: Option<Point>,
     radius: f64,
 }
 
 impl End {
-    /// Test only the endpoint cap, not the segment shaft; drill voids use the existing copper contour convention.
+    /// A point capsule represents a cap or via; the full segment represents a straight shaft.
     fn contour(&self) -> Contour {
-        Contour::capsule(self.at, self.at, self.radius)
+        Contour::capsule(self.at, self.shaft_end.unwrap_or(self.at), self.radius)
     }
 
     /// Keep a lost old contact only. A missing same-number pad or missing layer has no gap.
     fn lost_contact(&self, before: &Land<'_>, after: Option<&Land<'_>>) -> Option<LooseEnd> {
-        if !before.shares_layer(self.layer) || !before.contour.overlaps_segment(self.at, self.at, self.radius) {
+        if !before.shares_layer(self.layer) || !before.contour.overlaps_segment(self.at, self.shaft_end.unwrap_or(self.at), self.radius) {
+            return None;
+        }
+        // A cap contact already has its own row. Only report a shaft-only loss once.
+        if let Some(end) = self.shaft_end
+            && [self.at, end].into_iter().any(|point| before.contour.overlaps_segment(point, point, self.radius))
+        {
             return None;
         }
         let gap_nm = after.filter(|land| land.shares_layer(self.layer)).map(|land| land.contour.gap(&self.contour()));
         if gap_nm.is_some_and(|gap| gap <= 0.) {
             return None;
         }
-        Some(LooseEnd { kind: self.kind, id: self.id, layer: self.layer, at: self.at, gap_nm })
+        let at = if self.shaft_end.is_some() { before.board_center } else { self.at };
+        Some(LooseEnd { kind: self.kind, id: self.id, layer: self.layer, at, gap_nm })
     }
 }
 
@@ -146,21 +156,32 @@ struct Ends {
     index: Tree,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Ends {
-    /// Index the end caps of straight and circular tracks, and through vias. The shared bounds
+    /// Index straight tracks, circular track caps and through vias. The shared bounds
     /// lookup prunes unrelated copper without a net or DRC pass.
     fn new(board: &Board) -> Self {
+        #[cfg(test)]
+        INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
         let copper: Vec<_> = board
             .tracks
             .iter()
             .flat_map(|track| {
-                [(EndKind::TrackStart, track.start), (EndKind::TrackEnd, track.end)].map(|(kind, at)| End {
-                    kind,
+                let start = End {
+                    kind: EndKind::TrackStart,
                     id: track.id,
                     layer: Some(track.layer),
-                    at,
+                    at: track.start,
+                    shaft_end: None,
                     radius: track.width_nm as f64 / 2.,
-                })
+                };
+                let end = End { kind: EndKind::TrackEnd, at: track.end, ..start };
+                let shaft = End { kind: EndKind::TrackShaft, shaft_end: Some(track.end), ..start };
+                [start, end, shaft]
             })
             .chain(board.arcs.iter().flat_map(|arc| {
                 [(EndKind::ArcStart, arc.start), (EndKind::ArcEnd, arc.end)].map(|(kind, at)| End {
@@ -168,10 +189,18 @@ impl Ends {
                     id: arc.id,
                     layer: Some(arc.layer),
                     at,
+                    shaft_end: None,
                     radius: arc.width_nm as f64 / 2.,
                 })
             }))
-            .chain(board.vias.iter().map(|via| End { kind: EndKind::Via, id: via.id, layer: None, at: via.at, radius: via.diameter_nm as f64 / 2. }))
+            .chain(board.vias.iter().map(|via| End {
+                kind: EndKind::Via,
+                id: via.id,
+                layer: None,
+                at: via.at,
+                shaft_end: None,
+                radius: via.diameter_nm as f64 / 2.,
+            }))
             .collect();
         let index = Tree::new(copper.iter().map(|end| end.contour().bounds()).collect());
         Self { copper, index }
@@ -332,6 +361,7 @@ fn describe(before: Option<&Land<'_>>, after: Option<&Land<'_>>) -> (Vec<Change>
         (shape, Change::Shape),
         (layers, Change::CopperLayers),
         (a.drill_nm != b.drill_nm || a.plated_slot != b.plated_slot, Change::Drill),
+        (a.castellated != b.castellated, Change::Castellated),
         (mask, Change::Mask),
         (paste, Change::Paste),
     ]

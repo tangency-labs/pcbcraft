@@ -90,7 +90,8 @@ impl PcbApp {
 
     /// Consume native Copy/Cut/Paste events for canvas and Browser focus. Text editors and
     /// assistant fields keep their normal clipboard behavior; no app-local fallback masks OS data.
-    /// The board's standalone-via chord takes precedence over the generic Cut shortcut.
+    /// The board's standalone-via chord takes precedence over Cut. Raw command-key fallbacks
+    /// yield to exact bindings in the focused workspace, including modified C/X/V.
     pub(super) fn clipboard_shortcuts(&mut self, ctx: &Context, assistant_keys: bool) -> bool {
         if self.home
             || assistant_keys
@@ -144,20 +145,24 @@ impl PcbApp {
         if handled {
             return true;
         }
-        // Exact configured Paste Options / Duplicate chords win over the fixed C/X/V fallbacks,
-        // which egui matches with extra Shift/Alt (e.g. Duplicate rebound to Ctrl+Shift+C).
+        // Preserve Paste Options / Duplicate precedence; leave other exact chords for the
+        // workspace's normal dispatch instead of turning e.g. Draw wire into Cut.
+        let scope = match self.views.active.workspace {
+            Workspace::Schematic => crate::keymap::Scope::Schematic,
+            Workspace::Board => crate::keymap::Scope::Board,
+        };
         let action = ctx.input_mut(|i| {
             if self.keymap.consume_exact_in_input(i, crate::keymap::EDIT_PASTE_OPTIONS) {
                 Some(3)
             } else if self.keymap.consume_exact_in_input(i, crate::keymap::EDIT_DUPLICATE) {
                 Some(4)
-            } else if i.consume_key(Modifiers::COMMAND, Key::C) {
+            } else if self.keymap.consume_clipboard_key(i, Key::C, scope) {
                 Some(0)
-            } else if i.consume_key(Modifiers::COMMAND, Key::X) {
+            } else if self.keymap.consume_clipboard_key(i, Key::X, scope) {
                 Some(1)
             } else if self.keymap.consume_in_input(i, crate::keymap::EDIT_PASTE_OPTIONS) {
                 Some(3)
-            } else if i.consume_key(Modifiers::COMMAND, Key::V) {
+            } else if self.keymap.consume_clipboard_key(i, Key::V, scope) {
                 Some(2)
             } else if self.keymap.consume_in_input(i, crate::keymap::EDIT_DUPLICATE) {
                 Some(4)

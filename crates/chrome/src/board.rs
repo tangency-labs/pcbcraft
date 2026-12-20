@@ -45,10 +45,24 @@ pub fn deferred_preview_painter(painter: &Painter) -> Painter {
     crate::preview_style::deferred_painter(painter)
 }
 
+/// Resolved airwire stroke colour: a custom class colour drawn semi-transparent behind copper,
+/// or the canvas scheme's default ratsnest colour when no class override applies.
+pub fn airwire_color(custom: Option<Color32>) -> Color32 {
+    match custom {
+        Some(color) => color.gamma_multiply(0.75),
+        None => canvas_scheme::active().ratsnest.gamma_multiply(0.55),
+    }
+}
+
 /// Paint an accepted logical connection behind copper without suggesting routed geometry, in the
 /// canvas scheme's ratsnest colour drawn see-through.
 pub fn airwire(p: &Painter, from: Pos2, to: Pos2) {
-    p.line_segment([from, to], Stroke::new(1., canvas_scheme::active().ratsnest.gamma_multiply(0.55)));
+    airwire_with_color(p, from, to, None);
+}
+
+/// Paint an accepted logical connection behind copper with an optional per-net-class colour.
+pub fn airwire_with_color(p: &Painter, from: Pos2, to: Pos2, color: Option<Color32>) {
+    p.line_segment([from, to], Stroke::new(1., airwire_color(color)));
 }
 
 /// Emphasize an existing unrouted connection belonging to the selected reference's component.
@@ -1423,6 +1437,12 @@ pub fn ratsnest_net_visibility(ui: &mut egui::Ui, net: &str, visible: bool) -> e
     visibility(ui, &format!("ratsnest for {net}"), visible)
 }
 
+/// The eye toggle for one net class's airwires: open when drawn, crossed out when hidden.
+/// Its accessible name is "Show ratsnest for class CLASS".
+pub fn ratsnest_class_visibility(ui: &mut egui::Ui, class: &str, visible: bool) -> egui::Response {
+    visibility(ui, &format!("ratsnest for class {class}"), visible)
+}
+
 /// Shared eye toggle for authored field visibility and canvas layers, with explicit accessibility.
 /// `name` identifies the object, such as "layer F.Cu" or "Reference", without an action prefix.
 pub fn visibility(ui: &mut egui::Ui, name: &str, visible: bool) -> egui::Response {
@@ -1666,6 +1686,19 @@ mod slot_tests {
 /// Screen-space spacing stays stable while panning; viewport clipping never creates fake edges.
 pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
     zone_hatch_with_holes(p, points, &[], color);
+}
+
+/// Highlight a pour's closed outline or hole ring on the board canvas while stepping through
+/// the Pour Inspector. Draws a translucent halo under a crisp selection-accented stroke without
+/// edit handles so highlighting reads clearly over copper fills and never implies a mutable edit
+/// selection.
+pub fn pour_highlight_outline(p: &Painter, points: Vec<Pos2>, color: Color32) {
+    if points.len() < 2 {
+        return;
+    }
+    let accent = selected_copper(color, canvas_scheme::active().selection);
+    p.add(egui::Shape::closed_line(points.clone(), Stroke::new(5.0, accent.gamma_multiply(0.32))));
+    p.add(egui::Shape::closed_line(points, Stroke::new(2.2, accent)));
 }
 
 /// Hatch the material between the exterior and any interior zone boundaries.

@@ -15,6 +15,7 @@ pub(super) enum Panel {
     Browser,
     Parts,
     Nets,
+    Comments,
     Properties,
     Filters,
 }
@@ -35,10 +36,20 @@ impl PcbApp {
                 }
             }
             Panel::Parts => self.parts.close(ctx),
-            Panel::Nets => self.net_inspector.open = open,
+            Panel::Nets => {
+                self.net_inspector.open = open;
+                self.comments.open &= !open;
+            }
+            Panel::Comments => {
+                self.comments.open = open;
+                self.net_inspector.open &= !open;
+            }
             Panel::Properties => {
                 if !open {
                     self.views.active.panels[crate::workspace_panels::PROPERTIES].cancel_drag();
+                    if let Some(inspector) = &mut self.views.active.schematic.properties.wire_appearance {
+                        inspector.clear_width_focus();
+                    }
                 }
                 self.properties_open = open;
             }
@@ -53,8 +64,8 @@ impl PcbApp {
     }
 
     /// Collapse or expand the bound window's card for `panel`, as its header toggle does. Browser
-    /// and Properties use the focused view's workspace card; the Net Inspector belongs to the
-    /// window. Definition views and the Parts Catalog fail without changing state.
+    /// and Properties use the focused view's workspace card; the Net Inspector and Comments belong to
+    /// the window. Definition views and the Parts Catalog fail without changing state.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_panel_collapsed(&mut self, panel: Panel, collapsed: bool) -> Result<(), String> {
         if self.views.active.auxiliary() {
@@ -67,6 +78,7 @@ impl PcbApp {
             Panel::Properties if board => self.views.active.board.properties_collapsed = collapsed,
             Panel::Properties => self.views.active.schematic.properties.collapsed = collapsed,
             Panel::Nets => self.net_inspector.collapsed = collapsed,
+            Panel::Comments => self.comments.collapsed = collapsed,
             Panel::Filters => self.views.active.filters_collapsed = collapsed,
             Panel::Parts => return Err("The Parts Catalog has no card to collapse; use window.set_catalog_mode".into()),
         }
@@ -79,6 +91,7 @@ impl PcbApp {
             Panel::Browser => self.browser.open,
             Panel::Parts => self.parts.open,
             Panel::Nets => self.net_inspector.open,
+            Panel::Comments => self.comments.open,
             Panel::Properties => self.properties_open,
             Panel::Filters => !self.views.active.auxiliary() && self.views.active.filters_open,
         }
@@ -151,7 +164,49 @@ impl PcbApp {
                 return Err("Unknown persistent net on this view's board".into());
             }
         }
-        view.board.ratsnest_nets.apply(change)
+        let show_all = matches!(change, RatsnestChange::All);
+        view.board.ratsnest_nets.apply(change)?;
+        if show_all {
+            view.board.ratsnest_classes.show_all();
+        }
+        Ok(())
+    }
+
+    /// Change one board view's per-net-class ratsnest visibility filter, as the Net Inspector's
+    /// class eye toggles do. `action` is `hide`, `show`, `only` or `all`; every action except
+    /// `all` requires `class` (a defined net-class UUID, or for `show` one still listed by the
+    /// filter). Per-class airwire colours are preserved. Project data, revisions and Undo are
+    /// never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_ratsnest_class(&mut self, id: crate::ViewId, action: &str, class: Option<uuid::Uuid>) -> Result<(), String> {
+        use crate::editor_view::RatsnestClassChange;
+        let change = match (action, class) {
+            ("all", None) => RatsnestClassChange::All,
+            ("all", Some(_)) => return Err("`all` shows every net class; omit `class`".into()),
+            ("hide" | "show" | "only", None) => return Err("Choose a net-class UUID".into()),
+            ("hide", Some(class)) => RatsnestClassChange::Hide(class),
+            ("show", Some(class)) => RatsnestClassChange::Show(class),
+            ("only", Some(class)) => RatsnestClassChange::Only(class),
+            _ => return Err("`action` must be hide, show, only or all".into()),
+        };
+        let session = &self.session;
+        let view = self.views.view_mut(id).filter(|view| view.workspace == crate::Workspace::Board).ok_or("The addressed view must show a board")?;
+        let board = view
+            .board
+            .target
+            .and_then(|target| session.project().and_then(|project| project.board_view(target)))
+            .ok_or("The view's board is unavailable")?;
+        if !board.has_accepted_connectivity() {
+            return Err("This board has no accepted connectivity".into());
+        }
+        if let RatsnestClassChange::Hide(class) | RatsnestClassChange::Show(class) | RatsnestClassChange::Only(class) = change {
+            let defined = board.net_classes().get(class).is_some();
+            let listed = matches!(change, RatsnestClassChange::Show(_)) && view.board.ratsnest_classes.classes().contains(&class);
+            if !defined && !listed {
+                return Err("Unknown net class in this project".into());
+            }
+        }
+        view.board.ratsnest_classes.apply_live(change, board.net_classes())
     }
 
     /// Fit the addressed view to the project on its next paint, clear of every visible card.
@@ -720,7 +775,7 @@ mod live {
     const PAPER_BACKGROUNDS: &[&str] = &["uniform", "shaded", "custom"];
     const PANEL_PLACEMENTS: &[&str] = &["window_edges", "focused_pane"];
     const PANEL_STYLES: &[&str] = &["floating", "compact"];
-    const PANELS: &[&str] = &["browser", "parts", "nets", "properties", "selection_filters"];
+    const PANELS: &[&str] = &["browser", "parts", "nets", "comments", "properties", "selection_filters"];
     const CATALOG_MODES: &[&str] = &["expanded", "compact"];
     const TABS: &[&str] = &["capture", "layout", "sheets", "analyze", "libraries", "manage", "route", "draw", "manufacture", "view"];
     const WORKSPACES: &[&str] = &["schematic", "board"];
@@ -1097,6 +1152,15 @@ mod live {
             params: &[Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument }],
         },
         WindowCommand {
+            id: "app.library_apply_local_footprint",
+            title: "Apply Local Footprint Variant",
+            summary: "Apply a forked footprint draft to its part instance. Runs in one project undo step and returns to the layout.",
+            params: &[
+                Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Current authoring document revision", required: true, kind: Kind::LibraryRevision },
+            ],
+        },
+        WindowCommand {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
             summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
@@ -1454,6 +1518,36 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.set_ratsnest_class",
+            title: "Net Class Ratsnest Visibility",
+            summary: "Hide or show one net class's ratsnest lines in this PCB view, show only that class's, or show every class's again while keeping per-class colors. DRC, copper and connectivity are unchanged; no project data or undo.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "action",
+                    summary: "hide, show, only (hide every other net class) or all (clear the class visibility filter)",
+                    required: true,
+                    kind: Kind::Choice(&["hide", "show", "only", "all"]),
+                },
+                Param {
+                    name: "class",
+                    summary: "Defined net-class UUID in this project; required except for all",
+                    required: false,
+                    kind: Kind::Object,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_ratsnest_class_color",
+            title: "Net Class Ratsnest Color",
+            summary: "Set or reset one net class's ratsnest color in this PCB view, stored in the view setup separate from design data. DRC, copper and undo are unchanged.",
+            params: &[
+                VIEW,
+                Param { name: "class", summary: "Defined net-class UUID in this project", required: true, kind: Kind::Object },
+                Param { name: "color", summary: "Opaque #RRGGBB or null to use the default ratsnest color", required: true, kind: Kind::Color },
+            ],
+        },
+        WindowCommand {
             id: "view.set_net_names_visibility",
             title: "Show Net Names",
             summary: "Show pad, via and track net names in this PCB view without changing document history.",
@@ -1591,6 +1685,15 @@ mod live {
                 setting("graphics", "Select board graphics, or schematic lines and rectangles", Kind::Bool),
                 setting("collapsed", "Collapse the filter card", Kind::Bool),
                 setting("open", "Show the filter card", Kind::Bool),
+            ],
+        },
+        WindowCommand {
+            id: "view.go_to_part_or_pin",
+            title: "Go to Part or Pin",
+            summary: "Select and center a part or pad in a PCB Layout view without editing the board.",
+            params: &[
+                VIEW,
+                Param { name: "query", summary: "Part reference or reference-pad, e.g. U1 or U1-6", required: true, kind: Kind::Text(80) },
             ],
         },
         WindowCommand {
@@ -1884,6 +1987,42 @@ mod live {
                     kind: Kind::Bool,
                 },
             ],
+        },
+        WindowCommand {
+            id: "file.versions",
+            title: "Version History",
+            summary: "Open Version History on its Local History tab. Local History lists the versions that earlier saves of the open project replaced, kept on this computer without Git: poll inspect_editor's `versions.local` until `busy` is false, then read `versions.local.versions` or `versions.local.error`. Git History lists the commits and tags of the Git repository that changed the saved project, newest first: poll `versions` until `busy` is false, then read `versions.versions` or `versions.error`, which explains why there is no list when Git is missing, the project is not in a repository or not saved.",
+            params: &[],
+        },
+        WindowCommand {
+            id: "file.restore_local_version",
+            title: "Restore Local Version as Copy",
+            summary: "Write a version from Local History as a separate project at an unused destination, as Restore as Copy does. The open project and its files are not changed. Version History shows its Local History tab while the copy is written; poll inspect_editor's `versions.local` until `busy` is false, then read `copied` or `error`. Each listed version's `copy_to` is the destination Restore as Copy would use.",
+            params: &[
+                Param {
+                    name: "id",
+                    summary: "The version ID, as `versions.local.versions` lists it after file.versions",
+                    required: true,
+                    kind: Kind::Text(64),
+                },
+                Param {
+                    name: "destination",
+                    summary: "Absolute path of the new project folder or .pc archive; it must not exist yet",
+                    required: true,
+                    kind: Kind::Path,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "file.restore_version",
+            title: "Restore Version",
+            summary: "Replace the open project's content with a version from its Git repository, in one undo step. The saved files stay as they are until the next save. Version History is open while the version is read. Keep `version_restore.operation.id` from this command's reply, which carries inspect_editor unless `inspect` is false, and poll until `version_restore.last.id` equals it: `last.status` is `done` with the new `revision`, or `failed` or `cancelled` with the `error`. A greater `last.id` means a later restore replaced the result.",
+            params: &[Param {
+                name: "commit",
+                summary: "The full commit ID, as inspect_editor lists it after file.versions",
+                required: true,
+                kind: Kind::Text(64),
+            }],
         },
         WindowCommand {
             id: "file.open",
@@ -2228,6 +2367,7 @@ mod live {
         json!({
             "browser": if board { view.board.browser_collapsed } else { panels.browser_collapsed },
             "nets": panels.nets_collapsed,
+            "comments": panels.comments_collapsed,
             "properties": if board { view.board.properties_collapsed } else { view.schematic.properties.collapsed },
             "selection_filters": view.filters_collapsed,
         })
@@ -2262,7 +2402,7 @@ mod live {
                     "views": host.layout.views().iter().map(|view| view.0).collect::<Vec<_>>(),
                     "focused_view": host.focused.0,
                     "split": host.split(),
-                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "properties":panels.properties,
+                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "comments": panels.comments, "properties":panels.properties,
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
@@ -2358,6 +2498,11 @@ mod live {
                     // `only` lists the nets still drawn; otherwise `nets` lists the hidden ones.
                     entry["board"]["ratsnest_nets"] =
                         json!({"only": view.board.ratsnest_nets.only(), "nets": view.board.ratsnest_nets.nets()});
+                    entry["board"]["ratsnest_classes"] = json!({
+                        "only": view.board.ratsnest_classes.only(),
+                        "classes": view.board.ratsnest_classes.classes(),
+                        "colors": view.board.ratsnest_classes.colors_hex(),
+                    });
                     entry["board"]["selected_straight_track"] = json!(view.board.target
                         .and_then(|target| app.session.project()?.board_view(target))
                         .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
@@ -2394,6 +2539,11 @@ mod live {
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
         inspection["view_presets"] = app.view_presets.inspect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            inspection["versions"] = app.inspect_versions();
+            inspection["version_restore"] = app.inspect_version_restores();
+        }
         // The dialog report is desktop-only, like live control; the browser build reports null.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2728,6 +2878,18 @@ mod live {
                         .transpose()?;
                     self.set_ratsnest_net(view, params["action"].as_str().unwrap_or_default(), net)?;
                 }
+                ("view.set_ratsnest_class", Some((view, _)), _) => {
+                    let class = params
+                        .get("class")
+                        .map(|class| uuid::Uuid::parse_str(class.as_str().unwrap_or_default()).map_err(|_| "Expected a net-class UUID"))
+                        .transpose()?;
+                    self.set_ratsnest_class(view, params["action"].as_str().unwrap_or_default(), class)?;
+                }
+                ("view.set_ratsnest_class_color", Some((view, _)), _) => {
+                    let class = uuid::Uuid::parse_str(params["class"].as_str().unwrap_or_default()).map_err(|_| "Expected a net-class UUID")?;
+                    let rgb = params["color"].as_str().map(crate::board_appearance::parse_color).transpose()?;
+                    self.set_ratsnest_class_color(view, class, rgb)?;
+                }
                 ("view.set_net_names_visibility", Some((view, _)), _) => {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
@@ -2822,6 +2984,7 @@ mod live {
                     self.views.sync(&self.session);
                 }
                 ("view.set_panel_position", Some((view, _)), _) => self.set_panel_position(view, params)?,
+                ("view.go_to_part_or_pin", Some((view, _)), _) => self.go_to_part_or_pin(view, params["query"].as_str().unwrap_or_default())?,
                 ("view.locate_track", Some((view, _)), _) => {
                     let project = self.session.project().ok_or("Open a project first.")?;
                     let board = project.resolve_board(params["board"].as_str()).map_err(|error| error.to_string())?;
@@ -2959,6 +3122,7 @@ mod live {
                         Some("parts") => Panel::Parts,
                         Some("properties") => Panel::Properties,
                         Some("selection_filters") => Panel::Filters,
+                        Some("comments") => Panel::Comments,
                         _ => Panel::Nets,
                     };
                     let open = params.get("open").and_then(Value::as_bool);
@@ -3045,6 +3209,12 @@ mod live {
                     }
                 }
                 ("file.close", _, _) => self.request_close_document(ctx)?,
+                ("file.versions", _, _) => self.show_versions(ctx)?,
+                ("file.restore_version", _, _) => self.restore_version(params["commit"].as_str().unwrap_or_default(), ctx)?,
+                ("file.restore_local_version", _, _) => {
+                    let destination = std::path::PathBuf::from(params["destination"].as_str().unwrap_or_default());
+                    self.restore_local_version(params["id"].as_str().unwrap_or_default(), destination, ctx)?
+                }
                 ("file.save", _, _) => {
                     if self.session.project().is_none() {
                         return Err("No project is open.".to_owned());

@@ -481,15 +481,29 @@ fn classification_covers_every_electrical_type_exhaustively() {
 
 #[test]
 fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
-    use ElectricalType::{OpenCollector, OpenEmitter, Output, PowerOut, TriState};
+    use ElectricalType::{Bidirectional, OpenCollector, OpenEmitter, Output, PowerOut, TriState};
+    // All 21 unordered physical driver pairs, including the six same-type cases.
     for (left, right, expected) in [
         (Output, Output, "error"),
+        (Output, Bidirectional, "ok"),
         (Output, PowerOut, "error"),
         (Output, TriState, "warning"),
         (Output, OpenCollector, "error"),
+        (Output, OpenEmitter, "error"),
+        (Bidirectional, Bidirectional, "ok"),
+        (Bidirectional, PowerOut, "warning"),
+        (Bidirectional, TriState, "ok"),
+        (Bidirectional, OpenCollector, "ok"),
+        (Bidirectional, OpenEmitter, "warning"),
+        (PowerOut, PowerOut, "error"),
+        (PowerOut, TriState, "error"),
+        (PowerOut, OpenCollector, "error"),
+        (PowerOut, OpenEmitter, "error"),
         (TriState, TriState, "ok"),
         (TriState, OpenCollector, "warning"),
+        (TriState, OpenEmitter, "warning"),
         (OpenCollector, OpenCollector, "ok"),
+        (OpenCollector, OpenEmitter, "ok"),
         (OpenEmitter, OpenEmitter, "ok"),
     ] {
         let mut session = session_with_pin_library();
@@ -506,7 +520,8 @@ fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
         let check = report.multiply_driven().unwrap();
         assert_eq!(check.revision, session.revision());
         assert_eq!(check.total_findings, usize::from(expected != "ok"), "{left:?}:{right:?}");
-        assert_eq!(report.total_errors(), usize::from(expected == "error"));
+        assert_eq!(check.total_errors, usize::from(expected == "error"));
+        assert_eq!(report.total_errors(), 2 * check.total_errors);
         let reopened = crate::persistence::decode_documents(&encode_documents(before).unwrap()).unwrap();
         let rerun = erc::multiply_driven::check(&reopened, check.revision);
         assert_eq!(serde_json::to_value(check).unwrap(), serde_json::to_value(rerun).unwrap());

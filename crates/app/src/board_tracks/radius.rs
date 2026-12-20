@@ -88,10 +88,9 @@ impl Radius {
     pub(super) fn entry_prepared(&mut self, point: Point) {
         self.guide.next_start = Some(point);
     }
-    /// Whether the canvas gesture has captured its first point.
-    #[cfg(test)]
-    pub(crate) fn has_start(&self) -> bool {
-        self.start.is_some()
+    /// A picked circle precedes the first endpoint; hovering or arming alone is idle.
+    pub(crate) fn has_pending_input(&self) -> bool {
+        self.start.is_some() || self.guide.from.is_some() || (self.active && self.guided && self.guide.pending_pickup)
     }
     /// Back out of the sweep, then the pickup, then the tool without changing the board.
     pub(crate) fn escape(&mut self) -> bool {
