@@ -618,8 +618,8 @@ impl Backend for CliHeadless {
         self.inner.supports_execute_batch()
     }
 
-    fn execute_batch(&mut self, params: Value) -> Result<Value, Failure> {
-        self.inner.execute_batch(params)
+    fn execute_batch(&mut self, params: Value, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<Value, Failure> {
+        self.inner.execute_batch(params, cancelled)
     }
 
     fn take_step_timings(&mut self) -> Vec<pcbcraft_mcp::timing::StepTiming> {
@@ -1045,7 +1045,8 @@ fn timing_summary(path: &Path) -> Result<(), String> {
 /// names an output file.
 fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
     let timing = TimingSink::from_env()?;
-    Server::new(backend).with_optional_timing(timing).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
+    let mut server = Server::new(backend).with_optional_timing(timing);
+    server.serve_stdio(std::io::stdout().lock()).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

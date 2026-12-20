@@ -42,6 +42,80 @@ fn tools_list_offers_execute_batch_only_on_headless_and_non_batch_refuses_it() {
 }
 
 #[test]
+fn preview_is_advertised_and_preserves_revision() {
+    let mut s = server();
+    let listed = rpc(&mut s, "tools/list", json!({}));
+    let batch = listed["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == EXECUTE_BATCH).unwrap();
+    assert_eq!(batch["inputSchema"]["properties"]["dry_run"]["default"], false);
+    let created = body(&call(&mut s, "execute", json!({"command":"project.new","params":{"name":"Base"}})));
+    let preview = body(&call(&mut s, EXECUTE_BATCH, json!({"dry_run":true,"steps":[{"command":"project.rename","args":{"name":"Draft"}}]})));
+    assert_eq!(preview["changes"]["project"]["changed"], 1);
+    assert_eq!(preview["committed"], false);
+    assert_eq!(preview["revision"], created["revision"]);
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({})))["project"]["name"], "Base");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancellation_reaches_in_flight_mcp_request_by_id() {
+    use std::{
+        io::{BufReader, Cursor, Read},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    struct WaitingBackend(mpsc::Sender<()>);
+    impl Backend for WaitingBackend {
+        fn describe(&self) -> String {
+            "batch test".into()
+        }
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, Failure> {
+            unreachable!()
+        }
+        fn supports_execute_batch(&self) -> bool {
+            true
+        }
+        fn execute_batch(&mut self, _: Value, flag: Arc<AtomicBool>) -> Result<Value, Failure> {
+            self.0.send(()).unwrap();
+            let start = std::time::Instant::now();
+            while !flag.load(Ordering::Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(5), "reader blocked during dispatch");
+                std::thread::yield_now();
+            }
+            Err(Failure::new(ErrorCode::Cancelled, "cancelled"))
+        }
+    }
+    struct AfterStart(mpsc::Receiver<()>, Cursor<Vec<u8>>);
+    impl Read for AfterStart {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.position() == 0 {
+                self.0.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            self.1.read(buf)
+        }
+    }
+    let request =
+        json!({"jsonrpc":"2.0","id":"batch","method":"tools/call","params":{"name":EXECUTE_BATCH,"arguments":{"steps":[{"command":INSPECT_SHEET}]}}});
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"batch"}});
+    for timed in [false, true] {
+        let (send, recv) = mpsc::channel();
+        let mut s = Server::new(Box::new(WaitingBackend(send)));
+        if timed {
+            s = s.with_timing(crate::timing::TimingSink::memory().0);
+        }
+        let input = Cursor::new(format!("{request}\n")).chain(AfterStart(recv, Cursor::new(format!("{cancel}\n").into_bytes())));
+        let mut out = Vec::new();
+        s.serve_cancellable(BufReader::new(input), &mut out).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["structuredContent"]["error"]["code"], "cancelled");
+    }
+}
+
+#[test]
 fn json_rpc_batch_commits_two_edits_as_one_undo_step_and_rolls_back_on_refusal() {
     let mut s = server();
     let created = body(&call(&mut s, "execute", json!({"command": "project.new", "params": {"name": "Start"}})));

@@ -19,7 +19,7 @@ use crate::{
     Failure,
     guide::{WORKFLOW_GUIDE_URI, workflow_guide},
     timing::TimingSink,
-    tools::{batch_tool_definition, call_tool, check_arguments, failure, tool_definitions},
+    tools::{batch_tool_definition, call_tool_with_cancel, check_arguments, failure, tool_definitions},
 };
 use serde::{
     Deserializer,
@@ -55,7 +55,14 @@ in the appropriate editor pane. Inspect views with `inspect_editor` before start
 after meaningful batches as needed. Use `view.fit` for a whole-document overview. Respect requests to keep the camera fixed or work without changing \
 the view, and leave unrelated panes alone.";
 
+#[cfg(not(target_arch = "wasm32"))]
+mod cancellation;
+
+type CancelFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
 pub struct Server {
+    batch_flags: Vec<(Value, CancelFlag)>,
+    current_flag: Option<CancelFlag>,
     backend: Box<dyn Backend>,
     initialized: bool,
     timing: Option<TimingSink>,
@@ -291,7 +298,7 @@ fn raw_drawing_arc_error(mut text: &str, path: &[&str]) -> Option<String> {
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend, initialized: false, timing: None }
+        Self { backend, initialized: false, timing: None, batch_flags: Vec::new(), current_flag: None }
     }
 
     /// Enable opt-in per-phase call timing on this server and its backend.
@@ -331,16 +338,21 @@ impl Server {
     /// also the baseline the off-cost test compares [`Self::serve`] against.
     pub(crate) fn serve_untimed(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
         while let Some(frame) = read_frame(&mut input, MAX_LINE)? {
-            let reply = match frame {
-                Frame::Oversized => Some(error(Value::Null, INVALID_REQUEST, "request too large").to_string()),
-                Frame::Message(line) => match String::from_utf8(line) {
-                    Ok(line) => self.handle_line_untimed(&line),
-                    Err(_) => Some(error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string()),
-                },
-            };
-            if let Some(reply) = reply {
-                write_frame(&mut output, reply.as_bytes())?;
-            }
+            self.dispatch_frame(frame, &mut output)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_frame(&mut self, frame: Frame, mut output: impl Write) -> std::io::Result<()> {
+        let reply = match frame {
+            Frame::Oversized => Some(error(Value::Null, INVALID_REQUEST, "request too large").to_string()),
+            Frame::Message(line) => match String::from_utf8(line) {
+                Ok(line) => self.handle_line_untimed(&line),
+                Err(_) => Some(error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string()),
+            },
+        };
+        if let Some(reply) = reply {
+            write_frame(&mut output, reply.as_bytes())?;
         }
         Ok(())
     }
@@ -436,10 +448,15 @@ impl Server {
             }
             return None;
         };
+        self.select_flag(&id);
         Some(match self.request(method, &params, raw_error) {
             Ok(r) => response(id, r),
             Err((code, m)) => error(id, code, m),
         })
+    }
+
+    fn select_flag(&mut self, id: &Value) {
+        self.current_flag = self.batch_flags.iter().find(|(request, _)| request == id).map(|(_, flag)| flag.clone());
     }
 
     /// Answer one JSON-RPC method. A command failure, including malformed raw command input,
@@ -469,7 +486,7 @@ impl Server {
                 if let Some(message) = raw_error {
                     return Ok(failure(&Failure::new(ErrorCode::InvalidParams, message)));
                 }
-                Ok(call_tool(self.backend.as_mut(), name, &args, None))
+                Ok(call_tool_with_cancel(self.backend.as_mut(), name, &args, None, self.current_flag.take()))
             }
             "resources/list" => Ok(resource_list()),
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
@@ -502,20 +519,55 @@ impl Server {
     fn serve_timed(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
         while let Some(timed) = read_frame_timed(&mut input, MAX_LINE)? {
             let started = CallStart { instant: timed.started_at, wall: timed.started_wall };
-            let stdio_read_ns = duration_ns(Instant::now().saturating_duration_since(timed.started_at));
-            match timed.frame {
-                Frame::Oversized => {
+            self.dispatch_timed_frame(timed.frame, started, timed.payload_bytes, &mut output)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dispatch_timed_frame(&mut self, frame: Frame, started: CallStart, payload_bytes: usize, mut output: impl Write) -> std::io::Result<()> {
+        let stdio_read_ns = duration_ns(Instant::now().saturating_duration_since(started.instant));
+        match frame {
+            Frame::Oversized => {
+                let serialize_start = Instant::now();
+                let reply = error(Value::Null, INVALID_REQUEST, "request too large").to_string();
+                let serialize_ns = elapsed_ns(serialize_start);
+                let write_start = Instant::now();
+                write_frame(&mut output, reply.as_bytes())?;
+                let stdio_write_ns = elapsed_ns(write_start);
+                let total_ns = elapsed_ns(started.instant);
+                if let Some(sink) = &self.timing {
+                    let details = PhaseDetails { stdio_read_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
+                    sink.record(&CallRecord::new(
+                        "<oversized>".to_owned(),
+                        None,
+                        None,
+                        self.session_kind(),
+                        false,
+                        started,
+                        total_ns,
+                        details,
+                        payload_bytes,
+                        reply.len(),
+                    ));
+                }
+            }
+            Frame::Message(line) => match String::from_utf8(line) {
+                Ok(line) => {
+                    let _ = self.handle_line_timed(&line, started, stdio_read_ns, Some(&mut output))?;
+                }
+                Err(_) => {
                     let serialize_start = Instant::now();
-                    let reply = error(Value::Null, INVALID_REQUEST, "request too large").to_string();
+                    let reply = error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string();
                     let serialize_ns = elapsed_ns(serialize_start);
                     let write_start = Instant::now();
                     write_frame(&mut output, reply.as_bytes())?;
                     let stdio_write_ns = elapsed_ns(write_start);
-                    let total_ns = elapsed_ns(timed.started_at);
+                    let total_ns = elapsed_ns(started.instant);
                     if let Some(sink) = &self.timing {
                         let details = PhaseDetails { stdio_read_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
                         sink.record(&CallRecord::new(
-                            "<oversized>".to_owned(),
+                            "<invalid_utf8>".to_owned(),
                             None,
                             None,
                             self.session_kind(),
@@ -523,41 +575,12 @@ impl Server {
                             started,
                             total_ns,
                             details,
-                            timed.payload_bytes,
+                            payload_bytes,
                             reply.len(),
                         ));
                     }
                 }
-                Frame::Message(line) => match String::from_utf8(line) {
-                    Ok(line) => {
-                        let _ = self.handle_line_timed(&line, started, stdio_read_ns, Some(&mut output))?;
-                    }
-                    Err(_) => {
-                        let serialize_start = Instant::now();
-                        let reply = error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string();
-                        let serialize_ns = elapsed_ns(serialize_start);
-                        let write_start = Instant::now();
-                        write_frame(&mut output, reply.as_bytes())?;
-                        let stdio_write_ns = elapsed_ns(write_start);
-                        let total_ns = elapsed_ns(timed.started_at);
-                        if let Some(sink) = &self.timing {
-                            let details = PhaseDetails { stdio_read_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
-                            sink.record(&CallRecord::new(
-                                "<invalid_utf8>".to_owned(),
-                                None,
-                                None,
-                                self.session_kind(),
-                                false,
-                                started,
-                                total_ns,
-                                details,
-                                timed.payload_bytes,
-                                reply.len(),
-                            ));
-                        }
-                    }
-                },
-            }
+            },
         }
         Ok(())
     }
@@ -832,6 +855,7 @@ impl Server {
             return None;
         };
         details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+        self.select_flag(&id);
         Some(match self.request_timed(method, &params, remap_error, details) {
             Ok((r, ok)) => {
                 let wrap_start = Instant::now();
@@ -905,7 +929,7 @@ impl Server {
                     details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
                     return Ok((value, false));
                 }
-                let result = call_tool(self.backend.as_mut(), name, &args, Some(&mut *details));
+                let result = call_tool_with_cancel(self.backend.as_mut(), name, &args, Some(&mut *details), self.current_flag.take());
                 let ok = result.get("isError").and_then(Value::as_bool) != Some(true);
                 Ok((result, ok))
             }

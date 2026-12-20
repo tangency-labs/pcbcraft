@@ -212,7 +212,7 @@ pub trait Backend {
         false
     }
     /// Run an ordered list of allowlisted commands as one transaction (`engine.execute_batch`).
-    fn execute_batch(&mut self, _params: Value) -> Result<Value, Failure> {
+    fn execute_batch(&mut self, _params: Value, _cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<Value, Failure> {
         Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) run only in headless sessions in this release"))
     }
     /// Enable or disable per-phase backend timing. Off by default.
@@ -840,7 +840,7 @@ impl Backend for Headless {
         cfg!(not(target_arch = "wasm32"))
     }
 
-    fn execute_batch(&mut self, params: Value) -> Result<Value, Failure> {
+    fn execute_batch(&mut self, params: Value, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<Value, Failure> {
         self.last_timing = None;
         self.last_step_timings.clear();
         #[cfg(not(target_arch = "wasm32"))]
@@ -853,7 +853,7 @@ impl Backend for Headless {
             if self.timing_enabled {
                 let total_start = Instant::now();
                 let mut batch_timings = BatchTimings::default();
-                let result = plugin_host::execute_batch_timed(&mut self.session, &params, &mut batch_timings);
+                let result = plugin_host::execute_batch_cancellable(&mut self.session, &params, Some(&mut batch_timings), cancelled);
                 let total_ns = elapsed_ns(total_start);
                 let batch_begin_ns = duration_ns(batch_timings.begin);
                 let batch_steps_ns = duration_ns(batch_timings.steps_total);
@@ -873,11 +873,11 @@ impl Backend for Headless {
                     .collect();
                 return map_result(result);
             }
-            map_result(plugin_host::execute_batch(&mut self.session, &params))
+            map_result(plugin_host::execute_batch_cancellable(&mut self.session, &params, None, cancelled))
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = params;
+            let _ = (params, cancelled);
             Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) run only in native headless sessions in this release"))
         }
     }

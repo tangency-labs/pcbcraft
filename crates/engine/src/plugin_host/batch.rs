@@ -62,16 +62,19 @@ pub struct BatchOutcome {
     pub committed: bool,
     /// Bounded per-step entries in request order.
     pub steps: Vec<Value>,
+    /// Net object counts, present only for previews.
+    pub changes: Option<Value>,
 }
 
 impl BatchOutcome {
     /// Serialize the outcome into the MCP reply shape.
     pub fn to_json(&self) -> Value {
-        json!({
-            "revision": self.revision,
-            "committed": self.committed,
-            "steps": self.steps,
-        })
+        let mut reply = json!({"revision": self.revision, "committed": self.committed, "steps": self.steps});
+        if let Some(changes) = &self.changes {
+            reply["dry_run"] = json!(true);
+            reply["changes"] = changes.clone();
+        }
+        reply
     }
 }
 
@@ -101,6 +104,7 @@ struct BatchStep {
 }
 
 struct BatchRequest {
+    dry_run: bool,
     expected_revision: Option<u64>,
     steps: Vec<BatchStep>,
 }
@@ -120,12 +124,12 @@ impl Drop for RestoreGuard<'_> {
 
 /// Run an ordered batch against `session` without collecting timing records.
 pub fn execute_batch(session: &mut Session, params: &Value) -> Result<BatchOutcome, BatchFailure> {
-    execute_batch_on_session(session, params, None)
+    execute_batch_cancellable(session, params, None, Arc::default())
 }
 
 /// Run an ordered batch against `session`, recording begin, per-step and adoption durations.
 pub fn execute_batch_timed(session: &mut Session, params: &Value, timings: &mut BatchTimings) -> Result<BatchOutcome, BatchFailure> {
-    execute_batch_on_session(session, params, Some(timings))
+    execute_batch_cancellable(session, params, Some(timings), Arc::default())
 }
 
 /// Run an ordered batch against a shared live session behind a mutex.
@@ -133,14 +137,20 @@ pub fn execute_batch_shared(live: Arc<Mutex<Session>>, params: &Value, timings: 
     execute_batch_inner(live, params, timings, |_| {})
 }
 
-fn execute_batch_on_session(session: &mut Session, params: &Value, timings: Option<&mut BatchTimings>) -> Result<BatchOutcome, BatchFailure> {
+/// Run with a request-scoped cancellation flag shared with the transport reader.
+pub fn execute_batch_cancellable(
+    session: &mut Session,
+    params: &Value,
+    timings: Option<&mut BatchTimings>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<BatchOutcome, BatchFailure> {
     // Parse before touching or swapping the live session so malformed/over-cap inputs do no work.
     let request = parse(params)?;
     let placeholder = Session::empty_with_libraries(session.libraries.clone());
     let moved = std::mem::replace(session, placeholder);
     let live = Arc::new(Mutex::new(moved));
     let guard = RestoreGuard { target: session, live: Arc::clone(&live) };
-    let outcome = run_parsed(live, &request, timings, |_| {});
+    let outcome = run_parsed(live, &request, timings, cancelled, |_| {});
     drop(guard);
     outcome
 }
@@ -152,19 +162,20 @@ fn execute_batch_inner(
     after_step: impl FnMut(usize),
 ) -> Result<BatchOutcome, BatchFailure> {
     let request = parse(params)?;
-    run_parsed(live, &request, timings, after_step)
+    run_parsed(live, &request, timings, Arc::default(), after_step)
 }
 
 fn run_parsed(
     live: Arc<Mutex<Session>>,
     request: &BatchRequest,
     mut timings: Option<&mut BatchTimings>,
+    cancelled: Arc<AtomicBool>,
     mut after_step: impl FnMut(usize),
 ) -> Result<BatchOutcome, BatchFailure> {
-    let mut host = SessionHost::new(live, "", Arc::new(AtomicBool::new(false)), |_| {})
-        .without_step_inspection()
-        .with_origin(EXECUTE_BATCH, json!({"steps": request.steps.len()}));
+    let mut host =
+        SessionHost::new(live, "", cancelled, |_| {}).without_step_inspection().with_origin(EXECUTE_BATCH, json!({"steps": request.steps.len()}));
 
+    host.dry_run = request.dry_run;
     if let Err(error) = host.begin_transaction() {
         record_report(timings, host.report());
         return Err(from_begin_error(error));
@@ -186,6 +197,12 @@ fn run_parsed(
     let mut step_entries = Vec::with_capacity(request.steps.len());
 
     for (index, step) in request.steps.iter().enumerate() {
+        if host.is_cancelled() {
+            let _ = host.rollback_transaction();
+            record_report(timings, host.report());
+            step_entries.extend(request.steps.iter().enumerate().skip(index).map(|(i, later)| not_run_entry(i, &later.command)));
+            return Err(cancelled_failure(index, step_entries));
+        }
         remaining_min = remaining_min.saturating_sub(min_step_bytes[index]);
         let step_args = prepare_step_args(&step.command, &step.args, host.scratch_revision());
         let step_start = timings.as_ref().map(|_| Instant::now());
@@ -220,10 +237,13 @@ fn run_parsed(
         }
     }
 
+    // Compare scratch against its captured base outside the live lock. Commit still
+    // validates the live identities and revision before returning these counts.
+    let changes = host.transaction.as_ref().filter(|_| request.dry_run).map(preview_changes);
     match host.commit_transaction() {
         Ok(()) => {
             record_report(timings, host.report());
-            Ok(BatchOutcome { revision: host.outcome.revision, committed: host.outcome.committed, steps: step_entries })
+            Ok(BatchOutcome { revision: host.outcome.revision, committed: host.outcome.committed, steps: step_entries, changes })
         }
         Err(host_error) => {
             record_report(timings, host.report());
@@ -232,12 +252,36 @@ fn run_parsed(
     }
 }
 
+/// The allowlist edits project metadata, logical components and symbol placements.
+/// Count final differences by stable ID, not intermediate writes or derived caches.
+fn preview_changes(tx: &super::Transaction) -> Value {
+    fn counts<'a, T: PartialEq + 'a>(before: impl Iterator<Item = (u64, &'a T)>, after: impl Iterator<Item = (u64, &'a T)>) -> Value {
+        let mut old: std::collections::BTreeMap<_, _> = before.collect();
+        let (mut created, mut changed) = (0_usize, 0_usize);
+        for (id, value) in after {
+            match old.remove(&id) {
+                None => created += 1,
+                Some(previous) if previous != value => changed += 1,
+                Some(_) => {}
+            }
+        }
+        json!({"created": created, "changed": changed, "deleted": old.len()})
+    }
+    let before = &tx.base;
+    let after = tx.scratch.project().expect("batch commands preserve the open project");
+    json!({
+        "project": {"created": 0, "changed": usize::from(before.name != after.name), "deleted": 0},
+        "component": counts(before.components().map(|p| (p.ordinal, p)), after.components().map(|p| (p.ordinal, p))),
+        "symbol": counts(before.all_symbols().map(|s| (s.ordinal, s)), after.all_symbols().map(|s| (s.ordinal, s))),
+    })
+}
+
 /// Validate batch input before starting a transaction or running any step.
 fn parse(params: &Value) -> Result<BatchRequest, BatchFailure> {
     let Some(obj) = params.as_object() else {
         return Err(invalid_params("batch arguments must be an object"));
     };
-    if let Some(unknown) = obj.keys().find(|key| !matches!(key.as_str(), "expected_revision" | "steps")) {
+    if let Some(unknown) = obj.keys().find(|key| !matches!(key.as_str(), "expected_revision" | "steps" | "dry_run")) {
         let shown = truncate_json_str(unknown, MAX_COMMAND_NAME_BYTES);
         return Err(invalid_params(format!("`{EXECUTE_BATCH}` has no argument `{shown}`")));
     }
@@ -286,7 +330,12 @@ fn parse(params: &Value) -> Result<BatchRequest, BatchFailure> {
         steps.push(BatchStep { command: cmd.to_owned(), args, encoded_command_bytes });
     }
 
-    Ok(BatchRequest { expected_revision, steps })
+    let dry_run = match obj.get("dry_run") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(invalid_params("`dry_run` must be a boolean")),
+    };
+    Ok(BatchRequest { dry_run, expected_revision, steps })
 }
 
 /// Fill in the scratch session's current `expected_revision` for an allowlisted command that
@@ -428,18 +477,21 @@ fn from_begin_error(error: HostError) -> BatchFailure {
     BatchFailure { code: ErrorCode::Unavailable, message: truncate_json_str(&message, MAX_ERROR_MESSAGE_BYTES), details }
 }
 
+fn cancelled_failure(stopped_at: usize, steps: Vec<Value>) -> BatchFailure {
+    let mut details = Map::new();
+    details.insert("committed".into(), json!(false));
+    details.insert("stopped_at".into(), json!(stopped_at));
+    details.insert("steps".into(), Value::Array(steps));
+    BatchFailure { code: ErrorCode::Cancelled, message: "batch cancelled".into(), details }
+}
+
 fn from_commit_error(error: HostError, steps: Vec<Value>) -> BatchFailure {
     match error {
         HostError::StaleRevision { actual, .. } => {
             let current = actual.revision.parse::<u64>().unwrap_or(0);
             stale_failure(current, steps)
         }
-        HostError::Cancelled => {
-            let mut details = Map::new();
-            details.insert("committed".into(), Value::Bool(false));
-            details.insert("steps".into(), Value::Array(steps));
-            BatchFailure { code: ErrorCode::Cancelled, message: "batch cancelled".into(), details }
-        }
+        HostError::Cancelled => cancelled_failure(steps.len(), steps),
         other => {
             let mut details = Map::new();
             details.insert("committed".into(), Value::Bool(false));

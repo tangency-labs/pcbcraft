@@ -93,6 +93,109 @@ fn two_edits_are_one_undo_and_one_redo_and_round_trip() {
     assert_eq!(session.redo.len(), 0);
 }
 
+fn with_history() -> Session {
+    let mut session = open_session();
+    for name in ["Before", "Pending"] {
+        session.execute("project.rename", &json!({"name":name})).unwrap();
+    }
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((session.undo.len(), session.redo.len()), (1, 1));
+    session
+}
+
+#[test]
+fn preview_matches_real_steps_and_discards_changes_and_tokens() {
+    let mut session = with_history();
+    let before = SnapshotState::capture(&session);
+    let mut params = json!({"dry_run": true, "expected_revision": before.revision, "steps": [
+        {"command":"project.rename", "args":{"name":"Preview"}},
+        {"command":PLACE_SYMBOL, "args":{"definition":"resistor", "x_nm":0, "y_nm":0}}
+    ]});
+    let preview = execute_batch(&mut session, &params).unwrap();
+    before.assert_unchanged(&session);
+    assert!(!preview.committed);
+    assert_eq!(preview.revision, before.revision);
+    assert_eq!(
+        preview.to_json()["changes"],
+        json!({
+            "project":{"created":0,"changed":1,"deleted":0},
+            "component":{"created":1,"changed":0,"deleted":0},
+            "symbol":{"created":1,"changed":0,"deleted":0}
+        })
+    );
+    let token = execute_batch(&mut session, &json!({"dry_run":true,"steps":[{"command":crate::annotation::PREVIEW}]})).unwrap();
+    assert!(token.steps[0]["result"]["token"].is_string());
+    assert!(session.annotation_preview.is_none());
+    before.assert_unchanged(&session);
+    params["dry_run"] = json!(false);
+    let applied = execute_batch(&mut session, &params).unwrap();
+    assert_eq!(preview.steps, applied.steps);
+    assert!(applied.committed);
+    assert_eq!((session.undo.len(), session.redo.len()), (2, 0));
+}
+
+#[test]
+fn preview_refusal_and_stale_adoption_discard_scratch() {
+    let mut session = with_history();
+    let before = SnapshotState::capture(&session);
+    let params = json!({"dry_run":true,"steps":[
+        {"command":"project.rename","args":{"name":"Scratch"}}, {"command":"project.new"}, {"command":INSPECT_SHEET}
+    ]});
+    let err = execute_batch(&mut session, &params).unwrap_err();
+    assert_eq!(err.details["failed_step"], 1);
+    assert_eq!(err.details["steps"][0]["ok"], true);
+    assert_eq!(err.details["steps"][1]["ok"], false);
+    assert_eq!(err.details["steps"][2]["not_run"], true);
+    before.assert_unchanged(&session);
+    let live = Arc::new(Mutex::new(session));
+    let preview = json!({"dry_run":true,"steps":[params["steps"][0]]});
+    let err = execute_batch_inner(live.clone(), &preview, None, |_| {
+        live.lock().unwrap().execute("project.rename", &json!({"name":"Human"})).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::StaleRevision);
+    assert_eq!(live.lock().unwrap().project().unwrap().name, "Human");
+}
+
+#[test]
+fn cancellation_between_steps_and_at_publication_preserves_history() {
+    for dry_run in [false, true] {
+        for stop in [1, 3] {
+            let session = with_history();
+            let before = SnapshotState::capture(&session);
+            let live = Arc::new(Mutex::new(session));
+            let request = parse(&json!({"dry_run":dry_run, "steps":[
+                {"command":"project.rename","args":{"name":"One"}},
+                {"command":"project.rename","args":{"name":"Two"}},
+                {"command":"project.rename","args":{"name":"Three"}}
+            ]}))
+            .unwrap();
+            let flag = Arc::new(AtomicBool::new(false));
+            let mut timings = BatchTimings::default();
+            let err = run_parsed(live.clone(), &request, Some(&mut timings), flag.clone(), |i| {
+                if i + 1 == stop {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Cancelled);
+            assert_eq!(err.details["committed"], false);
+            assert_eq!(err.details["stopped_at"], stop);
+            assert_eq!(timings.steps.len(), stop);
+            let steps = err.details["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), 3);
+            for (i, step) in steps.iter().enumerate() {
+                assert_eq!(step["index"], i);
+                assert_eq!(step["ok"], i < stop);
+                if i >= stop {
+                    assert_eq!(step["not_run"], true);
+                }
+            }
+            before.assert_unchanged(&live.lock().unwrap());
+        }
+    }
+}
+
 #[test]
 fn refused_step_two_of_three_changes_nothing() {
     // 1. Off the allowlist (`project.new`), with pending redo preserved.

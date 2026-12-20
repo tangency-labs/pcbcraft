@@ -1021,7 +1021,7 @@ live editor window [`ui.screenshot`](ui-automation.md).
 project inside one shared plugin-host transaction (headless sessions only in
 this release; live editor sessions do not list it and return `unavailable`).
 
-- **Input:** `{expected_revision?: integer, steps: [{command: string, args?: object}]}`
+- **Input:** `{expected_revision?: integer, dry_run?: boolean, steps: [{command: string, args?: object}]}`
   with 1 to 256 steps. More than 256 steps are refused before any step runs with
   `cap_exceeded` (`details: {limit: 256, steps: N, committed: false}`).
 - **Revision and atomicity:** `expected_revision` is checked against the live
@@ -1032,6 +1032,18 @@ this release; live editor sessions do not list it and return `unavailable`).
   batch, reports `failed_step`, and marks later steps `{index, command, ok: false, not_run: true}`.
   Successful edits adopt as one Undo and one Redo step; a reads-only batch
   returns `committed: false` and adds no history.
+- **Preview:** `dry_run` defaults to `false`. With `true`, the same steps and
+  final revision checks run, but scratch edits and review tokens are discarded.
+  The reply adds `dry_run: true` and `changes` with `{created, changed, deleted}`
+  counts for each of `project` (name), `component` (logical part) and `symbol`
+  (placed unit). These are net differences from the starting snapshot, not the
+  number of commands. `committed` is false; revision, Undo and Redo stay intact.
+- **Cancellation:** Send `notifications/cancelled` on CLI stdio with
+  `params.requestId` matching the call ID. Cancellation is cooperative: the
+  current command can finish, but cancellation observed before publication
+  discards the batch. The `cancelled` error's `details` includes `committed: false`,
+  `steps` with the completed results and `not_run` suffix, and `stopped_at`
+  (first unrun zero-based index, or the step count at the publication boundary).
 - **Bounded result:** `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}`.
   Each step's `result` (or `error`) is capped at 4 KiB (`4096` bytes) and the
   total batch reply payload at 256 KiB (`262144` bytes); oversized step results

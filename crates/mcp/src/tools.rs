@@ -152,9 +152,10 @@ pub(crate) fn batch_tool_definition() -> Value {
     tool(
         EXECUTE_BATCH,
         "Run a command batch",
-        "Run 1 to 256 allowlisted commands in order inside one transaction (headless sessions only in this release). All steps succeed together as one Undo/Redo step, or the first failing step rolls back everything and marks later steps `not_run`. A reads-only batch adds no history (`committed: false`). Returns `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}`; each step result is bounded to 4 KiB and the total batch reply to 256 KiB (larger step results become `{truncated: true, bytes}`).",
+        "Run 1 to 256 allowlisted commands in order inside one transaction (headless sessions only in this release). All steps succeed together as one Undo/Redo step, or the first failing step rolls back everything and marks later steps `not_run`. A reads-only batch adds no history (`committed: false`). Set dry_run to preview net changes by kind without committing. MCP cancellation rolls back and reports stopped_at. Returns `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}`; each step result is bounded to 4 KiB and the total batch reply to 256 KiB (larger step results become `{truncated: true, bytes}`).",
         json!({
             "expected_revision": {"type": "integer", "minimum": 0},
+            "dry_run": {"type": "boolean", "default": false},
             "steps": {
                 "type": "array",
                 "minItems": 1,
@@ -585,7 +586,17 @@ fn listed_commands(all: &[Value], args: &Value, backend: &dyn Backend) -> Vec<Va
 /// refuses, and `allowed_only` drops them from the list. With a `recorder`, the same dispatch
 /// also adds backend execution, argument checks, catalog revision hashing and tool-result
 /// formatting to it; `None` runs the call untimed.
-pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, mut recorder: Option<&mut PhaseDetails>) -> Value {
+pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, recorder: Option<&mut PhaseDetails>) -> Value {
+    call_tool_with_cancel(backend, name, args, recorder, None)
+}
+
+pub(crate) fn call_tool_with_cancel(
+    backend: &mut dyn Backend,
+    name: &str,
+    args: &Value,
+    mut recorder: Option<&mut PhaseDetails>,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Value {
     let recorder = &mut recorder;
     match name {
         "list_commands" => list_commands(backend, args, recorder),
@@ -593,7 +604,7 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, mut record
         "describe_commands" => describe_commands(backend, args, recorder),
         "execute" => execute(backend, args, recorder),
         EXECUTE_BATCH => {
-            let result = on_backend(backend, recorder, |backend| backend.execute_batch(args.clone()));
+            let result = on_backend(backend, recorder, |backend| backend.execute_batch(args.clone(), cancelled.unwrap_or_default()));
             measure(recorder, serialize_slot, || match result {
                 Ok(value) => text(&value),
                 Err(error) => failure(&error),

@@ -1023,7 +1023,10 @@ in this release and refuse direct calls with `unavailable`). Every step runs
 through the shared plugin-host transaction adapter (`SessionHost`): edits adopt
 as one **Undo** / **Redo** step, a reads-only batch adds no history
 (`committed: false`), and the first refused step rolls back the entire batch and
-marks later steps `not_run`. Per-step results are bounded to 4 KiB and the total
+marks later steps `not_run`. Set `dry_run: true` to preview net changes by kind
+without publication. CLI stdio accepts `notifications/cancelled` for the request
+ID between commands and before publication, returning the stop index and steps.
+Per-step results are bounded to 4 KiB and the total
 batch reply payload to 256 KiB. See
 [Ordered batches in Headless MCP](automation/headless-mcp.md#ordered-batches).
 

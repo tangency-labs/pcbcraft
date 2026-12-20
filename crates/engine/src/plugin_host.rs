@@ -15,7 +15,7 @@ use std::{
 
 pub use batch::{
     BatchFailure, BatchOutcome, BatchStepTiming, BatchTimings, EXECUTE_BATCH, MAX_BATCH_REPLY_BYTES, MAX_BATCH_STEPS, MAX_COMMAND_NAME_BYTES,
-    MAX_STEP_RESULT_BYTES, execute_batch, execute_batch_shared, execute_batch_timed,
+    MAX_STEP_RESULT_BYTES, execute_batch, execute_batch_cancellable, execute_batch_shared, execute_batch_timed,
 };
 pub use craft_plugin::PluginHost;
 use craft_plugin::{CommandSchema, DesignToken, Effect, FileGrant, HostError, LogLevel, Result, RunUsage};
@@ -53,6 +53,7 @@ pub struct SessionHost {
     origin_params: Value,
     inspect_edits: bool,
     cancelled: Arc<AtomicBool>,
+    dry_run: bool,
     sink: Box<dyn FnMut(Event<'_>) + Send>,
     transaction: Option<Transaction>,
     outcome: CommitOutcome,
@@ -135,7 +136,7 @@ impl Transaction {
         })
     }
 
-    fn adopt(&self, live: &mut Session, origin: &str, origin_params: &Value) -> Result<bool> {
+    fn adopt(&self, live: &mut Session, host: &SessionHost) -> Result<bool> {
         if self.poisoned {
             return Err(refused("a command failed"));
         }
@@ -160,14 +161,17 @@ impl Transaction {
             let actual = token(live).unwrap_or_else(|| DesignToken { document_id: CLOSED.into(), revision: live.revision().to_string() });
             return Err(HostError::StaleRevision { expected, actual });
         }
-        if self.scratch.revision() == self.revision {
+        if host.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
+        if host.dry_run || self.scratch.revision() == self.revision {
             return Ok(false);
         }
         // Keep the adopted revision at least as high as any revision the plugin observed
         // in the scratch session so a later live edit never reuses an observed number.
         let floor = candidate.highest_id().max(self.scratch.revision());
-        live.publish_change_checked(candidate, floor, |_| Ok::<_, HostError>(()))?;
-        live.report_committed(origin, origin_params);
+        live.publish_change_checked(candidate, floor, |_| if host.is_cancelled() { Err(HostError::Cancelled) } else { Ok(()) })?;
+        live.report_committed(host.origin, &host.origin_params);
         Ok(true)
     }
 }
@@ -186,6 +190,7 @@ impl SessionHost {
             origin_params: json!({"package_hash": package_hash}),
             inspect_edits: true,
             cancelled,
+            dry_run: false,
             sink: Box::new(sink),
             transaction: None,
             outcome: CommitOutcome::default(),
@@ -237,7 +242,7 @@ impl SessionHost {
             if self.is_cancelled() {
                 return Err(HostError::Cancelled);
             }
-            let committed = transaction.adopt(&mut live, self.origin, &self.origin_params)?;
+            let committed = transaction.adopt(&mut live, self)?;
             // Sample under the adoption guard: another editor may acquire it immediately after us.
             CommitOutcome { revision: live.revision(), committed }
         };
