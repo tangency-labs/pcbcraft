@@ -1147,6 +1147,19 @@ impl Catalog {
         let bundled = self.builtin.iter().filter_map(|id| self.sources.get(id)).flat_map(|source| source.items.iter().map(|item| &item.key));
         external.chain(bundled.filter(|key| key.library == library && key.kind == kind && key.id == id)).map(|key| key.revision).max().unwrap_or(0)
     }
+    /// The highest observed revision of every item of `kind` in `library`, by ID, as
+    /// [`Self::highest_revision`] gives it for one ID: omitted and quarantined copies count. An
+    /// ID the catalog has never seen is absent.
+    pub fn highest_revisions(&self, library: &str, kind: Kind) -> BTreeMap<String, u32> {
+        let external = self.observed.values().flat_map(|history| history.keys());
+        let bundled = self.builtin.iter().filter_map(|id| self.sources.get(id)).flat_map(|source| source.items.iter().map(|item| &item.key));
+        let mut highest = BTreeMap::new();
+        for key in external.chain(bundled).filter(|key| key.library == library && key.kind == kind) {
+            let revision: &mut u32 = highest.entry(key.id.clone()).or_default();
+            *revision = (*revision).max(key.revision);
+        }
+        highest
+    }
     /// Resolve an exact item, refusing missing, conflicting and unavailable definitions without fallback.
     fn exact(&self, reference: &Reference, kind: Kind) -> Result<&Item, String> {
         reference.validate()?;

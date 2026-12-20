@@ -46,7 +46,7 @@ fn record(outcome: &Outcome) -> Value {
 fn a_new_symbol_records_where_it_came_from() {
     let library = KicadSymbolLibrary::packed(KICAD10).unwrap();
     let (manifest, mut documents) = empty();
-    let outcomes = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &manifest).unwrap();
+    let outcomes = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &Default::default(), &manifest).unwrap();
     let document = record(&outcomes[0].1);
     assert_eq!(document["format"], library::SYMBOL_FORMAT_V9);
     assert_eq!((document["id"].as_str(), document["revision"].as_u64()), (Some("r-test"), Some(1)));
@@ -67,9 +67,9 @@ fn a_new_symbol_records_where_it_came_from() {
 fn an_existing_symbol_is_kept_and_a_copy_is_explicit() {
     let library = KicadSymbolLibrary::packed(KICAD10).unwrap();
     let (manifest, mut documents) = empty();
-    let first = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &manifest).unwrap();
+    let first = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &Default::default(), &manifest).unwrap();
     publish(&mut documents, &first);
-    let again = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &manifest).unwrap();
+    let again = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &Default::default(), &manifest).unwrap();
     assert!(matches!(&again[0].1, Outcome::Available { id } if id == "r-test"), "{:?}", again[0].1);
 
     let path = first.iter().find_map(|(_, outcome)| match outcome {
@@ -81,11 +81,11 @@ fn an_existing_symbol_is_kept_and_a_copy_is_explicit() {
     edited["default_value"] = json!("10k");
     documents.insert(path, edited.to_string());
     let destination = NativeSource::load(&documents).unwrap();
-    let changed = prepare(&library, FILE, &[choose("R_TEST")], &destination, &manifest).unwrap();
+    let changed = prepare(&library, FILE, &[choose("R_TEST")], &destination, &Default::default(), &manifest).unwrap();
     assert!(matches!(&changed[0].1, Outcome::Differs { id } if id == "r-test"), "{:?}", changed[0].1);
 
     let copy = Choice { name: "R_TEST".into(), copy_as: Some("r-test-kicad".into()) };
-    let copied = prepare(&library, FILE, &[copy], &destination, &manifest).unwrap();
+    let copied = prepare(&library, FILE, &[copy], &destination, &Default::default(), &manifest).unwrap();
     assert_eq!(record(&copied[0].1)["id"], "r-test-kicad");
     publish(&mut documents, &copied);
     let destination = NativeSource::load(&documents).unwrap();
@@ -98,7 +98,7 @@ fn an_existing_symbol_is_kept_and_a_copy_is_explicit() {
 fn refusals_name_their_reason() {
     let library = KicadSymbolLibrary::packed(KICAD10).unwrap();
     let (manifest, mut documents) = empty();
-    let first = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &manifest).unwrap();
+    let first = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &Default::default(), &manifest).unwrap();
     publish(&mut documents, &first);
     let destination = NativeSource::load(&documents).unwrap();
     let choices = [
@@ -108,7 +108,7 @@ fn refusals_name_their_reason() {
         choose("R_TEST_1K"),
         Choice { name: "R_TEST_1K_PRECISE".into(), copy_as: Some("r-test-1k".into()) },
     ];
-    let outcomes = prepare(&library, FILE, &choices, &destination, &manifest).unwrap();
+    let outcomes = prepare(&library, FILE, &choices, &destination, &Default::default(), &manifest).unwrap();
     let reasons: Vec<String> = outcomes
         .iter()
         .map(|(_, outcome)| match outcome {
@@ -123,7 +123,8 @@ fn refusals_name_their_reason() {
     assert!(reasons[4].contains("another chosen symbol is imported as `r-test-1k`"), "{}", reasons[4]);
 
     let broken = KicadSymbolLibrary::packed(BROKEN).unwrap();
-    let outcomes = prepare(&broken, "symbols-broken.kicad_sym", &[choose("ORPHAN"), choose("SOLID")], &destination, &manifest).unwrap();
+    let outcomes =
+        prepare(&broken, "symbols-broken.kicad_sym", &[choose("ORPHAN"), choose("SOLID")], &destination, &Default::default(), &manifest).unwrap();
     assert!(matches!(&outcomes[0].1, Outcome::Refused { reason } if reason.contains("NOT_HERE")), "{:?}", outcomes[0].1);
     assert_eq!(outcomes[1].1.inspect()["status"], "new");
 }
@@ -134,7 +135,15 @@ fn one_import_gets_distinct_file_names() {
     let text = format!("(kicad_symbol_lib (version 20251024) (generator \"pcbcraft_fixture\")\n{}\n{}\n)", symbol("A+B"), symbol("A-B"));
     let library = KicadSymbolLibrary::packed(text).unwrap();
     let (manifest, mut documents) = empty();
-    let outcomes = prepare(&library, "pair.kicad_sym", &[choose("A+B"), choose("A-B")], &NativeSource::load(&documents).unwrap(), &manifest).unwrap();
+    let outcomes = prepare(
+        &library,
+        "pair.kicad_sym",
+        &[choose("A+B"), choose("A-B")],
+        &NativeSource::load(&documents).unwrap(),
+        &Default::default(),
+        &manifest,
+    )
+    .unwrap();
     let paths: BTreeSet<&str> = outcomes
         .iter()
         .map(|(_, outcome)| match outcome {
@@ -155,7 +164,7 @@ fn a_mismatched_destination_is_refused() {
     let library = KicadSymbolLibrary::packed(KICAD10).unwrap();
     let (_, documents) = empty();
     let other = crate::authoring::publishing::new_library("other", "Other", "MIT").unwrap();
-    let error = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &other).unwrap_err();
+    let error = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &Default::default(), &other).unwrap_err();
     assert!(error.contains("do not match"), "{error}");
 }
 
@@ -166,14 +175,16 @@ fn a_mismatched_destination_is_refused() {
 fn the_same_symbol_from_a_renamed_file_is_available() {
     let library = KicadSymbolLibrary::packed(KICAD10).unwrap();
     let (manifest, mut documents) = empty();
-    let first = prepare(&library, "old-name.kicad_sym", &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &manifest).unwrap();
+    let first =
+        prepare(&library, "old-name.kicad_sym", &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &Default::default(), &manifest)
+            .unwrap();
     let mut republished = record(&first[0].1);
     republished["revision"] = json!(2);
     documents.insert("symbols/r-test-r2.json".into(), republished.to_string());
     publish(&mut documents, &first);
     let destination = NativeSource::load(&documents).unwrap();
     assert!(destination.problems().is_empty(), "{:?}", destination.problems());
-    let again = prepare(&library, FILE, &[choose("R_TEST")], &destination, &manifest).unwrap();
+    let again = prepare(&library, FILE, &[choose("R_TEST")], &destination, &Default::default(), &manifest).unwrap();
     assert!(matches!(&again[0].1, Outcome::Available { id } if id == "r-test"), "{:?}", again[0].1);
 }
 
@@ -199,7 +210,7 @@ fn importing_one_symbol_converts_only_that_symbol() {
     assert!(library.symbols().len() > 1);
     let (manifest, documents) = empty();
     let before = CONVERSIONS.with(|count| count.get());
-    let outcomes = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &manifest).unwrap();
+    let outcomes = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &Default::default(), &manifest).unwrap();
     assert_eq!(outcomes[0].1.inspect()["status"], "new");
     assert_eq!(CONVERSIONS.with(|count| count.get()), before + 1);
 }
@@ -218,8 +229,32 @@ fn a_choice_finds_the_symbol_before_an_unread_file_of_its_name() {
     let library = KicadSymbolLibrary::unpacked(files).unwrap();
     let (manifest, documents) = empty();
     let choices = [choose("A"), Choice { name: "A".into(), copy_as: Some("a-copy".into()) }, choose("B")];
-    let outcomes = prepare(&library, "mine.kicad_symdir", &choices, &NativeSource::load(&documents).unwrap(), &manifest).unwrap();
+    let outcomes =
+        prepare(&library, "mine.kicad_symdir", &choices, &NativeSource::load(&documents).unwrap(), &Default::default(), &manifest).unwrap();
     assert_eq!(record(&outcomes[0].1)["id"], "a");
     assert_eq!(record(&outcomes[1].1)["id"], "a-copy");
     assert!(matches!(&outcomes[2].1, Outcome::Refused { reason } if reason.contains("its file `B.kicad_sym` can't be read")), "{:?}", outcomes[2].1);
+}
+
+/// An ID the catalog remembers in the destination but whose files are gone is refused, under
+/// its own name or as a copy, so its revision 1 never gets other content; one still on disk is
+/// judged as before (review of #1471).
+#[test]
+fn an_id_remembered_without_its_files_is_refused() {
+    let library = KicadSymbolLibrary::packed(KICAD10).unwrap();
+    let (manifest, documents) = empty();
+    let destination = NativeSource::load(&documents).unwrap();
+    let remembered = std::collections::BTreeMap::from([("r-test".to_owned(), 2)]);
+    let choices = [choose("R_TEST"), Choice { name: "R_TEST_1K".into(), copy_as: Some("r-test".into()) }, choose("R_TEST_1K")];
+    let outcomes = prepare(&library, FILE, &choices, &destination, &remembered, &manifest).unwrap();
+    for (_, outcome) in &outcomes[..2] {
+        assert!(matches!(outcome, Outcome::Refused { reason } if reason.contains("`r-test` (up to r2) whose files are gone")), "{outcome:?}");
+    }
+    assert_eq!(outcomes[2].1.inspect()["status"], "new");
+
+    let mut documents = documents;
+    let first = prepare(&library, FILE, &[choose("R_TEST")], &destination, &Default::default(), &manifest).unwrap();
+    publish(&mut documents, &first);
+    let again = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &remembered, &manifest).unwrap();
+    assert_eq!(again[0].1.inspect()["status"], "available");
 }

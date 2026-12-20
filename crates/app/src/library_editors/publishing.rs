@@ -843,6 +843,8 @@ impl PcbApp {
         let entry = loaded.as_array().into_iter().flatten().find(|entry| entry["source"] == source).ok_or("Library is unavailable.")?;
         let library = entry["library"].as_str().ok_or("Missing library identity.")?.to_owned();
         let path = self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Missing library registration.")?.path.clone();
+        // Revisions whose files are gone still count, as for a 3D model import.
+        let remembered = self.session.libraries().highest_revisions(&library, sources::Kind::Symbol);
         let target = KicadTarget { source, path, generation: self.session.libraries().generation(), dry_run: params["dry_run"] == true };
         let dry_run = target.dry_run;
         let result = self.library_editors.publisher.start(ctx, move |send| {
@@ -854,7 +856,7 @@ impl PcbApp {
                 return Err("Destination library changed; refresh before importing.".into());
             }
             let destination = pcbcraft_storage::library::load(folder)?;
-            let outcomes = publication::prepare(&kicad, &file_name, &choices, &destination, &manifest)?;
+            let outcomes = publication::prepare(&kicad, &file_name, &choices, &destination, &remembered, &manifest)?;
             drop((kicad, destination));
             Ok(publish_kicad_symbols(target, outcomes, send))
         });
@@ -1589,11 +1591,17 @@ pub(crate) fn refresh_publication(request: Request) -> Completion {
 }
 
 /// An uncertain save retries confirmation of the same exact bytes, never publication allocation.
+/// A KiCad symbol whose record is known to be absent and stays unwritten is released as not
+/// written, since no editor draft holds it and it can simply be imported again; other captures,
+/// and any failure that leaves the record's presence unknown, stay unconfirmed.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify_publication(request: Request) -> Result<Completion, String> {
     match pcbcraft_storage::library::publishing::recover(std::path::Path::new(&request.path), &request.prepared) {
         Ok(()) => Ok(refresh_publication(request)),
         Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
+        Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) if matches!(request.prepared, Capture::KicadSymbol(_)) => {
+            Ok(Completion::NotWritten(format!("{error} The unconfirmed KiCad symbol isn't in the library; import it again.")))
+        }
         Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::Unconfirmed(request, error)),
     }
 }

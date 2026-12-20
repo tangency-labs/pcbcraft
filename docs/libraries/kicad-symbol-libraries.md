@@ -190,8 +190,10 @@ destination, and when another chosen symbol is imported under the same ID.
 While a symbol is `unconfirmed`, the next call verifies that symbol and imports
 nothing else, and other publications are refused until it is verified. Verifying
 can write the symbol, so a `dry_run` call is refused while one is unconfirmed.
-The summary is cleared when the verification starts; the notice reports its
-result.
+When the verification finds that the symbol was never written and can't be
+written now, for example because the destination changed, it releases the
+symbol: import it again. The summary is cleared when the verification starts;
+the notice reports its result.
 
 ## Coverage
 

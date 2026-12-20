@@ -16,7 +16,7 @@ use crate::library::{self, file_names};
 use crate::schematic::SymbolDefinition;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The `source.kind` an imported symbol records.
@@ -138,12 +138,17 @@ impl Publication for Prepared {
 }
 
 /// Prepares `choices` of `library`, read from the file or folder named `file_name`, for
-/// publication into `destination`, whose manifest is `manifest`.
+/// publication into `destination`, whose manifest is `manifest`. `remembered` holds the highest
+/// revision of each symbol ID the catalog has seen in the destination
+/// ([`crate::library::sources::Catalog::highest_revisions`]), including revisions whose files
+/// are gone.
 ///
 /// Each choice is judged on its own, in order, and gets an [`Outcome`]; one refusal never stops
 /// the others. Refused are a name the library doesn't have, a symbol the conversion refuses, a
 /// `copy_as` that isn't a valid native ID or that the destination or an earlier choice already
-/// uses, and a symbol whose ID an earlier choice already takes. New records get distinct file
+/// uses, a symbol whose ID an earlier choice already takes, and an ID `remembered` holds that
+/// the destination's files no longer have: revision 1 of it is taken, so it is never written
+/// again with other content. New records get distinct file
 /// names, so the host can publish them one after the other. Each records where it came from:
 /// [`SOURCE_KIND`], the KiCad content revision and `<file_name>:<symbol name>`.
 ///
@@ -154,6 +159,7 @@ pub fn prepare(
     file_name: &str,
     choices: &[Choice],
     destination: &NativeSource,
+    remembered: &BTreeMap<String, u32>,
     manifest: &str,
 ) -> Result<Vec<(String, Outcome)>, String> {
     let target = crate::authoring::publishing::destination(manifest)?;
@@ -164,7 +170,8 @@ pub fn prepare(
     Ok(choices
         .iter()
         .map(|choice| {
-            let outcome = batch.one(library, file_name, choice, destination, manifest).unwrap_or_else(|reason| Outcome::Refused { reason });
+            let outcome =
+                batch.one(library, file_name, choice, destination, remembered, manifest).unwrap_or_else(|reason| Outcome::Refused { reason });
             (choice.name.clone(), outcome)
         })
         .collect())
@@ -186,6 +193,7 @@ impl Batch {
         file_name: &str,
         choice: &Choice,
         destination: &NativeSource,
+        remembered: &BTreeMap<String, u32>,
         manifest: &str,
     ) -> Result<Outcome, String> {
         // A symbol that was read comes before a file named like it that can't be read, which
@@ -205,6 +213,13 @@ impl Batch {
         };
         if self.reserved_ids.contains(&id) {
             return Err(format!("another chosen symbol is imported as `{id}`"));
+        }
+        // The catalog still knows revisions whose files are gone; writing r1 again would give
+        // an existing address other content, which the catalog quarantines.
+        if let Some(revision) = remembered.get(&id).filter(|_| latest(destination, &id).is_none()) {
+            return Err(format!(
+                "the destination library had a symbol `{id}` (up to r{revision}) whose files are gone; refresh the source if they are back, or give the import another copy_as ID"
+            ));
         }
         let mut document: Value = serde_json::from_str(&converted.text).map_err(|error| error.to_string())?;
         document["format"] = json!(library::SYMBOL_FORMAT_V9);
