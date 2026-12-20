@@ -456,7 +456,18 @@ fn adoption_preview_shows_the_exact_changes_before_apply() {
 fn adoption_review_names_the_package_of_a_changed_model() {
     let report = json!({"changes":[{"reference":"U1","from":{"revision":1},"to":{"library":"demo","id":"part","revision":2},
         "fields":[{"field":"model","package":"qfn48","before":"none","after":"demo/qfn48 r1"}],"drawing_changed":false}]});
-    let mut h = Harness::new_ui(move |ui| super::adoption::show_changes(ui, &report));
+    // The app's fonts, which have the arrow, apply from the frame after they are set.
+    let mut h = Harness::new_ui_state(
+        move |ui, ready| {
+            if *ready {
+                super::adoption::show_changes(ui, &report);
+            } else {
+                pcbcraft_chrome::theme::apply(ui.ctx(), true);
+                *ready = true;
+            }
+        },
+        false,
+    );
     h.run();
     h.get_by_label("U1: demo/part r1 → r2");
     h.get_by_label("3D model, package qfn48: none → demo/qfn48 r1");
