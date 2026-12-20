@@ -940,8 +940,9 @@ fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
             if h.state().session.revision() != revision {
                 break;
             }
-            if let Some(preview) = h.state().views.active.board.tracks.loop_removal_preview_for_test() {
-                shown |= !preview.removed_segments.is_empty();
+            let state = &h.state().views.active.board.tracks;
+            if let Some(preview) = state.loop_removal_preview_for_test() {
+                shown |= state.painted_loop_preview() && !preview.removed_segments.is_empty();
             }
             h.step();
         }

@@ -359,10 +359,10 @@ impl Preparation {
                 match result {
                     Ok(Some(edit)) => {
                         self.collisions.clone_from(edit.drag_clearance_collisions());
-                        // A fixed Finish or cold shape drop can be the first request carrying cleanup.
-                        // Arm the paint gate even before Stop, Shove or ordinary drag promotion.
-                        // Only the canvas that paints this exact generation can release it.
-                        let awaiting_preview = (wanted.commit && wanted.key.command == pcbcraft_engine::ADD_TRACKS
+                        // A cold click can promote a validated preview in place, including on
+                        // another layout pass of the same frame. Arm the paint gate before
+                        // promotion for both routes and shapes, not just explicit commits.
+                        let awaiting_preview = (wanted.key.command == pcbcraft_engine::ADD_TRACKS
                             || shaping && wanted.key.command == pcbcraft_engine::RESHAPE_TRACKS)
                             && edit.loop_removal_preview().is_some();
                         self.ready = Some(Ready { key: wanted.key.clone(), edit, awaiting_preview, first_paint: None });
