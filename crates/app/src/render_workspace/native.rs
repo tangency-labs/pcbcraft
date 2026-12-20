@@ -1740,6 +1740,22 @@ mod tests {
         assert_eq!(app.session.inspect(), project_before);
     }
 
+    /// The nearest pan brings the whole outline to the viewport edge rather than centring it.
+    #[test]
+    fn render_follow_pans_only_to_the_nearest_clear_edge() {
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 300.));
+        let bar = Rect::from_min_max(egui::pos2(0., 240.), canvas.max);
+        let bounds = Bounds { min: Vec3::new(-2., -1., 0.), max: Vec3::new(2., 1., 2.) };
+        let mut camera = Camera { distance: 50., ..Camera::default() };
+        camera.pan(800., 600., 300.);
+        pan_to_selection(&mut camera, canvas, &[bar], &bounds, &[bounds]);
+        let outline = selection_outlines(canvas, &camera, &bounds, &[bounds]);
+        let rect = Rect::from_points(&outline[0]);
+        assert!(canvas.expand(0.01).contains_rect(rect));
+        assert!((rect.right() - canvas.right()).abs() < 0.01);
+        assert!((rect.bottom() - bar.top()).abs() < 0.01);
+    }
+
     /// A PCB or schematic selection may reveal the part once, not lock the camera to it.
     #[test]
     fn render_follows_selection_once_without_zoom_or_focus_changes() {
