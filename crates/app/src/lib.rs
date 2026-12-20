@@ -4465,6 +4465,9 @@ impl PcbApp {
     /// need a painted layout and are refused there; see [`Self::poll_live_control_unpainted`].
     #[cfg(not(target_arch = "wasm32"))]
     fn native_project_tick(&mut self, ctx: &egui::Context, now: std::time::Duration) {
+        if self.fabrication_exports.package_busy() {
+            self.collect_export_completion();
+        }
         self.project_file_tick(ctx);
         self.discard_stale_package_replacement();
         self.autosave_tick(ctx, now);
@@ -4489,6 +4492,36 @@ impl PcbApp {
     fn update_tick(&mut self, ctx: &egui::Context) {
         if self.updater.tick(ctx, self.preferences.check_updates_automatically) {
             self.repaint_editors(ctx);
+        }
+    }
+
+    /// Release a finished export slot before project saves. Queue collisions for a painted pass;
+    /// a logic-only tick must not open a modal.
+    fn collect_export_completion(&mut self) {
+        match self.fabrication_exports.poll() {
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
+                // A later save replaces the previous review status, not unrelated errors.
+                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+                self.file_notice = Some(format!("Saved {}", kind.label()));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::SavedWithWarning(warning)) }) => {
+                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+                self.file_notice = Some(format!("Saved {}. {warning}", kind.label()));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(board_outputs::Completed {
+                result: Ok(board_outputs::Outcome::PackageExists { view, opening, destination, generation, run, error }),
+                ..
+            }) => {
+                self.pending_package = Some(Box::new(output_setup::ReplacePackage::new(view, opening, destination, generation, *run, error)));
+            }
+            #[cfg(any(test, target_arch = "wasm32"))]
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {
+                self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
+            }
+            Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
+            Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
         }
     }
 
@@ -4521,31 +4554,7 @@ impl PcbApp {
         self.poll_library_publication(&ctx);
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
-        match self.fabrication_exports.poll() {
-            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
-                // A later save replaces the previous review status, not unrelated errors.
-                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
-                self.file_notice = Some(format!("Saved {}", kind.label()));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::SavedWithWarning(warning)) }) => {
-                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
-                self.file_notice = Some(format!("Saved {}. {warning}", kind.label()));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            Some(board_outputs::Completed {
-                result: Ok(board_outputs::Outcome::PackageExists { view, opening, destination, generation, run, error }),
-                ..
-            }) => {
-                self.pending_package = Some(Box::new(output_setup::ReplacePackage::new(view, opening, destination, generation, *run, error)));
-            }
-            #[cfg(any(test, target_arch = "wasm32"))]
-            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {
-                self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
-            }
-            Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
-            Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
-        }
+        self.collect_export_completion();
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]
         self.warn_before_leaving();

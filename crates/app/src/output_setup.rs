@@ -432,10 +432,11 @@ impl PcbApp {
             && self.session.project().is_some_and(|project| project.board_view(replace.run.record().target).is_some())
     }
 
-    /// Discard a deferred replacement prompt once its view, project opening or target board is
+    /// Discard a pending or in-flight replacement once its view, project opening or target board is
     /// no longer current, without presenting the modal. Safe to call during logic-only passes.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn discard_stale_package_replacement(&mut self) {
+        self.fabrication_exports.retain_package_replacement(|view, source| self.views.owner(view).is_some() && source.current(&self.session));
         if self.pending_package.as_ref().is_some_and(|replace| !self.package_replacement_current(replace)) {
             self.pending_package = None;
         }

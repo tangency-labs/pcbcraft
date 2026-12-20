@@ -1038,12 +1038,20 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     //    `project.new` and `edit.undo` through `run_live_request` with no frame between them must
     //    discard the deferred prompt so the next painted frame never revives it.
     let (mut h, view, opening, run) = setup_captured();
+    let collision = || crate::board_outputs::Outcome::PackageExists {
+        view,
+        opening,
+        destination: destination.clone(),
+        generation: generation.clone(),
+        run: Box::new(run.clone()),
+        error: error.into(),
+    };
+    h.state_mut().fabrication_exports.complete_captured(Ok(collision())).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+    assert!(!h.state().fabrication_exports.package_busy());
+    assert!(matches!(h.state().dialog, Dialog::None));
     h.state_mut().dialog = Dialog::About;
-    let worker_run = run.clone();
-    let collision = crate::board_outputs::Outcome::PackageExists { view, opening, destination, generation, run: Box::new(run), error: error.into() };
-    h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
-    h.run();
-    assert!(matches!(h.state().dialog, Dialog::About));
     assert!(h.state().pending_package.is_some());
     // Save the project so live `project.new` is permitted rather than refused for unsaved edits.
     let saved_parent = tempfile::tempdir().unwrap();
@@ -1065,7 +1073,6 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     assert!(h.state().pending_package.is_some());
     // Close About without painting a frame, then dispatch `project.new` and `edit.undo` live.
     h.state_mut().dialog = Dialog::None;
-    let ctx = h.ctx.clone();
     let (new_reply, _drop_new) = h.state_mut().begin_test_live_request(
         &ctx,
         json!({
@@ -1103,7 +1110,7 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     assert!(undo_value.get("error").is_none(), "{undo_value}");
     assert!(h.state().files.archive_source(&h.state().session).is_some());
     use crate::board_outputs::package::{PackageMode, PublishError, publish_package_folder_checked};
-    let result = publish_package_folder_checked(&worker_parent.join("fab"), &worker_run, PackageMode::Create, None, exclusion.as_deref());
+    let result = publish_package_folder_checked(&worker_parent.join("fab"), &run, PackageMode::Create, None, exclusion.as_deref());
     assert!(matches!(result, Err(PublishError::Failed(error)) if error.contains("outside the open project")));
     assert_eq!(std::fs::read_dir(worker_parent).unwrap().count(), 0);
     drop(exclusion);
@@ -1111,6 +1118,36 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     assert!(matches!(h.state().dialog, Dialog::None), "next painted frame must not revive a prompt discarded before undo");
     assert!(h.state().pending_package.is_none());
     assert_eq!(h.state().message, None);
+
+    // Repeat the live switch with the collision still in the channel or still owned by the worker.
+    for queued in [true, false] {
+        let app = h.state_mut();
+        let root = app.files.archive_source(&app.session).map(std::path::Path::to_owned);
+        app.fabrication_exports.start_package(&ctx, view, opening, "fab".into(), run.clone(), root).unwrap();
+        if queued {
+            app.fabrication_exports.complete_captured(Ok(collision())).unwrap();
+        }
+        for (command, params) in [("project.new", json!({"name": "Replacement", "create_board": true})), ("edit.undo", json!({}))] {
+            let (reply, _guard) = app.begin_test_live_request(
+                &ctx,
+                json!({"method": "engine.execute", "params": {
+                    "command": command, "params": params, "inspect": false, "version": pcbcraft_engine::command_api::COMMAND_API_VERSION
+                }}),
+            );
+            let value = reply.recv().unwrap();
+            assert!(value.get("error").is_none(), "{value}");
+        }
+        assert!(app.files.archive_source(&app.session).is_some());
+        assert!(app.fabrication_exports.package_busy());
+        if !queued {
+            app.fabrication_exports.complete_captured(Ok(collision())).unwrap();
+        }
+        h.run();
+        assert!(!h.state().fabrication_exports.busy());
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(h.state().pending_package.is_none());
+        assert_eq!(h.state().message, None);
+    }
 }
 
 /// On non-Linux native targets, Output Setup keeps "Publish as folder…" visible but disabled

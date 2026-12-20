@@ -184,6 +184,9 @@ pub(super) struct AutoReview {
 #[derive(Debug, Default)]
 pub(crate) struct Exports {
     pending: Option<Pending>,
+    /// A Create collision can offer Replace only while its original view and board remain current.
+    #[cfg(not(target_arch = "wasm32"))]
+    replacement_source: Option<(crate::editor_view::ViewId, Source)>,
     latest: Option<SavedFabrication>,
     /// Live working project folder coordinated between `ProjectFiles` adoption on the editor
     /// thread (`try_write`) and the folder worker's stage-through-commit window (`read`).
@@ -218,6 +221,14 @@ impl Exports {
         self.pending.as_ref().is_some_and(|pending| pending.kind == Kind::FabricationPackage)
     }
 
+    /// Revoke a possible collision prompt without cancelling the worker or losing its save result.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn retain_package_replacement(&mut self, current: impl FnOnce(crate::editor_view::ViewId, Source) -> bool) {
+        if self.replacement_source.is_some_and(|(view, source)| !current(view, source)) {
+            self.replacement_source = None;
+        }
+    }
+
     /// Try to acquire exclusive access to the coordinated working-folder boundary so the editor
     /// thread can adopt a completed project save without racing an in-progress folder commit.
     /// Returns `None` while the folder worker is inside its stage-through-commit section.
@@ -250,6 +261,10 @@ impl Exports {
             Err(TryRecvError::Disconnected) => Err(SaveError::from(format!("The {} stopped before reporting its result.", pending.kind.export()))),
         };
         let Pending { kind, source, review, .. } = self.pending.take()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.replacement_source.take().is_none() && matches!(result, Ok(Outcome::PackageExists { .. })) {
+            return None;
+        }
         let result = result.map_err(|error| {
             if let Some(path) = error.replaced {
                 self.invalidate_destination(&path);
@@ -361,6 +376,7 @@ impl Exports {
         self.idle()?;
         self.sync_working_folder(project_root.as_deref());
         let working_folder = std::sync::Arc::clone(&self.working_folder);
+        let source = Source { board: run.record().target, opening, kind: Kind::FabricationPackage };
         let (send, receive) = mpsc::sync_channel(1);
         #[cfg(test)]
         if let Some(chosen) = self.next_package_parent.take() {
@@ -394,6 +410,7 @@ impl Exports {
                 })
                 .map_err(|e| e.to_string())?;
         }
+        self.replacement_source = Some((view, source));
         self.pending = Some(Pending { kind: Kind::FabricationPackage, source: None, review: None, result: receive });
         Ok(())
     }
