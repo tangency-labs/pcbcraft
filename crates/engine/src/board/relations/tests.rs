@@ -2079,6 +2079,17 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("confirm_remaps").is_some());
                 assert!(props.remove("exclude_changes").is_some());
             }
+            crate::netlist::COMPARE_NETLIST => {
+                assert!(props.remove("inputs").is_some());
+                assert!(props.remove("pin_map").is_some());
+                assert!(props.remove("report").is_some());
+                let params = now["params"].as_object_mut().unwrap();
+                assert_eq!(params.remove("oneOf"), Some(json!([{"required":["netlist"]}, {"required":["inputs"]}])));
+                assert_eq!(params.remove("if"), Some(json!({"required":["pin_map"]})));
+                assert_eq!(params.remove("then"), Some(json!({"properties":{"inputs":{"maxItems":2},"report":{"const":"summary"}}})));
+                assert_eq!(now["params"]["required"], json!([]));
+                now["params"]["required"] = json!(["netlist"]);
+            }
             board::track::ADD_TRACKS => {
                 for flag in ["remove_loops", "remove_vias", "dry_run"] {
                     assert_eq!(props.remove(flag), Some(json!({"type": "boolean"})), "{flag}");
