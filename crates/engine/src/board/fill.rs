@@ -78,6 +78,9 @@ pub struct Problem {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
+    /// The measured value and its limit, for problems that have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure: Option<super::drc::waivers::Measure>,
 }
 
 /// One retained material island with exact geometry and display-only triangles.
@@ -600,6 +603,7 @@ fn zone_fill(
                     message: layer_message(view, zone, layer, "Minimum-area island removal disconnected pads.".into()),
                     at: zone.points[0],
                     items,
+                    measure: None,
                 });
             }
         } else if contacts.is_empty() && (zone.options.remove_unconnected_islands || area_nm2 < zone.options.min_unconnected_island_area_nm2 as f64) {
@@ -791,6 +795,13 @@ fn starved_thermals<'a>(
                 ),
                 at: pad.object.at,
                 items: vec![pad.object.name.clone()],
+                measure: Some(super::drc::waivers::Measure {
+                    value: found as i64,
+                    limit: MIN_THERMAL_SPOKES as i64,
+                    gap_limit: None,
+                    layer: Some(layer),
+                    crosses: false,
+                }),
             });
         }
     }
@@ -905,6 +916,7 @@ pub(in crate::board) fn compute_cancellable(
                         message: format!("Zone net is {}.", names.inactive_detail(zone.net)),
                         at: zone.points[0],
                         items: Vec::new(),
+                        measure: None,
                     });
                 }
                 completed += 1;
@@ -1122,6 +1134,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                         message: layer_message(view, authored, zone.layer, "Filled copper violates the board-edge clearance.".into()),
                         at: authored.points[0],
                         items: Vec::new(),
+                        measure: None,
                     });
                 }
                 // Check in the same deterministic priority order used to build the cuts.
@@ -1140,6 +1153,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                                 message: layer_message(view, authored, zone.layer, "Filled copper violates another zone's clearance.".into()),
                                 at: authored.points[0],
                                 items: vec![other.id.to_string()],
+                                measure: None,
                             });
                         }
                     }
@@ -1161,7 +1175,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             ),
                         ),
                         at: refusal.at,
-                        items: Vec::new(),
+                        items: Vec::new(), measure: None
                     });
                 }
                 let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
@@ -1178,6 +1192,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             message: layer_message(view, authored, zone.layer, "Filled copper violates another net's clearance.".into()),
                             at: other.object.at,
                             items: vec![other.object.name.clone()],
+                            measure: None,
                         });
                     }
                 }
@@ -1198,6 +1213,6 @@ pub(super) fn unavailable(view: BoardView<'_>, message: String) -> Vec<Problem> 
     named
         .and_then(|id| zones.iter().find(|zone| zone.id == id))
         .or_else(|| zones.first())
-        .map(|zone| vec![Problem { kind: ProblemKind::Unavailable, zone: zone.id, message, at: zone.points[0], items: Vec::new() }])
+        .map(|zone| vec![Problem { kind: ProblemKind::Unavailable, zone: zone.id, message, at: zone.points[0], items: Vec::new(), measure: None }])
         .unwrap_or_default()
 }

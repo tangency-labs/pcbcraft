@@ -503,7 +503,10 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
-undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md).
+undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
+and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
+against the declared net voltages. Parts it cannot compare are listed as not checked.
+**Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
 or hierarchical label. For a component pin it also selects the symbol. The row summarizes
@@ -736,7 +739,9 @@ value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
 inch suffixes; bare numbers use the current display unit. Changing display units
 reformats valid drafts without applying or rounding away their stored coordinates.
 **Apply changes** commits all fields in one undo
-step. **More properties**, **E** over the body or away from text with one symbol selected,
+step. For a capacitor, or a part that capacitors are tied to, **Placement constraints**
+shows its [decoupling ties](pcb/decoupling.md#in-properties).
+**More properties**, **E** over the body or away from text with one symbol selected,
 or a double-click on the body opens the expanded form. **General** combines
 reference, value, field visibility, datasheet, description, manufacturer,
 manufacturer part number and named custom fields;
@@ -856,7 +861,7 @@ the circuit into view and **Nets** to open the Net Inspector.
 
 ### Component table
 
-**Analyze → Reports → Fields** opens a table of every physical component, one row
+In the schematic, **Capture → Modify → Edit Component Fields** opens a table of every physical component, one row
 each: a multi-unit part is one row. Columns show the reference, value, footprint,
 manufacturer, part number and datasheet, then the description and custom fields used in
 the project, grouped by name. A custom field named like a standard column, such as a custom
@@ -864,11 +869,19 @@ the project, grouped by name. A custom field named like a standard column, such 
 and the preview. The filter keeps rows whose cells contain every typed word;
 clicking a header sorts by that column, A to Z, Z to A, then back to project order. Filter
 and sort change only the display, never the saved project. Click a row to select it,
-**Shift**-click to select a range and **Ctrl**-click to add or remove one. To edit, choose
-a **Field**, type the **New value** or pick a footprint. An empty value removes an
+**Shift**-click to select a range and **Ctrl**-click to add or remove one.
+
+Double-click a text cell or press **Enter** on it to edit just that cell. **Enter** commits
+and **Escape** cancels. To copy a value, click the source cell, **Shift**-click the last row,
+then right-click a selected cell in that column and choose **Fill down**. Or choose **Set
+value for selection**, type in the cell and press **Enter** to preview the group edit.
+You can also choose a **Field** below the table and type the **New value** or pick a footprint. An empty value removes an
 optional field and its saved appearance on every unit. Reference and Value require
-nonempty text. **Preview** lists every change, old and new, on the selected rows the filter shows;
-hidden rows are never edited, and changing the filter, selection, field or value drops the
+nonempty text. **Preview** lists the old and new values for the selected rows the filter shows.
+
+Expand **Find and Replace** to replace literal, case-sensitive text in the chosen field
+across **all shown rows**, regardless of selection. Choose **Preview replacements in shown rows**
+to review each change. Hidden rows are never edited, and changing the filter, selection, field or value drops the
 preview. **Apply** commits the previewed edit as one undo step and
 **Cancel** discards it. A duplicate reference, a footprint whose pins and pads do not match,
 or an edit made elsewhere since the preview is refused with the reason, and nothing changes.
@@ -1259,6 +1272,24 @@ components, and a point is on the board when it lies inside an odd number of com
 When closed outlines meet, DRC reports an `ambiguous_outline` finding naming those
 drawings so the ambiguity is visible, while disjoint cut-outs elsewhere on the board
 remain cut-outs.
+To make an outline from existing graphics, select graphics on a non-copper
+layer other than Board Outline, such as Mechanical. Leave existing Board
+Outline graphics out of the selection. Choose **Layout → Modify → Set Board
+Outline from Selection**. Check the proposed loop and cut-out counts and
+whether the existing outline will be replaced. The replacement stays on the
+layer of the existing closed outline so Gerber recipes still select it. If
+closed contours span several layers, the editor refuses the replacement.
+**Cancel** leaves the board untouched.
+**Confirm** copies the geometry, including circular arcs, in one undo step
+and keeps the original graphics. Ends must join exactly, and the
+selection must form one simple outer boundary with any cut-outs fully inside
+it and clear of each other. Arcs whose endpoints differ slightly in radius
+must run in a consistent direction around each loop: reversing one would
+change its radius. Footprint-owned cut-outs must still lie inside the new
+outline, and footprints with outline paths cannot yet be combined with a curved
+outline. If it cannot form a valid outline, the status bar explains why and the
+old outline stays in place.
+
 Board Outline is also available without a copper setup. Fit and layer visibility
 include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
@@ -1301,6 +1332,11 @@ sections that follow, also within a route; at 90°, **/** flips whether the vert
 first. The routing menu has the same switch as **90° corners**, and **Router Settings** as **Track
 corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
+
+Near the horizontal or vertical line through the centre of the nearest visible pad the route can end
+on, the pointer moves onto that line and the line is shown dashed, so the last run enters the pad straight.
+This works for a route started on a pad. Hold **Ctrl**, or turn **Snap to grid**
+off, to place a point freely.
 
 **Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
 **.** and **,** make it larger and smaller, and so does the wheel over the canvas with
@@ -1355,7 +1391,8 @@ bounded objects, such as a missing outline, centers its marker instead. Split an
 detached views of the same board keep their cameras; schematic views still reveal the
 linked parts. Selection uses the ordinary path, so Properties follows it; it keeps only
 the objects the view's selection filters allow, while framing covers them all. It never
-changes the project, its revision or Undo history. Each row is a live target named
+changes the project, its revision or Undo history. **Waive…** below a focused finding
+[accepts it with a reason](pcb/waivers.md), so it no longer counts. Each row is a live target named
 `board_drc:{view}:finding:{index}`, where `index` is the finding's position in the
 whole report, counted from 0, so the same name means the same finding on every page. The
 card identifies the checked revision and the status bar summarizes its findings.

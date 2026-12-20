@@ -620,6 +620,9 @@ fn file_nets(
                     contacts.labels.push(("local", value.to_owned(), at));
                 } else {
                     contacts.power.push(((index, number.clone()), value.to_owned()));
+                    if has_local_label(schematic, value) {
+                        contacts.labels.push(("local", value.to_owned(), at));
+                    }
                 }
             }
             cuts.insert(at);
@@ -737,10 +740,18 @@ fn is_power_flag(symbol: &pcbcraft_kicad::schematic::LibSymbol) -> bool {
     symbol.power && only.is_some_and(|p| p.electrical == pcbcraft_kicad::schematic::Electrical::PowerOut && symbols::valid_number(&p.number))
 }
 
+/// Whether the sheet has a local label of this name. Netlists exported by KiCad 10.0.9 join such
+/// a label to the power symbols of the same name on its own sheet, and so to that net everywhere.
+/// On a sheet without the power symbol, the label names a separate net.
+fn has_local_label(schematic: &Schematic, name: &str) -> bool {
+    schematic.labels.iter().any(|label| label.kind == LabelKind::Local && label.name == name)
+}
+
 /// Refuse a net name used by more than one kind of named marker: local labels, global labels,
 /// power symbols and local power symbols (KiCad 10's `(power local)`). The hierarchy importer
-/// handles per-occurrence naming for local and global labels and local power symbols. Other
-/// mixes keep the existing conservative check.
+/// handles per-occurrence naming for local and global labels and local power symbols. A local
+/// label beside a power symbol joins it on that sheet only ([`has_local_label`]). Other mixes
+/// keep the existing conservative check.
 fn refuse_name_clashes(schematic: &Schematic, converted: &BTreeMap<&str, symbols::Converted>, hierarchical: bool, refusals: &mut Refusals) {
     let mut kinds: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for label in &schematic.labels {
@@ -757,6 +768,9 @@ fn refuse_name_clashes(schematic: &Schematic, converted: &BTreeMap<&str, symbols
     for (name, kinds) in kinds.iter().filter(|(_, kinds)| kinds.len() > 1) {
         if hierarchical && !kinds.contains("power symbol") {
             // Verified against KiCad's export: these markers join by name within one occurrence.
+            continue;
+        }
+        if kinds.iter().eq(&["local label", "power symbol"]) {
             continue;
         }
         let kinds: Vec<&str> = kinds.iter().copied().collect();
@@ -1658,6 +1672,9 @@ fn check_nets(
                 && let Some(value) = symbol.property("Value")
             {
                 contacts.power.push(((part, number.clone()), value.to_owned()));
+                if has_local_label(schematic, value) {
+                    contacts.labels.push(("local", value.to_owned(), *at));
+                }
             }
         }
     }

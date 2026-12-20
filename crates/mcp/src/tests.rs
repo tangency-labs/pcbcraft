@@ -13,6 +13,8 @@ mod impedance;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
 mod pin_contacts;
+#[cfg(not(target_arch = "wasm32"))]
+mod preroute;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
@@ -603,6 +605,8 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][1]["rule"], "bus");
     assert_eq!(ran["erc_report"]["rules"][2]["rule"], "hierarchy_pairing");
     assert_eq!(ran["erc_report"]["rules"][2]["total_findings"], 0);
+    assert_eq!(ran["erc_report"]["rules"][5]["rule"], "pin_conflict");
+    assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
@@ -1641,10 +1645,12 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.check",
         "library.check_land_pattern_deviation",
         "library.generate_land_pattern_footprint",
+        "library.generate_symbol_from_pin_table",
         pcbcraft_engine::library::sources::lifecycle::LOOKUP,
         "library.list_sources",
         "library.load_source",
         "library.parse_quantity",
+        "library.part_pin_map",
         "library.prepare_model_import",
         "library.prepare_part_publication",
         "library.prepare_publication",
@@ -2382,6 +2388,46 @@ fn headless_read_only_inspects_layer_groups() {
     assert_eq!(query["layer_groups"]["outer"].as_array().unwrap().len(), 2);
     assert_eq!(query["layer_groups"]["inner"].as_array().unwrap().len(), 2);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+}
+
+/// Headless MCP exposes the same outline report, dry-run behavior and topology refusal
+/// as the editor command, without changing the stored board on a failed request.
+#[test]
+fn headless_selected_outline_validates_and_preserves_sources() {
+    use pcbcraft_engine::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_OUTLINE_FROM_DRAWINGS, SessionScope};
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"create_board":true})).unwrap();
+    editor.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":editor.revision()})).unwrap();
+    let mut setup = json!(editor.project().unwrap().board_setup().unwrap());
+    let layer = "00000000-0000-0000-0000-00006d656368";
+    setup["layers"].as_array_mut().unwrap().push(json!({"id":layer,"name":"Mechanical 1","purpose":"mechanical"}));
+    editor.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":editor.revision()})).unwrap();
+    let p = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    for points in [
+        [p(0, 0), p(10_000_000, 0), p(10_000_000, 10_000_000), p(0, 10_000_000)],
+        [p(0, 0), p(10_000_000, 10_000_000), p(0, 10_000_000), p(10_000_000, 0)],
+    ] {
+        editor
+            .apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"stroke_nm":150_000,"expected_revision":editor.revision()}))
+            .unwrap();
+    }
+    let view = editor.project().unwrap().boards().next().unwrap();
+    let board = editor.project().unwrap().board_target().unwrap().board;
+    let id = |second_y| view.drawings().into_iter().find(|d| d.layer.to_string() == layer && d.points[1].y_nm == second_y).unwrap().id;
+    let (square, bow_tie) = (id(0), id(10_000_000));
+    let mut server = Server::new(Box::new(Headless::with_scope(SessionScope::Edit, editor.snapshot())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let args = |drawing, dry_run| json!({"command":SET_OUTLINE_FROM_DRAWINGS,"inspect":false,"params":{"board":board,"drawings":[drawing],"dry_run":dry_run,"expected_revision":before["revision"]}});
+    let refused = call(&mut server, "execute", args(bow_tie, false));
+    assert_eq!(refused["isError"], true);
+    assert!(refused["structuredContent"]["error"]["message"].as_str().unwrap().contains("crosses or overlaps itself"));
+    let preview = body(&call(&mut server, "execute", args(square, true)));
+    assert_eq!(preview["outline_from_drawings"]["dry_run"], true);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    let applied = body(&call(&mut server, "execute", args(square, false)));
+    assert_eq!(applied["outline_from_drawings"]["dry_run"], false);
+    assert_eq!(applied["outline_from_drawings"]["loops"], preview["outline_from_drawings"]["loops"]);
+    assert_eq!(applied["revision"], json!(before["revision"].as_u64().unwrap() + 1));
 }
 
 /// A read-only MCP session runs the library check in both return modes. The report is the
@@ -4135,9 +4181,36 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     let files = result["fabrication"]["files"].as_array().unwrap();
     assert!(files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-Outline.gbr")));
     assert!(files.iter().any(|file| file["name"].as_str().unwrap().ends_with("-PTH.drl")));
+    assert_eq!(result["fabrication"]["drill_census"]["matched"], true);
+    assert_eq!(result["fabrication"]["drill_census"]["mismatches"], json!([]));
     assert_eq!(result["revision"], before["revision"]);
     assert!(result.get("project").is_none());
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// Replace a test-point report's opening identity, which differs between independent sessions,
+/// in its header and in the JSON file text.
+fn without_report_opening(report: &Value) -> Value {
+    let opening = report["header"]["opening"].as_str().expect("test-point report opening");
+    assert_eq!(opening.len(), 64);
+    serde_json::from_str(&report.to_string().replace(opening, "<opening>")).unwrap()
+}
+
+/// The headless MCP tool returns the same CSV and JSON report as the engine dispatcher without
+/// changing history; only the opening identity of each independent session differs.
+#[test]
+fn test_point_report_uses_the_shared_dispatcher() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let mut server = Server::new(Box::new(Headless::with_project(session.snapshot().unwrap())));
+    for dry in [false, true] {
+        let params = json!({"board":board,"purpose":"assembly","dry_run":dry});
+        let expected = session.execute(pcbcraft_engine::EXPORT_TEST_POINTS, &params).unwrap();
+        let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::EXPORT_TEST_POINTS,"params":params,"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        assert_eq!(without_report_opening(&body(&response)["test_points"]), without_report_opening(&expected["test_points"]));
+    }
 }
 
 /// Running a saved output recipe through MCP `pcb.export_fabrication` writes captured
@@ -4321,6 +4394,55 @@ fn assembly_files_match_through_headless_and_live_mcp() {
     assert!(!lite["files"][2]["contents"].as_str().unwrap().contains("R1,"), "{lite}");
     let request = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":{"variant":variant},"inspect":false}});
     assert_eq!(call_editor(&mut editor, &request).unwrap()["assembly"], lite);
+
+    // A saved recipe with custom JLC placement columns gives identical bytes through headless MCP
+    // and live MCP, and dry_run's placement_preview matches the written placement file byte for byte.
+    let board_id = setup.project().unwrap().board_target().unwrap().board;
+    let recipe_id = "00000000-0000-0000-0000-000000001272";
+    let recipe_content = json!({
+        "name": "JLC Assembly",
+        "board": board_id,
+        "units": "mm",
+        "file_stem": "jlc-demo",
+        "gerber_layers": [],
+        "drill": true,
+        "placement_columns": [
+            {"field": "reference", "title": "Designator"},
+            {"field": "x_mm", "title": "Mid X"},
+            {"field": "y_mm", "title": "Mid Y"},
+            {"field": "side", "title": "Layer"},
+            {"field": "rotation_deg", "title": "Rotation"},
+        ],
+    });
+    let revision = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+    let set_cmd = pcbcraft_engine::board::output_recipe::SET_OUTPUT_RECIPE;
+    let set_params = json!({"recipe":recipe_id,"content":recipe_content,"expected_revision":revision});
+    let set_response = call(&mut server, "execute", json!({"command":set_cmd,"params":set_params.clone(),"inspect":false}));
+    assert_ne!(set_response["isError"], true, "{set_response}");
+    let live_set = json!({"method":"engine.execute","params":{"command":set_cmd,"params":set_params,"inspect":false}});
+    call_editor(&mut editor, &live_set).unwrap();
+
+    let dry_params = json!({"recipe":recipe_id,"dry_run":true});
+    let dry_response = call(&mut server, "execute", json!({"command":EXPORT_ASSEMBLY,"params":dry_params.clone(),"inspect":false}));
+    assert_ne!(dry_response["isError"], true, "{dry_response}");
+    let dry_headless = body(&dry_response)["assembly"].clone();
+    assert_eq!(dry_headless["dry_run"], json!(true));
+    assert!(dry_headless["files"].as_array().unwrap().iter().all(|file| file.get("contents").is_none()));
+    let live_dry = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":dry_params,"inspect":false}});
+    let dry_live = call_editor(&mut editor, &live_dry).unwrap()["assembly"].clone();
+    assert_eq!(dry_live, dry_headless);
+
+    let full_params = json!({"recipe":recipe_id});
+    let full_response = call(&mut server, "execute", json!({"command":EXPORT_ASSEMBLY,"params":full_params.clone(),"inspect":false}));
+    assert_ne!(full_response["isError"], true, "{full_response}");
+    let full_headless = body(&full_response)["assembly"].clone();
+    let live_full = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":full_params,"inspect":false}});
+    let full_live = call_editor(&mut editor, &live_full).unwrap()["assembly"].clone();
+    assert_eq!(full_live, full_headless);
+    let written = full_headless["files"][2]["contents"].as_str().unwrap();
+    let preview = dry_headless["placement_preview"]["contents"].as_str().unwrap();
+    assert!(preview.starts_with("Designator,Mid X,Mid Y,Layer,Rotation\r\nR1,2.0000,1.0000,top,0\r\n"), "{preview:?}");
+    assert!(written.as_bytes().starts_with(preview.as_bytes()));
 }
 
 /// The assembly drawing PDF survives inspect:false and is the same through headless and live
@@ -4684,6 +4806,128 @@ fn netlist_comparison_survives_suppressed_project_inspection() {
     assert_eq!(result["revision"], before["revision"]);
     assert!(result.get("project").is_none());
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// Multi-input and full-tree comparisons through MCP (accepted and refused) keep project state,
+/// revision and Undo/Redo history untouched.
+#[test]
+fn mcp_compare_inputs_and_full_preserve_project_and_undo_history() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"name":"Initial"})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before_rename = body(&call(&mut server, "inspect_project", json!({})));
+    let renamed = call(&mut server, "execute", json!({"command":"project.rename","params":{"name":"Named"}}));
+    assert_ne!(renamed["isError"], true, "{renamed}");
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let exported = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::netlist::EXPORT_NETLIST,"params":{},"inspect":false})));
+    let text = exported["netlist"]["files"][0]["contents"].clone();
+
+    for inspect in [false, true] {
+        let params = json!({"inputs":["open",{"netlist":text}],"report":"full"});
+        let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::netlist::COMPARE_NETLIST,"params":params,"inspect":inspect}));
+        assert_ne!(response["isError"], true, "{response}");
+        let result = body(&response);
+        assert_eq!(result["revision"], before["revision"]);
+        assert_eq!(result["comparison"]["matches"], true);
+        assert_eq!(result["comparison"]["identical"], true);
+        assert_eq!(result["comparison"]["comparisons"].as_array().unwrap().len(), 1);
+        assert!(result["comparison"]["nets"].is_array());
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    }
+
+    for refused in [
+        json!({}),
+        json!({"netlist":text,"inputs":["open","open"]}),
+        json!({"inputs":["open"]}),
+        json!({"inputs":vec!["open"; pcbcraft_engine::netlist::compare::MAX_INPUTS + 1]}),
+        json!({"inputs":["open",{"netlist":text}],"report":"tree"}),
+    ] {
+        let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::netlist::COMPARE_NETLIST,"params":refused,"inspect":false}));
+        assert_eq!(response["isError"], true, "{refused}: {response}");
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    }
+
+    let undone = call(&mut server, "execute", json!({"command":"edit.undo","params":{}}));
+    assert_ne!(undone["isError"], true, "{undone}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"]["name"], before_rename["project"]["name"]);
+    let redone = call(&mut server, "execute", json!({"command":"edit.redo","params":{}}));
+    assert_ne!(redone["isError"], true, "{redone}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"]["name"], before["project"]["name"]);
+}
+
+/// Mirrored twin comparison over MCP (`project.compare_netlist` with `pin_map`) lists only the
+/// differing pin, refuses malformed maps, and preserves project state and Undo/Redo history.
+#[test]
+fn mcp_compare_pin_map_checks_mirrored_twins_and_preserves_history() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"name":"Twin Base"})).unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before_rename = body(&call(&mut server, "inspect_project", json!({})));
+    call(&mut server, "execute", json!({"command":"project.rename","params":{"name":"Twin Guard"}}));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+
+    let doc = |part: &str, moved: bool| {
+        let (first, second) = if moved { (vec!["1"], vec!["2", "3"]) } else { (vec!["1", "3"], vec!["2"]) };
+        let terms = |pins: Vec<&str>| pins.into_iter().map(|t| json!({"part":part,"terminal":t})).collect::<Vec<_>>();
+        json!({
+            "format":"pcbcraft-netlist/1",
+            "project":{"id":"00000000-0000-4000-8000-000000000099","name":"Twin"},
+            "basis":"schematic",
+            "components":[{
+                "id":part,"kind":"part","reference":"U1","value":"",
+                "definition":{"library":"test","id":"U1","revision":1},"units":[],
+                "terminals":[
+                    {"terminal":"1","name":null,"electrical_type":"passive"},
+                    {"terminal":"2","name":null,"electrical_type":"passive"},
+                    {"terminal":"3","name":null,"electrical_type":"passive"}
+                ]
+            }],
+            "nets":[
+                {"id":"00000000-0000-4000-8000-000000000001","name":"N1","names":["N1"],"terminals":terms(first)},
+                {"id":"00000000-0000-4000-8000-000000000002","name":"N2","names":["N2"],"terminals":terms(second)}
+            ],
+            "unconnected":[]
+        })
+    };
+    let pair = |a: &str, b: &str| json!({"reference":{"part":"component-1","terminal":a},"twin":{"part":"component-9","terminal":b}});
+    let pin_map = json!([pair("1", "2"), pair("2", "1"), pair("3", "3")]);
+    let reference = doc("component-1", false).to_string();
+
+    for moved in [false, true] {
+        let mut mirror = doc("component-9", moved);
+        mirror["nets"][0]["terminals"][0]["terminal"] = json!("2");
+        mirror["nets"][1]["terminals"][0]["terminal"] = json!("1");
+        let params = json!({"inputs":[{"netlist":reference},{"netlist":mirror.to_string()}],"pin_map":pin_map});
+        let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::netlist::COMPARE_NETLIST,"params":params,"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        let result = body(&response);
+        assert_eq!(result["revision"], before["revision"]);
+        assert_eq!(result["comparison"]["matches"], !moved, "{result}");
+        let mut expected = pair("3", "3");
+        expected["reference_net"] = json!("N1");
+        expected["twin_net"] = json!("N2");
+        assert_eq!(result["comparison"]["differences"], if moved { json!([expected]) } else { json!([]) });
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    }
+
+    for refused in [
+        json!({"inputs":[{"netlist":reference},{"netlist":reference}],"pin_map":[]}),
+        json!({"inputs":[{"netlist":reference},{"netlist":reference}],"pin_map":[pair("1", "1"), pair("1", "2")]}),
+        json!({"inputs":[{"netlist":reference},{"netlist":reference},{"netlist":reference}],"pin_map":pin_map}),
+        json!({"inputs":[{"netlist":reference},{"netlist":reference}],"pin_map":pin_map,"report":"full"}),
+    ] {
+        let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::netlist::COMPARE_NETLIST,"params":refused,"inspect":false}));
+        assert_eq!(response["isError"], true, "{refused}: {response}");
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    }
+
+    let undone = call(&mut server, "execute", json!({"command":"edit.undo","params":{}}));
+    assert_ne!(undone["isError"], true, "{undone}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"]["name"], before_rename["project"]["name"]);
+    let redone = call(&mut server, "execute", json!({"command":"edit.redo","params":{}}));
+    assert_ne!(redone["isError"], true, "{redone}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"]["name"], before["project"]["name"]);
 }
 
 /// Block matching with inspect:false still returns its result and leaves the project unchanged.
@@ -5065,6 +5309,21 @@ fn native_part_selection_and_compatibility_are_available_through_mcp() {
         "execute",
         json!({"command":"library.resolve_part","params":{"library":"parts-demo","definition":"resistor","definition_revision":1}}),
     ));
+    let mut map_request = json!({"command":"library.part_pin_map","inspect":false,"params":{
+        "library":"parts-demo","definition":"resistor","definition_revision":1,"package":"0603"
+    }});
+    let map = body(&call(&mut s, "execute", map_request.clone()));
+    assert_eq!(map["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(map["rows"][0]["terminal"], "1");
+    assert_eq!(map["rows"][0]["type"], "passive");
+    assert_eq!(map["rows"][0]["pads"], json!(["1"]));
+    assert_eq!(map["unconnected_pads"], json!([]));
+    for (param, invalid) in [("package", json!("wrong")), ("definition_revision", json!(2))] {
+        let original = std::mem::replace(&mut map_request["params"][param], invalid);
+        assert_eq!(call(&mut s, "execute", map_request.clone())["isError"], true);
+        map_request["params"][param] = original;
+    }
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), created);
     let manufacturers =
         body(&call(&mut s, "execute", json!({"command":"library.search","params":{"kind":"manufacturer_part","query":"TEST-R100M"}})));
     let placed = body(&call(
@@ -7001,6 +7260,101 @@ fn preview_pin_table_composed_number_and_guessed_columns_over_mcp() {
     assert_eq!(composed_body["mapping"]["number_separator"], "-");
     assert_eq!(composed_body["rows"][0]["number"], "A-1");
     assert_eq!(composed_body["rows"][2]["number"], "B-1");
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
+}
+
+/// Over MCP, `library.generate_symbol_from_pin_table` drafts a 256-pin, 4-unit table as 4 units of
+/// 64 pins with the layout the Symbol Editor's Generate symbol uses, refuses a side over its
+/// capacity naming the unit and side, answers a table with findings without a draft, and leaves
+/// the project and its history unchanged.
+#[test]
+fn generate_symbol_from_pin_table_drafts_units_over_mcp() {
+    use pcbcraft_engine::authoring::{
+        Action, Item, Kind, Session as Editor,
+        pin_table::{Delimiter, layout_units, preview},
+    };
+    let check_item = |reply: &Value, pins| {
+        assert_eq!(reply["saved"], false);
+        let item = Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+        let mut original = Item::new(Kind::Symbol).unwrap();
+        original.id.clone_from(&item.id);
+        let mut editor = Editor::new(original, false).unwrap();
+        editor.execute(editor.revision(), Action::GenerateFromPinTable { pins }).unwrap();
+        assert_eq!(item.native().unwrap(), editor.snapshot().native().unwrap());
+    };
+    let table = |units: usize, per_side: usize| {
+        let mut csv = String::from("Number,Name,Type,Unit,Side\n");
+        let mut number = 0;
+        for unit in 1..=units {
+            for side in ["left", "right", "top", "bottom"] {
+                for _ in 0..per_side {
+                    number += 1;
+                    csv.push_str(&format!("{number},SIG_{number},input,bank-{unit},{side}\n"));
+                }
+            }
+        }
+        csv
+    };
+    let mut s = server();
+    body(&call(&mut s, "execute", json!({"command":"project.new","params":{}})));
+    let initial = body(&call(&mut s, "inspect_project", json!({})));
+    let generate =
+        |s: &mut Server, text: &str| call(s, "execute", json!({"command": "library.generate_symbol_from_pin_table", "params": {"text": text}}));
+
+    let csv = table(4, 16);
+    let drafted = generate(&mut s, &csv);
+    assert_ne!(drafted["isError"], true, "{drafted}");
+    let reply = body(&drafted);
+    assert_eq!(reply["findings"], json!([]));
+    assert_eq!(reply["unit_count"], 4);
+    assert_eq!(reply["pin_count"], 256);
+    let units = reply["draft"]["units"].as_array().unwrap();
+    assert_eq!(units.len(), 4);
+    assert!(units.iter().all(|unit| unit["pins"].as_array().map(Vec::len) == Some(64)), "{reply}");
+    let pins = preview(&csv, Delimiter::Auto, true, None).into_import_plan(0).unwrap().pins;
+    assert_eq!(reply["draft"]["units"], serde_json::to_value(layout_units(&pins).unwrap()).unwrap());
+
+    check_item(&reply, pins);
+
+    let crowded = generate(&mut s, &table(1, 32));
+    assert_eq!(crowded["isError"], true, "{crowded}");
+    let message = crowded["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("Unit 'bank-1' has 32 pins on its bottom side"), "{message}");
+
+    let findings = body(&generate(&mut s, "Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n1,GND,power_in,main,bottom\n"));
+    assert_eq!(findings["draft"], Value::Null);
+    assert_eq!(findings["item"], Value::Null);
+    assert!(findings["findings"].as_array().is_some_and(|rows| !rows.is_empty()), "{findings}");
+
+    // Multi-unit table with composed pin numbers (A1, B1) preserves composed numbers and order.
+    let composed_tsv = concat!(
+        "Conn\tPin\tName\tType\tUnit\tSide\n",
+        "A\t1\tCLK\tinput\tbank-a\tleft\n",
+        "A\t2\tDATA\tinput\tbank-a\tleft\n",
+        "B\t1\tTX\toutput\tbank-b\tright\n",
+        "B\t2\tRX\tinput\tbank-b\tright\n",
+    );
+    let composed_params = json!({
+        "text": composed_tsv,
+        "has_header": true,
+        "mapping": {"number": [0, 1], "name": 2, "electrical_type": 3, "unit": 4, "side": 5}
+    });
+    let composed_preview = body(&call(&mut s, "execute", json!({"command": "library.preview_pin_table", "params": composed_params})));
+    assert_eq!(composed_preview["can_generate"], true, "{composed_preview}");
+    let composed_draft = body(&call(&mut s, "execute", json!({"command": "library.generate_symbol_from_pin_table", "params": composed_params})));
+    assert_eq!(composed_draft["findings"], json!([]));
+    assert_eq!(composed_draft["guessed_columns"], json!({}));
+    let mapping = serde_json::from_value(composed_params["mapping"].clone()).unwrap();
+    let pins = preview(composed_tsv, Delimiter::Auto, true, Some(mapping)).into_import_plan(0).unwrap().pins;
+    check_item(&composed_draft, pins);
+    assert_eq!(composed_draft["draft"]["unit_order"], json!(["bank-a", "bank-b"]));
+    let bank_a = composed_draft["draft"]["units"][0]["pins"].as_array().unwrap();
+    let bank_b = composed_draft["draft"]["units"][1]["pins"].as_array().unwrap();
+    assert_eq!(bank_a.iter().map(|pin| pin["number"].as_str().unwrap()).collect::<Vec<_>>(), ["A1", "A2"]);
+    assert_eq!(bank_b.iter().map(|pin| pin["number"].as_str().unwrap()).collect::<Vec<_>>(), ["B1", "B2"]);
+    assert!(bank_a[0]["at"]["y_nm"].as_i64().unwrap() < bank_a[1]["at"]["y_nm"].as_i64().unwrap());
+    assert!(bank_b[0]["at"]["y_nm"].as_i64().unwrap() < bank_b[1]["at"]["y_nm"].as_i64().unwrap());
+
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
 }
 

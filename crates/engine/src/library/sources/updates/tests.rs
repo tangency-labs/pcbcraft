@@ -248,13 +248,18 @@ fn available_revisions_preserves_conflicts_without_latest_fallback() {
 
 /// Pin an owning part using an exact, attributed symbol from a registered source.
 fn pinned_part_fixture() -> (Session, Documents, Key, PartDefinition) {
+    pinned_part_fixture_on(1)
+}
+
+/// Like [`pinned_part_fixture`], with the part naming the given revision of the fixture symbol.
+fn pinned_part_fixture_on(symbol_revision: u32) -> (Session, Documents, Key, PartDefinition) {
     use crate::{library::sources::part_digest, part_instances::PLACE_PART};
 
     let (mut session, mut documents, key) = fixture(2);
     let part = PartDefinition::read(
         &json!({"format":"pcbcraft-part/1","library":key.library,"id":"owned-part","revision":1,
         "name":"Pinned owning part","license":"MIT OR Apache-2.0","source":{"kind":"original","reference":"Revision query test","locator":"synthetic-native-record"},
-        "symbol":{"library":key.library,"id":key.id,"revision":1},"packages":{}})
+        "symbol":{"library":key.library,"id":key.id,"revision":symbol_revision},"packages":{}})
         .to_string(),
     )
     .unwrap();
@@ -891,20 +896,154 @@ fn adoption_of_one_instance_keeps_the_other_on_its_original_revision() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
 }
 
-/// Any part change beyond its name, here a newer exact symbol dependency, is refused whole.
+/// A part revision that only names a redrawn revision of its own symbol advances the part and
+/// replaces the drawing of the instance and its placement, keeping their terminals. Saving
+/// round-trips, and one Undo restores the original bytes.
 #[test]
-fn adoption_refuses_a_generic_part_whose_dependencies_change() {
+fn adoption_advances_a_generic_part_to_its_redrawn_symbol() {
     let (mut session, mut documents, key, mut part) = pinned_part_fixture();
     part.revision = 2;
     part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 2 });
     documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
     session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
     let before = session.snapshot().unwrap();
+    let original = encode_documents(before.clone()).unwrap();
     let instance = before.components().next().unwrap().id();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
     assert_eq!(report["outdated_instances"], json!([instance]));
+    let changes = adopt(&mut session, &[instance]);
+    assert_eq!(
+        changes[0]["fields"],
+        json!([{"field":"symbol_name","before":"Custom symbol","after":"Later drawing"},
+            {"field":"default_value","before":"Custom part","after":"New library default"}])
+    );
+    let after = session.snapshot().unwrap();
+    let new = after.components().next().unwrap();
+    let resolved = &new.part.as_ref().unwrap().resolved;
+    assert_eq!(resolved.definition.revision, 2);
+    assert_eq!(new.definition.revision(), 2);
+    assert_eq!(new.definition, *resolved.symbol.as_ref().unwrap());
+    assert_eq!(after.symbols()[0].definition.revision(), 2);
+    assert_eq!(after.symbols()[0].pins(), before.symbols()[0].pins());
+    let saved = encode_documents(after).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+}
+
+/// Publish part revision 2 of [`pinned_part_fixture`] after `edit`, which may also add symbol
+/// documents, and return why its adoption is refused. The project must stay untouched.
+fn refused_part_update(edit: impl FnOnce(&mut Documents, &Key, &mut PartDefinition)) -> String {
+    let (mut session, mut documents, key, mut part) = pinned_part_fixture();
+    part.revision = 2;
+    edit(&mut documents, &key, &mut part);
+    documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
     let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
-    assert!(error.to_string().contains("changes part semantics or exact dependencies"), "{error}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    error.to_string()
+}
+
+/// A copy of the fixture's second symbol revision, changed by `edit`, as a native document.
+fn symbol_document(documents: &Documents, edit: impl FnOnce(&mut Value)) -> String {
+    let mut symbol: Value = serde_json::from_str(&documents["symbols/later-r2.json"]).unwrap();
+    edit(&mut symbol);
+    symbol.to_string()
+}
+
+/// Why part revision 2 is refused when it names symbol revision 3, a copy of revision 2
+/// changed by `edit`.
+fn refused_symbol_revision(edit: impl FnOnce(&mut Value)) -> String {
+    refused_part_update(|documents, key, part| {
+        let symbol = symbol_document(documents, |symbol| {
+            symbol["revision"] = json!(3);
+            edit(symbol);
+        });
+        documents.insert("symbols/later-r3.json".into(), symbol);
+        part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 3 });
+    })
+}
+
+/// Replace the first occurrence of `from` in the symbol's JSON text, which must contain it.
+fn replace_first(symbol: &mut Value, from: &str, to: &str) {
+    let text = symbol.to_string();
+    assert!(text.contains(from), "{from} is not in {text}");
+    *symbol = serde_json::from_str(&text.replacen(from, to, 1)).unwrap();
+}
+
+/// A part revision may only redraw its own symbol: a different or removed symbol, a symbol
+/// change that a symbol-only update refuses, or any other part change is refused whole.
+#[test]
+fn adoption_refuses_a_generic_part_whose_symbol_is_not_only_redrawn() {
+    let error = refused_part_update(|documents, key, part| {
+        let other = symbol_document(documents, |symbol| symbol["id"] = json!("other-symbol"));
+        documents.insert("symbols/other.json".into(), other);
+        part.symbol = Some(Reference { library: key.library.clone(), id: "other-symbol".into(), revision: 2 });
+    });
+    assert!(error.contains("replaces the part's symbol with a different one"), "{error}");
+
+    let error = refused_part_update(|_, _, part| {
+        part.format = "pcbcraft-part/2".into();
+        part.symbol = None;
+    });
+    assert!(error.contains("adds or removes the part's symbol"), "{error}");
+
+    let error = refused_symbol_revision(|symbol| symbol["reference_prefix"] = json!("Q"));
+    assert!(error.contains("changes the reference prefix"), "{error}");
+    let error = refused_symbol_revision(|symbol| replace_first(symbol, "\"passive\"", "\"input\""));
+    assert!(error.contains("changes connections"), "{error}");
+    let error = refused_symbol_revision(|symbol| replace_first(symbol, "\"IN\"", "\"VIN\""));
+    assert!(error.contains("changes pin names"), "{error}");
+
+    let error = refused_part_update(|_, key, part| {
+        part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 2 });
+        part.license = "MIT".into();
+    });
+    assert!(error.contains("changes part semantics or exact dependencies"), "{error}");
+}
+
+/// A part revision may not take its symbol back to an older revision, even a compatible one.
+#[test]
+fn adoption_refuses_a_generic_part_whose_symbol_goes_back_a_revision() {
+    let (mut session, mut documents, key, mut part) = pinned_part_fixture_on(2);
+    part.revision = 2;
+    part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 1 });
+    documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("returns the part's symbol to an older revision"), "{error}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// The reviewed preview binds the redrawn symbol's content: another compatible drawing at the
+/// same address, loaded after the preview through a new registration, makes Apply refuse.
+#[test]
+fn adoption_of_a_part_refuses_a_different_drawing_loaded_after_the_preview() {
+    let (mut session, mut documents, key, mut part) = pinned_part_fixture();
+    let drawn = |documents: &Documents, corner: &str| symbol_document(documents, |symbol| replace_first(symbol, "-2540000", corner));
+    let first = drawn(&documents, "-3810000");
+    let second = drawn(&documents, "-3048000");
+    documents.insert("symbols/later-r2.json".into(), first);
+    part.revision = 2;
+    part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 2 });
+    documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let mut params = json!({"instances":[instance],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(preview["changes"][0]["drawing_changed"], true);
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    documents.insert("symbols/later-r2.json".into(), second);
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    params["preview"] = preview["preview"].clone();
+    let error = session.execute(APPLY_ADOPTION, &params).unwrap_err();
+    assert!(error.to_string().contains("no longer matches the reviewed changes"), "{error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 

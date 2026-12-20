@@ -570,6 +570,7 @@ fn comparator_fails_on_every_kind_of_difference() {
         items: vec!["footprint-1".into(), "footprint-2".into()],
         clearance: None,
         nets: Vec::new(),
+        measure: None,
     };
     base.violations.push(sample.clone());
     base.counts.insert(Kind::CourtyardOverlap, 1);
@@ -587,6 +588,7 @@ fn comparator_fails_on_every_kind_of_difference() {
                 items: vec!["v1".into()],
                 clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
         }),
         ("shifted point", |r| r.violations[0].at.x_nm += 1),

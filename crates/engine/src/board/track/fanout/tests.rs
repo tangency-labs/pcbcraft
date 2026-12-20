@@ -224,11 +224,16 @@ fn dry_run_changes_nothing() {
     assert_eq!(rows.len(), 2, "both pads of the capacitor are on plane nets");
     assert!(rows.iter().all(|row| row.get("via_id").is_none() && row.get("track_ids").is_none()));
 
+    let other = run(&mut s, FANOUT_PADS, json!({"board":b,"footprint":footprints[1],"dry_run":true}));
+    assert_ne!(report["proposal_hash"], other["fanout"]["proposal_hash"]);
     let mut apply = params;
     apply["dry_run"] = json!(false);
     let applied = run(&mut s, FANOUT_PADS, apply);
     let at = |report: &Value| report["fanout"]["fanned"].as_array().unwrap().iter().map(|row| row["via"]["at"].clone()).collect::<Vec<_>>();
     assert_eq!(at(&preview), at(&applied));
+    let hash = report["proposal_hash"].as_str().unwrap();
+    assert_eq!(hash.len(), 64);
+    assert_eq!(applied["fanout"]["proposal_hash"], hash);
 }
 
 /// Fanning out every plane pad of both capacitors is one undo step: one Undo restores the

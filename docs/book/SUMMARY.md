@@ -17,6 +17,7 @@
   - [Simulation](../schematic/simulation.md)
 - [PCB layout workflow](../pcb-layout-workflow.md)
   - [PCB keyboard shortcuts](../pcb/board-keyboard-shortcuts.md)
+  - [Route a track group](../pcb/track-group-spacing.md)
   - [Board rules](../pcb/board-rules.md)
   - [Net classes](../pcb/net-class-editor.md)
 - [Parts Library](../libraries/library-workspace.md)
