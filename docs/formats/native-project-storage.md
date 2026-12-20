@@ -141,9 +141,12 @@ for them, with every earlier record optional too and a required `decoupling` obj
 optional `max_distance_nm` and an optional `ties` list, with at least one of them present,
 `pcbcraft-project/81` while it has [voltage rating rules](../schematic/voltage-ratings.md), with
 every earlier record optional too and a required `rating_rules` list of `category`, `field` and
-`percent`, or `pcbcraft-project/82` while it has
+`percent`, `pcbcraft-project/82` while it has
 [waived ERC findings](../schematic/erc-waivers.md), with the rating rules optional too and a
-required `erc_waivers` list with one waiver per line),
+required `erc_waivers` list with one waiver per line, or `pcbcraft-project/83` while it has no board
+and has [matching groups](matching-groups.md#groups-before-there-is-a-board), with the waivers
+optional too and a required `matching_groups` list with one group per line; a board saves its groups in
+its own document instead),
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the

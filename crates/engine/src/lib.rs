@@ -8243,7 +8243,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::matching_groups::CREATE,
         title: "Create Matching Group",
-        summary: "Create a board length-matching group. Uses persistent nets, signal paths or differential pairs, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
+        summary: "Create a length-matching group, on the board or, before there is one, for the schematic. Uses persistent nets, signal paths or differential pairs, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -8274,13 +8274,13 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::matching_groups::REMOVE,
         title: "Remove Matching Group",
-        summary: "Remove one matching group from a board in one undo step, or validate the removal without changing the board.",
+        summary: "Remove one matching group in one undo step, or validate the removal without changing the project.",
         params: &[BOARD, EXPECTED_REVISION, MATCHING_GROUP_ID, MATCHING_GROUP_DRY_RUN],
     },
     Command {
         id: board::matching_groups::INSPECT,
         title: "Inspect Matching Groups",
-        summary: "Read a board's matching groups, or one group, with members whose nets are no longer current; nothing is measured or evaluated.",
+        summary: "Read the matching groups of the board or, before there is one, of the schematic, or one group, with members whose nets are no longer current; nothing is measured or evaluated.",
         params: &[
             BOARD,
             Param { name: "group", kind: ParamKind::ClassId, required: false, summary: "Optional matching group UUID; omit to list every group" },
@@ -9684,13 +9684,13 @@ impl Session {
             | board::clipboard::PASTE
             | board::movement::MOVE_ITEMS
             | board::clipboard::DELETE
-            | DELETE_ITEMS => self.project.is_some(),
-            // Matching groups belong to a board, so a schematic-only project does not offer them.
-            board::matching_groups::CREATE
+            | board::matching_groups::CREATE
             | board::matching_groups::UPDATE
             | board::matching_groups::REMOVE
             | board::matching_groups::INSPECT
-            | board::matching_groups::report::REPORT
+            | DELETE_ITEMS => self.project.is_some(),
+            // Lengths are routed on a board, so a schematic-only project has no report.
+            board::matching_groups::report::REPORT
             // A rule set belongs to one board as well.
             | rule_set::EXPORT
             | rule_set::PREVIEW
@@ -9733,7 +9733,8 @@ impl Session {
     /// The board's `footprint_outline` contains footprint-owned paths projected into board
     /// coordinates. Editable board drawings and the assembled fabrication profile are separate.
     /// A board with matching groups lists them under `matching_groups`, as
-    /// `matching_groups.inspect` reports them; the key is absent otherwise.
+    /// `matching_groups.inspect` reports them; the key is absent otherwise. A project without a
+    /// board lists them under its own `matching_groups`.
     /// Each board's `tracks`, `arcs` and `vias` report their resolved `net`, `net_status` and
     /// `connected_to_pad` from one shared copper island pass; see `BoardView::inspect_routed`.
     /// Placed footprints appear under the `project.board` compatibility view; see
@@ -9805,6 +9806,7 @@ impl Session {
             if !p.decoupling.is_empty() { inspected["decoupling"] = json!(p.decoupling()); }
             if !p.rating_rules.is_empty() { inspected["rating_rules"] = json!(p.rating_rules); }
             if !p.erc_waivers.is_empty() { inspected["erc_waivers"] = json!(p.erc_waivers); }
+            if !p.schematic_matching_groups().is_empty() { inspected["matching_groups"] = json!(p.inspect_matching_groups()); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }

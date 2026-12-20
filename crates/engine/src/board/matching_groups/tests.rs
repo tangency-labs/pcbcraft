@@ -1,5 +1,5 @@
-use super::{CREATE, INSPECT, REMOVE, UPDATE};
-use crate::persistence::{Documents, decode_documents, encode_documents, test_board_path};
+use super::{CREATE, INSPECT, REMOVE, UPDATE, report::REPORT};
+use crate::persistence::{Documents, ENTRY_POINT, decode_documents, encode_documents, test_board_path};
 use crate::{CommandError, Session, net_labels, nets::AnchorKind};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -50,6 +50,10 @@ fn group(session: &Session, nets: &[Uuid]) -> Value {
 
 fn save(session: &Session) -> Documents {
     encode_documents(session.snapshot().unwrap()).unwrap()
+}
+
+fn save_project(project: Arc<crate::Project>) -> Documents {
+    encode_documents(project).unwrap()
 }
 
 fn board_text(documents: &Documents) -> String {
@@ -636,21 +640,110 @@ fn reader_refuses_groups_under_older_headers_and_malformed_records() {
     assert!(edit(&reference, &format!("\"reference\":{{\"kind\":\"net\",\"net\":\"{unknown}\"}}")).contains("reference"));
 }
 
-/// A schematic-only project does not offer the commands, and refuses them as unavailable
-/// with a board message rather than a missing-project one.
+/// A project without a board offers the group commands but not the routed-length report. The
+/// commands need an open project, and a board ID names no board there.
 #[test]
-fn schematic_only_projects_do_not_offer_matching_groups() {
+fn schematic_only_projects_offer_matching_groups_without_lengths() {
+    let commands = [CREATE, UPDATE, REMOVE, INSPECT];
+    assert!(commands.iter().all(|command| !Session::default().available(command)));
+    let (mut session, nets) = schematic_with_nets(2);
+    assert!(commands.iter().all(|command| session.available(command)));
+    assert!(!session.available(REPORT));
+    let error = session.execute(REPORT, &json!({})).unwrap_err();
+    assert_eq!(error, CommandError::Unavailable("no physical board exists; create a board first".into()));
+
+    let before = session.snapshot().unwrap();
+    let mut addressed = group(&session, &nets);
+    addressed["board"] = json!(Uuid::from_u128(7));
+    assert!(matches!(session.execute(CREATE, &addressed), Err(CommandError::Unavailable(_))));
+    let mut path = group(&session, &nets);
+    path["members"] =
+        json!([member(nets[0]), {"kind":"path","from":{"footprint":"footprint-1","pad":"1"},"to":{"footprint":"footprint-2","pad":"1"}}]);
+    let error = session.execute(CREATE, &path).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidValue { reason: "path_needs_board", .. }), "{error:?}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// A project without a board and `count` named nets.
+fn schematic_with_nets(count: usize) -> (Session, Vec<Uuid>) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":false})).unwrap();
-    for command in [CREATE, UPDATE, REMOVE, INSPECT] {
-        assert!(!session.available(command), "{command}");
-    }
-    let error = session.execute(INSPECT, &json!({})).unwrap_err();
-    assert_eq!(error, CommandError::Unavailable("no physical board exists; create a board first".into()));
-    let (session, _, _) = board_with_nets(0);
-    for command in [CREATE, UPDATE, REMOVE, INSPECT] {
-        assert!(session.available(command), "{command}");
-    }
+    let nets = (0..count).map(|index| named_net(&mut session, &format!("RX_D{index}"), i64::try_from(index).unwrap() * 2_540_000).0).collect();
+    (session, nets)
+}
+
+/// Groups authored before there is a board are saved with the project, one per line, and go over
+/// to the first board with the same IDs, members and tolerances. Undoing the board returns them.
+#[test]
+fn schematic_groups_move_to_the_first_board() {
+    let (mut session, nets) = schematic_with_nets(3);
+    let plain = save(&session);
+    let mut preview = group(&session, &nets);
+    preview["dry_run"] = json!(true);
+    let reply = session.execute(CREATE, &preview).unwrap();
+    assert_eq!((&reply["board"], &reply["dry_run"]), (&Value::Null, &json!(true)));
+    assert_eq!(save(&session), plain);
+    let created = session.execute(CREATE, &group(&session, &nets)).unwrap()["matching_group"].clone();
+
+    let authored = save(&session);
+    let entry = String::from_utf8(authored[ENTRY_POINT].clone()).unwrap();
+    assert!(entry.contains("\"format\": \"pcbcraft-project/83\""), "{entry}");
+    assert_eq!(entry.lines().filter(|line| line.contains("RGMII RX")).count(), 1);
+    let reopened = decode_documents(&authored).unwrap();
+    assert_eq!(reopened.matching_groups(), session.project().unwrap().matching_groups());
+    assert_eq!(save_project(reopened), authored);
+    assert_eq!(session.inspect()["project"]["matching_groups"], json!([created.clone()]));
+
+    apply(&mut session, crate::board::identity::CREATE_BOARD, json!({}));
+    let listed = session.execute(INSPECT, &json!({})).unwrap();
+    assert_eq!(listed["matching_groups"], json!([created.clone()]));
+    assert!(listed["board"].is_string());
+    let with_board = save(&session);
+    assert!(!String::from_utf8(with_board[ENTRY_POINT].clone()).unwrap().contains("matching_groups"));
+    assert!(board_text(&with_board).contains("RGMII RX"));
+    let reopened = decode_documents(&with_board).unwrap();
+    assert_eq!(reopened.matching_groups(), session.project().unwrap().matching_groups());
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(save(&session), authored);
+    let remove = json!({"group":created["id"],"expected_revision":session.revision()});
+    session.execute(REMOVE, &remove).unwrap();
+    assert_eq!(save(&session), plain);
+}
+
+/// The project file refuses groups that are empty, unknown to the registry, in an earlier format,
+/// or beside a board, whose own document holds them.
+#[test]
+fn saved_schematic_groups_are_checked() {
+    let (mut session, nets) = schematic_with_nets(2);
+    session.execute(CREATE, &group(&session, &nets)).unwrap();
+    let saved = save(&session);
+    let header: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    let refused = |documents: &Documents, change: &dyn Fn(&mut Value)| {
+        let mut documents = documents.clone();
+        let mut entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
+        change(&mut entry);
+        documents.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        decode_documents(&documents).err()
+    };
+    assert_eq!(refused(&saved, &|_| ()), None);
+    assert!(refused(&saved, &|entry| entry["matching_groups"] = json!([])).unwrap().contains("1 to 256 groups"));
+    let unknown = Uuid::from_u128(9);
+    let error = refused(&saved, &|entry| entry["matching_groups"][0]["members"][1]["net"] = json!(unknown)).unwrap();
+    assert!(error.starts_with(ENTRY_POINT), "{error}");
+    let error = refused(&saved, &|entry| entry["format"] = json!("pcbcraft-project/82")).unwrap();
+    assert!(error.contains("matching_groups not allowed"), "{error}");
+    let error = refused(&saved, &|entry| {
+        entry.as_object_mut().unwrap().remove("matching_groups");
+    });
+    assert!(error.unwrap().contains("requires matching_groups"));
+
+    apply(&mut session, crate::board::identity::CREATE_BOARD, json!({}));
+    let error = refused(&save(&session), &|entry| {
+        entry["format"] = header["format"].clone();
+        entry["matching_groups"] = header["matching_groups"].clone();
+    });
+    assert!(error.unwrap().contains("board document"));
 }
 
 /// The stepped board size check writes at most one group record per budget unit, reports

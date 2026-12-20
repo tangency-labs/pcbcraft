@@ -1325,9 +1325,11 @@ impl PcbApp {
     }
 
     /// Use the bounded worker for prepared copper edits, footprint revisions and matching-group
-    /// edits (dry runs included). Parameter and policy checks remain shared.
+    /// edits (dry runs included). Without a board a matching-group edit has no board document to
+    /// measure, so it runs at once. Parameter and policy checks remain shared.
     pub(super) fn defer_copper(&self, body: &Value) -> bool {
-        is_copper_job(body)
+        let matching = body["params"]["command"].as_str().is_some_and(matching_groups::is_edit);
+        is_copper_job(body) && (!matching || self.session.project().is_none_or(|project| project.board_target().is_some()))
     }
 
     /// Bulk arrays with the default response need via inspection from the worker's contacts.
@@ -3187,6 +3189,10 @@ mod copper_tests {
         let before = app.session.snapshot().unwrap();
         assert!(app.defer_copper(&body(true, revision)));
         assert!(app.defer_copper(&body(false, revision)));
+        let board = std::mem::take(&mut app.session);
+        app.session.apply("project.new", &json!({"create_board":false})).unwrap();
+        assert!(!app.defer_copper(&body(false, revision)), "a schematic-only edit has no board document to measure");
+        app.session = board;
         let (r, reply, _) = request(&app, body(true, revision));
         app.start_remote_copper(&ctx, r, false);
         assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty), "the size check does not run in the receiving frame");
