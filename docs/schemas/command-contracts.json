@@ -27081,6 +27081,26 @@
           "end_negative": {
             "additionalProperties": false,
             "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
               "footprint": {
                 "pattern": "^footprint-[1-9][0-9]*$",
                 "type": "string"
@@ -27099,6 +27119,26 @@
           "end_positive": {
             "additionalProperties": false,
             "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
               "footprint": {
                 "pattern": "^footprint-[1-9][0-9]*$",
                 "type": "string"
@@ -27191,6 +27231,26 @@
           "start_negative": {
             "additionalProperties": false,
             "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
               "footprint": {
                 "pattern": "^footprint-[1-9][0-9]*$",
                 "type": "string"
@@ -27209,6 +27269,26 @@
           "start_positive": {
             "additionalProperties": false,
             "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
               "footprint": {
                 "pattern": "^footprint-[1-9][0-9]*$",
                 "type": "string"
@@ -32503,7 +32583,7 @@
                     "label": {
                       "maxLength": 256,
                       "minLength": 1,
-                      "pattern": "^[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
+                      "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
                       "type": "string"
                     }
                   },
