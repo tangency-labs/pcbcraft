@@ -254,7 +254,7 @@ fn a_board_with_rounded_corners_keeps_its_radii_when_resized() {
         assert_eq!(bytes(&s), original);
 
         // The other side stays with the end anchor, and a reloaded outline is still editable.
-        s.load(decode_documents(&bytes(&s)).unwrap()).unwrap();
+        s.open_snapshot(decode_documents(&bytes(&s)).unwrap());
         set(&mut s, id, json!({"dimension": "height", "value_nm": 60 * MM, "anchor": "end"})).unwrap();
         assert_eq!([drawing(&s).extent(0), drawing(&s).extent(1)], [Some((0, 80 * MM)), Some((-10 * MM, 50 * MM))]);
         assert_eq!(tangent_radii(&s, id), wanted);
