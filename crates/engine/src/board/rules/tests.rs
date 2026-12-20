@@ -392,7 +392,7 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
     let mut legacy_docs = saved.clone();
     let (board_path, bytes) = legacy_docs.iter().find(|(path, _)| path.ends_with("board.json")).map(|(p, b)| (p.clone(), b.clone())).unwrap();
     let mut board_json: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(board_json["format"], "pcbcraft-board/96");
+    assert_eq!(board_json["format"], "pcbcraft-board/97");
     assert_eq!(board_json["rules"]["format"], "pcbcraft-rules/2");
     let original: Value = serde_json::from_slice(&initial[&board_path]).unwrap();
     for path in ["/format", "/rules/format"] {
