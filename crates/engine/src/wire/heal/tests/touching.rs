@@ -491,7 +491,8 @@ fn accepting_a_landing_does_not_accept_a_wire_swept_over_the_marker() {
     resistor(&mut s, p(0, 0), json!({})).unwrap();
     resistor(&mut s, p(-16, 10), json!({})).unwrap();
     label(&mut s, "GND", p(4, 0));
-    run(&mut s, DRAW_WIRE, json!({"from":pin(&s,1,2).inspect(),"to":p(2,20),"bends":[p(2,10)]}));
+    let params = json!({"from":pin(&s,1,2).inspect(),"to":p(2,20),"bends":[p(2,10)]});
+    run(&mut s, DRAW_WIRE, params);
     let error = refused(&mut s, |s| move_to(s, 1, p(8, 0), json!({"auto_heal":false,"join_nets":true})));
     assert!(error.to_string().contains("would run through GND"), "{error}");
 }
