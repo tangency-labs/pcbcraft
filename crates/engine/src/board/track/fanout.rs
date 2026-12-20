@@ -750,25 +750,34 @@ async fn prepare(
         }
     }
     let apply = !request.dry_run && !fanned.is_empty() && !(request.all_or_nothing && !refused.is_empty());
-    let rows: Vec<_> = fanned
+    let mut rows: Vec<_> = fanned
         .iter()
         .map(|done| {
-            let mut row = json!({
+            json!({
                 "pad":{"footprint":done.pad.0,"pad":done.pad.1},
                 "net":done.net,
                 "net_id":done.net_id,
                 "direction":direction_name(done.direction),
                 "via":{"at":done.via.at,"diameter_nm":done.via.diameter_nm,"drill_nm":done.via.drill_nm},
                 "stub":{"layer":done.stub.layer,"start":done.stub.start,"end":done.stub.end,"width_nm":done.stub.width_nm},
-            });
-            if apply {
-                row["via_id"] = json!(done.via.id);
-                row["track_ids"] = json!([done.stub.id]);
-            }
-            row
+            })
         })
         .collect();
+    // Bind review to the ordered placements and refusals, not to fresh IDs or the dry-run flag.
+    use sha2::{Digest, Sha256};
+    // A blocked candidate can name a freshly generated obstacle in the planning overlay.
+    let refusals: Vec<_> = refused.iter().map(|row| (&row["pad"], &row["net_id"], &row["reason"])).collect();
+    let proposal =
+        serde_json::to_vec(&(target.board, request.all_or_nothing, &rows, refusals)).map_err(|error| CommandError::Unavailable(error.to_string()))?;
+    let proposal_hash = format!("{:x}", Sha256::digest(proposal));
+    if apply {
+        for (row, done) in rows.iter_mut().zip(&fanned) {
+            row["via_id"] = json!(done.via.id);
+            row["track_ids"] = json!([done.stub.id]);
+        }
+    }
     let report = json!({
+        "proposal_hash":proposal_hash,
         "board":target.board,
         "dry_run":request.dry_run,
         "all_or_nothing":request.all_or_nothing,

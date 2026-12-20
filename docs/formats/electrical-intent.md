@@ -1,6 +1,6 @@
 # Declare voltage, current and temperature-rise targets
 
-Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against. The same owner can declare maximum continuous current and allowed temperature rise, with or without voltage. These are unverified targets, not ERC drivers, ampacity checks, terminal requirements or isolation claims. Assigning a class does not copy its declaration to the net. [Minimum track width](../pcb/design-rules.md#current-based-minimum-width) uses the current and rise for an estimate only.
+Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against. The same owner can declare maximum continuous current and allowed temperature rise, with or without voltage. These are unverified targets, not ERC drivers, ampacity checks, terminal requirements or isolation claims. Assigning a class does not copy its declaration to the net. [Minimum track width](../pcb/design-rules.md#current-based-minimum-width) uses the current and rise for an estimate only. The electrical rules check compares declared voltage with [part voltage ratings](../schematic/voltage-ratings.md), but does not verify it. The intent report marks declarations `unverified`; voltage rating findings do not carry that mark.
 
 ## In Rules
 

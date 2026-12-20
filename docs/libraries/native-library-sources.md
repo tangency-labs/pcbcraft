@@ -415,11 +415,15 @@ connections must match exactly: units, terminal IDs, the pins each unit shows,
 connection points, electrical types, alternate functions (in any order) and power behavior. Otherwise
 the update is refused and names the pin or unit that differs. Changed pin names,
 reference prefix, default fields, category, simulation model or attribution are refused too.
-Generic-part updates allow
-a new name with identical selected dependencies and requirements. Explicit
-manufacturer selections still pin the old generic part revision: use a separate
-review for those. Standalone footprint updates, redrawn symbols of generic parts,
-changed pin connections or names, and changed package maps are not adopted by these commands. A conflict, unresolved
+Generic-part updates allow only a new name and a newer, redrawn revision of the
+part's own symbol, which follows the same rules as a plain symbol; its dependencies and
+requirements otherwise stay identical. A different, older, added or removed
+symbol or any other part change is refused. The change record then also carries
+the new symbol's `symbol_digest`, so Apply refuses a different drawing loaded at
+the same address after the preview. Explicit manufacturer selections still
+pin the old generic part revision: use a separate review for those. Standalone
+footprint updates, changed pin connections or names (in a plain symbol or a part's
+redrawn symbol) and changed package maps are not adopted by these commands. A conflict, unresolved
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 
@@ -508,7 +512,8 @@ module records.
 ## Check library items
 
 `library.check` explains footprint and package-map defects that strict loading,
-the editors and publication refuse. It also warns when terminals that do not
+the editors and publication refuse, and measures each land against the
+annular-ring and paste area-ratio limits of the published standards. It also warns when terminals that do not
 belong together share a symbol pin position, which loads and publishes. It takes transported `documents` (the same
 relative-path map as `library.load_source`), an optional footprint authoring
 `item` and an optional generic part draft `record`. It needs no open project,
@@ -518,7 +523,7 @@ and the in-app Assistant do not offer the synchronous command.
 
 In the desktop **Parts Library**, open **Manage**, select a registered native
 folder, and choose **Check library**. The report lists the rule, exact item and
-pad, terminal or symbol contact, measured count and limit. Hover over a clipped row for its
+pad, hole, terminal or symbol contact, measured value, limit and standard clause when present. Hover over a clipped row for its
 full text. The desktop reads the folder on a worker and uses the same checker
 with default options. **Cancel check** discards the result and stops between
 bounded operations; an OS file read already in progress must return first. A
@@ -563,14 +568,16 @@ that is too long or a reversed supply range, reports the specific content error.
 Transported parts must also have a valid native header, including a positive
 revision; this check does not impose that requirement on draft records.
 Every authored pad is kept in its authored order, with no
-deduplication; slotted pads are pads, and non-plated holes are not. Exact symbol and footprint
+deduplication; slotted pads are pads, and non-plated holes are kept separately
+in their authored order and are not pads. Exact symbol and footprint
 references resolve in the transported documents first and then in the loaded
 catalog. A map entry for an unknown symbol terminal is refused, as is any mapping
 or unconnected-pad list on a package without a symbol. Missing assignments for
 real terminals still produce findings. Invalid JSON, unknown fields and
 repeated keys in the files the check reads are `invalid_params` errors, never a
 clean report. Invalid assignments, an unsupported or mismatched format, an
-unresolved reference, more than 1024 pads in one footprint, or more than 64
+unresolved reference, more than 1024 pads in one footprint, more than 128
+non-plated holes in one footprint, or more than 64
 packages in one part or 1024 terminals or pads in one package also return
 `invalid_params`, as does any document over the 1 MiB file limit.
 
@@ -622,15 +629,22 @@ The result has `capture_digest`, the SHA-256 of the canonical capture, the
 `stage` that ran, `findings`, `counts` of findings per severity (`error`,
 `warning`, `info`), `blocks_publish`, `truncated`, `omitted` and `totals`, the
 number of findings of each rule that ran. A report with no findings, listed or
-omitted, is clean. Findings are sorted by rule and exact
-identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `footprint`, `pad`, `terminal`, `package_pad` or `contact`, with its exact
+omitted, is clean. Findings are sorted by rule and exact identity, independent
+of the order in which documents are read. Hole identity includes its index in
+the authored footprint: reordering holes can change which measurement is listed
+first. Each finding has `rule`, its `severity` in this run, a
+`subject` (`kind` is `footprint`, `pad`, `terminal`, `package_pad`, `hole` or `contact`, with its exact
 footprint, part or symbol reference and a `source` whose `kind` is `document` with its
-`path`, `draft` or `catalog`; a `contact` also has the symbol `unit`, the shared
+`path`, `draft` or `catalog`; a `hole` has its authored index and the surrounding pad `number`; a `contact` also has the symbol `unit`, the shared
 position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
 `name` (or null) and its `electrical_type`),
 the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
-`measured` count, the `limit` and its `basis` in these documents.
+`measured` value, the `limit` (`value`, `unit` and `comparator`: `min` for an
+inclusive minimum, `max` for an inclusive maximum or `exclusive_min` for a
+strict minimum) and its `basis`. Units are `count`, `nm` or `per_mille` (thousandths). A
+`project_rule` basis names the document and section here; a `standard` basis
+names the standard's `doc`, `edition`, `clause`, `table` when there is one and
+the `condition` the limit applies to.
 
 | Rule | Reports |
 | --- | --- |
@@ -641,10 +655,38 @@ the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
 | `footprint.courtyard.missing` | A footprint with `courtyard_required: true` and at least one pad draws no courtyard outline. |
+| `pad.annular_ring.plated` | A plated through-hole land leaves less than 0.050 mm of copper around its circular drill or slot on an external face (IPC-2221A 2003, 9.1.2, Table 9-2, external supported hole). |
+| `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
+| `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit paste override or windowed paste opening on either side of a pad (IPC-7525 May 2000, 3.2.1.1). |
+
+The checker compares before rounding down reported rings to whole nanometres
+and ratios to thousandths. An annular ring exactly at its minimum passes;
+the paste area ratio must exceed 0.66 (`exclusive_min` in the report). A plated
+ring is the shortest distance from the drill edge or the slot outline
+(including its ends) to each external land outline (including format-8
+`opposite_copper` and format-9 external copper overrides). A non-plated ring is
+the copper from the hole edge to the nearest point of the land outline,
+including rounded corners and the land's rotation; holes whose centre is not
+strictly inside any land have no ring. Rings follow the native copper contour,
+including its integer-projected corners. The minimum comparison uses squared
+distances for half-nanometre contour radii, without rounding near tangency; for
+analytic regions, arcs or a rotated rounded rectangle with a fractional contour
+radius it uses that native floating-point contour without a tolerance. Paste
+area ratio uses the pad's resolved paste apertures on a 0.125 mm foil (a
+thickness inside the IPC-7525 Table 1 ranges for 0.5 mm pitch QFP, 0402, 0201
+and fine-pitch BGA apertures): windowed paste openings (`pcbcraft-footprint/15`
+and `/21`), per-side paste overrides (`pcbcraft-footprint/9` and later),
+process paste margins and ratios (`pcbcraft-footprint/14` and later, inherited
+from footprint process defaults), or the mounting land on an ordinary surface
+pad. Explicitly omitted or closed paste apertures produce no paste finding.
+Lands without the positive size the format requires are not measured; strict
+loading reports them.
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
-(`edit`, `publish` and `place`) and whether it is required. Every rule runs at
-every stage. The five footprint and package rules are required errors.
+(`edit`, `publish` and `place`) and whether it is required. The five map and
+repetition rules above are required errors and the three annular-ring and paste
+area-ratio rules are optional warnings, so they do not block publication at
+their default severity; every rule runs at every stage.
 `symbol.contact.mixed` is an optional warning, because such a symbol loads and
 publishes; symbols resolved only from the loaded catalog are not checked for it.
 `footprint.courtyard.missing` is also an optional warning. The optional `stage` parameter
@@ -654,8 +696,8 @@ when a finding is an error from a rule that also runs at `publish`.
 The optional `severity` parameter maps rule IDs to a severity for this run, for
 example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
 rule and its allowed override values. An unknown rule or `info` for a required
-rule returns `invalid_params`. The five required rules accept `error` or
-`warning`; `symbol.contact.mixed` and `footprint.courtyard.missing` also accept `info`. Overrides change only the report, never the capture digest,
+rule returns `invalid_params`; required rules accept `error` or `warning`, and
+optional rules accept `error`, `warning` or `info`. Overrides change only the report, never the capture digest,
 loading or publication. An override applies to every finding of the rule in that run;
 a single intentional contact cannot be acknowledged on its own yet. Rules are registered by ID; user-written rules are not
 supported yet.
@@ -901,10 +943,11 @@ diagnostics rather than silently choosing another revision.
 | Command | Parameters and result |
 | --- | --- |
 | `library.resolve_part` | `library`, `definition`, `definition_revision`. Returns the exact part, symbol, category and package footprints after semantic validation. |
+| `library.part_pin_map` | `library`, `definition`, `definition_revision`, `package`. Returns the [validated terminal rows and unconnected pads](part-schema.md#part-fields) without changing the project. |
 | `library.parse_quantity` | `quantity`, `value`. Normalizes compatible unit-aware input into exact canonical base-unit JSON. |
 | `library.compare_parts` | `candidates` (exactly two `part` or `manufacturer_part` keys, each with a category), optional typed `requirements` and optional `present` (field IDs that must have a value). Returns the shared `category` (or `null`), each candidate's `categories` entry, each candidate's part, manufacturer, MPN and packages, then one row per field of either category with `defined`, both values, `same`, the requirement and a `pass`, `fail` or `unknown` result per candidate. |
 
-All three are read-only shared engine operations and need no open project.
+These are read-only shared engine operations and need no open project.
 A comparison covers loaded sources only, and each candidate needs a category.
 The candidates may come from different libraries and categories. Rows list the
 first candidate's category fields, then the second's other fields. `defined`
@@ -1076,7 +1119,8 @@ corrected before it can publish. This flow changes reusable source definitions;
 reviewed adoption by already placed project instances belongs to #312.
 
 Live MCP exposes `app.part_new`, `app.part_orderable`, `app.part_edit`,
-`app.part_history`, `app.part_reference` and `app.part_focus`, using explicit
+`app.part_history`, `app.part_reference`, `app.part_pin_map` and
+`app.part_focus`, using explicit
 document IDs and captured revisions from `inspect_editor.library_editors.part_documents`.
 `app.library_publish`, `app.library_catalog_edit` and `app.library_close` also
 accept these documents. `library.prepare_part_publication` prepares validated
@@ -1094,6 +1138,33 @@ is chosen. Category and generic-part
 changes clear only their dependent values. Re-selecting the same exact address
 is a no-op. `library.search` accepts `include_older: true` to browse the same
 available, unambiguous exact revisions through MCP; default search stays latest-only.
+
+In a generic part document, expand **Terminal pin map** to review the logical
+terminal, name, electrical type, and mapped pads. Select a row to see its
+full pad list below the table and prefill the terminal ID. Specify the current
+pad and replacement pad. **Swap pads** exchanges ownership; if the
+replacement was unconnected, the old pad becomes unconnected. **Mark old pad
+unconnected** takes a pad only if its previous terminal still has a land.
+**Preview remap** shows the changes without editing. **Apply remap** uses one
+part-document history step. Apply or reset any unapplied fields before previewing
+or applying a remap. A focused metadata field whose value is already saved in the
+draft does not block either action. Apply or cancel a pending remap before saving
+a project-local part so uncommitted remap inputs are not discarded. Use
+**Pin mapping** to build or repair an incomplete map. Publishing a reusable
+definition is separate from editing it; already placed parts do not change
+without a reviewed adoption.
+
+In live MCP, run `app.part_pin_map` with `document`, `expected_revision`,
+`action: "preview"`, and `edit: {package, terminal, old_pad, new_pad, released}`
+(`released` is `"swap"` or `"unconnected"`). Read the `pin_map_review.preview`
+delta in that part document's editor inspection. Use `action: "apply"` with the
+same edit and revision, or `action: "cancel"` without `edit`. Preview refuses to
+overwrite pending remap input or a retained review for another edit (including a
+different package); apply or cancel the pending remap first. Previewing an edit
+that matches the current pending input is allowed without cancelling and
+replaces any retained review in the same package (for example after editing the
+replacement pad, or if the draft or loaded definitions change); when no pending
+input is present, re-previewing the same retained review edit is also allowed.
 
 Categories are optional typed specification definitions. The bundled starter
 collections do not contain categories; an empty chooser reports that none are

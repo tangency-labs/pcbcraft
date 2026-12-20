@@ -1,5 +1,7 @@
 # Board keyboard shortcuts
 
+See [platform defaults and delivery limits](../shortcut-platforms.md) for the native and browser keys.
+
 This page inventories the board (PCB) editor's current keyboard bindings and the
 application-level shortcuts that apply while a board view is focused. It is the
 board-workspace sibling of the [schematic inventory](../schematic/keyboard-shortcuts.md) and
@@ -75,7 +77,7 @@ shared focus gates still apply.
 | 6 | Route differential pair | Same conditions as X. Arms **Route › Pair**, which starts on a pad of a saved differential pair; see [Interactive pair routing](route-planning.md#interactive-pair-routing) |
 | Shift+X | Route track group | Same conditions as X. Arms **Route › Track group**, which routes several nets side by side; see [Interactive group routing](route-planning.md#interactive-group-routing) |
 | Ctrl+Shift+X | Place via | Board must have two copper layers and no footprint transform in progress; places vias at clicks until Esc |
-| Ctrl+Shift+M | Measure | Same transform gate; starts the distance ruler and drops other gestures |
+| Ctrl+Shift+M (desktop) | Measure | Same transform gate; starts the distance ruler and drops other gestures. In a browser use Analyze → Measure |
 | PageUp / PageDown | Front / back layer | Switches the active layer. Mid-route, with the pointer on the canvas, they instead drop a via and continue on that side. Physical Ctrl still counts while routing — Ctrl+PageUp/PageDown work then |
 | + / − | Next / previous layer | Shift+= also counts as +. These two use unmodified keys only — Ctrl+= does nothing even while routing |
 | Unassigned | View presets | Applies a built-in or one of the first four saved [view presets](view-presets.md) once a key is assigned in Preferences. Ignored while routing or drawing |
@@ -122,6 +124,7 @@ zone. The next refill, the ratsnest and DRC show any connection lost that way.
 | V | Place via mid-route | While routing with the pointer on the canvas, drops a via at the pointer and switches to the paired layer. While routing a differential pair, places a via pair at the pointer's centerline point instead |
 | O | Turn or step sideways while routing | While the pair or track group tool is active. Switches the next leg between an angle towards the pointer and a sideways offset that keeps the route's direction |
 | . and , | Larger and smaller corner radius while routing | While the route, pair or track group tool is armed; each keeps its own radius. Steps the **Corner radius** in round numbers; the wheel with Alt held does the same. Both keys can be changed in the keyboard preferences |
+| Alt+. and Alt+, | Larger and smaller track gap while routing a group | While the track group tool is armed. Steps the **Track gap** in round numbers, down to the clearance of the picked nets, and never the gap within a differential pair; the wheel with Alt and Shift held does the same. Both keys can be changed in the keyboard preferences |
 | Ctrl (hold) | Bypass grid | While routing, holding the physical **Ctrl** key lets corners land off-grid; copper contacts still snap. With **Snap to grid** off it changes nothing. Physical Ctrl on macOS too — an exception to the modifier note above |
 | Esc / right-click | Cancel | Follows the layered order above; right-click cancels the gesture directly |
 | Double-click | Finish | During a route or a drawing-line outline: commits the current shape |
@@ -157,6 +160,7 @@ it.
 | Route Enter/Backspace/Slash/V & Shift+Click | `tracks.finish_requested`/`backspace_requested`/`posture_requested`/`via_requested` and `Shift` release modifier → `board_tracks.rs` (`diagonal_first`, `Draft`, `Action::NextSection`, dimmed-tail preview) | `tests/board_tracks.rs` (`unfinished_routes_cancel_and_finish_from_the_keyboard`, `place_next_section_commits_one_section_and_continues_routing`, `shift_click_places_one_section_dims_tail_and_ctrl_shift_bypasses_grid`, `v_places_vias_and_switches_layers_mid_route`, `backspace_undoes_a_via_and_vias_select_and_delete`) |
 | Ctrl+/ while routing | `tracks.corners_requested` → `board_tracks.rs` `switch_corners`, `planning::Bend` | `tests/board_tracks.rs` (`right_angle_corners_are_a_choice_while_routing`) |
 | . and , and Alt+wheel while routing a track | `tracks.corner_radius.steps` → `board_tracks.rs` `step_corner_radius`, `radius_step::CornerRadius` | `tests/board_tracks.rs` (`a_track_rounds_its_corners_while_routing`) |
+| Alt+. and Alt+, and Alt+Shift+wheel while routing a group | `tracks.bundle.gap.steps` → `board_tracks/bundle.rs` `step_sizes`, `radius_step::GapSteps` | `tests/board_track_group.rs` (`the_track_gap_steps_while_the_preview_is_live`) |
 | Zone/drawing Enter/Backspace | `zones.finish_requested`/`backspace_requested`, `drawing.finish_requested`/`backspace_requested` → `board_zones.rs`, `board_drawing.rs` | `tests/board_zones.rs` (`real_zone_rectangle_and_polygon_are_single_edits`), `tests/board_drawing.rs` (`rectangle_canvas_create_cancel_delete_and_undo`) |
 | Ctrl grid bypass | `board_tracks.rs` `snap_to_grid` reads `input.modifiers.ctrl` | `tests/board_tracks.rs` (`ctrl_bypasses_the_routing_grid_but_keeps_copper_contacts`) |
 | Double-click | `board_tracks.rs` and `board_drawing.rs` (`double_clicked` finishes the draft) | — |
