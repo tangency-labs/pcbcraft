@@ -131,6 +131,13 @@ fn rows(review: &Value, change: &str) -> Vec<(Value, Value, Value)> {
     listed.iter().filter(|row| row["change"] == change).map(|row| (row["field"].clone(), row["before"].clone(), row["after"].clone())).collect()
 }
 
+/// The fields of the rows with this change that give a reason.
+fn reasons(review: &Value, change: &str) -> Vec<String> {
+    let listed = review["rows"].as_array().unwrap();
+    let given = listed.iter().filter(|row| row["change"] == change && row["reason"].is_string());
+    given.map(|row| row["field"].as_str().unwrap().to_owned()).collect()
+}
+
 /// A copy of `document` with another value at `pointer`.
 fn with(document: &Value, pointer: &str, value: Value) -> Value {
     let mut changed = document.clone();
@@ -318,6 +325,7 @@ fn looser_board_limits_are_kept_unless_applied() {
 
     let review = import(&mut session, &document, json!({"apply_looser_limits":true}));
     assert!(rows(&review, "kept").is_empty());
+    assert_eq!(reasons(&review, "changed"), ["clearance_nm", "max_via_drill_nm", "hole_to_copper_nm", "min_mask_sliver_nm", "parallel_runs"]);
     let after = saved(&session);
     assert_eq!((after.values.clearance_nm, after.values.max_via_drill_nm), (200_000, 2_000_000));
     assert_eq!((after.solder_mask, after.parallel_runs[0].length_nm), (None, 15_000_000));
@@ -585,6 +593,8 @@ fn a_scoped_rule_is_not_loosened_unless_asked() {
         let review = preview(&mut session, &changed, &json!({"apply_looser_limits":true}));
         assert_eq!(rows(&review, "kept"), []);
         assert_eq!(rows(&review, "changed"), whole, "{field} {value}");
+        // What gets looser says so; the new priority and a stricter value do not.
+        assert_eq!(reasons(&review, "changed"), if kept.is_some() { vec![field.to_owned()] } else { vec![] }, "{field} {value}");
     }
 
     // Switching one check off and another on keeps the first and takes the second.

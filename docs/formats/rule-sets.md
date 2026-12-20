@@ -134,7 +134,8 @@ Each design rule is compared with its own earlier version. The import does not w
 wins for each object, so a new priority, a wider scope or an added rule can still give some objects
 a looser limit. Those are listed as `changed` or `added`.
 
-The preview lists each such limit as `kept`. Set `apply_looser_limits` to take the file's values. If
+The preview lists each such limit as `kept`. Set `apply_looser_limits` to take the file's values;
+they are then listed as `changed` or `removed`, and `reason` says what gets looser. If
 a kept limit contradicts another value of the file, such as a preferred width below the kept minimum,
 the import is refused with the reason.
 
