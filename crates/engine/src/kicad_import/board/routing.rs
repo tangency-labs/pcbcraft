@@ -119,7 +119,7 @@ pub(super) fn import<'a>(
                         diameter_nm: *diameter_nm,
                         drill_nm: *drill_nm,
                         net_assignment: None,
-                        protection: None,
+                        protection: None, span: None,
                         test_points: Default::default(),
                         stitch_group: None,
                     };

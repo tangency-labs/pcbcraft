@@ -91,7 +91,7 @@ pub(super) fn add(params: &Value, vias: &mut Vec<Via>, added: &mut BTreeSet<Uuid
             id,
             net_assignment: None,
             locked: false,
-            protection: None,
+            protection: None, span: None,
             stitch_group: None,
             at,
             diameter_nm,

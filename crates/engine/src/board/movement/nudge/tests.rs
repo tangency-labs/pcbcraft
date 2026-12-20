@@ -144,7 +144,7 @@ fn contact_previews_index_once_per_gesture() {
         net_assignment: None,
         locked: false,
         stitch_group: None,
-        protection: None,
+        protection: None, span: None,
         at: via_at,
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,
         drill_nm: DEFAULT_VIA_DRILL_NM,

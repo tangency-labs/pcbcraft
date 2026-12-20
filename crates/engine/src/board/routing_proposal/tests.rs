@@ -191,7 +191,7 @@ fn build_five_track_proposal(fixture: &BoardFixture, query: &ClearanceQuery) -> 
                     net_assignment: None,
                     locked: false,
                     stitch_group: None,
-                    protection: None,
+                    protection: None, span: None,
                     at,
                     diameter_nm: DEFAULT_VIA_DIAMETER_NM,
                     drill_nm: DEFAULT_VIA_DRILL_NM,

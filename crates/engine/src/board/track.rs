@@ -241,7 +241,7 @@ impl Track {
     }
 }
 
-/// A plated through hole whose round pad spans every copper layer of the board.
+/// A plated hole with a round pad on every copper layer it runs through: all of the board, or its span.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Via {
@@ -259,6 +259,9 @@ pub struct Via {
     /// Authored fabrication protection; omission follows the board default. An explicit null is refused.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::via_protection::stored")]
     pub protection: Option<super::via_protection::ViaProtection>,
+    /// The copper layers a blind or buried via runs between; omission is a via through the whole board.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::via_span::stored")]
+    pub span: Option<super::via_span::ViaSpan>,
     pub at: Point,
     pub diameter_nm: i64,
     pub drill_nm: i64,
@@ -321,8 +324,14 @@ fn copper_layer_ids(project: &Project) -> BTreeSet<Uuid> {
     project.board.setup.iter().flat_map(|setup| setup.layers()).filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect()
 }
 
+/// The board's copper layers from the top; empty on an unconfigured board.
+pub(crate) fn copper_stack(project: &Project) -> Vec<Uuid> {
+    project.board.setup.iter().flat_map(|setup| setup.copper_stack()).map(|layer| layer.id).collect()
+}
+
 /// Validate every segment and via of a candidate board, then sort each by ID for diff-stable
-/// saves and bulk command lookups. Vias need at least two copper layers to pass between.
+/// saves and bulk command lookups. Vias need at least two copper layers to pass between, and
+/// their spans are resolved against the board setup.
 pub(crate) fn validate(project: &Project, tracks: &mut [Track], vias: &mut [Via]) -> Result<(), String> {
     validate_counts(tracks.len(), vias.len())?;
     let copper = copper_layer_ids(project);
@@ -331,6 +340,7 @@ pub(crate) fn validate(project: &Project, tracks: &mut [Track], vias: &mut [Via]
         check_track(track, &copper, &mut ids)?;
     }
     check_via_layers(!vias.is_empty(), &copper)?;
+    super::via_span::resolve(&copper_stack(project), vias)?;
     for via in vias.iter() {
         check_via(via, &mut ids)?;
     }
@@ -996,8 +1006,8 @@ thread_local! {
     pub(in crate::board) static WHOLE_BOARD_ISLANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether a through via touches any pad, straight or arc track, or other via, by the island
-/// builder's own contact tests. One pass over the board's copper without resolving islands; a
+/// Whether a via touches any pad, straight or arc track, or other via on a layer it reaches, by the
+/// island builder's own contact tests. One pass over the board's copper without resolving islands; a
 /// bounding-box test rejects distant items before any contour is built.
 /// Invalid arc geometry is an error, as it is for island building.
 pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool, String> {
@@ -1009,16 +1019,17 @@ pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool,
         near([a.x_nm.min(b.x_nm) as f64 - half, a.y_nm.min(b.y_nm) as f64 - half, a.x_nm.max(b.x_nm) as f64 + half, a.y_nm.max(b.y_nm) as f64 + half])
             && CopperShape::Linear(PadContour::capsule(a, b, half)).touches(&shape)
     };
-    if view.tracks().iter().any(|t| segment(t.start, t.end, t.width_nm as f64 / 2.))
-        || view.vias().iter().any(|v| v.id != via.id && segment(v.at, v.at, v.diameter_nm as f64 / 2.))
+    if view.tracks().iter().any(|t| via.reaches(t.layer) && segment(t.start, t.end, t.width_nm as f64 / 2.))
+        || view.vias().iter().any(|v| v.id != via.id && v.shares_layer(via) && segment(v.at, v.at, v.diameter_nm as f64 / 2.))
         || lands_from_footprints(view.footprints_meeting(reach))
             .iter()
+            .filter(|land| land.layers.iter().any(|&layer| via.reaches(layer)))
             .map(Land::contour)
             .any(|contour| near(contour.bounds()) && CopperShape::Linear(contour).touches(&shape))
     {
         return Ok(true);
     }
-    for arc in view.arc_tracks() {
+    for arc in view.arc_tracks().iter().filter(|arc| via.reaches(arc.layer)) {
         let arc = CopperShape::Arc(ArcGeometry::from_track(arc)?);
         if near(arc.bounds()) && arc.touches(&shape) {
             return Ok(true);
@@ -1178,7 +1189,7 @@ impl IslandBuilder {
             .iter()
             .map(|l| Some(l.layers.clone()))
             .chain(tracks.iter().map(|t| Some(vec![t.layer])))
-            .chain(std::iter::repeat_n(None, vias.len()))
+            .chain(vias.iter().map(Via::span_layers))
             .collect();
         let pairwise = pairwise(shapes.len());
         Self::with_path(lands.len(), shapes, bounds, layers, pairwise).join_plated_lands(lands)
@@ -1214,7 +1225,7 @@ impl IslandBuilder {
             .iter()
             .map(|l| Some(l.layers.clone()))
             .chain(items.tracks.iter().map(|t| Some(vec![t.layer])))
-            .chain(std::iter::repeat_n(None, items.vias.len()))
+            .chain(items.vias.iter().map(Via::span_layers))
             .chain(items.arcs.iter().map(|a| Some(vec![a.layer])))
             .collect();
         let pairwise = compares_every_pair(shapes.len());
@@ -1414,7 +1425,7 @@ impl IslandBuilder {
         Ok(self.node >= end)
     }
 
-    /// Test one pair in node order (`i > j`). Through vias span all copper layers. The
+    /// Test one pair in node order (`i > j`). A via without a span has copper on every layer. The
     /// caller selects whether to enumerate pad-only pairs apart from the routed walk.
     fn routed_contact(&self, i: usize, j: usize) -> bool {
         let layers = shares_layer(self.layers.get(i).and_then(Option::as_ref), self.layers.get(j).and_then(Option::as_ref));
@@ -1504,7 +1515,7 @@ impl IslandBuilder {
 }
 
 /// Whether two objects can touch on some copper layer: layered objects need a common layer,
-/// and a through via (`None`) reaches any object that has a layer.
+/// and a via through the whole board (`None`) reaches any object that has a layer.
 fn shares_layer(a: Option<&Vec<Uuid>>, b: Option<&Vec<Uuid>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
@@ -1513,13 +1524,9 @@ fn shares_layer(a: Option<&Vec<Uuid>>, b: Option<&Vec<Uuid>>) -> bool {
     }
 }
 
-/// Test a routed pair in descending node order. Via nodes follow all explicitly layered nodes.
-fn routed_contact(layers: &[Vec<Uuid>], bounds: &[[f64; 4]], contours: &[PadContour], i: usize, j: usize) -> bool {
-    let shares_layer = match (layers.get(i), layers.get(j)) {
-        (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
-        (None, Some(b)) => !b.is_empty(),
-        _ => true,
-    };
+/// Test a routed pair by its layers, `None` for copper on all of them, its bounds and its shapes.
+fn routed_contact(layers: &[Option<Vec<Uuid>>], bounds: &[[f64; 4]], contours: &[PadContour], i: usize, j: usize) -> bool {
+    let shares_layer = shares_layer(layers[i].as_ref(), layers[j].as_ref());
     let (a, b) = (bounds[i], bounds[j]);
     shares_layer && a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] && contours[i].touches(&contours[j])
 }
@@ -2412,7 +2419,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                     net_assignment: None,
                     locked: false,
                     stitch_group: None,
-                    protection: None,
+                    protection: None, span: None,
                     at: pair[0],
                     diameter_nm,
                     drill_nm,
@@ -2436,7 +2443,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 net_assignment: None,
                 locked: false,
                 stitch_group: None,
-                protection: None,
+                protection: None, span: None,
                 at: points[change.at],
                 diameter_nm,
                 drill_nm,
@@ -2458,7 +2465,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             net_assignment: promoted.as_ref().map(|(_, a)| *a),
             locked: false,
             stitch_group: None,
-            protection: None,
+            protection: None, span: None,
             at,
             diameter_nm,
             drill_nm,
