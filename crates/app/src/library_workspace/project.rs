@@ -31,6 +31,20 @@ impl PcbApp {
         {
             return "Embedded";
         }
+        if let Some(model) = item.model()
+            && let Some(project) = self.session.project()
+            && project.linked_model_size(&model.geometry.sha256).is_some()
+        {
+            return if project.linked_step_bytes(&model).is_some() { "Linked" } else { "Linked file missing or changed" };
+        }
+        if item.model().is_some() && inventory.project_collection(&item.key.library) == "KiCad import" {
+            return "Embedded file unavailable";
+        }
+        if inventory.editable_import(&item.key)
+            && let Some(catalog) = self.draft_catalog(self.session.project().map(|p| p.id()))
+        {
+            return inventory.status(item, &catalog);
+        }
         inventory.status(item, self.session.libraries())
     }
     /// Run the shared query only on request; hide stale results after document or catalog changes.
@@ -123,9 +137,11 @@ impl PcbApp {
         let mut value = state.inspect();
         if state.project.is_some() && state.project == self.session.project().map(|project| project.id()) {
             match self.project_library_inventory() {
-                Ok(inventory) => value["items"] = json!(project_rows(state, &inventory).into_iter().map(|entry| {
-                    json!({"item":entry.item.inspect(),"used_by":entry.used_by,"source_status":inventory.status(&entry.item,self.session.libraries())})
-                }).collect::<Vec<_>>()),
+                Ok(inventory) => {
+                    value["items"] = json!(project_rows(state, &inventory).into_iter().map(|entry| {
+                    json!({"item":entry.item.inspect(),"used_by":entry.used_by,"source_status":self.project_source_status(&inventory, &entry.item)})
+                }).collect::<Vec<_>>())
+                }
                 Err(error) => value["error"] = json!(error),
             }
         }
@@ -254,7 +270,7 @@ impl PcbApp {
         };
         if !cache.snapshot.upgrade().is_some_and(|previous| Arc::ptr_eq(&previous, &snapshot)) {
             cache.draft = None;
-            cache.inventory = Some(Inventory::from_project(&snapshot).map(Arc::new));
+            cache.inventory = Some(Inventory::for_browser(&snapshot).map(Arc::new));
             cache.snapshot = Arc::downgrade(&snapshot);
         }
         cache.inventory.clone().ok_or_else(|| "Project inventory is unavailable".to_owned())?
@@ -434,6 +450,9 @@ impl PcbApp {
 
 impl State {
     /// Project selection is bound to the currently open project, independently of source IDs.
+    pub(crate) fn import_owner(&self) -> Option<uuid::Uuid> {
+        self.project.filter(|_| self.project_library.as_deref() == Some("KiCad import"))
+    }
     pub(crate) fn project_id(&self) -> Option<uuid::Uuid> {
         self.project
     }
@@ -463,9 +482,10 @@ fn project_rows<'a>(state: &State, inventory: &'a Inventory) -> Vec<&'a Entry> {
             let item = &entry.item;
             state.includes_project(&item.key, inventory)
                 && (state.kind == 0 || state.kind == kind_index(item.key.kind))
-                && format!("{} {} {} {}", item.name, item.key.library, item.key.id, entry.used_by.iter().cloned().collect::<Vec<_>>().join(" "))
-                    .to_lowercase()
-                    .contains(&query)
+                && (inventory.imported_part(&item.key).is_some_and(|p| p.fields.values().any(|v| v.to_lowercase().contains(&query)))
+                    || format!("{} {} {} {}", item.name, item.key.library, item.key.id, entry.used_by.iter().cloned().collect::<Vec<_>>().join(" "))
+                        .to_lowercase()
+                        .contains(&query))
         })
         .collect();
     entries.sort_by_key(|entry| (entry.item.name.to_lowercase(), entry.item.key.clone()));

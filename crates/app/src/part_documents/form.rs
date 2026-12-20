@@ -32,6 +32,7 @@ impl PcbApp {
         let Some(mut doc) = self.library_editors.parts.remove(&id) else { return };
         let mut record = doc.session.record().clone();
         let revision = doc.session.revision();
+        let local_target = doc.local.clone();
         let draft = self.draft_catalog(doc.project);
         let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
         let busy = self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy();
@@ -43,12 +44,22 @@ impl PcbApp {
         let mut import_step = false;
         let mut clear_field = None;
         let mut applied = Vec::new();
+        let mut map_action = None;
         let scope = format!("part_document:{id}");
         pcbcraft_chrome::part_form::document(ui, |ui, footer| {
             if footer {
-                let valid = record.validate(self.session.libraries());
-                let changed = doc.dirty() || &record != doc.session.record();
-                let status = if crate::IN_BROWSER {
+                let local = doc.local.is_some();
+                let valid = record.validate(if local { catalog } else { self.session.libraries() });
+                let changed = doc.session.dirty() || &record != doc.session.record();
+                let status = if local {
+                    if doc.has_unapplied() {
+                        "Unapplied values".into()
+                    } else if doc.has_pending_pin_map() {
+                        "Apply or cancel remap".into()
+                    } else {
+                        valid.as_ref().err().cloned().unwrap_or_else(|| "Project library".into())
+                    }
+                } else if crate::IN_BROWSER {
                     "Desktop required".into()
                 } else if busy {
                     "Library operation in progress".into()
@@ -65,7 +76,12 @@ impl PcbApp {
                 } else {
                     format!("Published r{} · {}", record.reference().revision, destination.as_deref().unwrap_or("Library unavailable"))
                 };
-                publish = pcbcraft_chrome::part_form::publication(ui, &status, !crate::IN_BROWSER && !busy && valid.is_ok() && !doc.has_unapplied());
+                publish = pcbcraft_chrome::part_form::publication(
+                    ui,
+                    &status,
+                    local,
+                    (!crate::IN_BROWSER || local) && !busy && valid.is_ok() && !doc.has_unapplied() && !(local && doc.has_pending_pin_map()),
+                );
                 return;
             }
             ui.push_id(("part_form", id), |ui| {
@@ -121,7 +137,7 @@ impl PcbApp {
                         if let Some(category) = part.category.as_ref().and_then(|binding| catalog.category(&binding.definition).ok()) {
                             typed_fields(ui, &category, &mut part.fixed_parameters, &mut doc.pending, &mut doc.error, "Fixed parameters");
                         }
-                        package_form(ui, &scope, part, &mut doc, catalog, &mut browse, &mut applied, &mut import_step);
+                        map_action = package_form(ui, &scope, part, &mut doc, catalog, &mut browse, &mut applied, &mut import_step);
                         properties::section(ui, "Orderable parts");
                         for orderable in catalog.manufacturers_for(&part.reference()) {
                             if controls::button(ui, format!("{} · {} · r{}", orderable.manufacturer, orderable.mpn, orderable.revision)).clicked() {
@@ -207,6 +223,9 @@ impl PcbApp {
                 doc.pending.remove(&key);
             }
         }
+        if let Some(action) = map_action {
+            doc.error = doc.pin_map_action(revision, catalog, action).err();
+        }
         self.library_editors.parts.insert(id, doc);
         #[cfg(not(target_arch = "wasm32"))]
         if import_step && accepted {
@@ -215,18 +234,33 @@ impl PcbApp {
         if let Some(field) = browse {
             self.message = self.begin_part_reference(ui.ctx(), id, field).err();
         }
-        if publish {
+        if publish && accepted {
             self.message = self.begin_library_publish(id).err();
         }
         let next = if let Some(part) = open_orderable {
-            Record::new_orderable(self.session.libraries(), part).and_then(|record| self.library_editors.open_part(record, false, None)).map(Some)
+            Record::new_orderable(draft.as_deref().filter(|_| local_target.is_some()).unwrap_or_else(|| self.session.libraries()), part)
+                .and_then(|record| self.library_editors.open_part(record, false, None))
+                .map(Some)
         } else if let Some(record) = edit_orderable {
             self.edit_orderable_document(record).map(Some)
         } else {
             Ok(None)
         };
         match next {
-            Ok(Some(next)) => self.pending_part_navigation = Some(next),
+            Ok(Some(next)) => {
+                if let Some(mut local) = local_target
+                    && let Ok(inventory) = self.project_library_inventory()
+                    && let Some(doc) = self.library_editors.parts.get_mut(&next)
+                {
+                    let r = doc.session.record().reference();
+                    local.base =
+                        (r.library != "user").then_some(Key { kind: Kind::ManufacturerPart, library: r.library, id: r.id, revision: r.revision });
+                    local.base_digest = local.base.as_ref().and_then(|k| inventory.item_digest(k));
+                    doc.project = Some(local.owner);
+                    doc.local = Some(local);
+                }
+                self.pending_part_navigation = Some(next);
+            }
             Err(error) => self.message = Some(error),
             _ => {}
         }
@@ -783,7 +817,7 @@ fn package_form(
     browse: &mut Option<ReferenceField>,
     applied: &mut Vec<String>,
     import_step: &mut bool,
-) {
+) -> Option<pin_map::Action> {
     ui.horizontal_wrapped(|ui| {
         ui.strong("Footprints");
         if controls::enabled_button(ui, part.packages.len() < 64, "Add footprint…").clicked()
@@ -818,7 +852,9 @@ fn package_form(
         let Some((package, _)) = key.strip_prefix("model/").and_then(|rest| rest.rsplit_once('/')) else { return true };
         part.packages.get(package).is_some_and(|package| matches!(package.model, Some(ModelBinding::Library { .. })))
     });
-    let Some(package) = part.packages.get_mut(&chosen) else { return };
+    let Some(package) = part.packages.get_mut(&chosen) else {
+        return pin_map::cancel_button(ui, doc, &format!("{scope}:pin_map"));
+    };
     let scope = format!("{scope}:package:{chosen}");
     let footprint = reference_name(catalog, Some(&package.footprint), Kind::Footprint);
     if pcbcraft_chrome::part_form::reference(ui, "Footprint", &footprint, false, &format!("{scope}:footprint"))
@@ -837,8 +873,11 @@ fn package_form(
         ui.scroll_to_cursor(Some(egui::Align::Min));
     }
     model_form(ui, &scope, &chosen, package, catalog, browse, &mut doc.pending, applied, &mut doc.error, import_step);
-    let Some(footprint) = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision) else { return };
-    let Some(symbol) = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision)) else { return };
+    let footprint = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision);
+    let symbol = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision));
+    let (Some(footprint), Some(symbol)) = (footprint, symbol) else {
+        return pin_map::cancel_button(ui, doc, &format!("{scope}:pin_map"));
+    };
     properties::section(ui, "Pin mapping");
     if name_edited {
         doc.package_map_cache = None;
@@ -847,6 +886,13 @@ fn package_form(
     let cache = match doc.package_map_cache.take() {
         Some(cache) if cache.matches(session_revision, &chosen, &symbol, &footprint) => cache,
         _ => PackageMapCache::build(session_revision, &chosen, &symbol, &footprint, package),
+    };
+    // Keep the first assignment controls visible while the map is still being built.
+    let map_scope = format!("{scope}:pin_map");
+    let action = if cache.review.is_clean() {
+        pin_map::form(ui, &map_scope, doc, &chosen, || package.pin_map(&symbol, &footprint), catalog.generation())
+    } else {
+        pin_map::cancel_button(ui, doc, &map_scope)
     };
     if !cache.review.is_clean() {
         let summary =
@@ -917,6 +963,7 @@ fn package_form(
     if !edited {
         doc.package_map_cache = Some(cache);
     }
+    action
 }
 
 /// Text fields of a package's model alignment, in display order: label and pending-key suffix.

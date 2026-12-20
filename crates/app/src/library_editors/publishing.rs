@@ -326,6 +326,11 @@ impl PcbApp {
 
     /// Open one destination picker for ordinary publication and explicit Save As copies.
     pub(crate) fn begin_library_publish(&mut self, document: u64) -> Result<(), String> {
+        if self.library_editors.parts.get(&document).is_some_and(|d| d.local.is_some())
+            || self.library_editors.documents.get(&document).is_some_and(|d| d.local.is_some())
+        {
+            return self.save_import_draft(document);
+        }
         if self.library_editors.parts.contains_key(&document) {
             return self.begin_part_publish(document);
         }
@@ -1182,7 +1187,8 @@ impl PcbApp {
         if project.is_some() && project != self.session.project().map(|project| project.id()) {
             return Err("This project selection is no longer current.".into());
         }
-        if !copy && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
+        let local = self.import_draft(project, key, copy)?;
+        if !copy && local.is_none() && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
             return Err("This library is read-only; use Edit copy instead.".into());
         }
         // A conflicting catalog revision is refused before anything is shown, including an
@@ -1193,6 +1199,9 @@ impl PcbApp {
         }
         let selected_revision = key.revision;
         if !copy && let Some(id) = self.library_editors.open_definition_with_key(key) {
+            if self.library_editors.documents.get(&id).and_then(|d| d.local.as_ref()).map(|d| d.owner) != local.as_ref().map(|d| d.owner) {
+                return Err("Close the other library draft first.".into());
+            }
             return self.switch_to_open_definition(ctx, id, selected_revision);
         }
         let catalog = self.session.libraries();
@@ -1225,7 +1234,11 @@ impl PcbApp {
             self.library_editors.suggest_destination(id, preferred);
             id
         } else {
-            self.open_published_definition(item, published_symbol, preferred, None)?
+            let id = self.open_published_definition(item, published_symbol, preferred, None)?;
+            if let Some(doc) = self.library_editors.documents.get_mut(&id) {
+                doc.local = local;
+            }
+            id
         };
         self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
     }

@@ -267,16 +267,22 @@ const BASE_EXPANSION_WORK: u64 = 10 * MAX_PLACEMENTS;
 /// bounding work amplification linearly in input size, including the pinned walk's link scans.
 const WORK_PER_ENTITY: u64 = 1_000;
 
+mod trims;
+
 /// The named bodies of a STEP text, where its product structure places them, and the solid items
 /// refused. An unwinding panic while one solid is handed to the kernel refuses that solid only.
 /// A STEP item the reader lists more than once (a closed shell two surface models share) is one body.
-pub(crate) fn read(text: &str) -> Result<Read> {
+pub(crate) fn read(text: &str, preview: bool) -> Result<Read> {
     guard("STEP read", || {
         let exchange = solidcore_step::p21::parse(text).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, String::from(e)))?;
         let structure = solidcore_record::step::product::read(&exchange)
             .map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, format!("assembly structure: {e}")))?;
         let colors = surface_colors(&structure);
-        let solids = solidcore_step::topology::read_solids(&exchange);
+        let solids = if preview {
+            solidcore_step::topology::read_solids_with(&exchange, &trims::Preview::default())
+        } else {
+            solidcore_step::topology::read_solids(&exchange)
+        };
         let mut refused: Vec<RefusedItem> =
             solids.failures.into_iter().map(|f| RefusedItem { entity: f.item, code: reader_refusal(&f.message), message: f.message }).collect();
         // The reader lists a surface model's closed shells in the model's reference order and then

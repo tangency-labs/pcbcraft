@@ -35,6 +35,9 @@ impl Document {
         }
         ui.horizontal_wrapped(|ui| {
             for (action, title, import) in [("browse", "Browse…", false), ("import", "Import STEP…", true)] {
+                if import && self.local.is_some() {
+                    continue;
+                }
                 if controls::named_button(ui, !self.pending_any(), title, format!("{scope}:model:{action}")).clicked() {
                     self.model_requested = Some(import);
                 }
@@ -56,17 +59,16 @@ impl PcbApp {
             return self.import_footprint_step(ctx, document, revision);
         }
         let link = default_step::read(&item.assets, &item.imported_body_models);
-        let values = alignment_values(link.as_ref().and_then(|l| l.alignment));
+        let (selected, alignment) = if doc.local.is_some() {
+            let inventory = self.project_library_inventory()?;
+            project_binding(&footprint, &inventory)?
+        } else {
+            (link.as_ref().map(|l| label(&l.model)).unwrap_or_default(), link.and_then(|l| l.alignment))
+        };
+        let values = alignment_values(alignment);
         let fields = ALIGNMENT_FIELDS.into_iter().zip(values).map(|((_, key), v)| (key.into(), v)).collect();
-        self.dialog = Dialog::FootprintModel(Box::new(Draft {
-            document,
-            revision,
-            footprint,
-            fields,
-            selected: link.map(|l| label(&l.model)).unwrap_or_default(),
-            preview: Default::default(),
-            error: None,
-        }));
+        self.dialog =
+            Dialog::FootprintModel(Box::new(Draft { document, revision, footprint, fields, selected, preview: Default::default(), error: None }));
         Ok(())
     }
 
@@ -83,13 +85,46 @@ impl PcbApp {
         let item = doc.session.snapshot();
         let mut assets = item.assets.clone();
         let mut imported_body_models = item.imported_body_models.clone();
+        let local = doc.local.is_some();
         let record = if let Some((model, alignment)) = binding {
             let key = Key { library: model.library, id: model.id, revision: model.revision, kind: sources::Kind::Model };
-            Some((self.session.libraries().item(&key)?.model().ok_or("Model unavailable.")?, alignment))
+            let record = if local {
+                self.project_library_inventory()?.item(&key).and_then(|item| item.model())
+            } else {
+                self.session.libraries().item(&key)?.model()
+            };
+            Some((record.ok_or("Model unavailable.")?, alignment))
         } else {
             None
         };
+        if local {
+            project_binding(&item.draft_footprint()?, self.project_library_inventory()?.as_ref())?;
+            if let Some(body) = imported_body_models.pop() {
+                assets.retain(|a| Some(&a.id) != body.asset.as_ref());
+            }
+        }
         default_step::replace(&mut assets, &mut imported_body_models, record.as_ref().map(|(r, a)| (r.as_ref(), *a)))?;
+        if local && let Some((record, _)) = record {
+            let asset = assets.last_mut().ok_or("Missing STEP asset.")?;
+            let body = imported_body_models.last_mut().ok_or("Missing STEP body.")?;
+            let project = self.session.project().ok_or("Project closed.")?;
+            if project.embedded_model_bytes(&record).is_some() {
+                asset.path = format!("assets/{}.step", record.geometry.sha256);
+                asset.storage = pcbcraft_engine::board::footprint_assets::Storage::Packaged;
+                body.source_path = Some(record.name.clone());
+            } else {
+                // Preserve the external binding even when the source is temporarily offline.
+                let source = project
+                    .linked_step_sources()
+                    .into_iter()
+                    .find(|(_, hash, _)| hash == &asset.sha256)
+                    .ok_or("No linked STEP source for this model.")?;
+                body.source_path = Some(source.0);
+            }
+            if let Some(r) = &mut body.rotation_mdeg {
+                (r.x, r.y, r.z) = (inverse(r.x), inverse(r.y), inverse(r.z));
+            }
+        }
         self.library_editors.edit(
             document,
             revision,
@@ -100,15 +135,38 @@ impl PcbApp {
     pub(crate) fn footprint_model_dialog(&mut self, ctx: &Context, mut draft: Box<Draft>) {
         let mut close = false;
         let dismissed = shell::scrolling_dialog_width(ctx, "footprint_model", "Footprint 3D model", 720.0, |ui| {
-            let choices: BTreeMap<_, _> = self
-                .session
-                .libraries()
-                .search_revisions("", Some(sources::Kind::Model))
-                .into_iter()
-                .filter(|(_, i)| !self.session.libraries().conflicting(&i.key))
-                .filter_map(|(_, i)| i.model().map(|r| (label(&r.reference()), (i.key.clone(), r))))
-                .collect();
+            let owner = self.library_editors.documents.get(&draft.document).and_then(|doc| doc.local.as_ref()).map(|d| d.owner);
+            let choices: BTreeMap<_, _> = if owner.is_some() {
+                self.project_library_inventory()
+                    .ok()
+                    .into_iter()
+                    .flat_map(|inv| {
+                        inv.entries()
+                            .filter_map(|e| {
+                                let r = e.item.model()?;
+                                let project = self.session.project()?;
+                                if project.embedded_model_bytes(&r).is_none() && project.linked_model_size(&r.geometry.sha256).is_none() {
+                                    return None;
+                                }
+                                Some((label(&r.reference()), (e.item.key.clone(), r)))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            } else {
+                self.session
+                    .libraries()
+                    .search_revisions("", Some(sources::Kind::Model))
+                    .into_iter()
+                    .filter(|(_, i)| !self.session.libraries().conflicting(&i.key))
+                    .filter_map(|(_, i)| i.model().map(|r| (label(&r.reference()), (i.key.clone(), r))))
+                    .collect()
+            };
             let mut options = vec![("", "No default".into())];
+            if !draft.selected.is_empty() && !choices.contains_key(&draft.selected) {
+                draft.selected = "unresolved".into();
+                options.push(("unresolved", "Unavailable model".into()));
+            }
             options.extend(choices.iter().map(|(key, (_, r))| (key.as_str(), format!("{} · {} r{}", r.name, r.library, r.revision))));
             properties::named_choice(ui, "3D model", "footprint_model", &mut draft.selected, &options, "footprint_model:choose");
             let binding = if draft.selected.is_empty() {
@@ -122,7 +180,14 @@ impl PcbApp {
                     }
                     alignment = parse_alignment(&draft.fields);
                     if let Ok(a) = alignment {
-                        self.footprint_model_preview(&mut cols[1], &mut draft.preview, key.clone(), record.clone(), draft.footprint.clone(), a);
+                        self.footprint_model_preview(
+                            &mut cols[1],
+                            &mut draft.preview,
+                            (owner, key.clone()),
+                            record.clone(),
+                            draft.footprint.clone(),
+                            a,
+                        );
                     }
                 });
                 alignment.map(|a| Some((record.reference(), a)))
@@ -133,7 +198,7 @@ impl PcbApp {
                 ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
             }
             ui.horizontal_wrapped(|ui| {
-                if controls::named_button(ui, true, "Import STEP…", "footprint_model:import").clicked() {
+                if owner.is_none() && controls::named_button(ui, true, "Import STEP…", "footprint_model:import").clicked() {
                     draft.error = self.import_footprint_step(ctx, draft.document, draft.revision).err();
                     close = draft.error.is_none();
                 }
@@ -154,9 +219,54 @@ impl PcbApp {
     }
 }
 
+/// Imported rotations use the inverse of the native editor convention.
+fn inverse(angle: u32) -> u32 {
+    (360_000 - angle % 360_000) % 360_000
+}
+
+/// A single-model chooser must never discard additional imported bodies or transforms.
+fn project_binding(fp: &FootprintDefinition, inv: &sources::inventory::Inventory) -> Result<(String, Option<Alignment>), String> {
+    let [body] = fp.imported_body_models.as_slice() else {
+        if fp.imported_body_models.is_empty() {
+            return Ok((String::new(), None));
+        }
+        return Err("This footprint has multiple model bodies.".into());
+    };
+    if body.scale_ppm.is_some_and(|s| (s.x, s.y, s.z) != (1_000_000, 1_000_000, 1_000_000))
+        || body.opacity_ppm.is_some_and(|o| o != 1_000_000)
+        || body.visible == Some(false)
+    {
+        return Err("This model has appearance settings that the chooser cannot preserve.".into());
+    }
+    let selected = fp
+        .assets
+        .iter()
+        .find(|a| Some(&a.id) == body.asset.as_ref())
+        .and_then(|asset| inv.entries().filter_map(|e| e.item.model()).find(|m| m.geometry.sha256 == asset.sha256))
+        .map_or_else(|| "unresolved".to_owned(), |m| label(&m.reference()));
+    let rotation_mdeg =
+        body.rotation_mdeg.map(|r| pcbcraft_engine::library::parts::RotationMdeg { x: inverse(r.x), y: inverse(r.y), z: inverse(r.z) });
+    Ok((selected, Some(Alignment { offset: body.offset, rotation_mdeg })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn unresolved_body_allows_replacement_with_existing_offset() {
+        let board = r#"(kicad_pcb (version 20260206)
+            (footprint "Test:Part" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+                (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+                (model "absent.step" (offset (xyz 0 0 0.25)))))"#;
+        let project = pcbcraft_engine::kicad_import::board::import_standalone_with_assets("Body", board, &mut |_| None).unwrap().project;
+        let inv = sources::inventory::Inventory::for_browser(&project).unwrap();
+        let fp = inv.entries().find_map(|entry| entry.item.footprint()).unwrap();
+        let (choice, alignment) = project_binding(&fp, &inv).unwrap();
+        assert_eq!(choice, "unresolved");
+        assert_eq!(alignment.unwrap().offset.unwrap().z_nm, 250_000);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

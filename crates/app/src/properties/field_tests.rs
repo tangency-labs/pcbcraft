@@ -113,6 +113,34 @@ fn dragging_reference_and_value_preserves_the_symbol_and_undoes_once() {
     }
 }
 
+#[test]
+fn only_the_dragged_field_has_a_preview_frame() {
+    let mut h = fixture();
+    let hatched = |h: &Harness<'_, PcbApp>, text| {
+        let bounds = field_ink(h, text).visual_bounding_rect().expand(5.);
+        h.output().shapes.iter().any(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke } => {
+                (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01 && bounds.contains(points[0].lerp(points[1], 0.5))
+            }
+            _ => false,
+        })
+    };
+    let start = text_center(&h, "R1");
+    let end = start + egui::vec2(101.6, 50.8);
+    h.drag_at(start);
+    h.run();
+    h.hover_at(end);
+    h.run();
+    assert!(!hatched(&h, "R1"));
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run_steps(3);
+    assert!(hatched(&h, "R1"));
+    assert!(!hatched(&h, "R"));
+    h.drop_at(end);
+    h.run_steps(3);
+    assert!(!hatched(&h, "R1"));
+}
+
 /// Cancel, outside release, focus loss and a concurrent revision must discard previews.
 #[test]
 fn field_drag_cancellation_never_mutates_the_document() {

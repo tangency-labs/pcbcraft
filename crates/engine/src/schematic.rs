@@ -14,9 +14,14 @@ pub mod net_changes;
 pub mod overlaps;
 pub mod pins;
 pub mod place_fields;
+pub mod replace_text;
 pub mod sheet_inspect;
 pub mod source;
+mod swap_groups;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
+pub use swap_groups::{GateMember, SwapGroups};
+#[cfg(test)]
+mod swap_groups_tests;
 
 pub use wiring::{Connectivity, PinNumber, Terminal, Wire, WireEndpoint, orthogonal_path};
 
@@ -208,6 +213,7 @@ pub struct SymbolDefinition {
     pub(crate) pins: Vec<PinDefinition>,
     /// Independently placeable drawings belonging to the same part definition.
     pub(crate) units: Vec<SymbolUnit>,
+    pub(crate) swap_groups: SwapGroups,
 }
 
 /// One independently placeable view of a subset of a part's logical terminals.
@@ -270,6 +276,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            crate::library::SWAP_GROUP_FORMAT_VERSION => crate::library::SWAP_GROUP_FORMAT,
             11 => crate::library::SYMBOL_FORMAT_V11,
             10 => crate::library::SYMBOL_FORMAT_V10,
             9 => crate::library::SYMBOL_FORMAT_V9,
@@ -301,6 +308,22 @@ impl SymbolDefinition {
     /// Look up a stable unit identity without assuming a numeric or alphabetic name.
     pub fn unit(&self, id: &str) -> Option<&SymbolUnit> {
         self.units.iter().find(|unit| unit.unit_id() == id)
+    }
+
+    /// Explicit pin and gate equivalence on this pinned definition; older symbols have none.
+    pub fn swap_groups(&self) -> &SwapGroups {
+        &self.swap_groups
+    }
+
+    /// Require distinct logical terminals in the same declared pin group, without editing the design.
+    pub fn check_pin_swap(&self, from: &str, to: &str) -> Result<(), String> {
+        self.swap_groups.check_pins(from, to)
+    }
+
+    /// Require distinct units in the same gate group and return their terminal role rows.
+    /// This qualifies only the symbol definition, not any particular placement or package mapping.
+    pub fn gate_swap_pair(&self, from: &str, to: &str) -> Result<(&GateMember, &GateMember), String> {
+        self.swap_groups.gate_pair(from, to)
     }
 
     /// Return the definition revision pinned by a component.

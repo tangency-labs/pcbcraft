@@ -66,13 +66,13 @@ pub struct OffsetLand {
 
 impl OffsetLand {
     /// Return the local shape center, checking the offset independently of the pad center.
-    pub(super) fn center(&self, pad: Point) -> Option<Point> {
+    pub(crate) fn center(&self, pad: Point) -> Option<Point> {
         super::valid_reference_offset(self.offset)
             .then(|| Point { x_nm: pad.x_nm.saturating_add(self.offset.x_nm), y_nm: pad.y_nm.saturating_add(self.offset.y_nm) })
     }
 
     /// Validate shape and position, including the complete opening when this land surrounds a drill.
-    pub(super) fn valid(&self, pad: Point, drill_nm: Option<i64>) -> bool {
+    pub(crate) fn valid(&self, pad: Point, drill_nm: Option<i64>) -> bool {
         let Some(center) = self.center(pad) else { return false };
         self.geometry.valid(center)
             && drill_nm.is_none_or(|diameter| self.geometry.place(center, &|point| point).contour().boundary_margin_nm(pad) > diameter as f64 / 2.)
@@ -328,7 +328,7 @@ impl PadStack {
 }
 
 /// A present override must be a named-field object. Omit the key for a uniform pad.
-pub(super) fn present_land<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<LandGeometry>, D::Error> {
+pub(super) fn present_land<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Box<LandGeometry>>, D::Error> {
     struct LandObject;
     impl<'de> serde::de::Visitor<'de> for LandObject {
         type Value = LandGeometry;
@@ -341,7 +341,7 @@ pub(super) fn present_land<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
             LandGeometry::deserialize(serde::de::value::MapAccessDeserializer::new(map))
         }
     }
-    deserializer.deserialize_map(LandObject).map(Some)
+    deserializer.deserialize_map(LandObject).map(|land| Some(Box::new(land)))
 }
 
 fn zero(value: &i64) -> bool {
@@ -377,6 +377,12 @@ impl LandGeometry {
             let (x_nm, y_nm) = super::rotate(x, y, self.rotation);
             Point { x_nm: x_nm + center.x_nm, y_nm: y_nm + center.y_nm }
         })
+    }
+
+    /// Validate the actual placement but keep the contour relative to its land center.
+    /// Translating analytic edges in floating point can change an exact minimum ring.
+    pub(super) fn native_contour(&self, center: Point) -> Option<(Point, super::geometry::Contour)> {
+        self.valid(center).then(|| (center, self.place(Point { x_nm: 0, y_nm: 0 }, &|point| point).contour()))
     }
 
     /// Materialize the exact same integer corner convention as ordinary footprint pads.
@@ -546,10 +552,15 @@ pub(crate) fn validate_footprint(
     }
     for (number, pad) in &footprint.pad_overrides {
         let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
+        if pad.castellated || default.is_some_and(|pad| pad.castellated) {
+            return Err(format!("Footprint {} pad {number}: board-local pad overrides do not support castellated pads", footprint.id));
+        }
         if !default.is_some_and(|default| {
             let mut default = default.clone();
             default.process = None;
+            default.finished_hole = None;
             pad.process.is_none()
+                && pad.finished_hole.is_none()
                 && pad.number == *number
                 && pad.center == default.center
                 && pad.copper == default.copper
@@ -558,6 +569,9 @@ pub(crate) fn validate_footprint(
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
+        // The library's tolerance still applies, so it must also fit the overridden hole.
+        let hole = super::definition::RectPad { finished_hole: default.and_then(|default| default.finished_hole), ..pad.clone() };
+        hole.validate_finished_hole().map_err(|why| format!("Footprint {} pad {number}: {why}", footprint.id))?;
         let process = default
             .and_then(|default| default.process)
             .unwrap_or_default()
@@ -632,11 +646,16 @@ impl crate::Session {
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let mut default = properties.default.clone();
         let inherited_process = default.process.take();
+        let inherited_hole = default.finished_hole.take();
         if let Some(pad) = &mut replacement {
             if pad.process.is_some() && pad.process != inherited_process {
                 return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
             }
             pad.process = None;
+            if pad.finished_hole.is_some() && pad.finished_hole != inherited_hole {
+                return Err(CommandError::InvalidParams("Edit the hole tolerance and press-fit in the footprint definition.".into()));
+            }
+            pad.finished_hole = None;
         }
         if replacement.as_ref() == Some(&default) {
             replacement = None;

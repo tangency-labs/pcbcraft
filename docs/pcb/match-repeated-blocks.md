@@ -36,6 +36,14 @@ footprint order. Match separate sub-blocks joined only by shared nets in
 separate calls. A block in which no net corresponds to a different net has no
 copies.
 
+An undecided part can come with a suggestion. Copies of a circuit are usually
+drawn alike, so the part drawn at the same offset from the copy as the undecided
+part is from the source block is named in `suggested` and `suggested_reference`.
+The decided pairs drawn on that part's sheet must agree on the offset to the
+copy. The suggested part must be the only free one at that place that is the
+same accepted part on corresponding nets, and belong to no other copy. A suggestion comes from the drawing, not from connectivity: check it before
+using it as a pair.
+
 Each copy uses footprints outside the source block and outside the copies
 found before it; copies are found in footprint order. For each copy the result
 lists the decided pairs under `parts`, the source footprints it leaves
@@ -47,4 +55,51 @@ The query does not use schematic sheet instances yet, so it cannot tell which
 copy belongs to which channel. It is bounded: a source block of at most 256
 footprints, a fixed search budget, and a reply size limit; exceeding either
 refuses the request with `cap_exceeded` rather than returning a partial answer.
-Copying the placement and routing onto the matched copies is separate work.
+
+## Copy the layout
+
+`pcb.copy_block_layout` places and routes the copies like the source block, in
+one undo step. It takes the source as `items` (placed `footprints` with the
+`tracks`, `vias` and `arcs` to copy) and one entry in `targets` per copy. The
+`parts` of an entry are the pairs that the query returned, with a pairing added
+for every part that should follow and was `undecided`.
+
+Each copy is arranged round one part, the `anchor`. Without `at` and `rotation`
+the anchor's counterpart stays as it stands and the others take their places
+round it. With them, the counterpart goes to `at` and the whole block turns by
+`rotation` degrees counterclockwise against the source. A copy lies on the same
+side of the board as the source. Without `anchor`, the part with the most pads
+that every target pairs is used.
+
+- Parts take the side, rotation and the place and looks of the reference text of
+  their source part. Words that replace a reference stay with their own part. A
+  locked part that would have to move is refused.
+- Paired parts must be the same accepted part, with pads on corresponding nets.
+- Copper is copied when its net has a counterpart in the target. Other copper
+  of the source is listed in `skipped_copper`. Copper that is already there is
+  not added twice, so repeating the command changes nothing.
+- Copies are unlocked, and copied vias are not test points or members of a
+  stitch group.
+- Existing copper of a target stays. `replace_routing: true` deletes the copper
+  on nets that only the target's own parts use, except the selected copper and
+  copper that already matches the copy. A net with a pin on another part, placed or not, is left alone.
+  Tracks that ended on a pad that moved away are listed in `detached_copper`.
+- A different via that stays at the center of a copied one is listed in
+  `conflicting_vias`, and no second via is made there. A via without a chosen
+  net is different from a copy that has one. A via copied for another
+  target is named `SOURCE@TARGET` there too.
+- A copied via with a chosen net gets the corresponding net. If that net cannot
+  be assigned and no copper there gives it to the via, the copy is refused.
+- A copy that would connect two nets, or lie on copper of another net, is
+  refused. So is copper that is kept in place of a copy. Copies too close to other copper are made; the `clearance` list in the
+  result names each place. New copper is named `SOURCE@TARGET` there, after the
+  object it copies and the number of the target, counted from 1. Zone fills are
+  not checked, so refill the zones and run the design check afterwards.
+
+The result is `block_layout`, with `moved`, `added`, `removed` and the lists
+above. Parts that a live driving dimension moves along with the paired parts,
+also outside the targets, are in `moved` and listed again in `followed`, each
+with its `footprint` and `reference`. Each list gives its full `count` and at
+most 50 entries.
+`dry_run: true` returns the same report and changes nothing. Zones and drawings
+are not copied.

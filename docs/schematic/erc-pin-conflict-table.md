@@ -7,11 +7,13 @@ plus the 5 hierarchical sheet interface directions from
 [hierarchical sheets](hierarchical-sheets.md) (16 connection kinds, 136 unordered
 pairs).
 
-> **Scope and status:** This document describes the default conflict table data
-> model and its documented rationale. Per-net ERC evaluation, project-file
-> storage and editing commands, the per-pin "electrical type not set" warning
-> for connected `unspecified` pins and the GUI grid editor remain follow-up work
-> under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
+> **Scope and status:** This document defines the default conflict table data
+> model, its documented rationale, and the per-net `pin_conflict` ERC rule in
+> `crates/engine/src/erc/pin_conflict.rs` (evaluated by `schematic.run_erc`).
+> `multiply_driven` separately summarizes driver conflicts once per resolved net.
+> Project-file storage and editing commands, the per-pin "electrical type not
+> set" warning for connected `unspecified` pins and the GUI grid editor remain
+> follow-up work under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
 
 ## Axes and orientation
 
@@ -134,6 +136,36 @@ an `error`, listed below). Connected `unspecified` pins instead receive one
 | Pair | Severity | Reason |
 | --- | --- | --- |
 | `no_connect` with `passive`, `input`, `output`, `bidirectional`, `power_in`, `power_out`, `unspecified`, `tri_state`, `open_collector`, `open_emitter`, `no_connect`, `interface_input`, `interface_output`, `interface_bidirectional`, `interface_tri_state`, `interface_passive` | `error` | A pin declared `no_connect` in its symbol library is reserved or internally connected and must not be wired to any pin, sheet interface or other `no_connect` pin. |
+
+## Per-net evaluation (`pin_conflict`)
+
+The `pin_conflict` rule in `crates/engine/src/erc/pin_conflict.rs` runs as part
+of `schematic.run_erc` using the default table:
+
+- **Type counts, never pin pairs:** at most `66` symmetric `pin x pin` cells
+  are evaluated per whole-project net and at most `70` interface-involving cells
+  per sheet-local electrical group (`11` pin types and `5` interface kinds).
+  Large nets (for example, hundreds of `passive` pins with one `output` pin)
+  never enumerate pin pairs.
+- **Whole-project pin pairs and sheet-side interfaces:** `pin x pin` cells are
+  evaluated on whole-project electrical nets (deduplicating logical terminals
+  drawn across multiple units of a part). Ordinary power symbols (such as `GND`
+  or `+3V3`, whose symbol definition declares a power-behavior terminal) act as
+  net labels rather than `power_in` component pins. Each component terminal
+  uses the name and electrical type of its selected pin function, or its
+  primary function if no alternate is selected. `pin x interface` and
+  `interface x interface` cells use only connectivity on their own sheet
+  (`from_sheet_pin` on parent sheets, `from_hierarchical_label` on child
+  sheets). A remote-only join does not combine separate local groups.
+- **Bounded findings with exact totals:** each non-`ok` cell in the corresponding
+  group produces one finding naming the table cell, severity, exact per-kind
+  counts and a deterministic bounded sample of participating pins/interfaces
+  with navigable appearances. If the complete ERC reply would exceed the live
+  16 MiB frame limit, the shared report keeps the first appearance of each
+  sampled conflict pin and, if still necessary, omits trailing detail rows
+  starting with the last rule. Affected rules and their results set `truncated`
+  to `true`. Counts stay exact, and `schematic.erc_report` returns the same
+  details as `schematic.run_erc` while the revision is current.
 
 ## What a pairwise table does not check
 

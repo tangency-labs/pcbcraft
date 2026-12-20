@@ -155,6 +155,11 @@ impl Panel {
         }
     }
 
+    /// Whether the compact catalog header is currently being dragged.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
     /// Drag only from the grip/title, remembering the starting anchor for Escape and snapping
     /// on release. Pointer deltas are always measured from the initial press.
     fn drag(&mut self, response: &Response, rect: Rect, canvas: Rect) {
@@ -171,11 +176,10 @@ impl Panel {
             self.at = Some(at + (pointer - origin));
             response.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
-        if response.drag_stopped()
-            && self.dragging.take().is_some()
-            && let Some(pointer) = response.interact_pointer_pos()
-        {
-            self.position = Self::snap(canvas, pointer);
+        if response.drag_stopped() && self.dragging.take().is_some() {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                self.position = Self::snap(canvas, pointer);
+            }
             response.ctx.request_repaint();
         }
     }
@@ -185,6 +189,10 @@ impl Panel {
     /// compact list is needed. Inherits the host's enabled state so a project dialog can also
     /// disable cards in another window. Returns its actual rectangle and header actions.
     pub fn show(&mut self, ui: &Ui, canvas: Rect, browser: Rect, add: impl FnOnce(&mut Ui, bool)) -> (Rect, PanelAction) {
+        let cancel = !ui.is_enabled() || ui.ctx().input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
+        if cancel && self.cancel_drag() {
+            ui.ctx().request_repaint();
+        }
         let floating = self.position == Position::Floating;
         let compact = !floating && PanelStyle::compact(ui.ctx());
         let rect = self.rect(canvas, browser, self.position, compact);

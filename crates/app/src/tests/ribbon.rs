@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn view_ribbon_buttons_have_consistent_sizes() {
     for workspace in [Workspace::Schematic, Workspace::Board] {
-        for width in [1400.0, 420.0] {
+        for width in [1500.0, 420.0] {
             let mut app = PcbApp::default();
             app.start_new_project_in(workspace);
             let mut h = Harness::builder().with_size(egui::vec2(width, 850.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
@@ -19,6 +19,7 @@ fn view_ribbon_buttons_have_consistent_sizes() {
                 ("Toggle Browser", "Browser"),
                 ("Open Parts Catalog", "Parts Catalog"),
                 ("Toggle Net Inspector", "Nets"),
+                ("Toggle Comments", "Comments"),
                 ("Toggle Properties", "Properties"),
                 ("Toggle Selection filters", "Selection filters"),
             ];

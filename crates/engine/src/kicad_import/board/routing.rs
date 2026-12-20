@@ -40,6 +40,7 @@ pub(super) fn import<'a>(
     refusals: &mut crate::kicad_import::Refusals,
     refused_routes: usize,
     record_ids: &mut super::record_ids::RecordIds,
+    progress: &mut dyn FnMut(super::super::Progress),
 ) -> Result<(), CommandError> {
     if routes.is_empty() && refused_routes == 0 && (source_nets.is_some() || pad_nets.is_empty()) {
         return Ok(());
@@ -52,7 +53,8 @@ pub(super) fn import<'a>(
     let mut tracks = Vec::new();
     let mut arcs = Vec::new();
     let mut vias = Vec::new();
-    for route in routes {
+    for (done, route) in routes.iter().enumerate() {
+        progress(super::super::Progress::Routes(done, routes.len()));
         let converted = (|| -> Result<(), CommandError> {
             let bad = |why: &str| routing_error(route, why);
             let id = match route.uuid.as_deref() {
@@ -134,6 +136,7 @@ pub(super) fn import<'a>(
             Err(error) => refusals.add(error.to_string()),
         }
     }
+    progress(super::super::Progress::CheckCopper);
     if !refusals.is_empty() {
         refusals.skip_check("routed copper as a whole and its contacts with pads");
         return Ok(());

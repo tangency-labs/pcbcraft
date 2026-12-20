@@ -90,7 +90,7 @@ pub(super) fn build(bytes: &[u8], record: &ModelRecord) -> Result<Mesh, String> 
 
 /// Deliver model-frame triangles to either viewport. Discard emitted geometry on error.
 pub(crate) fn visit(bytes: &[u8], record: &ModelRecord, emit: impl FnMut([Vec3; 3], Vec3, Option<[u8; 4]>)) -> Result<usize, String> {
-    let read = pcbcraft_geometry::read_step(bytes).map_err(|error| error.to_string())?;
+    let read = pcbcraft_geometry::read_step_preview(bytes).map_err(|error| error.to_string())?;
     if !read.refused.is_empty() {
         return Err(format!("STEP preview refused {} solid item(s): {}", read.refused.len(), read.refused[0].message));
     }

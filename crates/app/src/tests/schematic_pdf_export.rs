@@ -69,7 +69,20 @@ fn the_file_menu_exports_all_sheets_or_the_open_one() {
     let expected = command(&mut h, json!({"sheet":open,"style":"color"}));
     h.state_mut().open_schematic_pdf();
     let Dialog::SchematicPdf(edit) = &mut h.state_mut().dialog else { panic!("the form is open") };
-    edit.choose("open", "color");
+    edit.choose("open", "base", "color");
+    h.run();
+    click_handle(&mut h, "dialog:schematic_pdf:ok");
+    assert_eq!(saved(&mut h), expected);
+
+    let variant = uuid::Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0001);
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":revision}));
+    let expected = command(&mut h, json!({"variant":variant}));
+    h.state_mut().open_schematic_pdf();
+    h.run();
+    assert!(h.query_by_label("Build").is_some());
+    let Dialog::SchematicPdf(edit) = &mut h.state_mut().dialog else { panic!("the form is open") };
+    edit.choose("all", &variant.to_string(), "monochrome");
     h.run();
     click_handle(&mut h, "dialog:schematic_pdf:ok");
     assert_eq!(saved(&mut h), expected);

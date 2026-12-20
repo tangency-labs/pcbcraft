@@ -78,8 +78,7 @@ pub struct Row {
     /// The exact model record the package binds; omitted without a library binding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<Reference>,
-    /// Where the bytes are looked for: `embed` only for an Embed record that may be
-    /// redistributed, else `link`. Omitted unless the record is pinned.
+    /// Storage mode of the library binding, omitted for unbound placements.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModelMode>,
     /// Why the state is not `bound`, when there is more to say than the state.
@@ -132,6 +131,8 @@ impl ReadCache {
 enum Bytes {
     /// Verified embedded bytes the project carries.
     Embedded(Arc<[u8]>),
+    /// Verified for this session and omitted from saves.
+    Linked(Arc<[u8]>),
     /// Whatever an installed library supplies, verified when the job reads it.
     Library,
 }
@@ -151,6 +152,10 @@ pub struct ModelPlacement {
     pub rotation: u16,
     pub bottom: bool,
     pub alignment: Option<Alignment>,
+    /// Imported KiCad body angles describe the inverse of the native alignment rotation.
+    pub kicad_rotation: bool,
+    /// Per-instance scale, applied in the STEP file frame before alignment.
+    pub scale_ppm: Option<super::footprint_assets::Axes>,
 }
 
 /// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
@@ -165,16 +170,21 @@ impl ModelGroupKey {
 }
 
 impl PlacedModel {
+    /// True when rendering never needs to open an external library file.
+    pub fn is_embedded(&self) -> bool {
+        matches!(self.bytes, Bytes::Embedded(_))
+    }
+
     /// Keep these groups distinct in consumers that cache or assemble placement lists.
     pub fn group_key(&self) -> ModelGroupKey {
-        ModelGroupKey::new(&self.record, matches!(self.bytes, Bytes::Embedded(_)))
+        ModelGroupKey::new(&self.record, self.is_embedded())
     }
 
     /// Read on a worker. Embedded assets were verified on adoption and linked bytes
     /// are verified against this exact record every time they are requested.
     pub fn read(&self, catalog: &Catalog) -> Result<Arc<[u8]>, ModelAssetError> {
         match &self.bytes {
-            Bytes::Embedded(bytes) => Ok(Arc::clone(bytes)),
+            Bytes::Embedded(bytes) | Bytes::Linked(bytes) => Ok(Arc::clone(bytes)),
             Bytes::Library => catalog.verified_model_asset(&self.record),
         }
     }
@@ -192,7 +202,61 @@ pub struct Job {
     canceled: Arc<AtomicBool>,
 }
 
+/// Adapt an already verified footprint payload for the shared STEP reader. This transient
+/// identity grants no library publication rights and never opens the source locator.
+pub(crate) fn imported_record(asset: &super::footprint_assets::Asset, size: u64) -> ModelRecord {
+    use crate::library::parts::{Geometry, GeometryKind, MODEL_FORMAT};
+    ModelRecord {
+        format: MODEL_FORMAT.into(),
+        library: if asset.storage == super::footprint_assets::Storage::Packaged { "packaged-step" } else { "linked-step" }.into(),
+        id: format!("step-{}", &asset.sha256[..32]),
+        revision: 1,
+        name: "Imported STEP".into(),
+        license: "NOASSERTION".into(),
+        source: super::definition::Source { kind: "footprint".into(), reference: asset.sha256.clone(), locator: asset.path.clone() },
+        redistribution: Redistribution::Unknown,
+        geometry: Geometry { kind: GeometryKind::Step, sha256: asset.sha256.clone(), size_bytes: size },
+        source_frame: None,
+    }
+}
+
 impl Project {
+    /// Group visible footprint bodies by digest while retaining each independent transform.
+    /// A native binding or explicitly selected library default takes precedence.
+    fn place_imported(
+        &self,
+        fp: &super::definition::FootprintDefinition,
+        placement: ModelPlacement,
+        reads: &mut BTreeMap<ModelGroupKey, PlacedModel>,
+    ) -> Option<ModelMode> {
+        let mut placed = None;
+        for body in &fp.imported_body_models {
+            use super::footprint_assets::{MediaType, Storage};
+            if body.visible == Some(false) || body.opacity_ppm == Some(0) {
+                continue;
+            }
+            let Some(asset) = fp.assets.iter().find(|a| a.media_type == MediaType::Step && body.asset.as_ref() == Some(&a.id)) else { continue };
+            let embedded = asset.storage == Storage::Packaged;
+            let Some(bytes) = (if embedded { self.asset_payloads.get(&asset.path) } else { self.linked_steps.get(&asset.sha256) }) else { continue };
+            let record = imported_record(asset, bytes.len() as u64);
+            placed = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
+            let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
+                record: Arc::new(record),
+                bytes: if embedded { Bytes::Embedded(bytes.clone()) } else { Bytes::Linked(bytes.clone()) },
+                placements: Vec::new(),
+            });
+            let rotation_mdeg = body.rotation_mdeg.map(|r| crate::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z });
+            let alignment = Some(Alignment { offset: body.offset, rotation_mdeg });
+            group.placements.push(ModelPlacement { alignment, kicad_rotation: true, scale_ppm: body.scale_ppm, ..placement });
+        }
+        placed
+    }
+
+    /// External geometry verified for this session is never part of the saved archive.
+    pub fn linked_step_bytes(&self, record: &ModelRecord) -> Option<Arc<[u8]>> {
+        self.linked_steps.get(&record.geometry.sha256).filter(|bytes| bytes.len() as u64 == record.geometry.size_bytes).cloned()
+    }
+
     /// Shared, verified bytes for previews of a model pinned in this project.
     pub fn embedded_model_bytes(&self, record: &ModelRecord) -> Option<Arc<[u8]>> {
         self.asset_payloads
@@ -204,12 +268,12 @@ impl Project {
     /// Resolve the board's package bindings once per exact record. Missing records
     /// and unavailable embedded assets have no geometry to draw.
     pub fn placed_models(&self) -> Vec<PlacedModel> {
-        self.model_rows(None).1
+        self.model_rows(None, true).1
     }
 
     /// Include linked footprint defaults when a library catalog is available.
     pub fn placed_models_with_catalog(&self, catalog: &Catalog) -> Vec<PlacedModel> {
-        self.model_rows(Some(catalog)).1
+        self.model_rows(Some(catalog), true).1
     }
 
     /// Remember embedded model assets an open found with bytes that differ from the record.
@@ -220,7 +284,7 @@ impl Project {
     /// Classify each placed footprint as far as the snapshot can: every state except those that
     /// need bytes read. Returns the rows and, for each pinned record whose bytes must be read,
     /// where they come from and the rows that wait for it.
-    fn model_rows(&self, catalog: Option<&Catalog>) -> (Vec<Row>, Vec<PlacedModel>) {
+    fn model_rows(&self, catalog: Option<&Catalog>, include_packaged: bool) -> (Vec<Row>, Vec<PlacedModel>) {
         let mut rows = Vec::new();
         let mut reads: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
         for footprint in self.board.footprints() {
@@ -239,6 +303,15 @@ impl Project {
             };
             let part = component.and_then(|component| component.part.as_ref());
             let package = part.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
+            let placement = ModelPlacement {
+                row: rows.len(),
+                position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
+                rotation: footprint.rotation,
+                bottom: footprint.bottom,
+                alignment: None,
+                scale_ppm: None,
+                kicad_rotation: false,
+            };
             let (record, alignment, embedded) = match package.and_then(|p| p.model.as_ref()) {
                 Some(ModelBinding::NoBody {}) => {
                     row.state = State::NoBody;
@@ -257,10 +330,19 @@ impl Project {
                     (record.clone(), *alignment, embedded)
                 }
                 None => {
-                    let link = footprint
-                        .key()
-                        .and_then(|k| self.board.definitions.get(&k))
-                        .and_then(|fp| super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models));
+                    let Some(fp) = footprint.key().and_then(|k| self.board.definitions.get(&k)) else {
+                        rows.push(row);
+                        continue;
+                    };
+                    let link = super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models);
+                    if include_packaged
+                        && link.is_none()
+                        && let Some(mode) = self.place_imported(fp, placement, &mut reads)
+                    {
+                        row.mode = Some(mode);
+                        rows.push(row);
+                        continue;
+                    }
                     let (Some(link), Some(catalog)) = (link, catalog) else {
                         rows.push(row);
                         continue;
@@ -285,13 +367,7 @@ impl Project {
                     bytes,
                     placements: Vec::new(),
                 });
-                group.placements.push(ModelPlacement {
-                    row: rows.len(),
-                    position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
-                    rotation: footprint.rotation,
-                    bottom: footprint.bottom,
-                    alignment,
-                });
+                group.placements.push(ModelPlacement { alignment, ..placement });
             };
             if embedded {
                 let path = assets::model_asset_path(&record.geometry.sha256);
@@ -338,7 +414,7 @@ impl Session {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
         let target = snapshot.resolve_board(params["board"].as_str())?;
         let effective = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?.effective_rules();
-        let (rows, pending) = snapshot.model_rows(Some(self.libraries()));
+        let (rows, pending) = snapshot.model_rows(Some(self.libraries()), false);
         let total = pending.len();
         Ok(Job {
             source: Source {

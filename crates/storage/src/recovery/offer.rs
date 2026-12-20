@@ -1,6 +1,7 @@
 //! Discover and decide on abandoned entries without opening or saving the original project.
 
 use super::{Recovered, entry_file, entry_gate, recover as replay, remove_if_present, valid_id};
+use crate::LockedFile;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -92,17 +93,19 @@ fn probe(dir: &Path, id: &str) -> Result<bool, String> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.to_string()),
     };
-    match crate::try_lock(&gate) {
-        Ok(()) => {}
+    let gate = match LockedFile::try_lock(gate) {
+        Ok(gate) => gate,
         Err(TryLockError::WouldBlock) => return Err("Recovery entries are being opened or removed. Refresh to try again.".into()),
         Err(TryLockError::Error(error)) => return Err(error.to_string()),
-    }
-    Ok(lock_entry(dir, id)?.is_some())
+    };
+    let available = lock_entry(dir, id)?.is_some();
+    drop(gate);
+    Ok(available)
 }
 
 /// Open and try-lock an existing regular lock file without creating or waiting for one.
 /// A live entry, removed lock or non-regular object is never owned by a recovery consumer.
-fn lock_entry(dir: &Path, id: &str) -> Result<Option<File>, String> {
+fn lock_entry(dir: &Path, id: &str) -> Result<Option<LockedFile>, String> {
     let path = entry_file(dir, id, "lock");
     let metadata = match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => meta,
@@ -122,9 +125,9 @@ fn lock_entry(dir: &Path, id: &str) -> Result<Option<File>, String> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    match crate::try_lock(&lock) {
-        Ok(()) => {
-            if check_lock(&path, &lock, &metadata)? {
+    match LockedFile::try_lock(lock) {
+        Ok(lock) => {
+            if check_lock(&path, lock.as_file(), &metadata)? {
                 Ok(Some(lock))
             } else {
                 Ok(None)
@@ -168,7 +171,7 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 pub struct Claim {
     dir: PathBuf,
     id: String,
-    lock: File,
+    lock: LockedFile,
 }
 
 impl Claim {
@@ -178,8 +181,8 @@ impl Claim {
         let Self { dir, id, lock } = self;
         let _gate = entry_gate(&dir).map_err(|error| error.to_string())?;
         let lock_path = entry_file(&dir, &id, "lock");
-        let held = lock.metadata().map_err(|error| error.to_string())?;
-        if !check_lock(&lock_path, &lock, &held)? {
+        let held = lock.as_file().metadata().map_err(|error| error.to_string())?;
+        if !check_lock(&lock_path, lock.as_file(), &held)? {
             return Err("The recovery entry lock disappeared; leaving the entry alone.".into());
         }
         for extension in ["pc", "journal"] {

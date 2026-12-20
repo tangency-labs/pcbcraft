@@ -1624,7 +1624,7 @@ fn ribbon_new_and_item_tools_open_their_documents() {
     assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Footprint)));
     let (message, _, _, parts) = opened("New generic part");
     assert_eq!((message, parts), (None, 1));
-    let (message, kind, published, _) = opened("Edit published item");
+    let (message, kind, published, _) = opened("Edit library item");
     assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
     assert!(published.is_some(), "Edit keeps the published identity");
     let (message, kind, published, _) = opened("Edit a copy under a new identity");

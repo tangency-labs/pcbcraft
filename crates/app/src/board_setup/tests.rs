@@ -1007,3 +1007,59 @@ fn solder_mask_cards_keep_labels_unit_and_examples_readable_when_narrow() {
     let setup = h.state().session.project().unwrap().board_setup().unwrap();
     assert!(setup.solder_mask(Side::Front).is_none() && setup.solder_mask(Side::Back).is_none());
 }
+
+/// The Silkscreen page lets the user choose reference-designator readability (Off, Bottom or
+/// right, Bottom or left), applies it atomically with Undo, and carries it across profile imports.
+#[test]
+fn silkscreen_text_readability_selector_applies_undoes_and_imports_from_profile() {
+    use pcbcraft_engine::board::{
+        setup::profile::SetupProfile,
+        silkscreen::{Settings, TextReadability},
+    };
+
+    let mut h = harness(1200.);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click(&mut h, "Board setup");
+    page(&mut h, "Silkscreen");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Keep readable").click();
+    h.run();
+    click(&mut h, "Bottom or right");
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let current = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().silkscreen().text_readability
+    };
+    assert_eq!(current(&h), TextReadability::BottomOrRight);
+
+    // Reopening shows the saved choice, switching to Bottom or left applies, and Undo steps back.
+    click(&mut h, "Board setup");
+    page(&mut h, "Silkscreen");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Keep readable").click();
+    h.run();
+    click(&mut h, "Bottom or left");
+    click(&mut h, "Apply board setup");
+    assert_eq!(current(&h), TextReadability::BottomOrLeft);
+
+    click(&mut h, "Undo");
+    assert_eq!(current(&h), TextReadability::BottomOrRight);
+    click(&mut h, "Undo");
+    assert_eq!(current(&h), TextReadability::Off);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Profile import adopts text_readability into the staged draft and shows it in the summary.
+    click(&mut h, "Board setup");
+    let source = h.state().session.project().unwrap().boards().next().unwrap().setup_draft(2).unwrap();
+    let profile =
+        SetupProfile::new("Readable profile".into(), source, Settings { text_readability: TextReadability::BottomOrRight, ..Settings::default() })
+            .unwrap();
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::Imported(Box::new(profile)))).unwrap();
+    h.run();
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    assert_eq!(edit.text_readability, TextReadability::BottomOrRight);
+    click(&mut h, "Apply board setup");
+    assert_eq!(current(&h), TextReadability::BottomOrRight);
+}

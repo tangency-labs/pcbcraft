@@ -433,7 +433,7 @@ impl PcbApp {
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "outline_corners_dialog", edit.title(), 460.0, |ui| {
             if edit.supports_round {
-                pcbcraft_chrome::settings::segmented(ui, &mut edit.style, &[(CornerStyle::Chamfer, "Chamfer"), (CornerStyle::Round, "Round")]);
+                pcbcraft_chrome::settings::segmented(ui, &mut edit.style, &[(CornerStyle::Chamfer, "Chamfer"), (CornerStyle::Round, "Fillet")]);
             }
             let round = edit.style == CornerStyle::Round;
             ui.add_space(6.0);
@@ -504,7 +504,7 @@ impl PcbApp {
                 let word = if count == 1 { "corner" } else { "corners" };
                 if round {
                     ui.label(shell::dim(format!("{count} {word} · R {}", units::label(plan.size_nm, edit.unit))));
-                    ui.label(shell::dim("Curved outlines currently prevent fabrication export and whole-board pours."));
+                    ui.label(shell::dim("Curved edges export as Gerber arcs but still prevent whole-board pours."));
                 } else {
                     ui.label(shell::dim(format!(
                         "Preview: chamfering {count} {word} by {} ({} → {} vertices).",

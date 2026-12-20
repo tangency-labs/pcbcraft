@@ -397,5 +397,72 @@ pub(super) fn save(operation: u64, revision: u64, kind: &'static str, status: &'
     event(level, format_args!("file.{kind} operation={operation} revision={revision} outcome={status}"));
 }
 
+/// Keep source paths and human-readable refusal text in the local report only.
+pub(super) fn import_kicad(
+    operation: u64,
+    path: &std::path::Path,
+    board: Option<&std::path::Path>,
+    root: Option<&std::path::Path>,
+    models: Option<&pcbcraft_storage::kicad::ModelOptions>,
+    mut update: impl FnMut(pcbcraft_storage::kicad::ImportStage),
+) -> Result<pcbcraft_engine::kicad_import::Imported, String> {
+    use pcbcraft_storage::kicad::{self, ImportStage};
+    let source = if kicad::is_project_file(path) {
+        "project"
+    } else if kicad::is_board_file(path) {
+        "board"
+    } else {
+        "schematic"
+    };
+    let mode = match models {
+        Some(options) if options.embed => "embed",
+        Some(_) => "link",
+        None => "reference",
+    };
+    let start = Instant::now();
+    let mut stage = "input";
+    let mut code = "source";
+    let mut reason = "read";
+    let result = kicad::import_with_progress(path, board, root, models, &mut |step| {
+        update(step);
+        let elapsed = start.elapsed().as_millis();
+        stage = match step {
+            ImportStage::Work(_) => return,
+            ImportStage::ProjectSettings => "project_settings",
+            ImportStage::SchematicRead => "schematic_read",
+            ImportStage::SchematicConvert { files, bytes, sheets } => {
+                event(INFO, format_args!("file.import_kicad operation={operation} files={files} sheets={sheets} schematic_bytes={bytes}"));
+                "schematic_convert"
+            }
+            ImportStage::BoardRead => "board_read",
+            ImportStage::BoardConvert { bytes } => {
+                event(INFO, format_args!("file.import_kicad operation={operation} board_bytes={bytes}"));
+                "board_convert"
+            }
+            ImportStage::BoardDefaults => "board_defaults",
+            ImportStage::Refused { code: error, reason: category } => {
+                code = error.as_str();
+                reason = category;
+                return;
+            }
+        };
+        event(INFO, format_args!("file.import_kicad operation={operation} source={source} models={mode} stage={stage} elapsed_ms={elapsed}"));
+    });
+    let elapsed = start.elapsed().as_millis();
+    match &result {
+        Ok(data) => {
+            let notes = data.report.notes().count();
+            event(INFO, format_args!("file.import_kicad operation={operation} outcome=converted note_kinds={notes} elapsed_ms={elapsed}"));
+        }
+        Err(_) => event(
+            WARN,
+            format_args!(
+                "file.import_kicad operation={operation} source={source} models={mode} stage={stage} outcome=failed code={code} reason={reason} elapsed_ms={elapsed}"
+            ),
+        ),
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests;

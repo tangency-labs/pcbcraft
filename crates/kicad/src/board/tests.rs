@@ -533,3 +533,36 @@ fn reads_large_filled_footprint_silkscreen_polygons() {
     assert_eq!(sizes, [("F.SilkS", true, 0, 911), ("B.SilkS", true, 0, 2048), ("F.SilkS", true, 0, 2048)]);
     assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"G1\": artwork left out", 2)]);
 }
+
+#[test]
+fn dielectric_sublayers_share_a_gap_but_validate_fields_separately() {
+    let parse =
+        |fields: &str| read_board(&format!(r#"(kicad_pcb (version 20260206) (setup (stackup (layer "dielectric 1" (type "prepreg") {fields}))))"#));
+    let properties = r#"(material "Laminate") (epsilon_r 3.75) (loss_tangent 0.009)"#;
+    let ply = format!("(thickness 0.125 locked) {properties}");
+    let board = parse(&format!("{ply} addsublayer (thickness 0.0375) {properties}")).unwrap();
+    assert_eq!(
+        board.stackup.layers,
+        [StackLayer::Dielectric {
+            construction: Some("prepreg".into()),
+            thickness_nm: Some(162_500),
+            material: Some("Laminate".into()),
+            dk_millionths: Some(3_750_000),
+            df_millionths: Some(9_000),
+        }]
+    );
+    for bad in [format!("{ply} {ply}"), format!("{ply} addsublayer {ply} (thickness 0.2)"), format!("{ply} addsublayer (thickness -1)")] {
+        assert!(parse(&bad).unwrap_err().to_string().contains("invalid or repeated thickness"));
+    }
+    let varied = parse(&format!("{ply} addsublayer {}", ply.replace("0.009", "0.011"))).unwrap();
+    assert!(
+        matches!(&varied.stackup.layers[..], [StackLayer::Dielectric {material: Some(name), dk_millionths: Some(3_750_000), df_millionths: None, ..}] if name == "Laminate")
+    );
+    let mixed = parse(&format!("{ply} addsublayer (material Other) (thickness 0.1)")).unwrap();
+    assert!(matches!(
+        mixed.stackup.layers[..],
+        [StackLayer::Dielectric { thickness_nm: Some(225_000), material: None, dk_millionths: None, df_millionths: None, .. }]
+    ));
+    let incomplete = parse(&format!("{ply} add_sublayer (material Other)")).unwrap();
+    assert!(matches!(incomplete.stackup.layers[..], [StackLayer::Dielectric { thickness_nm: None, .. }]));
+}

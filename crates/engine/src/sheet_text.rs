@@ -61,7 +61,7 @@ pub fn normalize(text: &str) -> String {
 /// Check note text: some text, at most [`MAX_CHARS`] characters in at most [`MAX_LINES`]
 /// lines of at most [`MAX_LINE_CHARS`] each, no control character except the `\n` line
 /// break, and no blank first or last line (see [`normalize`]).
-fn check_text(text: &str) -> Result<(), String> {
+pub(crate) fn check_text(text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err(format!("Enter 1–{MAX_CHARS} characters of text."));
     }

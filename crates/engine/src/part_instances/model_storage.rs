@@ -199,7 +199,8 @@ impl Session {
             return Err(CommandError::CapExceeded(format!("A project keeps at most {MAX_MODEL_CHOICES} model choices.")));
         }
         let mut payloads = (*project.asset_payloads).clone();
-        payloads.retain(|path, _| !assets::is_model_asset_path(path));
+        let packaged = assets::packaged_steps(project);
+        payloads.retain(|path, _| !assets::is_model_asset_path(path) || packaged.contains(path));
         let mut refused = Vec::new();
         for (reference, record) in pinned.iter().filter(|(reference, _)| storage.mode(reference) == ModelMode::Embed) {
             if let Err(reason) = embed(&self.libraries, &project.asset_payloads, &mut payloads, record) {
@@ -268,10 +269,10 @@ pub(crate) fn embed_new_pins(previous: Option<&Project>, project: &mut Project, 
     let pinned = project.pinned_models();
     let storage = project.model_storage.clone();
     let known = project.asset_payloads.clone();
-    // Bytes stay only for an allowed Embed record of their size, as an open verifies them.
+    let packaged = assets::packaged_steps(project);
     let used = embedded_assets(&storage, pinned.values());
     let mut payloads = (*known).clone();
-    payloads.retain(|path, bytes| !assets::is_model_asset_path(path) || used.contains(&(path.clone(), bytes.len())));
+    payloads.retain(|path, bytes| !assets::is_model_asset_path(path) || packaged.contains(path) || used.contains(&(path.clone(), bytes.len())));
     let mut refused = Vec::new();
     for (reference, record) in pinned.iter().filter(|(reference, _)| !before.contains_key(*reference) && storage.mode(reference) == ModelMode::Embed)
     {

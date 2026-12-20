@@ -67,7 +67,7 @@ pub(crate) fn face_land(pad: &RectPad, side: super::user_artwork::LocalSide) -> 
             LayerFeature::Shape { land } => land.place(pad.center, &|p| p),
         },
         None => {
-            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_ref()).flatten();
+            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_deref()).flatten();
             Some(legacy.cloned().unwrap_or_else(|| pad.land()).place(pad.center, &|p| p))
         }
     }
@@ -585,6 +585,9 @@ mod tests {
             logical.sort_unstable();
             resumable.sort_unstable();
             assert_eq!(resumable, logical);
+            let (mut compared, _) = super::super::track::comparison_islands(&lands, tracks, &[], &ties);
+            compared.sort_unstable();
+            assert_eq!(compared, logical);
         }
     }
 
