@@ -252,11 +252,13 @@ ones. A gate exchange trades the nets on matching terminal roles; a role every u
 group shares, such as a supply pin, stays where it is.
 
 A member is left out and listed in `skipped` when one of its pads has routed copper (a
-track, arc, via or filled zone joins the pad, or it shares a copper island), unless
-`include_routed` is `true`; when one of its terminals maps to no pad of the footprint; or,
-for a whole part, when it has swap groups but no placement on the board. A proposal that
-moves a routed pin is marked `routed`: inclusion is for estimation only, and does
-not change copper. If the zone contacts cannot be resolved, the query is unavailable.
+track, arc, via, filled zone or touching pad joins the pad, or it shares a copper island,
+respecting declared direct pad ties), unless `include_routed` is `true`; when one of its
+terminals maps to no pad of the footprint; or, for a whole part, when it has swap groups
+but no placement on the board. A proposal that moves a routed pin is marked `routed`:
+inclusion is for estimation only, and does not change copper. On boards with zones, the
+query captures one ready fill; if pours are pending, removed or failed, or zone contacts
+cannot be resolved, the query is unavailable.
 
 The reply's `swap_proposals` holds:
 

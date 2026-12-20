@@ -13,8 +13,11 @@
 
 use super::{
     Board, Footprint,
+    fill::{FillObservation, IslandComponent},
+    pad_groups::DirectPadTies,
     placement_report::{Ranked, airwire_length_nm},
     ratsnest::{DistSq, dist_sq},
+    track::{Copper, CopperItems, IslandBuilder, Land, lands},
     update::{Baseline, NetState, Package},
     view::BoardView,
 };
@@ -157,31 +160,47 @@ pub(super) fn spanning_length_nm(points: &[Point]) -> i64 {
     total
 }
 
-/// Include contacts with zone fills even if a pad is the only object on that island.
-/// Refuse an unavailable fill rather than making a routing decision from partial copper.
-fn routed_pads(view: BoardView<'_>) -> Result<BTreeSet<(String, String)>, String> {
-    if view.tracks().is_empty() && view.vias().is_empty() && view.arc_tracks().is_empty() && view.zones().is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let copper = view.copper()?;
-    let mut wired: BTreeSet<usize> = copper.tracks.values().chain(copper.vias.values()).chain(copper.arcs.values()).copied().collect();
-    if !view.zones().is_empty() {
-        let fill = view.filled_zones().ok_or("zone fill unavailable for swap proposals")??;
-        for (z, zone) in fill.zones.iter().enumerate() {
-            for i in 0..zone.islands.len() {
-                if let super::fill::IslandComponent::Copper(root) = fill.island_component(z, i).ok_or("missing zone contact information")? {
-                    wired.insert(root);
-                }
-            }
-        }
-    }
+/// Pads on any island that carries routed copper, a zone contact or more than one pad.
+fn routed_from_copper(copper: &Copper, mut wired: BTreeSet<usize>) -> BTreeSet<(String, String)> {
+    wired.extend(copper.tracks.values().chain(copper.vias.values()).chain(copper.arcs.values()).copied());
     let mut seen = BTreeSet::new();
     for &island in copper.pads.values() {
         if !seen.insert(island) {
             wired.insert(island);
         }
     }
-    Ok(copper.pads.iter().filter(|(_, island)| wired.contains(*island)).map(|(key, _)| key.clone()).collect())
+    copper.pads.iter().filter(|(_, island)| wired.contains(*island)).map(|(key, _)| key.clone()).collect()
+}
+
+/// Include contacts with tracks, vias, arcs, direct pad overlaps (respecting intentional net
+/// ties) and zone fills even if a pad is the only object on a filled island. On zoned boards,
+/// capture one ready fill so copper and zone contacts come from the same snapshot, refusing
+/// pending, unfilled or failed fills rather than deciding from partial copper.
+fn routed_pads(view: BoardView<'_>) -> Result<BTreeSet<(String, String)>, String> {
+    if !view.zones().is_empty() {
+        let (_, observation) = view.observe_zone_fill();
+        let fill = match observation {
+            FillObservation::Ready { fill, .. } => fill,
+            FillObservation::Pending => return Err("zone fill unavailable for swap proposals".into()),
+            FillObservation::Suppressed => return Err("copper pours are removed; pour copper before proposing swaps".into()),
+            FillObservation::Failed { message, .. } => return Err(message),
+        };
+        let mut wired = BTreeSet::new();
+        for (z, zone) in fill.zones.iter().enumerate() {
+            for i in 0..zone.islands.len() {
+                if let IslandComponent::Copper(root) = fill.island_component(z, i).ok_or("missing zone contact information")? {
+                    wired.insert(root);
+                }
+            }
+        }
+        return Ok(routed_from_copper(&fill.copper, wired));
+    }
+    let lands = lands(view);
+    lands.iter().try_for_each(Land::validate_material)?;
+    let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+    let ties = DirectPadTies::capture(view);
+    let (copper, _) = IslandBuilder::complete_with_arcs(items, Some(&ties))?.finish_with_arcs(items);
+    Ok(routed_from_copper(&copper, BTreeSet::new()))
 }
 
 /// What the pads of one terminal allow, worst last.

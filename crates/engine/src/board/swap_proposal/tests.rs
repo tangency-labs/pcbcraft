@@ -489,3 +489,168 @@ fn exhausted_search_is_marked_incomplete() {
     assert_eq!(finished.proposals.rows.len(), 1);
     assert_eq!(fixture.quad, fixture.session.project().unwrap().symbols()[0].component);
 }
+
+/// A moving pad touching another same-net land is routed both on pad-only contact and when
+/// a track meets only that neighbour's far edge, with identical results before and after a
+/// zero-zone fill.
+#[test]
+fn direct_pad_contact_and_remote_track_are_routed_before_and_after_zero_zone_fill() {
+    let neighbour = at(0, -450_000);
+    let mut fixture = fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0)), ("a", "1", neighbour)]);
+    let before = spanning_length_nm(&[pad_center(1), neighbour, at(12 * MM, 0)]) + 12 * MM;
+    let after = spanning_length_nm(&[pad_center(4), neighbour, at(12 * MM, 0)]) + 2 * MM;
+    let drop = before - after;
+    assert!(drop > 10 * MM, "expected profitable gate swap, got drop {drop}");
+
+    // Pad-only contact: no tracks, vias, arcs or zones exist on the board.
+    assert!(fixture.view().tracks().is_empty());
+    assert!(fixture.view().vias().is_empty());
+    assert!(fixture.view().arc_tracks().is_empty());
+    assert!(fixture.view().zones().is_empty());
+    let pad_only = fixture.propose(json!({}));
+    assert_eq!(pad_only["proposals"], json!({"rows":[],"omitted":0}));
+    assert_eq!(pad_only["totals"], json!({"nets":0,"length_before_nm":0,"length_after_nm":0,"drop_nm":0}));
+    assert_eq!(pad_only["skipped"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (
+            pad_only["skipped"]["rows"][0]["footprint"].as_str(),
+            pad_only["skipped"]["rows"][0]["unit"].as_str(),
+            pad_only["skipped"]["rows"][0]["reason"].as_str(),
+        ),
+        (Some(fixture.footprint.as_str()), Some("a"), Some("routed"))
+    );
+    let pad_only_opt_in = fixture.propose(json!({"include_routed":true}));
+    assert_eq!(pad_only_opt_in["skipped"]["rows"], json!([]));
+    assert_eq!(pad_only_opt_in["proposals"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(pad_only_opt_in["proposals"]["rows"][0]["routed"], true);
+    assert_eq!(pad_only_opt_in["proposals"]["rows"][0]["drop_nm"], drop);
+
+    // Add a track on the touching neighbour's far edge, 325 um away from U1 pad 1.
+    let front = fixture.front();
+    fixture
+        .session
+        .apply(
+            super::super::track::ADD_TRACKS,
+            &json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":-700_000},{"x_nm":0,"y_nm":-3 * MM}],
+            "expected_revision":fixture.session.revision()}),
+        )
+        .unwrap();
+    assert!(fixture.view().filled_zones().is_none());
+    let legacy = fixture.view().copper().unwrap();
+    let track_island = legacy.tracks[&fixture.view().tracks()[0].id];
+    assert_ne!(legacy.pads[&(fixture.footprint.clone(), "1".into())], track_island, "legacy copper misses the direct pad bridge");
+
+    let before_fill = fixture.propose(json!({}));
+    assert_eq!(before_fill["proposals"], json!({"rows":[],"omitted":0}));
+    assert_eq!(before_fill["skipped"]["rows"][0]["unit"], "a");
+    assert_eq!(before_fill["skipped"]["rows"][0]["reason"], "routed");
+    let before_fill_opt_in = fixture.propose(json!({"include_routed":true}));
+    assert_eq!(before_fill_opt_in["skipped"]["rows"], json!([]));
+    assert_eq!(before_fill_opt_in["proposals"]["rows"][0]["routed"], true);
+    assert_eq!(before_fill_opt_in["proposals"]["rows"][0]["drop_nm"], drop);
+
+    // A completed zero-zone fill must give the exact same default and opt-in replies.
+    assert!(fixture.view().zones().is_empty());
+    assert!(fixture.view().fill_for_check().unwrap().zones.is_empty());
+    assert!(matches!(fixture.view().filled_zones(), Some(Ok(_))));
+    assert_eq!(fixture.propose(json!({})), before_fill);
+    assert_eq!(fixture.propose(json!({"include_routed":true})), before_fill_opt_in);
+}
+
+/// A zone-only contact refuses pending, failed and unfilled pours, then excludes the
+/// contacted member by default and flags it on opt-in once one ready fill is captured.
+#[test]
+fn zone_only_contact_requires_ready_fill_and_marks_member_routed() {
+    let mut fixture = crosswise();
+    let outline = fixture.view().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    fixture
+        .session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"layer":outline,"points":[p(-10 * MM, -15 * MM), p(20 * MM, -15 * MM), p(20 * MM, 40 * MM), p(-10 * MM, 40 * MM)],
+            "closed":true,"expected_revision":fixture.session.revision()}),
+        )
+        .unwrap();
+    let pad_address = format!("{}:1", fixture.footprint);
+    let target = fixture.view().net_class_target_for_copper(&pad_address).unwrap().unwrap();
+    let front = fixture.front();
+    let zone_points = [[-300_000, -3_500_000], [3_500_000, -3_500_000], [3_500_000, 300_000], [-300_000, 300_000]].map(|[x, y]| p(x, y));
+    fixture
+        .session
+        .apply(
+            super::super::zones::ADD_ZONE,
+            &json!({"layer":front,"target":target,"points":zone_points,
+            "options":super::super::zones::Options{connection:super::super::zones::Connection::Solid,min_island_area_nm2:0,
+            ..super::super::zones::Options::default()},"expected_revision":fixture.session.revision()}),
+        )
+        .unwrap();
+
+    // Pending fill refuses both default and include_routed rather than guessing from partial copper.
+    assert!(fixture.view().filled_zones().is_none());
+    assert_eq!(fixture.session.execute(PROPOSE_SWAPS, &json!({})).unwrap_err().code(), ErrorCode::Unavailable);
+    assert_eq!(fixture.session.execute(PROPOSE_SWAPS, &json!({"include_routed":true})).unwrap_err().code(), ErrorCode::Unavailable);
+
+    // Failed fill refuses with the failure reason.
+    let job = fixture.session.prepare_zone_fill(fixture.view().target, false).unwrap();
+    assert!(fixture.session.fail_zone_fill(job.source(), "zone fill worker failed".into()));
+    let failed = fixture.session.execute(PROPOSE_SWAPS, &json!({})).unwrap_err();
+    assert_eq!(failed.code(), ErrorCode::Unavailable);
+    assert!(failed.to_string().contains("zone fill worker failed"), "{failed}");
+
+    // Ready fill: U1 pad 1 touches only the filled zone island (no tracks, vias or arcs).
+    fixture.session.execute(super::super::fill::REFILL_ZONES, &json!({})).unwrap();
+    let fill = fixture.view().filled_zones().unwrap().unwrap();
+    let pad_root = fill.copper.pads[&(fixture.footprint.clone(), "1".into())];
+    assert!(
+        (0..fill.zones[0].islands.len()).any(|i| fill.island_component(0, i) == Some(IslandComponent::Copper(pad_root))),
+        "expected filled zone island contacting U1 pad 1"
+    );
+    let kept = fixture.propose(json!({}));
+    assert_eq!(kept["proposals"], json!({"rows":[],"omitted":0}));
+    assert_eq!(kept["skipped"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (kept["skipped"]["rows"][0]["footprint"].as_str(), kept["skipped"]["rows"][0]["unit"].as_str(), kept["skipped"]["rows"][0]["reason"].as_str()),
+        (Some(fixture.footprint.as_str()), Some("a"), Some("routed"))
+    );
+    let included = fixture.propose(json!({"include_routed":true}));
+    assert_eq!(included["skipped"]["rows"], json!([]));
+    let rows = included["proposals"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!((rows[0]["kind"].as_str(), rows[0]["from"].as_str(), rows[0]["to"].as_str()), (Some("gate"), Some("a"), Some("b")));
+    assert_eq!(rows[0]["routed"], true);
+    assert_eq!(rows[0]["drop_nm"], 20 * MM);
+
+    // Explicitly removed pours are refused as unavailable.
+    fixture.session.execute(super::super::fill::UNFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(fixture.session.execute(PROPOSE_SWAPS, &json!({})).unwrap_err().code(), ErrorCode::Unavailable);
+}
+
+/// An approved direct pad net tie stays separate without a ready fill; removing the tie
+/// makes the same physical overlap routed.
+#[test]
+fn intentional_direct_pad_tie_stays_separate_without_ready_fill() {
+    let fixture = fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0)), ("power", "14", at(5 * MM, 35 * MM))]);
+    let mut project = fixture.session.project().unwrap().clone();
+    let target = project.board_target().unwrap();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let key = board.footprints()[board.by_component[&fixture.quad]].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.pads.iter_mut().find(|pad| pad.number == "14").unwrap().center = pad_center(1);
+    definition.net_ties = vec![super::super::pad_groups::Group { id: "tie".into(), pads: vec!["1".into(), "14".into()] }];
+
+    let tied_view = project.board_view(target).unwrap();
+    assert!(tied_view.filled_zones().is_none());
+    assert!(routed_pads(tied_view).unwrap().is_empty());
+    let tied = tied_view.propose_swaps(None, false, DEFAULT_LIMIT).unwrap();
+    assert_eq!(tied.proposals.rows.len(), 1);
+    assert!(!tied.proposals.rows[0].routed);
+
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).net_ties.clear();
+    let untied_view = project.board_view(target).unwrap();
+    assert!(routed_pads(untied_view).unwrap().contains(&(fixture.footprint.clone(), "1".into())));
+    let untied = untied_view.propose_swaps(None, false, DEFAULT_LIMIT).unwrap();
+    assert!(untied.proposals.rows.is_empty());
+    assert_eq!(untied.skipped.rows[0].reason, SkipReason::Routed);
+}
