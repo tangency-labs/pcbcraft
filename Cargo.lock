@@ -3949,6 +3949,7 @@ dependencies = [
  "egui-winit",
  "egui_kittest",
  "faer",
+ "hex",
  "image",
  "js-sys",
  "keyring",
@@ -4121,6 +4122,14 @@ dependencies = [
  "pcbcraft-storage",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "pcbcraft-step"
+version = "0.3.0"
+dependencies = [
+ "pcbcraft-geometry",
+ "wasm-bindgen",
 ]
 
 [[package]]

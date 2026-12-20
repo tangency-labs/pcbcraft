@@ -484,6 +484,9 @@ impl RoutingPreferences {
 pub struct Preferences {
     /// Optional desktop stock directory. Permission to copy files is never remembered.
     pub kicad_step_directory: String,
+    /// More folders to search for KiCad models, after [`Self::kicad_step_directory`]. Older
+    /// builds ignore them and keep using the first folder.
+    pub kicad_more_model_directories: Vec<String>,
     /// System, Dark or Light. With a [`Self::theme_file`] this is that theme's base, which older
     /// builds read as the plain palette.
     pub theme: ThemeChoice,
@@ -602,6 +605,7 @@ impl Default for Preferences {
         Self {
             theme: ThemeChoice::default(),
             kicad_step_directory: String::new(),
+            kicad_more_model_directories: Vec::new(),
             theme_file: None,
             custom_themes: Vec::new(),
             canvas_scheme: None,
@@ -705,6 +709,18 @@ pub(crate) fn valid_interval(minutes: u8) -> bool {
 }
 
 impl Preferences {
+    /// Every remembered KiCad model folder, in search order.
+    pub(crate) fn kicad_model_directories(&self) -> Vec<String> {
+        std::iter::once(&self.kicad_step_directory).chain(&self.kicad_more_model_directories).filter(|path| !path.is_empty()).cloned().collect()
+    }
+
+    /// Remember the KiCad model folders in search order; none restores automatic discovery.
+    pub(crate) fn set_kicad_model_directories(&mut self, directories: Vec<String>) {
+        let mut directories = directories.into_iter();
+        self.kicad_step_directory = directories.next().unwrap_or_default();
+        self.kicad_more_model_directories = directories.collect();
+    }
+
     /// Effective drawing opacity for a workspace, preserving the chosen opacity while hidden.
     pub(crate) fn grid_opacity(&self, board: bool) -> u8 {
         let visible = if board { self.board_grid_visible } else { self.schematic_grid_visible };
@@ -2493,6 +2509,7 @@ mod tests {
     fn saved_settings_come_back() {
         let preferences = Preferences {
             kicad_step_directory: "/models".into(),
+            kicad_more_model_directories: vec!["/parts".into()],
             theme: ThemeChoice::Light,
             theme_file: None,
             custom_themes: Vec::new(),
@@ -2940,6 +2957,7 @@ mod tests {
         };
         let mut preferences = Preferences {
             kicad_step_directory: String::new(),
+            kicad_more_model_directories: Vec::new(),
             theme: ThemeChoice::Light,
             theme_file: None,
             custom_themes: Vec::new(),
