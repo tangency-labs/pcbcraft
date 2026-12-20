@@ -711,7 +711,8 @@ impl PcbApp {
             board.and_then(|board| board.footprint_locked(&pick::footprint_id(footprint))).is_some()
         });
         let current = self.views.render_highlight(id, &self.session);
-        let Some(selection) = pick::clicked_selection(&current, hit, modifiers).filter(|selection| hit.is_some() || *selection != current) else {
+        // The highlight can be empty while PCB Layout still has an edit selection.
+        let Some(selection) = pick::clicked_selection(&current, hit, modifiers) else {
             return Ok(());
         };
         self.views.select_from_render(id, selection, &self.session, self.preferences.selection_follow)?;
@@ -1274,7 +1275,7 @@ impl PcbApp {
                 fit_clear(&mut state.camera, bounds, canvas, clear);
                 state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
             } else if let Some(frame) = state.frame.take() {
-                fit_clear(&mut state.camera, &frame, canvas, clear);
+                fit_selection(&mut state.camera, &frame, canvas, &cards);
                 state.partial_fit = None;
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -1535,6 +1536,37 @@ fn update_trace(
     }
 }
 
+/// Unlike board Fit, a selection can move off the canvas centre to clear floating controls.
+fn fit_selection(camera: &mut Camera, bounds: &Bounds, canvas: Rect, cards: &[Rect]) {
+    let clear = workspace::catalog::uncovered(canvas, cards);
+    let frame = if clear.is_positive() { clear } else { canvas };
+    if !frame.is_positive() || !camera.fit_aspect(bounds, f64::from(frame.width() / frame.height())) {
+        return;
+    }
+    let (w, h) = (f64::from(canvas.width()), f64::from(canvas.height()));
+    let offset = frame.center() - canvas.center();
+    camera.zoom_at(h / f64::from(frame.height()), None);
+    // In perspective, near corners move farther than the target when panning. Check the
+    // projected box and widen the centred fit if the pan would clip a corner.
+    for _ in 0..4 {
+        let mut shifted = *camera;
+        shifted.pan(f64::from(offset.x), f64::from(offset.y), h);
+        let mut scale = 1.0_f64;
+        for corner in super::components::corners(bounds) {
+            if let Some((x, y, _)) = shifted.to_screen(corner, w, h, bounds.diagonal().max(1.0)) {
+                let delta = canvas.min + egui::vec2(x as f32, y as f32) - frame.center();
+                scale = scale.max(f64::from(2.0 * (delta.x.abs() / frame.width()).max(delta.y.abs() / frame.height())));
+            }
+        }
+        if scale <= 1.0 {
+            *camera = shifted;
+            return;
+        }
+        camera.zoom_at(scale * 1.05, None);
+    }
+    camera.pan(f64::from(offset.x), f64::from(offset.y), h);
+}
+
 /// Fit `bounds` inside `clear`, the part of `canvas` the navigation bar leaves free. The board's
 /// centre stays the camera target in the middle of the canvas, the orbit pivot, so the
 /// bounds are framed in the largest canvas-centred area inside `clear` and the view is widened
@@ -1736,6 +1768,24 @@ mod tests {
         assert!((camera.distance - 10.0).abs() < 1e-9, "{}", camera.distance);
         assert!(navigate_bar(&mut camera, Command::Fit));
         assert!((camera.distance - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn selection_frames_beside_a_card_covering_the_canvas_center() {
+        let canvas = Rect::from_min_size(egui::pos2(100., 50.), egui::vec2(800., 600.));
+        let card = Rect::from_min_max(canvas.min, egui::pos2(550., 650.));
+        let bar = Rect::from_min_max(egui::pos2(550., 570.), canvas.max);
+        let overlay = Rect::from_min_max(egui::pos2(700., 50.), egui::pos2(900., 150.));
+        let cards = [card, bar, overlay];
+        let clear = workspace::catalog::uncovered(canvas, &cards);
+        let bounds = Bounds { min: Vec3::new(-2., -1., 0.), max: Vec3::new(2., 1., 4.) };
+        for view in [StandardView::Top, StandardView::Bottom, StandardView::Iso] {
+            let mut camera = Camera::default();
+            camera.set_view(view);
+            fit_selection(&mut camera, &bounds, canvas, &cards);
+            let outline = selection_outlines(canvas, &camera, &bounds, &[bounds]);
+            assert!(clear.contains_rect(Rect::from_points(&outline[0])));
+        }
     }
 
     /// Fit frames the board inside the area the bar leaves clear, not behind the bar, and keeps
@@ -2247,6 +2297,14 @@ mod tests {
         run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[symbol.clone()],"wires":[]}})).unwrap();
         assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
         assert_eq!(selected(app), ids(&[back]), "schematic cross-probe does not change PCB selection");
+        run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[],"wires":[]}})).unwrap();
+        assert!(app.views.render_highlight(render, &app.session).is_empty());
+        let empty = aim(app, front, StandardView::Bottom);
+        app.click_render(&ctx, render, canvas, empty, egui::Modifiers::SHIFT).unwrap();
+        assert_eq!(selected(app), ids(&[back]));
+        app.click_render(&ctx, render, canvas, empty, egui::Modifiers::NONE).unwrap();
+        assert!(selected(app).is_empty(), "a plain miss clears PCB selection even without a highlight");
+        run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[symbol.clone()],"wires":[]}})).unwrap();
         let top = aim(app, front, StandardView::Top);
         app.click_render(&ctx, render, canvas, top, egui::Modifiers::NONE).unwrap();
         assert_eq!(selected(app), ids(&[front]), "clicking a schematic-highlighted part selects it in PCB Layout");

@@ -260,7 +260,6 @@ impl Bodies {
 }
 
 /// The eight corners of a non-empty box.
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn corners(bounds: &Bounds) -> [Vec3; 8] {
     let Bounds { min, max } = *bounds;
     std::array::from_fn(|i| {

@@ -226,8 +226,10 @@ for a click on the board. Shift adds the part to the selection, Ctrl (Command
 on macOS) adds or removes it, and a click on empty space clears the selection.
 Parts selected in PCB Layout, or symbols selected in the schematic, are outlined
 in the 3D view of the same board, and they stay outlined after a move or an
-undo. Set **Preferences → Views → Follow selection** to **All views** to bring
-an offscreen selection into view in 3D without changing the zoom or orientation.
+undo. Set **Preferences → Views → Follow selection** to **All views**, then
+change the selection in PCB Layout or the schematic to the offscreen part you
+want to see. The selection change, not the preference change, pans the 3D view
+without changing the zoom or orientation.
 Use **Zoom to Selection** in the navigation bar to frame the selected parts.
 Selecting is view state: it doesn't change the project or add an undo step.
 A part is picked by its 3D body, or by its pads when it shows no body. The board

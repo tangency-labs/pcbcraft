@@ -102,9 +102,11 @@ A desktop 3D render pane shares its board's selection with PCB Layout:
 - `view.select_footprints` addressed to the pane selects in PCB Layout as a
   click does, with the same checks and messages. Reference selection
   (`element: "reference"`) needs a PCB view.
-- `inspect_editor` reports the board's shared selection projected to the pane as
-  `selected_footprints` (logical selection, even before the preview finishes
-  building geometry to outline or frame; check `status: "ready"` first).
+- `inspect_editor` reports the footprints highlighted in the pane as
+  `selected_footprints`, even before the preview has geometry to outline or
+  frame (check `status: "ready"` first). A current report highlight takes
+  precedence over the PCB Layout selection or schematic cross-probe without
+  changing the PCB Layout edit selection.
 
 Picking uses each part's 3D body. A part with no displayed body, because it has
 no model, its model could not be read or **Components** is hidden, is picked by
