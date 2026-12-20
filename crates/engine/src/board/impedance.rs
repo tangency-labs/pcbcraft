@@ -9,8 +9,11 @@
 //! [`calculate_cross_section`], which needs no project. Missing values are named, never defaulted.
 //!
 //! Closed-form models, field solvers and imported values plug into [`ImpedanceSolver`]; this
-//! interface registers no formula. [`microstrip`] is the separate estimate behind
-//! `pcb.estimate_impedance`; it states its own scope and applies no default error bound. Stackup
+//! command uses [`Stripline`] for buried single-ended traces and [`EdgeCoupledStripline`] for
+//! buried edge-coupled differential pairs. Edge-coupled microstrip remains unsupported until
+//! follow-up work builds on [`microstrip`] (`pcb.estimate_impedance`, #1235). [`microstrip`] is
+//! the separate estimate behind `pcb.estimate_impedance`; it states its own scope and applies no
+//! default error bound. Stackup
 //! resolution uses only explicitly authored strata, thicknesses, pinned material dielectric
 //! reports and the recorded solder mask (through [`MASK_RULE`] / [`LAMINATE_TO_COVER_RULE`]). It
 //! does not interpolate frequencies or combine mixed dielectric plies. The band comparison types
@@ -34,7 +37,12 @@ use crate::{CommandError, Session, schematic::MAX_CENTER_NM};
 mod tests;
 
 mod command;
+mod edge_coupled;
 pub mod microstrip;
+mod stripline;
+
+pub use edge_coupled::EdgeCoupledStripline;
+pub use stripline::Stripline;
 
 pub use command::ESTIMATE_IMPEDANCE;
 pub(crate) use command::{
@@ -482,7 +490,7 @@ pub struct MethodBlock {
     pub validity: ValidityRange,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accuracy: Option<AccuracyClaim>,
-    /// Set by the interface to [`LAMINATE_TO_COVER_RULE`] on every result.
+    /// Surface laminate rule, or not applicable for buried stripline.
     pub cover_rule: String,
     pub not_checked: Vec<String>,
 }
@@ -688,6 +696,10 @@ pub struct ImpedanceEstimate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zdiff_ohms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub even_ohms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub odd_ohms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_dk: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ps_per_mm: Option<f64>,
@@ -737,6 +749,8 @@ pub struct SolverOutput {
     pub in_range: Option<bool>,
     pub z0_ohms: Option<f64>,
     pub zdiff_ohms: Option<f64>,
+    pub even_ohms: Option<f64>,
+    pub odd_ohms: Option<f64>,
     pub effective_dk: Option<f64>,
     pub delay_ps_per_mm: Option<f64>,
     pub width_nm: Option<i64>,
@@ -757,7 +771,16 @@ pub trait ImpedanceSolver {
     fn solve(&self, section: &CrossSection, trial: &Trial) -> SolverOutput;
 }
 
-/// Default solver of the base interface: no method is registered, so every result is `unsupported`.
+/// Select the built-in model without treating the caller's preference as provenance.
+fn command_solver(topology: Topology) -> &'static dyn ImpedanceSolver {
+    match topology {
+        Topology::SymmetricStripline | Topology::AsymmetricStripline => &Stripline,
+        Topology::EdgeCoupledStripline => &EdgeCoupledStripline,
+        _ => &UnimplementedModelSolver,
+    }
+}
+
+/// Fallback solver: no method is registered, so every result is `unsupported`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UnimplementedModelSolver;
 
@@ -1375,9 +1398,13 @@ fn inspect_dielectric_gap(
 /// The method block as reported: the solver's block with the interface's cover rule. Range
 /// membership is cleared here, because it belongs to one evaluated section and only the solver's
 /// answer for that section may set it.
-fn reported_method(solver: &dyn ImpedanceSolver) -> MethodBlock {
+fn reported_method(solver: &dyn ImpedanceSolver, topology: Topology) -> MethodBlock {
     let mut method = solver.method();
-    LAMINATE_TO_COVER_RULE.clone_into(&mut method.cover_rule);
+    if topology.requires_two_references() {
+        "not applicable: buried".clone_into(&mut method.cover_rule);
+    } else {
+        LAMINATE_TO_COVER_RULE.clone_into(&mut method.cover_rule);
+    }
     method.validity.in_range = None;
     method
 }
@@ -1403,7 +1430,7 @@ fn missing_input_result(
         label: label.to_owned(),
         topology,
         inputs,
-        method: reported_method(solver),
+        method: reported_method(solver, topology),
         requested_model: None,
         estimate: None,
         cross_section: None,
@@ -1433,7 +1460,7 @@ fn unsupported_stack_result(
         label: label.to_owned(),
         topology,
         inputs,
-        method: reported_method(solver),
+        method: reported_method(solver, topology),
         requested_model: None,
         estimate: None,
         cross_section: None,
@@ -1468,8 +1495,8 @@ fn evaluate(
     section_source: SectionSource,
     inputs: ProvenanceInputs,
 ) -> ImpedanceResult {
-    let mut method = reported_method(solver);
     let topology = section.topology;
+    let mut method = reported_method(solver, topology);
     let output = if method.supported_structures.contains(&topology) {
         solver.solve(&section, &trial)
     } else {
@@ -1479,11 +1506,26 @@ fn evaluate(
             ..SolverOutput::default()
         }
     };
-    let SolverOutput { status, in_range, z0_ohms, zdiff_ohms, effective_dk, delay_ps_per_mm, width_nm, gap_nm, unsupported_reason } = output;
+    let SolverOutput {
+        status,
+        in_range,
+        z0_ohms,
+        zdiff_ohms,
+        even_ohms,
+        odd_ohms,
+        effective_dk,
+        delay_ps_per_mm,
+        width_nm,
+        gap_nm,
+        unsupported_reason,
+    } = output;
     method.validity.in_range = in_range;
-    let (z0_ohms, zdiff_ohms, effective_dk, delay_ps_per_mm, width_nm, gap_nm) = (
+    method.validity.checked |= in_range.is_some();
+    let (z0_ohms, zdiff_ohms, even_ohms, odd_ohms, effective_dk, delay_ps_per_mm, width_nm, gap_nm) = (
         positive_finite(z0_ohms),
         positive_finite(zdiff_ohms),
+        positive_finite(even_ohms),
+        positive_finite(odd_ohms),
         positive_finite(effective_dk),
         positive_finite(delay_ps_per_mm),
         board_length(width_nm),
@@ -1511,7 +1553,16 @@ fn evaluate(
         }
         Some(CalculationStatus::MissingInput) | None => (CalculationStatus::Unsupported, vec!["the method returned no result state".to_owned()]),
     };
-    let estimate = status.has_number().then_some(ImpedanceEstimate { z0_ohms, zdiff_ohms, effective_dk, delay_ps_per_mm, width_nm, gap_nm });
+    let estimate = status.has_number().then_some(ImpedanceEstimate {
+        z0_ohms,
+        zdiff_ohms,
+        even_ohms,
+        odd_ohms,
+        effective_dk,
+        delay_ps_per_mm,
+        width_nm,
+        gap_nm,
+    });
     let (unverified, label) = status.label();
     ImpedanceResult {
         version: REPORT_VERSION,
@@ -1895,7 +1946,7 @@ impl Session {
                     "{name} cannot be combined with cross_section, which already fixes the stack inputs"
                 )));
             }
-            let mut result = calculate_cross_section(&section, &trial, &UnimplementedModelSolver)?;
+            let mut result = calculate_cross_section(&section, &trial, command_solver(section.topology))?;
             result.requested_model = parsed.model;
             result
         } else {
@@ -1915,7 +1966,7 @@ impl Session {
                 cover_dk_millionths: parsed.cover_dk_millionths,
                 uncoated: parsed.uncoated.unwrap_or(false),
             };
-            calculate_impedance(project.board_setup(), &request, &UnimplementedModelSolver)?
+            calculate_impedance(project.board_setup(), &request, command_solver(request.topology))?
         };
         result.board = Some(target);
         Ok(json!({

@@ -57,6 +57,17 @@ impl Placement {
         }
     }
 
+    pub fn drawing(self, source: &super::drawing::Drawing) -> super::drawing::Drawing {
+        let mut drawing = source.clone();
+        for point in &mut drawing.points {
+            *point = self.point(*point);
+        }
+        for arc in &mut drawing.arcs {
+            arc.center = self.point(arc.center);
+        }
+        drawing
+    }
+
     pub fn point(self, p: Point) -> Point {
         let (x, y) = self.vector(p.x_nm, p.y_nm);
         Point { x_nm: x + self.offset[0], y_nm: y + self.offset[1] }
@@ -93,8 +104,7 @@ impl Rect {
 impl Panel {
     /// Preview the same envelope checks used by the fabrication writer, without exporting files.
     pub fn findings(&self, board: super::view::BoardView<'_>) -> Result<Vec<String>, String> {
-        let drawings = board.profile_drawings()?;
-        Ok(self.layout(drawings.iter().filter(|d| d.closed).flat_map(|d| d.points.iter().copied()))?.findings)
+        Ok(self.layout(board)?.findings)
     }
 
     pub(super) fn validate(&self) -> Result<(), String> {
@@ -115,13 +125,12 @@ impl Panel {
         Ok(())
     }
 
-    pub(super) fn layout(&self, points: impl Iterator<Item = Point>) -> Result<Layout, String> {
+    pub(super) fn layout(&self, board: super::view::BoardView<'_>) -> Result<Layout, String> {
         self.validate()?;
-        let mut bounds = Rect(i64::MAX, i64::MAX, i64::MIN, i64::MIN);
-        for Point { x_nm: x, y_nm: y } in points {
-            bounds = Rect(bounds.0.min(x), bounds.1.min(y), bounds.2.max(x), bounds.3.max(y));
-        }
-        let Rect(x, y, right, bottom) = bounds;
+        let mut profile = board.profile_drawings()?;
+        profile.retain(|drawing| drawing.closed);
+        let (Point { x_nm: x, y_nm: y }, Point { x_nm: right, y_nm: bottom }) =
+            super::view::BoardView::drawing_bounds(&profile).ok_or("Panel generation needs a closed board profile.")?;
         if x >= right || y >= bottom || right.abs_diff(x) > LIMIT as u64 || bottom.abs_diff(y) > LIMIT as u64 {
             return Err("Panel generation needs a closed board profile up to 1 m across.".into());
         }

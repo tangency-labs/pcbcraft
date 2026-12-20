@@ -16,10 +16,14 @@
 //!   embedded-microstrip permittivity factor. The interpolation and a 2-D quasi-static FEM
 //!   comparison grid were posted on tangency-labs/pcbcraft#257 (Warmbird/pcbcraft data branch,
 //!   commit 878bb70f); with a cover Dk of 1 it reduces exactly to the uncoated line.
+//! - Thick copper on thin dielectric: the same grid axes solved at t/h 0.2, 0.3 and 0.4 with an
+//!   independent 2-D quasi-static FEM, posted on tangency-labs/pcbcraft#1657 (ed1pl1/pcbcraft
+//!   data branch, commit 823ef5a9). At t/h 0.125 it reproduces the #257 FEM to
+//!   0.023% on all 108 shared points.
 //!
-//! The validated scope is the box that grid samples (see [`SCOPE`]). Inputs outside it are
-//! refused with reasons rather than extrapolated. Over the 324 grid points inside the box the
-//! largest deviation from the FEM reference was +2.0% coated and 0.14% uncoated; that is a
+//! The validated scope is the box those grids sample (see [`SCOPE`]). Inputs outside it are
+//! refused with reasons rather than extrapolated. Over the 648 grid points inside the box the
+//! largest deviation from the FEM reference was +2.45% coated and 0.22% uncoated; that is a
 //! sampled observation, not an error bound, so no default bound is applied.
 
 use super::ImpedanceInterval;
@@ -51,11 +55,12 @@ pub struct Scope {
     pub cover_dk_millionths: [u32; 2],
 }
 
-/// The box sampled by the FEM comparison grid on #257 for W/h 1 to 3; W/h 0.5 was sampled
-/// but declared out of scope there, with a larger error.
+/// The box sampled by the FEM comparison grids on #257 (t/h up to 0.125) and #1657 (t/h 0.2
+/// to 0.4) for W/h 1 to 3; W/h 0.5 was sampled on #257 but declared out of scope there, with a
+/// larger error.
 pub const SCOPE: Scope = Scope {
     width_to_height: [(1, 1), (3, 1)],
-    thickness_to_height: [(1, 50), (1, 8)],
+    thickness_to_height: [(1, 50), (2, 5)],
     cover_to_height: [(1, 20), (1, 4)],
     substrate_dk_millionths: [3_500_000, 4_800_000],
     cover_dk_millionths: [3_000_000, 4_200_000],
@@ -304,6 +309,28 @@ mod tests {
         }
     }
 
+    /// Thick copper on thin dielectric, from the #1657 grid (n=4 mesh): the estimate stays
+    /// within the sampled deviation of that FEM. The rows are the worst coated points at W/h 1
+    /// and 3 for t/h 0.4, a 50 Ω-class point and one at t/h 0.2.
+    #[test]
+    fn matches_the_thick_copper_grid_rows() {
+        // (S, K, W/h, t/h, c/h, Z0_fem, Z0_A, Z0_fem_bare, Z0_HJ_bare)
+        let rows = [
+            (4.2, 3.5, 2.0, 0.2, 0.05, 45.424026, 45.601740, 47.312431, 47.290333),
+            (4.8, 4.2, 1.0, 0.4, 0.25, 53.934629, 55.253525, 60.649294, 60.587005),
+            (4.2, 3.5, 1.5, 0.4, 0.125, 49.469186, 49.894801, 53.371923, 53.278814),
+            (3.5, 4.2, 3.0, 0.4, 0.25, 36.208600, 35.741400, 39.051994, 38.966046),
+        ];
+        for (s, k, w, t, c, fem, script, fem_bare, script_bare) in rows {
+            let coated = estimate(&grid(s, w, t, Some((k, c)))).unwrap();
+            let bare = estimate(&grid(s, w, t, None)).unwrap();
+            assert!(relative(coated.z0_ohms, script) < 1e-7, "{s} {k} {w} {t} {c}: {}", coated.z0_ohms);
+            assert!(relative(bare.z0_ohms, script_bare) < 1e-7, "{s} {w} {t}: {}", bare.z0_ohms);
+            assert!(relative(coated.z0_ohms, fem) < 0.0250, "coated vs FEM {s} {k} {w} {t} {c}");
+            assert!(relative(bare.z0_ohms, fem_bare) < 0.0025, "bare vs FEM {s} {w} {t}");
+        }
+    }
+
     /// An independent published cross-check: inside its own range (0.1 < w/h < 2) the IPC-2141
     /// surface-microstrip formula `87 / √(εr + 1.41) · ln(5.98 h / (0.8 w + t))` gives 57.20 Ω
     /// for εr 4.2, w/h 1.5, t/h 0.06, within 0.5% of this method's 57.37 Ω.
@@ -345,11 +372,11 @@ mod tests {
     #[test]
     fn refuses_inputs_outside_the_validated_scope() {
         assert!(estimate(&grid(4.2, 1.0, 0.02, Some((3.0, 0.05)))).is_ok());
-        assert!(estimate(&grid(4.8, 3.0, 0.125, Some((4.2, 0.25)))).is_ok());
+        assert!(estimate(&grid(4.8, 3.0, 0.4, Some((4.2, 0.25)))).is_ok());
         for (section, needle) in [
             (grid(4.2, 0.5, 0.06, None), "w/h"),
             (grid(4.2, 3.1, 0.06, None), "w/h"),
-            (grid(4.2, 1.5, 0.2, None), "t/h"),
+            (grid(4.2, 1.5, 0.41, None), "t/h"),
             (grid(4.2, 1.5, 0.01, None), "t/h"),
             (grid(9.8, 1.5, 0.06, None), "substrate Dk"),
             (grid(4.2, 1.5, 0.06, Some((3.5, 0.02))), "c/h"),
@@ -372,7 +399,7 @@ mod tests {
         assert!(spread.low.z0_ohms < nominal.z0_ohms && nominal.z0_ohms < spread.high.z0_ohms);
         let none = super::spread(&section, Tolerances::default()).unwrap();
         assert_eq!((none.low, none.high), (nominal, nominal));
-        let reasons = super::spread(&section, Tolerances { height_nm: 300_000, copper_thickness_nm: 0 }).unwrap_err();
+        let reasons = super::spread(&section, Tolerances { height_nm: 760_000, copper_thickness_nm: 0 }).unwrap_err();
         assert!(reasons.iter().any(|reason| reason.starts_with("thin-substrate corner: t/h")), "{reasons:?}");
     }
 

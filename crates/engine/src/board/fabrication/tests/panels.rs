@@ -67,6 +67,34 @@ fn repeated_recipe_rebuilds_profile_drills_and_copper_after_an_edit() {
 }
 
 #[test]
+fn rotated_circular_profile_uses_arc_extrema_for_spacing_and_output() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer":layer,"closed":true,"points":[at(0,5),at(10,5)],"expected_revision":s.revision(),
+            "arcs":[{"edge":0,"center":at(5,5),"direction":"clockwise"},{"edge":1,"center":at(5,5),"direction":"clockwise"}]
+        }),
+    )
+    .unwrap();
+    let params = json!({"configuration":{"board":view(&s).target.board,"name":"Round","file_stem":"round","units":"mm",
+        "gerber_layers":[layer],"drill":true,"origin":{"kind":"board_zero"},
+        "panel":{"rows":1,"columns":2,"spacing_nm":1_000_000,"rotations":[0,90]}}});
+    let report = s.execute(EXPORT_FABRICATION, &params).unwrap();
+    let outline = &report["fabrication"]["outline"];
+    assert_eq!(outline["width_nm"], 21_000_000);
+    assert_eq!(outline["height_nm"], 10_000_000);
+    assert_eq!(outline["arcs"]["1"][0]["center"], json!(at(16, -5)));
+    let outputs = s.export_fabrication(&params).unwrap();
+    let profile = file(&outputs, "-Outline.gbr");
+    assert_eq!(profile.matches("G02*").count(), 4);
+    assert!(profile.contains("X16000000Y0D02*\nG02*\nX16000000Y-10000000I0J-5000000D01*"));
+}
+
+#[test]
 fn routing_gap_allows_equality_and_reserves_clearance_to_rails() {
     let (s, mut config) = fixture();
     config["panel"] = json!({"rows":1,"columns":2,"spacing_nm":1_000_000,"min_gap_nm":1_000_000,"rails_nm":[1000000,1000000,1000000,1000000]});
