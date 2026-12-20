@@ -11046,6 +11046,81 @@
         "type": "object"
       }
     },
+    "pcb.apply_footprint_revisions": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updates": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "acceptance": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "mapping": {
+                  "additionalProperties": {
+                    "oneOf": [
+                      {
+                        "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                        "type": "string"
+                      },
+                      {
+                        "items": {
+                          "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                          "type": "string"
+                        },
+                        "maxItems": 128,
+                        "minItems": 1,
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    ]
+                  },
+                  "maxProperties": 1024,
+                  "type": "object"
+                },
+                "part_instance": {
+                  "type": "string"
+                },
+                "unconnected_pads": {
+                  "items": {
+                    "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                    "type": "string"
+                  },
+                  "maxItems": 1024,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "part_instance",
+                "acceptance",
+                "mapping"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1024,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "updates"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.apply_plane_zone": {
       "params": {
         "additionalProperties": false,

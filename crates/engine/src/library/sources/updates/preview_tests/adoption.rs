@@ -910,3 +910,66 @@ fn footprint_revision_reports_why_a_newly_pinned_model_was_not_embedded() {
     let reason = notices[0]["reason"].as_str().unwrap();
     assert!(reason.starts_with("bytes are unavailable: ") && reason.contains("the library folder is offline"), "{reason}");
 }
+
+/// Two placed parts share footprint revision 1. One batch applies both reviewed revisions as a
+/// single edit that one Undo reverts; a batch with any refused update, or a repeated part
+/// instance, changes nothing and names the update. The deferred job path applies a batch too.
+#[test]
+fn footprint_revision_batch_applies_all_or_nothing_in_one_undo_step() {
+    use crate::APPLY_FOOTPRINT_REVISIONS;
+    let (mut session, _, target) = package_fixture(|pad| pad.center.x_nm += 200_000, false, false);
+    connect_another_part(&mut session);
+    let second = session.project().unwrap().components().last().unwrap().id();
+    edit(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":second,"x_nm":5_000_000,"y_nm":0}));
+    let parts = [target["part_instance"].as_str().unwrap().to_owned(), second];
+    let batch = |session: &mut Session| {
+        let updates: Vec<Value> = parts
+            .iter()
+            .map(|part| {
+                let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":target["board"],"part_instance":part})).unwrap();
+                json!({"part_instance":part,"acceptance":report["acceptance"],"mapping":{"1":"1","2":"2"}})
+            })
+            .collect();
+        json!({"board":target["board"],"expected_revision":session.revision(),"updates":updates})
+    };
+    let revisions =
+        |session: &Session| -> Vec<u32> { session.snapshot().unwrap().board.footprints().iter().map(|f| f.definition_revision).collect() };
+    assert_eq!(revisions(&session), [1, 1]);
+    let params = batch(&mut session);
+    let before = session.snapshot().unwrap();
+    let before_history = history(&session);
+    let bytes = encode_documents(before.clone()).unwrap();
+
+    let mut refused = params.clone();
+    refused["updates"][1]["acceptance"] = json!("0".repeat(64));
+    let error = session.execute(APPLY_FOOTPRINT_REVISIONS, &refused).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams);
+    assert!(error.to_string().starts_with(&format!("Update 2 ({}): Footprint preview is stale", parts[1])), "{error}");
+    assert_history_unchanged(&session, &before, before_history);
+
+    let mut repeated = params.clone();
+    repeated["updates"][1] = params["updates"][0].clone();
+    let error = session.execute(APPLY_FOOTPRINT_REVISIONS, &repeated).unwrap_err();
+    assert!(error.to_string().contains("again"), "{error}");
+    assert_history_unchanged(&session, &before, before_history);
+    let mut empty = params.clone();
+    empty["updates"] = json!([]);
+    assert_eq!(session.execute(APPLY_FOOTPRINT_REVISIONS, &empty).unwrap_err().code(), ErrorCode::InvalidParams);
+    assert_history_unchanged(&session, &before, before_history);
+
+    session.execute(APPLY_FOOTPRINT_REVISIONS, &params).unwrap();
+    assert_eq!(revisions(&session), [2, 2]);
+    assert_eq!(session.undo.len(), before_history.1 + 1, "the batch is one undo step");
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+    assert_eq!(revisions(&session), [1, 1]);
+
+    // The native host's deferred path: prepare on a job, then commit one edit.
+    let params = batch(&mut session);
+    let mut job = session.prepare_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, &params).unwrap();
+    while !job.step(256) {}
+    session.commit_footprint_revision(job.take_result().unwrap().unwrap()).unwrap();
+    assert_eq!(revisions(&session), [2, 2]);
+    assert!(crate::is_footprint_revision(APPLY_FOOTPRINT_REVISIONS) && crate::is_footprint_revision(APPLY_FOOTPRINT_REVISION));
+    assert!(session.prepare_footprint_revisions(ADD_TRACKS, &params).is_err());
+}

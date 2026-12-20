@@ -393,6 +393,18 @@ an obsolete request before editing. Run the board design checks after applying;
 this command does not repair routing. One Undo restores the prior package and
 mapping. Neither preview nor Apply writes to a library source.
 
+To apply several reviewed revisions on one board at once, use
+`pcb.apply_footprint_revisions` with `board`, `expected_revision` and `updates`:
+1 to 1024 objects, each with the `part_instance`, `acceptance`, `mapping` and
+optional `unconnected_pads` that `pcb.apply_footprint_revision` takes for that
+instance, from an unfiltered preview at the current revision. Each part instance
+may appear once. Every update is checked against the same project, with the same
+rules as the single command; if any is refused, nothing is applied and the error
+starts with `Update N (part-instance):` and keeps that update's error code. When
+all pass, the replacements are one edit, and one Undo reverts the whole batch.
+The desktop app has no menu command for footprint revisions, one or many; both
+commands run through MCP, the live editor or headless sessions.
+
 A board relation that names this footprint pins its old revision. Apply
 checks relations the same way as other board edits, but the preview's
 `acceptance` covers only the package change. If a relation would need a remap

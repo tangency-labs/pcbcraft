@@ -1,4 +1,5 @@
-//! Explicit, single-instance acceptance of a reviewed native footprint revision.
+//! Explicit acceptance of reviewed native footprint revisions: one instance, or a reviewed batch
+//! applied together as one edit.
 use super::{FootprintUpdate, footprint_update};
 use crate::{
     Command, CommandError, Param, ParamKind, Project, Session,
@@ -14,8 +15,8 @@ use crate::{
     part_instances::{Selection, storage},
     persistence::DocumentsEncoder,
 };
-use serde_json::Value;
-use std::sync::Arc;
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, sync::Arc};
 
 pub const APPLY_FOOTPRINT_REVISION: &str = "pcb.apply_footprint_revision";
 pub(crate) const COMMAND: Command = Command {
@@ -32,6 +33,61 @@ pub(crate) const COMMAND: Command = Command {
     ],
 };
 
+pub const APPLY_FOOTPRINT_REVISIONS: &str = "pcb.apply_footprint_revisions";
+/// The most reviewed footprint revisions one batch applies.
+pub const MAX_FOOTPRINT_REVISIONS: usize = 1024;
+pub(crate) const BATCH_COMMAND: Command = Command {
+    id: APPLY_FOOTPRINT_REVISIONS,
+    title: "Apply Reviewed Footprint Revisions",
+    summary: "Accept several footprint revision previews of one board together: each update gives what pcb.apply_footprint_revision takes for one instance. Every update is checked against the same project; if any fails, nothing is applied and the error names it. Keep existing tracks and vias in place; undo the whole batch in one step.",
+    params: &[
+        Param { required: true, ..crate::BOARD },
+        crate::EXPECTED_REVISION,
+        Param {
+            name: "updates",
+            required: true,
+            summary: "1 to 1024 reviewed updates, each {part_instance, acceptance, mapping, unconnected_pads?} from one unfiltered library.preview_footprint_revision, for distinct part instances",
+            kind: ParamKind::FootprintRevisionUpdates,
+        },
+    ],
+};
+
+/// Whether `command` applies reviewed footprint revisions: one, or a batch.
+pub fn is_footprint_revision(command: &str) -> bool {
+    command == APPLY_FOOTPRINT_REVISION || command == APPLY_FOOTPRINT_REVISIONS
+}
+
+/// The schema of one batch's `updates`: the single command's per-instance parameters.
+pub(crate) fn updates_schema() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":MAX_FOOTPRINT_REVISIONS,"items":{"type":"object","additionalProperties":false,
+        "required":["part_instance","acceptance","mapping"],
+        "properties":{"part_instance":{"type":"string"},"acceptance":ParamKind::LibraryDigest.schema(),
+            "mapping":ParamKind::FootprintMapping.schema(),"unconnected_pads":ParamKind::UnconnectedPads.schema()}}})
+}
+
+/// Check a batch's `updates` for catalog validation: 1 to [`MAX_FOOTPRINT_REVISIONS`] objects
+/// with exactly the per-instance members, each valid as the single command's parameter.
+pub(crate) fn validate_updates(value: &Value) -> Result<(), &'static str> {
+    let items =
+        value.as_array().filter(|items| (1..=MAX_FOOTPRINT_REVISIONS).contains(&items.len())).ok_or("must list 1 to 1024 reviewed updates")?;
+    for item in items {
+        let item = item.as_object().ok_or("each update must be an object")?;
+        if item.keys().any(|key| !matches!(key.as_str(), "part_instance" | "acceptance" | "mapping" | "unconnected_pads")) {
+            return Err("updates take part_instance, acceptance, mapping and unconnected_pads");
+        }
+        if !item.get("part_instance").is_some_and(Value::is_string) {
+            return Err("each update needs a part_instance");
+        }
+        for (name, kind) in [("acceptance", ParamKind::LibraryDigest), ("mapping", ParamKind::FootprintMapping)] {
+            kind.validate(item.get(name).ok_or("each update needs acceptance and mapping")?)?;
+        }
+        if let Some(pads) = item.get("unconnected_pads") {
+            ParamKind::UnconnectedPads.validate(pads)?;
+        }
+    }
+    Ok(())
+}
+
 /// The acceptance digest authorizes the footprint revision, not a relation loss or remap.
 pub(crate) const WOULD_LOSE: &str = "This footprint revision would lose board relation references. \
     Delete the relations listed in the details, apply the revision, then add them again.";
@@ -41,6 +97,8 @@ pub(crate) const REMAP_REQUIRED: &str = "This footprint revision changes the def
 /// Work against one immutable project and catalog. The editor captures this job without
 /// resolving library inventory, copying the board, or running a save encoder.
 pub struct FootprintRevisionJob {
+    /// [`APPLY_FOOTPRINT_REVISION`] or [`APPLY_FOOTPRINT_REVISIONS`].
+    command: &'static str,
     source: Source,
     catalog: Arc<Catalog>,
     defer_net_reconciliation: bool,
@@ -53,6 +111,7 @@ pub struct FootprintRevisionJob {
 
 /// A candidate that passed the complete shared transaction and persistence checks.
 pub struct PreparedFootprintRevision {
+    command: &'static str,
     source: Source,
     catalog: Arc<Catalog>,
     candidate: Arc<Project>,
@@ -68,23 +127,30 @@ impl Session {
     /// Check session scope and shared command parameters, then capture immutable authority for
     /// native hosts. A read-only session is refused before any parameter is interpreted.
     pub fn prepare_footprint_revision(&self, params: &Value) -> Result<FootprintRevisionJob, CommandError> {
-        self.authorize_command(APPLY_FOOTPRINT_REVISION)?;
-        self.refuse_stale(APPLY_FOOTPRINT_REVISION, params)?;
-        self.validate_project_command(APPLY_FOOTPRINT_REVISION, params)?;
-        self.footprint_revision_job(params)
+        self.prepare_footprint_revisions(APPLY_FOOTPRINT_REVISION, params)
     }
 
-    /// Publish one validated edit after rechecking session scope; a different project, opening,
-    /// revision or catalog refuses it.
+    /// [`Self::prepare_footprint_revision`] for `command`, [`APPLY_FOOTPRINT_REVISION`] or
+    /// [`APPLY_FOOTPRINT_REVISIONS`]; any other command is refused as unknown.
+    pub fn prepare_footprint_revisions(&self, command: &str, params: &Value) -> Result<FootprintRevisionJob, CommandError> {
+        let command = footprint_command(command)?;
+        self.authorize_command(command)?;
+        self.refuse_stale(command, params)?;
+        self.validate_project_command(command, params)?;
+        self.footprint_revision_job(command, params)
+    }
+
+    /// Publish one validated edit, a single revision or a whole batch, after rechecking session
+    /// scope; a different project, opening, revision or catalog refuses it.
     pub fn commit_footprint_revision(&mut self, edit: PreparedFootprintRevision) -> Result<u64, CommandError> {
-        self.authorize_command(APPLY_FOOTPRINT_REVISION)?;
+        self.authorize_command(edit.command)?;
         self.install_footprint_revision(&edit)?;
-        self.report_committed(APPLY_FOOTPRINT_REVISION, &edit.params);
+        self.report_committed(edit.command, &edit.params);
         Ok(self.revision())
     }
 
     /// Capture the validated project and catalog by pointer without visiting board records.
-    fn footprint_revision_job(&self, params: &Value) -> Result<FootprintRevisionJob, CommandError> {
+    fn footprint_revision_job(&self, command: &'static str, params: &Value) -> Result<FootprintRevisionJob, CommandError> {
         self.check_revision(params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(params["board"].as_str())?;
@@ -101,6 +167,7 @@ impl Session {
             effective,
         };
         Ok(FootprintRevisionJob {
+            command,
             source,
             catalog: self.libraries.clone(),
             defer_net_reconciliation: self.defer_net_reconciliation,
@@ -128,7 +195,13 @@ impl Session {
 
     /// Headless execution drains the same job. The enclosing command records the edit once.
     pub(crate) fn apply_footprint_revision(&mut self, params: &Value) -> Result<(), CommandError> {
-        let mut job = self.footprint_revision_job(params)?;
+        self.apply_footprint_revisions(APPLY_FOOTPRINT_REVISION, params)
+    }
+
+    /// [`Self::apply_footprint_revision`] for `command`: one revision or a whole batch, published
+    /// as one edit, or nothing when any update is refused.
+    pub(crate) fn apply_footprint_revisions(&mut self, command: &'static str, params: &Value) -> Result<(), CommandError> {
+        let mut job = self.footprint_revision_job(command, params)?;
         while !job.step(256) {}
         let edit = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Footprint preparation did not complete.".into()))?;
         self.install_footprint_revision(&edit)
@@ -186,6 +259,7 @@ impl FootprintRevisionJob {
             let (candidate, highest, _, model_refusals) =
                 self.pending.take().ok_or_else(|| CommandError::Unavailable("The encoded footprint candidate is unavailable.".into()))?;
             return Ok(Some(PreparedFootprintRevision {
+                command: self.command,
                 source: self.source.clone(),
                 catalog: self.catalog.clone(),
                 candidate,
@@ -213,9 +287,61 @@ impl FootprintRevisionJob {
         Ok(None)
     }
 
-    /// Resolve review, select the package and validate its candidate mapping against the captured project.
+    /// The per-instance parameters this job applies: the single command's own, or each batch
+    /// update with the batch's `board`. A batch names each part instance at most once.
+    fn updates(&self, params: &Value) -> Result<Vec<Value>, CommandError> {
+        if self.command == APPLY_FOOTPRINT_REVISION {
+            return Ok(vec![params.clone()]);
+        }
+        let mut seen = BTreeSet::new();
+        let updates = params["updates"].as_array().ok_or_else(|| invalid("List the reviewed updates."))?;
+        updates
+            .iter()
+            .enumerate()
+            .map(|(index, update)| {
+                let instance = update["part_instance"].as_str().unwrap_or_default();
+                if !seen.insert(instance) {
+                    return Err(invalid(format!("Update {} names part instance {instance} again; list each part instance once.", index + 1)));
+                }
+                let mut update = update.clone();
+                update["board"] = params["board"].clone();
+                Ok(update)
+            })
+            .collect()
+    }
+
+    /// Check every update against the captured project, then apply them all to one candidate.
+    /// The first refusal refuses the whole job; in a batch its message names the update.
     fn candidate(&self, project: &Project, params: &Value) -> Result<(Project, ModelRefusals), CommandError> {
         let catalog = &*project.library_updates(&self.catalog).map_err(CommandError::InvalidParams)?;
+        let updates = self.updates(params)?;
+        let mut candidate = project.clone();
+        let mut pins_changed = false;
+        for (index, update) in updates.iter().enumerate() {
+            let applied = self.apply_update(project, catalog, update, &mut candidate);
+            match applied {
+                Ok(pinned) => pins_changed |= pinned,
+                Err(error) if self.command == APPLY_FOOTPRINT_REVISION => return Err(error),
+                Err(error) => {
+                    let instance = update["part_instance"].as_str().unwrap_or_default();
+                    return Err(in_update(error, &format!("Update {} ({instance}): ", index + 1)));
+                }
+            }
+        }
+        // A revision can pin another model; embed it from the captured catalog, as edits do.
+        let model_refusals =
+            if pins_changed { crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, catalog) } else { Vec::new() };
+        if let Some(baseline) = &candidate.board.baseline {
+            baseline.validate_assets(&candidate).map_err(CommandError::InvalidParams)?;
+        }
+        storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
+        Ok((candidate, model_refusals))
+    }
+
+    /// Resolve one update's review against the captured `project`, select the package and
+    /// validate its mapping, then replace that footprint in `candidate`. Returns whether the part
+    /// instance's native selection changed, which can pin new models.
+    fn apply_update(&self, project: &Project, catalog: &Catalog, params: &Value, candidate: &mut Project) -> Result<bool, CommandError> {
         let update = footprint_update(project, catalog, params)?;
         let delta = super::footprint_delta::compare(&project.board, update.placement, update.pinned, &update.candidate, None)?;
         if params["acceptance"].as_str() != Some(update.acceptance(project, catalog, self.source.revision(), &delta).as_str()) {
@@ -240,23 +366,36 @@ impl FootprintRevisionJob {
         let (library, definition, definition_revision) = update.candidate.key();
         let assignment = Assignment { component: update.instance.ordinal, library, definition, definition_revision, mapping, unconnected_pads };
         let selection = native_selection(&update, &assignment)?;
-        let mut candidate = project.clone();
-        let mut model_refusals = Vec::new();
-        catalog.pin_reference_images(&mut candidate, &update.candidate).map_err(CommandError::InvalidParams)?;
+        catalog.pin_reference_images(candidate, &update.candidate).map_err(CommandError::InvalidParams)?;
+        let pinned = selection.is_some();
         if let Some(selection) = selection {
             Arc::make_mut(&mut candidate.components)
                 .get_mut(&assignment.component)
                 .ok_or_else(|| CommandError::NotFound("The reviewed part instance is no longer present.".into()))?
                 .part = Some(selection);
-            // A revision can pin another model; embed it from the captured catalog, as edits do.
-            model_refusals = crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, catalog);
         }
         Arc::make_mut(&mut candidate.board).replace_reviewed_footprint(assignment, update.candidate).map_err(CommandError::InvalidParams)?;
-        if let Some(baseline) = &candidate.board.baseline {
-            baseline.validate_assets(&candidate).map_err(CommandError::InvalidParams)?;
-        }
-        storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
-        Ok((candidate, model_refusals))
+        Ok(pinned)
+    }
+}
+
+/// The footprint revision command `command` names, as a static ID.
+fn footprint_command(command: &str) -> Result<&'static str, CommandError> {
+    [APPLY_FOOTPRINT_REVISION, APPLY_FOOTPRINT_REVISIONS]
+        .into_iter()
+        .find(|id| *id == command)
+        .ok_or_else(|| CommandError::Unknown(format!("`{command}` does not apply footprint revisions")))
+}
+
+/// `error` with `prefix` before its message, keeping its kind, so a batch refusal names the
+/// update that caused it. Kinds without a free message are returned unchanged.
+fn in_update(error: CommandError, prefix: &str) -> CommandError {
+    match error {
+        CommandError::InvalidParams(message) => CommandError::InvalidParams(format!("{prefix}{message}")),
+        CommandError::Unavailable(message) => CommandError::Unavailable(format!("{prefix}{message}")),
+        CommandError::NotFound(message) => CommandError::NotFound(format!("{prefix}{message}")),
+        CommandError::CapExceeded(message) => CommandError::CapExceeded(format!("{prefix}{message}")),
+        other => other,
     }
 }
 

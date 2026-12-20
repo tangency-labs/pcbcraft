@@ -311,6 +311,8 @@ enum ParamKind {
     CommentObject,
     /// Bulk component edit rows, one per `component-N`.
     PartFieldEdits,
+    /// Reviewed footprint revision updates for `pcb.apply_footprint_revisions`.
+    FootprintRevisionUpdates,
     OptionalNativeId,
     NativeReference,
     PartRequirements,
@@ -874,6 +876,7 @@ impl ParamKind {
             Self::CommentAuthor => json!({"type":"string","minLength":1,"maxLength":review_comments::MAX_AUTHOR}),
             Self::CommentObject => review_comments::Object::schema(),
             Self::PartFieldEdits => part_instances::fields::edits_schema(),
+            Self::FootprintRevisionUpdates => library::sources::footprint_revision_updates_schema(),
             Self::UnconnectedPads => {
                 json!({"type":"array","maxItems":board::definition::MAX_PADS,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}})
             }
@@ -1624,6 +1627,7 @@ impl ParamKind {
                 .map(|_| ())
                 .map_err(|_| "must contain valid independent source settings or null"),
             Self::PartFieldEdits => part_instances::fields::validate_edits(value),
+            Self::FootprintRevisionUpdates => library::sources::validate_footprint_revision_updates(value),
             Self::ReferenceText => serde_json::from_value::<Option<board::reference::Text>>(value.clone())
                 .ok()
                 .filter(|text| text.as_ref().is_none_or(|text| text.validate().is_ok()))
@@ -2937,7 +2941,7 @@ pub use board::transform::circle::{self as footprint_circle, ARRANGE_ON_CIRCLE};
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode, SWAP_FOOTPRINTS};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
-pub use library::sources::APPLY_FOOTPRINT_REVISION;
+pub use library::sources::{APPLY_FOOTPRINT_REVISION, APPLY_FOOTPRINT_REVISIONS, is_footprint_revision};
 /// Set a footprint's board-local position and counterclockwise whole-degree orientation atomically.
 pub const SET_FOOTPRINT_TRANSFORM: &str = "pcb.set_footprint_transform";
 /// Move a placed footprint's reference without moving its physical package.
@@ -4585,6 +4589,7 @@ const CATALOG: &[Command] = &[
         ],
     },
     library::sources::FOOTPRINT_REVISION_COMMAND,
+    library::sources::FOOTPRINT_REVISIONS_COMMAND,
     Command {
         id: CANCEL_UPDATE,
         title: "Cancel Board Update Preview",
@@ -9869,6 +9874,7 @@ impl Session {
             | APPLY_REFERENCE_RENAME
             | APPLY_UPDATE
             | APPLY_FOOTPRINT_REVISION
+            | APPLY_FOOTPRINT_REVISIONS
             | CANCEL_UPDATE
             | PLACE_ASSIGNED_FOOTPRINT
             | PLACE_ASSIGNED_FOOTPRINTS
@@ -11517,6 +11523,7 @@ impl Session {
                 | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
+                | APPLY_FOOTPRINT_REVISIONS
                 | PLACE_ASSIGNED_FOOTPRINT
                 | PLACE_ASSIGNED_FOOTPRINTS
                 | PLACE_FOOTPRINT
@@ -11772,6 +11779,7 @@ impl Session {
                 | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
+                | APPLY_FOOTPRINT_REVISIONS
                 | CANCEL_UPDATE
                 | PLACE_ASSIGNED_FOOTPRINT
                 | PLACE_ASSIGNED_FOOTPRINTS
@@ -12119,6 +12127,7 @@ impl Session {
             }
             APPLY_UPDATE => self.apply_board_update(params)?,
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
+            APPLY_FOOTPRINT_REVISIONS => self.apply_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
             PLACE_ASSIGNED_FOOTPRINT => self.place_assigned_footprint(params)?,
             PLACE_ASSIGNED_FOOTPRINTS => self.place_assigned_footprints(params)?,

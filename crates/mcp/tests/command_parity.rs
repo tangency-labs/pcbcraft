@@ -1605,6 +1605,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.analyze_track_capacity",
             "pcb.analyze_voltage_drop",
             "pcb.apply_footprint_revision",
+            "pcb.apply_footprint_revisions",
             "pcb.apply_relation_preview",
             "pcb.cancel_relation_preview",
             "pcb.check_fabrication_connectivity",
