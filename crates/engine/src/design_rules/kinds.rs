@@ -48,7 +48,7 @@ fn dimension(property: Property) -> Value {
         "minimum"
     };
     json!({
-        "kind":property, "owner":"design_rule", "targets":["project","board","net_class"],
+        "kind":property, "owner":"design_rule", "targets":["project","board","net_class","net"],
         "unit":"nm", "minimum":minimum, "maximum":maximum, "role":role, "authoring_command":CREATE
     })
 }

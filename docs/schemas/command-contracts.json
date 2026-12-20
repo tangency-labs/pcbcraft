@@ -33969,6 +33969,16 @@
                     "minItems": 1,
                     "type": "array",
                     "uniqueItems": true
+                  },
+                  "nets": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
                   }
                 },
                 "type": "object"
@@ -34037,7 +34047,8 @@
               "format": {
                 "enum": [
                   "pcbcraft-rule-set/1",
-                  "pcbcraft-rule-set/2"
+                  "pcbcraft-rule-set/2",
+                  "pcbcraft-rule-set/3"
                 ],
                 "type": "string"
               }
@@ -34068,7 +34079,50 @@
     "rules.inspect": {
       "params": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "resolve": {
+            "additionalProperties": false,
+            "properties": {
+              "board": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "clearance_nm",
+                  "min_track_width_nm",
+                  "edge_clearance_nm",
+                  "min_annular_ring_nm",
+                  "min_via_diameter_nm",
+                  "max_via_diameter_nm",
+                  "min_via_drill_nm",
+                  "max_via_drill_nm",
+                  "preferred_track_width_nm",
+                  "preferred_via_diameter_nm",
+                  "preferred_via_drill_nm"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "enum": [
+                  "live",
+                  "full"
+                ],
+                "type": "string"
+              },
+              "net": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "board",
+              "kind",
+              "mode"
+            ],
+            "type": "object"
+          }
+        },
         "required": [],
         "type": "object"
       }
@@ -34097,7 +34151,8 @@
               "format": {
                 "enum": [
                   "pcbcraft-rule-set/1",
-                  "pcbcraft-rule-set/2"
+                  "pcbcraft-rule-set/2",
+                  "pcbcraft-rule-set/3"
                 ],
                 "type": "string"
               }
@@ -34424,6 +34479,16 @@
                     "uniqueItems": true
                   },
                   "net_classes": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "nets": {
                     "items": {
                       "format": "uuid",
                       "type": "string"
@@ -41172,6 +41237,58 @@
       },
       "scope": "window"
     },
+    "app.library_import_kicad_symbols": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "symbols": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "copy_as": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "source",
+          "symbols"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "app.library_import_model": {
       "params": {
         "additionalProperties": false,
@@ -44451,6 +44568,46 @@
           "view",
           "card",
           "collapsed"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_render_opacity": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "filter": {
+            "enum": [
+              "substrate",
+              "tracks",
+              "pours",
+              "smd",
+              "through_hole",
+              "vias",
+              "plating",
+              "components"
+            ],
+            "type": "string"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "percent": {
+            "maximum": 100,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "percent"
         ],
         "type": "object"
       },

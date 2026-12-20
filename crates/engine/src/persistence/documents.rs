@@ -98,9 +98,19 @@ pub const WAIVER_PROJECT_FORMAT: &str = "pcbcraft-project/82";
 pub(crate) const PLACEMENT_COLUMNS_PROJECT_FORMAT: &str = "pcbcraft-project/83";
 /// Project/83 with optional custom placement columns and a required plated drill or slot override on a net class.
 pub(crate) const CLASS_HOLE_PROJECT_FORMAT: &str = "pcbcraft-project/84";
+/// Project/84 with every one of its records optional, class drill and slot limits included, plus the
+/// required `matching_groups` list. Written only while a project without a board has matching
+/// groups; a registered board saves them in its own document.
+pub const MATCHING_PROJECT_FORMAT: &str = "pcbcraft-project/85";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
-pub(crate) const COMMENT_FLAG_FORMATS: &[&str] =
-    &[DECOUPLING_PROJECT_FORMAT, RATING_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT, PLACEMENT_COLUMNS_PROJECT_FORMAT, CLASS_HOLE_PROJECT_FORMAT];
+pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
+    DECOUPLING_PROJECT_FORMAT,
+    RATING_PROJECT_FORMAT,
+    WAIVER_PROJECT_FORMAT,
+    PLACEMENT_COLUMNS_PROJECT_FORMAT,
+    CLASS_HOLE_PROJECT_FORMAT,
+    MATCHING_PROJECT_FORMAT,
+];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -474,12 +484,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | WAIVER_PROJECT_FORMAT
                     | PLACEMENT_COLUMNS_PROJECT_FORMAT
                     | CLASS_HOLE_PROJECT_FORMAT
+                    | MATCHING_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/84`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/85`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -493,11 +504,12 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | WAIVER_PROJECT_FORMAT
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
+            | MATCHING_PROJECT_FORMAT
     )
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/84` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/85` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -512,7 +524,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` to `/84` do when their `comments` field is true. In other projects that folder
+/// does, and `/80` to `/85` do when their `comments` field is true. In other projects that folder
 /// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -554,11 +566,15 @@ struct EnvelopeNeeds {
     rating_rules: bool,
     erc_waivers: bool,
     placement_columns: bool,
+    /// Matching groups of a project without a board.
+    matching_groups: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.class_hole_limits {
+    if needs.matching_groups {
+        MATCHING_PROJECT_FORMAT
+    } else if needs.class_hole_limits {
         CLASS_HOLE_PROJECT_FORMAT
     } else if needs.placement_columns {
         PLACEMENT_COLUMNS_PROJECT_FORMAT
@@ -625,6 +641,7 @@ fn project_write_format(project: &Project) -> &'static str {
         rating_rules: !project.rating_rules.is_empty(),
         erc_waivers: !project.erc_waivers.is_empty(),
         placement_columns: has_placement_columns(project),
+        matching_groups: !project.schematic_matching_groups().is_empty(),
     })
 }
 
@@ -741,6 +758,9 @@ struct ProjectDocument {
     /// Project/82, which requires it, and later: accepted ERC findings.
     #[serde(default, deserialize_with = "present")]
     erc_waivers: Option<Vec<crate::erc::waivers::Waiver>>,
+    /// Project/85 only, which requires it: the matching groups of a project without a board.
+    #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
+    matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
@@ -850,7 +870,8 @@ impl ProjectDocument {
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
-            | CLASS_HOLE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | CLASS_HOLE_PROJECT_FORMAT
+            | MATCHING_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1187,6 +1208,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// makes that optional too and requires `rating_rules`, and project/82 makes both optional and
 /// requires `erc_waivers`. Project/83 makes waivers optional and requires custom placement columns.
 /// Project/84 makes the columns optional and requires class hole limits.
+/// Project/85 makes class hole limits optional as well and requires `matching_groups` and no registered board.
 /// They own the comment documents only when their `comments` field is true;
 /// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
@@ -1246,9 +1268,16 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // too, and requires `rating_rules`.
     // Project/82 does the same with the rating rules optional too, and requires `erc_waivers`.
     // Project/83 requires a custom placement layout and makes waivers optional too.
-    // Project/84 requires class hole limits but can carry placement columns too.
+    // Project/84 requires class hole limits and makes the layout optional.
+    // Project/85 makes both optional, and requires `matching_groups` in a project without a board. The
+    // groups are checked below, once the net registry is loaded.
+    let matching_format = project.format == MATCHING_PROJECT_FORMAT;
+    let schematic_groups = project.matching_groups.take();
+    if matching_format != schematic_groups.is_some() {
+        check_project_field(&project.format, "matching_groups", matching_format, schematic_groups.is_some())?;
+    }
     let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
-    let placement_format = class_hole_format || project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let placement_format = matching_format || class_hole_format || project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
     let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
         (true, None) if placement_format => Vec::new(),
@@ -1315,7 +1344,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
-            | CLASS_HOLE_PROJECT_FORMAT,
+            | CLASS_HOLE_PROJECT_FORMAT
+            | MATCHING_PROJECT_FORMAT,
             Some(true),
         ) => true,
         (
@@ -1327,7 +1357,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
-            | CLASS_HOLE_PROJECT_FORMAT,
+            | CLASS_HOLE_PROJECT_FORMAT
+            | MATCHING_PROJECT_FORMAT,
             Some(false),
         ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
@@ -1356,7 +1387,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT} or {CLASS_HOLE_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT} or {MATCHING_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1453,7 +1484,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         has_columns = true;
     }
-    if placement_format && !class_hole_format && !has_columns {
+    if placement_format && !class_hole_format && !matching_format && !has_columns {
         return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
     }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
@@ -1810,8 +1841,11 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
-    if class_hole_format != net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits) {
-        return Err(format!("Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, and that format requires at least one limit."));
+    let class_holes = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits);
+    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format) {
+        return Err(format!(
+            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT} or {MATCHING_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
+        ));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
     if has_thermal && !class_thermal_format && !alternates_format && !open_format {
@@ -3465,6 +3499,13 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     crate::design_rules::validate(project_data, &design_rules).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     project_data.design_rules = Arc::new(design_rules);
+    if let Some(groups) = schematic_groups {
+        if has_board {
+            return Err(format!("{ENTRY_POINT}: matching_groups belong to the board document once the project has a board."));
+        }
+        Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
+        crate::board::matching_groups::validate(project_data).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    }
     if let Some(groups) = board.matching_groups {
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
@@ -3696,7 +3737,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = CLASS_HOLE_PROJECT_FORMAT;
+    const NEWEST: &'static str = MATCHING_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3770,6 +3811,38 @@ pub(super) fn refuse_newer_format(path: &str, format: &str, newest: &str) -> Res
         }
         _ => Ok(()),
     }
+}
+
+/// The exact `design_rules` entry the native writer adds to `project.json`; empty without rules.
+/// Encoding does not check scopes against the project's catalogs.
+pub(crate) fn design_rules_entry(rules: &[Arc<crate::design_rules::Rule>]) -> Result<String, String> {
+    if rules.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("  \"design_rules\": {},\n", crate::design_rules::encode(rules)?))
+}
+
+/// Apply the native writer's project-document and folder-total limits to `documents` plus
+/// `omitted` bytes that a disposable encoding left out of `project.json` but the saved folder
+/// writes there. Model assets count against their own total, as in [`check_documents`].
+pub(crate) fn check_omitted_entry_bytes(documents: &Documents, omitted: usize) -> Result<(), String> {
+    let entry = documents.get(ENTRY_POINT).map_or(0, Vec::len);
+    if entry.saturating_add(omitted) > MAX_DOCUMENT_BYTES {
+        return Err(format!("{ENTRY_POINT}: document exceeds its size limit"));
+    }
+    let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
+    let total = documents.values().map(Vec::len).sum::<usize>() - models;
+    if total.saturating_add(omitted) > MAX_DOCUMENTS_BYTES {
+        return Err("project exceeds the document count or total size limit".to_owned());
+    }
+    Ok(())
+}
+
+/// Encode `project` as [`encode_documents`] does and apply [`check_omitted_entry_bytes`] with
+/// `omitted` bytes. Like Save, the encoding restarts at most once with compact memberships; see
+/// [`DocumentsEncoder::finish_with_omitted_entry_bytes`].
+pub(crate) fn encode_documents_with_omitted_entry_bytes(project: Arc<Project>, omitted: usize) -> Result<Documents, String> {
+    DocumentsEncoder::new(project).finish_with_omitted_entry_bytes(omitted)
 }
 
 /// Encode the folder's complete logical contents; filesystem publication is a separate operation.
@@ -3951,6 +4024,8 @@ pub struct DocumentsEncoder {
     borrow_assets: bool,
     document_cursor: Option<String>,
     phase: u8,
+    /// The next schematic matching group the project document writes in [`SCHEMATIC_GROUPS`].
+    schematic_group: usize,
     sheet_cursor: usize,
     cursor: u64,
     first: bool,
@@ -4036,6 +4111,7 @@ impl DocumentsEncoder {
             dependency_encoding: crate::part_instances::storage::DependencyEncoding::default(),
             substitute_cursor: None,
             decoupling_tie: 0,
+            schematic_group: 0,
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
@@ -4055,20 +4131,53 @@ impl DocumentsEncoder {
     /// introduced. Legacy layout metadata is adopted on the save snapshot before writing.
     pub fn step(&mut self, records: usize) -> Result<Option<Documents>, String> {
         match self.step_records(records, MAX_DOCUMENT_BYTES) {
-            Err(_) if self.size_limit_exceeded && !self.use_compact_memberships && !self.project.part_group_memberships.is_empty() => {
-                let project = self.project.clone();
-                let registry_check = self.registry_check;
-                let borrow_assets = self.borrow_assets;
-                let work_done = self.work_done;
-                *self = Self::new(project);
-                self.work_done = work_done;
-                self.registry_check = registry_check;
-                self.borrow_assets = borrow_assets;
-                self.use_compact_memberships = true;
+            Err(_) if self.size_limit_exceeded && self.can_restart_compact() => {
+                self.restart_compact();
                 Ok(None)
             }
             result => result,
         }
+    }
+
+    /// Whether this encoding uses expanded memberships and so still has its one compact restart.
+    fn can_restart_compact(&self) -> bool {
+        !self.use_compact_memberships && !self.project.part_group_memberships.is_empty()
+    }
+
+    /// Start the same encoding again with compact membership records, keeping the work count
+    /// and the registry and asset modes.
+    fn restart_compact(&mut self) {
+        let project = self.project.clone();
+        let registry_check = self.registry_check;
+        let borrow_assets = self.borrow_assets;
+        let work_done = self.work_done;
+        *self = Self::new(project);
+        self.work_done = work_done;
+        self.registry_check = registry_check;
+        self.borrow_assets = borrow_assets;
+        self.use_compact_memberships = true;
+    }
+
+    /// Finish the encoding and apply [`check_omitted_entry_bytes`] with `omitted` bytes that the
+    /// encoded project leaves out of `project.json`. When those bytes overflow a limit, an expanded
+    /// membership encoding restarts with compact memberships, as Save does when they overflow its
+    /// own encoding. The restart happens at most once in total: an encoding that is already compact,
+    /// because the project prefers it or because the encoder restarted on its own, is refused
+    /// without being encoded again.
+    pub(crate) fn finish_with_omitted_entry_bytes(&mut self, omitted: usize) -> Result<Documents, String> {
+        loop {
+            let Some(documents) = self.step(256)? else { continue };
+            match check_omitted_entry_bytes(&documents, omitted) {
+                Err(_) if self.can_restart_compact() => self.restart_compact(),
+                result => return result.map(|()| documents),
+            }
+        }
+    }
+
+    /// Completed encoding units, including work in a discarded expanded encoding.
+    #[cfg(test)]
+    pub(crate) fn work_done(&self) -> usize {
+        self.work_done
     }
 
     /// Number of grouped rows checked before writing the first component.
@@ -4132,22 +4241,56 @@ impl DocumentsEncoder {
         (self.phase == 31 && self.board_checks.phase == BOARD_DRAWING_CHECK_PHASE).then_some(self.board_checks.index)
     }
 
-    /// Write the project fields after the decoupling record, open the components list and
-    /// continue with the variant substitutes.
+    /// Index of the next schematic matching group while the project document writes them.
+    #[cfg(test)]
+    pub(crate) fn schematic_group_progress(&self) -> Option<usize> {
+        (self.phase == SCHEMATIC_GROUPS).then_some(self.schematic_group)
+    }
+
+    /// Write the project fields after the decoupling record. Schematic matching groups follow
+    /// one per step in [`SCHEMATIC_GROUPS`]; without any, the remaining fields are written at once.
     fn finish_project_fields(&mut self) -> Result<(), String> {
         let p = &self.project;
-        let sheets = p
-            .sheets
-            .iter()
-            .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
-            .collect::<Vec<_>>();
         if !p.rating_rules.is_empty() {
             write_records(&mut self.bytes, "rating_rules", &p.rating_rules)?;
         }
         if !p.erc_waivers.is_empty() {
             write_records(&mut self.bytes, "erc_waivers", &p.erc_waivers)?;
         }
-        // /75, /76 and /78 to /84 own the setup document only through this flag; /74 owns it implicitly.
+        if p.schematic_matching_groups().is_empty() {
+            return self.finish_after_groups();
+        }
+        self.bytes.extend_from_slice(b"  \"matching_groups\": [\n");
+        self.schematic_group = 0;
+        self.phase = SCHEMATIC_GROUPS;
+        Ok(())
+    }
+
+    /// Write one schematic matching group as [`write_records`] lays it out, or close the list and
+    /// write the remaining project fields once all are written.
+    fn step_schematic_group(&mut self) -> Result<(), String> {
+        let groups = self.project.schematic_matching_groups();
+        let Some(group) = groups.get(self.schematic_group) else {
+            self.bytes.extend_from_slice(b"  ],\n");
+            return self.finish_after_groups();
+        };
+        let comma = if self.schematic_group + 1 == groups.len() { "" } else { "," };
+        writeln!(self.bytes, "    {}{comma}", json(group)?).map_err(|error| error.to_string())?;
+        self.schematic_group += 1;
+        Ok(())
+    }
+
+    /// Write the project fields after the matching groups, open the components list and continue
+    /// with the variant substitutes.
+    fn finish_after_groups(&mut self) -> Result<(), String> {
+        let p = &self.project;
+        let sheets = p
+            .sheets
+            .iter()
+            .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
+            .collect::<Vec<_>>();
+        let groups = p.schematic_matching_groups();
+        // /75, /76 and /78 to /85 own the setup document only through this flag; /74 owns it implicitly.
         if (p.net_classes.has_thermal()
             || self.header.has_alternates
             || p.page_reference_settings.is_some()
@@ -4156,7 +4299,8 @@ impl DocumentsEncoder {
             || !p.rating_rules.is_empty()
             || !p.erc_waivers.is_empty()
             || has_placement_columns(p)
-            || p.net_classes.has_hole_limits())
+            || p.net_classes.has_hole_limits()
+            || !groups.is_empty())
             && !p.simulation_setups.is_empty()
         {
             self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
@@ -4371,6 +4515,7 @@ impl DocumentsEncoder {
                         rating_rules: !p.rating_rules.is_empty(),
                         erc_waivers: !p.erc_waivers.is_empty(),
                         placement_columns: has_placement_columns(p),
+                        matching_groups: !p.schematic_matching_groups().is_empty(),
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
                         self.documents.insert(comment_path(id), bytes);
@@ -4395,7 +4540,7 @@ impl DocumentsEncoder {
                     }
                     if has_rules {
                         // One rule per line in identity order, like the class catalog.
-                        writeln!(self.bytes, "  \"design_rules\": {},", crate::design_rules::encode(&p.design_rules)?).map_err(|e| e.to_string())?;
+                        self.bytes.extend_from_slice(design_rules_entry(&p.design_rules)?.as_bytes());
                     }
                     if has_part_groups {
                         // Same bounded one-entry-per-line layout as the net-class catalog.
@@ -4441,13 +4586,14 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /84 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    // /80 to /85 own the `comments` folder only through this flag; /79 owns it implicitly.
                     if p.owns_comments
                         && (!p.decoupling.is_empty()
                             || !p.rating_rules.is_empty()
                             || !p.erc_waivers.is_empty()
                             || has_placement_columns(p)
-                            || p.net_classes.has_hole_limits())
+                            || p.net_classes.has_hole_limits()
+                            || !p.schematic_matching_groups().is_empty())
                     {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }
@@ -4473,6 +4619,7 @@ impl DocumentsEncoder {
                         self.finish_project_fields()?;
                     }
                 }
+                SCHEMATIC_GROUPS => self.step_schematic_group()?,
                 VARIANT_SUBSTITUTES => {
                     // One pinned dependency of one variant substitute per step, then its symbol,
                     // so a reopened project resolves the substitute without its source library.
@@ -5270,6 +5417,8 @@ const SHEET_BUS_ENTRIES: u8 = 47;
 const VARIANT_SUBSTITUTES: u8 = 49;
 /// Writes one decoupling tie of the project document per step.
 const DECOUPLING_TIES: u8 = 50;
+/// Writes one schematic matching group of the project document per step.
+const SCHEMATIC_GROUPS: u8 = 51;
 
 /// The first variant substitute after `after` (a variant index and component ordinal), in
 /// variant order and then component order, or the first of all for None.
