@@ -10,6 +10,47 @@ fn peak_kib() -> Result<usize, String> {
 }
 
 #[test]
+fn discovery_targets_root_after_manifest_count_or_byte_overflow() -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let cancel = AtomicBool::new(false);
+    let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
+    git.run(&["init", "--quiet", "--template=", "--initial-branch=production"], 1024)?;
+    let manifest = include_str!("../../../../../../examples/native-parts/library.json");
+    let symbol = include_str!("../../../../../../examples/native-parts/symbols/resistor.json");
+    let write = |path: &str, text: &str| fs::write(root.path().join(path), text).map_err(|e| e.to_string());
+    fs::create_dir(root.path().join("symbols")).map_err(|e| e.to_string())?;
+    write("library.json", manifest)?;
+    write("symbols/resistor.json", symbol)?;
+    let origin = root.path().to_str().ok_or("path")?.into();
+    let mut selection = Selection { origin, reference: "refs/heads/production".into(), folder: String::new() };
+    for (count, size, expected) in [(256, 2, "More than 256"), (33, MAX_FILE_BYTES, "Manifest budget exceeded")] {
+        let unrelated = format!("{{}}{}", " ".repeat(size - 2));
+        for i in 0..count {
+            let folder = format!("archive/{i:03}");
+            fs::create_dir_all(root.path().join(&folder)).map_err(|e| e.to_string())?;
+            write(&format!("{folder}/library.json"), &unrelated)?;
+        }
+        git.run(&["add", "-f", "archive", "library.json", "symbols"], 1024)?;
+        let bytes = git.run(&["write-tree"], 128)?;
+        let tree = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?.trim();
+        let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
+        write("commit.txt", &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nRoot fixture\n"))?;
+        let bytes = git.run(&["hash-object", "-w", "-t", "commit", "commit.txt"], 128)?;
+        git.run(&["update-ref", &selection.reference, String::from_utf8_lossy(&bytes).trim()], 1024)?;
+        selection.folder.clear();
+        assert!(discover(&selection, &cancel).unwrap_err().contains(expected));
+        selection.folder = ".".into();
+        let preview = discover(&selection, &cancel)?;
+        assert_eq!(preview.libraries.len(), 1);
+        assert_eq!(preview.libraries[0].folder, "");
+        selection.folder.clone_from(&preview.libraries[0].folder);
+        let (_, snapshot) = fetch(&root.path().join("cache"), selection.clone(), None, &cancel, |_| {})?;
+        assert!(preview.matches_snapshot(&snapshot));
+    }
+    Ok(())
+}
+
+#[test]
 fn discovery_large_library_preview_peak_and_revision_choices() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if let Some(origin) = std::env::var_os("PCBCRAFT_PREVIEW_PEAK_FIXTURE") {

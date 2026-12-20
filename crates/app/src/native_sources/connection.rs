@@ -418,8 +418,8 @@ impl PcbApp {
                     *error = self.start_connection_preview(ctx, &ProviderForm::Git(selection)).err();
                     *testing = error.is_none();
                 } else {
-                    flow.picker.back();
-                    *error = flow.picker.start(ctx, Some(input.clone())).err();
+                    let request = flow.picker.test_input(input);
+                    *error = flow.picker.start(ctx, Some(request)).err();
                 }
             }
         } else if actions.save

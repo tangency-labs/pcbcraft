@@ -39,7 +39,14 @@ impl Discovery {
 
 /// Resolve remote HEAD unless explicitly overridden. Keep all transport restrictions and the
 /// process deadline of registration, but inspect only one shallow revision and its manifests.
+/// A single dot targets the root manifest only; returned choices use the canonical empty folder.
 pub fn discover(selection: &Selection, cancel: &AtomicBool) -> Result<Discovery, String> {
+    let root_only = selection.folder == ".";
+    let mut normalized = selection.clone();
+    if root_only {
+        normalized.folder.clear();
+    }
+    let selection = &normalized;
     let mut checked = selection.clone();
     if checked.reference.is_empty() {
         checked.reference = "refs/heads/placeholder".into();
@@ -94,7 +101,9 @@ pub fn discover(selection: &Selection, cancel: &AtomicBool) -> Result<Discovery,
     git.check_pack()?;
     result.object = git.resolve("refs/pcbcraft/selected")?;
     result.commit = git.resolve("refs/pcbcraft/selected^{commit}")?;
-    let tree = if selection.folder.is_empty() {
+    let tree = if root_only {
+        git.run(&["ls-tree", "-z", &result.commit, "--", "library.json"], 4096)?
+    } else if selection.folder.is_empty() {
         git.run(&["ls-tree", "-rz", &result.commit], 4 << 20)?
     } else {
         let subtree = format!("{}:{}", result.commit, selection.folder);
@@ -114,7 +123,7 @@ pub fn discover(selection: &Selection, cancel: &AtomicBool) -> Result<Discovery,
         };
         count += 1;
         if count > 256 {
-            return Err("More than 256 manifests; choose a subfolder under Advanced".into());
+            return Err("More than 256 manifests; enter a subfolder or . for root under Advanced".into());
         }
         if !meta.starts_with("100") || !GitOrigin::valid_location(&selection.origin, folder) {
             result.warning.get_or_insert_with(|| "Skipped unsupported library path or symlink".into());
@@ -127,7 +136,7 @@ pub fn discover(selection: &Selection, cancel: &AtomicBool) -> Result<Discovery,
             result.warning.get_or_insert_with(|| format!("{path}: manifest too large"));
             continue;
         }
-        remaining = remaining.checked_sub(size).ok_or("Manifest budget exceeded; choose a subfolder under Advanced")?;
+        remaining = remaining.checked_sub(size).ok_or("Manifest budget exceeded; enter a subfolder or . for root under Advanced")?;
         let bytes = git.run(&["cat-file", "blob", blob], size)?;
         let manifest = String::from_utf8(bytes)
             .map_err(|_| "Invalid UTF-8 manifest".to_owned())

@@ -50,8 +50,11 @@ address directly. HTTPS certificate verification is required.
 The picker starts at the repository's default branch and looks for `library.json`.
 One library opens directly in preview. For several, choose by name and path.
 Use **Revision** to change branch or tag, or **Back → Advanced** for a manual
-ref (`refs/heads/main` or `refs/tags/release`) and optional subfolder. Preview
-reads manifests, not item records. It shows the name, origin, path, commit and
+ref (`refs/heads/main` or `refs/tags/release`) and optional subfolder. If the
+repository has too many manifests, enter `.` to preview only the root library
+or enter its subfolder to target a nested library. If a revision lookup fails,
+**Test & preview** retries that revision, or you can choose another from the list.
+Preview reads manifests, not item records. It shows the name, origin, path, commit and
 what travels with a shared project (including a local path if used).
 
 **Connect** fetches the selected library, checks the revision, validates the

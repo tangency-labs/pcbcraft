@@ -61,7 +61,18 @@ impl Picker {
         self.task.is_some()
     }
     pub(in crate::native_sources) fn can_submit(&self) -> bool {
-        !self.busy() && (self.found.is_none() || self.selected.is_some())
+        !self.busy() && (self.found.is_none() || self.selected.is_some() || self.retry_reference().is_some())
+    }
+    fn retry_reference(&self) -> Option<&str> {
+        let found = self.found.as_ref()?;
+        (found.commit.is_empty() && !found.reference.is_empty()).then_some(&found.reference)
+    }
+    pub(in crate::native_sources) fn test_input(&self, form: &Selection) -> Selection {
+        let mut input = form.clone();
+        if let Some(reference) = self.retry_reference() {
+            input.reference = reference.into();
+        }
+        input
     }
     pub(in crate::native_sources) fn cancel(&mut self) {
         if let Some((cancel, _)) = self.task.take() {
@@ -81,7 +92,13 @@ impl Picker {
             return Err("Discovery is already running".into());
         }
         let permit = Permit::acquire(&self.slot)?;
-        let references = self.found.take().map(|found| found.references);
+        // Keep the chooser across errors and cancellation, but invalidate the old preview immediately.
+        if let (Some(found), Some(input)) = (&mut self.found, &selection) {
+            let references = std::mem::take(&mut found.references);
+            *found = Discovery::default();
+            found.references = references;
+            found.reference.clone_from(&input.reference);
+        }
         self.selected = None;
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -92,12 +109,7 @@ impl Picker {
             .spawn(move || {
                 let result = match selection {
                     None => Reply::Folder(rfd::FileDialog::new().set_title("Choose Git repository").pick_folder()),
-                    Some(selection) => Reply::Found(discover(&selection, &worker).map(|mut found| {
-                        if let Some(references) = references {
-                            found.references = references;
-                        }
-                        found
-                    })),
+                    Some(selection) => Reply::Found(discover(&selection, &worker)),
                 };
                 drop(permit);
                 let _ = send.send(result);
@@ -135,7 +147,10 @@ impl Picker {
                             }
                         }
                         Ok(Reply::Folder(None)) => (),
-                        Ok(Reply::Found(Ok(found))) => {
+                        Ok(Reply::Found(Ok(mut found))) => {
+                            if let Some(previous) = self.found.take() {
+                                found.references = previous.references;
+                            }
                             self.selected = (found.libraries.len() == 1).then_some(0);
                             self.found = Some(found);
                             *error = None;
@@ -201,6 +216,7 @@ impl Picker {
                 });
                 if self.advanced {
                     form_fields(ui, form, enabled);
+                    ui.label("Enter . for the repository root only, or leave the subfolder blank to search.");
                 }
                 ui.label("Uses your local Git authentication. Leave the revision blank for the default branch.");
             }
@@ -214,6 +230,31 @@ impl Picker {
             folder: found.libraries.get(self.selected?)?.folder.clone(),
         })
     }
+}
+
+#[test]
+fn failed_revision_switch_retries_the_chosen_tag_without_a_stale_preview() {
+    let mut picker = Picker::default();
+    let mut initial = Discovery::default();
+    initial.reference = "refs/heads/stable".into();
+    initial.references = vec![initial.reference.clone(), "refs/tags/gone".into()];
+    initial.commit = "a".repeat(40);
+    initial.libraries.push(LibraryChoice { folder: String::new(), name: "Fixture".into(), id: "fixture".into() });
+    picker.found = Some(initial);
+    picker.selected = Some(0);
+    let form = default_selection();
+    let request = Selection { reference: "refs/tags/gone".into(), ..form.clone() };
+    // An unavailable origin forces a deterministic worker error without network access.
+    picker.start(&egui::Context::default(), Some(request.clone())).unwrap();
+    let (_, receive) = picker.task.take().unwrap();
+    assert!(matches!(receive.recv().unwrap(), Reply::Found(Err(_))));
+    assert!(picker.preview().is_none() && picker.selection(&form).is_none());
+    assert!(picker.found.as_ref().unwrap().libraries.is_empty());
+    assert_eq!(picker.found.as_ref().unwrap().references, ["refs/heads/stable", "refs/tags/gone"]);
+    assert!(picker.can_submit());
+    assert_eq!(picker.test_input(&form).reference, request.reference);
+    assert!(picker.back());
+    assert!(picker.test_input(&form).reference.is_empty());
 }
 
 #[test]
