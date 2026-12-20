@@ -448,10 +448,18 @@ impl Project {
     /// its end legs can sweep across a marker, and a marker on a wire joins the two nets. Wires
     /// listed in `moved` move on purpose with a selection and are left to the user, as are
     /// wires whose drawn route did not change. Compare original net membership because a marker
-    /// can move onto a leg shared by the old and new routes.
-    pub(crate) fn check_followed_wires(&self, before: &Project, moved: &BTreeSet<String>) -> Result<(), CommandError> {
+    /// can move onto a leg shared by the old and new routes. Where `landing` accepts joined nets, a
+    /// marker exactly where a moved pin landed is one of those joins.
+    pub(crate) fn check_followed_wires(&self, before: &Project, moved: &BTreeSet<String>, landing: Landing) -> Result<(), CommandError> {
         let nets = before.connectivity();
-        let markers: Vec<_> = self.wire_markers().map(|(end, name, at, _)| (end, name, at)).collect();
+        let accepted: BTreeSet<(i64, i64)> = if landing.join_nets {
+            let pins = self.symbols().iter().flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()));
+            pins.filter(|&(pin, at)| before.terminal_position(pin).is_some_and(|old| old != at)).map(|(_, at)| (at.x_nm, at.y_nm)).collect()
+        } else {
+            BTreeSet::new()
+        };
+        let markers: Vec<_> =
+            self.wire_markers().map(|(end, name, at, _)| (end, name, at)).filter(|(_, _, at)| !accepted.contains(&(at.x_nm, at.y_nm))).collect();
         // A wire that is unchanged and whose ends cannot have moved keeps its route; only the
         // rest are resolved and compared, so a drag frame does not route every wire twice.
         let ends = MovedEnds::between(before, self);

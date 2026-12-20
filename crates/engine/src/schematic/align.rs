@@ -860,7 +860,7 @@ impl Project {
                 next.sheet_mut().connectivity = Arc::default();
                 next.named_graph = Arc::default();
                 if !allowed {
-                    next.check_followed_wires(self, &followed)?;
+                    next.check_followed_wires(self, &followed, landing)?;
                 }
                 Ok(next)
             }),

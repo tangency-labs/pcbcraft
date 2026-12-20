@@ -180,21 +180,13 @@ impl Project {
         revision: u64,
         landing: Landing,
     ) -> Result<Self, CommandError> {
-        let mut next = self.retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?;
-        if landing.connect_pins {
-            let mut edit = Edit::new(&next, revision);
-            let mut connections = None;
-            edit.link_touching_pins(self, &self.symbols().get(index).map(|symbol| symbol.ordinal).into_iter().collect(), &mut connections)?;
-            if let Some(connections) = connections {
-                connections.review(landing)?;
-            }
-            if edit.project.wires.len() != next.wires.len() {
-                next = edit.finish(false)?;
-            }
-        }
+        let posed = self.symbols().get(index).map(|symbol| symbol.ordinal).into_iter().collect();
+        let next = self
+            .retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?
+            .linked_where_moved(self, &posed, revision, landing)?;
         let unchanged = BTreeSet::new();
         next.check_label_contacts(self, &[index], &unchanged)?;
-        next.check_followed_wires(self, &unchanged)?;
+        next.check_followed_wires(self, &unchanged, landing)?;
         Ok(next)
     }
 

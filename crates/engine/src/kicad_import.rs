@@ -1107,7 +1107,7 @@ impl Builder {
             if mirrored {
                 self.apply(
                     crate::MIRROR_SYMBOL,
-                    json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal"}),
+                    json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal", "connect_pins": false}),
                     "mirroring a symbol",
                 )?;
             }

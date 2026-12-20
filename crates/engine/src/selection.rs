@@ -344,8 +344,9 @@ impl Selection {
         if !disconnect {
             self.check_selected_label_contacts(&base, &moved)?;
         }
+        let healing = healing.into();
         let next = moved.healed(&base, revision, healing)?;
-        next.check_followed_wires(project, &self.wires)?;
+        next.check_followed_wires(project, &self.wires, healing.landing)?;
         Ok(next)
     }
 
@@ -534,9 +535,12 @@ impl Selection {
             Arc::make_mut(&mut next.sheet_mut().wires)[index].bends = Some(bends);
         }
         let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, landing })?;
+        // `base` already has the reflected symbols, so their pins land against the original sheet.
+        let reflected = poses.iter().filter_map(|&(index, ..)| project.symbols().get(index)).map(|symbol| symbol.ordinal).collect();
+        let next = next.linked_where_moved(project, &reflected, revision, landing)?;
         self.check_stationary_power_contacts(project, &next)?;
         next.check_label_contacts(project, &poses.iter().map(|&(index, ..)| index).collect::<Vec<_>>(), &self.net_labels)?;
-        next.check_followed_wires(project, &self.wires)?;
+        next.check_followed_wires(project, &self.wires, landing)?;
         Ok(next)
     }
 

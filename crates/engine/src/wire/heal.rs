@@ -329,7 +329,8 @@ impl Edit {
     /// The pass behind [`Self::contacts`]. Each symbol whose terminals moved from `before`
     /// connects its pins to one unambiguous wire end, identity or interior at their exact points
     /// (a newly placed power terminal first captures its named contacts), and a two-pin part
-    /// whose pins both lie on one straight run replaces that run between them. Then moved pins
+    /// whose pins both lie on one straight run replaces that run between them, except where the run
+    /// ends on a pin that `landing` leaves apart. Then moved pins
     /// connect to the stationary pins they lie on, and moved free points attach to coincident
     /// pins through `connect_pins`. Errors: an ambiguous contact, a
     /// pin that joins two nets unless `landing` accepts it, a two-pin insertion that crosses a branch or meets overlapping wires, and any refusal of
@@ -409,9 +410,12 @@ impl Edit {
                 if spans.len() > 1 {
                     return Err(CommandError::InvalidParams("part insertion meets overlapping wires; heal them first".into()));
                 }
-                if let Some(&wire) = spans.first() {
+                // A run that ends on another part's pin can only be replaced by linking the two pins,
+                // so it stays whole when touching pins are left apart.
+                let apart = !landing.connect_pins && contacts.iter().flatten().any(|anchor| is_pin(*anchor));
+                if let Some(&wire) = spans.first().filter(|_| !apart) {
                     let net = self.anchor_end(Anchor::Split { wire, at: pins[0].1 });
-                    let known = connections.get_or_insert_with(|| Connections::new(&self.project));
+                    let known = connections.get_or_insert_with(|| Connections::new(&self.project, before));
                     let (a, b) = self.cut_pair(wire, pins[0].1, pins[1].1)?;
                     Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|w| w.endpoints != [a, b] && w.endpoints != [b, a]);
                     // A run that ended on another symbol's pin leaves the two pins touching.
@@ -431,7 +435,7 @@ impl Edit {
                 let anchor = if mutated { self.contact_at(point, symbol.ordinal, &mut query)? } else { initial_contact };
                 if let Some(anchor) = anchor.filter(|anchor| !is_pin(*anchor)) {
                     if let (Some(net), WireEndpoint::Terminal(pin)) = (self.anchor_end(anchor), pin) {
-                        connections.get_or_insert_with(|| Connections::new(&self.project)).connect(net, pin, point);
+                        connections.get_or_insert_with(|| Connections::new(&self.project, before)).connect(net, pin, point);
                     }
                     let other = self.resolve(anchor)?;
                     self.merge(other, pin)?;
@@ -1581,7 +1585,7 @@ impl Project {
             edit.finish(auto_heal)?
         };
         let moved = posed.healed(self, revision, healing)?;
-        moved.check_followed_wires(self, &BTreeSet::new())?;
+        moved.check_followed_wires(self, &BTreeSet::new(), healing.landing)?;
         Ok(moved)
     }
 }

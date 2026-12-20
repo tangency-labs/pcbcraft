@@ -4347,6 +4347,8 @@ const CATALOG: &[Command] = &[
             Param { required: false, ..SYMBOL_Y },
             EXPECTED_REVISION,
             AUTO_HEAL,
+            CONNECT_TOUCHING_PINS,
+            JOIN_NETS,
         ],
     },
     Command {
@@ -12451,10 +12453,11 @@ impl Session {
                 None,
                 false,
                 self.revision(),
-                wire::auto_heal(params),
+                wire::Healing::from_params(params),
             )?
         } else if project.symbols[index].rotation != rotation {
-            project.retained_symbol_pose(index, position, rotation, project.symbols[index].mirrored, self.revision(), wire::Landing::default())?
+            let landing = wire::Landing::from_params(params);
+            project.retained_symbol_pose(index, position, rotation, project.symbols[index].mirrored, self.revision(), landing)?
         } else {
             project.clone()
         };

@@ -67,12 +67,42 @@ struct Merge {
     at: Point,
 }
 
+/// Whether a net of `project` is one that an edit should not join to another without asking: it has
+/// a name or a hierarchical port, or it has a pin and besides that a wire or a pin of another
+/// symbol. A loose wire without a name is free to take, and so are the pins that one symbol draws
+/// on top of each other.
+fn established_net(project: &Project, index: usize) -> bool {
+    let graph = project.borrowed_electrical_connectivity();
+    let pins = &graph.nets[index];
+    // A zero-length wire only joins such stacked pins.
+    let wired = || {
+        graph.endpoints(index).any(|end| matches!(end, WireEndpoint::Junction(_)))
+            || project.wires.iter().any(|wire| {
+                let [a, b] = wire.endpoints;
+                graph.net_index_for_endpoint(a) == Some(index) && project.endpoint_position(a) != project.endpoint_position(b)
+            })
+    };
+    !graph.net_names(index).is_empty()
+        || graph.endpoints(index).any(|end| !matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Junction(_)))
+        || pins.windows(2).any(|pins| pins[0].symbol != pins[1].symbol)
+        || (!pins.is_empty() && wired())
+}
+
+/// What a review calls a net: its name, or its first pin when it has none.
+fn net_label(project: &Project, index: usize) -> Option<String> {
+    let graph = project.borrowed_electrical_connectivity();
+    let first = || graph.nets[index].first().map(|pin| crate::schematic::align::pin_name(project, *pin));
+    graph.borrowed_net_name(index).map(str::to_owned).or_else(first)
+}
+
 /// The connections that the landing pins of one edit make, compared with the nets before them.
 /// The graph is built once; connections are added on top of it, so that the edit's later pins see
 /// the earlier ones.
 pub(super) struct Connections {
     /// The edit before any pin connected, for its graph and references.
     project: Project,
+    /// The sheet before the edit, whose nets a name can already have joined in `project`.
+    before: Project,
     parents: BTreeMap<Group, Group>,
     /// Groups that became established through a connection.
     established: BTreeSet<Group>,
@@ -80,12 +110,12 @@ pub(super) struct Connections {
 }
 
 impl Connections {
-    /// Start from the nets of `project`.
-    pub(super) fn new(project: &Project) -> Self {
+    /// Start from the nets of `project`, an edit of `before`.
+    pub(super) fn new(project: &Project, before: &Project) -> Self {
         let mut project = project.clone();
         // Wires may have changed since the graph was last built.
         project.named_graph = Arc::default();
-        Self { project, parents: BTreeMap::new(), established: BTreeSet::new(), merges: Vec::new() }
+        Self { project, before: before.clone(), parents: BTreeMap::new(), established: BTreeSet::new(), merges: Vec::new() }
     }
 
     fn graph(&self) -> &Connectivity {
@@ -108,19 +138,28 @@ impl Connections {
         self.root(self.own(a)) == self.root(self.own(b))
     }
 
-    /// Whether joining a group to another one merges nets: it has a name or a hierarchical port, or
-    /// it has a pin and besides that a wire or a pin of another symbol. A loose wire without a name
-    /// is free to take, and so are the pins that one symbol draws on top of each other.
+    /// Whether joining a group to another one merges nets, as [`established_net`] says, also
+    /// through a connection added so far.
     fn is_established(&self, group: Group) -> bool {
-        let Group::Net(index) = group else { return self.established.contains(&group) };
-        let graph = self.graph();
-        let pins = &graph.nets[index];
-        let wired = || graph.endpoints(index).any(|end| matches!(end, WireEndpoint::Junction(_)));
-        self.established.contains(&group)
-            || !graph.net_names(index).is_empty()
-            || graph.endpoints(index).any(|end| !matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Junction(_)))
-            || pins.windows(2).any(|pins| pins[0].symbol != pins[1].symbol)
-            || (!pins.is_empty() && wired())
+        self.established.contains(&group) || matches!(group, Group::Net(index) if established_net(&self.project, index))
+    }
+
+    /// Note a merge that a name made before the pins were compared: `pin` landed on the point of a
+    /// label or power pin, which joins every contact there, so both are one net in the edit although
+    /// they were two before it. A pin that left its old net behind merges nothing.
+    fn note_named_merge(&mut self, end: WireEndpoint, pin: Terminal, at: Point) {
+        let (before, after) = (self.before.borrowed_electrical_connectivity(), self.graph());
+        let landed = WireEndpoint::Terminal(pin);
+        let (Some(a), Some(b)) = (before.net_index_for_endpoint(end), before.net_index_for_endpoint(landed)) else { return };
+        let net = after.net_index_for_endpoint(landed);
+        let followed = net.is_some() && before.endpoints(b).any(|other| other != landed && after.net_index_for_endpoint(other) == net);
+        if a == b || !followed || !established_net(&self.before, a) || !established_net(&self.before, b) {
+            return;
+        }
+        let nets = [a, b].map(|index| net_label(&self.before, index));
+        if !self.merges.iter().any(|merge| merge.at == at && merge.nets == nets) {
+            self.merges.push(Merge { nets, pin, at });
+        }
     }
 
     /// Connect `pin`, which lands at `at`, to `end`, and note it when that merges two established
@@ -129,18 +168,17 @@ impl Connections {
         let own = [self.own(end), self.own(WireEndpoint::Terminal(pin))];
         let [a, b] = own.map(|group| self.root(group));
         if a == b {
+            if own[0] == own[1] {
+                self.note_named_merge(end, pin, at);
+            }
             return false;
         }
         if self.is_established(a) && self.is_established(b) {
             // An endpoint in no net joined one through an earlier pin of the same edit. A net
             // without a name goes by its first pin.
-            let pin_name = |pin| crate::schematic::align::pin_name(&self.project, pin);
             let name = |group| match (group, self.root(group)) {
-                (Group::Net(index), _) | (_, Group::Net(index)) => {
-                    let graph = self.graph();
-                    graph.borrowed_net_name(index).map(str::to_owned).or_else(|| graph.nets[index].first().copied().map(pin_name))
-                }
-                (Group::End(WireEndpoint::Terminal(pin)), _) => Some(pin_name(pin)),
+                (Group::Net(index), _) | (_, Group::Net(index)) => net_label(&self.project, index),
+                (Group::End(WireEndpoint::Terminal(pin)), _) => Some(crate::schematic::align::pin_name(&self.project, pin)),
                 _ => None,
             };
             self.merges.push(Merge { nets: own.map(name), pin, at });
@@ -185,14 +223,27 @@ impl Project {
     /// Connect the pins of the symbols that `before` does not have, as a paste adds them, to the pins of
     /// its symbols at exactly the same point. Wires are left alone.
     pub(crate) fn landed(&self, before: &Project, landing: Landing) -> Result<Project, CommandError> {
+        let old: BTreeSet<u64> = before.symbols.iter().map(|symbol| symbol.ordinal).collect();
+        let new: BTreeSet<u64> = self.symbols.iter().map(|symbol| symbol.ordinal).filter(|ordinal| !old.contains(ordinal)).collect();
+        self.linked_where_moved(before, &new, 0, landing)
+    }
+
+    /// Connect the pins of the `moved` symbols, by ordinal, to the pins of the other symbols at
+    /// exactly the same point, unless they were there in `before`. Wires are left alone. Returns the
+    /// edit unchanged when nothing connects or `landing` leaves touching pins apart.
+    pub(crate) fn linked_where_moved(
+        &self,
+        before: &Project,
+        moved: &BTreeSet<u64>,
+        revision: u64,
+        landing: Landing,
+    ) -> Result<Project, CommandError> {
         if !landing.connect_pins {
             return Ok(self.clone());
         }
-        let old: BTreeSet<u64> = before.symbols.iter().map(|symbol| symbol.ordinal).collect();
-        let new: BTreeSet<u64> = self.symbols.iter().map(|symbol| symbol.ordinal).filter(|ordinal| !old.contains(ordinal)).collect();
-        let mut edit = Edit::new(self, 0);
+        let mut edit = Edit::new(self, revision);
         let mut connections = None;
-        edit.link_touching_pins(before, &new, &mut connections)?;
+        edit.link_touching_pins(before, moved, &mut connections)?;
         if let Some(connections) = connections {
             connections.review(landing)?;
         }
@@ -244,7 +295,7 @@ impl Edit {
         }
         // The markers as they lie after the move.
         self.attachments = self.project.wire_attachment_policy();
-        let connections = connections.get_or_insert_with(|| Connections::new(&self.project));
+        let connections = connections.get_or_insert_with(|| Connections::new(&self.project, before));
         for ((x_nm, y_nm), (landed, fixed)) in contacts {
             let at = Point { x_nm, y_nm };
             for stack in [&landed, &fixed] {
