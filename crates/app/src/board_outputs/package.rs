@@ -415,10 +415,10 @@ mod native {
                 None => PublishError::Failed(message),
             });
         }
-        let (cleanup, parent_fd) = stage.clean();
+        let (cleanup, parent_lock) = stage.clean();
         let warnings: Vec<_> = [
             cleanup.err().map(|err| format!("staging cleanup failed: {err}")),
-            sync(&parent_fd).err().map(|err| format!("syncing the destination directory failed: {err}")),
+            sync(parent_lock.file()).err().map(|err| format!("syncing the destination directory failed: {err}")),
         ]
         .into_iter()
         .flatten()
