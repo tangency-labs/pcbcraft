@@ -22,7 +22,7 @@ pub const EXPORT_TEST_POINT_PLOT: &str = "pcb.export_test_point_plot";
 
 /// Fixed two-point radius in page space, independent of the land and board sizes.
 fn dot(page: &mut Page, [x, y]: [f64; 2]) {
-    const QUADRANT: [[f64; 2]; 4] = [[2., 0.], [1.84776, 0.76537], [1.41421, 1.41421], [0.76537, 1.84776]];
+    const QUADRANT: [[f64; 2]; 4] = [[2., 0.], [1.84776, 0.76537], [std::f64::consts::SQRT_2; 2], [0.76537, 1.84776]];
     let vertices = (0..4).flat_map(|turn| {
         QUADRANT.map(|[a, b]| match turn {
             0 => [x + a, y + b],
