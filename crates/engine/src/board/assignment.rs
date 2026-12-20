@@ -510,13 +510,41 @@ impl Bounds {
             max_y: self.max_y.max(point.y_nm),
         }
     }
+
+    /// Grow the bounds to contain a square of half-side `half_nm` around `point`: the ink of a
+    /// stroke centred on that point. A non-positive `half_nm` includes just the point.
+    fn include_stroked(self, point: Point, half_nm: i64) -> Self {
+        let half = half_nm.max(0);
+        self.include(Point { x_nm: point.x_nm.saturating_sub(half), y_nm: point.y_nm.saturating_sub(half) })
+            .include(Point { x_nm: point.x_nm.saturating_add(half), y_nm: point.y_nm.saturating_add(half) })
+    }
+}
+
+/// The stroke width a placed footprint graphic is drawn with. A graphic without its own width
+/// (the rectangles of a footprint definition) is drawn at the default silkscreen width when it
+/// is silkscreen, as fabrication output plots it, and otherwise has no stroke.
+fn placed_stroke_nm(graphic: &super::view::GraphicView) -> i64 {
+    graphic.stroke_nm.unwrap_or(if graphic.purpose == definition::GraphicPurpose::Silkscreen { super::fabrication::DEFAULT_SILK_NM } else { 0 })
+}
+
+/// The local bounds of a footprint placed at the origin, from its pads' physical copper extent
+/// (`lands`, the outward-rounded bounds of every copper land, and the pad centres) and its graphics,
+/// given as centreline `points` with a `stroke_nm` width. Each graphic point is grown by half its
+/// stroke width, rounded up, so the bounds cover the drawn ink rather than the centreline. A
+/// non-positive width adds no ink. Curves are covered as far as their sampled points reach.
+fn footprint_bounds<'a>(lands: impl IntoIterator<Item = Point>, graphics: impl IntoIterator<Item = (&'a [Point], i64)>) -> Bounds {
+    let bounds = lands.into_iter().fold(Bounds::default(), Bounds::include);
+    graphics.into_iter().fold(bounds, |bounds, (points, stroke_nm)| {
+        let half = stroke_nm.max(0).saturating_add(1) / 2;
+        points.iter().fold(bounds, |bounds, &point| bounds.include_stroked(point, half))
+    })
 }
 
 /// Origin offsets from the anchor, before group rotation, for footprints with local `bounds`
 /// placed in order into a near-square grid (`ceil(sqrt(n))` columns). Each column is as wide
 /// and each row as tall as its own largest footprint, with [`GROUP_GAP_NM`] between bounds, so
 /// one large part widens only its own column and row. The first footprint sits on the anchor.
-/// Identical symmetric footprints get the same pitch as a uniform grid.
+/// Identical symmetric footprints get a uniform pitch: twice their extent plus the gap.
 fn grid_offsets(bounds: &[Bounds]) -> Vec<(i64, i64)> {
     let mut columns = 1usize;
     while columns * columns < bounds.len() {
@@ -633,17 +661,16 @@ impl Session {
                 .append(assignment.footprint(id, Point { x_nm: 0, y_nm: 0 }))
                 .map_err(|error| CommandError::InvalidParams(error.into()))?;
         }
-        // Each footprint's local bounds cover every resolved pad and technical graphic, including
-        // off-center origins. This is an initial arrangement, not an electrical clearance check.
+        // Each footprint's local bounds cover every resolved pad's copper and every technical
+        // graphic's stroke, including off-center origins. This is an initial arrangement, not an
+        // electrical clearance check.
         let mut bounds = Vec::with_capacity(components.len());
         if let Some(board) = next.board_view(target) {
             for footprint in board.footprints().skip(start) {
-                let points = footprint
-                    .pads
-                    .iter()
-                    .flat_map(|pad| pad.copper_lands().flat_map(|land| land.corners).chain(std::iter::once(pad.center)))
-                    .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
-                bounds.push(points.fold(Bounds::default(), Bounds::include));
+                let lands =
+                    footprint.pads.iter().flat_map(|pad| pad.copper_lands().flat_map(|land| land.bounds_points()).chain(std::iter::once(pad.center)));
+                let graphics = footprint.graphics.iter().map(|graphic| (graphic.points.as_slice(), placed_stroke_nm(graphic)));
+                bounds.push(footprint_bounds(lands, graphics));
             }
         }
         bounds.resize(components.len(), Bounds::default());

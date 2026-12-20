@@ -462,6 +462,36 @@ fn group_grid_sizes_each_column_and_row_by_its_own_footprints() {
     assert!(offsets[2].0 < 100_000_000);
 }
 
+/// Graphic bounds cover the stroke's ink, not just its centreline, so thick off-centre artwork
+/// keeps the gap between neighbours.
+#[test]
+fn group_grid_spaces_stroked_graphics_by_their_ink() {
+    let mm = |v: i64| v * 1_000_000;
+    let at = |x: i64, y: i64| Point { x_nm: x, y_nm: y };
+    // A 20 mm line right of the origin, drawn 5 mm wide. By centreline alone the bounds are 0..20 mm
+    // and the second footprint lands 22 mm along, so the 5 mm strokes would overlap by 3 mm.
+    let line = [at(0, 0), at(mm(20), 0)];
+    let stroked = footprint_bounds([], [(&line[..], mm(5))]);
+    assert_eq!(stroked, Bounds { min_x: -mm(5) / 2, max_x: mm(20) + mm(5) / 2, min_y: -mm(5) / 2, max_y: mm(5) / 2 });
+    let offsets = grid_offsets(&[stroked; 2]);
+    assert_eq!(offsets[1], (mm(27), 0));
+    // The inked edges are exactly the gap apart.
+    let (first_right, second_left) = (stroked.max_x, offsets[1].0 + stroked.min_x);
+    assert_eq!(second_left - first_right, GROUP_GAP_NM);
+    // An odd stroke width rounds the half outward; no stroke and a non-positive one add nothing.
+    assert_eq!(footprint_bounds([], [(&line[..], 3)]).max_x, mm(20) + 2);
+    for stroke in [0, -4] {
+        assert_eq!(footprint_bounds([], [(&line[..], stroke)]), Bounds { min_x: 0, max_x: mm(20), min_y: 0, max_y: 0 });
+    }
+    // Pad lands count as given, alongside the graphics.
+    let with_pad = footprint_bounds([at(-mm(3), -mm(1)), at(-mm(1), mm(1))], [(&line[..], mm(5))]);
+    assert_eq!((with_pad.min_x, with_pad.min_y, with_pad.max_y), (-mm(3), -mm(5) / 2, mm(5) / 2));
+    // Identical symmetric footprints now grow by one stroke width over a centreline pitch.
+    let square = [at(-mm(1), -mm(1)), at(mm(1), -mm(1)), at(mm(1), mm(1)), at(-mm(1), mm(1))];
+    let outline = footprint_bounds([], [(&square[..], 200_000)]);
+    assert_eq!(grid_offsets(&[outline; 2])[1].0, mm(2) + GROUP_GAP_NM + 200_000);
+}
+
 /// A group that runs past the coordinate range names its size, its anchor and the side it crossed.
 #[test]
 fn group_placement_out_of_range_names_size_and_direction() {
