@@ -1369,6 +1369,14 @@ pub(super) fn show(
         unit,
         moved.map(|(draft, _)| (draft.footprint.as_str(), &pose as &dyn Fn(Point) -> Point)),
     );
+    // A tied capacitor shows how far it is from its pins while it or its part is selected or moved.
+    let shown_at = |footprint: &FootprintView<'static>| {
+        let draft = shown.filter(|draft| draft.footprint == footprint.id)?;
+        let mut footprint = footprint.clone();
+        preview(&mut footprint, draft, project.setup());
+        Some(footprint)
+    };
+    crate::decoupling_ties::paint(&p, rect, camera, unit, project.decoupling_shown(footprints, &state.selection, shown_at));
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
     crate::board_dimension::paint(ui, rect, camera, &state.dimension);
     if footprints.is_empty()

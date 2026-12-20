@@ -228,7 +228,7 @@ fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
 
 /// Two 0402 resistors on the routable board with two accepted nets: terminal 1 to terminal 1
 /// and terminal 2 to terminal 2, so copper can be refused for joining them.
-fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
+pub(super) fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
     routable_connected("resistor-0402", 10_160_000, &["1", "2"], 2)
 }
 

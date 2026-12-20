@@ -270,6 +270,7 @@ impl PcbApp {
         let mut net_rules = false;
         let mut via_net_pick = None;
         let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
+        let mut decoupling_edit: Option<serde_json::Value> = None;
         // The Net Inspector or Comments takes the Properties slot while open, as in the schematic.
         let mut inspector_action = None;
         let (properties, collapse) = if self.net_inspector.open {
@@ -516,6 +517,11 @@ impl PcbApp {
                         }
                         items => property(ui, "Selected footprints", &items.len().to_string()),
                     });
+                    if let [footprint] = selected.as_slice() {
+                        let enabled = settings_enabled && !state.editing_footprint();
+                        decoupling_edit =
+                            crate::decoupling_ties::placement_constraints(ui, &project, target, footprint, (unit, view_id, revision), enabled);
+                    }
                     if selected.is_empty()
                         && let Some(via) = properties::sole_via(target, &state.tracks.selected)
                     {
@@ -592,6 +598,12 @@ impl PcbApp {
         }
         if let Some(request) = outline_corners_pick {
             self.begin_outline_corners(request);
+        }
+        // Placement constraints edit through the Decoupling form's command, one undo step each.
+        if let Some(mut params) = decoupling_edit {
+            params["expected_revision"] = serde_json::json!(revision);
+            self.run(pcbcraft_engine::decoupling::EDIT, &params);
+            self.repaint_editors(ui.ctx());
         }
         if let Some((ids, selection)) = via_net_pick
             && let Some(source) = input
