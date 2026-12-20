@@ -845,7 +845,9 @@ impl State {
             && self.draft.as_ref().is_none_or(|draft| draft.points.len() <= 1)
     }
     fn first_only(&self) -> bool {
-        self.preview_next_section || self.next_section_hovered || self.next_section_menu_hovered
+        self.planning.pending_first_only().unwrap_or_else(|| {
+            !self.preparation.committing() && (self.preview_next_section || self.next_section_hovered || self.next_section_menu_hovered)
+        })
     }
 
     pub(super) fn prepare_first_shove(&mut self, ctx: &egui::Context, routing: RoutingPreferences, hatch: bool) {
@@ -1915,6 +1917,20 @@ fn width_px(camera: &Camera, rect: Rect, width_nm: i64) -> f32 {
     (camera.screen(Point { x_nm: width_nm, y_nm: 0 }, rect) - camera.screen(Point { x_nm: 0, y_nm: 0 }, rect)).length()
 }
 
+fn primary_release_modifiers(ui: &Ui) -> egui::Modifiers {
+    ui.input(|input| {
+        input
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerButton { button: PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(input.modifiers)
+    })
+}
+
 /// Shift places the next previewed section unless the same click carries a routing modifier
 /// that already includes Shift (continue past contact, or remove loops when finishing).
 fn places_next_section(modifiers: egui::Modifiers, routing: RoutingPreferences) -> bool {
@@ -2253,19 +2269,9 @@ pub(super) fn interact(
         drag_segment,
     } = state.take_key_requests();
     if state.preparation.committing() || state.planning.committing() {
-        let modifiers = ui.input(|input| {
-            input
-                .events
-                .iter()
-                .rev()
-                .find_map(|event| match event {
-                    egui::Event::PointerButton { button: PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
-                    _ => None,
-                })
-                .unwrap_or(input.modifiers)
-        });
+        let modifiers = primary_release_modifiers(ui);
         if finish || (response.double_clicked() && !places_next_section(modifiers, routing)) {
-            let held = finish_remove_loops_modifier || routing.remove_loops_modifier.matches(modifiers);
+            let held = if finish { finish_remove_loops_modifier } else { routing.remove_loops_modifier.matches(modifiers) };
             state.planning.finish_pending_vertex(routing.modifier_loop_removal && held);
         }
         if crate::board_canvas::secondary_pressed_here(response) {
@@ -2570,8 +2576,8 @@ pub(super) fn interact(
 
         if finish || action == Some(RouteAction::Finish) {
             if let Some(draft) = state.draft.take() {
-                let remove_loops_modifier =
-                    routing.modifier_loop_removal && (finish_remove_loops_modifier || routing.remove_loops_modifier.matches(click_modifiers));
+                let held = if finish { finish_remove_loops_modifier } else { routing.remove_loops_modifier.matches(click_modifiers) };
+                let remove_loops_modifier = routing.modifier_loop_removal && held;
                 if draft.shove_prefix_dirty
                     && let Some(&head) = draft.points.last()
                 {
@@ -3811,11 +3817,10 @@ pub(super) fn prepare_preview(
             if let Some(radius_nm) = state.corner_radius.requested() {
                 params["corner_radius_nm"] = json!(radius_nm);
             }
-            let remove_loops_modifier = state.planning.pending_modifier().unwrap_or_else(|| {
-                !state.radius.approaching()
-                    && routing.modifier_loop_removal
-                    && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers))
-            });
+            let remove_loops_modifier = state
+                .planning
+                .pending_modifier()
+                .unwrap_or_else(|| routing.modifier_loop_removal && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers)));
             // A captured click can outlive the hover, or the planner can stop short of it.
             let destination = if state.planning.committing() {
                 draft.pending_contact.as_ref().filter(|(at, ..)| Some(at) == path.last()).and_then(|(_, _, net)| net.net_id)
@@ -3832,7 +3837,7 @@ pub(super) fn prepare_preview(
                 landed.adopt_path(path, state.width_nm, plan.narrowed);
                 landed.route_command(params, remove_loops_modifier)
             } else {
-                draft.route_command(params, remove_loops_modifier && path.len() == draft.points.len())
+                draft.route_command(params, remove_loops_modifier && !state.radius.approaching() && path.len() == draft.points.len())
             };
             if state.preparation.request(edit, active.map(str::to_owned), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), false).is_ok()
             {

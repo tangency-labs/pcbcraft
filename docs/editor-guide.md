@@ -1762,14 +1762,17 @@ three modes is enabled):
   on the net, holding the chosen placement modifier (customizable in **Preferences → PCB
   Editor**, preventing collision with **Ctrl**, **Shift**, and the continue-past-contact
   modifier) on a route-finishing click or **Enter** removes the redundant old loop in the
-  same undo step.
+  same undo step. This also applies to the click that places an ordinary route onto a
+  selected circle guide, before you start the guided arc.
 - **Post-placement "Remove loops from last route" shortcut** (default **off**;
   customizable in **Preferences → Shortcuts**, default **Alt+L**): whenever an interactive
   route finishes without loop removal, the editor remembers that route's tracks, vias, and
   board revision until the next board edit or Undo. Pressing the shortcut runs
   cleanup on just that recorded route as one separate undo step (the first Undo restores the old span while
   keeping the new route; a second Undo removes the new route). If no eligible last route
-  exists, it leaves the board unchanged and shows a brief status hint.
+  exists, it leaves the board unchanged and shows a brief status hint. If cleanup makes
+  no change because it would need to remove vias, you can turn on **Remove loops with
+  vias** and retry the shortcut before making another edit.
 
 To keep intentional power or ground rings even when Automatic loop removal is on (or force
 loop removal on a specific net when Automatic is off), set the per-net **Loop removal**

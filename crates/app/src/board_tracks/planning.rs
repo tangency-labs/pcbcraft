@@ -10,7 +10,9 @@ use pcbcraft_engine::{
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     /// Commit an ordinary route approach before continuing along its selected guide.
-    CircleEntry,
+    CircleEntry {
+        remove_loops_modifier: bool,
+    },
     Vertex {
         finish: bool,
         remove_loops_modifier: bool,
@@ -20,6 +22,15 @@ pub(super) enum Action {
         finish_if_single: bool,
     },
     Via(String),
+}
+
+impl Action {
+    pub(super) fn cleanup_held(&self) -> bool {
+        match self {
+            Self::Vertex { remove_loops_modifier, .. } | Self::CircleEntry { remove_loops_modifier } => *remove_loops_modifier,
+            Self::NextSection { .. } | Self::Via(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -329,11 +340,16 @@ impl Planning {
     pub(super) fn committing(&self) -> bool {
         self.wanted.as_ref().is_some_and(|w| w.action.is_some())
     }
+    /// A next-section replan becomes a Vertex but still represents the captured partial click.
+    pub(super) fn pending_first_only(&self) -> Option<bool> {
+        let wanted = self.wanted.as_ref()?;
+        Some(matches!(wanted.action.as_ref()?, Action::NextSection { .. }) || wanted.first_section_replan)
+    }
     /// Only hover samples live keys. A pending click owns both positive and negative intent.
     pub(super) fn pending_modifier(&self) -> Option<bool> {
         let wanted = self.wanted.as_ref()?;
         let action = wanted.action.as_ref()?;
-        Some(wanted.finish_remove_loops_modifier || matches!(action, Action::Vertex { remove_loops_modifier: true, .. }))
+        Some(wanted.finish_remove_loops_modifier || action.cleanup_held())
     }
     /// An explicit finish after a nonfinishing click revises the terminal contact, not
     /// closures earlier on the captured leg. Keep this distinction through a section replan.
@@ -654,11 +670,7 @@ impl Planning {
                     }
                 }
                 let mut action = wanted.action.take()?;
-                let existing_modifier = match action {
-                    Action::Vertex { remove_loops_modifier, .. } => remove_loops_modifier,
-                    Action::CircleEntry | Action::NextSection { .. } | Action::Via(_) => false,
-                };
-                let remove_loops_modifier = existing_modifier || wanted.finish_remove_loops_modifier;
+                let remove_loops_modifier = action.cleanup_held() || wanted.finish_remove_loops_modifier;
                 if let Action::NextSection { finish_if_single } = action {
                     let finish = if adjusted { wanted.finish_requested } else { wanted.finish_requested || finish_if_single };
                     action = Action::Vertex { finish, remove_loops_modifier };
@@ -1283,6 +1295,28 @@ mod tests {
             }
             let ink = shove_ink(full, now, &[], |m| m.via, true);
             assert_eq!(ink[&full[0].via].last().unwrap().1, if first { PreviewState::CommitHatched } else { PreviewState::DeferredDimmed });
+            let mut state = State { planning: p, ..Default::default() };
+            let ctx = egui::Context::default();
+            for (action, remaining, partial) in [
+                (Action::Vertex { finish: true, remove_loops_modifier: true }, shift, false),
+                (Action::Vertex { finish: false, remove_loops_modifier: false }, shift, false),
+                (Action::NextSection { finish_if_single: false }, egui::Modifiers::NONE, true),
+            ] {
+                state.planning.request(
+                    &draft,
+                    view.board.target.unwrap(),
+                    goal,
+                    Bend { posture: Posture::Orthogonal, flipped: false },
+                    sizes,
+                    Some(action),
+                );
+                ctx.input_mut(|i| i.modifiers = remaining);
+                state.prepare_first_shove(&ctx, manual, true);
+                assert_eq!(state.first_only(), partial);
+                let moves = state.planning.immediate(&draft, sizes.0, state.first_only()).1;
+                assert_eq!(moves.len(), usize::from(first || !partial));
+                state.planning.wanted.as_mut().unwrap().action = None;
+            }
         }
     }
 

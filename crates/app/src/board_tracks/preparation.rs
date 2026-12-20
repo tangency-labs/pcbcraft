@@ -536,7 +536,8 @@ impl PcbApp {
                 match result {
                     Ok(planning::Adoption { points, narrowed, replacements, via_moves, action }) => {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
-                            let original = matches!(action, planning::Action::CircleEntry).then(|| draft.clone());
+                            let circle_entry = matches!(action, planning::Action::CircleEntry { .. });
+                            let original = circle_entry.then(|| draft.clone());
                             let fixed_finish = points.len() == draft.points.len();
                             let preserved = draft.preserved_segments.len();
                             let preserve = draft.adopt_path(points, sizes.0, narrowed);
@@ -546,10 +547,9 @@ impl PcbApp {
                             tracks.last_preview = None;
                             self.message = None;
                             match action {
-                                planning::Action::Vertex { finish: true, .. } | planning::Action::CircleEntry => {
-                                    let circle_entry = matches!(action, planning::Action::CircleEntry);
+                                planning::Action::Vertex { finish: true, .. } | planning::Action::CircleEntry { .. } => {
                                     let landing = draft.points.last().copied();
-                                    let remove_loops_modifier = matches!(action, planning::Action::Vertex { remove_loops_modifier: true, .. });
+                                    let remove_loops_modifier = action.cleanup_held();
                                     let net_override = target
                                         .zip(draft.route_net.net_id)
                                         .map_or(NetLoopOverride::Default, |(board, net)| self.board_appearance.net_loop_override(board, net));
@@ -676,12 +676,19 @@ impl PcbApp {
                         tracks.pair.published();
                         tracks.bundle.published();
                         self.message = None;
-                        tracks.last_route = last;
+                        // A no-op cleanup publishes no revision. Keep the receipt for a retry
+                        // with different via settings, but never carry it across edits or boards.
+                        tracks.last_route = last.or_else(|| tracks.last_route.take().filter(|r| r.matches(target, self.session.revision())));
                         if matches!(command, pcbcraft_engine::ADD_TRACKS | pcbcraft_engine::RESHAPE_TRACKS) {
                             self.loop_notice = report.as_ref().and_then(loop_preservation_notice);
                         } else if command == "last route" {
                             self.loop_notice = report.as_ref().and_then(loop_preservation_notice).or_else(|| {
-                                report.as_ref().is_some_and(|r| !r.changed()).then(|| "No redundant loop found on the last route.".to_owned())
+                                let report = report.as_ref().filter(|r| !r.changed())?;
+                                Some(if report.kept_vias.is_empty() {
+                                    "No redundant loop found on the last route.".into()
+                                } else {
+                                    "Loop kept: enable Remove loops with vias to retry.".into()
+                                })
                             });
                         }
                         changed = true;

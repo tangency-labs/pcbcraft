@@ -3737,18 +3737,30 @@ impl PcbApp {
             }
             self.views.active.board.tracks.drag_segment_requested = self.keymap.consume(ctx, keymap::BOARD_DRAG_TRACK);
             if self.views.active.board.tracks.tool {
-                let remove_mod = self.preferences.routing.remove_loops_modifier;
-                let remove_mod_held = self.preferences.routing.modifier_loop_removal && ctx.input(|i| remove_mod.matches(i.modifiers));
-                let enter_keys = if remove_mod_held { ctx.input(|i| i.modifiers) } else { route_keys };
+                let routing = self.preferences.routing;
                 let corners = self.keymap.consume(ctx, keymap::BOARD_ROUTE_CORNERS);
                 let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_UP, true));
                 let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_DOWN, true));
                 let tracks = &mut self.views.active.board.tracks;
                 tracks.corners_requested = corners;
                 tracks.corner_radius.steps += i32::from(larger) - i32::from(smaller);
-                let enter = ctx.input_mut(|i| i.consume_key(enter_keys, Key::Enter));
-                tracks.finish_requested = enter;
-                tracks.finish_remove_loops_modifier = enter && remove_mod_held;
+                // The frame can end with different modifiers than the Enter press. Consume
+                // eligible presses like consume_key, retaining the first press's exact intent.
+                let mut enter = None;
+                ctx.input_mut(|i| {
+                    i.events.retain(|event| {
+                        let egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } = event else { return true };
+                        let held = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(*modifiers);
+                        let bypass = Modifiers { ctrl: modifiers.ctrl, ..Modifiers::NONE };
+                        if held || modifiers.matches_logically(bypass) {
+                            enter.get_or_insert(held);
+                            return false;
+                        }
+                        true
+                    });
+                });
+                tracks.finish_requested = enter.is_some();
+                tracks.finish_remove_loops_modifier = enter.unwrap_or(false);
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));

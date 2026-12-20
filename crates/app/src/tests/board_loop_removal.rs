@@ -601,11 +601,20 @@ fn continued_off_contact_survives_reenable_and_later_cleanup() {
 #[test]
 fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
     for pending in [false, true] {
-        check_interior_closure(pending);
+        for held in [true, false] {
+            check_interior_closure(pending, held);
+        }
     }
 }
 
-fn check_interior_closure(pending: bool) {
+fn enter_then_change_modifiers(h: &mut Harness<'_, PcbApp>, modifiers: Modifiers, later: Modifiers) {
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.event(egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers });
+    h.event(egui::Event::ModifiersChanged(later));
+    h.step();
+}
+
+fn check_interior_closure(pending: bool, held: bool) {
     let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     let a = p(2_540_000, -5_080_000);
     let b = p(7_620_000, a.y_nm);
@@ -640,7 +649,15 @@ fn check_interior_closure(pending: bool) {
         assert_eq!(fixed.last(), Some(&c));
         assert!(!fixed.contains(&b));
     }
-    h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, Key::Enter);
+    let chord = Modifiers::ALT | Modifiers::SHIFT;
+    if !held {
+        enter_then_change_modifiers(&mut h, Modifiers::NONE, chord);
+        h.run_steps(40);
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert_eq!(tracks(&h).iter().filter(|t| t.start == detour || t.end == detour).count(), 2);
+        return;
+    }
+    enter_then_change_modifiers(&mut h, chord, Modifiers::NONE);
     wait_for_loop_preview(&mut h);
     let preview = h
         .state()
@@ -721,6 +738,14 @@ fn stationary_via_uses_its_own_toggle_and_backspace_history() {
 
 #[test]
 fn circle_approach_publishes_the_previewed_loop_cleanup() {
+    for (manual, held, cancel, closed_off) in
+        [(false, false, false, false), (true, true, false, false), (true, false, false, false), (true, true, true, false), (true, true, false, true)]
+    {
+        check_circle_approach(manual, held, cancel, closed_off);
+    }
+}
+
+fn check_circle_approach(manual: bool, held: bool, cancel: bool, closed_off: bool) {
     let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     let a = p(2_540_000, -5_080_000);
     let b = p(12_700_000, a.y_nm);
@@ -734,6 +759,11 @@ fn circle_approach_publishes_the_previewed_loop_cleanup() {
     for point in [a, p(a.x_nm, -8_890_000), p(b.x_nm, -8_890_000)] {
         click_route(&mut h, point);
     }
+    h.state_mut().preferences.routing.modifier_loop_removal = manual;
+    if closed_off {
+        h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+        h.run();
+    }
     click_route_with_modifiers(&mut h, b, Modifiers::ALT);
     right_click_route(&mut h, b);
     click(&mut h, "Follow circle");
@@ -741,19 +771,32 @@ fn circle_approach_publishes_the_previewed_loop_cleanup() {
     assert!(h.state().views.active.board.tracks.radius.approaching());
     let aim = p(16_000_000, -7_620_000);
     h.hover_at(at(&h, aim));
-    wait_for_loop_preview(&mut h);
-    assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_some());
-    h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+    if !closed_off {
+        wait_for_loop_preview(&mut h);
+        assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_some());
+        h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+    }
     h.run_steps(40);
     assert!(!h.state().preferences.routing.auto_remove_loops);
     assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_none());
-    right_click_route(&mut h, aim);
-    click_menu_item(&mut h, "Auto-clean up tracks");
-    assert!(h.state().preferences.routing.auto_remove_loops);
-    assert!(h.state().views.active.board.tracks.radius.approaching());
-    right_click_route(&mut h, aim);
-    click_menu_item(&mut h, "Remove loops with vias");
-    assert!(!h.state().preferences.routing.remove_loops_with_vias);
+    let chord = Modifiers::ALT | Modifiers::SHIFT;
+    if !manual {
+        right_click_route(&mut h, aim);
+        click_menu_item(&mut h, "Auto-clean up tracks");
+        assert!(h.state().preferences.routing.auto_remove_loops);
+        assert!(h.state().views.active.board.tracks.radius.approaching());
+        right_click_route(&mut h, aim);
+        click_menu_item(&mut h, "Remove loops with vias");
+        assert!(!h.state().preferences.routing.remove_loops_with_vias);
+    } else if held {
+        h.event(egui::Event::ModifiersChanged(chord));
+    }
+    if manual && (!held || closed_off) {
+        click_route_with_modifiers(&mut h, aim, if held { chord } else { Modifiers::NONE });
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert!(original.iter().all(|old| tracks(&h).iter().any(|t| t.id == old.id)));
+        return;
+    }
     h.hover_at(at(&h, aim));
     h.run_steps(60);
     let preview = h.state().views.active.board.tracks.loop_removal_preview_for_test().unwrap();
@@ -762,7 +805,22 @@ fn circle_approach_publishes_the_previewed_loop_cleanup() {
     assert_eq!(span.start, a);
     assert!(span.end.x_nm >= b.x_nm, "the approach can also run along the trunk");
     assert_eq!(h.state().session.revision(), revision);
-    click_route(&mut h, aim);
+    if cancel {
+        h.key_press(Key::Escape);
+        h.run_steps(40);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        return;
+    }
+    if held {
+        let pos = at(&h, aim);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: chord });
+        }
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(60);
+    } else {
+        click_route(&mut h, aim);
+    }
     assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
     let after = tracks(&h);
     assert!(!after.iter().any(|t| t.id == span.track));
@@ -891,7 +949,8 @@ fn modifier_finish_at_fixed_contact_only_cleans_the_terminal_span() {
                 h.step();
             }
         } else {
-            h.key_press_modifiers(modifiers, Key::Enter);
+            h.state_mut().preferences.routing.remove_loops_modifier = RouteClickModifier::CtrlShift;
+            enter_then_change_modifiers(&mut h, Modifiers::CTRL | Modifiers::SHIFT, Modifiers::NONE);
         }
         for _ in 0..300 {
             if h.state().views.active.board.tracks.painted_loop_preview() {
@@ -1082,7 +1141,7 @@ fn post_placement_shortcut_yields_to_an_exact_board_binding() {
 /// Remove loops with vias OFF preserves an old via loop; ON removes the redundant internal via and span.
 #[test]
 fn remove_loops_with_vias_controls_via_loop_removal() {
-    for (remove_vias, test_point) in [(false, false), (true, false), (true, true)] {
+    for (remove_vias, test_point, retry) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
         let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         let top = layer_named(&h, "Top");
         let bottom = layer_named(&h, "Bottom");
@@ -1115,7 +1174,9 @@ fn remove_loops_with_vias_controls_via_loop_removal() {
         }
         h.run();
 
-        h.state_mut().preferences.routing.auto_remove_loops = true;
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        h.state_mut().preferences.routing.auto_remove_loops = !retry;
+        h.state_mut().preferences.routing.post_placement_loop_removal = retry;
         h.state_mut().preferences.routing.remove_loops_with_vias = remove_vias;
 
         h.key_press(Key::X);
@@ -1128,7 +1189,25 @@ fn remove_loops_with_vias_controls_via_loop_removal() {
         click_route(&mut h, a2);
         assert_eq!(h.state().message, None);
 
-        if test_point {
+        if retry {
+            let placed = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+            let revision = h.state().session.revision();
+            h.key_press_modifiers(Modifiers::ALT, Key::L);
+            h.run_steps(40);
+            assert_eq!(h.state().session.revision(), revision);
+            assert_eq!(h.state().loop_notice.as_deref(), Some("Loop kept: enable Remove loops with vias to retry."));
+            assert!(h.state().views.active.board.tracks.last_route.is_some());
+            h.state_mut().preferences.routing.remove_loops_with_vias = true;
+            h.key_press_modifiers(Modifiers::ALT, Key::L);
+            h.run_steps(40);
+            assert_eq!(h.state().session.revision(), revision + 1);
+            assert!(vias(&h).is_empty());
+            assert!(h.state().views.active.board.tracks.last_route.is_none());
+            h.state_mut().run("edit.undo", &json!({}));
+            assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), placed);
+            h.state_mut().run("edit.undo", &json!({}));
+            assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        } else if test_point {
             assert_eq!(vias(&h).len(), 2);
             assert_eq!(h.state().loop_notice.as_deref(), Some("Loop kept: locked or protected copper"));
         } else if remove_vias {

@@ -390,7 +390,9 @@ pub(super) fn interact(
             spec.to,
             state.bend(),
             (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-            clicked.then_some(planning::Action::CircleEntry),
+            clicked.then(|| planning::Action::CircleEntry {
+                remove_loops_modifier: routing.modifier_loop_removal && routing.remove_loops_modifier.matches(primary_release_modifiers(ui)),
+            }),
         );
         return out;
     }
