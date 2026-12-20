@@ -1,6 +1,6 @@
-//! Read-only check that flags pairs of manufacturing outputs made from different coordinate origins.
+//! Read-only check that groups manufacturing outputs by physical frame.
 
-use super::{OriginRecord, record_schema};
+use super::{Frame, OriginRecord, record_schema};
 use crate::{
     CommandError, Session,
     board::fabrication::{read_manifest_from_zip, review::connectivity::MAX_TRANSPORT_BYTES},
@@ -8,11 +8,12 @@ use crate::{
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Compare recorded coordinate origins across manufacturing outputs without editing the project.
 pub const CHECK_OUTPUT_ORIGINS: &str = "pcb.check_output_origins";
-/// Finding code emitted once per pair of outputs made from different origins.
+/// Finding code emitted once per displaced frame.
 pub const MIXED_ORIGINS_CODE: &str = "mixed_origins";
 /// Maximum number of explicit output origin entries accepted in one command call.
 pub const MAX_OUTPUTS: usize = 64;
@@ -24,7 +25,8 @@ pub const MAX_OUTPUT_NAME: usize = 1024;
 #[serde(deny_unknown_fields)]
 pub struct OutputOrigin {
     pub name: String,
-    pub origin: OriginRecord,
+    #[serde(default, deserialize_with = "super::read_record")]
+    pub origin: Option<OriginRecord>,
 }
 
 impl OutputOrigin {
@@ -33,16 +35,22 @@ impl OutputOrigin {
         if self.name.is_empty() || self.name.len() > MAX_OUTPUT_NAME {
             return Err(format!("Output name must be 1 to {MAX_OUTPUT_NAME} bytes."));
         }
-        self.origin.validate()
+        self.origin.map_or(Ok(()), |origin| origin.validate())
     }
 }
 
-/// One pairwise mismatch between two outputs made from different coordinate origins.
+/// One displaced frame compared with the largest aligned group. Output and origin
+/// arrays are parallel, with the reference outputs first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MixedOriginFinding {
     pub code: &'static str,
-    pub outputs: [String; 2],
-    pub origins: [OriginRecord; 2],
+    pub severity: &'static str,
+    pub outputs: Vec<String>,
+    pub origins: Vec<OriginRecord>,
+    pub reference_count: usize,
+    /// Shift of the same feature in the displaced files, viewed from above (X right, Y up).
+    pub offset: crate::schematic::Point,
+    pub units: &'static str,
     pub message: String,
 }
 
@@ -51,31 +59,67 @@ pub struct MixedOriginFinding {
 pub struct OriginCheckReport {
     pub outputs: Vec<OutputOrigin>,
     pub findings: Vec<MixedOriginFinding>,
+    pub unverified: Vec<String>,
+    pub status: &'static str,
 }
 
-/// Compare every unordered pair of outputs in deterministic input order and emit one
-/// `mixed_origins` finding for each pair whose recorded origins differ.
+/// Group by the resolved physical origin, not the name used to select it. Break
+/// equal-size ties by board X then Y; sort names inside each group for stable warnings.
 pub fn check_output_origins(outputs: &[OutputOrigin]) -> OriginCheckReport {
-    let mut findings = Vec::new();
-    for (i, left) in outputs.iter().enumerate() {
-        for right in outputs.iter().skip(i + 1) {
-            if left.origin != right.origin {
-                findings.push(MixedOriginFinding {
-                    code: MIXED_ORIGINS_CODE,
-                    outputs: [left.name.clone(), right.name.clone()],
-                    origins: [left.origin, right.origin],
-                    message: format!(
-                        "Mixed coordinate origins: '{}' uses {}, while '{}' uses {}.",
-                        left.name,
-                        left.origin.describe(),
-                        right.name,
-                        right.origin.describe(),
-                    ),
-                });
-            }
+    let mut groups = BTreeMap::<_, Vec<(&str, OriginRecord)>>::new();
+    let mut unverified = Vec::new();
+    for output in outputs {
+        if let Some(origin) = output.origin
+            && origin.validate().is_ok()
+            && let Some(frame) = origin.normalized()
+        {
+            groups.entry((frame.origin.x_nm, frame.origin.y_nm)).or_default().push((&output.name, origin));
+        } else {
+            unverified.push(output.name.clone());
         }
     }
-    OriginCheckReport { outputs: outputs.to_vec(), findings }
+    unverified.sort();
+    let mut groups: Vec<_> = groups.into_values().collect();
+    for group in &mut groups {
+        group.sort_by_key(|&(name, origin)| (name, origin.kind));
+    }
+    groups.sort_by_key(|group| std::cmp::Reverse(group.len()));
+    let mut findings = Vec::new();
+    if let Some((reference, others)) = groups.split_first() {
+        for shifted in others {
+            let offset = Frame { origin: shifted[0].1.at }.to_output(reference[0].1.at);
+            let outputs: Vec<_> = reference.iter().chain(shifted).map(|&(name, _)| name.to_owned()).collect();
+            let origins = reference.iter().chain(shifted).map(|&(_, origin)| origin).collect();
+            let (base, moved) = outputs.split_at(reference.len());
+            let message = format!(
+                "{} ({}) relative to {} ({}): X {:+} nm, Y {:+} nm (top view, Y up).",
+                moved.join(", "),
+                shifted[0].1.describe(),
+                base.join(", "),
+                reference[0].1.describe(),
+                offset.x_nm,
+                offset.y_nm
+            );
+            findings.push(MixedOriginFinding {
+                code: MIXED_ORIGINS_CODE,
+                severity: "warning",
+                outputs,
+                origins,
+                reference_count: reference.len(),
+                offset,
+                units: "nm",
+                message,
+            });
+        }
+    }
+    let status = if !unverified.is_empty() || outputs.is_empty() {
+        "unverified"
+    } else if findings.is_empty() {
+        "aligned"
+    } else {
+        "warning"
+    };
+    OriginCheckReport { outputs: outputs.to_vec(), findings, unverified, status }
 }
 
 /// JSON Schema for the `outputs` array parameter on [`CHECK_OUTPUT_ORIGINS`].
@@ -90,7 +134,7 @@ pub(crate) fn outputs_schema() -> Value {
                 "name": {"type": "string", "minLength": 1, "maxLength": MAX_OUTPUT_NAME},
                 "origin": record_schema()
             },
-            "required": ["name", "origin"],
+            "required": ["name"],
             "additionalProperties": false
         }
     })
@@ -140,10 +184,10 @@ impl Session {
                 return Err(CommandError::InvalidParams("`package` must decode to at most 8 MiB.".into()));
             }
             let manifest = read_manifest_from_zip(&bytes).map_err(CommandError::InvalidParams)?;
-            let origin = manifest
-                .origin_record
-                .ok_or_else(|| CommandError::InvalidParams("The package manifest does not contain an `origin_record`.".into()))?;
-            origin.validate().map_err(CommandError::InvalidParams)?;
+            let origin = manifest.origin_record;
+            if let Some(record) = origin {
+                record.validate().map_err(CommandError::InvalidParams)?;
+            }
             let name = match package_name {
                 Some(value) => value
                     .as_str()
@@ -152,7 +196,18 @@ impl Session {
                     .to_owned(),
                 None => "package".to_owned(),
             };
-            entries.push(OutputOrigin { name, origin });
+            // The manifest has one shared frame. Include member names, excluding the two
+            // coordinate-free BOMs. Do not expand an untrusted manifest into unlimited outputs.
+            let files = manifest.files.iter().filter(|file| !file.name.ends_with("-BOM.csv") && !file.name.ends_with("-BOM_Grouped.csv"));
+            for file in files {
+                if entries.len() >= 80 || file.name.is_empty() || file.name.len() > MAX_OUTPUT_NAME {
+                    return Err(CommandError::InvalidParams("Invalid package member name or more than 80 outputs.".into()));
+                }
+                entries.push(OutputOrigin { name: format!("{name}/{}", file.name), origin });
+            }
+            if entries.is_empty() {
+                entries.push(OutputOrigin { name, origin: None });
+            }
         }
 
         if let Some(recipe) = recipe {
@@ -169,7 +224,7 @@ impl Session {
                 return Err(CommandError::InvalidParams("The output recipe belongs to a different board.".into()));
             }
             let resolved = view.recipe_origin(saved).map_err(CommandError::Unavailable)?;
-            entries.push(OutputOrigin { name: saved.content.name.clone(), origin: resolved.record() });
+            entries.push(OutputOrigin { name: saved.content.name.clone(), origin: Some(resolved.record()) });
         }
 
         if let Some(outputs) = outputs {

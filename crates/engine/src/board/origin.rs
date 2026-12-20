@@ -2,7 +2,7 @@
 //!
 //! Board coordinates grow Y downward on screen. Outputs are written from the top with Y up and
 //! measured from one named origin, so fabrication and placement files of the same board agree.
-use super::{drawing::Drawing, view::BoardView};
+use super::{drawing::Drawing, output_recipe::Units, view::BoardView};
 use crate::{CommandError, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,6 +47,15 @@ impl OriginKind {
     }
 }
 
+/// Axes for output distances from the datum, before any bottom-side reflection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Axes {
+    #[serde(rename = "x_right_y_up")]
+    RightUp,
+    #[serde(rename = "x_right_y_down")]
+    RightDown,
+}
+
 /// Canonical coordinate origin recorded in a manufacturing output's manifest or report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,17 +64,36 @@ pub struct OriginRecord {
     pub kind: OriginKind,
     /// The origin point in board coordinates (integer nanometres, Y down).
     pub at: Point,
+    /// Output distances, not the unit of `at`. Legacy records lack frame metadata.
+    pub units: Option<Units>,
+    pub axes: Option<Axes>,
+    pub bottom_side: Option<BottomSide>,
 }
 
 impl OriginRecord {
     /// Construct an origin record with the given kind and board point.
     pub const fn new(kind: OriginKind, at: Point) -> Self {
-        Self { kind, at }
+        Self { kind, at, units: Some(Units::Mm), axes: Some(Axes::RightUp), bottom_side: Some(BottomSide::ViewedFromTop) }
     }
 
     /// The canonical board origin at (0, 0).
     pub const fn board_origin() -> Self {
-        Self { kind: OriginKind::BoardOrigin, at: Point { x_nm: 0, y_nm: 0 } }
+        Self::new(OriginKind::BoardOrigin, Point { x_nm: 0, y_nm: 0 })
+    }
+
+    /// The physical board datum is already normalized to nm. Both documented axis
+    /// changes and Frame::place's bottom reflection are about that datum: they change
+    /// local vectors, never the board point. Never infer a missing convention.
+    fn normalized(self) -> Option<Frame> {
+        match (self.units?, self.axes?, self.bottom_side?) {
+            (Units::Mm | Units::In, Axes::RightUp | Axes::RightDown, BottomSide::ViewedFromTop | BottomSide::ViewedFromBottom) => {
+                Some(Frame { origin: self.at })
+            }
+        }
+    }
+
+    pub(crate) fn with_bottom(self, bottom_side: BottomSide) -> Self {
+        Self { bottom_side: Some(bottom_side), ..self }
     }
 
     /// Validate that the recorded origin point lies inside the board coordinate range.
@@ -313,16 +341,48 @@ impl<'a> BoardView<'a> {
     }
 }
 
+/// Missing fields mean an unverified frame, not a default origin. Still reject
+/// misspelled fields, malformed values and unsupported conventions.
+pub(crate) fn read_record<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<OriginRecord>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Coordinates {
+        x_nm: Option<i64>,
+        y_nm: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Record {
+        kind: Option<OriginKind>,
+        at: Option<Coordinates>,
+        units: Option<Units>,
+        axes: Option<Axes>,
+        bottom_side: Option<BottomSide>,
+    }
+    Ok(Option::<Record>::deserialize(reader)?.and_then(|record| {
+        let at = record.at?;
+        Some(OriginRecord {
+            kind: record.kind?,
+            at: Point { x_nm: at.x_nm?, y_nm: at.y_nm? },
+            units: record.units,
+            axes: record.axes,
+            bottom_side: record.bottom_side,
+        })
+    }))
+}
+
 /// JSON Schema for one canonical [`OriginRecord`].
 pub(crate) fn record_schema() -> Value {
     let coordinate = json!({"type":"integer","minimum":-crate::schematic::MAX_CENTER_NM,"maximum":crate::schematic::MAX_CENTER_NM});
     json!({
-        "type":"object",
+        "type":["object","null"],
         "properties":{
             "kind":{"type":"string","enum":OriginKind::ALL},
-            "at":{"type":"object","properties":{"x_nm":coordinate,"y_nm":coordinate},"required":["x_nm","y_nm"],"additionalProperties":false}
+            "units":{"enum":["mm","in",null]},
+            "axes":{"enum":["x_right_y_up","x_right_y_down",null]},
+            "bottom_side":{"enum":["viewed_from_top","viewed_from_bottom",null]},
+            "at":{"type":"object","properties":{"x_nm":coordinate,"y_nm":coordinate},"additionalProperties":false}
         },
-        "required":["kind","at"],
         "additionalProperties":false
     })
 }

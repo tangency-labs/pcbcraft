@@ -12023,11 +12023,21 @@
                           "type": "integer"
                         }
                       },
-                      "required": [
-                        "x_nm",
-                        "y_nm"
-                      ],
                       "type": "object"
+                    },
+                    "axes": {
+                      "enum": [
+                        "x_right_y_up",
+                        "x_right_y_down",
+                        null
+                      ]
+                    },
+                    "bottom_side": {
+                      "enum": [
+                        "viewed_from_top",
+                        "viewed_from_bottom",
+                        null
+                      ]
                     },
                     "kind": {
                       "enum": [
@@ -12037,18 +12047,23 @@
                         "absolute"
                       ],
                       "type": "string"
+                    },
+                    "units": {
+                      "enum": [
+                        "mm",
+                        "in",
+                        null
+                      ]
                     }
                   },
-                  "required": [
-                    "kind",
-                    "at"
-                  ],
-                  "type": "object"
+                  "type": [
+                    "object",
+                    "null"
+                  ]
                 }
               },
               "required": [
-                "name",
-                "origin"
+                "name"
               ],
               "type": "object"
             },

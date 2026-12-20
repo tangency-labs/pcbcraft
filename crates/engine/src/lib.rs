@@ -1696,7 +1696,7 @@ impl ParamKind {
             }
             Self::OutputOriginPackageName => Err("must be a non-empty name of at most 1024 bytes"),
             Self::OutputOriginList if board::origin::check::parse_outputs(value).is_ok() => Ok(()),
-            Self::OutputOriginList => Err("must list 1 to 64 outputs, each with a non-empty name and a valid origin record {kind, at}"),
+            Self::OutputOriginList => Err("must list 1 to 64 outputs, each with a non-empty name and optional frame metadata"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
             Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
@@ -7464,13 +7464,13 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: CHECK_OUTPUT_ORIGINS,
         title: "Check Output Origins",
-        summary: "Flag manufacturing outputs made from different origins. Compares recorded coordinate origins across any combination of a fabrication or assembly ZIP package, a saved output recipe, and separately exported outputs. Emits one mixed_origins finding for each differing pair naming both outputs and both origins, and none when every output shares one origin. Edits nothing.",
+        summary: "Compare manufacturing output frames. Groups mixed_origins warnings by physical datum with signed offsets in nm. Lists incomplete records as unverified. Edits nothing.",
         params: &[
             BOARD,
             Param {
                 name: "package",
                 required: false,
-                summary: "Manufacturing ZIP as base64, at most 8 MiB decoded, whose manifest.json carries an origin_record",
+                summary: "Manufacturing ZIP as base64, at most 8 MiB decoded, with manifest.json",
                 kind: ParamKind::FabricationPackage,
             },
             Param {
@@ -7488,7 +7488,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "outputs",
                 required: false,
-                summary: "Separately exported outputs, each with name and canonical origin record {kind, at}",
+                summary: "Separately exported outputs, each with name and optional origin {kind, at, units, axes, bottom_side}",
                 kind: ParamKind::OutputOriginList,
             },
         ],

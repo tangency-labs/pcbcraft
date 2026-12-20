@@ -25,7 +25,7 @@ use super::{
     assembly_profile::AssemblyProfile,
     assignment::Assignment,
     fabrication::{Archive, Manifest, Output, file_part, mm},
-    origin::Resolved,
+    origin::{BottomSide, Resolved},
     view::BoardView,
 };
 use crate::{CommandError, Project, Session, schematic::PartInstance};
@@ -84,28 +84,28 @@ impl Session {
     /// not adopted is refused. Without it the placement rows are the generic ones. Pass the
     /// fabrication `configuration` to measure them in the selected Gerber profile's frame.
     pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
-        self.assembly(params).map(|(_, files)| files)
+        self.assembly(params).map(|(_, _, files)| files)
     }
 
     /// Capture the same files and their manifest in one deterministic ZIP without editing.
     pub fn export_assembly_archive(&self, params: &Value) -> Result<Archive, CommandError> {
-        let (origin, files) = self.assembly(params)?;
+        let (origin, bottom, files) = self.assembly(params)?;
         let mut manifest = Manifest::from_outputs(&files, false);
-        manifest.origin_record = Some(origin.record());
+        manifest.origin_record = Some(origin.record().with_bottom(bottom));
         Archive::with_manifest(&files, &manifest).map_err(CommandError::Unavailable)
     }
 
     /// Return the file text, the resolved placement origin and the ZIP manifest's member records.
     pub(crate) fn assembly_report(&self, params: &Value) -> Result<Value, CommandError> {
-        let (origin, files) = self.assembly(params)?;
+        let (origin, bottom, files) = self.assembly(params)?;
         let mut manifest = Manifest::from_outputs(&files, false);
-        manifest.origin_record = Some(origin.record());
+        manifest.origin_record = Some(origin.record().with_bottom(bottom));
         Ok(json!({"files": files, "origin": origin, "manifest": manifest}))
     }
 
     /// Resolve the board, its placement origin, the build and the optional adopted profile, then
     /// generate the three files from that one snapshot. Edits nothing.
-    fn assembly(&self, params: &Value) -> Result<(Resolved, Vec<Output>), CommandError> {
+    fn assembly(&self, params: &Value) -> Result<(Resolved, BottomSide, Vec<Output>), CommandError> {
         let (view, content) = self.output_board(params)?;
         let profile = match params.get("assembly_profile") {
             Some(value) => {
@@ -120,7 +120,7 @@ impl Session {
         unsynchronized(project)?;
         let stem = stem(project, variant);
         let files = Tables::new(project, variant)?.files(&stem, origin, profile)?;
-        Ok((origin, files))
+        Ok((origin, profile.map_or_else(BottomSide::default, |p| p.content.bottom_side), files))
     }
 }
 

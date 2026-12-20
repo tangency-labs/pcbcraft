@@ -153,7 +153,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<Uuid>,
     /// Canonical coordinate origin used to generate the files in this package.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::origin::read_record")]
     pub origin_record: Option<OriginRecord>,
 }
 

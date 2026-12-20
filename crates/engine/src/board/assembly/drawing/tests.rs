@@ -962,9 +962,10 @@ fn the_drawing_prints_the_origin_it_records() {
     let placement = OriginRecord::new(crate::board::origin::OriginKind::PlacementOrigin, Point { x_nm: -5_000_000, y_nm: 35_000_000 });
     assert_eq!(view(&s).placement_origin().unwrap().record(), placement);
     let by_default = view(&s).assembly_drawing(None, None).unwrap();
+    let placement = placement.with_bottom(BottomSide::ViewedFromBottom);
     assert_eq!(by_default.origin, placement);
     let at_board_zero = view(&s).assembly_drawing_with_origin(None, None, OriginRecord::board_origin()).unwrap();
-    assert_eq!(at_board_zero.origin, OriginRecord::board_origin());
+    assert_eq!(at_board_zero.origin, OriginRecord::board_origin().with_bottom(BottomSide::ViewedFromBottom));
     assert_ne!(by_default.bytes, at_board_zero.bytes, "the printed origin changes the file");
 
     // Where the cross sits as a fraction of the outline's page box, per page: x from the left
@@ -999,7 +1000,7 @@ fn the_drawing_prints_the_origin_it_records() {
     let reply = s.execute(EXPORT_ASSEMBLY_DRAWING, &json!({})).unwrap();
     assert_eq!(reply["origin"], json!(placement));
     let reply = s.execute(EXPORT_ASSEMBLY_DRAWING, &json!({"origin":"board_origin"})).unwrap();
-    assert_eq!(reply["origin"], json!(OriginRecord::board_origin()));
+    assert_eq!(reply["origin"], json!(at_board_zero.origin));
     let bytes = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
     assert_eq!(bytes, at_board_zero.bytes);
 }
@@ -1138,7 +1139,7 @@ fn outline_source_order_is_fabrication_then_courtyard_then_bounds() {
     let drawing = board.assembly_drawing(None, None).unwrap();
     assert_eq!(drawing.sides, [Side::Front]);
     let objects = objects(&drawing.bytes);
-    assert_eq!(path_counts(&objects, kids(&objects)[0]), (4, 4));
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (5, 4));
     let text: Vec<_> = text_runs(&objects, kids(&objects)[0]).into_iter().map(|(text, _)| text).collect();
     for footprint in &footprints {
         assert!(text.iter().any(|line| *line == footprint.reference), "{} is searchable text: {text:?}", footprint.reference);
@@ -1198,7 +1199,7 @@ fn a_bottom_part_without_fabrication_or_courtyard_prints_its_mirrored_bounds() {
     let drawing = board.assembly_drawing(None, None).unwrap();
     let objects = objects(&drawing.bytes);
     assert_eq!(drawing.sides, [Side::Front, Side::Back]);
-    assert_eq!(path_counts(&objects, kids(&objects)[1]), (2, 2), "the Board Outline and the box");
+    assert_eq!(path_counts(&objects, kids(&objects)[1]), (3, 2), "the Board Outline, datum and the box");
 }
 
 #[test]
@@ -1351,7 +1352,7 @@ fn opposite_fabrication_artwork_falls_back_to_courtyard_then_bounds_and_keeps_mo
     assert_eq!(parts[0].label.as_ref().unwrap().at, mounting_centre, "offset opposite artwork does not shift the unset label");
     let drawing = board.assembly_drawing(None, None).unwrap();
     let objects = objects(&drawing.bytes);
-    assert_eq!(path_counts(&objects, kids(&objects)[0]), (2, 2), "the Board Outline and the mounting-side fabrication outline");
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (3, 2), "the Board Outline, datum and the mounting-side fabrication outline");
 }
 
 /// A bounds-only footprint with a board-local pad override calculates its fallback rectangle and
@@ -1455,7 +1456,7 @@ fn bounds_fallback_uses_effective_pad_overrides_with_holes_and_slots() {
     let drawing = board.assembly_drawing(None, None).unwrap();
     assert_eq!(drawing.sides, [Side::Back]);
     let objects = objects(&drawing.bytes);
-    assert_eq!(path_counts(&objects, kids(&objects)[0]), (2, 2), "the Board Outline and the mirrored box");
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (3, 2), "the Board Outline, datum and the mirrored box");
 
     // An authored assembly label position still stays fixed when a pad override is active.
     let authored = point(-200_000, 150_000);

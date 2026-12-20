@@ -513,7 +513,8 @@ fn placement_csv_and_assembly_drawing_mixed_and_matching_origins() {
 
     let drawing_board = ro.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({"origin": "board_origin"})).unwrap();
     let drawing_name = drawing_board["file"]["name"].as_str().unwrap().to_owned();
-    assert_eq!(drawing_board["origin"], json!(OriginRecord::board_origin()));
+    let board_datum = OriginRecord::board_origin().with_bottom(BottomSide::ViewedFromBottom);
+    assert_eq!(drawing_board["origin"], json!(board_datum));
 
     // Check package (assembly ZIP) + separately exported assembly drawing PDF: exactly one finding.
     let package_b64 = base64::engine::general_purpose::STANDARD.encode(assembly_archive.bytes());
@@ -522,7 +523,7 @@ fn placement_csv_and_assembly_drawing_mixed_and_matching_origins() {
             CHECK_OUTPUT_ORIGINS,
             &json!({
                 "package": package_b64,
-                "package_name": placement_name,
+                "package_name": "assembly.zip",
                 "outputs": [{"name": drawing_name, "origin": drawing_board["origin"]}],
             }),
         )
@@ -531,8 +532,8 @@ fn placement_csv_and_assembly_drawing_mixed_and_matching_origins() {
     let findings = mixed["origin_check"]["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 1, "{mixed}");
     assert_eq!(findings[0]["code"], MIXED_ORIGINS_CODE);
-    assert_eq!(findings[0]["outputs"], json!([placement_name, drawing_name]));
-    assert_eq!(findings[0]["origins"], json!([expected_placement_origin, OriginRecord::board_origin()]));
+    assert_eq!(findings[0]["outputs"], json!([drawing_name, format!("assembly.zip/{placement_name}")]));
+    assert_eq!(findings[0]["origins"], json!([board_datum, expected_placement_origin]));
     let message = findings[0]["message"].as_str().unwrap();
     assert!(message.contains(&placement_name) && message.contains(&drawing_name), "{message}");
     assert!(message.contains("placement_origin") && message.contains("board_origin"), "{message}");
@@ -541,14 +542,14 @@ fn placement_csv_and_assembly_drawing_mixed_and_matching_origins() {
     // is made from the placement origin, like the default placement file, and its PDF differs
     // from the board-origin drawing because each prints its own datum.
     let drawing_placement = ro.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({})).unwrap();
-    assert_eq!(drawing_placement["origin"], json!(expected_placement_origin));
+    assert_eq!(drawing_placement["origin"], json!(expected_placement_origin.with_bottom(BottomSide::ViewedFromBottom)));
     assert_ne!(drawing_placement["file"]["contents"], drawing_board["file"]["contents"]);
     let matched = ro
         .execute(
             CHECK_OUTPUT_ORIGINS,
             &json!({
                 "package": package_b64,
-                "package_name": placement_name,
+                "package_name": "assembly.zip",
                 "outputs": [{"name": drawing_name, "origin": drawing_placement["origin"]}],
             }),
         )
@@ -587,7 +588,7 @@ fn all_manufacturing_outputs_record_origin_round_trip_and_stay_deterministic() {
     let draw_1 = s.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({"origin": "placement_origin"})).unwrap();
     let draw_2 = s.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({"origin": "placement_origin"})).unwrap();
     assert_eq!(draw_1, draw_2);
-    assert_eq!(draw_1["origin"], json!(expected));
+    assert_eq!(draw_1["origin"], json!(expected.with_bottom(BottomSide::ViewedFromBottom)));
 
     // IPC-2581 XML + deterministic bytes.
     let ipc_1 = s.execute(crate::board::fabrication::ipc2581::EXPORT_IPC2581, &json!({})).unwrap()["ipc2581"].clone();
@@ -611,14 +612,14 @@ fn all_manufacturing_outputs_record_origin_round_trip_and_stay_deterministic() {
             }),
         )
         .unwrap();
-    assert_eq!(report["origin_check"]["outputs"].as_array().unwrap().len(), 4);
+    assert_eq!(report["origin_check"]["outputs"].as_array().unwrap().len(), parsed_fab_manifest.files.len() + 3);
     assert_eq!(report["origin_check"]["findings"], json!([]));
 }
 
 /// Saved output recipes participate in `pcb.check_output_origins` and carry `origin_record` in their
-/// ZIP manifests; pairwise findings cover all four `OriginKind` values and refuse malformed requests.
+/// ZIP manifests. Reopening retains the selected recipe and its physical frame.
 #[test]
-fn saved_recipe_and_pairwise_origin_kinds_check_and_refusals() {
+fn saved_recipe_origin_check_and_refusals() {
     use base64::Engine as _;
     const RECIPE: Uuid = Uuid::from_u128(0x5050);
     let mut s = synced_manufacturing_board();
@@ -647,28 +648,61 @@ fn saved_recipe_and_pairwise_origin_kinds_check_and_refusals() {
     let reply = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package": asm_b64, "package_name": "assembly.zip", "recipe": RECIPE})).unwrap();
     let findings = reply["origin_check"]["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 1);
-    assert_eq!(findings[0]["outputs"], json!(["assembly.zip", "Fab Recipe"]));
-    assert_eq!(
-        findings[0]["origins"],
-        json!([OriginRecord::new(OriginKind::PlacementOrigin, Point { x_nm: 2 * MM, y_nm: 4 * MM }), OriginRecord::board_origin()])
-    );
-
-    // Pairwise check over all four OriginKind values: 4 distinct origins -> 6 pairwise findings.
-    let all_four = [
-        OutputOrigin { name: "outline.gbr".into(), origin: OriginRecord::board_origin() },
-        OutputOrigin { name: "placement.csv".into(), origin: OriginRecord::new(OriginKind::PlacementOrigin, Point { x_nm: MM, y_nm: 0 }) },
-        OutputOrigin { name: "board-PTH.drl".into(), origin: OriginRecord::new(OriginKind::DrillOrigin, Point { x_nm: 0, y_nm: MM }) },
-        OutputOrigin { name: "ipc2581.xml".into(), origin: OriginRecord::new(OriginKind::Absolute, Point { x_nm: 2 * MM, y_nm: 2 * MM }) },
-    ];
-    let pairwise = check_output_origins(&all_four);
-    assert_eq!(pairwise.findings.len(), 6);
-    assert!(pairwise.findings.iter().all(|finding| finding.code == MIXED_ORIGINS_CODE));
+    assert_eq!(findings[0]["outputs"][0], "Fab Recipe");
+    assert!(findings[0]["outputs"][1].as_str().unwrap().ends_with("-Placement.csv"));
+    assert_eq!(findings[0]["offset"], json!({"x_nm": -2 * MM,"y_nm":4 * MM}));
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    let again = reopened.execute(CHECK_OUTPUT_ORIGINS, &json!({"package": asm_b64,"package_name":"assembly.zip","recipe":RECIPE})).unwrap();
+    assert_eq!(reply["origin_check"], again["origin_check"]);
 
     // Malformed requests are refused cleanly.
     assert!(matches!(s.execute(CHECK_OUTPUT_ORIGINS, &json!({})), Err(CommandError::InvalidParams(_))));
     assert!(matches!(s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package_name": "orphan.zip", "recipe": RECIPE})), Err(CommandError::InvalidParams(_))));
     let bare_zip = crate::board::fabrication::Archive::new(&[Output { name: "a.txt".into(), contents: "x".into() }]).unwrap();
     let bare_b64 = base64::engine::general_purpose::STANDARD.encode(bare_zip.bytes());
-    let err = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package": bare_b64})).unwrap_err();
-    assert!(matches!(err, CommandError::InvalidParams(message) if message.contains("origin_record")));
+    let reply = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package": bare_b64})).unwrap();
+    assert_eq!(reply["origin_check"]["status"], "unverified");
+    assert_eq!(reply["origin_check"]["unverified"], json!(["package/a.txt"]));
+}
+
+#[test]
+fn independent_frames_normalize_units_and_bottom_view_and_group_a_shift() {
+    let mut s = synced_manufacturing_board();
+    let base = OriginRecord::new(OriginKind::Absolute, Point { x_nm: 25_400_000, y_nm: -MM });
+    let bottom = OriginRecord {
+        kind: OriginKind::PlacementOrigin,
+        units: Some(Units::In),
+        axes: Some(Axes::RightDown),
+        bottom_side: Some(BottomSide::ViewedFromBottom),
+        ..base
+    };
+    let mut files = json!([
+        {"name":"top.gbr","origin":base}, {"name":"back.gbr","origin":base},
+        {"name":"holes.drl","origin":OriginRecord::new(OriginKind::DrillOrigin,base.at)},
+        {"name":"bottom.csv","origin":bottom}
+    ]);
+    let mut check = |files: &Value| s.execute(CHECK_OUTPUT_ORIGINS, &json!({"outputs":files})).unwrap()["origin_check"].clone();
+    let aligned = check(&files);
+    assert_eq!(aligned["status"], "aligned");
+    assert_eq!(aligned["findings"], json!([]));
+    files[3]["origin"]["at"] = json!({"x_nm":25_400_001,"y_nm":-3*MM});
+    let shifted = check(&files);
+    assert_eq!(shifted["findings"].as_array().unwrap().len(), 1);
+    let warning = &shifted["findings"][0];
+    assert_eq!(warning["outputs"], json!(["back.gbr", "holes.drl", "top.gbr", "bottom.csv"]));
+    assert_eq!(warning["severity"], "warning");
+    assert_eq!(warning["units"], "nm");
+    assert_eq!(warning["offset"], json!({"x_nm":-1,"y_nm":-2*MM}));
+    files.as_array_mut().unwrap().reverse();
+    assert_eq!(check(&files)["findings"], shifted["findings"]);
+    for field in ["kind", "at", "units", "axes", "bottom_side"] {
+        let mut missing = files.clone();
+        missing[0]["origin"].as_object_mut().unwrap().remove(field);
+        let report = check(&missing);
+        assert_eq!(report["status"], "unverified", "{field}");
+        assert_eq!(report["unverified"], json!(["bottom.csv"]));
+        assert_eq!(report["findings"], json!([]));
+    }
 }

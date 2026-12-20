@@ -12,7 +12,7 @@ use crate::{
     board::{
         assembly::variants::Variant,
         fabrication::file_part,
-        origin::OriginRecord,
+        origin::{BottomSide, OriginRecord},
         placed_point,
         setup::{LayerPurpose, Side},
         view::{BoardView, FootprintView},
@@ -323,8 +323,14 @@ impl BoardView<'_> {
     /// Draw this board's assembly drawing as one PDF made from `origin`: every page prints a datum
     /// cross at its point and a legend naming its kind and board coordinates, and the page fit
     /// includes the point, so the returned record describes what the file shows.
-    pub fn assembly_drawing_with_origin(self, notes_layer: Option<Uuid>, variant: Option<&Variant>, origin: OriginRecord) -> Result<AssemblyDrawing, CommandError> {
+    pub fn assembly_drawing_with_origin(
+        self,
+        notes_layer: Option<Uuid>,
+        variant: Option<&Variant>,
+        origin: OriginRecord,
+    ) -> Result<AssemblyDrawing, CommandError> {
         origin.validate().map_err(CommandError::InvalidParams)?;
+        let origin = origin.with_bottom(BottomSide::ViewedFromBottom);
         if let Some(variant) = variant
             && self.project().usable_variant(variant.id)? != variant
         {
