@@ -3326,6 +3326,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -5417,11 +5420,18 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
           },
           "group": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "rebind": {
             "format": "uuid",
             "type": "string"
           }
@@ -15393,6 +15403,58 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.export_test_points": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_under_part": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "density_cell_mm": {
+            "exclusiveMinimum": 0,
+            "maximum": 1000000,
+            "type": "number"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "max_probes_per_cm2": {
+            "exclusiveMinimum": 0,
+            "maximum": 1000000,
+            "type": "number"
+          },
+          "min_part_gap_mm": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "min_probe_spacing_mm": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "purpose": {
+            "enum": [
+              "assembly",
+              "fabrication"
+            ],
+            "type": "string"
+          },
+          "raw_csv": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "board",
+          "purpose"
+        ],
         "type": "object"
       }
     },
@@ -35381,6 +35443,14 @@
         "type": "object"
       }
     },
+    "schematic.inspect_rating_rules": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "schematic.inspect_sheet": {
       "params": {
         "additionalProperties": false,
@@ -37495,6 +37565,40 @@
         "type": "object"
       }
     },
+    "schematic.remove_erc_waiver": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding": {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "sheet": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "finding"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.remove_sheet": {
       "params": {
         "additionalProperties": false,
@@ -38230,6 +38334,67 @@
         "type": "object"
       }
     },
+    "schematic.set_rating_rules": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "category": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "library": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "library",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                "field": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "percent": {
+                  "maximum": 100,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "category",
+                "field",
+                "percent"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "rules"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.set_symbol_fields": {
       "params": {
         "additionalProperties": false,
@@ -38905,6 +39070,44 @@
           "items",
           "name",
           "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.waive_erc_finding": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding": {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "sheet": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "finding",
+          "reason"
         ],
         "type": "object"
       }

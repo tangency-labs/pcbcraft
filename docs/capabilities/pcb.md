@@ -447,13 +447,17 @@
 
 - Exact cross-view highlighting/Reveal #398.
 
-## Test-point marks
+## Test-point marks and reports
 
 ### Available
 
 - [Shared command](../automation/board-commands.md#test-point-marks) to mark placed pads and vias
   for assembly or bare-board testing, independently by board face, with undo/redo and native
   save/reopen.
+- [Shared CSV and JSON reports](../automation/board-commands.md#test-point-csv-and-json-report)
+  list marked test points for each test purpose with board revision, coordinate origin, units,
+  same-side probe clearance and spacing findings, optional density findings, and digest
+  metadata for checking staleness.
 - [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias
   (Manufacture › **Test Points** or `pcb.choose_test_points`),
   with limits for probe spacing, land size, parts and the board edge, and the kept and new points
@@ -464,7 +468,7 @@
 
 ### Remaining scope
 
-- No fixture report, check of hand-marked points against the probe limits, or variant filtering yet.
+- No variant filtering, IPC-D-356A output, or editor controls to export the report yet.
 
 ## Footprint locks
 
@@ -616,7 +620,10 @@ ID through shared headless/live MCP commands, with a project-wide catalog,
 explicit membership, protected removal, undo and save/reopen. Dense membership
 uses compact native storage without reducing the supported set of 4,096 part
 instances in 256 groups. Copy/Cut leave groups project-owned; pasted independent
-parts start ungrouped. Rules that consume groups are later work.
+parts start ungrouped. Rules that consume groups are later work. Net-class and
+part-group removal commands expose referencing record identities, support
+read-only `dry_run` previews, and can explicitly rebind references in one undo
+step without cascade deletion.
 
 The boardless PCB workspace explains setup, footprint updates and routing, with
 explicit Create board and Open schematic actions. Create board opens a disposable

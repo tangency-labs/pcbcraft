@@ -29,6 +29,7 @@ mod board_dimensions;
 mod board_drawing;
 mod board_drc;
 mod board_dxf;
+mod board_fanout;
 mod board_fills;
 mod board_mass;
 mod board_measure;
@@ -78,6 +79,7 @@ mod editor_layout;
 mod editor_view;
 mod editor_windows;
 mod editor_workspace;
+mod erc_waivers;
 mod example_projects;
 mod external_clipboard;
 mod fabrication_check;
@@ -141,6 +143,7 @@ mod project_thumbnail;
 #[cfg(not(target_arch = "wasm32"))]
 mod project_versions;
 mod properties;
+mod rating_rules;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod recovery_offer;
@@ -385,6 +388,10 @@ enum Dialog {
     #[default]
     None,
     NoConnects(Box<no_connect::Inspection>),
+    /// Which category field holds the voltage rating, and how much of it may be used.
+    RatingRules(Box<rating_rules::Edit>),
+    /// The reason for accepting one ERC finding.
+    WaiveErc(Box<erc_waivers::Draft>),
     #[cfg(not(target_arch = "wasm32"))]
     KiCadImport(kicad_import_ui::Status),
     /// Name and title block values of a new project started from a template.
@@ -462,6 +469,8 @@ enum Dialog {
     OutlineCorners(Box<board_outline_corners::Edit>),
     /// The length and corner change of each net before Straighten Tracks is applied.
     StraightenTracks(Box<board_straighten::Edit>),
+    /// Preview of the selected pads' proposed plane connections.
+    Fanout(Box<board_fanout::Edit>),
     /// Choice of the properties other board objects must share to be selected.
     SelectMatching(Box<board_select_matching::Edit>),
     /// Settings of a new QR code, before the click that places it.
@@ -1703,6 +1712,7 @@ impl PcbApp {
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
+            Dialog::Fanout(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -3891,6 +3901,8 @@ impl PcbApp {
         }
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
+            Dialog::RatingRules(edit) => self.rating_rules_dialog(ctx, edit),
+            Dialog::WaiveErc(draft) => self.waive_erc_dialog(ctx, draft),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
@@ -3988,6 +4000,7 @@ impl PcbApp {
             Dialog::Versions(edit) => self.versions_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::StraightenTracks(edit) => self.straighten_tracks_dialog(ctx, edit),
+            Dialog::Fanout(edit) => self.fanout_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]

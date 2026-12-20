@@ -11,6 +11,7 @@ pub mod annotation;
 pub mod authoring;
 pub mod board;
 pub mod buses;
+pub mod class_references;
 pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
@@ -83,6 +84,7 @@ pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
+pub use board::test_point_report::EXPORT_TEST_POINTS;
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
@@ -109,6 +111,28 @@ use serde_json::{Map, Value, json};
 
 /// Undo steps kept. The oldest is dropped past this.
 const MAX_HISTORY: usize = 1000;
+/// Part-group membership bytes (index entries and UUID set payload) that Undo may keep beyond
+/// what the current state shares. A dense rebind can allocate 16 MiB of sets in one step, so
+/// the step count alone does not bound retained memory; the oldest steps are dropped past this.
+const MAX_HISTORY_MEMBERSHIP_BYTES: usize = 256 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller membership budget for history tests on this thread.
+    static HISTORY_MEMBERSHIP_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The membership byte budget for Undo.
+#[cfg(not(test))]
+fn history_membership_budget() -> usize {
+    MAX_HISTORY_MEMBERSHIP_BYTES
+}
+
+/// The membership byte budget for Undo, reduced only in tests that exercise eviction.
+#[cfg(test)]
+fn history_membership_budget() -> usize {
+    HISTORY_MEMBERSHIP_BUDGET.get().unwrap_or(MAX_HISTORY_MEMBERSHIP_BYTES)
+}
 const MAX_REFERENCE_NUMBER: usize = 1_000_000;
 const MAX_OBJECT_ID: u64 = i64::MAX as u64;
 /// Longest project name, in characters.
@@ -234,6 +258,10 @@ enum ParamKind {
     DecouplingTies,
     /// A longest decoupling distance, or null for none.
     DecouplingLimit,
+    /// The project's whole list of voltage rating rules.
+    RatingRules,
+    /// The identity of one ERC finding.
+    ErcFinding,
     Flag,
     /// A terminal, named label or hierarchical port, excluding junction/geometry anchors.
     NetTarget,
@@ -574,6 +602,10 @@ enum ParamKind {
     PhysicalPadId,
     TestPointPurpose,
     TestPointSides,
+    /// Non-negative finite millimeter threshold for probe-access checks.
+    NonNegativeMillimeters,
+    /// Strictly positive finite number for probe-access density and cell sizing.
+    PositiveNumber,
     /// One board face probed for test: top or bottom.
     TestPointFace,
     /// Test points wanted on each net.
@@ -746,6 +778,8 @@ impl ParamKind {
             }
             Self::DecouplingTies => decoupling::ties_schema(),
             Self::DecouplingLimit => json!({"type":["integer","null"],"minimum":1,"maximum":schematic::MAX_CENTER_NM}),
+            Self::RatingRules => erc::voltage_rating::rules_schema(),
+            Self::ErcFinding => erc::waivers::finding_schema(),
             Self::PinFunction => json!({"type":["string","null"],"minLength":1,"maxLength":pin_functions::MAX_NAME}),
             Self::NoConnectTargets => json!({"type":"array","minItems":1,"maxItems":no_connect::MAX_MARKERS,"items":Self::PartTerminal.schema()}),
             Self::PartTerminal => {
@@ -1048,6 +1082,8 @@ impl ParamKind {
             Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
+            Self::NonNegativeMillimeters => json!({"type":"number","minimum":0,"maximum":1_000_000}),
+            Self::PositiveNumber => json!({"type":"number","exclusiveMinimum":0,"maximum":1_000_000}),
             Self::TestPointFace => json!({"type":"string","enum":["top","bottom"]}),
             Self::TestPointCount => json!({"type":"integer","minimum":1,"maximum":board::test_points::choose::MAX_PER_NET,"default":1}),
             Self::ViaProtection => board::via_protection::schema(),
@@ -1988,6 +2024,16 @@ impl ParamKind {
             Self::TestPointPurpose => Err("must be assembly or fabrication"),
             Self::TestPointSides if serde_json::from_value::<Option<board::test_points::Sides>>(value.clone()).is_ok() => Ok(()),
             Self::TestPointSides => Err("must be top, bottom, both or null"),
+            Self::NonNegativeMillimeters
+                if value.as_f64().is_some_and(|n| n.is_finite() && (0.0..=board::test_point_report::MAX_PARAM_VALUE).contains(&n)) =>
+            {
+                Ok(())
+            }
+            Self::NonNegativeMillimeters => Err("must be a finite non-negative number up to 1000000"),
+            Self::PositiveNumber if value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0 && n <= board::test_point_report::MAX_PARAM_VALUE) => {
+                Ok(())
+            }
+            Self::PositiveNumber => Err("must be a finite positive number up to 1000000"),
             Self::TestPointFace if matches!(value.as_str(), Some("top" | "bottom")) => Ok(()),
             Self::TestPointFace => Err("must be top or bottom"),
             Self::TestPointCount if value.as_u64().is_some_and(|count| (1..=board::test_points::choose::MAX_PER_NET).contains(&count)) => Ok(()),
@@ -2265,6 +2311,10 @@ impl ParamKind {
             Self::DecouplingTies => Err("must be a list of 1 to 4096 decoupling ties"),
             Self::DecouplingLimit if value.is_null() || value.as_i64().is_some_and(|limit| (1..=schematic::MAX_CENTER_NM).contains(&limit)) => Ok(()),
             Self::DecouplingLimit => Err("must be a distance from 1 nm within the coordinate range, or null"),
+            Self::ErcFinding if erc::waivers::valid_finding(value) => Ok(()),
+            Self::ErcFinding => Err("must be a finding's key, with the sheet of a bus finding"),
+            Self::RatingRules if erc::voltage_rating::valid_rules(value) => Ok(()),
+            Self::RatingRules => Err("must contain rating rules, each with a category, a field and a percentage from 1 to 100"),
             Self::PinFunction => Err("must be a trimmed pin function name or null"),
             Self::ParameterValue if value.is_null() || value.as_str().is_some_and(|v| v.len() <= parameters::MAX_VALUE_LEN) => Ok(()),
             Self::ParameterText if value.as_str().is_some_and(|v| v.len() <= parameters::MAX_TEXT_LEN) => Ok(()),
@@ -3033,10 +3083,60 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: erc::voltage_rating::SET,
+        title: "Set Voltage Rating Rules",
+        summary: "Choose, per part category, the field that holds the voltage rating and the percentage of it that may be used. The list replaces the project's earlier rules; an empty list removes them. The electrical rules check compares each part of those categories with the declared working voltages of its nets.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "rules",
+                kind: ParamKind::RatingRules,
+                required: true,
+                summary: "One rule per category: its library and id, the voltage field with the rating, and the usable percentage of the rating, such as 50 for 50 % derating",
+            },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Report without changing the project or history" },
+        ],
+    },
+    Command {
         id: decoupling::INSPECT,
         title: "Inspect Decoupling Ties",
         summary: "List each decoupling capacitor with the pins it serves, its longest allowed distance and the measured one, pad edge to pad edge between pads on the same net.",
         params: &[BOARD],
+    },
+    Command {
+        id: erc::voltage_rating::INSPECT,
+        title: "Inspect Voltage Rating Rules",
+        summary: "List the voltage rating rules and every part category used in the project that has a voltage field, with its fields and part count.",
+        params: &[],
+    },
+    Command {
+        id: erc::waivers::WAIVE,
+        title: "Waive ERC Finding",
+        summary: "Accept one finding of the electrical rules check with a reason, in one undo step. It leaves the counts and is listed under waived. It counts again when the circuit behind it changes, and the waiver is then listed under stale_waivers. Waiving a finding again replaces its reason.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                kind: ParamKind::ErcFinding,
+                required: true,
+                summary: "The finding's key from schematic.run_erc. For a bus finding, also the sheet UUID from its sheet field",
+            },
+            Param { name: "reason", kind: ParamKind::Text, required: true, summary: "Why the finding is accepted, 1 to 500 characters on one line" },
+        ],
+    },
+    Command {
+        id: erc::waivers::REMOVE,
+        title: "Remove ERC Waiver",
+        summary: "Remove one waiver in one undo step, so its finding counts again.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                kind: ParamKind::ErcFinding,
+                required: true,
+                summary: "The id of a waived entry, or the finding of a stale waiver, from schematic.run_erc",
+            },
+        ],
     },
     Command {
         id: no_connect::SET,
@@ -7302,6 +7402,57 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: EXPORT_TEST_POINTS,
+        title: "Export Test-Point Report",
+        summary: "Export marked test points as CSV and JSON. Includes same-side probe-access checks and staleness metadata; edits nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { name: "purpose", required: true, summary: "Assembly or fabrication test", kind: ParamKind::TestPointPurpose },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "True returns file names, header and findings without file text",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "raw_csv",
+                required: false,
+                summary: "True preserves exact text for interchange; default escapes spreadsheet formulas",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "min_probe_spacing_mm",
+                required: false,
+                summary: "Minimum spacing in mm between probes on the same side (default 1.27)",
+                kind: ParamKind::NonNegativeMillimeters,
+            },
+            Param {
+                name: "min_part_gap_mm",
+                required: false,
+                summary: "Minimum gap in mm from a probe to another same-side part outline (default 0.5)",
+                kind: ParamKind::NonNegativeMillimeters,
+            },
+            Param {
+                name: "allow_under_part",
+                required: false,
+                summary: "True suppresses probe_under_part findings while keeping the under_part column populated (default false)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "max_probes_per_cm2",
+                required: false,
+                summary: "Optional maximum probe density per square centimeter (default off)",
+                kind: ParamKind::PositiveNumber,
+            },
+            Param {
+                name: "density_cell_mm",
+                required: false,
+                summary: "Square grid cell size in mm used for probe density checks (default 10)",
+                kind: ParamKind::PositiveNumber,
+            },
+        ],
+    },
+    Command {
         id: board::dxf::EXPORT_DXF,
         title: "Export DXF",
         summary: "Write chosen board layers and the holes as DXF for mechanical CAD, one drawing layer per board layer. Copper, mask and silkscreen are outlines of the joined material; the Board Outline, courtyards and drawing layers are lines. Arcs and holes stay exact. Edits nothing; execute returns each file's name and text. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
@@ -7688,6 +7839,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Existing replacement class for net assignments and parallel run limits; does not rewrite clearance_to entries",
             },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "List references without removing or rebinding anything" },
         ],
     },
     Command {
@@ -7925,10 +8077,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: part_groups::REMOVE,
         title: "Remove Part Group",
-        summary: "Remove a part group no part instance belongs to; a group with members is refused and its members listed.",
+        summary: "Remove a part group. Preview memberships or rebind them to another group in one undo step.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "group", kind: ParamKind::ClassId, required: true, summary: "Stable part-group UUID from inspection" },
+            Param { name: "rebind", kind: ParamKind::ClassId, required: false, summary: "Different existing group for every membership" },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "List references without removing or rebinding anything" },
         ],
     },
     Command {
@@ -8085,6 +8239,12 @@ pub enum CommandError {
     CopperCollision {
         blockers: std::collections::BTreeSet<String>,
     },
+    /// Removal would leave authored records without their class; rebind them explicitly. Its
+    /// code stays `invalid_params`, with the referencing records in `details.references`.
+    ClassReferenced {
+        message: String,
+        references: Vec<class_references::ClassReference>,
+    },
     /// A copper edit would join two nets. `details` locate the join: the nets, the edited
     /// object (with its route segment or vertex index when known), the obstacle, layer and point.
     JoinsNets {
@@ -8154,6 +8314,8 @@ impl CommandError {
             Self::CapExceeded(_) => ErrorCode::CapExceeded,
             Self::VersionMismatch { .. } => ErrorCode::VersionMismatch,
             Self::OutOfScope { .. } => ErrorCode::OutOfScope,
+            // Published as `invalid_params`, as before; `details.references` is the added part.
+            Self::ClassReferenced { .. } => ErrorCode::InvalidParams,
         }
     }
 
@@ -8167,6 +8329,7 @@ impl CommandError {
             Self::OutOfScope { command } => json!({"command": command, "scope": SessionScope::ReadOnly.as_str()}),
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
+            Self::ClassReferenced { references, .. } => json!({"references": references}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
             Self::JoinsNets { details, .. } => details.clone(),
             Self::ChooseViaNet { choices, .. } => json!({"reason": "choose_via_net", "choices": choices}),
@@ -8176,7 +8339,7 @@ impl CommandError {
 }
 
 impl std::fmt::Display for CommandError {
-    /// The message for people; the stale message names the current revision.
+    /// The message for people, with the current revision or referenced record IDs where relevant.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unknown(id) => write!(f, "unknown command `{id}`"),
@@ -8204,6 +8367,13 @@ impl std::fmt::Display for CommandError {
                     }
                 }
                 Ok(())
+            }
+            Self::ClassReferenced { message, references } => {
+                write!(
+                    f,
+                    "{message} References: {}",
+                    references.iter().map(class_references::ClassReference::record_id).collect::<Vec<_>>().join(", ")
+                )
             }
         }
     }
@@ -8242,6 +8412,10 @@ pub struct Project {
     pin_functions: Arc<pin_functions::Selections>,
     /// Which supply pins each decoupling capacitor serves.
     decoupling: Arc<decoupling::Decoupling>,
+    /// Which category field holds the voltage rating, and how much of it may be used.
+    rating_rules: Arc<erc::voltage_rating::Rules>,
+    /// Accepted ERC findings, in finding order.
+    erc_waivers: Arc<Vec<erc::waivers::Waiver>>,
     /// Derived index of each placed component unit to its symbol ID.
     units: Arc<BTreeMap<(u64, String), u64>>,
     /// Whether labels show the other pages of their signals; none while they do not.
@@ -8684,10 +8858,12 @@ impl Project {
 }
 
 /// A history entry either exchanges an authored snapshot or asks the host to restore local state.
+/// An authored snapshot carries the part-group membership bytes it retains that the next
+/// snapshot toward the current state does not share ([`retained_membership_bytes`]).
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 enum HistoryEntry {
-    Project(Option<Arc<Project>>),
+    Project(Option<Arc<Project>>, usize),
     Local(Arc<dyn std::any::Any + Send + Sync>),
 }
 
@@ -8695,9 +8871,29 @@ impl HistoryEntry {
     /// Save metadata adoption touches authored snapshots only.
     fn project_mut(&mut self) -> Option<&mut Option<Arc<Project>>> {
         match self {
-            Self::Project(project) => Some(project),
+            Self::Project(project, _) => Some(project),
             Self::Local(_) => None,
         }
+    }
+
+    /// Membership bytes only this entry keeps alive; local entries keep none.
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Project(_, bytes) => *bytes,
+            Self::Local(_) => 0,
+        }
+    }
+}
+
+/// Part-group membership bytes `previous` keeps that `next` does not share. Snapshots that share
+/// the membership index cost nothing and need no walk; otherwise one merge walk counts the copied
+/// index and every per-instance set allocation that `next` does not reuse.
+fn retained_membership_bytes(previous: Option<&Project>, next: Option<&Project>) -> usize {
+    let Some(previous) = previous else { return 0 };
+    match next {
+        Some(next) if Arc::ptr_eq(&previous.part_group_memberships, &next.part_group_memberships) => 0,
+        Some(next) => previous.part_group_memberships.unshared_bytes(&next.part_group_memberships),
+        None => previous.part_group_memberships.unshared_bytes(&part_groups::Memberships::default()),
     }
 }
 
@@ -8706,7 +8902,7 @@ impl HistoryEntry {
     /// Access authored snapshots in tests that exercise only the document history.
     fn project(&self) -> Option<&Arc<Project>> {
         match self {
-            Self::Project(project) => project.as_ref(),
+            Self::Project(project, _) => project.as_ref(),
             Self::Local(_) => None,
         }
     }
@@ -8714,8 +8910,8 @@ impl HistoryEntry {
     /// Refused commands must preserve the exact allocations and the kind of every history entry.
     fn same_entry(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Project(Some(a)), Self::Project(Some(b))) => Arc::ptr_eq(a, b),
-            (Self::Project(None), Self::Project(None)) => true,
+            (Self::Project(Some(a), _), Self::Project(Some(b), _)) => Arc::ptr_eq(a, b),
+            (Self::Project(None, _), Self::Project(None, _)) => true,
             (Self::Local(a), Self::Local(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -8774,6 +8970,9 @@ pub struct Session {
     relation_capture: Option<(board::relations::RelationInput, Option<board::relations::Prepared>)>,
     /// Session-local salt for plane reviews, initialized on demand and never persisted or included in history.
     plane_review_identity: std::sync::OnceLock<uuid::Uuid>,
+    /// Session-local salt for test-point report openings, initialized by the first report and
+    /// never persisted or included in history.
+    test_point_report_identity: std::sync::OnceLock<uuid::Uuid>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
@@ -8832,6 +9031,7 @@ impl Session {
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
             plane_review_identity: std::sync::OnceLock::new(),
+            test_point_report_identity: std::sync::OnceLock::new(),
             setup_preview: None,
             annotation_preview: None,
             erc: None,
@@ -9006,6 +9206,7 @@ impl Session {
             }
         }
         if changed {
+            self.recount_history_bytes();
             self.inspection_opening = OnceLock::new();
             self.inspection_summary_cache = std::sync::Mutex::new(None);
             if prior
@@ -9041,7 +9242,7 @@ impl Session {
     /// Local edits do not change the revision, so a host offering Undo for one authored edit
     /// checks both this and the revision.
     pub fn next_undo_is_authored(&self) -> bool {
-        matches!(self.undo.last(), Some(HistoryEntry::Project(_)))
+        matches!(self.undo.last(), Some(HistoryEntry::Project(..)))
     }
 
     /// Whether the command can run now, for greying out a menu item. Setup initialization
@@ -9143,6 +9344,10 @@ impl Session {
             | pin_functions::SET
             | decoupling::EDIT
             | decoupling::INSPECT
+            | erc::voltage_rating::SET
+            | erc::voltage_rating::INSPECT
+            | erc::waivers::WAIVE
+            | erc::waivers::REMOVE
             | no_connect::SET
             | no_connect::CHECK
             | erc::RUN
@@ -9299,6 +9504,7 @@ impl Session {
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
+            | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -9484,6 +9690,8 @@ impl Session {
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if let Some(settings) = p.page_reference_settings { inspected["page_references"] = json!(settings); }
             if !p.decoupling.is_empty() { inspected["decoupling"] = json!(p.decoupling()); }
+            if !p.rating_rules.is_empty() { inspected["rating_rules"] = json!(p.rating_rules); }
+            if !p.erc_waivers.is_empty() { inspected["erc_waivers"] = json!(p.erc_waivers); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
@@ -9548,6 +9756,8 @@ impl Session {
     /// With `remove_loops` or `dry_run`, `pcb.add_tracks` returns its authored diff and the IDs
     /// created on apply. Library queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
+    /// Removal previews collect authored references once, checking the source and replacement
+    /// but not simulating eventual edit validation.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
@@ -9602,6 +9812,10 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(result);
+        }
+        if matches!(id, net_classes::REMOVE | part_groups::REMOVE) && params["dry_run"].as_bool() == Some(true) {
+            let removal = self.prepare_class_removal(id, params)?;
+            return Ok(json!({"revision":self.revision(),"references":removal.references}));
         }
         if id == ADD_TRACKS
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
@@ -9785,6 +9999,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
+        }
+        if id == EXPORT_TEST_POINTS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"test_points":self.test_point_report(params, true)?}));
         }
         if id == board::impedance::CALCULATE_IMPEDANCE {
             self.validate_project_command(id, params)?;
@@ -10021,6 +10239,19 @@ impl Session {
             self.validate_project_command(id, params)?;
             let before = self.revision;
             let report = self.edit_decoupling(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
+        }
+        if id == erc::voltage_rating::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.rating_rules_query(params);
+        }
+        if id == erc::voltage_rating::SET {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.set_rating_rules(params)?;
             if self.revision != before {
                 self.report_committed(id, params);
             }
@@ -10408,7 +10639,8 @@ impl Session {
 
     /// Run the shared command without building an inspection snapshot. Returns the current
     /// revision, which remains unchanged on a no-op. Failed commands leave the project intact.
-    /// Preview commands may replace runtime-only cached authority without an authored edit.
+    /// Class-removal previews use the same read-only validation as `execute`. Other previews
+    /// may replace runtime-only cached authority without an authored edit.
     /// `pcb.preview_relation` requires [`Self::execute`] to return its token; `apply` refuses
     /// it without replacing the current preview.
     /// Property and package dry runs validate a candidate without notifying the edit observer.
@@ -10449,6 +10681,10 @@ impl Session {
         }
         if id == board::clipboard::CUT {
             self.cut_board(params)?;
+            return Ok(self.revision);
+        }
+        if matches!(id, net_classes::REMOVE | part_groups::REMOVE) && params["dry_run"].as_bool() == Some(true) {
+            self.prepare_class_removal(id, params)?;
             return Ok(self.revision);
         }
         if is_document_preview(id, params) {
@@ -10674,9 +10910,10 @@ impl Session {
     /// must see the arcs. Copper commands other than the copper edits refuse active teardrops.
     /// Track merge, straightening and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
-    /// the writer because a configured run can leave copper out. The Specctra export writes no
-    /// routed copper and reports arcs and teardrops among what it leaves out, so it runs on any
-    /// board. State-specific setup diagnostics remain with handlers.
+    /// the writer because a configured run can leave copper out, and the test-point report checks
+    /// copper only when it needs to resolve a marked via. The Specctra export writes no routed
+    /// copper and reports arcs and teardrops among what it leaves out, so it runs on any board.
+    /// State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
@@ -10693,6 +10930,7 @@ impl Session {
                     | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
+                    | EXPORT_TEST_POINTS
                     | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -10833,6 +11071,7 @@ impl Session {
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
+                | EXPORT_TEST_POINTS
                 | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -10917,6 +11156,10 @@ impl Session {
                 | pin_functions::SET
                 | decoupling::EDIT
                 | decoupling::INSPECT
+                | erc::voltage_rating::SET
+                | erc::voltage_rating::INSPECT
+                | erc::waivers::WAIVE
+                | erc::waivers::REMOVE
                 | no_connect::SET
                 | no_connect::CHECK
                 | erc::RUN
@@ -11075,6 +11318,8 @@ impl Session {
                     components: Arc::default(),
                     pin_functions: Arc::default(),
                     decoupling: Arc::default(),
+                    rating_rules: Arc::default(),
+                    erc_waivers: Arc::default(),
                     units: Arc::default(),
                     page_reference_settings: None,
                     page_references: Arc::default(),
@@ -11126,6 +11371,14 @@ impl Session {
             }
             decoupling::INSPECT => {
                 self.decoupling_query(params)?;
+            }
+            erc::waivers::WAIVE => self.waive_erc_finding(params)?,
+            erc::waivers::REMOVE => self.remove_erc_waiver(params)?,
+            erc::voltage_rating::SET => {
+                self.set_rating_rules(params)?;
+            }
+            erc::voltage_rating::INSPECT => {
+                self.rating_rules_query(params)?;
             }
             pin_functions::SET => {
                 self.set_pin_function(params)?;
@@ -11532,6 +11785,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            EXPORT_TEST_POINTS => {
+                self.test_point_report(params, false)?;
             }
             INSPECT_PAD_OPENINGS => {
                 self.pad_opening_report(params)?;
@@ -12681,10 +12937,11 @@ impl Session {
         let redo = std::mem::take(&mut self.redo);
         let revision = self.revision;
         let previous = self.project.replace(project);
-        self.undo.push(HistoryEntry::Project(previous));
+        let retained = retained_membership_bytes(previous.as_deref(), self.project.as_deref());
+        self.undo.push(HistoryEntry::Project(previous, retained));
         self.revision = (revision + 1).max(highest);
         if let Err(error) = check(self) {
-            if let Some(HistoryEntry::Project(previous)) = self.undo.pop() {
+            if let Some(HistoryEntry::Project(previous, _)) = self.undo.pop() {
                 self.project = previous;
             }
             self.revision = revision;
@@ -12696,14 +12953,12 @@ impl Session {
         }
         let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let previous = match self.undo.last() {
-            Some(HistoryEntry::Project(previous)) => previous.as_deref(),
+            Some(HistoryEntry::Project(previous, _)) => previous.as_deref(),
             _ => None,
         };
         let notices = part_instances::model_storage::notices(previous, self.project.as_deref(), &refused);
         self.model_notices = (self.revision, notices);
-        if self.undo.len() > MAX_HISTORY {
-            self.undo.remove(0);
-        }
+        self.trim_history();
         Ok(())
     }
 
@@ -12723,10 +12978,36 @@ impl Session {
     /// Both kinds of new edits share the history bound and clear the same redo stack.
     fn new_history_entry(&mut self, entry: HistoryEntry) {
         self.undo.push(entry);
-        if self.undo.len() > MAX_HISTORY {
-            self.undo.remove(0);
-        }
+        self.trim_history();
         self.redo.clear();
+    }
+
+    /// Drop the oldest Undo entries while more than [`MAX_HISTORY`] remain or the membership
+    /// bytes that only history keeps exceed [`MAX_HISTORY_MEMBERSHIP_BYTES`]. The newest entry
+    /// always stays, so the edit just made can be undone. Undo and Redo only move existing
+    /// snapshots and never add retained bytes, so only new entries need this.
+    fn trim_history(&mut self) {
+        let budget = history_membership_budget();
+        let mut retained = self.undo.iter().map(HistoryEntry::retained_bytes).fold(0usize, usize::saturating_add);
+        let mut dropped = 0;
+        while self.undo.len() - dropped > 1 && (self.undo.len() - dropped > MAX_HISTORY || retained > budget) {
+            retained -= self.undo[dropped].retained_bytes();
+            dropped += 1;
+        }
+        self.undo.drain(..dropped);
+    }
+
+    /// Recount what each Undo and Redo snapshot retains after snapshots were replaced in place.
+    fn recount_history_bytes(&mut self) {
+        for stack in [&mut self.undo, &mut self.redo] {
+            let mut next = self.project.clone();
+            for entry in stack.iter_mut().rev() {
+                if let HistoryEntry::Project(project, retained) = entry {
+                    *retained = retained_membership_bytes(project.as_deref(), next.as_deref());
+                    next = project.clone();
+                }
+            }
+        }
     }
 
     /// Move through authored snapshots and local changes in order. Only authored changes advance
@@ -12739,7 +13020,7 @@ impl Session {
                 self.local_history_step = Some(edits::LocalHistoryStep { edit: edit.clone(), forward });
                 to.push(HistoryEntry::Local(edit));
             }
-            Some(HistoryEntry::Project(state)) => {
+            Some(HistoryEntry::Project(state, _)) => {
                 self.update_plan = None;
                 self.setup_preview = None;
                 self.inspection_summary_cache = std::sync::Mutex::new(None);
@@ -12750,7 +13031,8 @@ impl Session {
                     let project = Project::with_allocation_watermark(project.clone(), previous.numeric_id_high_water);
                     self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
                 }
-                to.push(HistoryEntry::Project(prior));
+                let retained = retained_membership_bytes(prior.as_deref(), self.project.as_deref());
+                to.push(HistoryEntry::Project(prior, retained));
                 self.revision += 1;
             }
             None => {}
