@@ -347,3 +347,24 @@ fn field_edits_with_a_new_pose_take_the_landing_choices() {
     edit(&mut s, json!({"join_nets":true})).unwrap();
     assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
 }
+
+/// A new part has no nets of its own, so placing one never asks: neither a resistor on a wired pin nor a
+/// ground symbol on one when the sheet already has a ground net.
+#[test]
+fn placing_a_part_joins_without_a_review() {
+    let mut s = session();
+    for at in [p(0, 0), p(0, 10), p(0, 20)] {
+        resistor(&mut s, at, json!({})).unwrap();
+    }
+    for y in [0, 10, 20] {
+        draw(&mut s, p(4, y), p(4, y - 4));
+    }
+    resistor(&mut s, p(8, 0), json!({})).unwrap();
+    assert!(joined(&s, pin(&s, 0, 2), pin(&s, 3, 1)));
+    for y in [10, 20] {
+        super::named_contacts::power(&mut s, p(4, y));
+    }
+    let nets = s.project().unwrap().electrical_connectivity();
+    let ground = nets.net_index_for(pin(&s, 1, 2));
+    assert!(ground.is_some() && ground == nets.net_index_for(pin(&s, 2, 2)));
+}

@@ -1,7 +1,7 @@
 use super::*;
 
 /// Place a native naming terminal with the ordinary placement command and exact source digest.
-fn power(s: &mut Session, at: Point) -> WireEndpoint {
+pub(super) fn power(s: &mut Session, at: Point) -> WireEndpoint {
     let d = s.libraries().latest_symbol("power", "gnd").unwrap();
     run(
         s,

@@ -26,13 +26,11 @@ pub(super) struct Review {
     then: Option<Then>,
 }
 
-/// The rest of a placement, paste or property edit that waits for the review.
+/// The rest of a paste or property edit that waits for the review.
 #[derive(Debug)]
 pub(super) enum Then {
     /// Select what the accepted paste added.
     SelectPasted(Box<crate::clipboard::Existing>),
-    /// Repeat placement goes on with this tool, whatever the answer.
-    Repeat(Box<crate::Tool>),
     /// Return to the Symbol Properties form after Cancel, with its entries.
     EditFields(Box<crate::properties::Edit>),
 }
@@ -120,8 +118,8 @@ impl PcbApp {
         }
     }
 
-    /// Do what the reviewed edit left open, in the view it came from: select an accepted paste,
-    /// continue repeat placement or return to the form. Nothing happens once another view is active or a tool has started.
+    /// Do what the reviewed edit left open, in the view it came from: select an accepted paste, or
+    /// return to the form after Cancel. Nothing happens once another view is active.
     fn after_net_join(&mut self, review: Review, accepted: bool) {
         if self.views.active.id() != review.source.view() {
             return;
@@ -134,13 +132,6 @@ impl PcbApp {
                 if let Err(error) = self.select_pasted(&existing) {
                     self.message = Some(error);
                 }
-            }
-            Some(Then::Repeat(tool)) if self.views.active.schematic.tool.is_none() => {
-                let mut tool = *tool;
-                if let crate::Tool::PlaceSymbol { revision, .. } = &mut tool {
-                    *revision = self.session.revision();
-                }
-                self.views.active.schematic.tool = Some(tool);
             }
             Some(Then::EditFields(edit)) if !accepted => self.dialog = Dialog::EditFields(edit),
             _ => {}
