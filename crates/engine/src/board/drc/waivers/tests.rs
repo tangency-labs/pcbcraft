@@ -275,8 +275,15 @@ fn hole_waivers_distinguish_minimum_from_maximum_before_tolerance() {
         let finding =
             |value| Violation { kind, message: String::new(), at, items: items.clone(), clearance: None, nets: Vec::new(), measure: measure(value) };
         for sign in [-1, 1] {
-            let waiver =
-                Waiver { id: Uuid::from_u128(1), kind, items: items.clone(), measure: measure(400_000 + sign * 50), at, reason: "Accepted".into() };
+            let waiver = Waiver {
+                id: Uuid::from_u128(1),
+                kind,
+                items: items.clone(),
+                measure: measure(400_000 + sign * 50),
+                jumper_conflict: None,
+                at,
+                reason: "Accepted".into(),
+            };
             assert_eq!(waiver.covers(&finding(400_000 + sign)), Ok(()));
             assert_eq!(waiver.covers(&finding(400_000 - sign)), Err(Stale::LimitChanged));
         }
