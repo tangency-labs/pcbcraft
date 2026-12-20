@@ -439,9 +439,11 @@ fn a_mark_keeps_the_unapplied_fields_of_its_pad() {
 
     h.state_mut().views.active.board.properties_collapsed = true;
     h.run();
-    for sides in [serde_json::Value::Null, json!("top")] {
-        edit(&mut h, pcbcraft_engine::SET_TEST_POINT, json!({"board":target.board,"target":pad,"purpose":"assembly","sides":sides}));
+    for (choice, marks) in [("Remove Test Point", 0), ("Mark as Test Point", 1)] {
+        right_click(&mut h, center);
+        click(&mut h, choice);
         h.run();
+        assert_eq!(marked(&h), marks, "{choice}");
     }
     assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 2));
     h.state_mut().views.active.board.properties_collapsed = false;
