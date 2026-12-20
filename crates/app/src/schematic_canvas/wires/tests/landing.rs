@@ -118,3 +118,55 @@ fn joining_two_nets_is_reviewed_first() {
         }
     }
 }
+
+/// A new part whose pin lands where wires of two nets cross asks like a move does. Repeat placement goes
+/// on after either answer, with a tool that can place the next part.
+#[test]
+fn repeat_placement_goes_on_after_the_review() {
+    for accept in [false, true] {
+        let mut h = parts(&[(0, 0), (8, 10)], &[]);
+        for (part, to) in [(0, grid(14, 0)), (1, grid(12, -8))] {
+            let from = pin(&h, part, 2).inspect();
+            let revision = h.state().session.revision();
+            let params = json!({"from":from,"to":to,"bends":[],"expected_revision":revision});
+            h.state_mut().session.apply(DRAW_WIRE, &params).unwrap();
+        }
+        assert!(!h.state().session.project().unwrap().connectivity().nets.is_empty());
+        h.state_mut().parts.set_repeat(true);
+        h.key_press(egui::Key::A);
+        h.run();
+        click(&mut h, "Resistor");
+        click(&mut h, "Place");
+        let at = screen(&h, grid(16, 0));
+        crate::tests::click_canvas_at(&mut h, at);
+        assert!(matches!(h.state().dialog, Dialog::NetJoin(_)), "{:?}", h.state().message);
+        click(&mut h, if accept { "Join Nets" } else { "Cancel" });
+        assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::PlaceSymbol { .. })));
+        let at = screen(&h, grid(0, -16));
+        crate::tests::click_canvas_at(&mut h, at);
+        assert_eq!(h.state().message, None);
+        assert_eq!(h.state().session.project().unwrap().symbols().len(), if accept { 4 } else { 3 });
+    }
+}
+
+/// No ring promises a connection that the drop refuses: at a pin with a no-connect marker, or on pins
+/// that lie on each other unconnected.
+#[test]
+fn refused_landings_have_no_ring() {
+    let mut h = parts(&[(0, 0)], &[]);
+    let found = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.snapshot().unwrap();
+        super::super::super::landing::landings(&project, &project.symbols()[0], grid(8, 0))
+    };
+    assert_eq!(found(&h), [grid(4, 0)]);
+    let part = h.state().session.project().unwrap().symbols()[0].component_id();
+    let revision = h.state().session.revision();
+    let params = json!({"target":{"part":part,"terminal":"2"},"marked":true,"expected_revision":revision});
+    h.state_mut().session.apply(pcbcraft_engine::no_connect::SET, &params).unwrap();
+    assert!(found(&h).is_empty());
+    h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+    let revision = h.state().session.revision();
+    let params = json!({"definition":"resistor","x_nm":grid(8, 0).x_nm,"y_nm":0,"connect_pins":false,"expected_revision":revision});
+    h.state_mut().session.apply(pcbcraft_engine::PLACE_SYMBOL, &params).unwrap();
+    assert!(!found(&h).contains(&grid(4, 0)));
+}

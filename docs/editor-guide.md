@@ -659,7 +659,7 @@ point: that join stays, and the wire connects through it. Drawing through two un
 stacked at one point is refused, as dropping a wire end there is. A pin under a power symbol or a named label
 already connects through that name, so the drawn wire is not split there.
 
-Placing, moving, rotating, mirroring or pasting a part so that a pin lands exactly on another part's pin
+Placing, moving, rotating, mirroring or pasting a part, or giving it a new position in its properties, so that a pin lands exactly on another part's pin
 connects the two, in the same undo step. The join is the zero-length wire that **Draw Wire** makes
 between touching pins. Moving the part away draws it out into a wire, and moving it away with
 **disconnect** removes it. While you place, paste or drag a part, a ring marks each pin that will connect.

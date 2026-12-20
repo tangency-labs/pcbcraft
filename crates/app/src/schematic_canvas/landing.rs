@@ -91,9 +91,30 @@ fn wired(before: &Project, after: &Project) -> Vec<Point> {
     gained.filter_map(|(pin, _)| after.terminal_position(pin)).collect()
 }
 
+/// Drop the points of `found` at which the engine refuses a landing pin: those with a no-connect mark,
+/// and those where pins of different parts lie on each other without being connected.
+fn keep_open(project: &Project, mut found: Vec<Point>) -> Vec<Point> {
+    if found.is_empty() {
+        return found;
+    }
+    let marks = project.wire_attachment_policy();
+    let nets = project.borrowed_electrical_connectivity();
+    found.retain(|at| {
+        let parts = project.symbols().iter().enumerate();
+        let pins = parts.flat_map(|(part, symbol)| symbol.terminals().into_iter().zip(symbol.pins()).map(move |(pin, place)| (part, pin, place)));
+        let mut stack = pins.filter(|(_, _, place)| place == at);
+        let connected = stack.next().is_none_or(|(first, pin, _)| {
+            let net = nets.net_index_for(pin);
+            stack.all(|(part, pin, _)| part == first || net.is_some() && nets.net_index_for(pin) == net)
+        });
+        connected && marks.check(*at).is_ok()
+    });
+    found
+}
+
 /// The pins of a new part `symbol`, drawn with its center at `at`, that lie on another part's pin or on a
-/// wire. A new part has no nets of its own, so it connects there without joining any.
-fn landings(project: &Project, symbol: &SymbolPlacement, at: Point) -> Vec<Point> {
+/// wire and can connect there. A new part has no nets of its own, so it joins none.
+pub(super) fn landings(project: &Project, symbol: &SymbolPlacement, at: Point) -> Vec<Point> {
     let pins: Vec<Point> = symbol.pins().iter().map(|pin| Point { x_nm: at.x_nm + pin.x_nm, y_nm: at.y_nm + pin.y_nm }).collect();
     let bounds = |points: &[Point]| {
         let (x, y) = (points.iter().map(|at| at.x_nm), points.iter().map(|at| at.y_nm));
@@ -113,7 +134,7 @@ fn landings(project: &Project, symbol: &SymbolPlacement, at: Point) -> Vec<Point
     }
     found.sort_unstable_by_key(|at| (at.x_nm, at.y_nm));
     found.dedup();
-    found
+    keep_open(project, found)
 }
 
 /// Ring the pins that a part being placed at `at` will connect.
@@ -123,14 +144,14 @@ pub(super) fn paint_placement(painter: &Painter, rect: Rect, camera: &Camera, pr
     }
 }
 
-/// Ring the pins of the parts in `pasted` that lie on pins of `before` and will connect to them.
+/// Ring the pins of the parts in `pasted` that lie on pins of `before` and can connect to them.
 pub(crate) fn paint_paste(painter: &Painter, rect: Rect, camera: &Camera, before: &Project, after: &Project, pasted: &Selection) {
     if pasted.symbols.is_empty() {
         return;
     }
     let fixed: HashSet<(i64, i64)> = before.symbols().iter().flat_map(SymbolPlacement::pins).map(|at| (at.x_nm, at.y_nm)).collect();
     let new = after.symbols().iter().filter(|symbol| pasted.symbols.contains(&symbol.id())).flat_map(SymbolPlacement::pins);
-    for at in new.filter(|at| fixed.contains(&(at.x_nm, at.y_nm))) {
+    for at in keep_open(before, new.filter(|at| fixed.contains(&(at.x_nm, at.y_nm))).collect()) {
         wires::paint_pin(painter, camera.screen(at, rect), Tokens::drawing().accent);
     }
 }

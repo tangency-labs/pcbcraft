@@ -22,9 +22,27 @@ pub(super) struct Review {
     /// One line for each pair of nets.
     joins: Vec<String>,
     error: Option<String>,
+    /// What the refused edit still had to do in its view.
+    then: Option<Then>,
+}
+
+/// The rest of a placement, paste or property edit that waits for the review.
+#[derive(Debug)]
+pub(super) enum Then {
+    /// Select what the accepted paste added.
+    SelectPasted(Box<crate::clipboard::Existing>),
+    /// Repeat placement goes on with this tool, whatever the answer.
+    Repeat(Box<crate::Tool>),
+    /// Return to the Symbol Properties form after Cancel, with its entries.
+    EditFields(Box<crate::properties::Edit>),
 }
 
 impl Review {
+    /// Finish the edit's view state after the answer.
+    pub(super) fn then(&mut self, then: Then) {
+        self.then = Some(then);
+    }
+
     /// The live target prefix `net_join:<view>` of this dialog's controls.
     fn scope(&self) -> String {
         format!("net_join:{}", self.source.view().0)
@@ -60,7 +78,7 @@ impl PcbApp {
         let mut params = params.clone();
         self.window_defaults(command, &mut params);
         params["join_nets"] = json!(true);
-        self.dialog = Dialog::NetJoin(Box::new(Review { source, command: command.to_owned(), params, joins, error: None }));
+        self.dialog = Dialog::NetJoin(Box::new(Review { source, command: command.to_owned(), params, joins, error: None, then: None }));
     }
 
     /// List the joins with the choice to make them or leave the project as it is.
@@ -90,12 +108,42 @@ impl PcbApp {
             if let Some(error) = self.run_project_command(&review.command, &review.params, None) {
                 review.error = Some(error.to_string());
                 self.dialog = Dialog::NetJoin(review);
+            } else {
+                self.after_net_join(*review, true);
             }
             self.repaint_editors(ctx);
         } else if closing || cancel {
             self.message = None;
+            self.after_net_join(*review, false);
         } else {
             self.dialog = Dialog::NetJoin(review);
+        }
+    }
+
+    /// Do what the reviewed edit left open, in the view it came from: select an accepted paste,
+    /// continue repeat placement or return to the form. Nothing happens once another view is active or a tool has started.
+    fn after_net_join(&mut self, review: Review, accepted: bool) {
+        if self.views.active.id() != review.source.view() {
+            return;
+        }
+        if accepted && review.command == pcbcraft_engine::SET_SYMBOL_FIELDS {
+            self.views.active.schematic.properties.draft = None;
+        }
+        match review.then {
+            Some(Then::SelectPasted(existing)) if accepted => {
+                if let Err(error) = self.select_pasted(&existing) {
+                    self.message = Some(error);
+                }
+            }
+            Some(Then::Repeat(tool)) if self.views.active.schematic.tool.is_none() => {
+                let mut tool = *tool;
+                if let crate::Tool::PlaceSymbol { revision, .. } = &mut tool {
+                    *revision = self.session.revision();
+                }
+                self.views.active.schematic.tool = Some(tool);
+            }
+            Some(Then::EditFields(edit)) if !accepted => self.dialog = Dialog::EditFields(edit),
+            _ => {}
         }
     }
 }

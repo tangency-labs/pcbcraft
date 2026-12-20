@@ -251,3 +251,99 @@ fn pasted_parts_connect_to_the_pins_they_land_on() {
         assert!(joined(&s, pin(&s, old, 2), pin(&s, new, 1)));
     }
 }
+
+/// Place a label at `at`.
+fn label(s: &mut Session, name: &str, at: Point) {
+    run(s, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+}
+
+/// A label on a pin joins whatever lands there by itself. That is still a merge to review, and one
+/// that can be accepted, for a connected move with and without route cleanup.
+#[test]
+fn a_wired_pin_joins_a_labelled_pin_only_when_asked() {
+    for auto_heal in [true, false] {
+        let mut s = session();
+        resistor(&mut s, p(0, 0), json!({})).unwrap();
+        resistor(&mut s, p(20, 10), json!({})).unwrap();
+        label(&mut s, "GND", p(4, 0));
+        draw(&mut s, p(16, 10), p(16, 16));
+        let error = refused(&mut s, |s| move_to(s, 1, p(8, 0), json!({"auto_heal":auto_heal})));
+        let merges = error.details()["merges"].clone();
+        assert_eq!(merges.as_array().map(Vec::len), Some(1), "{error}");
+        assert!(merges[0]["nets"].as_array().unwrap().contains(&json!("GND")), "{merges}");
+        move_to(&mut s, 1, p(8, 0), json!({"auto_heal":auto_heal,"join_nets":true})).unwrap();
+        let nets = s.project().unwrap().electrical_connectivity();
+        let net = nets.net_index_for(pin(&s, 1, 1));
+        assert!(net.is_some() && net == nets.net_index_for(pin(&s, 0, 2)));
+    }
+}
+
+/// A wire between two pins of one part makes a net of its own, so another wired pin asks before it
+/// joins.
+#[test]
+fn a_wire_between_one_parts_pins_is_a_net_to_review() {
+    let mut s = session();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(20, 10), json!({})).unwrap();
+    let bends = json!([p(-4, 6), p(4, 6)]);
+    let params = json!({"from":pin(&s,0,1).inspect(),"to":pin(&s,0,2).inspect(),"bends":bends});
+    run(&mut s, DRAW_WIRE, params);
+    draw(&mut s, p(16, 10), p(16, 16));
+    let error = refused(&mut s, |s| move_to(s, 1, p(8, 0), json!({})));
+    assert_eq!(error.details()["reason"], "joins_nets", "{error}");
+    move_to(&mut s, 1, p(8, 0), json!({"join_nets":true})).unwrap();
+}
+
+/// Mirroring a group connects its pins where they land on a part that stays, unless told not to.
+#[test]
+fn mirrored_groups_connect_where_their_pins_land() {
+    for (landing, connected) in [(json!({}), true), (json!({"connect_pins":false}), false)] {
+        let mut s = session();
+        // The first two parts are centred on x = 10 and swap sides, so pins of the first and the third meet at x = 24.
+        for at in [p(0, 0), p(20, 10), p(28, 0)] {
+            resistor(&mut s, at, json!({})).unwrap();
+        }
+        let ids: Vec<_> = s.project().unwrap().symbols()[..2].iter().map(|symbol| symbol.id()).collect();
+        let mut params = json!({"items":{"symbols":ids,"wires":[]},"axis":"horizontal"});
+        with(&mut params, landing);
+        run(&mut s, crate::MIRROR_ITEMS, params);
+        assert_eq!(s.project().unwrap().symbols()[0].position, p(20, 0));
+        let nets = s.project().unwrap().connectivity();
+        assert_eq!(nets.nets.len(), usize::from(connected));
+    }
+}
+
+/// Without links to the pins at its ends, a wire cannot give way to the part dropped on it, so it stays.
+#[test]
+fn a_wire_stays_when_a_part_on_it_is_left_apart() {
+    let mut s = session();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(16, 0), json!({})).unwrap();
+    let params = json!({"from":pin(&s,0,2).inspect(),"to":pin(&s,1,1).inspect(),"bends":[]});
+    run(&mut s, DRAW_WIRE, params);
+    resistor(&mut s, p(8, 0), json!({"connect_pins":false})).unwrap();
+    assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
+    assert!(s.project().unwrap().connectivity().net_index_for(pin(&s, 2, 1)).is_none());
+}
+
+/// An edit of a part's fields that also turns or moves it takes the same two choices.
+#[test]
+fn field_edits_with_a_new_pose_take_the_landing_choices() {
+    let mut s = session();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(20, 10), json!({})).unwrap();
+    draw(&mut s, p(4, 0), p(4, -6));
+    draw(&mut s, p(16, 10), p(16, 16));
+    let edit = |s: &mut Session, landing: Value| {
+        let id = s.project().unwrap().symbols()[1].id();
+        let mut params = json!({"symbol":id,"reference":"R9","value":"1k","x_nm":p(8,0).x_nm,"y_nm":0,"expected_revision":s.revision()});
+        with(&mut params, landing);
+        s.apply(crate::SET_SYMBOL_FIELDS, &params).map(|_| ())
+    };
+    assert_eq!(refused(&mut s, |s| edit(s, json!({}))).details()["reason"], "joins_nets");
+    edit(&mut s, json!({"connect_pins":false})).unwrap();
+    assert!(!joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    edit(&mut s, json!({"join_nets":true})).unwrap();
+    assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
+}

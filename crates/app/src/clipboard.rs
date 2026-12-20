@@ -41,6 +41,13 @@ pub(super) struct Options {
     error: Option<String>,
 }
 
+/// The objects and sheet symbols on a sheet before a paste.
+#[derive(Debug)]
+pub(crate) struct Existing {
+    objects: pcbcraft_engine::selection::Selection,
+    blocks: std::collections::BTreeSet<u64>,
+}
+
 impl PcbApp {
     /// Capture a delayed menu read before any text widget can receive its response. A modal,
     /// new tool, stale opening or changed focus invalidates the original canvas authority.
@@ -576,21 +583,24 @@ impl PcbApp {
             return Err("Paste destination changed; paste again.".into());
         }
         let project = self.views.active.snapshot(&self.session).ok_or("No schematic is open.")?;
-        let before = pcbcraft_engine::selection::Selection {
-            symbols: project.symbols().iter().map(|s| s.id()).collect(),
-            wires: project.wires().iter().map(|w| w.id()).collect(),
-            net_labels: project.net_labels().iter().map(|l| l.object_id()).collect(),
-            texts: project.texts().iter().map(|t| t.object_id()).collect(),
-            graphics: project.graphics().iter().map(|g| g.object_id()).collect(),
-            ..Default::default()
+        let existing = Existing {
+            objects: pcbcraft_engine::selection::Selection {
+                symbols: project.symbols().iter().map(|s| s.id()).collect(),
+                wires: project.wires().iter().map(|w| w.id()).collect(),
+                net_labels: project.net_labels().iter().map(|l| l.object_id()).collect(),
+                texts: project.texts().iter().map(|t| t.object_id()).collect(),
+                graphics: project.graphics().iter().map(|g| g.object_id()).collect(),
+                ..Default::default()
+            },
+            blocks: project.sheet_symbols().iter().map(|s| s.id).collect(),
         };
-        let blocks: std::collections::BTreeSet<_> = project.sheet_symbols().iter().map(|s| s.id).collect();
         let params = json!({"text":placement.text,"x_nm":at.x_nm,"y_nm":at.y_nm,"sheet":project.sheet_target().id(),
             "expected_revision":placement.source.revision,"reuse_sheets":placement.options.reuse_sheets,"rotation":u16::from(placement.options.quarter_turns)*90,
             "references":if placement.options.preserve_references {"preserve"}else{"renumber"},"net_name_suffix":placement.options.net_name_suffix});
         if let Err(error) = self.session.apply(engine::PASTE, &params) {
             self.review_net_joins(engine::PASTE, &params, &error);
-            if matches!(self.dialog, Dialog::NetJoin(_)) {
+            if let Dialog::NetJoin(review) = &mut self.dialog {
+                review.then(crate::net_join::Then::SelectPasted(Box::new(existing)));
                 self.views.active.schematic.clipboard = State::default();
                 return Ok(());
             }
@@ -598,6 +608,14 @@ impl PcbApp {
         }
         self.views.active.schematic.clipboard = State::default();
         self.views.sync(&self.session);
+        self.select_pasted(&existing)?;
+        self.message = None;
+        Ok(())
+    }
+
+    /// Select what a paste added to the active sheet, which is everything that is not in `existing`:
+    /// the objects, or the sheet symbol when it added nothing else.
+    pub(crate) fn select_pasted(&mut self, Existing { objects: before, blocks }: &Existing) -> Result<(), String> {
         let project = self.views.active.snapshot(&self.session).ok_or("Schematic unavailable after paste.")?;
         let selected = pcbcraft_engine::selection::Selection {
             symbols: project.symbols().iter().map(|s| s.id()).filter(|id| !before.symbols.contains(id)).collect(),
@@ -613,7 +631,6 @@ impl PcbApp {
         if flat {
             self.views.active.schematic.selected_hierarchy = block.map(|id| (crate::hierarchy::Kind::Sheet, id));
         }
-        self.message = None;
         Ok(())
     }
 }

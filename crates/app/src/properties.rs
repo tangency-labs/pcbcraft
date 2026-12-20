@@ -16,7 +16,7 @@ pub(crate) mod fields;
 
 #[derive(Debug)]
 pub(super) struct State {
-    draft: Option<Edit>,
+    pub(super) draft: Option<Edit>,
     /// The active label, note or drawing inspector compares its fields with the model each pass.
     pub(super) changed_inspector: Option<(ViewInput, Selection)>,
     pub(super) collapsed: bool,
@@ -530,7 +530,8 @@ impl PcbApp {
         }
         if apply {
             match self.apply_property_edit(&edit) {
-                Ok(()) => {
+                Ok(false) => {}
+                Ok(true) => {
                     if let Some(current) = self.read_property_edit() {
                         edit = current;
                     }
@@ -588,7 +589,8 @@ impl PcbApp {
     }
 
     /// Commit supported properties in one command and undo step. A stale view cannot redirect the edit.
-    fn apply_property_edit(&mut self, edit: &Edit) -> Result<(), String> {
+    /// Returns whether it was made: an edit that would join nets opens their review instead.
+    fn apply_property_edit(&mut self, edit: &Edit) -> Result<bool, String> {
         if !self.views.active.accepts(edit.source, &self.session) {
             return Err("View or project changed; reopen properties to continue.".into());
         }
@@ -609,11 +611,14 @@ impl PcbApp {
         if let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = self.views.active.target() {
             params["sheet"] = json!(sheet.id());
         }
-        self.session.apply(SET_SYMBOL_FIELDS, &params).map_err(|e| e.to_string())?;
+        if let Err(error) = self.session.apply(SET_SYMBOL_FIELDS, &params) {
+            self.review_net_joins(SET_SYMBOL_FIELDS, &params, &error);
+            return if matches!(self.dialog, Dialog::NetJoin(_)) { Ok(false) } else { Err(error.to_string()) };
+        }
         self.views.active.schematic.properties.draft = None;
         self.views.sync(&self.session);
         self.message = None;
-        Ok(())
+        Ok(true)
     }
 
     /// Present component, placement and library actions using the shared Preferences form
@@ -770,6 +775,8 @@ impl PcbApp {
             if let Err(error) = self.apply_property_edit(&edit) {
                 edit.refuse(error);
                 self.dialog = Dialog::EditFields(Box::new(edit));
+            } else if let Dialog::NetJoin(review) = &mut self.dialog {
+                review.then(crate::net_join::Then::EditFields(Box::new(edit)));
             }
         } else if choose {
             self.begin_footprint_assignment(Some(edit.component));

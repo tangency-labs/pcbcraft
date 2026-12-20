@@ -3208,9 +3208,13 @@ impl PcbApp {
                         &parts_browser::Placement { definition: definition.clone(), value: value.clone(), part: part.clone() },
                         params,
                     );
-                    if self.parts.repeats() && self.message.is_none() && self.session.revision() > revision {
-                        self.views.active.schematic.tool =
-                            Some(Tool::PlaceSymbol { definition, unit, component: None, part, value, revision: self.session.revision(), turns });
+                    if self.parts.repeats() {
+                        let next = Tool::PlaceSymbol { definition, unit, component: None, part, value, revision: self.session.revision(), turns };
+                        if let Dialog::NetJoin(review) = &mut self.dialog {
+                            review.then(net_join::Then::Repeat(Box::new(next)));
+                        } else if self.message.is_none() && self.session.revision() > revision {
+                            self.views.active.schematic.tool = Some(next);
+                        }
                     }
                 }
             }
