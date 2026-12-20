@@ -49,7 +49,7 @@ fn promote(h: &mut Harness<'_, PcbApp>, symbol: &str, terminal: &str) -> String 
 /// terminal 2 joins the two other pads. With `pair`, terminal 1's net is the positive and
 /// terminal 2's the negative member of the saved pair `USB_D`; otherwise both nets are
 /// promoted but in no pair.
-pub(super) fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
+pub(crate) fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
     pair_board_at(pair, p(0, 0))
 }
 
@@ -713,9 +713,10 @@ pub(super) fn marked(h: &Harness<'_, PcbApp>) -> Vec<(String, String)> {
     let board = project.board_view(project.board_target().unwrap()).unwrap();
     let pads = board.footprints().flat_map(|footprint| {
         let id = footprint.id.clone();
-        footprint.pads.into_iter().map(move |pad| (id.clone(), pad.number))
+        footprint.pads.into_iter().map(move |pad| (id.clone(), pad.number, pad.center))
     });
-    let mut marked: Vec<_> = pads.filter(|(footprint, number)| ends.contains(footprint, number)).collect();
+    let marked = pads.filter(|(footprint, number, center)| ends.contains(footprint, number, |middle| middle == *center));
+    let mut marked: Vec<_> = marked.map(|(footprint, number, _)| (footprint, number)).collect();
     marked.sort();
     marked
 }
