@@ -254,6 +254,17 @@ impl ReaderPermit {
     fn acquire(counter: &'static AtomicUsize, limit: usize) -> Option<Self> {
         counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)).ok().map(|_| Self { counter, project_only: false })
     }
+
+    /// Run `work` on its own thread, telling it whether to stay inside the board's folder. The
+    /// slot stays taken until `work` returns or panics, even when the caller has stopped waiting.
+    /// It is released at once if the thread can't start.
+    fn spawn(self, work: impl FnOnce(bool) + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new().name("linked-step".into()).spawn(move || {
+            // A closure captures only the fields it reads, so move the whole permit in.
+            let permit = self;
+            work(permit.project_only);
+        })
+    }
 }
 
 impl Drop for ReaderPermit {
@@ -278,8 +289,8 @@ pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, d
     };
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    let _worker = std::thread::Builder::new().name("linked-step".into()).spawn(move || {
-        let directories = if permit.project_only { Vec::new() } else { directories };
+    let _worker = permit.spawn(move |project_only| {
+        let directories = if project_only { Vec::new() } else { directories };
         if Instant::now() >= deadline {
             return;
         }
@@ -401,6 +412,35 @@ mod tests {
         let mut budget = 10;
         assert!(read_model(file, size, &mut budget, deadline).is_none());
         assert_eq!(budget, 10);
+    }
+
+    /// A worker stuck on a stalled folder keeps its slot after the caller gives up on it.
+    #[test]
+    fn a_blocked_reader_keeps_its_slot_until_it_exits() {
+        static POOL: Readers = Readers::new();
+        let links = || std::collections::BTreeSet::from([("models/a.step".to_owned(), "digest".to_owned(), 1)]);
+        let blocked: Vec<_> = (0..3)
+            .map(|_| {
+                let permit = POOL.reserve(&mut links()).unwrap();
+                let (release, wait) = std::sync::mpsc::channel::<()>();
+                let (tx, started) = std::sync::mpsc::channel();
+                let worker = permit
+                    .spawn(move |project_only| {
+                        tx.send(project_only).unwrap();
+                        let _ = wait.recv();
+                    })
+                    .unwrap();
+                (started.recv().unwrap(), release, worker)
+            })
+            .collect();
+        assert_eq!(blocked.iter().map(|(project_only, ..)| *project_only).collect::<Vec<_>>(), [false, false, true]);
+        assert!(POOL.reserve(&mut links()).is_none());
+        for (_, release, worker) in blocked {
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(POOL.reserve(&mut links()).is_some());
+        }
+        assert_eq!((POOL.general.load(Ordering::Relaxed), POOL.project_only.load(Ordering::Relaxed)), (0, 0));
     }
 
     #[test]
