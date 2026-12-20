@@ -55,7 +55,8 @@ pub fn against_reference<'a, Id: Copy>(
 ///
 /// # Errors
 /// Returns the kernel error for unavailable tessellation or an operation failure for
-/// degenerate meshes and queries beyond the triangle-pair budget. No partial result.
+/// empty or degenerate meshes. Exceeding the 2,000,000 triangle-pair budget returns
+/// [`ErrorCode::OperationFailed`] with [`GeometryError::is_size_limit`] set. No partial result.
 pub fn minimum(subject: Geometry<'_>, reference: Geometry<'_>) -> Result<Distance> {
     use Geometry::*;
     match (subject, reference) {

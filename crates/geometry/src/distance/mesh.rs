@@ -108,8 +108,11 @@ fn triangles(mesh: &BoardMesh) -> Result<Vec<Triangle>> {
 
 pub(super) fn estimate(a: &BoardMesh, b: &BoardMesh) -> Result<Measurement> {
     let pairs = a.triangles.len().saturating_mul(b.triangles.len());
-    if !(1..=2_000_000).contains(&pairs) {
-        return Err(GeometryError::new(ErrorCode::OperationFailed, "empty mesh or distance triangle pair limit exceeded"));
+    if pairs == 0 {
+        return Err(GeometryError::new(ErrorCode::OperationFailed, "empty distance mesh"));
+    }
+    if pairs > 2_000_000 {
+        return Err(GeometryError::size_limit(ErrorCode::OperationFailed, "distance triangle pair limit exceeded"));
     }
     let (a, b) = (triangles(a)?, triangles(b)?);
     let mut best = Best { squared: f64::INFINITY, pair: [[0.; 3]; 2] };

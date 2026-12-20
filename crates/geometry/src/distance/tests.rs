@@ -9,6 +9,20 @@ use Geometry::*;
 const MM: i64 = 1_000_000;
 
 #[test]
+fn mesh_pair_budget_is_a_size_limit_but_empty_geometry_is_not() {
+    let mesh = |count| substrate::BoardMesh { positions_nm: vec![[0; 3], [MM, 0, 0], [0, MM, 0]], triangles: vec![[0, 1, 2]; count] };
+    let large = mesh(1500);
+    let over = mesh::estimate(&large, &large).unwrap_err();
+    assert_eq!(over.code(), ErrorCode::OperationFailed);
+    assert!(over.is_size_limit());
+    let empty = mesh::estimate(&large, &mesh(0)).unwrap_err();
+    assert_eq!(empty.code(), ErrorCode::OperationFailed);
+    assert!(!empty.is_size_limit());
+    // Exactly two million pairs are permitted; identical first faces stop the scan early.
+    assert_eq!(mesh::estimate(&mesh(1000), &mesh(2000)).unwrap().distance_nm, 0);
+}
+
+#[test]
 fn unit_cubes_gap_touch_and_penetration() {
     let cube = Body::cuboid("cube", [0; 3], [MM; 3]).unwrap();
     for (x, gap, relation) in [(1_500_000, 500_000, Relation::Separated), (MM, 0, Relation::Touching), (750_000, 0, Relation::Penetrating)] {
