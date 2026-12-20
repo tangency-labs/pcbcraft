@@ -291,7 +291,7 @@ fn blind_vias_are_compared_with_their_own_limits() {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
-    let stack = copper_layers(&s);
+    let stack: Vec<Uuid> = view(&s).setup().unwrap().copper_stack().map(|copper| copper.layer).collect();
     let params = json!({"at":{"x_nm":0,"y_nm":0},"span":{"start":stack[0],"end":stack[1]},
         "via_diameter_nm":500_000,"via_drill_nm":200_000,"expected_revision":s.revision()});
     s.apply(ADD_VIA, &params).unwrap();

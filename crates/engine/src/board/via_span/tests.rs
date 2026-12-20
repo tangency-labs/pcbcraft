@@ -74,9 +74,8 @@ fn a_via_connects_only_the_layers_it_reaches() {
     run(&mut s, ADD_VIA, json!({"at": at, "span": span(stack[0], stack[1])})).unwrap();
     let island = |s: &Session, layer: Uuid| {
         let view = s.project().unwrap().boards().next().unwrap();
-        let groups = super::super::track::IslandBuilder::new(&[], view.tracks(), view.vias()).finish_members();
-        let index = view.tracks().iter().position(|track| track.layer == layer).unwrap();
-        groups.iter().position(|group| group.contains(&index)).unwrap()
+        let (copper, _) = super::super::track::islands(&[], view.tracks(), view.vias());
+        copper.tracks[&view.tracks().iter().find(|track| track.layer == layer).unwrap().id]
     };
     assert_eq!(island(&s, stack[0]), island(&s, stack[1]));
     assert_ne!(island(&s, stack[0]), island(&s, stack[3]));

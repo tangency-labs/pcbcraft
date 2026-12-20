@@ -730,7 +730,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => super::documents::PLACEMENT_COLUMNS_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::WAIVER_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::VIA_SPAN_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SWAP_GROUP_FORMAT,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
