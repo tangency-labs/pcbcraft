@@ -152,6 +152,8 @@ pub(crate) struct State {
     stock: Bounds,
     /// Parts to frame on the next paint that shows them. A partial preview may omit them.
     frame: Option<BTreeSet<u64>>,
+    /// A missed zoom is transient pane feedback, not a failure of the displayed preview.
+    zoom_notice: Option<(f64, &'static str)>,
     empty: bool,
     error: Option<String>,
     pipeline: Option<gpu::Pipeline>,
@@ -383,6 +385,7 @@ impl State {
     pub(crate) fn fit(&mut self) {
         self.fit = true;
         self.frame = None;
+        self.zoom_notice = None;
         #[cfg(not(target_arch = "wasm32"))]
         self.trace.clear_frames();
     }
@@ -458,9 +461,12 @@ impl State {
     /// The worker repaints on the next upload. Wait for it rather than losing a zoom
     /// during import, but don't let a missing part trigger a surprise zoom on a later edit.
     #[cfg(not(target_arch = "wasm32"))]
-    fn take_selection_frame(&mut self) -> Result<Option<Bounds>, &'static str> {
+    fn take_selection_frame(&mut self, can_fit: bool) -> Result<Option<Bounds>, &'static str> {
         let Some(parts) = &self.frame else { return Ok(None) };
         if let Some(bounds) = self.selection_frame(parts) {
+            if !can_fit {
+                return Ok(None);
+            }
             self.frame = None;
             return Ok(Some(bounds));
         }
@@ -468,7 +474,7 @@ impl State {
             return Ok(None);
         }
         self.frame = None;
-        Err("Could not zoom to the selection: the selected parts are no longer visible in 3D")
+        Err("Cannot zoom: selection no longer visible")
     }
 
     /// Describe this read-only presentation to live clients.
@@ -762,6 +768,7 @@ impl PcbApp {
         state.fit = false;
         state.partial_fit = None;
         state.frame = Some(highlight);
+        state.zoom_notice = None;
         state.trace.clear_frames();
         self.repaint_editors(ctx);
         Ok(())
@@ -1276,14 +1283,25 @@ impl PcbApp {
             pan_to_selection(&mut state.camera, canvas, &cards, bounds, &boxes);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let selection_frame = if !state.fit && state.mesh.is_some() && state.pipeline.is_some() {
-            state.take_selection_frame().unwrap_or_else(|error| {
-                self.message = Some(error.into());
+        let selection_frame = if !state.fit && state.mesh.is_some() {
+            state.take_selection_frame(state.pipeline.is_some()).unwrap_or_else(|error| {
+                state.zoom_notice = Some((ui.input(|input| input.time) + 5.0, error));
                 None
             })
         } else {
             None
         };
+        let zoom_notice = state.zoom_notice.and_then(|(until, message)| {
+            let remaining = until - ui.input(|input| input.time);
+            if remaining <= 0.0 {
+                state.zoom_notice = None;
+                return None;
+            }
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(remaining));
+            let area = workspace::catalog::uncovered(canvas, &cards);
+            let area = if area.width() >= 300.0 && area.height() >= 60.0 { area } else { canvas };
+            Some((area, message))
+        });
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
@@ -1411,7 +1429,9 @@ impl PcbApp {
                 }
                 update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, input, now);
             }
-            if let Some(error) = &state.error {
+            if let Some((area, message)) = zoom_notice {
+                chrome::render_notice(ui, area, message, false);
+            } else if let Some(error) = &state.error {
                 chrome::render_notice(ui, notices, error, false);
             } else if updating {
                 let progress = self.render_worker.preview_progress(current).unwrap_or("Updating 3D preview…");
@@ -1435,6 +1455,8 @@ impl PcbApp {
                     chrome::render_notice(ui, notices, "Some component models could not be displayed.", false);
                 }
             }
+        } else if let Some((area, message)) = zoom_notice {
+            chrome::render_notice(ui, area, message, false);
         } else {
             match (&state.error, state.target, &state.mesh) {
                 (Some(error), _, _) => chrome::render_notice(ui, canvas, error, false),

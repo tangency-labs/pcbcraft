@@ -613,12 +613,13 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
     // showing the part resolves it once, at the displayed pad rather than its old position.
     // This board has no configured copper stack, so hide the 0402 lands via the SMD filter.
     state.frame_source.as_mut().unwrap().request.visibility.smd = false;
-    assert_eq!(state.take_selection_frame(), Ok(None));
+    assert_eq!(state.take_selection_frame(true), Ok(None));
     assert_eq!(state.frame, Some(BTreeSet::from([bare])));
     state.frame_source.as_mut().unwrap().request.visibility.smd = true;
     assert_ne!(partial_boxes, old_boxes);
-    assert_eq!(state.take_selection_frame(), Ok(Some(partial_boxes[0])));
-    assert_eq!(state.take_selection_frame(), Ok(None));
+    assert_eq!(state.take_selection_frame(false), Ok(None), "wait for a drawable canvas");
+    assert_eq!(state.take_selection_frame(true), Ok(Some(partial_boxes[0])));
+    assert_eq!(state.take_selection_frame(true), Ok(None));
 
     // Drop the synthetic pending job and let the real preview rebuild settle to the final revision.
     {
@@ -634,12 +635,46 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
     assert_eq!(final_boxes.len(), 1);
     assert!((final_boxes[0].center().x - new_pt.x).abs() < 2.0, "{final_boxes:?} vs {new_pt:?}");
 
-    // A completed preview without the part reports failure instead of leaving a stale zoom.
-    let state = h.state_mut().views.active.render.as_mut().unwrap();
-    state.frame = Some(BTreeSet::from([bare]));
-    state.frame_source.as_mut().unwrap().request.visibility.smd = false;
-    assert!(state.take_selection_frame().unwrap_err().contains("no longer visible"));
-    assert_eq!(state.take_selection_frame(), Ok(None));
+    // Accept the command against visible lands, then deliver a completed filter rebuild
+    // before the focused pane paints. Its notice must not depend on the 2D status bar.
+    let app = h.state_mut();
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":render.0,"footprints":[bare_id]})).unwrap();
+    app.run_window_command(&ctx, "view.zoom_to_selection", &json!({"view":render.0})).unwrap();
+    let state = app.views.active.render.as_mut().unwrap();
+    let camera = state.camera;
+    let mut request = state.request.unwrap();
+    request.visibility.smd = false;
+    state.visibility = request.visibility;
+    state.request = Some(request);
+    let (bounds, thickness, _) = state.mesh.as_ref().unwrap();
+    let source = FrameSource {
+        project: Arc::clone(&new_snapshot),
+        request,
+        openings: Arc::new(pick::Openings::new(new_snapshot.board_view(target).unwrap())),
+    };
+    let mesh = pack_scene(source, *bounds, state.stock, *thickness, GpuScene::default(), state.bodies.clone());
+    let (sender, receiver) = mpsc::channel();
+    let (_frames, partial) = mpsc::sync_channel(1);
+    app.render_worker.pending =
+        Some(PreviewJob { request, receiver, partial, progress: Progress::new(&ctx, app.views.host, "Updating 3D preview…") });
+    sender.send((Ok((mesh, None)), None)).unwrap();
+    app.poll_render(&ctx);
+    h.step();
+    assert_eq!(h.state().views.active.id(), render);
+    let state = h.state().views.active.render.as_ref().unwrap();
+    assert_eq!(state.displayed, Some(request));
+    assert!(state.error.is_none());
+    assert_eq!(state.camera, camera);
+    assert!(state.frame.is_none());
+    assert!(h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
+        if text.galley.text().contains("Cannot zoom") && s.clip_rect.intersects(text.visual_bounding_rect()))));
+
+    h.state_mut().views.active.render.as_mut().unwrap().visibility.smd = true;
+    wait_for_preview_matching(&mut h, |request| request.visibility.smd);
+    let state = h.state().views.active.render.as_ref().unwrap();
+    assert_eq!(state.selection_boxes(&BTreeSet::from([bare])), final_boxes);
+    assert_eq!(state.camera, camera);
+    assert!(state.frame.is_none());
 }
 
 /// The box a selection highlights and frames follows its part through a move and its undo.
