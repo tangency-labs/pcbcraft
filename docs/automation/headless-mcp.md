@@ -163,7 +163,8 @@ The location is the offending feature when available or the centre of the
 island's bounds. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
-`jumper_nets`, `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `hole_to_hole` and
+`jumper_nets`, `clearance`, `track_width`, `via_diameter`, `via_drill`, `plated_drill`,
+`plated_slot_width`, `non_plated_drill`, `non_plated_slot_width`, `annular_ring`, `hole_to_hole` and
 `hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
@@ -250,6 +251,17 @@ file's net it is on), `notes` for renamed nets and other changes that leave conn
 alone, and `net_changes`, the terminals each existing net gained or lost, including
 those of added or removed parts. Terminals are matched by part and terminal, never by net name or
 position; see [comparing a file with the design](../formats/netlist-format.md#comparing-a-file-with-the-design).
+With `inputs` instead of `netlist`, compare 2 to 8 inputs, each `"open"` or
+`{"netlist": text}`, against the first. No project need be open if all inputs
+are netlist documents. `report: "full"` adds each net and the terminals on that
+net, with a `same`, `differs` or `missing` status per input; a terminal that no
+input lists on a net, such as one only in `unconnected`, has no terminal row. Pass `pin_map` with two inputs
+(or `netlist`) to compare mirrored twin boards by declared `{reference, twin}`
+pin pairs and exact net display name. See
+[comparing several netlists](../formats/netlist-format.md#comparing-several-netlists)
+and [mirrored boards with different pin numbers](../formats/netlist-format.md#mirrored-boards-with-different-pin-numbers).
+`pcbcraft-cli compare` runs the same comparison on files and saved projects
+without an editor.
 
 `pcb.set_copper_locked` requires an explicit `board` UUID, `expected_revision`,
 `locked` boolean and at least one of `tracks`/`vias` (unique UUID arrays). It locks
@@ -501,6 +513,10 @@ uses the same handler as **View → Display → Show dimensions / Show relations
 or hides the board's [placement dimensions](../pcb/placement-dimensions.md#on-the-canvas)
 in that view only, without changing project revision or undo; `inspect_editor` reports
 `board.dimensions_visible` and `board.relations_visible`.
+`view.set_test_point_visibility` takes `view` and `visible` and uses the same handler as
+**View → Display → Show test points**. It shows or hides the rings round
+[marked test points](../pcb/test-points.md#see-the-marked-points) in that view only;
+`inspect_editor` reports `board.test_points_visible`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective

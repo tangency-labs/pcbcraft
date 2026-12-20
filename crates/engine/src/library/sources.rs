@@ -67,6 +67,8 @@ pub const PREVIEW_LOCAL_FOOTPRINT: &str = "library.preview_local_footprint";
 pub const APPLY_LOCAL_FOOTPRINT: &str = "library.apply_local_footprint";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
+/// Read the terminal map of a specific package on an exact published generic part.
+pub const PART_PIN_MAP: &str = "library.part_pin_map";
 /// Review package terminal-to-pad maps and inspect all pads and terminals in natural order.
 pub const REVIEW_PACKAGE_MAP: &str = "library.review_package_map";
 /// Read one symbol definition's pins, drawings and default fields from a loaded library record
@@ -124,7 +126,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 26] = [
+pub(crate) const COMMANDS: [Command; 27] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -231,6 +233,17 @@ pub(crate) const COMMANDS: [Command; 26] = [
             Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition", summary: "Exact native part identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition_revision", summary: "Pinned part revision", required: true, kind: ParamKind::DefinitionRevision },
+        ],
+    },
+    Command {
+        id: PART_PIN_MAP,
+        title: "Read Part Pin Map",
+        summary: "Read a published package's pin map. Return names, electrical types and pad IDs in native symbol order, plus unconnected pads.",
+        params: &[
+            Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition", summary: "Exact native part identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition_revision", summary: "Pinned part revision", required: true, kind: ParamKind::DefinitionRevision },
+            Param { name: "package", summary: "Package ID in this part definition", required: true, kind: ParamKind::LibrarySource },
         ],
     },
     Command {
@@ -428,7 +441,7 @@ pub(crate) const COMMANDS: [Command; 26] = [
     Command {
         id: PREVIEW_PIN_TABLE,
         title: "Preview symbol pin table",
-        summary: "Parse and validate a CSV or TSV pin table and report per-row findings and unit layout estimates. Creates no pins and changes no document.",
+        summary: "Preview a CSV or TSV pin table. Report per-row findings, unit layout estimates and an optional re-import diff against an existing symbol. Creates no pins and changes no document.",
         params: &[
             Param {
                 name: "text",
@@ -453,6 +466,12 @@ pub(crate) const COMMANDS: [Command; 26] = [
                 summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number (single index or list of 1-8 indices with optional number_separator), name, electrical_type, unit and side; omitted or out-of-range fields stay unmapped, and the reply echoes mapping and guessed_columns",
                 required: false,
                 kind: ParamKind::PinTableMapping,
+            },
+            Param {
+                name: "item",
+                summary: "Optional captured native symbol authoring envelope to diff the validated pin table against",
+                required: false,
+                kind: ParamKind::AuthoringItem,
             },
         ],
     },
@@ -563,7 +582,7 @@ pub(crate) const COMMANDS: [Command; 26] = [
     Command {
         id: super::check::CHECK,
         title: "Check library items",
-        summary: "Report typed pad-number and package-map findings for transported documents and optional drafts. No files, project edit or history step.",
+        summary: "Report typed pad-number, package-map, annular-ring and paste area-ratio findings for transported documents and optional drafts. No files, project edit or history step.",
         params: &[
             Param {
                 name: "documents",
@@ -1086,6 +1105,12 @@ impl ResolvedPart {
     /// Schematic placement and pinned electrical instances require an explicitly declared symbol.
     pub fn schematic_symbol(&self) -> Result<&Arc<SymbolDefinition>, String> {
         self.symbol.as_ref().ok_or_else(|| "This part has no symbol and cannot be placed in a schematic.".into())
+    }
+    /// Return the validated map of the named package, never substituting another package or revision.
+    pub fn pin_map(&self, id: &str) -> Result<super::parts::PinMap, String> {
+        let package = self.definition.packages.get(id).ok_or_else(|| format!("Unknown package {id}."))?;
+        let footprint = self.footprints.get(id).ok_or_else(|| format!("Unavailable footprint for package {id}."))?;
+        package.pin_map(self.schematic_symbol()?, footprint)
     }
     /// Expose exact native documents for shared GUI/MCP inspection without fetching or changing them.
     fn snapshot(&self) -> Value {
@@ -1973,7 +1998,7 @@ impl Session {
                     .map_err(CommandError::InvalidParams)?;
                 serde_json::to_value(value).map_err(|error| CommandError::InvalidParams(error.to_string()))
             }
-            RESOLVE_PART => {
+            RESOLVE_PART | PART_PIN_MAP => {
                 let reference = Reference {
                     library: params["library"].as_str().unwrap_or_default().into(),
                     id: params["definition"].as_str().unwrap_or_default().into(),
@@ -1982,7 +2007,14 @@ impl Session {
                         .and_then(|revision| u32::try_from(revision).ok())
                         .ok_or_else(|| CommandError::InvalidParams("Invalid part revision.".into()))?,
                 };
-                self.libraries.resolve_part(&reference).map(|part| part.inspect()).map_err(CommandError::InvalidParams)
+                let part = self.libraries.resolve_part(&reference).map_err(CommandError::InvalidParams)?;
+                if id == PART_PIN_MAP {
+                    let package = params.get("package").and_then(Value::as_str).unwrap_or_default();
+                    let map = part.pin_map(package).map_err(CommandError::InvalidParams)?;
+                    serde_json::to_value(map).map_err(|error| CommandError::InvalidParams(error.to_string()))
+                } else {
+                    Ok(part.inspect())
+                }
             }
             REVIEW_PACKAGE_MAP => {
                 let has_record = params.get("record").is_some();

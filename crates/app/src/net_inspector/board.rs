@@ -109,7 +109,9 @@ impl NetInspector {
         ratsnest: Option<&Arc<Ratsnest>>,
         filter: &RatsnestNets,
         classes: &RatsnestClasses,
-        area: Rect,
+        panel: &mut workspace::panels::Panel,
+        canvas: Rect,
+        dock: Rect,
     ) -> Option<BoardAction> {
         if !self.open {
             self.rect = Rect::NOTHING;
@@ -121,10 +123,10 @@ impl NetInspector {
         let mut class_defs: Vec<_> = board.net_classes().definitions.iter().collect();
         class_defs.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         let query = &mut self.query;
-        let width = if area.width() < 600. { area.width() } else { 260. };
+        let width = workspace::panels::card_width(canvas, true);
         let mut action = None;
-        let (rect, collapse) =
-            workspace::floating_card_width(ui, ui.scope_id().with("net_inspector"), "Net Inspector", area, self.collapsed, true, width, |ui| {
+        let (rect, collapse, close) =
+            panel.show_resizable(ui, ui.scope_id().with("net_inspector"), "Net Inspector", canvas, dock, self.collapsed, width, |ui| {
                 properties::inspector_body(ui);
                 pcbcraft_chrome::controls::search(ui, ui.make_persistent_id("net_search"), query, "Search nets", "Search nets");
                 let needle = query.trim().to_lowercase();
@@ -242,6 +244,9 @@ impl NetInspector {
                 }
             });
         self.rect = rect;
+        if close {
+            self.open = false;
+        }
         if collapse {
             self.collapsed = !self.collapsed;
         }

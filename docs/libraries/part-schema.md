@@ -205,6 +205,34 @@ and alphanumeric names. Names, positions and package size codes never establish
 a map. Parts support at most 64 packages; a package maps at most 1,024
 terminals and 1,024 pads, matching the symbol and footprint limits.
 
+`library.part_pin_map` reads the complete map of an exact published generic
+part and package. It returns `rows` in the symbol's native logical-terminal
+order, with `terminal`, `name` (or `null`), `type` (the primary definition's
+[pin electrical type](symbol-schema.md)) and `pads`; `unconnected_pads` lists
+the separate, explicitly unused lands. There is one row per logical terminal,
+not per unit appearance. A missing revision, package or required drawing, or
+an invalid map, is an error; the query does not guess a fallback. Consumers
+checking a placed instance still need that instance's pinned package and any
+instance-specific pin function. Neither the query nor library-side remapping
+changes a native storage format. This is a definition query, not a sheet or
+instance lookup: it does not run ERC, derive connectivity, cross-probe a
+placement or update a board. Unplaced units have no sheet position here.
+
+For a reproducible large example, the engine test
+`pin_map_covers_sixteen_banks_on_one_bga` stages 1,024 rows through the pin
+table preview (256 KiB input limit) and builds a format 6 drawing with 14 I/O
+banks and two supply banks on one 32 × 32 footprint. Each bank has 64 distinct
+contacts at 2.54 mm pitch on one side, with drawing extents within ±100 mm.
+The test parses the drawing and compares every terminal, type, name and pad
+against the staged rows, and
+`banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_trips`
+places those 16 banks across two sheets, moves and rotates units, and verifies
+connectivity, supported ERC (`no_connect`, `bus`, `hierarchy_pairing`,
+`undriven_input`, `multiply_driven`), cross-probing, board updates, unit removal, definition revisions, clipboard,
+undo/redo and folder/archive round trips. The part editor caps the table
+viewport at 320 points above 12 rows; scroll to browse, or select a row for its
+full pad list.
+
 For large package maps, `library.review_package_map` (read-only in both the
 engine and MCP) and the part editor's package-map review collect every
 unmapped pad, duplicate pad assignment, unmapped terminal, and unknown pad or

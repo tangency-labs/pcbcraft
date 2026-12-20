@@ -28,6 +28,23 @@ pub const KINDS: &str = "rules.kinds";
 mod kinds;
 pub use kinds::catalogue;
 
+/// The kinds a rule may set: the net-class properties of the `pcbcraft-design-rules/1` vocabulary,
+/// in [`Property::ALL`] order. Plated drill and slot limits stay board and net-class rules until
+/// a later rule format adds them, so builds that know only this format never meet them.
+pub const RULE_KINDS: [Property; 11] = [
+    Property::ClearanceNm,
+    Property::MinTrackWidthNm,
+    Property::EdgeClearanceNm,
+    Property::MinAnnularRingNm,
+    Property::MinViaDiameterNm,
+    Property::MaxViaDiameterNm,
+    Property::MinViaDrillNm,
+    Property::MaxViaDrillNm,
+    Property::PreferredTrackWidthNm,
+    Property::PreferredViaDiameterNm,
+    Property::PreferredViaDrillNm,
+];
+
 /// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
 fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     struct MapOnly<T>(std::marker::PhantomData<T>);
@@ -128,7 +145,7 @@ impl Scope {
     }
 
     /// Put set terms in canonical order; repeated ids are left for validation to refuse.
-    fn normalize(&mut self) {
+    pub(crate) fn normalize(&mut self) {
         for ids in [&mut self.boards, &mut self.net_classes].into_iter().flatten() {
             ids.sort();
         }
@@ -190,10 +207,11 @@ pub struct Draft {
     pub enabled: Enabled,
 }
 
-// The wire format is a string, not Serde's alternate externally tagged unit-variant object.
-fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
+/// Read a kind by its name. The wire format is a string, not Serde's alternate externally tagged
+/// unit-variant object.
+pub(crate) fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
     let name = String::deserialize(deserializer)?;
-    Property::ALL.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
+    RULE_KINDS.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
 }
 
 impl<'de> Deserialize<'de> for Draft {
@@ -216,7 +234,7 @@ impl<'de> Deserialize<'de> for Draft {
 
 impl Draft {
     /// Validate fields that do not depend on the open project's board and class catalogs.
-    fn validate_fields(&self) -> Result<(), String> {
+    pub(crate) fn validate_fields(&self) -> Result<(), String> {
         crate::named_catalog::validate_name("design rule", &self.name)?;
         let (min, max) = self.kind.range();
         if !(min..=max).contains(&self.value_nm) {
@@ -269,7 +287,7 @@ impl<'de> Deserialize<'de> for Rule {
 
 impl Rule {
     /// Build a rule from its identity, revision and authored fields.
-    fn from_draft(id: Uuid, revision: u32, draft: Draft) -> Self {
+    pub(crate) fn from_draft(id: Uuid, revision: u32, draft: Draft) -> Self {
         Self {
             id,
             revision,
@@ -283,7 +301,7 @@ impl Rule {
     }
 
     /// The authored fields, for comparison with a requested replacement.
-    fn draft(&self) -> Draft {
+    pub(crate) fn draft(&self) -> Draft {
         Draft {
             name: self.name.clone(),
             kind: self.kind,
@@ -373,10 +391,10 @@ fn scope_set_schema() -> Value {
 
 /// The command-catalog schema of a draft, with the same bounds as native validation.
 pub(crate) fn draft_schema() -> Value {
-    let kinds: Vec<_> = Property::ALL.iter().map(|property| property.as_str()).collect();
-    let min_value = Property::ALL.iter().map(|property| property.range().0).min().unwrap_or(0);
-    let max_value = Property::ALL.iter().map(|property| property.range().1).max().unwrap_or(0);
-    let kind_ranges: Vec<_> = Property::ALL
+    let kinds: Vec<_> = RULE_KINDS.iter().map(|property| property.as_str()).collect();
+    let min_value = RULE_KINDS.iter().map(|property| property.range().0).min().unwrap_or(0);
+    let max_value = RULE_KINDS.iter().map(|property| property.range().1).max().unwrap_or(0);
+    let kind_ranges: Vec<_> = RULE_KINDS
         .iter()
         .map(|property| {
             let (min, max) = property.range();

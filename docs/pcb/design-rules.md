@@ -48,7 +48,7 @@ reference coverage. Use the owner's inspection command for actual records.
 | `id` | Stable UUID. It never changes when the rule or the objects it names are edited. |
 | `revision` | 1 when created; increased by each update that changes a field. |
 | `name` | Display name, 1–200 characters. Names need not be unique; the UUID identifies the rule. |
-| `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. |
+| `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. The plated drill and slot limits of the net-class list are not rule kinds; set them as [board rules](board-rules.md) or net-class overrides. |
 | `scope` | The objects the rule applies to (below). |
 | `value_nm` | The value in integer nanometres, within the range command discovery lists for the kind. |
 | `priority` | A non-negative integer. Among rules of equal specificity a larger priority wins; priority never beats a more specific scope. |
@@ -94,6 +94,11 @@ takes `expected_revision` and is one undo step. A refused edit changes nothing.
 ```
 
 To turn off live checking only, update the rule with `"enabled":{"live":false,"full":true}`.
+
+### Reusing rules on another project
+
+`rules.export_set` returns the design rules with the board rules and net classes as one file, and
+`rules.import_set` applies such a file to another project. See [Rule sets](../formats/rule-sets.md).
 
 ### Removing a class that a rule names
 
