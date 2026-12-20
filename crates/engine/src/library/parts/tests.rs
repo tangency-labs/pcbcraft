@@ -457,19 +457,24 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
         );
     }
 
-    // 5. Supported ERC reports every registered rule and tracks no-connects. The pin-type rules see the
-    // bidirectional io pins and the power_in supply pin on the cross-sheet VDD_CORE net: one driver, no
-    // input receivers and no conflicting driver pair, so they add no findings.
-    let erc = session.execute(crate::erc::RUN, &json!({})).unwrap();
-    let erc_rules: Vec<&str> = erc["erc_report"]["rules"].as_array().unwrap().iter().map(|r| r["rule"].as_str().unwrap()).collect();
-    assert_eq!(erc_rules, ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven"]);
-    assert_eq!(erc["erc_report"]["rules"][3]["total_findings"], 0);
-    assert_eq!(erc["erc_report"]["rules"][4]["total_findings"], 0);
-    assert_eq!(erc["erc_report"]["total_findings"], 1020);
-    assert_eq!(erc["erc_report"]["rules"][0]["truncated"], true);
+    // 5. Check the full registry in order, including pin_conflict after multiply_driven.
+    // Neither the bidirectional pair nor the bidirectional/power_in pair on VDD_CORE conflicts.
+    let check_erc = |session: &mut Session, unconnected: usize| {
+        let erc = session.execute(crate::erc::RUN, &json!({})).unwrap();
+        let report = &erc["erc_report"];
+        let runs = report["rules"].as_array().unwrap();
+        assert_eq!(runs.len(), crate::erc::rules().len());
+        for (run, rule) in runs.iter().zip(crate::erc::rules()) {
+            assert_eq!(run["rule"], rule.id);
+            let expected = if rule.id == crate::erc::NO_CONNECT.id { unconnected } else { 0 };
+            assert_eq!(run["total_findings"], expected, "{}", rule.id);
+        }
+        assert_eq!(report["total_findings"], unconnected);
+        assert_eq!(runs[0]["truncated"], true);
+    };
+    check_erc(&mut session, 1020);
     apply(&mut session, crate::no_connect::SET, json!({"target":{"part":component_id,"terminal":s15_p0.number()},"marked":true}));
-    let erc_after_nc = session.execute(crate::erc::RUN, &json!({})).unwrap();
-    assert_eq!(erc_after_nc["erc_report"]["total_findings"], 1019);
+    check_erc(&mut session, 1019);
     assert_eq!(session.project().unwrap().check_no_connects(session.revision()).total_findings, 1019);
 
     // 6. Cross-probing before placement, board update baseline, footprint placement, and all 1,024 counterparts.
