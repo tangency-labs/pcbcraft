@@ -1855,10 +1855,11 @@ impl PcbApp {
         let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
         let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
         let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
+        self.refresh_comments();
         let board_panel = board.then(|| self.board_panels(ui, area));
         let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
         let mut slot_panels = self.views.active.panels.clone();
-        if self.net_inspector.open {
+        if self.net_inspector.open || self.comments.open {
             slot_panels[crate::workspace_panels::PROPERTIES] =
                 pcbcraft_chrome::workspace::panels::Panel::new(pcbcraft_chrome::workspace::panels::Position::Right);
         }
@@ -1866,7 +1867,7 @@ impl PcbApp {
             area,
             self.browser.rect(),
             &slot_panels,
-            [false, self.properties_open || self.net_inspector.open, self.views.active.filters_open, false],
+            [false, self.properties_open || self.net_inspector.open || self.comments.open, self.views.active.filters_open, false],
             true,
         );
         let properties_area = slots[crate::workspace_panels::PROPERTIES];
@@ -1907,8 +1908,12 @@ impl PcbApp {
                 self.repaint_editors(ui.ctx());
             }
             self.drop_stale_graphic_draft();
+            let enabled = self.comments_enabled();
+            self.comments.show(ui, self.views.active.id(), properties_area, &mut self.preferences.comment_author, self.preferences.units, enabled);
             properties_rect = if self.net_inspector.open {
                 self.net_inspector.rect
+            } else if self.comments.open {
+                self.comments.rect
             } else if self.views.active.is_simulation() && !self.views.active.any_selected() {
                 Rect::NOTHING
             } else {
@@ -1959,6 +1964,16 @@ impl PcbApp {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
                 }
+                crate::board_drc::Action::FocusItems { at, board, items } => {
+                    self.focus_reported_items(at, board, &items);
+                    // The card that listed the waived finding owns a frame that still waits, so
+                    // closing, rerunning or invalidating it cancels the frame.
+                    let deferred = self.views.active.board.target == Some(board) && self.views.active.camera.has_pending_frame();
+                    self.views.active.board.drc.set_deferred_frame_hint(deferred);
+                    self.repaint_editors(ui.ctx());
+                }
+                crate::board_drc::Action::Waive { index } => self.open_waive(index),
+                crate::board_drc::Action::RemoveWaiver { board, waiver } => self.remove_waiver(board, waiver),
                 crate::board_drc::Action::Rerun => self.run_drc(),
                 crate::board_drc::Action::Page { trail } => self.page_drc(trail),
                 crate::board_drc::Action::Cancel { cancel_deferred_frame: true }
@@ -2279,6 +2294,7 @@ impl PcbApp {
                         });
                     });
                 }
+                self.comment_markers(ui, id);
                 if let Some(bar) = &navigation
                     && let Some(view) = self.views.view(id)
                 {
@@ -2338,6 +2354,7 @@ impl PcbApp {
                 painter.set(slot, egui::Shape::Vec(self.view_background_shapes(&painter, id, area, text_area)));
             }
         }
+        self.apply_comment_action(ui.ctx());
         if let Some((painter, slot, ground)) = background {
             // Generate the focused grid only in the margins, gutters and header bands.
             let mut shapes = Vec::new();

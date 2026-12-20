@@ -336,6 +336,13 @@ fn unresolved_competitor_in_ready_fill_is_not_a_modeled_absence() {
     assert!(row.get("geometry").is_none());
     let params = manual(&s, json!({"above":{"layer":layers[0],"net":competitor}}));
     assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("ambiguous")));
+
+    // A drawing export needs the fill of its own layers only.
+    add_zone(&mut s, layers[0], expected);
+    s.execute(crate::REFILL_ZONES, &json!({})).unwrap();
+    assert!(s.execute(crate::board::dxf::EXPORT_DXF, &json!({"layers":[layers[0]]})).is_ok());
+    let refused = s.execute(crate::board::dxf::EXPORT_DXF, &json!({"layers":[layers[3]]})).unwrap_err().to_string();
+    assert!(refused.contains("has no fill"), "{refused}");
 }
 
 /// Teardrop intent blocks the side that would need a pour, not independent proof that the

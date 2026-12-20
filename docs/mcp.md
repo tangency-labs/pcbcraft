@@ -511,7 +511,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `view.set_selection_filters` | Per-view Selection filters checkboxes, `collapsed` and `open` card state. On PCB views, optional `include_locked: false` excludes locked footprints, tracks and vias from selection (default: `true`); project inspection is unchanged. Selection commands refuse disabled targets |
 | `view.set_panel_position` | `panel`: `layers`, `properties` or `selection_filters`; `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
 | `arrangement.select`, `arrangement.create`, `arrangement.rename`, `arrangement.delete` | **File → Layouts**: **Activate**, **New arrangement**, **Duplicate…**, **Rename…** and **Delete…** |
-| `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets toggles and card collapse (`open`, `collapsed` or both; `collapsed` folds the focused view's Browser, Properties, Net Inspector or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
+| `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets/Comments toggles and card collapse (`open`, `collapsed` or both; `collapsed` folds the focused view's Browser, Properties, Net Inspector, Comments or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
 | `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, PCB canvas colour schemes, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
@@ -557,6 +557,59 @@ it never changes project documents or project Undo, and writes no project file
 during the call. Enabling `save_to_project_minutes` lets the editor later save
 an eligible dirty project to its existing location on that schedule without
 another command.
+
+### Inspecting large projects
+
+Use `inspect_project_page` in a live connection or in headless MCP. Send an
+object with a `kind` field. For example, `{"kind":"terminal","page_size":5000}` returns up to 5,000
+schematic terminal addresses across the project sheets. Each item has a sheet
+UUID and an `endpoint` object containing `symbol` and `terminal`. For
+`cross_probe`, pass `item.endpoint` as `terminal`; do not include the sheet
+in that object. For a schematic edit, use the endpoint in the command's
+terminal field and pass the sheet UUID separately when required. For
+`resolve_counterparts`, use `source: {"kind":"terminal", "project":..., "sheet":...,
+"symbol":..., "terminal":...}` with the page's `project`, the item's `sheet`,
+and the two endpoint fields. Pass the page's `revision` as `expected_revision`.
+
+`kind: "track"` and `kind: "via"` return the same routed board track and via
+records as `inspect_project`, with physical copper-island connectivity resolved
+(`net`, `net_id`, `net_status`, and `connected_to_pad`, or `geometry_error`, plus
+`assignment_mode`, `net_state`, `protection`, and `effective_protection` on
+vias). These are collection filters, not general query expressions.
+
+`page_size` defaults to 1,000 and accepts 1 through 5,000. The byte limit can
+make a page shorter. For the first page, omit `cursor` from the MCP tool call;
+MCP rejects an explicit null `cursor`. The direct `project.inspect_page`
+method also accepts null for the first page. Continue with the same `kind` and
+pass the reply's `next_cursor` object as `cursor`; a null `next_cursor` means
+the collection is exhausted. Treat the cursor as opaque and reuse it only in
+the session that issued it. If an edit, undo, redo, project reopen, close or
+save metadata change invalidates it, restart without a cursor. Reads do not
+change the revision or undo history. A copper fill can complete or be removed
+without advancing the revision. As in whole-project inspection, routed rows
+use ready zone fill when available and authored copper and pads otherwise, so
+`connected_to_pad` can change. If that changes the requested track or via
+records, the continuation returns `invalid_params`; discard the earlier pages
+and restart without a cursor. Terminal pages do not depend on fill.
+
+The existing `inspect_project` snapshot tool and `pcbcraft://project` resource
+keep their prior behavior and limits (unlimited in headless MCP, 16 MiB live
+reply limit in the desktop editor). Call `inspect_project_page` with
+`{"kind":"summary"}` to retrieve that same JSON in bounded 256 KiB binary
+(512 KiB hex) chunks, including wire and junction IDs, without hitting large
+reply limits. Omit `page_size` for summary chunks. Decode each `chunk_hex`
+string into bytes, append them in order, and parse the combined bytes as UTF-8
+JSON only after `next_cursor` is null. A chunk can end inside a UTF-8 character
+or JSON string. The session caches the serialized summary and SHA-256 once per
+opening, revision, ready copper fill, board-update preview, and undo/redo
+availability. Continuations slice the cached bytes instead of rebuilding and
+re-hashing the summary on every call. If the summary changes between chunks,
+discard what you collected and start again. This can happen at the same revision
+when a fill changes connectivity, a new board-update preview appears, or a local
+edit changes undo availability.
+The 1 MiB limit covers each `inspect_project_page` reply, not `inspect_project`,
+`pcbcraft://project`, a JSON-RPC batch containing many calls, or an arbitrarily
+large caller-provided request ID. Other command results are unchanged.
 
 ## Net wire appearance
 
@@ -623,6 +676,10 @@ and area, thickness, holes by size, parts per side, object counts and the
 smallest track, drill, annular ring and clearance with their location and
 objects. `format` (`csv` or `json`) adds the report as file text; see
 [Board statistics](pcb/board-statistics.md).
+
+`pcb.board_mass` estimates the mass of the bare board, its parts and the
+assembled board for Base or one assembly variant. Parts without a mass are
+listed and mark the total incomplete; see [Board mass](pcb/board-mass.md).
 
 `pcb.measure_routes` reports one addressed net's routed length: total and per
 copper layer, track, arc and via counts, and via barrel lengths per layer pair
@@ -740,6 +797,17 @@ apart, in one undo step. `starts` lists a pad, via or track end for each net and
 order that would make two nets cross is refused and names them. See
 [Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).
 
+`pcb.resolve_bus_connections` resolves a schematic bus (by `{"name", "sheet"?}`
+or `{"sheet", "label"}`) to its board member connections (airwires) and pads in
+written bus order. Each airwire endpoint carries `{"footprint", "pad", "at"}`
+so callers can orient `starts` and `ends` consistently, then project each chosen
+endpoint to `{"footprint", "pad"}` (dropping `at`, which `pcb.route_bundle`
+rejects) for `pcb.route_bundle`. Members without a matched board net stay in the
+list with an explicit `status` (`matched`, `pending_update`, `unavailable` or
+`no_net`), and nets outside the bus are never included. It is read-only, works
+headless and live, and keeps its result with `inspect: false`. See
+[Select a bus for routing](pcb/route-planning.md#select-a-bus-for-routing).
+
 ## Board regions
 
 `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of
@@ -751,6 +819,40 @@ revision it belongs to, so a page from an older revision is refused with
 `stale_revision`. The command is read-only, works headless and live, and keeps
 its result with `inspect: false`. See
 [region inspection](automation/board-commands.md#region-inspection).
+
+## Design check progress and cancellation
+
+Call `design_check_job` with `{"action":"start"}` to start the same read-only
+`pcb.check_design` that `execute` runs. Put optional command arguments, such as
+`board`, in `params`. Both headless MCP and the connected desktop editor return
+`state: "running"`, a `job` ticket, and `progress` with `stage`, `completed`,
+and `total`. The counters describe work in that stage, not overall percent or
+time remaining. Keep the ticket private to the client that started the check.
+
+Call with `{"action":"poll","job":"<ticket>"}` for progress or the final
+`state: "completed"` response with `revision` and `design_check`. A headless
+poll keeps checking for up to a quarter of a second, finishing the batch it is
+in, then returns progress; the desktop runs the check on its checker worker and
+answers each `start`, `poll` and `cancel` call within the ordinary command wait.
+Call with `{"action":"cancel","job":"<ticket>"}` to discard unfinished work
+or an uncollected report. Cancellation returns the tool error `cancelled` and
+no report. It does not edit the design, add an undo entry or write project files.
+
+There is one ticketed check per headless server or desktop editor. A second
+start returns `busy` until the first is collected, canceled, retired or expires, and the
+worker has released its slot. Tickets expire after 60 seconds without polling,
+and a finished report can be collected only once. An edit or reopen invalidates
+the captured check; polling its ticket returns `stale_revision` rather than an
+old report. Revoking the desktop endpoint or stopping the Assistant turn also
+discards its ticket. Blocking `execute` checks keep their request format and
+deferred wait. In the desktop editor, a running or uncollected ticketed check
+makes blocking board checks return `busy` until it is collected, cancelled,
+retired or expires. The editor retires invalidated checks, including after a
+fill change invalidates the captured source. Once the worker drains, another
+check can start without waiting for the old owner to poll. The editor keeps
+up to 64 recent stale tickets until collection, revocation or the original
+inactivity deadline; older evicted tickets return `not_found`.
+Copper pours and exports do not use this tool.
 
 ## Sheet inspection
 

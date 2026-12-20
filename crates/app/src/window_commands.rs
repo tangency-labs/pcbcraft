@@ -15,6 +15,7 @@ pub(super) enum Panel {
     Browser,
     Parts,
     Nets,
+    Comments,
     Properties,
     Filters,
 }
@@ -35,7 +36,14 @@ impl PcbApp {
                 }
             }
             Panel::Parts => self.parts.close(ctx),
-            Panel::Nets => self.net_inspector.open = open,
+            Panel::Nets => {
+                self.net_inspector.open = open;
+                self.comments.open &= !open;
+            }
+            Panel::Comments => {
+                self.comments.open = open;
+                self.net_inspector.open &= !open;
+            }
             Panel::Properties => {
                 if !open {
                     self.views.active.panels[crate::workspace_panels::PROPERTIES].cancel_drag();
@@ -56,8 +64,8 @@ impl PcbApp {
     }
 
     /// Collapse or expand the bound window's card for `panel`, as its header toggle does. Browser
-    /// and Properties use the focused view's workspace card; the Net Inspector belongs to the
-    /// window. Definition views and the Parts Catalog fail without changing state.
+    /// and Properties use the focused view's workspace card; the Net Inspector and Comments belong to
+    /// the window. Definition views and the Parts Catalog fail without changing state.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_panel_collapsed(&mut self, panel: Panel, collapsed: bool) -> Result<(), String> {
         if self.views.active.auxiliary() {
@@ -70,6 +78,7 @@ impl PcbApp {
             Panel::Properties if board => self.views.active.board.properties_collapsed = collapsed,
             Panel::Properties => self.views.active.schematic.properties.collapsed = collapsed,
             Panel::Nets => self.net_inspector.collapsed = collapsed,
+            Panel::Comments => self.comments.collapsed = collapsed,
             Panel::Filters => self.views.active.filters_collapsed = collapsed,
             Panel::Parts => return Err("The Parts Catalog has no card to collapse; use window.set_catalog_mode".into()),
         }
@@ -82,6 +91,7 @@ impl PcbApp {
             Panel::Browser => self.browser.open,
             Panel::Parts => self.parts.open,
             Panel::Nets => self.net_inspector.open,
+            Panel::Comments => self.comments.open,
             Panel::Properties => self.properties_open,
             Panel::Filters => !self.views.active.auxiliary() && self.views.active.filters_open,
         }
@@ -327,6 +337,7 @@ mod live {
         RemapRuntime,
         RemapToken,
         PartRecord,
+        PinMapEdit,
         /// Model record metadata, as `library.prepare_model_import` takes it.
         ModelMetadata,
         PlacementFilter,
@@ -399,6 +410,7 @@ mod live {
             let ids = json!({"type": "array", "uniqueItems": true, "items": {"type": "string"}});
             match self {
                 Self::PinRemaps => pcbcraft_engine::authoring::remap::schema(),
+                Self::PinMapEdit => pcbcraft_engine::library::parts::PinMapEdit::schema(),
                 Self::RemapRuntime => pcbcraft_engine::authoring::remap::Scalar::Runtime.schema(),
                 Self::RemapToken => pcbcraft_engine::authoring::remap::Scalar::Token.schema(),
                 Self::PrimitiveIds => {
@@ -430,6 +442,43 @@ mod live {
                             "required": ["id", "pads"]
                         }
                     });
+                    let pin_table_pins = json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": pcbcraft_engine::authoring::pin_table::MAX_PINS,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "number": {"type": "string", "minLength": 1, "maxLength": 8},
+                                "name": {
+                                    "oneOf": [
+                                        {"type": "string", "minLength": 1, "maxLength": pcbcraft_engine::authoring::pin_table::MAX_PIN_NAME_CHARS},
+                                        {"type": "null"}
+                                    ]
+                                },
+                                "electrical_type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "passive",
+                                        "input",
+                                        "output",
+                                        "bidirectional",
+                                        "power_in",
+                                        "power_out",
+                                        "unspecified",
+                                        "tri_state",
+                                        "open_collector",
+                                        "open_emitter",
+                                        "no_connect"
+                                    ]
+                                },
+                                "unit": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "side": {"type": "string", "enum": ["left", "right", "top", "bottom"]}
+                            },
+                            "required": ["number", "electrical_type", "unit", "side"]
+                        }
+                    });
                     json!({
                         "type": "object",
                         "properties": {
@@ -459,6 +508,7 @@ mod live {
                                     "set_footprint_rule_areas",
                                     "set_mechanical_slots",
                                     "generate_courtyard",
+                                    "generate_from_pin_table",
                                     "undo",
                                     "redo"
                                 ]
@@ -500,8 +550,14 @@ mod live {
                                 "properties": {"net_ties": pad_groups, "jumper_groups": pad_groups},
                                 "required": ["net_ties", "jumper_groups"]
                             }
+                        }, {
+                            "if": {"properties": {"operation": {"const": "generate_from_pin_table"}}, "required": ["operation"]},
+                            "then": {
+                                "properties": {"pins": pin_table_pins},
+                                "required": ["pins"]
+                            }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. A pad with a drill or plated slot, and a non_plated_hole's hole, accept optional finished_hole {tolerance:{plus_nm,minus_nm},press_fit:true} with at least one of the two (press_fit on plated holes only). Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); generate_from_pin_table pins [{number,name,electrical_type,unit,side}] replaces a symbol's units with the units laid out from a validated pin table; undo/redo. A pad with a drill or plated slot, and a non_plated_hole's hole, accept optional finished_hole {tolerance:{plus_nm,minus_nm},press_fit:true} with at least one of the two (press_fit on plated holes only). Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -551,6 +607,11 @@ mod live {
             let fits = match self {
                 Self::PlacementFilter => return crate::placement_filters::filter_from_value(value).map(|_| ()),
                 Self::ModelMetadata => return pcbcraft_engine::library::model_import::Metadata::parse(value).map(|_| ()),
+                Self::PinMapEdit => {
+                    return serde_json::from_value::<pcbcraft_engine::library::parts::PinMapEdit>(value.clone())
+                        .map_err(|error| error.to_string())?
+                        .validate();
+                }
                 Self::PinRemaps => return pcbcraft_engine::authoring::remap::decode(value).map(|_| ()),
                 Self::RemapRuntime => return pcbcraft_engine::authoring::remap::Scalar::Runtime.parse(value).map(|_| ()),
                 Self::RemapToken => return pcbcraft_engine::authoring::remap::Scalar::Token.parse(value).map(|_| ()),
@@ -612,6 +673,7 @@ mod live {
             }
             Err(match self {
                 Self::PinRemaps => "must contain explicit valid pin correspondences".into(),
+                Self::PinMapEdit => "must contain one explicit package pad remap".into(),
                 Self::RemapRuntime | Self::RemapToken => "must be a canonical decimal remap identity string".into(),
                 Self::PrimitiveIds => "must be a bounded list of distinct positive primitive IDs".into(),
                 Self::PartReferenceField => "must identify symbol, category, part or a footprint's stable package".into(),
@@ -718,6 +780,8 @@ mod live {
             let mut params = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
             if self.id == "app.library_pin_remap" {
                 params["oneOf"] = crate::library_editors::remap::phase_schema();
+            } else if let Some(object) = params.as_object_mut().filter(|_| self.id == "app.part_pin_map") {
+                object.insert("oneOf".into(), crate::part_documents::pin_map::phase_schema());
             }
             json!({
                 "id": self.id,
@@ -748,6 +812,8 @@ mod live {
             }
             if self.id == "app.library_pin_remap" {
                 crate::library_editors::remap::check_phase(params)?;
+            } else if self.id == "app.part_pin_map" {
+                crate::part_documents::pin_map::check_phase(params)?;
             }
             Ok(())
         }
@@ -765,7 +831,7 @@ mod live {
     const PAPER_BACKGROUNDS: &[&str] = &["uniform", "shaded", "custom"];
     const PANEL_PLACEMENTS: &[&str] = &["window_edges", "focused_pane"];
     const PANEL_STYLES: &[&str] = &["floating", "compact"];
-    const PANELS: &[&str] = &["browser", "parts", "nets", "properties", "selection_filters"];
+    const PANELS: &[&str] = &["browser", "parts", "nets", "comments", "properties", "selection_filters"];
     const CATALOG_MODES: &[&str] = &["expanded", "compact"];
     const TABS: &[&str] = &["capture", "layout", "sheets", "analyze", "libraries", "manage", "route", "draw", "manufacture", "view"];
     const WORKSPACES: &[&str] = &["schematic", "board"];
@@ -1036,6 +1102,22 @@ mod live {
                 Param { name: "document", summary: "Part document ID from inspection", required: true, kind: Kind::LibraryDocument },
                 Param { name: "expected_revision", summary: "Current part document revision", required: true, kind: Kind::LibraryRevision },
                 Param { name: "record", summary: "Native part or manufacturer draft", required: true, kind: Kind::PartRecord },
+            ],
+        },
+        WindowCommand {
+            id: "app.part_pin_map",
+            title: "Review Part Pin Map",
+            summary: "Review a package pad remap. Preview the change, apply the reviewed edit in one step, or cancel the preview.",
+            params: &[
+                Param { name: "document", summary: "Part document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Captured document revision", required: true, kind: Kind::LibraryRevision },
+                Param { name: "action", summary: "Preview, apply or cancel", required: true, kind: Kind::Choice(&["preview", "apply", "cancel"]) },
+                Param {
+                    name: "edit",
+                    summary: "Exact package and pad edit, required for preview and apply",
+                    required: false,
+                    kind: Kind::PinMapEdit,
+                },
             ],
         },
         WindowCommand {
@@ -1558,6 +1640,12 @@ mod live {
                 Param { name: "dimensions", summary: "Show placement dimensions", required: false, kind: Kind::Bool },
                 Param { name: "relations", summary: "Show alignment relations", required: false, kind: Kind::Bool },
             ],
+        },
+        WindowCommand {
+            id: "view.set_test_point_visibility",
+            title: "Show Test Points",
+            summary: "Show or hide the rings round marked test points in one PCB view, as View > Display does. Project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "visible", summary: "Ring marked pads and vias", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
             id: "view.set_dim_inactive_layers",
@@ -2357,6 +2445,7 @@ mod live {
         json!({
             "browser": if board { view.board.browser_collapsed } else { panels.browser_collapsed },
             "nets": panels.nets_collapsed,
+            "comments": panels.comments_collapsed,
             "properties": if board { view.board.properties_collapsed } else { view.schematic.properties.collapsed },
             "selection_filters": view.filters_collapsed,
         })
@@ -2391,7 +2480,7 @@ mod live {
                     "views": host.layout.views().iter().map(|view| view.0).collect::<Vec<_>>(),
                     "focused_view": host.focused.0,
                     "split": host.split(),
-                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "properties":panels.properties,
+                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "comments": panels.comments, "properties":panels.properties,
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
@@ -2464,6 +2553,7 @@ mod live {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
                     board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
                     board.insert("relations_visible".into(), json!(view.board.relations_visible()));
+                    board.insert("test_points_visible".into(), json!(view.board.test_points_visible()));
                     board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
@@ -2903,6 +2993,11 @@ mod live {
                         state.board.set_relations_visible(visible);
                     }
                 }
+                ("view.set_test_point_visibility", Some((view, _)), _) => {
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    state.board.set_test_points_visible(params["visible"].as_bool() == Some(true));
+                }
                 ("view.set_dim_inactive_layers", Some((view, _)), _) => {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
@@ -3111,6 +3206,7 @@ mod live {
                         Some("parts") => Panel::Parts,
                         Some("properties") => Panel::Properties,
                         Some("selection_filters") => Panel::Filters,
+                        Some("comments") => Panel::Comments,
                         _ => Panel::Nets,
                     };
                     let open = params.get("open").and_then(Value::as_bool);
@@ -3566,11 +3662,35 @@ mod live {
                     }
                 }
             }
-            if let Some(items) = obj.get("items")
-                && let Some(values) = instance.as_array()
-                && !values.iter().all(|value| schema_accepts(items, value))
-            {
-                return false;
+            if let Some(text) = instance.as_str() {
+                let len = text.chars().count();
+                if let Some(min) = obj.get("minLength").and_then(Value::as_u64)
+                    && (len as u64) < min
+                {
+                    return false;
+                }
+                if let Some(max) = obj.get("maxLength").and_then(Value::as_u64)
+                    && (len as u64) > max
+                {
+                    return false;
+                }
+            }
+            if let Some(values) = instance.as_array() {
+                if let Some(min) = obj.get("minItems").and_then(Value::as_u64)
+                    && (values.len() as u64) < min
+                {
+                    return false;
+                }
+                if let Some(max) = obj.get("maxItems").and_then(Value::as_u64)
+                    && (values.len() as u64) > max
+                {
+                    return false;
+                }
+                if let Some(items) = obj.get("items")
+                    && !values.iter().all(|value| schema_accepts(items, value))
+                {
+                    return false;
+                }
             }
             if let Some(cond) = obj.get("if") {
                 if schema_accepts(cond, instance) {
@@ -3679,6 +3799,60 @@ mod live {
                 let edit_pins = json!({"operation": "edit_pins", "changes": [{"change": "delete", "unit": "A", "object": 1}]});
                 assert!(schema_accepts(schema, &edit_pins), "{source}: edit_pins with changes must not require clearance_nm");
                 assert!(!schema_accepts(schema, &json!({"operation": "edit_pins"})), "{source}: edit_pins without changes must be rejected");
+                let pin_with_name = json!({"number": "1", "name": "VCC", "electrical_type": "power_in", "unit": "main", "side": "top"});
+                let pin_null_name = json!({"number": "2", "name": null, "electrical_type": "passive", "unit": "main", "side": "bottom"});
+                let pin_no_name = json!({"number": "3", "electrical_type": "input", "unit": "main", "side": "left"});
+                assert!(
+                    schema_accepts(schema, &json!({"operation": "generate_from_pin_table", "pins": [pin_with_name, pin_null_name, pin_no_name]})),
+                    "{source}: generate_from_pin_table accepts named, null-named and unnamed pins"
+                );
+                assert!(
+                    schema_accepts(
+                        schema,
+                        &json!({
+                            "operation": "generate_from_pin_table",
+                            "pins": vec![pin_no_name.clone(); pcbcraft_engine::authoring::pin_table::MAX_PINS]
+                        })
+                    ),
+                    "{source}: generate_from_pin_table accepts up to MAX_PINS items"
+                );
+                assert!(
+                    !schema_accepts(
+                        schema,
+                        &json!({
+                            "operation": "generate_from_pin_table",
+                            "pins": vec![pin_no_name.clone(); pcbcraft_engine::authoring::pin_table::MAX_PINS + 1]
+                        })
+                    ),
+                    "{source}: generate_from_pin_table rejects more than MAX_PINS items"
+                );
+                assert!(
+                    !schema_accepts(schema, &json!({"operation": "generate_from_pin_table"})),
+                    "{source}: generate_from_pin_table without pins must be rejected"
+                );
+                assert!(
+                    !schema_accepts(schema, &json!({"operation": "generate_from_pin_table", "pins": []})),
+                    "{source}: generate_from_pin_table with empty pins must be rejected"
+                );
+                for (label, bad_pin) in [
+                    ("positional array", json!(["1", "VCC", "power_in", "main", "top"])),
+                    ("missing number", json!({"electrical_type": "input", "unit": "main", "side": "left"})),
+                    ("missing electrical_type", json!({"number": "1", "unit": "main", "side": "left"})),
+                    ("missing unit", json!({"number": "1", "electrical_type": "input", "side": "left"})),
+                    ("missing side", json!({"number": "1", "electrical_type": "input", "unit": "main"})),
+                    ("unknown field", json!({"number": "1", "electrical_type": "input", "unit": "main", "side": "left", "extra": true})),
+                    ("bad side", json!({"number": "1", "electrical_type": "input", "unit": "main", "side": "center"})),
+                    ("bad electrical_type", json!({"number": "1", "electrical_type": "analog", "unit": "main", "side": "left"})),
+                    ("empty name", json!({"number": "1", "name": "", "electrical_type": "input", "unit": "main", "side": "left"})),
+                    ("overlong name", json!({"number": "1", "name": "A".repeat(33), "electrical_type": "input", "unit": "main", "side": "left"})),
+                    ("overlong number", json!({"number": "123456789", "electrical_type": "input", "unit": "main", "side": "left"})),
+                    ("overlong unit", json!({"number": "1", "electrical_type": "input", "unit": "a".repeat(65), "side": "left"})),
+                ] {
+                    assert!(
+                        !schema_accepts(schema, &json!({"operation": "generate_from_pin_table", "pins": [bad_pin]})),
+                        "{source}: generate_from_pin_table rejects malformed pin ({label})"
+                    );
+                }
                 for operation in [
                     "insert",
                     "replace",

@@ -37,6 +37,7 @@ const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
 
 mod checks;
 mod inspection;
+mod merge;
 mod new_output;
 mod recovery;
 
@@ -56,6 +57,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
                         --connection-file reads the port and credential from a desktop startup file.
+       pcbcraft-cli preroute-check --project FILE_OR_FOLDER [--board UUID] [--grid-nm NM]
+                        Run read-only pre-route checks on a saved project; exits 0 when clean
+                        and 1 when findings are reported.
        pcbcraft-cli recovery list [PROJECT_UUID]
        pcbcraft-cli recovery accept ENTRY_ID
                         Open an unsaved recovery copy and serve MCP on stdin and stdout.
@@ -90,6 +94,13 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli export PROJECT RECIPE OUTPUT.zip
                         Write the files of a saved output recipe, named by its name or ID, to a new
                         ZIP. Copper zones are poured in memory first. The project is never changed.
+       pcbcraft-cli merge BASE OURS THEIRS OUTPUT [--ours|--theirs]
+                        Merge two edited copies of a project from the version both started with, and
+                        write the result to OUTPUT, a new folder or .pc package. The inputs are
+                        folders or packages and are never changed, except that OUTPUT may name the
+                        package OURS to replace it. When both copies changed the same thing, the
+                        conflicts are listed, nothing is written and the exit status is 3; --ours or
+                        --theirs takes that side's version instead.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli --help, -h
@@ -106,6 +117,9 @@ fn usage() -> String {
 /// Dispatch the CLI and report file or server errors on stderr.
 pub fn run(args: Vec<OsString>) -> ExitCode {
     let result = match args.as_slice() {
+        [command, options @ ..] if command == "preroute-check" => {
+            return run_preroute_check_cli(options);
+        }
         [command, source, destination] if command == "convert" => {
             let destination = Path::new(destination);
             let encoding = pcbcraft_storage::conversion::encoding_for(destination);
@@ -132,6 +146,15 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             }
         }
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
+        [command, base, ours, theirs, output, options @ ..] if command == "merge" => {
+            let Some(prefer) = merge::preference(options) else {
+                return usage_error();
+            };
+            match merge::merge([base, ours, theirs].map(Path::new), Path::new(output), prefer) {
+                Ok(outcome) => return ExitCode::from(merge_exit(&outcome, &mut io::stderr())),
+                Err(error) => Err(error),
+            }
+        }
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
@@ -185,6 +208,35 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The exit status of a finished merge: 0 when the project was written, 3 when conflicts stopped
+/// it. The renumbering notes and conflict list go to `report` on a best-effort basis; a failed
+/// write can't change the status, because the outcome on disk is already settled.
+fn merge_exit(outcome: &merge::Outcome, report: &mut impl Write) -> u8 {
+    match outcome {
+        merge::Outcome::Merged(notes) => {
+            let _ = report_merge(report, "", notes);
+            0
+        }
+        merge::Outcome::Conflicts(conflicts) => {
+            let heading = "Both copies changed the same things, so nothing was written. Add --ours or --theirs to take that side's version.\n";
+            let _ = report_merge(report, heading, conflicts);
+            checks::FINDINGS_EXIT
+        }
+    }
+}
+
+/// Write what a merge reports, a heading and indented lines, in one write. On stderr Git shows
+/// it beside its own messages.
+fn report_merge(report: &mut impl Write, heading: &str, lines: &[String]) -> io::Result<()> {
+    let mut text = heading.to_owned();
+    for line in lines {
+        text.push_str("  ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    report.write_all(text.as_bytes())
 }
 
 /// Show the usage for arguments that were not understood and give exit status 2. A failed write
@@ -990,6 +1042,84 @@ fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
     Server::new(backend).with_optional_timing(timing).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
 }
 
+/// Parsed options for `pcbcraft-cli preroute-check`.
+struct PrerouteOptions<'a> {
+    project: &'a Path,
+    board: Option<&'a str>,
+    grid_nm: Option<i64>,
+}
+
+/// Parse `preroute-check` CLI flags (`--project` required, optional `--board` and `--grid-nm`).
+fn preroute_options(mut options: &[OsString]) -> Option<PrerouteOptions<'_>> {
+    let (mut project, mut board, mut grid_nm) = (None, None, None);
+    while let Some((flag, rest)) = options.split_first() {
+        match (flag, rest) {
+            (flag, [value, tail @ ..]) if flag == "--project" && project.is_none() => {
+                project = Some(Path::new(value));
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--board" && board.is_none() => {
+                board = Some(value.to_str()?);
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--grid-nm" && grid_nm.is_none() => {
+                let parsed: i64 = value.to_str()?.trim().parse().ok()?;
+                if !(1..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&parsed) {
+                    return None;
+                }
+                grid_nm = Some(parsed);
+                options = tail;
+            }
+            _ => return None,
+        }
+    }
+    Some(PrerouteOptions { project: project?, board, grid_nm })
+}
+
+/// Execute `pcbcraft-cli preroute-check` read-only and return exit code 0 (clean), 1 (findings)
+/// or 2 (usage/load error).
+fn execute_preroute_check(options: &[OsString]) -> (ExitCode, Result<String, String>) {
+    let Some(parsed) = preroute_options(options) else {
+        return (ExitCode::from(2), Err(usage()));
+    };
+    let opened = match load_project(parsed.project, SessionScope::ReadOnly) {
+        Ok(opened) => opened,
+        Err(error) => return (ExitCode::from(2), Err(error)),
+    };
+    let mut session = pcbcraft_engine::Session::with_scope(SessionScope::ReadOnly);
+    session.open_snapshot(opened.project);
+    let report = match session.preroute_check(parsed.board, None, parsed.grid_nm) {
+        Ok(report) => report,
+        Err(error) => return (ExitCode::from(2), Err(error.to_string())),
+    };
+    let code = if report.is_clean() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    match report.to_json_pretty() {
+        Ok(text) => (code, Ok(text)),
+        Err(error) => (ExitCode::from(2), Err(error.to_string())),
+    }
+}
+
+/// Print the `preroute-check` JSON report or error and return its process exit code.
+fn run_preroute_check_cli(options: &[OsString]) -> ExitCode {
+    let (code, output) = execute_preroute_check(options);
+    write_preroute_output(code, output, io::stdout().lock(), io::stderr().lock())
+}
+
+/// Return the verdict `code` after writing and flushing the report to stdout.
+/// A check, write or flush error returns 2 and is reported to stderr on a
+/// best-effort basis. An output failure can leave a partial report on stdout.
+fn write_preroute_output(code: ExitCode, output: Result<String, String>, mut stdout: impl Write, mut stderr: impl Write) -> ExitCode {
+    let error = match output {
+        Ok(text) => match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
+            Ok(()) => return code,
+            Err(error) => format!("failed to write pre-route report: {error}"),
+        },
+        Err(error) => error,
+    };
+    let _ = writeln!(stderr, "pcbcraft-cli: {error}");
+    ExitCode::from(2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,6 +1142,33 @@ mod tests {
         }
         assert_eq!(connect_options(&options(&["--read-only"]), true), None);
         assert_eq!(headless_options(&options(&["--connection-file", "editor.json"])), None);
+    }
+
+    /// A stderr that refuses writes.
+    struct ClosedStderr;
+
+    impl Write for ClosedStderr {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    /// A merge already published, or stopped by conflicts, keeps its status when its report
+    /// can't be written: 0 for a written project and 3 for conflicts.
+    #[test]
+    fn merge_status_survives_a_failed_report() {
+        let notes = vec!["R2 renumbered to R3".to_owned()];
+        assert_eq!(merge_exit(&merge::Outcome::Merged(notes.clone()), &mut ClosedStderr), 0);
+        assert_eq!(merge_exit(&merge::Outcome::Conflicts(notes.clone()), &mut ClosedStderr), checks::FINDINGS_EXIT);
+        let mut written = Vec::new();
+        assert_eq!(merge_exit(&merge::Outcome::Conflicts(notes), &mut written), checks::FINDINGS_EXIT);
+        let text = String::from_utf8_lossy(&written);
+        assert!(text.starts_with("Both copies changed the same things"), "{text}");
+        assert!(text.ends_with("  R2 renumbered to R3\n"), "{text}");
     }
 
     /// A snapshot takes a named view and an optional size, and refuses anything else.
@@ -1200,6 +1357,8 @@ mod tests {
                 .current_dir(&root)
                 .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
                 .args(["-c", "core.autocrlf=false"])
+                // Keep post-commit maintenance locks out of the byte-for-byte repository snapshots.
+                .args(["-c", "maintenance.auto=false"])
                 .args(arguments)
                 .status()
                 .unwrap();
@@ -1674,6 +1833,87 @@ mod tests {
         for flags in [["--token-file", "another.token"], ["--connection-file", "another.json"], ["--connect", "12345"]] {
             assert_eq!(connect_options(&options(&flags), false), None);
         }
+    }
+
+    #[test]
+    fn preroute_output_preserves_verdict_or_returns_io_error() {
+        for code in [ExitCode::SUCCESS, ExitCode::FAILURE] {
+            let mut bytes = Vec::new();
+            assert_eq!(write_preroute_output(code, Ok("{}".into()), &mut bytes, io::sink()), code);
+            assert_eq!(bytes, b"{}\n");
+            assert_eq!(write_preroute_output(code, Ok("{}".into()), &mut [][..], &mut [][..]), ExitCode::from(2));
+        }
+        assert_eq!(write_preroute_output(ExitCode::from(2), Err("error".into()), io::sink(), &mut [][..]), ExitCode::from(2));
+    }
+
+    #[test]
+    fn preroute_grid_matches_command_limits() {
+        let max = pcbcraft_engine::schematic::MAX_CENTER_NM;
+        for grid in [-1, 0, 1, max, max + 1] {
+            let args = options(&["--project", "project", "--grid-nm", &grid.to_string()]);
+            assert_eq!(preroute_options(&args).is_some(), (1..=max).contains(&grid));
+        }
+    }
+
+    /// Clean boards exit 0 with zero findings through `pcbcraft-cli preroute-check`, while a
+    /// board missing an outline exits 1 with its error count reported.
+    #[test]
+    fn precheck_clean_board_zero_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_outline_path = dir.path().join("no-outline.pc");
+        let clean_path = dir.path().join("clean.pc");
+
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &r#"{"name":"CLI Precheck","create_board":true}"#.parse().unwrap()).unwrap();
+        let rev = session.revision();
+        session
+            .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &format!(r#"{{"copper_layers":2,"expected_revision":{rev}}}"#).parse().unwrap())
+            .unwrap();
+
+        // Save board without outline -> CLI must exit 1 with 1 error finding.
+        let bytes_no_outline = pcbcraft_engine::persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+        std::fs::write(&missing_outline_path, bytes_no_outline).unwrap();
+        let (fail_code, fail_out) = execute_preroute_check(&options(&["--project", missing_outline_path.to_str().unwrap()]));
+        assert_eq!(fail_code, ExitCode::FAILURE);
+        let fail_text = fail_out.unwrap();
+        assert!(fail_text.contains("\"error\": 1"), "{fail_text}");
+        assert!(fail_text.contains("\"warning\": 0"), "{fail_text}");
+        assert!(fail_text.contains("\"info\": 0"), "{fail_text}");
+        assert!(fail_text.contains("\"total\": 1"), "{fail_text}");
+        assert!(fail_text.contains("\"rule_id\": \"board.no_outline\""), "{fail_text}");
+
+        // Add closed board outline via shared command -> CLI must exit 0 with 0 findings.
+        let project = session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let outline = project
+            .board_view(target)
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let rev = session.revision();
+        let draw_params = format!(
+            concat!(
+                r#"{{"board":"{board}","layer":"{outline}","closed":true,"expected_revision":{rev},"#,
+                r#""points":[{{"x_nm":-10000000,"y_nm":-10000000}},{{"x_nm":10000000,"y_nm":-10000000}},"#,
+                r#"{{"x_nm":10000000,"y_nm":10000000}},{{"x_nm":-10000000,"y_nm":10000000}}]}}"#,
+            ),
+            board = target.board,
+            outline = outline,
+            rev = rev,
+        );
+        session.apply(pcbcraft_engine::ADD_DRAWING, &draw_params.parse().unwrap()).unwrap();
+        let bytes_clean = pcbcraft_engine::persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+        std::fs::write(&clean_path, bytes_clean).unwrap();
+        let (ok_code, ok_out) = execute_preroute_check(&options(&["--project", clean_path.to_str().unwrap()]));
+        assert_eq!(ok_code, ExitCode::SUCCESS);
+        let ok_text = ok_out.unwrap();
+        assert!(ok_text.contains("\"error\": 0"), "{ok_text}");
+        assert!(ok_text.contains("\"warning\": 0"), "{ok_text}");
+        assert!(ok_text.contains("\"info\": 0"), "{ok_text}");
+        assert!(ok_text.contains("\"total\": 0"), "{ok_text}");
     }
 
     /// Headless CLI opens a project containing duplicate displayed references (in both read-only

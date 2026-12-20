@@ -83,6 +83,28 @@ fn holes_of_one_size_with_different_tolerances_are_separate_tools() {
     assert!(!serde_json::to_string(&plain.drill_chart).unwrap().contains("finished_hole"));
 }
 
+/// Reassigning a hit between equal-diameter tools leaves both the diameter and total count unchanged.
+#[test]
+fn drill_census_distinguishes_same_size_tools() {
+    let s = fixture(Some(FIT), Some(PIN));
+    let clean = view(&s).fabrication().unwrap().drill_census.unwrap();
+    assert!(clean.matched);
+    assert_eq!(clean.entries.len(), 4);
+    let changed = view(&s)
+        .fabrication_with_drill_hook(|_, npth| {
+            let text = npth.as_mut().unwrap();
+            *text = text.replacen("\nT2\n", "\nT1\n", 1);
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!changed.matched);
+    assert!(changed.parse_errors.is_empty());
+    assert_eq!(changed.file_non_plated_total, Some(changed.board_non_plated_total));
+    let counts: Vec<_> = changed.mismatches.iter().map(|row| (row.plating, row.tool, row.board_count, row.file_count)).collect();
+    assert_eq!(counts, [(DrillPlating::NonPlated, 1, 1, Some(2)), (DrillPlating::NonPlated, 2, 1, Some(0))]);
+}
+
 /// A board-local pad edit keeps the footprint's requirements: they are neither copied into the
 /// board nor changed there, and the overridden hole must still fit them.
 #[test]
