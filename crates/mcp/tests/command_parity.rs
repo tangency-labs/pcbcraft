@@ -1456,6 +1456,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.set_track_width",
             "pcb.set_via_net",
             "pcb.set_via_size",
+            "pcb.set_via_span",
         ],
     ),
     (
