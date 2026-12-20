@@ -799,6 +799,215 @@ fn body(result: &Value) -> Value {
     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
+/// The tool preserves the blocking DRC report, rejects stale/unknown tickets, and never
+/// lets malformed requests consume an existing job.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn design_check_job_completes_and_refuses_stale_or_invalid_requests() {
+    let mut s = server();
+    let tool = crate::design_check::METHOD;
+    call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}}));
+    let blocking = body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN})));
+    let start = json!({"action":"start"});
+    let active = body(&call(&mut s, tool, start.clone()));
+    let ticket = &active["job"];
+    let code = |reply: Value| reply["structuredContent"]["error"]["code"].clone();
+    assert_eq!(code(call(&mut s, tool, start.clone())), "busy");
+    for bad in [json!({"action":"poll","job":"not a ticket"}), json!({"action":"poll","job":ticket,"params":{}}), json!({"action":"odd"})] {
+        assert_eq!(code(call(&mut s, tool, bad)), "invalid_params");
+    }
+    let mut result = active.clone();
+    let poll = json!({"action":"poll","job":ticket});
+    for _ in 0..32 {
+        result = body(&call(&mut s, tool, poll.clone()));
+        if result["state"] == "completed" {
+            break;
+        }
+    }
+    assert_eq!(result, json!({"state":"completed","revision":blocking["revision"],"design_check":blocking["design_check"]}));
+    assert_eq!(code(call(&mut s, tool, poll)), "not_found");
+    let second = body(&call(&mut s, tool, start));
+    let revision = blocking["revision"].as_u64().unwrap();
+    call(&mut s, "execute", json!({"command":pcbcraft_engine::PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":revision}}));
+    let stale = call(&mut s, tool, json!({"action":"poll","job":second["job"]}));
+    assert_eq!(stale["structuredContent"]["error"]["details"]["current_revision"], revision + 1);
+    assert_eq!(code(stale), "stale_revision");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_supported_job_schema(schema: &Value) {
+    let object = schema.as_object().expect("schema must be an object");
+    for (keyword, rule) in object {
+        match keyword.as_str() {
+            "type" => assert!(matches!(rule.as_str(), Some("object" | "string")), "unsupported schema type {rule}"),
+            "const" => assert!(rule.is_string(), "expected string const, got {rule}"),
+            "enum" => {
+                let items = rule.as_array().expect("enum must be an array");
+                assert!(!items.is_empty() && items.iter().all(Value::is_string), "expected string enum, got {rule}");
+            }
+            "required" => {
+                let keys = rule.as_array().expect("required must be an array");
+                assert!(keys.iter().all(Value::is_string), "expected string required list, got {rule}");
+            }
+            "minLength" | "maxLength" => {
+                assert!(rule.as_u64().is_some(), "numeric length bound required for {keyword}");
+            }
+            "additionalProperties" => assert_eq!(rule.as_bool(), Some(false)),
+            "pattern" => assert_eq!(rule.as_str(), Some("^[0-9a-fA-F]{64}$")),
+            "properties" => {
+                for child in rule.as_object().expect("properties must be an object").values() {
+                    assert_supported_job_schema(child);
+                }
+            }
+            "oneOf" => {
+                for branch in rule.as_array().expect("oneOf must be an array") {
+                    assert_supported_job_schema(branch);
+                }
+            }
+            other => panic!("unsupported schema keyword {other}"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn job_schema_accepts(schema: &Value, value: &Value) -> bool {
+    let object = schema.as_object().expect("schema must be an object");
+    for (keyword, rule) in object {
+        let ok = match keyword.as_str() {
+            "type" => match rule.as_str().expect("type must be a string") {
+                "object" => value.is_object(),
+                "string" => value.is_string(),
+                other => panic!("unsupported schema type {other}"),
+            },
+            "const" => value == rule,
+            "enum" => rule.as_array().expect("enum must be an array").iter().any(|item| item == value),
+            "minLength" => {
+                let limit = usize::try_from(rule.as_u64().unwrap()).unwrap();
+                value.as_str().is_none_or(|text| text.chars().count() >= limit)
+            }
+            "maxLength" => {
+                let limit = usize::try_from(rule.as_u64().unwrap()).unwrap();
+                value.as_str().is_none_or(|text| text.chars().count() <= limit)
+            }
+            "pattern" => value.as_str().is_none_or(|text| text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())),
+            "required" => value
+                .as_object()
+                .is_none_or(|map| rule.as_array().expect("required must be an array").iter().all(|key| map.contains_key(key.as_str().unwrap()))),
+            "properties" => value.as_object().is_none_or(|map| {
+                rule.as_object()
+                    .expect("properties must be an object")
+                    .iter()
+                    .all(|(key, prop)| map.get(key).is_none_or(|child| job_schema_accepts(prop, child)))
+            }),
+            "additionalProperties" => value.as_object().is_none_or(|map| {
+                let props = object.get("properties").and_then(Value::as_object);
+                map.keys().all(|key| props.is_some_and(|props| props.contains_key(key)))
+            }),
+            "oneOf" => {
+                let branches = rule.as_array().expect("oneOf must be an array");
+                branches.iter().filter(|branch| job_schema_accepts(branch, value)).count() == 1
+            }
+            other => panic!("unsupported schema keyword {other}"),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// The advertised `design_check_job` inputSchema at `tools/list` agrees with `Request::parse`
+/// and real MCP dispatch on valid and malformed shapes, without disturbing an occupied ticket.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn design_check_job_schema_agrees_with_runtime_validation() {
+    let mut s = server();
+    let tool = crate::design_check::METHOD;
+    let listed = rpc(&mut s, "tools/list", json!({}));
+    let definition = listed["result"]["tools"].as_array().unwrap().iter().find(|entry| entry["name"] == tool).expect("design_check_job listed");
+    let schema = &definition["inputSchema"];
+    assert_supported_job_schema(schema);
+
+    call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}}));
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    let blocking = body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN})));
+
+    let other_hex = "0123456789abcdef".repeat(4);
+    let upper_hex = "0123456789ABCDEF".repeat(4);
+    let valid_start = json!({"action":"start","params":{}});
+    let valid_start_with_board = json!({"action":"start","params":{"board":"00000000-0000-0000-0000-000000000001"}});
+    for start_case in [json!({"action":"start"}), valid_start.clone(), valid_start_with_board] {
+        assert!(job_schema_accepts(schema, &start_case), "schema should accept {start_case}");
+        assert!(crate::design_check::Request::parse(&start_case).is_ok(), "parser should accept {start_case}");
+    }
+
+    let started = body(&call(&mut s, tool, valid_start));
+    let ticket = started["job"].as_str().unwrap().to_owned();
+    assert_eq!(ticket.len(), 64);
+
+    let busy = rpc(&mut s, "tools/call", json!({"name":tool,"arguments":{"action":"start"}}));
+    assert_eq!(busy["result"]["isError"], true, "{busy}");
+    assert_eq!(busy["result"]["structuredContent"]["error"]["code"], "busy", "{busy}");
+
+    for well_formed in
+        [json!({"action":"poll","job":other_hex}), json!({"action":"poll","job":upper_hex}), json!({"action":"cancel","job":other_hex})]
+    {
+        assert!(job_schema_accepts(schema, &well_formed), "schema should accept {well_formed}");
+        assert!(crate::design_check::Request::parse(&well_formed).is_ok(), "parser should accept {well_formed}");
+        let reply = rpc(&mut s, "tools/call", json!({"name":tool,"arguments":well_formed}));
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(reply["result"]["structuredContent"]["error"]["code"], "not_found", "{reply}");
+    }
+
+    for malformed in [
+        json!([]),
+        json!({}),
+        json!({"action":"start","params":null}),
+        json!({"action":"start","extra":true}),
+        json!({"action":"poll","job":123}),
+        json!({"action":"poll","job":ticket,"extra":1}),
+    ] {
+        assert!(!job_schema_accepts(schema, &malformed), "schema should reject {malformed}");
+        assert_eq!(crate::design_check::Request::parse(&malformed).err().unwrap().code(), "invalid_params");
+        let reply = rpc(&mut s, "tools/call", json!({"name":tool,"arguments":malformed}));
+        assert_eq!(reply["error"]["code"], -32602, "{malformed} -> {reply}");
+    }
+
+    for malformed in [
+        json!({"action":"poll"}),
+        json!({"action":"cancel"}),
+        json!({"action":"start","job":ticket}),
+        json!({"action":"start","params":{},"job":ticket}),
+        json!({"action":"cancel","job":"z"}),
+        json!({"action":"poll","job":"0".repeat(63)}),
+        json!({"action":"poll","job":"0".repeat(65)}),
+        json!({"action":"poll","job":format!("{}g", "0".repeat(63))}),
+        json!({"action":"poll","job":format!("{other_hex}\n")}),
+        json!({"action":"poll","job":"\u{0660}".repeat(64)}),
+        json!({"action":"poll","job":ticket,"params":{}}),
+        json!({"action":"cancel","job":ticket,"params":{}}),
+        json!({"action":"odd"}),
+    ] {
+        assert!(!job_schema_accepts(schema, &malformed), "schema should reject {malformed}");
+        assert_eq!(crate::design_check::Request::parse(&malformed).err().unwrap().code(), "invalid_params");
+        let reply = rpc(&mut s, "tools/call", json!({"name":tool,"arguments":malformed}));
+        assert_eq!(reply["result"]["isError"], true, "{malformed} -> {reply}");
+        assert_eq!(reply["result"]["structuredContent"]["error"]["code"], "invalid_params", "{malformed} -> {reply}");
+    }
+
+    let mut collected = started;
+    let poll = json!({"action":"poll","job":ticket});
+    assert!(job_schema_accepts(schema, &poll));
+    for _ in 0..32 {
+        collected = body(&call(&mut s, tool, poll.clone()));
+        if collected["state"] == "completed" {
+            break;
+        }
+    }
+    assert_eq!(collected, json!({"state":"completed","revision":blocking["revision"],"design_check":blocking["design_check"]}));
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+}
+
 /// The catalog exposes saved defaults and provenance through real MCP dispatch. Bad bounds
 /// and attempts to weaken saved limits preserve the project and history.
 #[test]
@@ -1432,6 +1641,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.check",
         "library.check_land_pattern_deviation",
         "library.generate_land_pattern_footprint",
+        "library.generate_symbol_from_pin_table",
         pcbcraft_engine::library::sources::lifecycle::LOOKUP,
         "library.list_sources",
         "library.load_source",
@@ -2175,6 +2385,46 @@ fn headless_read_only_inspects_layer_groups() {
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
+/// Headless MCP exposes the same outline report, dry-run behavior and topology refusal
+/// as the editor command, without changing the stored board on a failed request.
+#[test]
+fn headless_selected_outline_validates_and_preserves_sources() {
+    use pcbcraft_engine::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_OUTLINE_FROM_DRAWINGS, SessionScope};
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"create_board":true})).unwrap();
+    editor.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":editor.revision()})).unwrap();
+    let mut setup = json!(editor.project().unwrap().board_setup().unwrap());
+    let layer = "00000000-0000-0000-0000-00006d656368";
+    setup["layers"].as_array_mut().unwrap().push(json!({"id":layer,"name":"Mechanical 1","purpose":"mechanical"}));
+    editor.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":editor.revision()})).unwrap();
+    let p = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    for points in [
+        [p(0, 0), p(10_000_000, 0), p(10_000_000, 10_000_000), p(0, 10_000_000)],
+        [p(0, 0), p(10_000_000, 10_000_000), p(0, 10_000_000), p(10_000_000, 0)],
+    ] {
+        editor
+            .apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"stroke_nm":150_000,"expected_revision":editor.revision()}))
+            .unwrap();
+    }
+    let view = editor.project().unwrap().boards().next().unwrap();
+    let board = editor.project().unwrap().board_target().unwrap().board;
+    let id = |second_y| view.drawings().into_iter().find(|d| d.layer.to_string() == layer && d.points[1].y_nm == second_y).unwrap().id;
+    let (square, bow_tie) = (id(0), id(10_000_000));
+    let mut server = Server::new(Box::new(Headless::with_scope(SessionScope::Edit, editor.snapshot())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let args = |drawing, dry_run| json!({"command":SET_OUTLINE_FROM_DRAWINGS,"inspect":false,"params":{"board":board,"drawings":[drawing],"dry_run":dry_run,"expected_revision":before["revision"]}});
+    let refused = call(&mut server, "execute", args(bow_tie, false));
+    assert_eq!(refused["isError"], true);
+    assert!(refused["structuredContent"]["error"]["message"].as_str().unwrap().contains("crosses or overlaps itself"));
+    let preview = body(&call(&mut server, "execute", args(square, true)));
+    assert_eq!(preview["outline_from_drawings"]["dry_run"], true);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    let applied = body(&call(&mut server, "execute", args(square, false)));
+    assert_eq!(applied["outline_from_drawings"]["dry_run"], false);
+    assert_eq!(applied["outline_from_drawings"]["loops"], preview["outline_from_drawings"]["loops"]);
+    assert_eq!(applied["revision"], json!(before["revision"].as_u64().unwrap() + 1));
+}
+
 /// A read-only MCP session runs the library check in both return modes. The report is the
 /// engine checker's report for the same capture, and the project is unchanged afterwards.
 #[test]
@@ -2846,7 +3096,7 @@ fn queries_keep_their_results_when_inspection_is_suppressed() {
     assert_eq!(cancelled, json!({"revision":1}));
 }
 
-/// Cross-probing follows the saved pin mapping in either direction.
+/// Cross-probing follows the saved pin mapping, including an endpoint read from a terminal page.
 #[test]
 fn cross_probe_follows_the_explicit_pin_to_pad_mapping() {
     let mut server = server();
@@ -2868,6 +3118,11 @@ fn cross_probe_follows_the_explicit_pin_to_pad_mapping() {
     let board = inspected["project"]["boards"][0]["id"].clone();
     let pad = json!({"board":board,"footprint":"footprint-3", "pad":"2"});
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"terminal":terminal}))), json!({"pad":pad}));
+    let page = body(&call(&mut server, "inspect_project_page", json!({"kind":"terminal","page_size":1})));
+    let row = &page["items"][0];
+    assert_eq!(row["sheet"], inspected["project"]["sheets"][0]["id"]);
+    assert_eq!(row["endpoint"], terminal);
+    assert_eq!(body(&call(&mut server, "cross_probe", json!({"terminal":row["endpoint"]}))), json!({"pad":pad}));
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":pad}))), json!({"terminal":terminal}));
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":{"footprint":"footprint-3","pad":"2"}}))), json!({"terminal":terminal}));
     let bad = call(&mut server, "cross_probe", json!({"pad":{"board":"00000000-0000-0000-0000-000000000001","footprint":"footprint-3","pad":"2"}}));
@@ -6787,6 +7042,101 @@ fn preview_pin_table_composed_number_and_guessed_columns_over_mcp() {
     assert_eq!(composed_body["mapping"]["number_separator"], "-");
     assert_eq!(composed_body["rows"][0]["number"], "A-1");
     assert_eq!(composed_body["rows"][2]["number"], "B-1");
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
+}
+
+/// Over MCP, `library.generate_symbol_from_pin_table` drafts a 256-pin, 4-unit table as 4 units of
+/// 64 pins with the layout the Symbol Editor's Generate symbol uses, refuses a side over its
+/// capacity naming the unit and side, answers a table with findings without a draft, and leaves
+/// the project and its history unchanged.
+#[test]
+fn generate_symbol_from_pin_table_drafts_units_over_mcp() {
+    use pcbcraft_engine::authoring::{
+        Action, Item, Kind, Session as Editor,
+        pin_table::{Delimiter, layout_units, preview},
+    };
+    let check_item = |reply: &Value, pins| {
+        assert_eq!(reply["saved"], false);
+        let item = Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+        let mut original = Item::new(Kind::Symbol).unwrap();
+        original.id.clone_from(&item.id);
+        let mut editor = Editor::new(original, false).unwrap();
+        editor.execute(editor.revision(), Action::GenerateFromPinTable { pins }).unwrap();
+        assert_eq!(item.native().unwrap(), editor.snapshot().native().unwrap());
+    };
+    let table = |units: usize, per_side: usize| {
+        let mut csv = String::from("Number,Name,Type,Unit,Side\n");
+        let mut number = 0;
+        for unit in 1..=units {
+            for side in ["left", "right", "top", "bottom"] {
+                for _ in 0..per_side {
+                    number += 1;
+                    csv.push_str(&format!("{number},SIG_{number},input,bank-{unit},{side}\n"));
+                }
+            }
+        }
+        csv
+    };
+    let mut s = server();
+    body(&call(&mut s, "execute", json!({"command":"project.new","params":{}})));
+    let initial = body(&call(&mut s, "inspect_project", json!({})));
+    let generate =
+        |s: &mut Server, text: &str| call(s, "execute", json!({"command": "library.generate_symbol_from_pin_table", "params": {"text": text}}));
+
+    let csv = table(4, 16);
+    let drafted = generate(&mut s, &csv);
+    assert_ne!(drafted["isError"], true, "{drafted}");
+    let reply = body(&drafted);
+    assert_eq!(reply["findings"], json!([]));
+    assert_eq!(reply["unit_count"], 4);
+    assert_eq!(reply["pin_count"], 256);
+    let units = reply["draft"]["units"].as_array().unwrap();
+    assert_eq!(units.len(), 4);
+    assert!(units.iter().all(|unit| unit["pins"].as_array().map(Vec::len) == Some(64)), "{reply}");
+    let pins = preview(&csv, Delimiter::Auto, true, None).into_import_plan(0).unwrap().pins;
+    assert_eq!(reply["draft"]["units"], serde_json::to_value(layout_units(&pins).unwrap()).unwrap());
+
+    check_item(&reply, pins);
+
+    let crowded = generate(&mut s, &table(1, 32));
+    assert_eq!(crowded["isError"], true, "{crowded}");
+    let message = crowded["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("Unit 'bank-1' has 32 pins on its bottom side"), "{message}");
+
+    let findings = body(&generate(&mut s, "Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n1,GND,power_in,main,bottom\n"));
+    assert_eq!(findings["draft"], Value::Null);
+    assert_eq!(findings["item"], Value::Null);
+    assert!(findings["findings"].as_array().is_some_and(|rows| !rows.is_empty()), "{findings}");
+
+    // Multi-unit table with composed pin numbers (A1, B1) preserves composed numbers and order.
+    let composed_tsv = concat!(
+        "Conn\tPin\tName\tType\tUnit\tSide\n",
+        "A\t1\tCLK\tinput\tbank-a\tleft\n",
+        "A\t2\tDATA\tinput\tbank-a\tleft\n",
+        "B\t1\tTX\toutput\tbank-b\tright\n",
+        "B\t2\tRX\tinput\tbank-b\tright\n",
+    );
+    let composed_params = json!({
+        "text": composed_tsv,
+        "has_header": true,
+        "mapping": {"number": [0, 1], "name": 2, "electrical_type": 3, "unit": 4, "side": 5}
+    });
+    let composed_preview = body(&call(&mut s, "execute", json!({"command": "library.preview_pin_table", "params": composed_params})));
+    assert_eq!(composed_preview["can_generate"], true, "{composed_preview}");
+    let composed_draft = body(&call(&mut s, "execute", json!({"command": "library.generate_symbol_from_pin_table", "params": composed_params})));
+    assert_eq!(composed_draft["findings"], json!([]));
+    assert_eq!(composed_draft["guessed_columns"], json!({}));
+    let mapping = serde_json::from_value(composed_params["mapping"].clone()).unwrap();
+    let pins = preview(composed_tsv, Delimiter::Auto, true, Some(mapping)).into_import_plan(0).unwrap().pins;
+    check_item(&composed_draft, pins);
+    assert_eq!(composed_draft["draft"]["unit_order"], json!(["bank-a", "bank-b"]));
+    let bank_a = composed_draft["draft"]["units"][0]["pins"].as_array().unwrap();
+    let bank_b = composed_draft["draft"]["units"][1]["pins"].as_array().unwrap();
+    assert_eq!(bank_a.iter().map(|pin| pin["number"].as_str().unwrap()).collect::<Vec<_>>(), ["A1", "A2"]);
+    assert_eq!(bank_b.iter().map(|pin| pin["number"].as_str().unwrap()).collect::<Vec<_>>(), ["B1", "B2"]);
+    assert!(bank_a[0]["at"]["y_nm"].as_i64().unwrap() < bank_a[1]["at"]["y_nm"].as_i64().unwrap());
+    assert!(bank_b[0]["at"]["y_nm"].as_i64().unwrap() < bank_b[1]["at"]["y_nm"].as_i64().unwrap());
+
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
 }
 

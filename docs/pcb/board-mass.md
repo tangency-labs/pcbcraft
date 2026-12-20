@@ -52,8 +52,9 @@ A figure that cannot be derived has `value` `null` and the reason in
   less the copper is used.
 - **Copper:** the joined area of tracks, pads, vias, pours and etched artwork on
   each layer, times the layer's thickness and 8960 kg/m³. Pour the zones first.
-  Copper is counted as drawn: copper that the design check reports outside the
-  board or inside a cut-out still adds to the mass, so clear those findings first.
+  Copper outside the board or inside a cut-out does not count, and of a track
+  across the edge only the part on the board does. On a board with a curved
+  outline, copper counts as drawn, so clear design check findings at the edge first.
 - **Parts:** everything the build fits, placed on the board or not. A part
   excluded from the board does not count, even with a **Mass** field. A part
   left out of the BOM is skipped when its **Mass** field is absent or blank; any
