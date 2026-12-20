@@ -3548,6 +3548,6 @@ fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() ->
 }
 
 // Compile the native integration predicate here so app tests exercise the shipped patch.
-#[path = "../../../vendor/eframe/src/native/canvas_shortcut.rs"]
+#[path = "../../../vendor/egui-winit/src/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
 mod schematic_pdf_export;
