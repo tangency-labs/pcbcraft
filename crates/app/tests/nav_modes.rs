@@ -308,6 +308,15 @@ fn nav_mode_does_not_start_while_a_text_field_has_keyboard_focus() -> TestResult
     move_pointer(&mut h, over_canvas);
     press_key(&mut h, Key::F6);
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
+
+    // Card coverage prevents a start, not motion once the canvas owns the gesture.
+    let search = require_target(&h, "catalog:search")?.rect.center();
+    move_pointer(&mut h, search);
+    let (_, before) = h.state().active_camera_2d().expect("2D camera");
+    move_pointer(&mut h, search + Vec2::new(8.0, 0.0));
+    let (_, after) = h.state().active_camera_2d().expect("2D camera");
+    assert!((after[0] - before[0] - 8.0).abs() < 1e-3);
+    assert_eq!(cursor_icon(&h), CursorIcon::Move);
     press_key(&mut h, Key::F6);
     assert_eq!(h.state().active_nav_mode(), None);
     Ok(())

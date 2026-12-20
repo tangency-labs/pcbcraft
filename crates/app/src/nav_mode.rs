@@ -168,6 +168,22 @@ mod tests {
     }
 
     #[test]
+    fn nav_mode_card_blocks_only_the_covered_part_of_a_stationary_bar() {
+        let ctx = egui::Context::default();
+        let mut app = crate::PcbApp::default();
+        let bar = egui::Rect::from_min_size(pos2(300.0, 540.0), vec2(200.0, 40.0));
+        let card = egui::Rect::from_min_max(pos2(400.0, 200.0), pos2(650.0, 590.0));
+        app.note_navigation_bar(bar);
+        let host = app.views.hosts.get_mut(&app.views.host).unwrap();
+        host.workspace_cards.push(card);
+
+        let exposed = pos2(350.0, 560.0);
+        let covered = pos2(450.0, 560.0);
+        assert!(app.pointer_can_start_nav_mode(&ctx, exposed));
+        assert!(!app.pointer_can_start_nav_mode(&ctx, covered));
+    }
+
+    #[test]
     fn toggle_mode_is_ascii_case_insensitive() {
         assert_eq!(toggle_mode("view.pan_mode"), Some(NavMode::Pan));
         assert_eq!(toggle_mode("VIEW.PAN_MODE"), Some(NavMode::Pan));

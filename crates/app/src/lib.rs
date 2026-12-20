@@ -4855,13 +4855,14 @@ impl PcbApp {
         let host = self.views.hosts.get(&self.views.host);
         let active = &self.views.active;
         let active_pane_rect = host.and_then(|host| host.rects.iter().find(|(id, _)| *id == active.id()).map(|(_, rect)| *rect));
+        let over_workspace_card = host.is_some_and(|host| host.workspace_cards.iter().any(|card| card.contains(pos)));
         if host.is_some_and(|host| host.navigation_bars.iter().any(|bar| bar.contains(pos)))
             && active_pane_rect.is_none_or(|pane| pane.contains(pos))
             && ctx.layer_id_at(pos).is_none_or(|layer| layer.order <= egui::Order::Middle)
         {
-            return true;
+            // Floating cards can cover a stationary bar and share its Middle layer order.
+            return !over_workspace_card;
         }
-        let over_workspace_card = host.is_some_and(|host| host.workspace_cards.iter().any(|card| card.contains(pos)));
         let background_layer = ctx.layer_id_at(pos).is_none_or(|layer| layer.order == egui::Order::Background);
         if let Some(render) = &active.render {
             return render.mesh_ready_rect().is_some_and(|canvas| canvas.contains(pos))
