@@ -27,6 +27,7 @@ mod board_colors;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
+mod board_dxf;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
 mod board_code;
@@ -45,7 +46,7 @@ pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness
 mod board_tracks;
 mod board_update;
 mod board_via_nets;
-mod board_views;
+pub(super) mod board_views;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli_open;

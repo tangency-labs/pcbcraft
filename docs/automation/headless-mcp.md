@@ -57,6 +57,27 @@ vertices (at least three when closed), without a repeated closing vertex. Only
 Board Outline layers accept these graphics in this slice. Open paths are allowed,
 without a manufacturing or clearance claim.
 
+`pcb.set_outline_from_drawings` turns drawn graphics into the board outline. It
+takes `board`, `expected_revision` and `drawings`, a list of unique drawing UUIDs on
+non-copper layers other than Board Outline, such as a mechanical layer. Open
+graphics join end to end where their end points are exactly equal, with no
+snapping; closed graphics are loops already. Straight and circular-arc edges
+are preserved. The loops must form one simple exterior and zero or more
+non-overlapping cut-outs strictly inside it, without touching or nesting.
+The command replaces every Board Outline graphic in one undo step. By default
+it keeps the layer of the existing closed contours, or uses the first Board
+Outline layer if there are none. If closed contours span multiple layers,
+specify the destination `layer` UUID. Check saved Gerber recipes before moving
+an outline: they select layers by UUID. The sources stay where they are;
+the new outline keeps the first source's stroke width. An open chain reports
+its unjoined ends and a branch reports its junction. The new outline is also
+checked together with the footprint-owned Board Outline cut-outs and paths that
+fabrication outputs add to it: a cut-out left outside the board, or footprint
+paths beside a curved outline, is refused with the footprint path's location.
+Refusals leave the existing outline and undo history untouched. `dry_run: true` performs the same
+validation and returns the ordered `loops` of points, parallel `arcs` arrays
+(`edge`, `center` and `direction`), and the graphics they would replace.
+
 `pcb.add_tracks` and `pcb.delete_tracks` use the same transactions as the PCB
 route tool. Each takes `board` and `expected_revision`. Routing also takes a copper
 `layer` UUID from `project.boards[].layers`, optional `width_nm` (10,000 to 10,000,000) and
@@ -146,8 +167,9 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
 `zone_fabrication`, `silkscreen_clearance`, `solder_mask_bridge`, `mask_sliver` (only when the optional
-[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set) and `parallel_run`
-(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)). A
+[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set), `parallel_run`
+(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)), and `decoupling_distance` and
+`decoupling_unavailable` (only with [decoupling ties](../pcb/decoupling.md)). A
 `silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints
