@@ -22,6 +22,7 @@ pub(super) struct Presentation {
     drawing_fill: pcbcraft_engine::library_graphics::Fill,
     array_requested: bool,
     courtyard_requested: bool,
+    land_pattern_requested: bool,
     details_requested: bool,
     show_courtyard: bool,
     selected_vertex: Option<usize>,
@@ -44,6 +45,7 @@ impl Presentation {
             drawing_fill: doc.drawing_fill,
             array_requested: false,
             courtyard_requested: false,
+            land_pattern_requested: false,
             details_requested: false,
             show_courtyard: doc.show_courtyard,
             selected_vertex: None,
@@ -69,6 +71,7 @@ impl Presentation {
             drawing_fill: self.drawing_fill,
             array_requested: false,
             courtyard_requested: false,
+            land_pattern_requested: false,
             details_requested: false,
             show_courtyard: self.show_courtyard,
             selected_vertex: None,
@@ -90,6 +93,7 @@ impl Presentation {
         std::mem::swap(&mut self.drawing_fill, &mut doc.drawing_fill);
         std::mem::swap(&mut self.array_requested, &mut doc.array_requested);
         std::mem::swap(&mut self.courtyard_requested, &mut doc.courtyard_requested);
+        std::mem::swap(&mut self.land_pattern_requested, &mut doc.land_pattern_requested);
         std::mem::swap(&mut self.details_requested, &mut doc.details_requested);
         std::mem::swap(&mut self.show_courtyard, &mut doc.show_courtyard);
         std::mem::swap(&mut self.selected_vertex, &mut doc.selected_vertex);
@@ -103,6 +107,25 @@ impl Presentation {
     /// Retained field input participates in document close and save protection.
     fn pending(&self) -> bool {
         self.draft.as_ref().is_some_and(form::Draft::dirty)
+    }
+    /// History can remove only part of a group. Keep surviving IDs without selecting inserts
+    /// from another pane. Navigation, panels and unapplied fields stay with this presentation.
+    fn reconcile_selection(&mut self, next: &Item, replaced: bool) {
+        if replaced {
+            self.selection.clear();
+        } else {
+            let count = self.selection.len();
+            self.selection.retain(|id| next.objects.contains_key(id));
+            if self.selection.len() == count && self.selected.is_none_or(|id| next.objects.contains_key(&id)) {
+                return;
+            }
+        }
+        self.selected = if self.selection.len() == 1 { self.selection.first().copied() } else { None };
+        self.selected_vertex = None;
+        if !self.pending() {
+            self.draft = None;
+        }
+        self.tool = canvas::Tool::Select;
     }
 }
 impl Document {
@@ -125,6 +148,12 @@ impl Document {
     pub(crate) fn pending_any(&self) -> bool {
         self.pending() || self.presentations.values().any(Presentation::pending)
     }
+    /// The bound pane is handled by `execute`; include parked and hidden panes here.
+    pub(super) fn reconcile_retained_selections(&mut self, next: &Item, replaced: bool) {
+        for presentation in self.presentations.values_mut() {
+            presentation.reconcile_selection(next, replaced);
+        }
+    }
 }
 impl PcbApp {
     /// Review includes unconfirmed publications even in otherwise clean part documents.
@@ -139,24 +168,24 @@ impl PcbApp {
             return;
         }
         let id = requested.or_else(|| self.library_editors.documents.keys().find(|id| self.library_editors.document_unsaved(**id)).copied());
-        let Some(id) = id else { return };
+        let Some(id) = id else {
+            // An uncertain 3D model import has no document to show; verify it instead.
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.library_editors.publisher.unconfirmed() == Some(0) {
+                self.message = self.verify_model_import(ctx).err();
+            }
+            return;
+        };
         let pending =
             self.library_editors.documents.get(&id).and_then(|doc| {
                 if doc.pending() { doc.bound_view } else { doc.presentations.iter().find(|(_, v)| v.pending()).map(|(view, _)| *view) }
             });
         if let Some(view) = pending
             && self.views.view(view).is_some_and(|view| view.definition == Some(id))
-            && let Some(host) = self.views.owner(view)
+            // A pane parked by a collapsed split has no owner; reopen it below instead.
+            && self.views.owner(view).is_some()
         {
-            self.home = false;
-            if host == self.views.host {
-                self.activate_editor(ctx, view);
-            } else if let Some(layout) = self.views.hosts.get_mut(&host) {
-                layout.focused = view;
-                layout.layout.activate(view);
-            }
-            self.bind_library_view(view);
-            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
+            self.focus_definition_view(ctx, view);
         } else {
             self.message = self.place_library_document(ctx, id, Placement::Here).err();
             if let Some(doc) = self.library_editors.documents.get_mut(&id)
@@ -187,6 +216,9 @@ impl PcbApp {
     }
     /// Native titles and pane headers resolve the actual document instead of its parked project target.
     pub(crate) fn view_title(&self, view: ViewId) -> String {
+        if self.views.view(view).is_some_and(crate::editor_view::EditorView::is_simulation) {
+            return "Simulation".into();
+        }
         if self.views.view(view).is_some_and(|view| view.render.is_some()) {
             return "3D render".into();
         }
@@ -225,6 +257,17 @@ impl PcbApp {
                 }
             }
         }
+    }
+    /// Check the presentation of each live pane, not closed panes retained for property fields.
+    pub(crate) fn has_library_gesture(&self) -> bool {
+        self.views.hosts.values().flat_map(|host| host.layout.visible_views()).any(|view| {
+            let Some(doc) = self.views.view(view).and_then(|v| self.library_editors.documents.get(&v.definition?)) else { return false };
+            if doc.bound_view == Some(view) {
+                doc.tool.has_pending_input()
+            } else {
+                doc.presentations.get(&view).is_some_and(|state| state.tool.has_pending_input())
+            }
+        })
     }
     /// Drop pointer previews across focus/layout transitions without discarding property fields.
     pub(crate) fn cancel_library_gestures(&mut self) {
@@ -331,6 +374,19 @@ impl PcbApp {
         let id = if self.home && self.views.host == self.views.main { None } else { self.bind_library_view(self.views.active.id()) };
         self.library_editors.active = id;
     }
+    /// Bring an existing definition pane to the front in whichever window shows it.
+    pub(super) fn focus_definition_view(&mut self, ctx: &Context, view: ViewId) {
+        let Some(host) = self.views.owner(view) else { return };
+        self.home = false;
+        if host == self.views.host {
+            self.activate_editor(ctx, view);
+        } else if let Some(layout) = self.views.hosts.get_mut(&host) {
+            layout.focused = view;
+            layout.layout.activate(view);
+        }
+        self.bind_library_view(view);
+        ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
+    }
     /// Place an existing definition through the same pane/window layout as project editors.
     /// The old project target stays parked in that pane, and neither placement nor closing a
     /// view changes the definition session, save worker or project history.
@@ -397,8 +453,13 @@ impl PcbApp {
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
         let grid = self.preferences.definition_grid();
         let revision = doc.session.revision();
-        let expanded =
-            ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel)).inner;
+        let keymap = &self.keymap;
+        let hatch = self.preferences.hatch_unconfirmed_previews;
+        let expanded = ui
+            .push_id(("library_document", view, id), |ui| {
+                doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel, keymap, hatch)
+            })
+            .inner;
         // The bar the canvas measured this frame moves this pane's presentation of the drawing.
         let bar = doc.navigation_bar.take();
         if let Some(bar) = &bar
@@ -412,10 +473,17 @@ impl PcbApp {
         let edited = doc.session.revision() != revision;
         let array = std::mem::take(&mut doc.array_requested).then(|| editing::ArrayDraft::new(id, view, doc));
         let courtyard_dialog = std::mem::take(&mut doc.courtyard_requested).then(|| courtyard::CourtyardDraft::new(id, view, doc));
+        let land_pattern_dialog = std::mem::take(&mut doc.land_pattern_requested).then(|| land_pattern::Draft::new(id, doc));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(import) = doc.model_requested.take() {
+            self.message = self.begin_footprint_model(ui.ctx(), id, import).err();
+        }
         if let Some(array) = array {
             self.dialog = Dialog::LibraryArray(Box::new(array));
         } else if let Some(draft) = courtyard_dialog {
             self.dialog = Dialog::LibraryCourtyard(Box::new(draft));
+        } else if let Some(draft) = land_pattern_dialog {
+            self.dialog = Dialog::LibraryLandPattern(Box::new(draft));
         }
         if edited {
             self.message = None;

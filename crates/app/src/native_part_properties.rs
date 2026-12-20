@@ -213,7 +213,7 @@ impl PcbApp {
                         params["manufacturer_digest"] = json!(pcbcraft_engine::library::sources::manufacturer_digest(record));
                     }
                 }
-                self.apply_editor_command(SET_PART, &params).map_err(|error| error.to_string())?;
+                self.session.apply(SET_PART, &params).map_err(|error| error.to_string())?;
                 Ok(())
             });
             match result {
@@ -275,7 +275,7 @@ fn finding_text(finding: &serde_json::Value, name: &str) -> String {
 }
 
 /// A requirement in the form's operator words and value formatting, such as "4.7 kΩ to 5.1 kΩ".
-fn requirement_text(requirement: &Requirement) -> String {
+pub(crate) fn requirement_text(requirement: &Requirement) -> String {
     match requirement {
         Requirement::Exact { value } => value.display(),
         Requirement::AtLeast { value } => format!("at least {}", value.display()),

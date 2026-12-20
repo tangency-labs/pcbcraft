@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pcbcraft_board_solid::board1_xy;
 use pcbcraft_chrome::render_workspace::Visibility;
-use pcbcraft_engine::board::{
-    arc::{ArcTrack, Direction, geometry::ArcGeometry},
-    definition::CopperBinding,
-    setup::{Layer, Side, Stratum},
-    view::{BoardView, CopperLayers, FootprintView},
+use pcbcraft_engine::{
+    board::{
+        arc::{ArcTrack, Direction, geometry::ArcGeometry},
+        definition::CopperBinding,
+        setup::{Layer, Side, Stratum},
+        view::{BoardView, CopperLayers, FootprintView},
+    },
+    schematic::Point,
 };
 use pcbcraft_geometry::{
     Result,
@@ -19,6 +22,7 @@ use solidcore_record::Vec3;
 pub(super) const MM_PER_NM: f64 = 1e-6;
 /// Preserve depth separation in the raster pass. Ray tracing can keep copper closer to the laminate.
 pub(super) const RASTER_OFFSET_MM: f64 = 0.035;
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const RAYTRACE_OFFSET_MM: f64 = 0.001;
 /// Maximum chord error for round details in both the laminate and copper.
 pub(super) const CHORD_NM: i64 = 500;
@@ -231,16 +235,28 @@ pub(super) fn visit(
     Ok(())
 }
 
+/// Build a round-ended circular stroke region in board/1 from validated Y-down arc geometry.
+fn arc_geometry_region(center: Point, arc: ArcGeometry) -> Result<Regions> {
+    let sweep = match arc.direction() {
+        Direction::Clockwise => -arc.sweep(),
+        Direction::Counterclockwise => arc.sweep(),
+    };
+    Regions::circular_stroke(board1_xy(center), arc.radius(), -arc.start_angle(), sweep, arc.half_width())
+}
+
 /// Build a round-ended copper region in board/1, reflecting the editor's Y-down arc without
 /// changing the authored sweep, width or layer. Both exposed copper and mask tint use it.
 pub(super) fn arc_region(track: &ArcTrack) -> Result<Regions> {
     let arc = ArcGeometry::from_track(track)
         .map_err(|message| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, message))?;
-    let sweep = match arc.direction() {
-        Direction::Clockwise => -arc.sweep(),
-        Direction::Counterclockwise => arc.sweep(),
-    };
-    Regions::circular_stroke(board1_xy(track.center), arc.radius(), -arc.start_angle(), sweep, arc.half_width())
+    arc_geometry_region(track.center, arc)
+}
+
+/// Build a round-ended drawing arc stroke in board/1, reflecting the editor's Y-down sweep.
+pub(super) fn drawing_arc_region(center: Point, start: Point, end: Point, direction: Direction, width_nm: i64) -> Result<Regions> {
+    let arc = ArcGeometry::from_stroke(center, start, end, direction, width_nm)
+        .map_err(|message| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, message))?;
+    arc_geometry_region(center, arc)
 }
 
 /// Collect the same supported round openings as the board substrate, suppressing duplicates.

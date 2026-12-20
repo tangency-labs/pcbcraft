@@ -3,7 +3,7 @@ use pcbcraft_engine::{
     MOVE_SYMBOL, Session,
     persistence::{
         CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, ENTRY_POINT, decode, decode_documents,
-        encode_documents, has_current_write_formats, migrate_bundled_libraries, prepare_opened,
+        encode_documents, has_current_write_formats, migrate_bundled_libraries,
     },
 };
 use serde_json::json;
@@ -55,8 +55,7 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
             bytes.extend_from_slice(b"\n \t");
         }
         let saved = decode_documents(&original).unwrap();
-        let current = prepare_opened(saved.clone()).unwrap();
-        assert!(!saved.saves_object_ids());
+        let current = migrate_bundled_libraries(saved.clone()).unwrap();
         assert!(!Arc::ptr_eq(&saved, &current));
         let baseline = original_for_project(saved.clone(), Arc::new(original.clone()), &current).unwrap();
         assert!(baseline.unchanged(&current).is_none(), "migrated input cannot download the old document set");
@@ -72,14 +71,7 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
         assert_eq!(downloaded[&new_board], original[&old_board]);
         assert_ne!(downloaded["project.json"], original["project.json"], "migrated component references must not be restored");
         for (path, bytes) in original.iter().filter(|(path, _)| path.starts_with("sheets/")) {
-            assert_ne!(&downloaded[path], bytes, "sheets must persist their adopted UUIDs");
-            let value: serde_json::Value = serde_json::from_slice(&downloaded[path]).unwrap();
-            assert!(value["symbols"].as_array().unwrap().iter().all(|symbol| symbol["uuid"].is_string()));
-        }
-        assert!(reopened.saves_object_ids());
-        for key in current.object_keys() {
-            let uuid = current.object_uuid(key.0, key.1).unwrap();
-            assert_eq!(reopened.resolve_object_uuid(uuid), Some(key));
+            assert_eq!(&downloaded[path], bytes, "unaffected unit placements retain their exact formatting");
         }
         let mut other = Session::default();
         other.apply("project.new", &json!({})).unwrap();
@@ -90,7 +82,8 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
 /// Edited downloads retain the same saved baseline but write changed geometry and remain offline-openable.
 #[test]
 fn edited_download_keeps_unaffected_bytes_and_new_geometry() {
-    let saved = prepare_opened(decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap()).unwrap();
+    let saved = migrate_bundled_libraries(decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap()).unwrap();
+    let saved = Arc::new(saved.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
     let mut original = encode_documents(saved).unwrap();
     for bytes in original.values_mut() {
         bytes.extend_from_slice(b"\n \t");
@@ -98,8 +91,7 @@ fn edited_download_keeps_unaffected_bytes_and_new_geometry() {
     let saved = decode_documents(&original).unwrap();
     let mut session = Session::default();
     session.open_snapshot(saved.clone());
-    let symbol = session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
-    session.apply(MOVE_SYMBOL, &json!({"symbol":symbol,"x_nm":1270000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":1270000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let current = session.snapshot().unwrap();
     let baseline = original_for_project(saved, Arc::new(original.clone()), &current).unwrap();
     let downloaded = encode(current.clone(), Some(baseline));
@@ -130,6 +122,68 @@ fn unchanged_download_advances_the_sheet_header() {
     let reopened = decode_documents(&migrated).unwrap();
     let baseline = original_for_project(reopened.clone(), Arc::new(migrated), &reopened).unwrap();
     assert_eq!(baseline.unchanged(&reopened).as_deref(), Some(&current));
+}
+
+/// A packed browser reopen/download keeps custom board bytes for current /59 and /85.
+/// Old /42 and /43 bytes must not survive either an unchanged or an unrelated-edit download.
+#[test]
+fn saved_board_formats_keep_current_raw_bytes_on_download() {
+    use pcbcraft_engine::persistence::{decode_packed, encode_packed_documents};
+
+    let seed = migrate_bundled_libraries(decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap()).unwrap();
+    let seed = Arc::new(seed.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
+    for version in ["42", "43", "59", "85"] {
+        let legacy = matches!(version, "42" | "43");
+        let mut session = Session::default();
+        session.open_snapshot(seed.clone());
+        if version == "85" {
+            use pcbcraft_engine::{ADD_DRAWING, board::setup::LayerPurpose};
+            let layer = session
+                .project()
+                .unwrap()
+                .boards()
+                .next()
+                .unwrap()
+                .layers()
+                .into_iter()
+                .find(|layer| layer.purpose == LayerPurpose::Outline)
+                .unwrap();
+            let p = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+            session
+                .apply(
+                    ADD_DRAWING,
+                    &json!({"layer":layer.id,"points":[p(5_000_000,0),p(0,5_000_000)],"closed":false,
+                "arcs":[{"edge":0,"center":p(0,0),"direction":"clockwise"}],"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        let path = session.project().unwrap().board_document_path().unwrap();
+        let canonical = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut source = canonical.clone();
+        let board = std::str::from_utf8(&source[&path]).unwrap();
+        assert!(board.contains(if version == "85" { "pcbcraft-board/85" } else { CURRENT_BOARD_FORMAT }));
+        let board = if legacy { board.replacen(CURRENT_BOARD_FORMAT, &format!("pcbcraft-board/{version}"), 1) } else { board.to_owned() };
+        source.insert(path.clone(), format!("{board}\n \t").into_bytes());
+        let packed = decode_packed(&encode_packed_documents(source.clone()).unwrap()).unwrap();
+        let saved = packed.project;
+        let original = Arc::new(packed.documents);
+        assert_eq!(original.as_ref(), &source);
+        let baseline = || original_for_project(saved.clone(), original.clone(), &saved).unwrap();
+        if legacy {
+            assert!(baseline().unchanged(&saved).is_none());
+            assert_eq!(encode(saved.clone(), Some(baseline())), canonical);
+        } else {
+            assert_eq!(baseline().unchanged(&saved).as_deref(), Some(&source));
+        }
+        session.open_snapshot(saved.clone());
+        session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":1_270_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let current = session.snapshot().unwrap();
+        let downloaded = encode(current.clone(), Some(baseline()));
+        let expected = if legacy { &canonical[&path] } else { &source[&path] };
+        assert_eq!(&downloaded[&path], expected, "{version}");
+        assert!(downloaded.iter().any(|(name, bytes)| name.starts_with("sheets/") && source.get(name) != Some(bytes)));
+        assert_eq!(encode_documents(decode_documents(&downloaded).unwrap()).unwrap(), encode_documents(current).unwrap());
+    }
 }
 
 /// The browser encoder must retain a current non-default sheet with explicit parent pins,

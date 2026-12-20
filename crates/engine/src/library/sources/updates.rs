@@ -1,6 +1,6 @@
-//! Revision discovery, footprint previews and reviewed non-geometric adoption for existing project instances.
+//! Revision discovery, footprint previews and reviewed adoption for existing project instances.
 use super::{Catalog, Definition, Key, Kind, PartDefinition, Reference, inventory::Inventory, matches_pinned};
-use crate::{CommandError, Project, board::footprint_delta, identity::Kind as ObjectKind, part_groups::part_instance_key};
+use crate::{CommandError, Project, board::footprint_delta, part_groups::part_instance_key};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,15 +13,14 @@ mod tests;
 
 /// Inspect the latest loaded revision of each instance's update roots. Native parts use their
 /// owning part, not independently replaceable dependencies. Symbol-only instances also expose
-/// their standalone footprint choice. Instances are reported by the permanent UUID that
-/// commands accept. No project, history or source registration is changed.
+/// their standalone footprint choice. No project, history or source registration is changed.
 pub(super) fn inspect(project: &Project, catalog: &Catalog, revision: u64) -> Result<Value, String> {
+    let catalog = &*project.library_updates(catalog)?;
     let inventory = Inventory::from_project(project)?;
     let mut reports = BTreeMap::new();
     let mut instances = Vec::new();
     let mut outdated = Vec::new();
     for instance in project.components() {
-        let uuid = project.object_uuid(ObjectKind::PartInstance, instance.ordinal);
         let mut keys = BTreeSet::new();
         if let Some(selection) = &instance.part {
             let part = &selection.resolved.definition;
@@ -46,9 +45,9 @@ pub(super) fn inspect(project: &Project, catalog: &Catalog, revision: u64) -> Re
             items.push(report.clone());
         }
         if items.iter().any(|item| item["status"] == "Update available") {
-            outdated.push(uuid);
+            outdated.push(instance.id());
         }
-        instances.push(json!({"part_instance":uuid,"reference":instance.reference(),"items":items}));
+        instances.push(json!({"part_instance":instance.id(),"reference":instance.reference(),"items":items}));
     }
     Ok(json!({"project":project.id(),"revision":revision,"catalog_generation":catalog.generation(),
         "board":project.board_target().map(|target| target.board),"instances":instances,"outdated_instances":outdated}))
@@ -56,14 +55,13 @@ pub(super) fn inspect(project: &Project, catalog: &Catalog, revision: u64) -> Re
 
 /// Compare a placed instance's pinned geometry against the same update root as discovery.
 /// Native parts retain their selected package ID; a missing package is not replaced with any other.
-/// Dispatch has already resolved the `part_instance` UUID; the report names it by UUID again.
 pub(super) fn preview_footprint(project: &Project, catalog: &Catalog, revision: u64, params: &Value) -> Result<Value, CommandError> {
+    let catalog = &*project.library_updates(catalog).map_err(CommandError::InvalidParams)?;
     let update = footprint_update(project, catalog, params)?;
     let delta = footprint_delta::compare(&project.board, update.placement, update.pinned, &update.candidate, params["pad"].as_str())?;
     let acceptance = params.get("pad").is_none().then(|| update.acceptance(project, catalog, revision, &delta));
-    let part_instance = project.object_uuid(ObjectKind::PartInstance, update.instance.ordinal);
     Ok(json!({"project": project.id(), "board": update.board, "revision": revision, "catalog_generation": catalog.generation(),
-        "part_instance": part_instance, "reference": update.instance.reference(), "footprint": format!("footprint-{}", update.placement.id),
+        "part_instance": update.instance.id(), "reference": update.instance.reference(), "footprint": format!("footprint-{}", update.placement.id),
         "pinned_root": update.root, "candidate_root": update.latest, "candidate_root_digest": update.digest,
         "pinned_footprint": footprint_key(update.pinned), "candidate_footprint": footprint_key(&update.candidate), "delta": delta,
         "current_mapping": update.assignment.mapping, "current_unconnected_pads": update.assignment.unconnected_pads,
@@ -183,7 +181,7 @@ pub(super) fn inspect_revision(inventory: &Inventory, pinned: &super::Item, cata
 /// Conflicting or unresolved latest revisions do not fall back to an older candidate.
 fn revision_details<'a>(inventory: &Inventory, pinned: &super::Item, catalog: &'a Catalog) -> (&'static str, Option<&'a Key>, Value, Option<String>) {
     let mut status = inventory.status(pinned, catalog);
-    let latest = (status != "Project-only").then(|| latest_key(&pinned.key, catalog)).flatten();
+    let latest = (status != "Project-only").then(|| inventory.latest_key(&pinned.key, catalog)).flatten();
     let mut diagnostics = Vec::new();
     if status == "Conflict" {
         diagnostics.push("Pinned content conflicts with its loaded immutable address.".to_owned());
@@ -216,13 +214,6 @@ fn revision_details<'a>(inventory: &Inventory, pinned: &super::Item, catalog: &'
     }
     let diagnostic = (!diagnostics.is_empty()).then(|| diagnostics.join(" "));
     (status, latest, digest, diagnostic)
-}
-
-/// Highest loaded address of exactly this item; conflicts never fall back to older revisions.
-fn latest_key<'a>(pinned: &Key, catalog: &'a Catalog) -> Option<&'a Key> {
-    let first = Key { revision: 0, ..pinned.clone() };
-    let last = Key { revision: u32::MAX, ..pinned.clone() };
-    catalog.index.range(first..=last).next_back().map(|(key, _)| key)
 }
 
 /// Identify changed content at an exact address shared by this candidate and the saved project.

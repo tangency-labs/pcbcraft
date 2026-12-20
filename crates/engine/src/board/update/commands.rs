@@ -1,9 +1,12 @@
 //! Session-owned authority for bounded, nonpersistent board-update previews.
 
-use super::{Baseline, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, preview_for_board};
+use super::{
+    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_candidate_for_preview,
+    apply_selected_candidate, apply_selected_candidate_for_preview, preview_for_board, require_unlocked_removals, selection::Selection,
+};
 use crate::{
     CommandError, Session,
-    board::relations::{self, Base, Disclosure, Prepared, RelationInput, ReviewSlot},
+    board::relations::{self, Base, Choice, Disclosure, Prepared, RelationInput, ReviewSlot},
 };
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
@@ -30,12 +33,27 @@ pub(crate) struct CachedPlan {
     accepted: Arc<Baseline>,
     proposed: Baseline,
     changes: Preview,
+    selection: Selection,
+    excluded: BTreeSet<u32>,
+    /// Whether Preview received `exclude_changes` at all, even `[]`. Kept apart from the
+    /// parsed set: naming the field on Preview or Apply is the caller's consent to apply
+    /// only the unblocked changes of a blocked preview.
+    partial_consent: bool,
+    target: PlanTarget,
+    remap_choices: Vec<Choice>,
     payload: Payload,
 }
 
 #[derive(Debug)]
+enum PlanTarget {
+    Full,
+    Subset(Box<Baseline>),
+    Empty,
+}
+
+#[derive(Debug)]
 enum Payload {
-    Blocked,
+    Blocked(String),
     NoOp,
     LegacyLazy,
     Checked { prepared: Prepared, intent_digest: String },
@@ -56,6 +74,8 @@ pub struct BoardUpdatePreview<'a> {
     pub source: &'a SourceCapture,
     /// Complete validated changes; a view may group these without creating another plan.
     pub changes: &'a Preview,
+    /// Choices aligned with component changes, removed nets, added nets and promoted nets, in that order.
+    pub change_choices: &'a [ChangeChoice],
     /// True when no package choice or placed-pad override blocks the update,
     /// including a no-op. Views use `changes.is_noop()`
     /// separately when displaying whether there is anything to accept.
@@ -75,7 +95,7 @@ pub struct BoardUpdatePreview<'a> {
 
 impl<'a> BoardUpdatePreview<'a> {
     /// Borrow the mandatory native fields, independently of any physical candidate.
-    fn native(base: &Base, accepted: &'a Baseline, proposed: &'a Baseline, changes: &'a Preview) -> Self {
+    fn native(base: &Base, accepted: &'a Baseline, proposed: &'a Baseline, changes: &'a Preview, change_choices: &'a [ChangeChoice]) -> Self {
         Self {
             plan_token: base.token,
             revision: base.revision,
@@ -83,6 +103,7 @@ impl<'a> BoardUpdatePreview<'a> {
             board: proposed.board,
             source: &proposed.source,
             changes,
+            change_choices,
             can_apply: changes.blockers.is_empty(),
             details: ComponentDetails { proposed: &proposed.components, accepted: &accepted.components, changes: &changes.components },
             relation_detail: None,
@@ -138,17 +159,7 @@ impl Serialize for ComponentDetails<'_> {
             accepted: Option<&'a PartInstanceState>,
             proposed: Option<&'a PartInstanceState>,
         }
-        let ids: BTreeSet<_> = self
-            .changes
-            .iter()
-            .map(|change| match change {
-                ComponentChange::Added { component }
-                | ComponentChange::Removed { component }
-                | ComponentChange::Definition { component }
-                | ComponentChange::Package { component }
-                | ComponentChange::Mapping { component } => *component,
-            })
-            .collect();
+        let ids: BTreeSet<_> = self.changes.iter().map(ComponentChange::component).collect();
         let mut map = serializer.serialize_map(Some(ids.len()))?;
         for id in ids {
             map.serialize_entry(&format!("component-{id}"), &Detail { accepted: self.accepted.get(&id), proposed: self.proposed.get(&id) })?;
@@ -165,13 +176,30 @@ impl CachedPlan {
 
     /// Borrow the complete report for size checking or explicit preview inspection.
     fn report(&self) -> BoardUpdatePreview<'_> {
-        let mut report = BoardUpdatePreview::native(&self.base, &self.accepted, &self.proposed, &self.changes);
+        let mut report = BoardUpdatePreview::native(&self.base, &self.accepted, &self.proposed, &self.changes, &self.selection.choices);
         if let Payload::Checked { prepared, intent_digest } = &self.payload {
             report.relation_detail = (!prepared.disclosure.is_empty()).then_some(&prepared.disclosure);
             report.candidate_digest = prepared.digest.as_deref();
             report.intent_digest = Some(intent_digest);
         }
         report
+    }
+
+    /// Return the checked relation disclosure shown by this preview, when present.
+    fn preview_disclosure(&self) -> Option<&Disclosure> {
+        match &self.payload {
+            Payload::Checked { prepared, .. } => Some(&prepared.disclosure),
+            _ => None,
+        }
+    }
+
+    /// Return the baseline targeted by this preview, borrowing `proposed` for a full plan.
+    fn target_baseline(&self) -> Option<&Baseline> {
+        match &self.target {
+            PlanTarget::Full => Some(&self.proposed),
+            PlanTarget::Subset(subset) => Some(subset),
+            PlanTarget::Empty => None,
+        }
     }
 }
 
@@ -205,13 +233,19 @@ impl Session {
         serde_json::to_value(self.cached_board_update()?).ok()
     }
 
+    /// Identity of the currently active board-update preview, for summary cache invalidation.
+    pub(crate) fn board_update_plan_token(&self) -> Option<Uuid> {
+        self.eco_plan().map(|plan| plan.base.token)
+    }
+
     /// Publish a small preview summary in ordinary inspection, avoiding repeated
     /// full net membership responses after unrelated inspect operations.
     pub fn board_update_summary(&self) -> Option<Value> {
         let plan = self.eco_plan()?;
         Some(json!({"plan_token":plan.base.token,"board":plan.proposed.board,"revision":plan.base.revision,
             "component_changes":plan.changes.components.len(),"removed_nets":plan.changes.removed_nets.len(),
-            "added_nets":plan.changes.added_nets.len(),"blockers":plan.changes.blockers,"can_apply":plan.changes.blockers.is_empty()}))
+            "added_nets":plan.changes.added_nets.len(),"promoted_nets":plan.changes.promoted_nets.len(),
+            "blockers":plan.changes.blockers,"can_apply":plan.changes.blockers.is_empty()}))
     }
 
     /// Replace the one runtime preview only after its immutable input, complete
@@ -221,6 +255,9 @@ impl Session {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
         let choices = relations::choices(params.get("remap_choices"))?;
+        let requested = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
+        let partial_consent = requested.is_some();
+        let excluded = requested.unwrap_or_default();
         let source = super::capture_source(&snapshot)?;
         let accepted = if let Some(baseline) = &snapshot.board.baseline {
             Arc::clone(baseline)
@@ -234,30 +271,88 @@ impl Session {
         };
         let proposed = Baseline::proposed(&snapshot, &Baseline::current_choices(&snapshot), source).map_err(CommandError::InvalidParams)?;
         let changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
+        let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::EcoDiff);
         let base = Base::new(self, snapshot.clone(), target)?;
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::NativeReportBound);
-        BoardUpdatePreview::native(&base, &accepted, &proposed, &changes).check_bound()?;
-        let payload = if !changes.blockers.is_empty() {
-            Payload::Blocked
+        BoardUpdatePreview::native(&base, &accepted, &proposed, &changes, &selection.choices).check_bound()?;
+        // The default review covers exactly the GUI's checked, unblocked rows.
+        // Keep the report available even if those rows cannot be accepted together:
+        // the user can still exclude more changes or resolve a blocker.
+        let (plan_target, payload) = if !excluded.is_empty() || !changes.blockers.is_empty() {
+            let selected = selection.baseline(&accepted, &proposed, &changes, &excluded);
+            let payload = match &selected {
+                Err(reason) if !excluded.is_empty() => return Err(CommandError::InvalidParams(reason.clone())),
+                Err(reason) => Payload::Blocked(reason.clone()),
+                Ok(None) if excluded.is_empty() && choices.is_empty() => {
+                    let message = "resolve the preview's package blockers and preview again";
+                    Payload::Blocked(changes.blockers.first().map_or_else(|| message.to_owned(), |blocker| blocker.refusal(message)))
+                }
+                Ok(None) => {
+                    if !choices.is_empty() {
+                        return Err(CommandError::InvalidParams("a no-op board update cannot stage remaps".into()));
+                    }
+                    Payload::NoOp
+                }
+                Ok(Some(_)) if snapshot.board.relations.is_none() && choices.is_empty() => Payload::LegacyLazy,
+                Ok(Some(selected)) => {
+                    use sha2::{Digest, Sha256};
+                    let key = json!({
+                        "project": target.project,
+                        "board": target.board,
+                        "source": proposed.source,
+                        "choices": &choices,
+                        "exclude_changes": excluded,
+                    });
+                    let intent = serde_json::to_vec(&key).map_err(relations::commands::invalid)?;
+                    let next = if selected == &proposed {
+                        apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?
+                    } else {
+                        apply_selected_candidate_for_preview(&snapshot, &accepted, selected).map_err(CommandError::InvalidParams)?
+                    };
+                    let input = RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() };
+                    match self.prepare_with(next, &input) {
+                        Ok(prepared) => Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) },
+                        Err(error) if excluded.is_empty() => Payload::Blocked(error.to_string()),
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            let plan_target = match selected.ok().flatten() {
+                None => PlanTarget::Empty,
+                Some(selected) if selected == proposed => PlanTarget::Full,
+                Some(selected) => PlanTarget::Subset(Box::new(selected)),
+            };
+            (plan_target, payload)
         } else if changes.is_noop() {
             if !choices.is_empty() {
                 return Err(CommandError::InvalidParams("a no-op board update cannot stage remaps".into()));
             }
-            Payload::NoOp
+            (PlanTarget::Empty, Payload::NoOp)
         } else if snapshot.board.relations.is_none() && choices.is_empty() {
-            Payload::LegacyLazy
+            (PlanTarget::Full, Payload::LegacyLazy)
         } else {
             use sha2::{Digest, Sha256};
-            let intent = serde_json::to_vec(&json!({"project":target.project,"board":target.board,"source":proposed.source,"choices":choices}))
+            let intent = serde_json::to_vec(&json!({"project":target.project,"board":target.board,"source":proposed.source,"choices":&choices}))
                 .map_err(relations::commands::invalid)?;
-            let (next, _) = apply_candidate(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
-            let prepared = self.prepare_with(next, &RelationInput { review: true, choices, ..RelationInput::default() })?;
-            Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) }
+            let next = apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
+            let prepared = self.prepare_with(next, &RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() })?;
+            (PlanTarget::Full, Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) })
         };
-        let plan = CachedPlan { base, accepted, proposed, changes, payload };
+        let plan = CachedPlan {
+            base,
+            accepted,
+            proposed,
+            changes,
+            selection,
+            excluded,
+            partial_consent,
+            target: plan_target,
+            remap_choices: choices,
+            payload,
+        };
         if matches!(&plan.payload, Payload::Checked { .. }) {
             #[cfg(test)]
             relations::probes::hit(relations::probes::Op::CheckedReportBound);
@@ -265,12 +360,15 @@ impl Session {
             #[cfg(test)]
             relations::probes::hit(relations::probes::Op::RetainChecked);
         }
-        self.update_plan = Some(ReviewSlot::Eco(plan));
+        self.update_plan = Some(ReviewSlot::Eco(Box::new(plan)));
         Ok(())
     }
 
-    /// Validate the exact review and both consent sets. Checked Apply publishes only its
-    /// retained candidate; only LegacyLazy derives a physical candidate on Apply.
+    /// Validate the exact review, consent sets and optional exclusion list. Checked Apply
+    /// publishes only its retained candidate; selective subsets and LegacyLazy derive a physical
+    /// candidate on Apply. A preview with blockers applies only part of the update, so it
+    /// needs `exclude_changes` (even `[]`) on Preview or Apply; without it Apply refuses and
+    /// changes nothing, as an all-or-nothing update would.
     pub(crate) fn apply_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let token = plan_token(params)?;
@@ -284,17 +382,61 @@ impl Session {
         if !plan.matches(self) || plan.base.target != target {
             return Err(CommandError::Unavailable("board update preview is stale; preview again".into()));
         }
+        let requested = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
+        let partial_consent = plan.partial_consent || requested.is_some();
+        if let Some(mut excluded) = requested.filter(|ids| !ids.is_empty()) {
+            // Apply may narrow the reviewed selection, never restore a row deferred by this token.
+            excluded.extend(&plan.excluded);
+            let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, &excluded).map_err(CommandError::InvalidParams)?;
+            if matches!(plan.payload, Payload::Blocked(_)) || selected.as_ref() != plan.target_baseline() {
+                match selected {
+                    None => {
+                        Disclosure::default().consent(params, true)?;
+                        self.update_plan = None;
+                        return Ok(());
+                    }
+                    Some(selected) => {
+                        if plan.base.snapshot.board.relations.is_none() {
+                            Disclosure::default().consent(params, true)?;
+                        }
+                        let next = if selected == plan.proposed {
+                            apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?.0
+                        } else {
+                            apply_selected_candidate(&plan.base.snapshot, &plan.accepted, &selected).map_err(CommandError::InvalidParams)?
+                        };
+                        let prepared = self.prepare_with_board_check(
+                            next,
+                            &RelationInput { narrowed: true, choices: plan.remap_choices.clone(), ..RelationInput::default() },
+                            false,
+                        )?;
+                        prepared.disclosure.consent_from_preview(plan.preview_disclosure(), params)?;
+                        if prepared.digest.is_none() {
+                            #[cfg(test)]
+                            relations::probes::hit(relations::probes::Op::CandidateEncode);
+                            crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+                        }
+                        self.publish(prepared);
+                        return Ok(());
+                    }
+                }
+            }
+        }
         match &plan.payload {
-            Payload::Blocked => {
-                let refusal = plan.changes.blockers.first().map_or_else(
-                    || "resolve the preview's package blockers and preview again".to_owned(),
-                    |blocker| blocker.refusal("resolve the preview's package blockers and preview again"),
-                );
-                return Err(CommandError::Unavailable(refusal));
+            Payload::Blocked(reason) => return Err(CommandError::Unavailable(reason.clone())),
+            // Only the blocked rows would stay pending, but the caller never asked for a subset.
+            _ if !partial_consent && !plan.changes.blockers.is_empty() => {
+                return Err(CommandError::Unavailable(partial_refusal(&plan.changes)));
             }
             Payload::Checked { prepared, .. } => {
+                let Some(target) = plan.target_baseline() else {
+                    return Err(relations::commands::stale());
+                };
+                require_unlocked_removals(&plan.base.snapshot, &plan.accepted, target).map_err(CommandError::InvalidParams)?;
                 prepared.disclosure.consent(params, true)?;
-                let Some(ReviewSlot::Eco(CachedPlan { payload: Payload::Checked { prepared, .. }, .. })) = self.update_plan.take() else {
+                let Some(ReviewSlot::Eco(plan)) = self.update_plan.take() else {
+                    return Err(relations::commands::stale());
+                };
+                let Payload::Checked { prepared, .. } = plan.payload else {
                     return Err(relations::commands::stale());
                 };
                 self.publish(prepared);
@@ -304,11 +446,27 @@ impl Session {
                 if plan.base.snapshot.board.relations.is_some() {
                     return Err(relations::commands::stale());
                 }
-                let (next, _) = apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?;
-                #[cfg(test)]
-                relations::probes::hit(relations::probes::Op::CandidateEncode);
-                crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
-                self.change(next)?;
+                match &plan.target {
+                    PlanTarget::Full => {
+                        let (next, _) = apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?;
+                        #[cfg(test)]
+                        relations::probes::hit(relations::probes::Op::CandidateEncode);
+                        crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+                        self.change(next)?;
+                    }
+                    PlanTarget::Subset(subset) => {
+                        let next = apply_selected_candidate(&plan.base.snapshot, &plan.accepted, subset).map_err(CommandError::InvalidParams)?;
+                        let prepared = self.prepare_with_board_check(next, &RelationInput::default(), false)?;
+                        prepared.disclosure.require_no_decisions()?;
+                        if prepared.digest.is_none() {
+                            #[cfg(test)]
+                            relations::probes::hit(relations::probes::Op::CandidateEncode);
+                            crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+                        }
+                        self.publish(prepared);
+                    }
+                    PlanTarget::Empty => return Err(relations::commands::stale()),
+                }
             }
             Payload::NoOp => {
                 Disclosure::default().consent(params, true)?;
@@ -316,6 +474,22 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Report, before Apply runs with `params`, whether it would bring the board fully in line
+    /// with the schematic and how many preview rows it would leave pending: the blocked rows
+    /// and those excluded by Preview or by these params. `None` when `params` do not name the
+    /// current preview or carry an invalid exclusion list; Apply then refuses anyway.
+    pub(crate) fn board_update_apply_outcome(&self, params: &Value) -> Option<Value> {
+        let plan = self.eco_plan().filter(|plan| plan_token(params).is_ok_and(|token| token == plan.base.token))?;
+        let excluded = params.get("exclude_changes").map(parse_exclude_changes).transpose().ok()?.unwrap_or_default();
+        let remaining = plan
+            .selection
+            .choices
+            .iter()
+            .filter(|choice| choice.blocked_by.is_some() || plan.excluded.contains(&choice.id) || excluded.contains(&choice.id))
+            .count();
+        Some(json!({"complete":remaining == 0,"remaining_changes":remaining}))
     }
 
     /// Revoke only the named current capability. Cancel cannot delete another
@@ -337,6 +511,30 @@ fn plan_token(params: &Value) -> Result<Uuid, CommandError> {
         .and_then(|token| Uuid::parse_str(token).ok())
         .filter(|token| !token.is_nil())
         .ok_or_else(|| CommandError::InvalidParams("invalid board update plan token".into()))
+}
+
+/// Explain why Apply without `exclude_changes` on either call refuses a blocked preview, and
+/// how to accept its unblocked changes instead.
+fn partial_refusal(changes: &Preview) -> String {
+    let message = "Resolve the preview's package blockers and preview again.";
+    let reason = changes.blockers.first().map_or_else(|| message.to_owned(), |blocker| blocker.refusal(message));
+    format!("{reason} Pass exclude_changes to Preview or Apply (an empty list is enough) to apply only the unblocked changes.")
+}
+
+/// Validate an explicit list of unique positive preview-local choice IDs.
+pub(crate) fn parse_exclude_changes(value: &Value) -> Result<BTreeSet<u32>, CommandError> {
+    let ids = value.as_array().ok_or_else(|| CommandError::InvalidParams("expected a board update exclusion list".into()))?;
+    // JSON Schema integers include 1.0. The entire u32 range is exact in f64.
+    let excluded = ids
+        .iter()
+        .filter_map(Value::as_f64)
+        .filter(|n| n.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(n))
+        .map(|n| n as u32)
+        .collect::<BTreeSet<_>>();
+    if excluded.len() != ids.len() {
+        return Err(CommandError::InvalidParams("excluded change IDs must be unique positive integers".into()));
+    }
+    Ok(excluded)
 }
 
 /// Count serialized output without retaining an oversized intermediate report.

@@ -66,7 +66,7 @@ fn new_schematic_has_no_board_or_physical_file() {
     let reopened = persistence::decode_documents(&documents).unwrap();
     assert!(reopened.board_target().is_none());
     assert_eq!(documents, persistence::encode_documents(reopened).unwrap());
-    assert!(persistence::encode(before.without_held_ids()).unwrap_err().contains("occurrence"));
+    assert!(persistence::encode(before.clone()).unwrap_err().contains("occurrence"));
     let packed = persistence::encode_packed(before).unwrap();
     assert!(persistence::decode_packed(&packed).unwrap().project.board_target().is_none());
 }
@@ -151,12 +151,10 @@ fn first_legacy_physical_edit_persists_the_same_board_identity() {
     let target = legacy.board_target().unwrap();
     let before = persistence::encode_documents(legacy.clone()).unwrap();
     let mut session = Session::default();
-    // Opening adopts schematic UUIDs; without them the snapshot encodes as before (the encoder
-    // already writes the board folder and sheet occurrences). Nothing else changes until the first edit.
-    session.open_snapshot(persistence::adopt_object_ids(legacy).unwrap());
-    assert_eq!(persistence::encode_documents(session.snapshot().unwrap().without_held_ids()).unwrap(), before);
+    session.open_snapshot(legacy);
+    assert_eq!(persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
     session
-        .apply_fixture(
+        .apply(
             crate::PLACE_FOOTPRINT,
             &json!({
                 "symbol":"symbol-2", "definition":"generic-through-hole-2", "pin_1_pad":1,
@@ -186,10 +184,10 @@ fn legacy_typed_uuid_collision_keeps_a_readable_compatibility_encoding() {
     Arc::make_mut(&mut Arc::make_mut(&mut legacy).sheets)[0].sheet_id = target.board;
     let loaded = persistence::decode(&persistence::encode(legacy).unwrap()).unwrap();
     let mut session = Session::default();
-    session.open_snapshot(persistence::adopt_object_ids(loaded).unwrap());
+    session.open_snapshot(loaded);
     for symbol in ["symbol-2", "symbol-3"] {
         session
-            .apply_fixture(
+            .apply(
                 crate::PLACE_FOOTPRINT,
                 &json!({
                     "symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,
@@ -221,7 +219,7 @@ fn metadata_and_optional_board_ownership_round_trip_with_strict_combined_schema(
         let mut metadata = Metadata::default();
         metadata.attributes.do_not_populate = true;
         session
-            .apply_fixture(
+            .apply(
                 crate::SET_SYMBOL_FIELDS,
                 &json!({"symbol":"symbol-2","reference":"R1","value":"10k","metadata":metadata,"expected_revision":session.revision()}),
             )
@@ -260,18 +258,18 @@ fn metadata_and_optional_board_ownership_round_trip_with_strict_combined_schema(
     }
 }
 
-/// Opening adopts permanent IDs, and migration registers the same legacy board identity when
-/// saving component metadata. A later physical edit and Undo retain the current project format.
+/// Migration registers the same legacy board identity when saving component metadata.
+/// A later physical edit and Undo retain the current project format.
 #[test]
 fn saving_legacy_metadata_registers_the_board_and_keeps_the_current_format() {
     let legacy = persistence::decode(include_bytes!("../../../../app/tests/fixtures/two-resistors.pc")).unwrap();
     let mut session = Session::default();
-    let target = legacy.board_target().unwrap();
-    session.open_snapshot(persistence::adopt_object_ids(legacy).unwrap());
+    session.open_snapshot(legacy);
+    let target = session.project().unwrap().board_target().unwrap();
     let mut metadata = crate::schematic::fields::Metadata::default();
     metadata.attributes.do_not_populate = true;
     session
-        .apply_fixture(
+        .apply(
             crate::SET_SYMBOL_FIELDS,
             &json!({"symbol":"symbol-2","reference":"R1","value":"1k","metadata":metadata,"expected_revision":session.revision()}),
         )
@@ -284,7 +282,7 @@ fn saving_legacy_metadata_registers_the_board_and_keeps_the_current_format() {
     assert_eq!(reopened.board_target(), Some(target));
     assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), before);
     session.open_snapshot(reopened);
-    session.apply_fixture(crate::PLACE_FOOTPRINT,&json!({"board":target.board,"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    session.apply(crate::PLACE_FOOTPRINT,&json!({"board":target.board,"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let after = persistence::encode_documents(session.snapshot().unwrap()).unwrap();
     let registered: Value = serde_json::from_slice(&after["project.json"]).unwrap();
     assert_eq!(registered["format"], crate::persistence::CURRENT_PROJECT_FORMAT);

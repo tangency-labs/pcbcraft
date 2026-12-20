@@ -53,13 +53,10 @@ fn project_with_alternate(alternate: &str, placements: usize) -> Arc<pcbcraft_en
         part["id"] = json!(component_id);
         part["reference_number"] = json!(index + 1);
         part["reference"] = json!(format!("{prefix}{}", index + 1));
-        // Every saved part and placement holds its own permanent UUID.
-        part["uuid"] = json!(uuid::Uuid::from_u128(0xa000_0000 + index as u128).to_string());
         entry["components"].as_array_mut().unwrap().push(part);
         let mut placement = symbol.clone();
         placement["id"] = json!(component_id + 1);
         placement["component"] = json!(component_id);
-        placement["uuid"] = json!(uuid::Uuid::from_u128(0xb000_0000 + index as u128).to_string());
         let x = (index % SIDE) as i64 * 10 * GRID_NM;
         let y = (index / SIDE) as i64 * 10 * GRID_NM;
         assert!(x.max(y) <= MAX_CENTER_NM);
@@ -86,11 +83,12 @@ fn pin_functions_modal_and_canvas_project_one_visible_owner_in_large_sheet() {
     {
         let app = h.state_mut();
         app.session.open_snapshot(project);
-        // The public command addresses the part by UUID; the editor maps its display address.
-        let request = json!({"target":{"part":part,"terminal":"1"},"function":"ADC_IN","expected_revision":app.session.revision()});
-        let request = app.session.project().unwrap().editor_command_params(pcbcraft_engine::pin_functions::SET, &request).into_owned();
-        assert_ne!(request["target"]["part"], json!(part));
-        app.session.apply(pcbcraft_engine::pin_functions::SET, &request).unwrap();
+        app.session
+            .apply(
+                pcbcraft_engine::pin_functions::SET,
+                &json!({"target":{"part":part,"terminal":"1"},"function":"ADC_IN","expected_revision":app.session.revision()}),
+            )
+            .unwrap();
         let sheet = app.session.project().unwrap().sheet_target();
         app.views.active.open_document(crate::editor_view::DocumentTarget::Sheet(sheet), &app.session);
         app.home = false;

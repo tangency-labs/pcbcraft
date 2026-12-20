@@ -6,10 +6,8 @@
 use egui::Context;
 
 use crate::PcbApp;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) use live::check_command;
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) use live::{inspect_editor, inspect_editor_with_remap, window_catalog};
+pub(super) use live::{check_command, inspect_editor, inspect_editor_with_remap, window_catalog};
 
 /// A contextual panel that a window shows or hides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,8 +15,11 @@ pub(super) enum Panel {
     Browser,
     Parts,
     Nets,
+    Comments,
     Properties,
     Filters,
+    Layers,
+    Pours,
 }
 
 impl PcbApp {
@@ -29,18 +30,59 @@ impl PcbApp {
         if panel == Panel::Filters && self.views.active.auxiliary() {
             return Err("Selection filters require a project view".into());
         }
+        if matches!(panel, Panel::Layers | Panel::Pours) && (self.views.active.auxiliary() || self.views.active.workspace != crate::Workspace::Board)
+        {
+            return Err("This panel requires PCB Layout".into());
+        }
         match panel {
-            Panel::Browser => self.browser.open = open,
+            Panel::Layers => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::LAYERS].cancel_drag();
+                }
+                self.views.active.board.layers_panel_hidden = !open;
+            }
+            Panel::Pours => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::POURS].cancel_drag();
+                }
+                self.views.active.board.pour_inspector.set_open(open);
+            }
+            Panel::Browser => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::BROWSER].cancel_drag();
+                }
+                self.browser.open = open;
+            }
             Panel::Parts if open => {
                 if !self.parts.open {
                     self.parts.focus_search();
                 }
             }
             Panel::Parts => self.parts.close(ctx),
-            Panel::Nets => self.net_inspector.open = open,
+            Panel::Nets => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::NETS].cancel_drag();
+                }
+                self.net_inspector.open = open;
+            }
+            Panel::Comments => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::COMMENTS].cancel_drag();
+                }
+                self.comments.open = open;
+            }
+            Panel::Properties if self.views.active.workspace == crate::Workspace::Board => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::PROPERTIES].cancel_drag();
+                }
+                self.views.active.board.properties_panel_hidden = !open;
+            }
             Panel::Properties => {
                 if !open {
                     self.views.active.panels[crate::workspace_panels::PROPERTIES].cancel_drag();
+                    if let Some(inspector) = &mut self.views.active.schematic.properties.wire_appearance {
+                        inspector.clear_width_focus();
+                    }
                 }
                 self.properties_open = open;
             }
@@ -54,12 +96,41 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Collapse or expand the bound window's card for `panel`, as its header toggle does. Browser
+    /// and Properties use the focused view's workspace card; the Net Inspector and Comments belong to
+    /// the window. Definition views and the Parts Catalog fail without changing state.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_panel_collapsed(&mut self, panel: Panel, collapsed: bool) -> Result<(), String> {
+        if self.views.active.auxiliary() {
+            return Err("Card collapse requires a project view".into());
+        }
+        let board = self.views.active.workspace == crate::Workspace::Board;
+        match panel {
+            Panel::Layers if board => self.views.active.board.layers_collapsed = collapsed,
+            Panel::Pours if board => self.views.active.board.pour_inspector.collapsed = collapsed,
+            Panel::Layers | Panel::Pours => return Err("This panel requires PCB Layout".into()),
+            Panel::Browser if board => self.views.active.board.browser_collapsed = collapsed,
+            Panel::Browser => self.browser.collapsed = collapsed,
+            Panel::Properties if board => self.views.active.board.properties_collapsed = collapsed,
+            Panel::Properties => self.views.active.schematic.properties.collapsed = collapsed,
+            Panel::Nets => self.net_inspector.collapsed = collapsed,
+            Panel::Comments => self.comments.collapsed = collapsed,
+            Panel::Filters => self.views.active.filters_collapsed = collapsed,
+            Panel::Parts => return Err("The Parts Catalog has no card to collapse; use window.set_catalog_mode".into()),
+        }
+        Ok(())
+    }
+
     /// Whether the bound window shows `panel`; parked filter choices in definition views are hidden.
     pub(super) fn panel_open(&self, panel: Panel) -> bool {
         match panel {
+            Panel::Layers => !self.views.active.board.layers_panel_hidden,
+            Panel::Pours => self.views.active.board.pour_inspector.open,
             Panel::Browser => self.browser.open,
             Panel::Parts => self.parts.open,
             Panel::Nets => self.net_inspector.open,
+            Panel::Comments => self.comments.open,
+            Panel::Properties if self.views.active.workspace == crate::Workspace::Board => !self.views.active.board.properties_panel_hidden,
             Panel::Properties => self.properties_open,
             Panel::Filters => !self.views.active.auxiliary() && self.views.active.filters_open,
         }
@@ -94,6 +165,87 @@ impl PcbApp {
         .to_string();
         self.views.view_mut(id).ok_or("The addressed view closed")?.board.set_layer(&chosen, true, None);
         Ok(())
+    }
+
+    /// Change one board view's per-net ratsnest filter, as the Net Inspector's eye toggles and
+    /// the board context menu do. `action` is `hide`, `show`, `only` or `all`; every action but
+    /// `all` needs `net`. `hide` and `only` need a persistent net with pads on the view's board;
+    /// `show` also accepts a net the filter still lists after it left the board. Fails without
+    /// changing anything for a view without a board or accepted connectivity, an unknown net
+    /// or a full filter. Project data, revisions and Undo are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_ratsnest_net(&mut self, id: crate::ViewId, action: &str, net: Option<uuid::Uuid>) -> Result<(), String> {
+        use crate::editor_view::RatsnestChange;
+        let change = match (action, net) {
+            ("all", None) => RatsnestChange::All,
+            ("all", Some(_)) => return Err("`all` shows every net; omit `net`".into()),
+            ("hide" | "show" | "only", None) => return Err("Choose a persistent net UUID".into()),
+            ("hide", Some(net)) => RatsnestChange::Hide(net),
+            ("show", Some(net)) => RatsnestChange::Show(net),
+            ("only", Some(net)) => RatsnestChange::Only(net),
+            _ => return Err("`action` must be hide, show, only or all".into()),
+        };
+        let session = &self.session;
+        let view = self.views.view_mut(id).filter(|view| view.workspace == crate::Workspace::Board).ok_or("The addressed view must show a board")?;
+        let board = view
+            .board
+            .target
+            .and_then(|target| session.project().and_then(|project| project.board_view(target)))
+            .ok_or("The view's board is unavailable")?;
+        if !board.has_accepted_connectivity() {
+            return Err("This board has no accepted connectivity".into());
+        }
+        if let RatsnestChange::Hide(net) | RatsnestChange::Show(net) | RatsnestChange::Only(net) = change {
+            let input = view.input(session);
+            let on_board = view.board.copper_connectivity(board, input, true)?.board_nets().contains_key(&net);
+            let listed = matches!(change, RatsnestChange::Show(_)) && view.board.ratsnest_nets.nets().contains(&net);
+            if !on_board && !listed {
+                return Err("Unknown persistent net on this view's board".into());
+            }
+        }
+        let show_all = matches!(change, RatsnestChange::All);
+        view.board.ratsnest_nets.apply(change)?;
+        if show_all {
+            view.board.ratsnest_classes.show_all();
+        }
+        Ok(())
+    }
+
+    /// Change one board view's per-net-class ratsnest visibility filter, as the Net Inspector's
+    /// class eye toggles do. `action` is `hide`, `show`, `only` or `all`; every action except
+    /// `all` requires `class` (a defined net-class UUID, or for `show` one still listed by the
+    /// filter). Per-class airwire colours are preserved. Project data, revisions and Undo are
+    /// never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_ratsnest_class(&mut self, id: crate::ViewId, action: &str, class: Option<uuid::Uuid>) -> Result<(), String> {
+        use crate::editor_view::RatsnestClassChange;
+        let change = match (action, class) {
+            ("all", None) => RatsnestClassChange::All,
+            ("all", Some(_)) => return Err("`all` shows every net class; omit `class`".into()),
+            ("hide" | "show" | "only", None) => return Err("Choose a net-class UUID".into()),
+            ("hide", Some(class)) => RatsnestClassChange::Hide(class),
+            ("show", Some(class)) => RatsnestClassChange::Show(class),
+            ("only", Some(class)) => RatsnestClassChange::Only(class),
+            _ => return Err("`action` must be hide, show, only or all".into()),
+        };
+        let session = &self.session;
+        let view = self.views.view_mut(id).filter(|view| view.workspace == crate::Workspace::Board).ok_or("The addressed view must show a board")?;
+        let board = view
+            .board
+            .target
+            .and_then(|target| session.project().and_then(|project| project.board_view(target)))
+            .ok_or("The view's board is unavailable")?;
+        if !board.has_accepted_connectivity() {
+            return Err("This board has no accepted connectivity".into());
+        }
+        if let RatsnestClassChange::Hide(class) | RatsnestClassChange::Show(class) | RatsnestClassChange::Only(class) = change {
+            let defined = board.net_classes().get(class).is_some();
+            let listed = matches!(change, RatsnestClassChange::Show(_)) && view.board.ratsnest_classes.classes().contains(&class);
+            if !defined && !listed {
+                return Err("Unknown net class in this project".into());
+            }
+        }
+        view.board.ratsnest_classes.apply_live(change, board.net_classes())
     }
 
     /// Fit the addressed view to the project on its next paint, clear of every visible card.
@@ -153,7 +305,7 @@ impl PcbApp {
             let measure = |camera: &crate::canvas_camera::Camera| {
                 let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
                 labels
-                    .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
+                    .map(|label| crate::net_labels::bounds(&project, &painter, camera, egui::Rect::ZERO, label))
                     .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
                     .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
             };
@@ -194,30 +346,11 @@ mod live {
         arrangements::{Action, Start},
         canvas_camera::MAX_ZOOM,
         editor_layout::HostId,
-        editor_view::{DocumentTarget, EditorView},
         editor_windows::ViewAction,
         preferences::{PaperBackground, Preferences, ScrollAction, SelectionFollow, ThemeChoice, ZoomAround},
         schematic_canvas::Tool,
     };
     use pcbcraft_chrome::workspace::PanelStyle;
-
-    #[cfg(test)]
-    thread_local! { static INSPECTION_SHEETS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
-    /// Resolve the visible inspection document once. Checking sheet identity does not require a geometry projection.
-    fn inspection_document(view: &EditorView, project: &pcbcraft_engine::Project) -> Option<DocumentTarget> {
-        let document = view.target()?;
-        let available = match document {
-            DocumentTarget::Sheet(target) if view.workspace == Workspace::Schematic && view.filters.pins => project.sheets().any(|sheet| {
-                #[cfg(test)]
-                INSPECTION_SHEETS_VISITED.with(|count| count.set(count.get() + 1));
-                sheet.target == target
-            }),
-            DocumentTarget::Board(target) if view.workspace == Workspace::Board && view.filters.pads => project.board_view(target).is_some(),
-            _ => false,
-        };
-        available.then_some(document)
-    }
 
     /// Read one offered interval, including JSON's whole-number float spellings. Integer
     /// numbers are checked exactly before floating-point values; only 0, 1, 5 and 10 match.
@@ -243,6 +376,9 @@ mod live {
         RemapRuntime,
         RemapToken,
         PartRecord,
+        PinMapEdit,
+        /// Model record metadata, as `library.prepare_model_import` takes it.
+        ModelMetadata,
         PlacementFilter,
         PartReference,
         PartReferenceField,
@@ -260,11 +396,25 @@ mod live {
         Arrangement,
         /// An arrangement name: 1 to 80 characters on one line.
         Name,
+        /// Text of 1 to the given number of characters, such as a library manifest field.
+        Text(usize),
         /// Library search text may be empty to clear a filter.
         Query,
         Bool,
         /// Opaque sRGB #RRGGBB, or null to restore a physical-role default.
         Color,
+        /// A built-in or imported theme ID from inspection, or null for the plain palette.
+        ThemeId,
+        /// The text of a `solidcraft-theme/1` file within the toolkit's import size cap.
+        ThemeText,
+        /// A canvas colour scheme ID from inspection, or `follow`.
+        SchemeId,
+        /// The ID of a saved canvas colour scheme from inspection.
+        SavedSchemeId,
+        /// The text of a `pcbcraft-canvas-scheme/1` file within its size cap.
+        SchemeText,
+        /// Canvas colour scheme item keys, each to an opaque #RRGGBB.
+        SchemeColors,
         Choice(&'static [&'static str]),
         Integer {
             min: i64,
@@ -275,7 +425,7 @@ mod live {
         Minutes,
         /// A schematic point in nanometres within the coordinate bounds.
         Point,
-        /// Schematic selection advertised with UUIDs; the editor validator sees resolved local IDs.
+        /// Symbol, wire and optional named-net anchor and drawing ID lists, as the project's group commands take.
         Selection,
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
@@ -286,8 +436,10 @@ mod live {
         Object,
         /// A flat filename of up to 65,535 bytes, as allowed in a ZIP directory entry.
         ZipMember,
-        /// An absolute file system path of at most 4096 characters, the unit schema `maxLength` uses.
+        /// An absolute file system path of at most 4096 characters, as in the published schema.
         Path,
+        /// An absolute library folder path within the UTF-8 byte limit of saved registrations.
+        LibraryFolderPath,
     }
 
     impl Kind {
@@ -297,6 +449,7 @@ mod live {
             let ids = json!({"type": "array", "uniqueItems": true, "items": {"type": "string"}});
             match self {
                 Self::PinRemaps => pcbcraft_engine::authoring::remap::schema(),
+                Self::PinMapEdit => pcbcraft_engine::library::parts::PinMapEdit::schema(),
                 Self::RemapRuntime => pcbcraft_engine::authoring::remap::Scalar::Runtime.schema(),
                 Self::RemapToken => pcbcraft_engine::authoring::remap::Scalar::Token.schema(),
                 Self::PrimitiveIds => {
@@ -309,11 +462,12 @@ mod live {
                     json!({"type":"object","properties":{"library":{"type":"string"},"id":{"type":"string"},"revision":{"type":"integer","minimum":1,"maximum":u32::MAX}},"required":["library","id","revision"],"additionalProperties":false})
                 }
                 Self::PlacementFilter => {
-                    json!({"type":"object","properties":{"enabled":{"type":"boolean"},"manufacturer":{"type":"boolean"},"footprint":{"type":"boolean"},"category":{"type":["object","null"]},"parameters":{"type":"array","maxItems":32,"items":{"type":"object"}}},"additionalProperties":false,"description":"Complete placement filter: enabled, manufacturer/MPN required, footprint/map required, optional exact native category record, and parameters [{field, requirement?}]. Requirements use native typed exact/at_least/at_most/range/one_of operators; omitted requirement means presence. Inspect library_preferences.filter for its current shape. This affects placement discovery only."})
+                    json!({"type":"object","properties":{"enabled":{"type":"boolean"},"manufacturer":{"type":"boolean"},"footprint":{"type":"boolean"},"category":{"type":["object","null"]},"parameters":{"type":"array","maxItems":32,"items":{"type":"object"}},"package_name":{"type":"string","minLength":1,"maxLength":64},"manufacturer_name":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false,"description":"Complete placement filter: enabled, manufacturer/MPN required, footprint/map required, optional exact native category record, parameters [{field, requirement?}], and optional package_name and manufacturer_name matched as whole names ignoring case; a choice with no package or no manufacturer record never meets a set name. Requirements use native typed exact/at_least/at_most/range/one_of operators; omitted requirement means presence. Inspect library_preferences.filter for its current shape. This affects placement discovery only."})
                 }
                 Self::PartRecord => {
                     json!({"type":"object","description":"A bounded native reusable or manufacturer part record; inspection returns the current draft."})
                 }
+                Self::ModelMetadata => pcbcraft_engine::library::model_import::metadata_schema(),
                 Self::LibraryAction => {
                     let pad_groups = json!({
                         "type": "array",
@@ -327,6 +481,43 @@ mod live {
                             "required": ["id", "pads"]
                         }
                     });
+                    let pin_table_pins = json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": pcbcraft_engine::authoring::pin_table::MAX_PINS,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "number": {"type": "string", "minLength": 1, "maxLength": 8},
+                                "name": {
+                                    "oneOf": [
+                                        {"type": "string", "minLength": 1, "maxLength": pcbcraft_engine::authoring::pin_table::MAX_PIN_NAME_CHARS},
+                                        {"type": "null"}
+                                    ]
+                                },
+                                "electrical_type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "passive",
+                                        "input",
+                                        "output",
+                                        "bidirectional",
+                                        "power_in",
+                                        "power_out",
+                                        "unspecified",
+                                        "tri_state",
+                                        "open_collector",
+                                        "open_emitter",
+                                        "no_connect"
+                                    ]
+                                },
+                                "unit": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "side": {"type": "string", "enum": ["left", "right", "top", "bottom"]}
+                            },
+                            "required": ["number", "electrical_type", "unit", "side"]
+                        }
+                    });
                     json!({
                         "type": "object",
                         "properties": {
@@ -336,6 +527,7 @@ mod live {
                                     "insert",
                                     "replace",
                                     "replace_many",
+                                    "resize_rectangle",
                                     "edit_pins",
                                     "delete",
                                     "transform",
@@ -343,7 +535,9 @@ mod live {
                                     "duplicate",
                                     "paste",
                                     "array",
+                                    "circular_array",
                                     "metadata",
+                                    "set_simulation_parameters",
                                     "set_user_artwork",
                                     "set_footprint_outline",
                                     "set_footprint_fields",
@@ -353,6 +547,7 @@ mod live {
                                     "set_footprint_rule_areas",
                                     "set_mechanical_slots",
                                     "generate_courtyard",
+                                    "generate_from_pin_table",
                                     "undo",
                                     "redo"
                                 ]
@@ -394,8 +589,14 @@ mod live {
                                 "properties": {"net_ties": pad_groups, "jumper_groups": pad_groups},
                                 "required": ["net_ties", "jumper_groups"]
                             }
+                        }, {
+                            "if": {"properties": {"operation": {"const": "generate_from_pin_table"}}, "required": ["operation"]},
+                            "then": {
+                                "properties": {"pins": pin_table_pins},
+                                "required": ["pins"]
+                            }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); generate_from_pin_table pins [{number,name,electrical_type,unit,side}] replaces a symbol's units with the units laid out from a validated pin table; undo/redo. A pad with a drill or plated slot, and a non_plated_hole's hole, accept optional finished_hole {tolerance:{plus_nm,minus_nm},press_fit:true} with at least one of the two (press_fit on plated holes only). Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -404,10 +605,21 @@ mod live {
                 Self::Object => json!({"type":"string","format":"uuid"}),
                 Self::ZipMember => json!({"type":"string","minLength":1,"maxLength":65_535}),
                 Self::Path => json!({"type":"string","minLength":1,"maxLength":4096}),
+                Self::LibraryFolderPath => json!({"type":"string","minLength":1,"maxLength":crate::native_sources::MAX_PATH_BYTES}),
                 Self::Query => json!({"type":"string","maxLength":512}),
                 Self::Name => json!({"type": "string", "minLength": 1, "maxLength": 80}),
+                Self::Text(max) => json!({"type": "string", "minLength": 1, "maxLength": max}),
                 Self::Bool => json!({"type": "boolean"}),
                 Self::Color => json!({"oneOf":[{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},{"type":"null"}]}),
+                Self::ThemeId => json!({"oneOf":[{"type":"string","minLength":1,"maxLength":128},{"type":"null"}]}),
+                Self::ThemeText => json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::theme::theme_files::MAX_BYTES}),
+                Self::SchemeId | Self::SavedSchemeId => {
+                    json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::canvas_scheme::MAX_ID_BYTES})
+                }
+                Self::SchemeText => json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::canvas_scheme::MAX_BYTES}),
+                Self::SchemeColors => {
+                    json!({"type":"object","minProperties":1,"maxProperties":128,"additionalProperties":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"}})
+                }
                 Self::Choice(values) => json!({"type": "string", "enum": values}),
                 Self::Integer { min, max, step } => json!({"type": "integer", "minimum": min, "maximum": max, "multipleOf": step}),
                 Self::Minutes => json!({"type": "integer", "enum": crate::preferences::INTERVAL_MINUTES}),
@@ -416,17 +628,14 @@ mod live {
                 }
                 Self::NetHighlight => crate::net_highlight::Request::schema(),
                 Self::Inspection => {
-                    json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::command_schema()})
+                    json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::schema()})
                 }
                 Self::Selection => {
-                    let uuid = pcbcraft_engine::identity::schematic_uuid_schema();
-                    let ids = json!({"type":"array","uniqueItems":true,"items":uuid});
                     let mut labels = ids.clone();
                     labels["maxItems"] = json!(pcbcraft_engine::net_labels::MAX_LABELS);
-                    let mut markers = pcbcraft_engine::selection::Selection::marker_schema();
-                    markers["items"]["oneOf"][0]["properties"]["part"] = uuid.clone();
-                    markers["items"]["oneOf"][1]["properties"]["junction"] = uuid;
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "no_connects": markers}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut graphics = ids.clone();
+                    graphics["maxItems"] = json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -436,6 +645,12 @@ mod live {
         fn validate(self, value: &Value) -> Result<(), String> {
             let fits = match self {
                 Self::PlacementFilter => return crate::placement_filters::filter_from_value(value).map(|_| ()),
+                Self::ModelMetadata => return pcbcraft_engine::library::model_import::Metadata::parse(value).map(|_| ()),
+                Self::PinMapEdit => {
+                    return serde_json::from_value::<pcbcraft_engine::library::parts::PinMapEdit>(value.clone())
+                        .map_err(|error| error.to_string())?
+                        .validate();
+                }
                 Self::PinRemaps => return pcbcraft_engine::authoring::remap::decode(value).map(|_| ()),
                 Self::RemapRuntime => return pcbcraft_engine::authoring::remap::Scalar::Runtime.parse(value).map(|_| ()),
                 Self::RemapToken => return pcbcraft_engine::authoring::remap::Scalar::Token.parse(value).map(|_| ()),
@@ -444,9 +659,12 @@ mod live {
                         && items.iter().all(|item| item.as_u64().is_some_and(|id| id > 0))
                         && items.iter().filter_map(Value::as_u64).collect::<std::collections::BTreeSet<_>>().len() == items.len()
                 }),
+                // A package model is chosen in the form or set through `app.part_edit`; adding it to
+                // this field's published `oneOf` would be a breaking contract change.
                 Self::PartReferenceField => {
                     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= 256)
-                        && serde_json::from_value::<pcbcraft_engine::part_authoring::ReferenceField>(value.clone()).is_ok()
+                        && serde_json::from_value::<pcbcraft_engine::part_authoring::ReferenceField>(value.clone())
+                            .is_ok_and(|field| !matches!(field, pcbcraft_engine::part_authoring::ReferenceField::Model { .. }))
                 }
                 Self::PartReference => {
                     serde_json::from_value::<pcbcraft_engine::library::parts::Reference>(value.clone()).is_ok_and(|r| r.validate().is_ok())
@@ -464,8 +682,16 @@ mod live {
                 }
                 Self::Query => value.as_str().is_some_and(|s| s.len() <= 512),
                 Self::Name => value.as_str().is_some(),
+                Self::Text(max) => value.as_str().is_some_and(|text| (1..=max).contains(&text.chars().count())),
                 Self::Bool => value.is_boolean(),
                 Self::Color => value.is_null() || value.as_str().is_some_and(|text| crate::board_appearance::parse_color(text).is_ok()),
+                Self::ThemeId => value.is_null() || value.as_str().is_some_and(|id| (1..=128).contains(&id.len())),
+                Self::ThemeText => value.as_str().is_some_and(|text| (1..=pcbcraft_chrome::theme::theme_files::MAX_BYTES).contains(&text.len())),
+                Self::SchemeId | Self::SavedSchemeId => {
+                    value.as_str().is_some_and(|id| (1..=pcbcraft_chrome::canvas_scheme::MAX_ID_BYTES).contains(&id.len()))
+                }
+                Self::SchemeText => value.as_str().is_some_and(|text| (1..=pcbcraft_chrome::canvas_scheme::MAX_BYTES).contains(&text.len())),
+                Self::SchemeColors => scheme_colors(value).is_some(),
                 Self::Choice(values) => value.as_str().is_some_and(|value| values.contains(&value)),
                 Self::Integer { min, max, step } => value.as_i64().is_some_and(|n| (min..=max).contains(&n) && n % step == 0),
                 Self::Minutes => interval_minutes(value).is_some(),
@@ -473,6 +699,9 @@ mod live {
                 Self::Object => value.as_str().is_some_and(|id| !id.is_empty() && id.len() <= 64),
                 Self::ZipMember => value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= 65_535),
                 Self::Path => value.as_str().is_some_and(|path| path.chars().count() <= 4096 && std::path::Path::new(path).is_absolute()),
+                Self::LibraryFolderPath => {
+                    value.as_str().is_some_and(|path| path.len() <= crate::native_sources::MAX_PATH_BYTES && std::path::Path::new(path).is_absolute())
+                }
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
                 Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
                 Self::Selection => Selection::parse(value).is_some(),
@@ -483,12 +712,14 @@ mod live {
             }
             Err(match self {
                 Self::PinRemaps => "must contain explicit valid pin correspondences".into(),
+                Self::PinMapEdit => "must contain one explicit package pad remap".into(),
                 Self::RemapRuntime | Self::RemapToken => "must be a canonical decimal remap identity string".into(),
                 Self::PrimitiveIds => "must be a bounded list of distinct positive primitive IDs".into(),
                 Self::PartReferenceField => "must identify symbol, category, part or a footprint's stable package".into(),
                 Self::PartReference => "must contain an exact native library reference".into(),
                 Self::PartRecord => "must contain a bounded native part or manufacturer record".into(),
                 Self::PlacementFilter => "must contain valid bounded placement criteria".into(),
+                Self::ModelMetadata => "must contain valid model record metadata".into(),
                 Self::LibraryAction => "must be a bounded native authoring Action".into(),
                 Self::LibraryDocument => "must be a library document ID from inspect_editor.library_editors".into(),
                 Self::LibraryRevision => "must be the library document revision from inspect_editor.library_editors".into(),
@@ -499,10 +730,20 @@ mod live {
                 Self::Object => "must be an object UUID from project inspection".to_owned(),
                 Self::ZipMember => "must be the exact ZIP member name".to_owned(),
                 Self::Path => "must be an absolute path of at most 4096 characters".to_owned(),
+                Self::LibraryFolderPath => {
+                    format!("must be an absolute folder path of at most {} UTF-8 bytes", crate::native_sources::MAX_PATH_BYTES)
+                }
                 Self::Query => "must be library search text of at most 512 bytes".into(),
                 Self::Name => "must be a name".to_owned(),
+                Self::Text(max) => format!("must be 1 to {max} characters"),
                 Self::Bool => "must be true or false".to_owned(),
                 Self::Color => "must be #RRGGBB or null to restore the default".to_owned(),
+                Self::ThemeId => "must be a theme ID from inspect_editor preferences.themes, or null".to_owned(),
+                Self::ThemeText => "must be the text of a theme file of at most 256 KiB".to_owned(),
+                Self::SchemeId => "must be a scheme ID from inspect_editor preferences.canvas_schemes, or follow".to_owned(),
+                Self::SavedSchemeId => "must be the ID of a saved scheme from inspect_editor preferences.canvas_schemes".to_owned(),
+                Self::SchemeText => "must be the text of a pcbcraft-canvas-scheme/1 file of at most 64 KiB".to_owned(),
+                Self::SchemeColors => "must map 1 to 128 scheme item keys to #RRGGBB colours".to_owned(),
                 Self::Choice(values) => format!("must be one of {}", values.join(", ")),
                 Self::Integer { min, max, step: 1 } => format!("must be a whole number from {min} to {max}"),
                 Self::Integer { min, max, step } => format!("must be a multiple of {step} from {min} to {max}"),
@@ -510,7 +751,7 @@ mod live {
                 Self::Point => "must be a point with whole-nanometre x_nm and y_nm within the schematic bounds".to_owned(),
                 Self::Inspection => "must be a bounded list of distinct qualified terminal or pad addresses".into(),
                 Self::NetHighlight => "must specify one net source or clear".into(),
-                Self::Selection => "must contain unique symbol, wire and optional named-net anchor ID lists".to_owned(),
+                Self::Selection => "must contain unique symbol, wire and optional named-net anchor or drawing ID lists".to_owned(),
                 Self::Footprints => "must be a list of distinct footprint IDs".to_owned(),
             })
         }
@@ -578,6 +819,8 @@ mod live {
             let mut params = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
             if self.id == "app.library_pin_remap" {
                 params["oneOf"] = crate::library_editors::remap::phase_schema();
+            } else if let Some(object) = params.as_object_mut().filter(|_| self.id == "app.part_pin_map") {
+                object.insert("oneOf".into(), crate::part_documents::pin_map::phase_schema());
             }
             json!({
                 "id": self.id,
@@ -608,6 +851,8 @@ mod live {
             }
             if self.id == "app.library_pin_remap" {
                 crate::library_editors::remap::check_phase(params)?;
+            } else if self.id == "app.part_pin_map" {
+                crate::part_documents::pin_map::check_phase(params)?;
             }
             Ok(())
         }
@@ -625,7 +870,7 @@ mod live {
     const PAPER_BACKGROUNDS: &[&str] = &["uniform", "shaded", "custom"];
     const PANEL_PLACEMENTS: &[&str] = &["window_edges", "focused_pane"];
     const PANEL_STYLES: &[&str] = &["floating", "compact"];
-    const PANELS: &[&str] = &["browser", "parts", "nets", "properties", "selection_filters"];
+    const PANELS: &[&str] = &["browser", "parts", "nets", "comments", "properties", "selection_filters", "layers", "pours"];
     const CATALOG_MODES: &[&str] = &["expanded", "compact"];
     const TABS: &[&str] = &["capture", "layout", "sheets", "analyze", "libraries", "manage", "route", "draw", "manufacture", "view"];
     const WORKSPACES: &[&str] = &["schematic", "board"];
@@ -645,6 +890,20 @@ mod live {
             params: &[VIEW],
         },
         WindowCommand {
+            id: "app.compare_board",
+            title: "Compare Board",
+            summary: "Compare the board in the addressed PCB Layout pane with an earlier copy of the project, which is only read. Opens the Compare boards card; inspect_editor reports the changes as `board.compare` once `busy` is false.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "path",
+                    summary: "Absolute path of the earlier project folder, entry file or archive",
+                    required: true,
+                    kind: Kind::Path,
+                },
+            ],
+        },
+        WindowCommand {
             id: "app.open_fabrication_package",
             title: "Open Fabrication Package",
             summary: "Start reading a PCBcraft fabrication ZIP in the addressed Manufacturing pane. Inspect the pane for the verified package or a read error.",
@@ -653,7 +912,7 @@ mod live {
         WindowCommand {
             id: "app.set_fabrication_layer",
             title: "Show Fabrication Layer",
-            summary: "Set the visibility of one verified fabrication ZIP member in the addressed Manufacturing pane.",
+            summary: "Show or hide one verified fabrication ZIP member in the addressed Manufacturing pane.",
             params: &[
                 VIEW,
                 Param { name: "filename", summary: "Exact ZIP member name from inspect_editor", required: true, kind: Kind::ZipMember },
@@ -669,7 +928,16 @@ mod live {
                     name: "workspace",
                     summary: "Workspace to enter",
                     required: true,
-                    kind: Kind::Choice(&["schematic", "board", "symbol_editor", "footprint_editor", "library", "manufacturing", "render"]),
+                    kind: Kind::Choice(&[
+                        "schematic",
+                        "board",
+                        "symbol_editor",
+                        "footprint_editor",
+                        "library",
+                        "manufacturing",
+                        "render",
+                        "simulate",
+                    ]),
                 },
                 Param { name: "view", summary: "Source pane; defaults to focused main pane", required: false, kind: Kind::View },
                 Param { name: "placement", summary: "Where to open it", required: false, kind: Kind::Choice(PLACEMENTS) },
@@ -693,7 +961,7 @@ mod live {
         WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
-            summary: "Run Library workspace source management. Add/relocate/export use native pickers; Delete requires the same folder/count confirmation as the GUI. No project edits.",
+            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
             params: &[
                 VIEW,
                 Param {
@@ -703,6 +971,25 @@ mod live {
                     kind: Kind::Choice(&["new", "add", "refresh", "relocate", "remove", "delete", "export"]),
                 },
                 Param { name: "source", summary: "Registration ID, defaults to selected source", required: false, kind: Kind::Name },
+                Param {
+                    name: "path",
+                    summary: "Desktop only: absolute library folder for new, add or relocate, used instead of the picker; at most 4096 UTF-8 bytes. New, as the folder picker, makes an empty folder the library and refuses an occupied one",
+                    required: false,
+                    kind: Kind::LibraryFolderPath,
+                },
+                Param { name: "name", summary: "New with path: library name; defaults to the folder name", required: false, kind: Kind::Text(64) },
+                Param {
+                    name: "library_id",
+                    summary: "New with path: library ID; defaults to one derived from the name as the form does",
+                    required: false,
+                    kind: Kind::Text(64),
+                },
+                Param {
+                    name: "license",
+                    summary: "New with path: SPDX license; defaults to the form's MIT OR Apache-2.0",
+                    required: false,
+                    kind: Kind::Text(128),
+                },
             ],
         },
         WindowCommand {
@@ -746,6 +1033,32 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_delete_footprint",
+            title: "Delete Library Footprint",
+            summary: "Prepare deletion of all revisions of a selected footprint in a writable folder. Parts in loaded libraries whose packages use it block deletion; libraries that are not loaded cannot be checked. Inspect the token, then explicitly confirm; project pins, parts, symbols and library-relative assets are retained.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "phase",
+                    summary: "Prepare, confirm the reviewed token, or cancel without deleting",
+                    required: false,
+                    kind: Kind::Choice(&["prepare", "confirm", "cancel"]),
+                },
+                Param {
+                    name: "token",
+                    summary: "Exact confirmation token from inspect_editor.library_item_deletion",
+                    required: false,
+                    kind: Kind::Query,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "app.library_document_browse",
+            title: "Browse Library Beside Document",
+            summary: "Show Parts Library beside the symbol or footprint document in a pane and select that document's item when a loaded source holds it. Reuses a Parts Library pane in the same window; the document and its edits stay in place.",
+            params: &[VIEW],
+        },
+        WindowCommand {
             id: "app.library_browse",
             title: "Browse Library",
             summary: "Browse registered sources or exact project pins without changing project revision/history. Inspect its selection through inspect_editor.",
@@ -785,9 +1098,9 @@ mod live {
                 },
                 Param {
                     name: "type",
-                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts",
+                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts, 5 3D models",
                     required: false,
-                    kind: Kind::Integer { min: 0, max: 4, step: 1 },
+                    kind: Kind::Integer { min: 0, max: 5, step: 1 },
                 },
                 Param { name: "item", summary: "Item ID within selected source and Type", required: false, kind: Kind::Name },
                 Param {
@@ -823,7 +1136,7 @@ mod live {
         WindowCommand {
             id: "app.part_edit",
             title: "Edit Part Document",
-            summary: "Replace a captured native part draft through the shared revision-checked engine session; publication validates complete mappings.",
+            summary: "Replace a captured native part draft through the revision-checked engine session; publication validates complete mappings.",
             params: &[
                 Param { name: "document", summary: "Part document ID from inspection", required: true, kind: Kind::LibraryDocument },
                 Param { name: "expected_revision", summary: "Current part document revision", required: true, kind: Kind::LibraryRevision },
@@ -831,9 +1144,25 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.part_pin_map",
+            title: "Review Part Pin Map",
+            summary: "Review a package pad remap. Preview the change, apply the reviewed edit in one step, or cancel the preview.",
+            params: &[
+                Param { name: "document", summary: "Part document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Captured document revision", required: true, kind: Kind::LibraryRevision },
+                Param { name: "action", summary: "Preview, apply or cancel", required: true, kind: Kind::Choice(&["preview", "apply", "cancel"]) },
+                Param {
+                    name: "edit",
+                    summary: "Exact package and pad edit, required for preview and apply",
+                    required: false,
+                    kind: Kind::PinMapEdit,
+                },
+            ],
+        },
+        WindowCommand {
             id: "app.part_reference",
             title: "Choose Part Reference",
-            summary: "Choose an exact loaded definition for a captured part association, clearing only values owned by the changed field.",
+            summary: "Choose an exact loaded definition for a captured part association, clearing only values the changed field owns.",
             params: &[
                 Param { name: "document", summary: "Part document ID", required: true, kind: Kind::LibraryDocument },
                 Param { name: "expected_revision", summary: "Captured document revision", required: true, kind: Kind::LibraryRevision },
@@ -876,7 +1205,7 @@ mod live {
         WindowCommand {
             id: "app.library_catalog_edit",
             title: "Open Published Library Item",
-            summary: "Edit the exact selected symbol or footprint in a Parts Library pane; copy explicitly creates a derivative identity.",
+            summary: "Edit the selected symbol or footprint in a Parts Library pane; copy creates a derivative identity.",
             params: &[
                 VIEW,
                 Param { name: "copy", summary: "Create a copy instead of retaining the published address", required: false, kind: Kind::Bool },
@@ -905,21 +1234,59 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_import_model",
+            title: "Import 3D Model",
+            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop; the result arrives in library_editors.notice and publication.",
+            params: &[
+                Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
+                Param { name: "path", summary: "Absolute path of a .step or .stp file of at most 64 MiB", required: true, kind: Kind::Path },
+                Param { name: "metadata", summary: "Model record metadata", required: true, kind: Kind::ModelMetadata },
+                Param {
+                    name: "base_revision",
+                    summary: "Latest revision of this model ID the import is based on",
+                    required: false,
+                    kind: Kind::Integer { min: 1, max: u32::MAX as i64, step: 1 },
+                },
+                Param { name: "allow_older", summary: "Confirm importing without basing on the latest revision", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "app.library_verify_model_import",
+            title: "Verify 3D Model Import",
+            summary: "Verify the unconfirmed 3D model import in library_editors.publication: write or confirm that same captured revision, never another. Other imports are refused until it is verified.",
+            params: &[],
+        },
+        WindowCommand {
             id: "app.library_copy",
             title: "Copy Library Draft",
             summary: "Create a derivative draft under a fresh item identity using the same editor Edit copy action.",
             params: &[Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument }],
         },
         WindowCommand {
+            id: "app.library_apply_local_footprint",
+            title: "Apply Local Footprint Variant",
+            summary: "Apply a forked footprint draft to its part instance. Runs in one project undo step and returns to the layout.",
+            params: &[
+                Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Current authoring document revision", required: true, kind: Kind::LibraryRevision },
+            ],
+        },
+        WindowCommand {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
-            summary: "Fork the actual focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
+        },
+        WindowCommand {
+            id: "app.library_edit_selected",
+            title: "Edit Library Item of Selection",
+            summary: "Open the library item pinned by the view's single selected symbol or footprint beside that view, at the pinned revision. An already open item is shown with its edits kept, and a changed document it replaces stays open. Refuses read-only, missing and conflicting items; the project does not change.",
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {
             id: "app.library_edit",
             title: "Edit Library Item",
-            summary: "Apply or dry-run one revision-checked authoring transaction on a library document, using its separate undo history.",
+            summary: "Apply or dry-run one revision-checked authoring transaction on a library document, with its own undo history.",
             params: &[
                 Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
                 Param {
@@ -940,7 +1307,7 @@ mod live {
         WindowCommand {
             id: "app.library_pin_remap",
             title: "Review Symbol Pin Remap",
-            summary: "Preview current placed nets, then apply an effective remap in one library-only undo step using the captured token; an unchanged map is a no-op and cancel changes neither document.",
+            summary: "Preview placed nets, then apply a remap with the captured token in one library-only undo step; an unchanged map is a no-op, cancel changes nothing.",
             params: &[
                 Param { name: "document", summary: "Canonical decimal runtime symbol document ID string", required: true, kind: Kind::RemapRuntime },
                 Param {
@@ -972,7 +1339,7 @@ mod live {
         WindowCommand {
             id: "app.library_focus",
             title: "Focus Library Workspace",
-            summary: "Focus an open library document; omit document to return to the project with library edits retained.",
+            summary: "Focus an open library document; omit document to return to the project, keeping library edits.",
             params: &[Param {
                 name: "document",
                 summary: "Runtime library document ID; omit for project",
@@ -983,7 +1350,7 @@ mod live {
         WindowCommand {
             id: "app.library_view",
             title: "Library View",
-            summary: "Select a library primitive or definition metadata and navigate its canvas without changing authored data or history.",
+            summary: "Select a library primitive or definition metadata and navigate its canvas without changing data or history.",
             params: &[
                 Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
                 Param { name: "view", summary: "Definition pane ID; defaults to its current presentation", required: false, kind: Kind::View },
@@ -1026,7 +1393,7 @@ mod live {
         WindowCommand {
             id: "app.library_open",
             title: "Open Library Item",
-            summary: "Open the library item picker in the editor; bounded input opens a new document and never replaces unsaved work.",
+            summary: "Open the library item picker; bounded input opens a new document and never replaces unsaved work.",
             params: &[],
         },
         WindowCommand {
@@ -1059,7 +1426,7 @@ mod live {
         WindowCommand {
             id: "view.reorder",
             title: "Move Pane",
-            summary: "Move a pane into another pane's position in the same window, shifting intervening panes and retaining dividers and cameras.",
+            summary: "Move a pane to another pane's position in its window, shifting the panes between and keeping dividers and cameras.",
             params: &[
                 VIEW,
                 Param { name: "target", summary: "View ID of the destination pane in the same window", required: true, kind: Kind::View },
@@ -1079,7 +1446,7 @@ mod live {
         WindowCommand {
             id: "view.open_window",
             title: "New Window",
-            summary: "Open a new editor window that starts with the same panes, split and cameras as the view's window, focused on `view`'s pane or on the window's focused pane when `view` is a cached document. Each pane is an independent view of its document.",
+            summary: "Open a new window with the view's window panes, split and cameras, focused on `view`'s pane, or the focused pane when `view` is a cached document. Each pane is an independent view of its document.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -1149,7 +1516,17 @@ mod live {
                     name: "filter",
                     summary: "Render pane visibility filter",
                     required: true,
-                    kind: Kind::Choice(&["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating", "layout_copper_colors"]),
+                    kind: Kind::Choice(&[
+                        "substrate",
+                        "tracks",
+                        "pours",
+                        "smd",
+                        "through_hole",
+                        "vias",
+                        "components",
+                        "plating",
+                        "layout_copper_colors",
+                    ]),
                 },
                 Param { name: "visible", summary: "Whether to show the category or use layout colors", required: true, kind: Kind::Bool },
             ],
@@ -1157,7 +1534,7 @@ mod live {
         WindowCommand {
             id: "view.zoom_to_selection",
             title: "Zoom to Selection",
-            summary: "Zoom and pan so the view's selected schematic or board objects fill it, clear of the visible panels. Fails when nothing in the view is selected.",
+            summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. Fails when nothing in the view is selected.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -1203,7 +1580,7 @@ mod live {
         WindowCommand {
             id: "view.navigate_layer",
             title: "Navigate Layers",
-            summary: "Choose the next/previous layer in picker order, or front/back copper, as the PCB keyboard shortcuts do. Wraps across technical/hidden layers without changing visibility or document history.",
+            summary: "Choose the next/previous layer in picker order, or front/back copper, as the PCB shortcuts do. Wraps across technical/hidden layers without changing visibility or document history.",
             params: &[
                 VIEW,
                 Param {
@@ -1228,8 +1605,58 @@ mod live {
         WindowCommand {
             id: "view.set_ratsnest_visibility",
             title: "Ratsnest Visibility",
-            summary: "Show or hide accepted logical connections in this PCB view, without changing project data or undo history.",
+            summary: "Show or hide accepted logical connections in this PCB view, without changing project data or undo.",
             params: &[VIEW, Param { name: "visible", summary: "Show accepted connections", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: "view.set_ratsnest_net",
+            title: "Net Ratsnest",
+            summary: "Hide or show one persistent net's airwires in this PCB view, show only that net's, or show every net's again, as the Net Inspector and board context menu do. DRC, copper and connectivity are unchanged; no project data or undo.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "action",
+                    summary: "hide, show, only (hide every other net) or all (clear the filter)",
+                    required: true,
+                    kind: Kind::Choice(&["hide", "show", "only", "all"]),
+                },
+                Param {
+                    name: "net",
+                    summary: "Persistent net UUID on the view's board; required except for all",
+                    required: false,
+                    kind: Kind::Object,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_ratsnest_class",
+            title: "Net Class Ratsnest Visibility",
+            summary: "Hide or show one net class's ratsnest lines in this PCB view, show only that class's, or show every class's again while keeping per-class colors. DRC, copper and connectivity are unchanged; no project data or undo.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "action",
+                    summary: "hide, show, only (hide every other net class) or all (clear the class visibility filter)",
+                    required: true,
+                    kind: Kind::Choice(&["hide", "show", "only", "all"]),
+                },
+                Param {
+                    name: "class",
+                    summary: "Defined net-class UUID in this project; required except for all",
+                    required: false,
+                    kind: Kind::Object,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_ratsnest_class_color",
+            title: "Net Class Ratsnest Color",
+            summary: "Set or reset one net class's ratsnest color in this PCB view, stored in the view setup separate from design data. DRC, copper and undo are unchanged.",
+            params: &[
+                VIEW,
+                Param { name: "class", summary: "Defined net-class UUID in this project", required: true, kind: Kind::Object },
+                Param { name: "color", summary: "Opaque #RRGGBB or null to use the default ratsnest color", required: true, kind: Kind::Color },
+            ],
         },
         WindowCommand {
             id: "view.set_net_names_visibility",
@@ -1244,9 +1671,31 @@ mod live {
             params: &[VIEW, Param { name: "visible", summary: "Use personal net colors", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
+            id: "view.set_relation_visibility",
+            title: "Dimension and Relation Visibility",
+            summary: "Show or hide the board's placement dimensions, alignment relations or both in one PCB view, as View > Display does. Project data and undo are unchanged.",
+            params: &[
+                VIEW,
+                Param { name: "dimensions", summary: "Show placement dimensions", required: false, kind: Kind::Bool },
+                Param { name: "relations", summary: "Show alignment relations", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_test_point_visibility",
+            title: "Show Test Points",
+            summary: "Show or hide the rings round marked test points in one PCB view, as View > Display does. Project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "visible", summary: "Ring marked pads and vias", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: "view.set_dim_inactive_layers",
+            title: "Dim Inactive Layers",
+            summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "dim", summary: "Dim copper off the active layer", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
             id: "view.set_net_color",
             title: "Net Color",
-            summary: "Set or reset a personal color shared by a board's zones and connected copper on an active persistent net.",
+            summary: "Set or reset a personal color for an active persistent net's zones and connected copper on a board.",
             params: &[
                 VIEW,
                 Param { name: "net", summary: "Active persistent net UUID on the view's board", required: true, kind: Kind::Object },
@@ -1284,22 +1733,70 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.apply_preset",
+            title: "Apply View Preset",
+            summary: "Apply a built-in or saved view preset to one board view, as Layers › View presets does: layer visibility and, for a saved one, its overlays, selection filters and active layer. Names are in inspect_editor.view_presets. Changes no project data or undo history.",
+            params: &[VIEW, Param { name: "preset", summary: "The preset's name, ignoring case", required: true, kind: Kind::Name }],
+        },
+        WindowCommand {
+            id: "view.save_preset",
+            title: "Save View Preset",
+            summary: "Save what one board view shows as a named view preset in the person's settings, as Save this view does. An existing saved preset is refused unless replace is true. Up to 32.",
+            params: &[
+                VIEW,
+                Param { name: "name", summary: "Its name, unique ignoring case", required: true, kind: Kind::Name },
+                Param { name: "replace", summary: "Replace the saved preset that has this name", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "view.rename_preset",
+            title: "Rename View Preset",
+            summary: "Rename a saved view preset. Built-in presets cannot be renamed.",
+            params: &[
+                Param { name: "preset", summary: "The saved preset's current name", required: true, kind: Kind::Name },
+                Param { name: "name", summary: "Its new name, unique ignoring case", required: true, kind: Kind::Name },
+            ],
+        },
+        WindowCommand {
+            id: "view.delete_preset",
+            title: "Delete View Preset",
+            summary: "Delete a saved view preset. Views that show it stay as they are. This can't be undone.",
+            params: &[Param { name: "preset", summary: "The saved preset's name", required: true, kind: Kind::Name }],
+        },
+        WindowCommand {
             id: "view.set_panel_position",
             title: "Panel Position",
-            summary: "Float or dock Layers, Properties or Selection filters in this view, without editing the project.",
+            summary: "Float or dock Browser, Layers, Properties, Selection filters, Net Inspector, Comments or Pour Inspector in this view.",
             params: &[
                 VIEW,
                 Param {
                     name: "panel",
                     summary: "Which contextual card",
                     required: true,
-                    kind: Kind::Choice(&["layers", "properties", "selection_filters", "preview"]),
+                    kind: Kind::Choice(&[
+                        "layers",
+                        "properties",
+                        "selection_filters",
+                        "preview",
+                        "net_inspector",
+                        "comments",
+                        "pour_inspector",
+                        "browser",
+                    ]),
                 },
                 Param { name: "position", summary: "Edge anchor or floating", required: true, kind: Kind::Choice(&["left", "right", "floating"]) },
                 setting("x", "Floating offset from the canvas left, in logical points", Kind::Integer { min: -100000, max: 100000, step: 1 }),
                 setting("y", "Floating offset from the canvas top, in logical points", Kind::Integer { min: -100000, max: 100000, step: 1 }),
-                setting("width", "Floating Library Preview width; requires height", Kind::Integer { min: 1, max: 100000, step: 1 }),
-                setting("height", "Floating Library Preview height; requires width", Kind::Integer { min: 1, max: 100000, step: 1 }),
+                setting(
+                    "width",
+                    "Floating Browser, Library Preview or inspector width; requires height",
+                    Kind::Integer { min: 1, max: 100000, step: 1 },
+                ),
+                setting(
+                    "height",
+                    "Floating Browser, Library Preview or inspector height; requires width",
+                    Kind::Integer { min: 1, max: 100000, step: 1 },
+                ),
             ],
         },
         WindowCommand {
@@ -1319,15 +1816,24 @@ mod live {
                 setting("include_locked", "Include locked footprints, tracks and vias in selection", Kind::Bool),
                 setting("tracks", "Select board tracks", Kind::Bool),
                 setting("vias", "Select board vias", Kind::Bool),
-                setting("graphics", "Select board graphics", Kind::Bool),
+                setting("graphics", "Select board graphics, or schematic lines and rectangles", Kind::Bool),
                 setting("collapsed", "Collapse the filter card", Kind::Bool),
                 setting("open", "Show the filter card", Kind::Bool),
             ],
         },
         WindowCommand {
+            id: "view.go_to_part_or_pin",
+            title: "Go to Part or Pin",
+            summary: "Select and center a part or pad in a PCB Layout view without editing the board.",
+            params: &[
+                VIEW,
+                Param { name: "query", summary: "Part reference or reference-pad, e.g. U1 or U1-6", required: true, kind: Kind::Text(80) },
+            ],
+        },
+        WindowCommand {
             id: "view.select_inspection",
             title: "Inspect Pins or Pads",
-            summary: "Select qualified pins or pads for view-only inspection; no owner editing authority or counterpart selection is granted.",
+            summary: "Select qualified pins or pads for view-only inspection, without owner editing authority or counterpart selection.",
             params: &[
                 VIEW,
                 Param { name: "targets", summary: "Qualified addresses from project inspection", required: true, kind: Kind::Inspection },
@@ -1392,13 +1898,13 @@ mod live {
         WindowCommand {
             id: "view.select",
             title: "Select",
-            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking or box selection does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
+            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
             params: &[VIEW, Param { name: "items", summary: "IDs from inspect_project", required: true, kind: Kind::Selection }],
         },
         WindowCommand {
             id: "view.select_footprints",
             title: "Select Footprints",
-            summary: "Replace a PCB view's selection with these footprints, or select one footprint's reference text using element=reference. An empty footprint list clears selection. Other views highlight the counterpart symbols under the Follow selection setting.",
+            summary: "Replace a PCB view's selection with these footprints, or select one footprint's reference text (element=reference). An empty footprint list clears selection. Other views highlight the counterpart symbols under the Follow selection setting.",
             params: &[
                 VIEW,
                 Param {
@@ -1418,7 +1924,7 @@ mod live {
         WindowCommand {
             id: "view.set_workspace",
             title: "Workspace",
-            summary: "Show the schematic or the PCB layout, as the workspace picker does: here (a tab in this view's pane, reusing one that already shows it), in a new view beside it, or in a new window. Inspect the editor for the view that shows it.",
+            summary: "Show the schematic or PCB layout as the workspace picker does: here (a tab in this pane, reusing one showing it), beside it, or in a new window. Inspect the editor for the view that shows it.",
             params: &[
                 VIEW,
                 Param { name: "workspace", summary: "What to show", required: true, kind: Kind::Choice(WORKSPACES) },
@@ -1428,11 +1934,12 @@ mod live {
         WindowCommand {
             id: "window.set_panel",
             title: "Show Panel",
-            summary: "Show or hide the Browser, Parts Catalog, Net Inspector, Properties or the focused view’s Selection filters card.",
+            summary: "Show, hide, collapse or expand the Browser, Parts Catalog, Net Inspector, Comments, Properties, Selection filters or PCB Layers and Pour Inspector. Give `open`, `collapsed` or both; the Parts Catalog cannot collapse.",
             params: &[
                 WINDOW,
                 Param { name: "panel", summary: "Which panel", required: true, kind: Kind::Choice(PANELS) },
-                Param { name: "open", summary: "Whether it shows", required: true, kind: Kind::Bool },
+                setting("open", "Whether it shows", Kind::Bool),
+                setting("collapsed", "Whether the focused view's card is folded to its header", Kind::Bool),
             ],
         },
         WindowCommand {
@@ -1460,13 +1967,13 @@ mod live {
         WindowCommand {
             id: "arrangement.select",
             title: "Show Arrangement",
-            summary: "Switch to a named arrangement, as clicking its tab does: its saved views and windows replace the current ones, which the current arrangement keeps.",
+            summary: "Switch to a named arrangement as clicking its tab does, replacing the current views and windows, which the current arrangement keeps.",
             params: &[ARRANGEMENT],
         },
         WindowCommand {
             id: "arrangement.create",
             title: "New Arrangement",
-            summary: "Add a named arrangement and switch to it, as the tabs' plus and Duplicate do: from the current views, from just the focused view, or as a copy of another arrangement. Up to 32.",
+            summary: "Add a named arrangement and switch to it, as the tabs' plus and Duplicate do: from the current views, just the focused view, or a copy of another. Up to 32.",
             params: &[
                 Param { name: "name", summary: "Its name, unique ignoring case", required: true, kind: Kind::Name },
                 Param { name: "single_view", summary: "Start with only the focused view", required: false, kind: Kind::Bool },
@@ -1492,18 +1999,51 @@ mod live {
             params: &[
                 setting("builtin_basic_components", "Include built-in Basic components for new library choices", Kind::Bool),
                 setting("builtin_power", "Include built-in Power for new library choices", Kind::Bool),
+                setting("builtin_simulation", "Include Simulation in the built-in library choices", Kind::Bool),
                 setting(
                     "placement_filter",
                     "Replace the Parts Catalog placement filter; omitted properties use inclusive defaults",
                     Kind::PlacementFilter,
                 ),
                 setting("theme", "The palette; system follows the desktop", Kind::Choice(THEMES)),
+                setting(
+                    "theme_file",
+                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Stackup material colours keep PCBCraft's own; the PCB canvas follows it through canvas_scheme follow",
+                    Kind::ThemeId,
+                ),
+                setting("theme_import", "Import a solidcraft-theme/1 file's text and use it, as Import theme file… does", Kind::ThemeText),
+                setting(
+                    "canvas_scheme",
+                    "The PCB canvas and footprint editor colour scheme by ID from preferences.canvas_schemes; follow uses the scheme made for the interface theme in use, else Classic with a dark interface and Light with a light one",
+                    Kind::SchemeId,
+                ),
+                setting(
+                    "canvas_scheme_import",
+                    "Import a pcbcraft-canvas-scheme/1 file's text, keep it with the saved schemes and use it, as Import color scheme… does",
+                    Kind::SchemeText,
+                ),
+                setting("canvas_scheme_save", "Save the scheme in use under this name and use the copy, whose colours can then change", Kind::Name),
+                setting(
+                    "canvas_scheme_remove",
+                    "Remove a saved scheme by ID; if it was in use the canvas follows the interface again",
+                    Kind::SavedSchemeId,
+                ),
+                setting(
+                    "canvas_scheme_colors",
+                    "Set colours of the saved scheme in use by item key from preferences.canvas_scheme_file.colors, such as copper.front or copper.inner.2; copper.inner.N past the list (up to 30) adds inner colours (built-in schemes refuse)",
+                    Kind::SchemeColors,
+                ),
                 setting("scale_percent", "The interface scale", Kind::Integer { min: 75, max: 200, step: 5 }),
                 setting("units", "The unit lengths and coordinates are shown in", Kind::Choice(UNITS)),
                 setting("grid_opacity_percent", "How strongly the grid shows; 0 hides it", Kind::Integer { min: 0, max: 100, step: 5 }),
                 setting("schematic_grid_visible", "Show the schematic grid; true restores zero opacity", Kind::Bool),
                 setting("schematic_grid_outside_paper", "Continue the schematic grid on the canvas outside the sheet's paper", Kind::Bool),
                 setting("schematic_paper_background", "Uniform canvas, shaded paper, or a custom sheet color", Kind::Choice(PAPER_BACKGROUNDS)),
+                setting(
+                    "keep_wires_on_delete",
+                    "Keep a deleted symbol's wires, ending at its former pins, when the editor deletes it; MCP delete commands take keep_wires instead",
+                    Kind::Bool,
+                ),
                 setting("schematic_canvas_color_light", "Light-theme schematic canvas: opaque #RRGGBB or null to follow the theme", Kind::Color),
                 setting("schematic_canvas_color_dark", "Dark-theme schematic canvas: opaque #RRGGBB or null to follow the theme", Kind::Color),
                 setting("schematic_paper_color_light", "Light-theme custom sheet color: opaque #RRGGBB or null to follow the theme", Kind::Color),
@@ -1571,7 +2111,7 @@ mod live {
         WindowCommand {
             id: "file.archive_folder",
             title: "Archive Project Folder",
-            summary: "Save the open project folder as a compressed .pc at a new path outside the folder and switch to it. The original folder stays by default. Set trash_source to true to request system Trash after verification. Check file.last for the outcome.",
+            summary: "Save the open project folder as a compressed .pc at a new path outside it and switch to it. The original folder stays by default. Set trash_source to true to request system Trash after verification. Check file.last for the outcome.",
             params: &[
                 Param { name: "path", summary: "Absolute path of the new .pc archive", required: true, kind: Kind::Path },
                 Param {
@@ -1583,9 +2123,45 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "file.versions",
+            title: "Version History",
+            summary: "Open Version History on its Local History tab. Local History lists the versions that earlier saves of the open project replaced, kept on this computer without Git: poll inspect_editor's `versions.local` until `busy` is false, then read `versions.local.versions` or `versions.local.error`. Git History lists the commits and tags of the Git repository that changed the saved project, newest first: poll `versions` until `busy` is false, then read `versions.versions` or `versions.error`, which explains why there is no list when Git is missing, the project is not in a repository or not saved.",
+            params: &[],
+        },
+        WindowCommand {
+            id: "file.restore_local_version",
+            title: "Restore Local Version as Copy",
+            summary: "Write a version from Local History as a separate project at an unused destination, as Restore as Copy does. The open project and its files are not changed. Version History shows its Local History tab while the copy is written; poll inspect_editor's `versions.local` until `busy` is false, then read `copied` or `error`. Each listed version's `copy_to` is the destination Restore as Copy would use.",
+            params: &[
+                Param {
+                    name: "id",
+                    summary: "The version ID, as `versions.local.versions` lists it after file.versions",
+                    required: true,
+                    kind: Kind::Text(64),
+                },
+                Param {
+                    name: "destination",
+                    summary: "Absolute path of the new project folder or .pc archive; it must not exist yet",
+                    required: true,
+                    kind: Kind::Path,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "file.restore_version",
+            title: "Restore Version",
+            summary: "Replace the open project's content with a version from its Git repository, in one undo step. The saved files stay as they are until the next save. Version History is open while the version is read. Keep `version_restore.operation.id` from this command's reply, which carries inspect_editor unless `inspect` is false, and poll until `version_restore.last.id` equals it: `last.status` is `done` with the new `revision`, or `failed` or `cancelled` with the `error`. A greater `last.id` means a later restore replaced the result.",
+            params: &[Param {
+                name: "commit",
+                summary: "The full commit ID, as inspect_editor lists it after file.versions",
+                required: true,
+                kind: Kind::Text(64),
+            }],
+        },
+        WindowCommand {
             id: "file.open",
             title: "Open",
-            summary: "Open a project folder, its entry point or a .pc archive in place of the current project, as File › Open does without the picker. Refused while the current project has unsaved changes. Keep the reply's file.operation.id and poll inspect_editor: read file.last.status only when file.last.id equals it; a greater file.last.id means a later job replaced the result, which is then unavailable.",
+            summary: "Open a project folder, entry point or .pc archive in place of the current project, as File › Open does without the picker. Refused while the current project has unsaved changes. Keep the reply's file.operation.id and poll inspect_editor: read file.last.status only when file.last.id equals it; a greater file.last.id means a later job replaced the result, which is then unavailable.",
             params: &[Param {
                 name: "path",
                 summary: "Absolute path of the project folder, entry point or archive",
@@ -1596,13 +2172,27 @@ mod live {
         WindowCommand {
             id: "file.open_example",
             title: "Open Example",
-            summary: "Open a fresh, unsaved copy of a bundled example project in place of the current project, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
+            summary: "Open an unsaved copy of a bundled example project in place of the current one, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
             params: &[Param {
                 name: "example",
-                summary: "The example's stable ID: sensor-node or dual-led",
+                summary: "The example's stable ID: sensor-node, dual-led or stm32-led-controller",
                 required: true,
                 kind: Kind::Choice(crate::example_projects::IDS),
             }],
+        },
+        WindowCommand {
+            id: "file.new_from_template",
+            title: "New from Template",
+            summary: "Start a new unsaved project from any saved project in place of the current one, as File › New from Template does. The copy has its own project ID, the given name and empty Revision and Date parameters; everything else is as in the template, whose files are only read. Set parameters with parameter.set and save with file.save_as. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
+            params: &[
+                Param {
+                    name: "path",
+                    summary: "Absolute path of the template's project folder, entry point or archive",
+                    required: true,
+                    kind: Kind::Path,
+                },
+                Param { name: "name", summary: "The new project's name", required: true, kind: Kind::Text(200) },
+            ],
         },
         WindowCommand {
             id: "file.import_kicad",
@@ -1621,13 +2211,19 @@ mod live {
         WindowCommand {
             id: "file.abandon",
             title: "Stop waiting",
-            summary: "Stop waiting for a running open or KiCad import, such as one stalled on an unresponsive disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
+            summary: "Stop waiting for a running open or KiCad import, such as one stalled on a slow disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
             params: &[Param {
                 name: "operation",
                 summary: "The file.operation.id inspect_editor reported for the open or import; a different running job is left alone",
                 required: true,
                 kind: Kind::Integer { min: 1, max: i64::MAX, step: 1 },
             }],
+        },
+        WindowCommand {
+            id: crate::kicad_import_ui::CLOSE_REPORT,
+            title: "Close import report",
+            summary: "Close the completed or failed KiCad import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no import report is open.",
+            params: &[],
         },
     ];
 
@@ -1645,6 +2241,19 @@ mod live {
             .find(|command| command.id == id)
             .ok_or_else(|| pcbcraft_mcp::Failure::new(ErrorCode::UnknownCommand, format!("unknown command `{id}`")))?;
         command.check(params).map_err(|message| pcbcraft_mcp::Failure::new(ErrorCode::InvalidParams, message))
+    }
+
+    /// Canvas scheme item colours as `canvas_scheme_colors` takes them: 1 to 128 keys, each to an
+    /// opaque #RRGGBB. Whether each key names an item is checked when they are applied.
+    fn scheme_colors(value: &Value) -> Option<Vec<(String, egui::Color32)>> {
+        let object = value.as_object().filter(|object| (1..=128).contains(&object.len()))?;
+        object
+            .iter()
+            .map(|(key, color)| {
+                let [r, g, b] = crate::board_appearance::parse_color(color.as_str()?).ok()?;
+                Some((key.clone(), egui::Color32::from_rgb(r, g, b)))
+            })
+            .collect()
     }
 
     /// Show a theme the way window commands name it.
@@ -1670,11 +2279,25 @@ mod live {
     fn inspect_preferences(preferences: &Preferences) -> Value {
         json!({
             "theme": theme_name(preferences.theme),
+            "theme_file": preferences.active_theme_file().map(|file| file.id.as_str()),
+            "canvas_scheme": preferences.canvas_scheme_id(),
+            "canvas_schemes": pcbcraft_chrome::canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, pcbcraft_chrome::canvas_scheme::classic())
+                .into_iter()
+                .filter(|choice| choice.source != pcbcraft_chrome::canvas_scheme_picker::Source::Follow)
+                .map(|choice| json!({"id": choice.id, "name": choice.name, "dark": choice.dark, "saved": choice.source == pcbcraft_chrome::canvas_scheme_picker::Source::Saved}))
+                .collect::<Vec<_>>(),
+            "canvas_scheme_file": pcbcraft_chrome::canvas_scheme::to_value(&preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark())),
+            "themes": pcbcraft_chrome::theme_picker::choices(&preferences.custom_themes, true)
+                .into_iter()
+                .filter(|choice| choice.source != pcbcraft_chrome::theme_picker::Source::Mode)
+                .map(|choice| json!({"id": choice.id, "name": choice.name, "dark": choice.dark, "imported": choice.source == pcbcraft_chrome::theme_picker::Source::Imported}))
+                .collect::<Vec<_>>(),
             "scale_percent": preferences.scale_percent,
             "units": preferences.units.symbol(),
             "grid_opacity_percent": preferences.grid_opacity_percent,
             "schematic_grid_visible": preferences.schematic_grid_visible,
             "schematic_grid_outside_paper": preferences.schematic_grid_outside_paper,
+            "keep_wires_on_delete": preferences.keep_wires_on_delete,
             "schematic_paper_background": match preferences.schematic_paper_background { PaperBackground::Uniform => "uniform", PaperBackground::Shaded => "shaded", PaperBackground::Custom => "custom" },
             "schematic_canvas_color_light": preferences.schematic_canvas_color_light.map(|[r,g,b]|crate::board_appearance::hex(egui::Color32::from_rgb(r,g,b))),
             "schematic_canvas_color_dark": preferences.schematic_canvas_color_dark.map(|[r,g,b]|crate::board_appearance::hex(egui::Color32::from_rgb(r,g,b))),
@@ -1703,7 +2326,21 @@ mod live {
     /// Apply validated settings, then explicit visibility requests. Visibility wins over an
     /// accompanying Off style or zero opacity, restoring dots/default opacity when needed.
     /// Without a visibility request, explicit style and opacity remain unchanged.
-    fn updated_preferences(mut preferences: Preferences, params: &Value) -> Preferences {
+    /// A theme: `theme` first, then a `theme_import`ed file, then `theme_file` by ID, which takes
+    /// its base. An unknown ID or a file that does not read refuses the whole change.
+    /// A canvas scheme: `canvas_scheme_import`, then `canvas_scheme` by ID, then
+    /// `canvas_scheme_save` of the scheme in use, `canvas_scheme_remove` and finally
+    /// `canvas_scheme_colors` on the scheme in use; any refusal refuses the whole change.
+    /// Saving a followed scheme copies the one the interface base after `theme` picks, for a
+    /// desktop or browser reporting `system` as its theme.
+    /// Also returns the IDs of the saved schemes `canvas_scheme_import` and `canvas_scheme_save`
+    /// created or replaced, so an open Preferences window's Cancel can keep them as this call
+    /// left them.
+    fn updated_preferences_in(
+        mut preferences: Preferences,
+        params: &Value,
+        system: Option<egui::Theme>,
+    ) -> Result<(Preferences, Vec<String>), String> {
         let text = |key: &str| params.get(key).and_then(Value::as_str);
         let number = |key: &str| params.get(key).and_then(Value::as_u64);
         if let Some(theme) = text("theme") {
@@ -1712,6 +2349,32 @@ mod live {
                 "light" => ThemeChoice::Light,
                 _ => ThemeChoice::Dark,
             };
+            preferences.theme_file = None;
+        }
+        if let Some(file) = text("theme_import") {
+            preferences.import_theme(file)?;
+        }
+        match params.get("theme_file") {
+            Some(Value::String(id)) => preferences.select_theme(id)?,
+            Some(Value::Null) => preferences.theme_file = None,
+            _ => {}
+        }
+        let mut kept_schemes = Vec::new();
+        if let Some(file) = text("canvas_scheme_import") {
+            kept_schemes.push(preferences.import_canvas_scheme(file)?);
+        }
+        if let Some(id) = text("canvas_scheme") {
+            preferences.select_canvas_scheme(id)?;
+        }
+        if let Some(name) = text("canvas_scheme_save") {
+            let dark = preferences.is_dark(system);
+            kept_schemes.push(preferences.save_canvas_scheme(name, dark)?);
+        }
+        if let Some(id) = text("canvas_scheme_remove") {
+            preferences.remove_canvas_scheme(id)?;
+        }
+        if let Some(colors) = params.get("canvas_scheme_colors") {
+            preferences.set_canvas_scheme_colors(&scheme_colors(colors).ok_or("canvas_scheme_colors must map item keys to #RRGGBB")?)?;
         }
         if let Some(scale) = number("scale_percent").and_then(|n| u16::try_from(n).ok()) {
             preferences.scale_percent = scale;
@@ -1731,6 +2394,9 @@ mod live {
         }
         if let Some(outside) = params.get("schematic_grid_outside_paper").and_then(Value::as_bool) {
             preferences.schematic_grid_outside_paper = outside;
+        }
+        if let Some(keep) = params.get("keep_wires_on_delete").and_then(Value::as_bool) {
+            preferences.keep_wires_on_delete = keep;
         }
         if let Some(mode) = text("schematic_paper_background") {
             preferences.schematic_paper_background = match mode {
@@ -1793,7 +2459,13 @@ mod live {
         if let Some(minutes) = params.get("save_to_project_minutes").and_then(interval_minutes) {
             preferences.save_to_project_minutes = minutes;
         }
-        preferences
+        Ok((preferences, kept_schemes))
+    }
+
+    /// [`updated_preferences_in`] with no answer from the system, which reads as dark.
+    #[cfg(test)]
+    fn updated_preferences(preferences: Preferences, params: &Value) -> Result<Preferences, String> {
+        updated_preferences_in(preferences, params, None).map(|(preferences, _)| preferences)
     }
 
     /// Name the view's unfinished gesture, if any.
@@ -1803,6 +2475,8 @@ mod live {
             Tool::Field { .. } => "move_symbol_field",
             Tool::NetLabel { .. } => "net_label",
             Tool::Text { .. } => "text",
+            Tool::Graphic { draft: crate::sheet_graphics::Draft::Draw { kind, .. }, .. } => kind.name(),
+            Tool::Graphic { .. } => "reshape_graphic",
             Tool::SheetGesture { .. } => "sheet_geometry",
             Tool::Hierarchy { .. } => "hierarchy",
             Tool::PlaceSymbol { .. } => "place_symbol",
@@ -1811,7 +2485,28 @@ mod live {
             Tool::MoveItems { .. } => "move_items",
             Tool::Move { .. } => "move_symbol",
             Tool::Reshape { .. } => "reshape_wire",
+            Tool::Bus { .. } => "bus",
+            Tool::BusEntry { .. } => "bus_entry",
+            Tool::BusMove { .. } => "move_bus_item",
         }
+    }
+
+    /// The header state of a window's collapsible cards, for its focused view as `window.set_panel`
+    /// addresses them; null while a definition view has focus.
+    fn panels_collapsed(app: &PcbApp, focused: ViewId, panels: &crate::editor_windows::HostPanels) -> Value {
+        let Some(view) = app.views.view(focused).filter(|view| !view.auxiliary()) else {
+            return Value::Null;
+        };
+        let board = view.workspace == Workspace::Board;
+        json!({
+            "browser": if board { view.board.browser_collapsed } else { panels.browser_collapsed },
+            "nets": panels.nets_collapsed,
+            "comments": panels.comments_collapsed,
+            "properties": if board { view.board.properties_collapsed } else { view.schematic.properties.collapsed },
+            "selection_filters": view.filters_collapsed,
+            "layers": board && view.board.layers_collapsed,
+            "pours": board && view.board.pour_inspector.collapsed,
+        })
     }
 
     /// The editor's windows, visible views, panels and settings, with the IDs window commands
@@ -1843,8 +2538,11 @@ mod live {
                     "views": host.layout.views().iter().map(|view| view.0).collect::<Vec<_>>(),
                     "focused_view": host.focused.0,
                     "split": host.split(),
-                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "properties":panels.properties,
+                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "comments": panels.comments, "properties":app.views.view(host.focused).filter(|view| view.workspace == Workspace::Board).map_or(panels.properties, |view| !view.board.properties_panel_hidden),
+                        "layers": app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board && !view.auxiliary() && !view.board.layers_panel_hidden),
+                        "pours": app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board && !view.auxiliary() && view.board.pour_inspector.open),
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
+                    "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
                     "repeat_placement": panels.repeat_placement,
                     "ribbon_tab": app.inspect_library_view(host.focused).map(|v|v["ribbon_tab"].clone()).unwrap_or_else(|| json!(match panels.ribbon {
@@ -1867,10 +2565,10 @@ mod live {
                     "window": window.0,
                     "focused": focused,
                     "primary": id == app.views.primary(),
-                    "workspace": if view.render.is_some() {"render"} else if view.manufacturing.is_some() {"manufacturing"} else if view.library.is_some() {"library"} else {view.definition.and_then(|id|app.library_kind(id)).map(|kind|if kind==pcbcraft_engine::authoring::Kind::Symbol {"symbol_editor"} else {"footprint_editor"}).unwrap_or(match view.workspace {Workspace::Schematic=>"schematic",Workspace::Board=>"board"})},
+                    "workspace": if view.is_simulation() {"simulate"} else if view.render.is_some() {"render"} else if view.manufacturing.is_some() {"manufacturing"} else if view.library.is_some() {"library"} else {view.definition.and_then(|id|app.library_kind(id)).map(|kind|if kind==pcbcraft_engine::authoring::Kind::Symbol {"symbol_editor"} else {"footprint_editor"}).unwrap_or(match view.workspace {Workspace::Schematic=>"schematic",Workspace::Board=>"board"})},
                     "definition":view.definition,
                     "library_view":app.inspect_library_view(id),
-                    "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, id)),
+                    "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, &app.manufacturing_checks, id)),
                     "render":view.render.as_ref().map(|state| app.inspect_render_state(state)),
                     "library_workspace":view.library.as_ref().map(|state|app.inspect_library_workspace(state)),
                     "sheet": view.sheet_path(&app.session),
@@ -1906,13 +2604,44 @@ mod live {
                             .map(|board|board.layers().iter().filter(|layer|layer.purpose==pcbcraft_engine::board::setup::LayerPurpose::Copper)
                                 .map(|layer|json!({"layer":layer.id,"color":crate::board_appearance::hex(app.board_appearance.color(board,layer)),"overridden":app.board_appearance.overridden(board.target,&layer.id.to_string())})).collect::<Vec<_>>()),
                         "drawing_selection": view.board.drawing.selected,
-                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle"}),
+                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle",crate::board_drawing::Tool::Circle=>"circle",crate::board_drawing::Tool::Arc=>"arc",crate::board_drawing::Tool::Code=>"code"}),
                     })),
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                if let Some(board) = entry["board"].as_object_mut() {
+                    board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
+                    board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
+                    board.insert("relations_visible".into(), json!(view.board.relations_visible()));
+                    board.insert("test_points_visible".into(), json!(view.board.test_points_visible()));
+                    board.insert("compare".into(), view.board.compare.inspect());
+                }
+                entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
+                entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    // The armed routing tool, as `drawing_tool` names the drawing one: `track`
+                    // (Route › Track), `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+                    let tracks = &view.board.tracks;
+                    entry["board"]["route_tool"] = json!(if tracks.pair.tool {
+                        Some("pair")
+                    } else if tracks.bundle.tool {
+                        Some("track_group")
+                    } else if tracks.radius.active {
+                        Some(if tracks.radius.guided { "follow_circle" } else { "radius" })
+                    } else if tracks.via_tool {
+                        Some("via")
+                    } else {
+                        tracks.tool.then_some("track")
+                    });
+                    // `only` lists the nets still drawn; otherwise `nets` lists the hidden ones.
+                    entry["board"]["ratsnest_nets"] =
+                        json!({"only": view.board.ratsnest_nets.only(), "nets": view.board.ratsnest_nets.nets()});
+                    entry["board"]["ratsnest_classes"] = json!({
+                        "only": view.board.ratsnest_classes.only(),
+                        "classes": view.board.ratsnest_classes.classes(),
+                        "colors": view.board.ratsnest_classes.colors_hex(),
+                    });
                     entry["board"]["selected_straight_track"] = json!(view.board.target
                         .and_then(|target| app.session.project()?.board_view(target))
                         .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
@@ -1948,6 +2677,12 @@ mod live {
             "library_preferences": app.library_preferences,
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
+        inspection["view_presets"] = app.view_presets.inspect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            inspection["versions"] = app.inspect_versions();
+            inspection["version_restore"] = app.inspect_version_restores();
+        }
         // The dialog report is desktop-only, like live control; the browser build reports null.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2024,70 +2759,6 @@ mod live {
             self.bind_editor_host(self.views.main);
         }
 
-        /// Run one live window command with catalog validation and request-scoped schematic UUID
-        /// resolution for `view.select` and `view.select_inspection`. Syntax and command-API
-        /// address-mode checks run first without consulting a project; project openness, view
-        /// availability, revision/opening checks and target ownership then run before UUID
-        /// existence lookup so stale or foreign requests match API 1 refusals.
-        pub(crate) fn run_live_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), pcbcraft_mcp::Failure> {
-            use pcbcraft_engine::board::correspondence::Source;
-            if !matches!(id, "view.select" | "view.select_inspection") {
-                check_command(id, params)?;
-                return self.run_window_command(ctx, id, params).map_err(pcbcraft_mcp::Failure::from);
-            }
-            let mode = self.session.address_mode();
-            let syntax = pcbcraft_engine::identity::check_window_selection_addresses(id, params, mode).map_err(pcbcraft_mcp::Failure::from)?;
-            check_command(id, syntax.as_ref())?;
-            if self.session.project().is_none() {
-                return Err(pcbcraft_mcp::Failure::from("No project is open. Open or create one first."));
-            }
-            let view = ViewId(params["view"].as_u64().unwrap_or_default());
-            self.view_window(view).map_err(pcbcraft_mcp::Failure::from)?;
-            if self.views.view(view).is_some_and(|v| v.auxiliary()) {
-                return Err(pcbcraft_mcp::Failure::from("Use app.library_view for definition selection and navigation."));
-            }
-            if id == "view.select" {
-                if self.views.view(view).map(|v| v.workspace) != Some(Workspace::Schematic) {
-                    return Err(pcbcraft_mcp::Failure::from(format!(
-                        "View {} shows the PCB layout. Use view.select_footprints, or view.set_workspace to show its schematic.",
-                        view.0
-                    )));
-                }
-            } else {
-                if params["expected_revision"].as_u64() != Some(self.session.revision())
-                    || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
-                {
-                    return Err(pcbcraft_mcp::Failure::from("Inspection selection requires the current project revision and opening"));
-                }
-                self.views.sync(&self.session);
-                let targets = crate::inspection_selection::parse(&syntax["targets"]).map_err(pcbcraft_mcp::Failure::from)?;
-                let state = self.views.view(view).ok_or_else(|| pcbcraft_mcp::Failure::from("The addressed view closed"))?;
-                let project = self.session.project().ok_or_else(|| pcbcraft_mcp::Failure::from("No project is open. Open or create one first."))?;
-                if !targets.is_empty() {
-                    let document = inspection_document(state, project);
-                    if targets.iter().any(|target| {
-                        let owner = match target {
-                            Source::Terminal(target) => DocumentTarget::Sheet(target.sheet),
-                            Source::Pad(target) => DocumentTarget::Board(target.board),
-                        };
-                        Some(owner) != document
-                    }) {
-                        return Err(pcbcraft_mcp::Failure::from(
-                            "Inspection target is unavailable, hidden, filtered or belongs to another view document",
-                        ));
-                    }
-                }
-            }
-            let addressed = self
-                .session
-                .project()
-                .ok_or_else(|| pcbcraft_mcp::Failure::from("No project is open. Open or create one first."))?
-                .window_selection_handles(id, params, mode)
-                .map_err(pcbcraft_mcp::Failure::from)?;
-            check_command(id, addressed.as_ref())?;
-            self.run_window_command(ctx, id, addressed.as_ref()).map_err(pcbcraft_mcp::Failure::from)
-        }
-
         /// Validate and run one window command through the handler its control uses. Call it on
         /// the editor thread with the main window bound. The live refusal normally requires no
         /// dialog/file operation; addressed remap and item-deletion phases are modal exceptions.
@@ -2095,6 +2766,12 @@ mod live {
         pub(crate) fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
             let command = CATALOG.iter().find(|command| command.id == id).ok_or_else(|| format!("unknown command `{id}`"))?;
             command.check(params)?;
+            if id == "app.compare_board" {
+                let view = ViewId(params["view"].as_u64().ok_or("Choose a PCB Layout pane.")?);
+                self.view_window(view)?;
+                let path = std::path::PathBuf::from(params["path"].as_str().ok_or("Choose a project path.")?);
+                return self.compare_board(ctx, view, Some(path));
+            }
             if id == "app.open_fabrication_package" || id == "app.set_fabrication_layer" {
                 let id_view = ViewId(params["view"].as_u64().ok_or("Choose a Manufacturing pane.")?);
                 self.view_window(id_view)?;
@@ -2139,7 +2816,12 @@ mod live {
             }
             if matches!(
                 id,
-                "app.library_source" | "app.library_browse" | "app.library_catalog_edit" | "app.library_delete_part" | "app.library_delete_symbol"
+                "app.library_source"
+                    | "app.library_browse"
+                    | "app.library_catalog_edit"
+                    | "app.library_delete_part"
+                    | "app.library_delete_symbol"
+                    | "app.library_delete_footprint"
             ) {
                 return self.library_workspace_command(ctx, id, params);
             }
@@ -2328,6 +3010,25 @@ mod live {
                         .board
                         .set_ratsnest_visibility(params["visible"].as_bool() == Some(true));
                 }
+                ("view.set_ratsnest_net", Some((view, _)), _) => {
+                    let net = params
+                        .get("net")
+                        .map(|net| uuid::Uuid::parse_str(net.as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID"))
+                        .transpose()?;
+                    self.set_ratsnest_net(view, params["action"].as_str().unwrap_or_default(), net)?;
+                }
+                ("view.set_ratsnest_class", Some((view, _)), _) => {
+                    let class = params
+                        .get("class")
+                        .map(|class| uuid::Uuid::parse_str(class.as_str().unwrap_or_default()).map_err(|_| "Expected a net-class UUID"))
+                        .transpose()?;
+                    self.set_ratsnest_class(view, params["action"].as_str().unwrap_or_default(), class)?;
+                }
+                ("view.set_ratsnest_class_color", Some((view, _)), _) => {
+                    let class = uuid::Uuid::parse_str(params["class"].as_str().unwrap_or_default()).map_err(|_| "Expected a net-class UUID")?;
+                    let rgb = params["color"].as_str().map(crate::board_appearance::parse_color).transpose()?;
+                    self.set_ratsnest_class_color(view, class, rgb)?;
+                }
                 ("view.set_net_names_visibility", Some((view, _)), _) => {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
@@ -2337,6 +3038,30 @@ mod live {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
                     state.board.set_net_colors_visible(params["visible"].as_bool() == Some(true));
+                }
+                ("view.set_relation_visibility", Some((view, _)), _) => {
+                    let (dimensions, relations) = (params["dimensions"].as_bool(), params["relations"].as_bool());
+                    if dimensions.is_none() && relations.is_none() {
+                        return Err("Give `dimensions`, `relations` or both".into());
+                    }
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    if let Some(visible) = dimensions {
+                        state.board.set_dimensions_visible(visible);
+                    }
+                    if let Some(visible) = relations {
+                        state.board.set_relations_visible(visible);
+                    }
+                }
+                ("view.set_test_point_visibility", Some((view, _)), _) => {
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    state.board.set_test_points_visible(params["visible"].as_bool() == Some(true));
+                }
+                ("view.set_dim_inactive_layers", Some((view, _)), _) => {
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    state.board.set_dim_inactive_layers(params["dim"].as_bool() == Some(true));
                 }
                 ("view.set_net_color", Some((view, _)), _) => {
                     let net = uuid::Uuid::parse_str(params["net"].as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID")?;
@@ -2364,6 +3089,14 @@ mod live {
                     let layers = board.layers().iter().map(|layer| layer.id.to_string()).collect::<Vec<_>>();
                     self.views.view_mut(view).ok_or("The addressed view closed")?.board.set_layer_visibility(layers, active_only);
                 }
+                ("view.apply_preset", Some((view, _)), _) => self.apply_view_preset(view, params["preset"].as_str().unwrap_or_default())?,
+                ("view.save_preset", Some((view, _)), _) => {
+                    self.save_view_preset(view, params["name"].as_str().unwrap_or_default(), params["replace"].as_bool() == Some(true))?;
+                }
+                ("view.rename_preset", _, _) => {
+                    self.rename_view_preset(params["preset"].as_str().unwrap_or_default(), params["name"].as_str().unwrap_or_default())?;
+                }
+                ("view.delete_preset", _, _) => self.delete_view_preset(params["preset"].as_str().unwrap_or_default())?,
                 ("view.set_layer", Some((view, _)), _) => {
                     if self.views.view(view).is_some_and(|view| view.render.is_some()) {
                         if params["active"].as_bool() == Some(true) {
@@ -2395,6 +3128,7 @@ mod live {
                     self.views.sync(&self.session);
                 }
                 ("view.set_panel_position", Some((view, _)), _) => self.set_panel_position(view, params)?,
+                ("view.go_to_part_or_pin", Some((view, _)), _) => self.go_to_part_or_pin(view, params["query"].as_str().unwrap_or_default())?,
                 ("view.locate_track", Some((view, _)), _) => {
                     let project = self.session.project().ok_or("Open a project first.")?;
                     let board = project.resolve_board(params["board"].as_str()).map_err(|error| error.to_string())?;
@@ -2528,15 +3262,27 @@ mod live {
                 }
                 ("window.set_panel", _, Some(host)) => {
                     let panel = match params["panel"].as_str() {
+                        Some("layers") => Panel::Layers,
+                        Some("pours") => Panel::Pours,
                         Some("browser") => Panel::Browser,
                         Some("parts") => Panel::Parts,
                         Some("properties") => Panel::Properties,
                         Some("selection_filters") => Panel::Filters,
+                        Some("comments") => Panel::Comments,
                         _ => Panel::Nets,
                     };
-                    let open = params["open"].as_bool() == Some(true);
+                    let open = params.get("open").and_then(Value::as_bool);
+                    let collapsed = params.get("collapsed").and_then(Value::as_bool);
+                    if open.is_none() && collapsed.is_none() {
+                        return Err("`window.set_panel` needs `open`, `collapsed` or both".into());
+                    }
                     let mut result = Ok(());
-                    self.in_window(host, |app| result = app.set_panel(ctx, panel, open));
+                    // Collapse first: it refuses every case `set_panel` refuses, so a failed call changes nothing.
+                    self.in_window(host, |app| {
+                        result = collapsed
+                            .map_or(Ok(()), |collapsed| app.set_panel_collapsed(panel, collapsed))
+                            .and_then(|()| open.map_or(Ok(()), |open| app.set_panel(ctx, panel, open)));
+                    });
                     result?;
                 }
                 ("window.set_catalog_mode", _, Some(host)) => {
@@ -2582,9 +3328,21 @@ mod live {
                 }
                 ("app.set_preferences", _, _) => {
                     let libraries = self.library_preferences.updated(params)?;
-                    self.preferences = updated_preferences(self.preferences, params);
+                    let (preferences, kept_schemes) = updated_preferences_in(self.preferences.clone(), params, ctx.system_theme())?;
+                    self.preferences = preferences;
+                    // As with a scheme saved or imported in Preferences, an open window's Cancel
+                    // keeps one this command created or replaced and undoes only later edits.
+                    if let Some(window) = self.dialog.preferences_window() {
+                        for id in &kept_schemes {
+                            window.keep_scheme_for_cancel(&self.preferences, id);
+                        }
+                        self.preferences_cancel = Some(window.rollback());
+                    }
                     self.library_preferences = libraries;
                     self.sync_library_preferences();
+                    // Live MCP runs after this frame's style sync, so apply a theme change now
+                    // rather than on the next frame.
+                    self.sync_style(ctx);
                 }
                 ("app.set_home", _, _) => {
                     self.library_editors.focus(None)?;
@@ -2597,6 +3355,12 @@ mod live {
                     }
                 }
                 ("file.close", _, _) => self.request_close_document(ctx)?,
+                ("file.versions", _, _) => self.show_versions(ctx)?,
+                ("file.restore_version", _, _) => self.restore_version(params["commit"].as_str().unwrap_or_default(), ctx)?,
+                ("file.restore_local_version", _, _) => {
+                    let destination = std::path::PathBuf::from(params["destination"].as_str().unwrap_or_default());
+                    self.restore_local_version(params["id"].as_str().unwrap_or_default(), destination, ctx)?
+                }
                 ("file.save", _, _) => {
                     if self.session.project().is_none() {
                         return Err("No project is open.".to_owned());
@@ -2612,6 +3376,9 @@ mod live {
                 ("file.save_as" | "file.archive_folder", _, _) => {
                     if self.session.project().is_none() {
                         return Err("No project is open.".to_owned());
+                    }
+                    if self.fabrication_exports.package_busy() {
+                        return Err("Finish the current fabrication export first.".to_owned());
                     }
                     let format = if id == "file.archive_folder" {
                         if self.files.archive_source(&self.session).is_none() {
@@ -2636,7 +3403,22 @@ mod live {
                     let board = params["board"].as_str().map(std::path::PathBuf::from);
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
                 }
+                ("file.new_from_template", _, _) => {
+                    // As with file.open, a live client saves first instead of answering the GUI's question.
+                    if self.files.dirty(&self.session) {
+                        return Err(
+                            "The open project has unsaved changes. Save them first, or discard them in the editor, before starting a new project."
+                                .to_owned(),
+                        );
+                    }
+                    let template = crate::project_files::Template::Path(params["path"].as_str().unwrap_or_default().into());
+                    let name = params["name"].as_str().unwrap_or_default().to_owned();
+                    self.files.start_from_template(template, name, None, self.session.revision(), ctx)?;
+                    self.message = None;
+                    self.file_notice = None;
+                }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
+                (crate::kicad_import_ui::CLOSE_REPORT, _, _) => self.close_kicad_import_report()?,
                 ("file.open_example", _, _) => {
                     // As with file.open, a live client saves first instead of answering the GUI's question.
                     if self.files.dirty(&self.session) {
@@ -2709,6 +3491,42 @@ mod live {
             }
         }
 
+        /// A library folder path is admitted by its UTF-8 byte length, the 4096-byte limit the library
+        /// folder worker (`folder_locator`) and saved registrations enforce, so a non-ASCII path
+        /// of at most 4096 characters but more bytes is refused at admission, not in the worker.
+        /// `app.library_source` states the byte rule in its `path` description.
+        #[test]
+        fn library_folder_paths_use_utf8_bytes_and_file_paths_keep_character_limits() {
+            let root = if cfg!(windows) { "C:\\" } else { "/" };
+            let long = format!("{root}{}", "庫".repeat(1500));
+            assert!(long.chars().count() <= 4096 && long.len() > 4096);
+            assert!(Kind::LibraryFolderPath.validate(&json!(long)).is_err());
+            assert!(Kind::Path.validate(&json!(long)).is_ok());
+            let path_with_len = |length: usize| json!(format!("{root}{}", "a".repeat(length - root.len())));
+            assert!(Kind::LibraryFolderPath.validate(&path_with_len(4096)).is_ok());
+            assert!(Kind::LibraryFolderPath.validate(&path_with_len(4097)).is_err());
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let path = &described["params"]["properties"]["path"];
+            assert_eq!(path["maxLength"], 4096);
+            assert!(path["description"].as_str().unwrap().contains("4096 UTF-8 bytes"), "{path}");
+        }
+
+        /// `app.library_source` advertises the library manifest's own limits for `new` + `path`
+        /// metadata, so a schema-valid name, ID or license is not refused later by the manifest
+        /// check, and admission refuses a longer value before any folder work starts.
+        #[test]
+        fn library_source_metadata_schema_matches_manifest_limits() {
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let properties = &described["params"]["properties"];
+            for (param, limit) in [("name", 64), ("library_id", 64), ("license", 128)] {
+                assert_eq!(properties[param]["maxLength"], limit, "{param}");
+                let command = CATALOG.iter().find(|command| command.id == "app.library_source").unwrap();
+                let kind = command.params.iter().find(|p| p.name == param).unwrap().kind;
+                assert!(kind.validate(&json!("x".repeat(limit))).is_ok(), "{param}");
+                assert!(kind.validate(&json!("x".repeat(limit + 1))).is_err(), "{param}");
+            }
+        }
+
         /// Discovery for `app.library_edit` preserves the detailed `Action` field description
         /// (including required `clearance_nm` and optional `source`/`stroke_nm`/`replace_existing`
         /// for `generate_courtyard`), while native `Action` validation still enforces `clearance_nm`.
@@ -2725,6 +3543,57 @@ mod live {
             );
             assert!(Kind::LibraryAction.validate(&json!({"operation": "generate_courtyard"})).is_err());
             assert!(Kind::LibraryAction.validate(&json!({"operation": "generate_courtyard", "clearance_nm": 250_000})).is_ok());
+        }
+
+        /// Discovery for `app.library_edit` documents `courtyard_required` on `metadata` and
+        /// optional courtyard `height_min_nm`/`height_max_nm` bounds, while `Kind::LibraryAction`
+        /// aligns integral JSON numbers with Draft 2020-12 integer semantics and rejects
+        /// fractional or string heights.
+        #[test]
+        fn library_edit_discovery_documents_courtyard_height_and_requirement_fields() {
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_edit").expect("app.library_edit in catalog");
+            let description = described["params"]["properties"]["action"]["description"].as_str().expect("action description");
+            assert!(description.contains("courtyard_required"), "missing courtyard_required in description: {description}");
+            assert!(
+                description.contains("height_min_nm/height_max_nm") && description.contains("0..=100_000_000"),
+                "missing courtyard height bounds in description: {description}"
+            );
+            assert!(
+                Kind::LibraryAction
+                    .validate(&json!({
+                        "operation": "metadata",
+                        "name": "R",
+                        "license": "MIT",
+                        "source": "Original user-authored definition",
+                        "reference_prefix": "R",
+                        "default_value": "10k",
+                        "courtyard_required": true
+                    }))
+                    .is_ok()
+            );
+            let replace_outline = |min: Value, max: Value| {
+                json!({
+                    "operation": "replace",
+                    "object": 3,
+                    "primitive": {
+                        "type": "outline",
+                        "graphic": {
+                            "purpose": "courtyard",
+                            "center": {"x_nm": 0, "y_nm": 0},
+                            "width_nm": 2_000_000,
+                            "height_nm": 1_000_000,
+                            "rotation": 0,
+                            "height_min_nm": min,
+                            "height_max_nm": max
+                        }
+                    }
+                })
+            };
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000), json!(2_000_000))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000.0), json!(null))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(0.0), json!(100_000_000.0))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000.5), json!(null))).is_err());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!("1000000"), json!(null))).is_err());
         }
 
         /// Discovery documents the metadata `assembly_label` edit, and live validation decodes it as
@@ -2858,11 +3727,35 @@ mod live {
                     }
                 }
             }
-            if let Some(items) = obj.get("items")
-                && let Some(values) = instance.as_array()
-                && !values.iter().all(|value| schema_accepts(items, value))
-            {
-                return false;
+            if let Some(text) = instance.as_str() {
+                let len = text.chars().count();
+                if let Some(min) = obj.get("minLength").and_then(Value::as_u64)
+                    && (len as u64) < min
+                {
+                    return false;
+                }
+                if let Some(max) = obj.get("maxLength").and_then(Value::as_u64)
+                    && (len as u64) > max
+                {
+                    return false;
+                }
+            }
+            if let Some(values) = instance.as_array() {
+                if let Some(min) = obj.get("minItems").and_then(Value::as_u64)
+                    && (values.len() as u64) < min
+                {
+                    return false;
+                }
+                if let Some(max) = obj.get("maxItems").and_then(Value::as_u64)
+                    && (values.len() as u64) > max
+                {
+                    return false;
+                }
+                if let Some(items) = obj.get("items")
+                    && !values.iter().all(|value| schema_accepts(items, value))
+                {
+                    return false;
+                }
             }
             if let Some(cond) = obj.get("if") {
                 if schema_accepts(cond, instance) {
@@ -2971,9 +3864,74 @@ mod live {
                 let edit_pins = json!({"operation": "edit_pins", "changes": [{"change": "delete", "unit": "A", "object": 1}]});
                 assert!(schema_accepts(schema, &edit_pins), "{source}: edit_pins with changes must not require clearance_nm");
                 assert!(!schema_accepts(schema, &json!({"operation": "edit_pins"})), "{source}: edit_pins without changes must be rejected");
-                for operation in
-                    ["insert", "replace", "replace_many", "delete", "transform", "duplicate", "paste", "array", "metadata", "undo", "redo"]
-                {
+                let pin_with_name = json!({"number": "1", "name": "VCC", "electrical_type": "power_in", "unit": "main", "side": "top"});
+                let pin_null_name = json!({"number": "2", "name": null, "electrical_type": "passive", "unit": "main", "side": "bottom"});
+                let pin_no_name = json!({"number": "3", "electrical_type": "input", "unit": "main", "side": "left"});
+                assert!(
+                    schema_accepts(schema, &json!({"operation": "generate_from_pin_table", "pins": [pin_with_name, pin_null_name, pin_no_name]})),
+                    "{source}: generate_from_pin_table accepts named, null-named and unnamed pins"
+                );
+                assert!(
+                    schema_accepts(
+                        schema,
+                        &json!({
+                            "operation": "generate_from_pin_table",
+                            "pins": vec![pin_no_name.clone(); pcbcraft_engine::authoring::pin_table::MAX_PINS]
+                        })
+                    ),
+                    "{source}: generate_from_pin_table accepts up to MAX_PINS items"
+                );
+                assert!(
+                    !schema_accepts(
+                        schema,
+                        &json!({
+                            "operation": "generate_from_pin_table",
+                            "pins": vec![pin_no_name.clone(); pcbcraft_engine::authoring::pin_table::MAX_PINS + 1]
+                        })
+                    ),
+                    "{source}: generate_from_pin_table rejects more than MAX_PINS items"
+                );
+                assert!(
+                    !schema_accepts(schema, &json!({"operation": "generate_from_pin_table"})),
+                    "{source}: generate_from_pin_table without pins must be rejected"
+                );
+                assert!(
+                    !schema_accepts(schema, &json!({"operation": "generate_from_pin_table", "pins": []})),
+                    "{source}: generate_from_pin_table with empty pins must be rejected"
+                );
+                for (label, bad_pin) in [
+                    ("positional array", json!(["1", "VCC", "power_in", "main", "top"])),
+                    ("missing number", json!({"electrical_type": "input", "unit": "main", "side": "left"})),
+                    ("missing electrical_type", json!({"number": "1", "unit": "main", "side": "left"})),
+                    ("missing unit", json!({"number": "1", "electrical_type": "input", "side": "left"})),
+                    ("missing side", json!({"number": "1", "electrical_type": "input", "unit": "main"})),
+                    ("unknown field", json!({"number": "1", "electrical_type": "input", "unit": "main", "side": "left", "extra": true})),
+                    ("bad side", json!({"number": "1", "electrical_type": "input", "unit": "main", "side": "center"})),
+                    ("bad electrical_type", json!({"number": "1", "electrical_type": "analog", "unit": "main", "side": "left"})),
+                    ("empty name", json!({"number": "1", "name": "", "electrical_type": "input", "unit": "main", "side": "left"})),
+                    ("overlong name", json!({"number": "1", "name": "A".repeat(33), "electrical_type": "input", "unit": "main", "side": "left"})),
+                    ("overlong number", json!({"number": "123456789", "electrical_type": "input", "unit": "main", "side": "left"})),
+                    ("overlong unit", json!({"number": "1", "electrical_type": "input", "unit": "a".repeat(65), "side": "left"})),
+                ] {
+                    assert!(
+                        !schema_accepts(schema, &json!({"operation": "generate_from_pin_table", "pins": [bad_pin]})),
+                        "{source}: generate_from_pin_table rejects malformed pin ({label})"
+                    );
+                }
+                for operation in [
+                    "insert",
+                    "replace",
+                    "replace_many",
+                    "resize_rectangle",
+                    "delete",
+                    "transform",
+                    "duplicate",
+                    "paste",
+                    "array",
+                    "metadata",
+                    "undo",
+                    "redo",
+                ] {
                     assert!(
                         schema_accepts(schema, &json!({"operation": operation})),
                         "{source}: operation `{operation}` must not require clearance_nm"
@@ -3009,265 +3967,6 @@ mod live {
                 assert_eq!(code(id, json!({})), ("unknown_command".into(), format!("unknown command `{id}`")));
             }
             assert_eq!(app.session.revision(), revision);
-        }
-
-        /// Schematic window selections follow the stated command API version, and both commands
-        /// share one address path (`window_selection_handles`), each with its own target schema:
-        /// version 2 refuses a symbol display handle with `invalid_params` and leaves the selection
-        /// alone, version 1 accepts the handle, and version 2 accepts the symbol's UUID with the
-        /// same result. The published schemas advertise API 2, not the legacy compatibility path.
-        #[test]
-        fn live_window_selections_follow_the_stated_address_version() {
-            use pcbcraft_engine::board::correspondence::{Source, TerminalTarget};
-            let mut app = PcbApp::default();
-            app.session.apply("project.new", &json!({})).unwrap();
-            let revision = app.session.revision();
-            app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
-            let ctx = egui::Context::default();
-            let view = app.views.active.id();
-            app.set_selection_filters(view, &json!({"pins":true})).unwrap();
-            let inspected = app.session.inspect();
-            let symbol = &inspected["project"]["schematic"]["symbols"][0];
-            let (handle, uuid) = (symbol["id"].clone(), symbol["uuid"].clone());
-            assert!(handle.as_str().unwrap().starts_with("symbol-"), "{symbol}");
-            assert_eq!(uuid.as_str().unwrap().len(), 36, "{symbol}");
-            let before = app.session.inspect();
-            let call = |app: &mut PcbApp, command: &str, version: u32, params: Value| {
-                let request = json!({"method":"engine.execute","params":{"command":command,"version":version,"inspect":false,"params":params}});
-                pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &request)
-            };
-            let select = |symbol: &Value| json!({"view":view.0,"items":{"symbols":[symbol],"wires":[]}});
-            let snapshot: Value = serde_json::from_str(include_str!("../../../docs/schemas/command-contracts.json")).unwrap();
-            let catalog = window_catalog();
-            let advertised = |id: &str, pointer: &str| {
-                let entry = catalog.iter().find(|entry| entry["id"] == id).unwrap();
-                let schema = entry["params"].pointer(pointer).unwrap();
-                assert_eq!(schema, snapshot["window_commands"][id]["params"].pointer(pointer).unwrap());
-                schema.clone()
-            };
-            let uuid_schema = pcbcraft_engine::identity::schematic_uuid_schema();
-            for property in [
-                "symbols/items",
-                "wires/items",
-                "net_labels/items",
-                "no_connects/items/oneOf/0/properties/part",
-                "no_connects/items/oneOf/1/properties/junction",
-            ] {
-                assert_eq!(advertised("view.select", &format!("/properties/items/properties/{property}")), uuid_schema);
-            }
-            let prefix = "/properties/targets/items/oneOf";
-            assert_eq!(advertised("view.select_inspection", &format!("{prefix}/0/properties/symbol"))["pattern"], uuid_schema["pattern"]);
-            assert_eq!(advertised("view.select_inspection", &format!("{prefix}/1/properties/footprint"))["pattern"], "^footprint-[1-9][0-9]*$");
-
-            let refused = call(&mut app, "view.select", 2, select(&handle)).unwrap_err();
-            assert_eq!(refused.code(), "invalid_params", "{refused}");
-            assert!(refused.message().contains("permanent schematic UUID"), "{refused}");
-            assert!(app.views.active.schematic.selection.is_empty());
-            call(&mut app, "view.select", 1, select(&handle)).unwrap();
-            assert_eq!(app.views.active.schematic.selection.single_symbol(), handle.as_str());
-            call(&mut app, "view.select", 1, json!({"view":view.0,"items":{"symbols":[],"wires":[]}})).unwrap();
-            assert!(app.views.active.schematic.selection.is_empty());
-            call(&mut app, "view.select", 2, select(&uuid)).unwrap();
-            assert_eq!(app.views.active.schematic.selection.single_symbol(), handle.as_str());
-
-            let target = {
-                let project = app.session.project().unwrap();
-                let terminal = project.symbols()[0].terminals()[0];
-                Source::Terminal(TerminalTarget { sheet: project.sheet_target(), terminal }).inspect()
-            };
-            assert_eq!(target["symbol"], handle, "{target}");
-            let mut uuid_target = target.clone();
-            uuid_target["symbol"] = uuid.clone();
-            let inspect = |app: &PcbApp, target: &Value| {
-                json!({"view":view.0,"targets":[target],"expected_revision":app.session.revision(),
-                    "history_root_revision":app.session.history_root_revision()})
-            };
-            let params = inspect(&app, &target);
-            let refused = call(&mut app, "view.select_inspection", 2, params).unwrap_err();
-            assert_eq!(refused.code(), "invalid_params", "{refused}");
-            assert!(refused.message().contains("permanent schematic UUID"), "{refused}");
-            assert!(app.views.active.inspection.is_empty());
-            let params = inspect(&app, &target);
-            call(&mut app, "view.select_inspection", 1, params).unwrap();
-            let by_handle = app.views.active.inspection.clone();
-            assert_eq!(by_handle.len(), 1);
-            app.views.active.inspection.clear();
-            let params = inspect(&app, &uuid_target);
-            call(&mut app, "view.select_inspection", 2, params).unwrap();
-            assert_eq!(app.views.active.inspection, by_handle);
-            assert_eq!(app.session.inspect(), before);
-        }
-
-        /// With no project open, `view.select` and `view.select_inspection` still enforce API 2
-        /// UUID-only syntax on display handles while returning `unavailable` (not `invalid_params`)
-        /// for valid permanent UUIDs, matching API 1 handle parity.
-        #[test]
-        fn live_window_selections_refuse_no_project_and_keep_version_two_uuid_checks() {
-            let mut app = PcbApp::default();
-            let ctx = egui::Context::default();
-            let view = app.views.active.id();
-            let uuid = "00000000-0000-0000-0000-000000000001";
-            let project_id = "00000000-0000-0000-0000-000000000002";
-            let sheet_id = "00000000-0000-0000-0000-000000000003";
-            let call = |app: &mut PcbApp, command: &str, version: u32, params: Value| {
-                let request = json!({"method":"engine.execute","params":{"command":command,"version":version,"inspect":false,"params":params}});
-                pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &request)
-            };
-            let select = |symbol: &str| json!({"view":view.0,"items":{"symbols":[symbol],"wires":[]}});
-            let inspect = |symbol: &str| {
-                json!({
-                    "view": view.0,
-                    "expected_revision": 0,
-                    "history_root_revision": 0,
-                    "targets": [{"kind":"terminal","project":project_id,"sheet":sheet_id,"symbol":symbol,"terminal":"1"}]
-                })
-            };
-
-            for (command, by_uuid, by_handle) in
-                [("view.select", select(uuid), select("symbol-2")), ("view.select_inspection", inspect(uuid), inspect("symbol-2"))]
-            {
-                let v2_uuid = call(&mut app, command, 2, by_uuid.clone()).unwrap_err();
-                assert_eq!(v2_uuid.code(), "unavailable", "{command} API 2 UUID: {v2_uuid}");
-                let v2_handle = call(&mut app, command, 2, by_handle.clone()).unwrap_err();
-                assert_eq!(v2_handle.code(), "invalid_params", "{command} API 2 handle: {v2_handle}");
-                assert!(v2_handle.message().contains("permanent schematic UUID"), "{v2_handle}");
-                let v1_uuid = call(&mut app, command, 1, by_uuid).unwrap_err();
-                assert_eq!(v1_uuid.code(), "unavailable", "{command} API 1 UUID: {v1_uuid}");
-                let v1_handle = call(&mut app, command, 1, by_handle).unwrap_err();
-                assert_eq!(v1_handle.code(), "unavailable", "{command} API 1 handle: {v1_handle}");
-            }
-            assert!(app.views.active.schematic.selection.is_empty());
-            assert!(app.views.active.inspection.is_empty());
-        }
-
-        /// Live `view.select_inspection` checks revision/opening and target ownership before UUID
-        /// existence lookup so stale deleted-symbol and foreign-project requests match API 1
-        /// `unavailable` refusals instead of returning `not_found`, while missing UUIDs on the
-        /// current view's sheet still report `not_found` and mixed API 1 duplicates fail atomically.
-        #[test]
-        fn live_inspection_selection_checks_revision_and_ownership_before_uuid_lookup() {
-            use pcbcraft_engine::board::correspondence::{Source, TerminalTarget};
-            let mut app = PcbApp::default();
-            app.session.apply("project.new", &json!({})).unwrap();
-            let revision = app.session.revision();
-            app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
-            let ctx = egui::Context::default();
-            let view = app.views.active.id();
-            app.set_selection_filters(view, &json!({"pins":true})).unwrap();
-            let inspected = app.session.inspect();
-            let symbol = &inspected["project"]["schematic"]["symbols"][0];
-            let (handle, uuid) = (symbol["id"].clone(), symbol["uuid"].clone());
-            let (stale_revision, history_root) = (app.session.revision(), app.session.history_root_revision());
-            let target = {
-                let project = app.session.project().unwrap();
-                let terminal = project.symbols()[0].terminals()[0];
-                Source::Terminal(TerminalTarget { sheet: project.sheet_target(), terminal }).inspect()
-            };
-            let mut uuid_target = target.clone();
-            uuid_target["symbol"] = uuid.clone();
-            let call = |app: &mut PcbApp, command: &str, version: u32, params: Value| {
-                let request = json!({"method":"engine.execute","params":{"command":command,"version":version,"inspect":false,"params":params}});
-                pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &request)
-            };
-
-            // Mixed API 1 duplicate representing the same live symbol fails atomically.
-            let dup = call(&mut app, "view.select", 1, json!({"view":view.0,"items":{"symbols":[&handle, &uuid],"wires":[]}})).unwrap_err();
-            assert_eq!(dup.code(), "invalid_params", "{dup}");
-            assert!(app.views.active.schematic.selection.is_empty());
-
-            // Delete the symbol so its UUID no longer exists at the current revision.
-            app.session.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":&uuid,"expected_revision":stale_revision})).unwrap();
-            let current_revision = app.session.revision();
-            assert_ne!(current_revision, stale_revision);
-
-            // Stale expected_revision with deleted symbol UUID matches API 1 revision refusal.
-            for (version, item) in [(1, &target), (2, &uuid_target)] {
-                let stale = call(
-                    &mut app,
-                    "view.select_inspection",
-                    version,
-                    json!({"view":view.0,"targets":[item],"expected_revision":stale_revision,"history_root_revision":history_root}),
-                )
-                .unwrap_err();
-                assert_eq!(stale.code(), "unavailable", "version {version}: {stale}");
-                assert!(stale.message().contains("current project revision and opening"), "version {version}: {stale}");
-            }
-
-            // Stale history_root_revision at the current revision also refuses before UUID lookup.
-            let reopened = call(
-                &mut app,
-                "view.select_inspection",
-                2,
-                json!({"view":view.0,"targets":[uuid_target],"expected_revision":current_revision,"history_root_revision":history_root + 1}),
-            )
-            .unwrap_err();
-            assert_eq!(reopened.code(), "unavailable", "{reopened}");
-            assert!(reopened.message().contains("current project revision and opening"), "{reopened}");
-
-            // Foreign-project target at the current revision fails ownership check before UUID lookup.
-            let mut foreign_handle = target.clone();
-            foreign_handle["project"] = json!("00000000-0000-0000-0000-000000000099");
-            let mut foreign_uuid = uuid_target.clone();
-            foreign_uuid["project"] = json!("00000000-0000-0000-0000-000000000099");
-            for (version, item) in [(1, &foreign_handle), (2, &foreign_uuid)] {
-                let foreign = call(
-                    &mut app,
-                    "view.select_inspection",
-                    version,
-                    json!({"view":view.0,"targets":[item],"expected_revision":current_revision,"history_root_revision":history_root}),
-                )
-                .unwrap_err();
-                assert_eq!(foreign.code(), "unavailable", "version {version}: {foreign}");
-                assert!(foreign.message().contains("another view document"), "version {version}: {foreign}");
-            }
-
-            // Current revision and current view sheet with a deleted symbol UUID reports not_found.
-            let missing = call(
-                &mut app,
-                "view.select_inspection",
-                2,
-                json!({"view":view.0,"targets":[uuid_target],"expected_revision":current_revision,"history_root_revision":history_root}),
-            )
-            .unwrap_err();
-            assert_eq!(missing.code(), "not_found", "{missing}");
-            assert!(app.views.active.inspection.is_empty());
-        }
-
-        /// The live ownership precheck visits the last sheet just once, even at the target cap.
-        #[test]
-        fn live_inspection_visits_the_sheet_list_once_for_many_terminals() {
-            let mut app = PcbApp::default();
-            app.session.apply("project.new", &json!({})).unwrap();
-            for index in 1..64 {
-                let revision = app.session.revision();
-                app.session
-                    .apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":format!("Sheet {index}"),"expected_revision":revision}))
-                    .unwrap();
-            }
-            let project = app.session.project().unwrap();
-            let project_id = project.id();
-            let sheet = project.sheets().last().unwrap().target;
-            app.views.active.open_document(DocumentTarget::Sheet(sheet), &app.session);
-            let view = app.views.active.id();
-            app.set_selection_filters(view, &json!({"pins":true})).unwrap();
-            let targets: Vec<_> = (1..=256)
-                .map(|n| {
-                    json!({"kind":"terminal","project":project_id,"sheet":sheet.id(),
-                    "symbol":format!("00000000-0000-4000-8000-{n:012x}"),"terminal":"1"})
-                })
-                .collect();
-            let revision = app.session.revision();
-            let request = json!({"method":"engine.execute","params":{"command":"view.select_inspection","version":2,"inspect":false,
-                "params":{"view":view.0,"targets":targets,"expected_revision":revision,"history_root_revision":app.session.history_root_revision()}}});
-            let before = app.session.inspect();
-            INSPECTION_SHEETS_VISITED.with(|count| count.set(0));
-            let ctx = egui::Context::default();
-            let error = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap_err();
-            // Missing symbols stop the call after ownership validation, before the selection handler.
-            assert_eq!(error.code(), "not_found", "{error}");
-            assert_eq!(INSPECTION_SHEETS_VISITED.with(std::cell::Cell::get), 64);
-            assert_eq!(app.session.inspect(), before);
-            assert!(app.views.active.inspection.is_empty());
         }
 
         /// Omitted and null parameters keep the empty-map convention; required keys still apply.
@@ -3337,10 +4036,11 @@ mod live {
             app.run_window_command(
                 &ctx,
                 "app.set_preferences",
-                &json!({"builtin_basic_components":false,"placement_filter":{"enabled":true,"manufacturer":true}}),
+                &json!({"builtin_basic_components":false,"builtin_simulation":false,"placement_filter":{"enabled":true,"manufacturer":true}}),
             )
             .unwrap();
             assert!(!app.session.libraries().builtin_enabled("basic-components"));
+            assert!(!app.session.libraries().builtin_enabled("simulation"));
             assert!(app.library_preferences.filter.manufacturer);
             assert!(std::sync::Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
             assert_eq!(app.session.revision(), revision);
@@ -3350,7 +4050,7 @@ mod live {
                 app.run_window_command(
                     &ctx,
                     "app.set_preferences",
-                    &json!({"theme":"light","builtin_power":false,"placement_filter":{"parameters":[{"field":"missing"}]}})
+                    &json!({"theme":"light","builtin_power":false,"builtin_simulation":true,"placement_filter":{"parameters":[{"field":"missing"}]}})
                 )
                 .is_err()
             );
@@ -3390,6 +4090,16 @@ mod live {
             assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"net_labels":labels}})).is_ok());
             labels.push(format!("net-label-{}", limit + 1));
             assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"net_labels":labels}})).is_err());
+        }
+
+        /// The published selection schema lists drawings with the limit `Selection::parse`
+        /// enforces, so a client following it can select a drawing.
+        #[test]
+        fn selection_schema_lists_drawings() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["graphics"]["maxItems"], json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"graphics":["graphic-1"]}})).is_ok());
         }
 
         /// Published library commands retain their nonnegative-integer inspection identifiers;
@@ -3600,12 +4310,14 @@ mod live {
         /// The names inspection reports are the names the command takes, and unnamed settings stay.
         #[test]
         fn preferences_round_trip_through_their_command_names() {
-            let changed = updated_preferences(
-                Preferences::default(),
-                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
+            let update = |preferences: &Preferences, params: &Value| updated_preferences(preferences.clone(), params).unwrap();
+            let changed = update(
+                &Preferences::default(),
+                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "keep_wires_on_delete": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
             assert!(!changed.schematic_grid_outside_paper);
+            assert!(!changed.keep_wires_on_delete);
             assert!(changed.navigation.middle_drag_zoom && changed.navigation.right_drag_pan);
             let inspected = inspect_preferences(&changed);
             assert_eq!(inspected["panel_style"], "compact");
@@ -3613,19 +4325,104 @@ mod live {
             assert_eq!(inspected["middle_drag_zoom"], true);
             assert_eq!(inspected["right_drag_pan"], true);
             assert_eq!(inspected["schematic_grid_outside_paper"], false);
+            assert_eq!(inspected["keep_wires_on_delete"], false);
             assert_eq!(inspected["schematic_paper_background"], "custom");
             assert_eq!(inspected["schematic_canvas_color_dark"], "#202832");
             assert_eq!(inspected["schematic_paper_color_light"], "#FFFDF0");
-            let reset = updated_preferences(changed, &json!({"schematic_canvas_color_dark":null,"schematic_paper_color_light":null}));
+            let reset = update(&changed, &json!({"schematic_canvas_color_dark":null,"schematic_paper_color_light":null}));
             assert!(reset.schematic_canvas_color_dark.is_none() && reset.schematic_paper_color_light.is_none());
             assert_eq!(reset.schematic_paper_color_dark, changed.schematic_paper_color_dark);
 
-            assert_eq!(updated_preferences(Preferences::default(), &inspected), changed);
-            assert_eq!(updated_preferences(changed, &json!({})), changed);
+            assert_eq!(update(&Preferences::default(), &inspected), changed);
+            assert_eq!(update(&changed, &json!({})), changed);
             assert_eq!(changed.scale_percent, Preferences::default().scale_percent);
-            let hidden = updated_preferences(changed, &json!({"schematic_grid_visible":false,"board_grid_visible":false,"grid_opacity_percent":0}));
+            let hidden = update(&changed, &json!({"schematic_grid_visible":false,"board_grid_visible":false,"grid_opacity_percent":0}));
             assert!(!hidden.grid_visible(false) && !hidden.grid_visible(true));
-            assert_eq!(updated_preferences(Preferences::default(), &inspect_preferences(&hidden)), hidden);
+            assert_eq!(update(&Preferences::default(), &inspect_preferences(&hidden)), hidden);
+        }
+
+        /// Themes by ID: a built-in theme takes its base, an import is read and used, and an
+        /// unknown ID or a malformed file changes nothing.
+        #[test]
+        fn preferences_choose_and_import_themes_by_id() {
+            pcbcraft_chrome::theme::install_themes();
+            let defaults = Preferences::default();
+            let nord = updated_preferences(defaults.clone(), &json!({"theme_file": "nord"})).unwrap();
+            assert_eq!((nord.theme, nord.theme_id()), (ThemeChoice::Dark, "nord"));
+            let inspected = inspect_preferences(&nord);
+            assert_eq!(inspected["theme_file"], "nord");
+            assert!(inspected["themes"].as_array().unwrap().iter().any(|t| t["id"] == "solarized-light" && t["dark"] == false));
+            let light = updated_preferences(nord.clone(), &json!({"theme_file": "solarized-light"})).unwrap();
+            assert_eq!((light.theme, light.theme_id()), (ThemeChoice::Light, "solarized-light"));
+            let plain = updated_preferences(light, &json!({"theme": "dark"})).unwrap();
+            assert_eq!((plain.theme_file.as_deref(), plain.theme_id()), (None, "dark"));
+            assert!(updated_preferences(defaults.clone(), &json!({"theme_file": "no-such-theme"})).is_err());
+            let file = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"light","colors":{"panel":"#f4efe2"}}"##;
+            let imported = updated_preferences(defaults.clone(), &json!({"theme_import": file})).unwrap();
+            assert_eq!((imported.theme, imported.theme_id(), imported.custom_themes.len()), (ThemeChoice::Light, "bench", 1));
+            assert!(updated_preferences(defaults, &json!({"theme_import": "{\"format\":\"solidcraft-theme/1\"}"})).is_err());
+        }
+
+        /// Canvas schemes by ID: choose, import, save, edit and remove through `app.set_preferences`;
+        /// inspection lists the schemes and the file of the one in use, and reads back as the same
+        /// settings. An unknown ID, a bad file or an edit of a built-in scheme changes nothing.
+        #[test]
+        fn preferences_choose_import_save_and_edit_canvas_schemes() {
+            let defaults = Preferences::default();
+            let inspected = inspect_preferences(&defaults);
+            assert_eq!(inspected["canvas_scheme"], "follow");
+            let listed: Vec<_> = inspected["canvas_schemes"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+            assert_eq!(listed[..5], ["classic", "dark", "light", "realistic", "colour-blind"]);
+            assert!(listed.contains(&"solidcraft-95"), "theme-matched schemes are listed by theme ID");
+            assert_eq!(inspected["canvas_scheme_file"]["format"], pcbcraft_chrome::canvas_scheme::FORMAT);
+
+            let realistic = updated_preferences(defaults.clone(), &json!({"canvas_scheme": "realistic"})).unwrap();
+            assert_eq!(realistic.canvas_scheme_id(), "realistic");
+            let read_back = updated_preferences(defaults.clone(), &inspect_preferences(&realistic)).unwrap();
+            assert_eq!((read_back.canvas_scheme, read_back.custom_canvas_schemes), (realistic.canvas_scheme.clone(), Vec::new()));
+            assert_eq!(updated_preferences(realistic.clone(), &json!({"canvas_scheme": "follow"})).unwrap(), defaults);
+
+            // Save a copy of the scheme in use, then change two of its colours in the same call.
+            let saved = updated_preferences(
+                realistic.clone(),
+                &json!({"canvas_scheme_save": "Bench", "canvas_scheme_colors": {"copper.front": "#112233", "copper.inner.1": "#445566"}}),
+            )
+            .unwrap();
+            let scheme = saved.active_canvas_scheme().unwrap();
+            assert_eq!(
+                (scheme.id.as_str(), scheme.copper_front, scheme.inner(0)),
+                ("bench", egui::Color32::from_rgb(0x11, 0x22, 0x33), egui::Color32::from_rgb(0x44, 0x55, 0x66))
+            );
+            // An inner colour past the list adds rows; the layers in between keep what they showed.
+            let more = updated_preferences(saved.clone(), &json!({"canvas_scheme_colors": {"copper.inner.4": "#abcdef"}})).unwrap();
+            let inner = &more.active_canvas_scheme().unwrap().copper_inner;
+            assert_eq!((inner.len(), inner[3]), (4, egui::Color32::from_rgb(0xab, 0xcd, 0xef)));
+            assert!(updated_preferences(saved.clone(), &json!({"canvas_scheme_colors": {"copper.inner.31": "#abcdef"}})).is_err());
+            let inspected = inspect_preferences(&saved);
+            assert_eq!(inspected["canvas_scheme_file"]["colors"]["copper.front"], "#112233");
+            assert!(inspected["canvas_schemes"].as_array().unwrap().iter().any(|s| s["id"] == "bench" && s["saved"] == true));
+
+            // The exported file imports as an equal scheme under its own ID.
+            let file = inspected["canvas_scheme_file"].to_string().replace("\"Bench\"", "\"Bench two\"");
+            let imported = updated_preferences(saved.clone(), &json!({"canvas_scheme_import": file})).unwrap();
+            let copy = imported.active_canvas_scheme().unwrap();
+            assert_eq!(pcbcraft_chrome::canvas_scheme::CanvasScheme { id: scheme.id.clone(), name: scheme.name.clone(), ..copy.clone() }, *scheme);
+            let removed = updated_preferences(imported, &json!({"canvas_scheme_remove": "bench-two"})).unwrap();
+            assert_eq!((removed.canvas_scheme_id(), removed.custom_canvas_schemes.len()), ("follow", 1));
+
+            for bad in [
+                json!({"canvas_scheme": "no-such-scheme"}),
+                json!({"canvas_scheme": "classic", "canvas_scheme_colors": {"background": "#000000"}}),
+                json!({"canvas_scheme": "bench", "canvas_scheme_colors": {"copper.middle": "#000000"}}),
+                json!({"canvas_scheme_import": "{\"format\":\"pcbcraft-canvas-scheme/1\",\"name\":\"X\",\"base\":\"dark\",\"colors\":{\"background\":\"blue\"}}"}),
+                json!({"canvas_scheme_remove": "classic"}),
+            ] {
+                assert!(updated_preferences(saved.clone(), &bad).is_err(), "{bad}");
+            }
+            let settings = CATALOG.iter().find(|command| command.id == "app.set_preferences").unwrap();
+            assert!(settings.check(&json!({"canvas_scheme_colors": {"background": "#00000080"}})).is_err());
+            assert!(settings.check(&json!({"canvas_scheme_colors": {}})).is_err());
+            assert!(settings.check(&json!({"canvas_scheme": "realistic", "canvas_scheme_save": "Mine"})).is_ok());
         }
     }
 }

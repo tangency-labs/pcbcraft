@@ -541,6 +541,20 @@ impl Registry {
         Ok(())
     }
 
+    /// [`Self::validate`] against `graph`, which must be built from this `project`'s current
+    /// sheets, occurrences and scope. Repeats no graph work.
+    pub(super) fn validate_with_graph(&self, project: &Project, graph: &Graph) -> Result<(), String> {
+        let mut validation = RegistryValidation::default();
+        while !validation.step_with_graph(self, project, Some(graph))? {}
+        Ok(())
+    }
+
+    /// Validate the registry an edit starts from. An unchanged snapshot that was validated
+    /// before only has its pairs checked; anything else is validated in full.
+    pub(super) fn validate_source(&self, project: &Project) -> Result<(), String> {
+        if self.has_records_proof(project) { self.validate_pairs() } else { self.validate(project) }
+    }
+
     /// Refresh the records proof against a graph already built by the transaction, without
     /// repeating byte metering when the candidate has unchanged registry bytes.
     pub(super) fn validate_records_against(&self, project: &Project, graph: &Graph) -> Result<(), String> {
@@ -665,8 +679,7 @@ impl Project {
                     .iter()
                     .find_map(|anchor| electrical.net_index_for_endpoint(self.anchor_endpoint(anchor)?).map(|index| electrical.net_name(index)))
                     .unwrap_or_else(|| "Unresolved net".into());
-                let anchor = network.anchors.first().and_then(|anchor| anchor.command_value(self));
-                serde_json::json!({"id":id,"anchor":anchor,"names":network.names,"name":display_name})
+                serde_json::json!({"id":id,"anchor":network.anchors.first(),"names":network.names,"name":display_name})
             })
             .collect();
         let mut result = serde_json::json!({"scope":self.net_scope(),"records":self.net_registry.records,"nets":nets});
@@ -791,6 +804,8 @@ mod tests {
                 name: format!("Class{index}"),
                 rules: Default::default(),
                 authored_intent: Default::default(),
+                clearance_to: Default::default(),
+                thermal: Default::default(),
             })
             .collect();
 

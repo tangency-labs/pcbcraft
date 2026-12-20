@@ -150,7 +150,7 @@ fn select_all_menu_and_shortcut_match_in_both_themes_and_widths() {
         let row = h.get_by_label("Select all").rect();
         assert!(h.ctx.content_rect().contains_rect(row));
         assert!(row.width() < 300.);
-        let key = h.ctx.format_shortcut(&SELECT_ALL);
+        let key = h.state().keymap.display_or_empty(crate::keymap::EDIT_SELECT_ALL);
         assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.job.text == key)));
         click(&mut h, "Select all");
@@ -401,7 +401,10 @@ fn compact_filter_rows_remain_reachable_and_do_not_overlap_properties() {
     let property = h.get_by_label("Collapse Properties").rect();
     let filters = h.get_by_label("Collapse Selection filters").rect();
     assert!(property.bottom() < filters.top());
-    assert!(h.get_by_label("Reset").rect().right() <= filters.right() + 1.0, "Reset must stay inside the narrow card");
+    assert!(
+        h.get_by_label("Reset").rect().right() <= h.get_by_label("Close Selection filters").rect().right() + 1.0,
+        "Reset must stay inside the narrow card"
+    );
     h.get_by_label("Select sheets").scroll_to_me();
     h.run();
     click(&mut h, "Select sheets");

@@ -17,7 +17,7 @@ pub(crate) enum Bridge {
 }
 
 /// Accept changed schematic membership through the same reviewed operation as GUI and MCP.
-fn accept_update(s: &mut Session) {
+pub(crate) fn accept_update(s: &mut Session) {
     let board = view(s).target.board;
     s.apply(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
     let token = s.cached_board_update().unwrap().plan_token;
@@ -56,7 +56,7 @@ pub(crate) fn bridged_split_with(bridge: Bridge, extra: impl FnOnce(&mut Session
     let (symbol_a, symbol_b) = (symbol(component), symbol(other_component));
     let wires: Vec<_> = s.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
     let board = view(&s).target.board;
-    s.apply_fixture(
+    s.apply(
         CONNECT_PINS,
         &json!({"from":{"symbol":symbol_a,"terminal":terminals.0},"to":{"symbol":symbol_b,"terminal":terminals.1},"expected_revision":s.revision()}),
     )
@@ -93,7 +93,7 @@ pub(crate) fn bridged_split_with(bridge: Bridge, extra: impl FnOnce(&mut Session
     }
     assert_eq!(shorts(&s, 0).len(), 0, "same intended net is a clean control before the split");
     for wire in added {
-        s.apply_fixture(DELETE_WIRE, &json!({"wire":wire,"expected_revision":s.revision()})).unwrap();
+        s.apply(DELETE_WIRE, &json!({"wire":wire,"expected_revision":s.revision()})).unwrap();
     }
     assert_eq!(shorts(&s, 0).len(), 0, "unaccepted schematic splits do not change board intent");
     accept_update(&mut s);
@@ -231,7 +231,7 @@ pub(crate) fn coincident_named_pads(count: usize, style: &str, opposite_side: bo
         let symbol = &projection.symbols()[0];
         let at = projection.terminal_position(symbol.terminals()[0]).unwrap();
         let symbol = symbol.id();
-        s.apply_fixture(
+        s.apply(
             crate::PLACE_FOOTPRINT,
             &json!({"board":board,"sheet":sheet.id(),"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},
             "x_nm":0,"y_nm":0,"expected_revision":s.revision()}),

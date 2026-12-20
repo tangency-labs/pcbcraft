@@ -192,9 +192,6 @@ impl Session {
     pub(crate) fn join_wires(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(JOIN_WIRES)?;
         self.refuse_stale(JOIN_WIRES, params)?;
-        let request = params;
-        let resolved = self.resolve_object_uuids(JOIN_WIRES, request)?;
-        let params = resolved.as_ref();
         self.validate_project_command(JOIN_WIRES, params)?;
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -220,7 +217,7 @@ impl Session {
                 .for_sheet(target)
                 .and_then(|sheet| sheet.junctions().find(|(_, at)| *at == join.at).map(|(id, _)| WireEndpoint::Junction(id).inspect()));
             self.publish_change(candidate, transaction.revision);
-            self.report_committed(JOIN_WIRES, request);
+            self.report_committed(JOIN_WIRES, params);
             reply["junction"] = json!(junction);
         }
         reply["revision"] = json!(self.revision);

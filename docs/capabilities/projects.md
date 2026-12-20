@@ -6,11 +6,17 @@
 
 - Compact Home cards start a New Schematic or New PCB in the chosen workspace.
 - New Project opens Untitled at once and a desktop first save names it after its folder/archive.
+- [New from Template…](../editor-guide.md#new-project-from-a-template) starts an independent project from any
+  saved one on desktop.
 - rename, open, save/save-as folders or `.pc`.
+- `pcbcraft-cli merge` combines two edited copies of a project from their common base, by hand or
+  as a Git merge driver for `.pc` packages. It lists conflicts and can settle them for one side. See
+  [Merge two copies of a project](../automation/command-line-merge.md).
 - Desktop `pcbcraft <path>` opens a project folder, `project.json` or `.pc` at startup and a failed
   open keeps Home usable.
-- Home's Example projects cards open fresh, unsaved copies of the bundled sensor-node and
-  dual-LED demos on desktop and in the browser; the first Save asks for a destination.
+- Home shows populated board previews for Sensor node, Dual LED flasher and STM32 LED Controller.
+  Each [example](../../examples/README.md) opens as a fresh, unsaved copy on desktop and in the
+  browser. The first Save asks for a destination.
 - Desktop Home remembers 12 recent projects with compact project cards with previews
   sized to the card width and reopen/remove/clear actions across restarts.
 - Save/Don't Save/Cancel before closing, New or Open replaces unsaved work.
@@ -18,10 +24,26 @@
   requests](../formats/native-project-storage.md#recovery-snapshots-and-timed-saves) in the recovery store, off
   by default or at 1, 5 or 10 minute intervals, with bounded retention and documented I/O failure
   limits.
+- [Startup and headless recovery
+  decisions](../formats/native-project-storage.md#opening-abandoned-work) open an unsaved copy or
+  explicitly discard an abandoned entry.
+- Browser [recovery of unsaved
+  work](../formats/native-project-storage.md#browser-recovery-of-unsaved-work): each tab keeps a copy
+  of its unsaved project in browser storage, and the next start offers Recover or Discard. A
+  download does not remove it; a full or unavailable store, or a browser without Web Locks, stops
+  recording with one notice.
+- Desktop [saved-version
+  history](../formats/native-project-storage.md#local-history-of-saved-versions) with headless list,
+  restore and export.
+- Desktop Version History has a Local History tab, which lists the saved versions above without Git
+  and restores one as a separate copy, and a Git History tab, which lists the Git commits and tags
+  that changed the project and restores one as an undoable edit, also [without a
+  window](../automation/headless-mcp.md#restore-a-version-from-git).
 - Opt-in timed Save for a dirty project with a destination (off by default).
 - Shared undo/redo.
 - Supported split document schemas remain readable under the [current project
-  layout](../formats/native-project-storage.md#compatibility-and-fixtures).
+  layout](../formats/native-project-storage.md#compatibility-and-fixtures). Each split JSON
+  document can be up to 18 MiB in a project folder or `.pc` archive.
 - Explicit CLI conversion copies the previous split layout to a new folder or package without
   changing the source.
 - [stable single-use sheet occurrences](../formats/sheet-occurrence-storage.md) survive hierarchy edits,
@@ -29,7 +51,7 @@
 
 ### Remaining scope
 
-- Local recovery of unsaved work: [#69](https://github.com/tangency-labs/pcbcraft/issues/69).
+- Browsing saved versions in the desktop and over MCP.
 
 ## Navigation
 
@@ -64,12 +86,11 @@
 ### Available
 
 - Saved layouts under File → Layouts, per-layout activation and management, naming dialogs,
-  confirmation before deletion and user-local save/reopen restoration, one Browser tree for
-  Sheets/Boards and their symbols, nets and footprints, navigation and selection within the focused
-  pane.
-- Ordinary Browser clicks retain the current workspace, with explicit context actions for
-  cross-workspace opening. Symbol, net and footprint rows frame their object on double click or
-  through Zoom to Selection in their context menu.
+  confirmation before deletion and user-local save/reopen restoration, a Browser that follows
+  the focused pane’s workspace and preserves each tree’s fold state.
+- Schematic sheets, symbols and nets in Schematic, and boards, footprints, pad-connected
+  nets and layers in PCB Layout. Double-click a symbol, schematic net or footprint to
+  frame it, or choose Zoom to Selection in its context menu.
 - Shared tree-row metrics and disclosure controls in Symbol/Footprint editors, and a closable,
   draggable header per split or detached pane, with no document tab strip in the main single view.
 - Drag-out creates a window in the same running instance, with same-window pane reordering that
@@ -123,7 +144,7 @@
 ### Available
 
 - Native folder/archive storage.
-- a routed ATtiny402/TMP102 sensor-node fixture and a secondary transistor flasher, with
+- a routed USB-C STM32G0/BME280 sensor-node fixture and a secondary transistor flasher, with
   command-built generators and offline dependencies.
 - Source builds for desktop/web.
 
@@ -139,7 +160,11 @@ Desktop saves write to the chosen folder/archive. App version 0.1.0 uses
 breaking older project layouts (see [release notes](../../CHANGELOG.md)).
 Browser uploads use current archives; downloads produce `.pc` and do not clear the dirty state
 because the browser cannot confirm a durable write, so the page's leave warning
-stays on until the project is replaced. The desktop Assistant and
+and the tab's recovery copy stay until the project is replaced. Browser recovery
+copies live in one browser profile's local storage, typically about 5 MB per site;
+they are not shared between browsers or devices, and clearing site data removes
+them. Recovery needs the Web Locks API, which browsers offer only on HTTPS or
+`localhost` pages. The desktop Assistant and
 local MCP listener are not available in the browser build.
 
 The board walkthrough, polished demo and fresh-user onboarding acceptance in [#90](https://github.com/tangency-labs/pcbcraft/issues/90)
@@ -150,8 +175,8 @@ Schematic, PCB layout, symbol and footprint editors share manual zoom up to
 102400%, with pointer-anchored wheel/pinch navigation and content-specific Fit.
 
 Home thumbnails prefer an available 3D board preview, then populated PCB layout,
-then schematic. The browser uses layout and schematic fallbacks while its 3D
-renderer remains unavailable. Preview preparation uses the existing bounded cache. Desktop 3D images are also
+then schematic. Browser Home thumbnails still use layout and schematic previews
+even when the 3D workspace is available. Preview preparation uses the existing bounded cache. Desktop 3D images are also
 cached in the user’s OS cache directory across app restarts. Changed document
 content or preview recipes regenerate the image. The disk cache keeps up to
 128 images and never writes into the project.

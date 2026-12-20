@@ -14,20 +14,19 @@ fn fixture() -> Session {
         s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
     let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|p| p.id()).collect();
-    s.apply_fixture(
+    s.apply(
         CONNECT_PINS,
         &json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
     )
     .unwrap();
     let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
     for id in &components {
-        s.apply_fixture(ASSIGN_FOOTPRINT,&json!({"component":id,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":s.revision()})).unwrap();
+        s.apply(ASSIGN_FOOTPRINT,&json!({"component":id,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":s.revision()})).unwrap();
     }
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
     s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
     for (index, id) in components.iter().enumerate() {
-        s.apply_fixture(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":id,"x_nm":index as i64*10_000_000,"y_nm":0,"expected_revision":s.revision()}))
-            .unwrap();
+        s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":id,"x_nm":index as i64*10_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
     s
 }
@@ -46,6 +45,7 @@ fn all(s: &Session) -> BoardSelection {
         tracks: board.tracks().iter().map(|t| t.id).collect(),
         vias: board.vias().iter().map(|v| v.id).collect(),
         zones: board.zones().iter().map(|z| z.id).collect(),
+        arcs: board.arc_tracks().iter().map(|a| a.id).collect(),
     }
 }
 /// Submit a duplicate at a distinct physical and schematic anchor with explicit source-sheet mapping.
@@ -62,6 +62,7 @@ fn paste_params(s: &Session, text: &str) -> Value {
 #[test]
 fn duplicated_footprints_and_circuit_are_one_atomic_edit() {
     let mut s = fixture();
+    crate::design_rules::tests::add_scoped_rules(&mut s);
     let before = s.snapshot().unwrap();
     let result = s.execute(COPY, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap();
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
@@ -69,6 +70,7 @@ fn duplicated_footprints_and_circuit_are_one_atomic_edit() {
     let fragment = BoardFragment::from_text(text).unwrap();
     assert_eq!(fragment.counts(), (2, 0, 0, 0));
     assert_eq!(fragment.circuits()[0].fragment.counts(), (2, 1, 0));
+    assert!(!text.contains("design_rules"));
     let params = paste_params(&s, text);
     s.apply(PASTE, &params).unwrap();
     let p = s.project().unwrap();
@@ -390,7 +392,7 @@ fn new_copper_shorts_reject_the_whole_batch() {
     let mut target = fixture();
     let ids: Vec<_> = target.project().unwrap().symbols().iter().map(|s| s.id()).collect();
     target
-        .apply_fixture(
+        .apply(
             CONNECT_PINS,
             &json!({"from":{"symbol":ids[0],"terminal":"1"},"to":{"symbol":ids[1],"terminal":"2"},"expected_revision":target.revision()}),
         )
@@ -459,15 +461,12 @@ fn multisheet_board_copy_keeps_explicit_schematic_destinations() {
     }
     let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
     for component in &components {
-        s.apply_fixture(ASSIGN_FOOTPRINT,&json!({"component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()})).unwrap();
+        s.apply(ASSIGN_FOOTPRINT,&json!({"component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()})).unwrap();
     }
     s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
     for (index, component) in components.iter().enumerate() {
-        s.apply_fixture(
-            PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"component":component,"x_nm":index as i64*10_000_000,"y_nm":0,"expected_revision":s.revision()}),
-        )
-        .unwrap();
+        s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":index as i64*10_000_000,"y_nm":0,"expected_revision":s.revision()}))
+            .unwrap();
     }
     let fragment = BoardFragment::capture(s.project().unwrap(), &all(&s), false).unwrap();
     assert_eq!(fragment.circuits().len(), 2);
@@ -525,7 +524,7 @@ fn physical_delete_does_not_require_a_live_schematic_counterpart() {
     let mut s = fixture();
     let symbol = s.project().unwrap().symbols()[0].id();
     let footprint = view(&s).footprints().next().unwrap().id;
-    s.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":s.revision()})).unwrap();
     let before = s.snapshot().unwrap();
     assert_eq!(view(&s).footprints().count(), 2);
     assert!(s.execute(CUT, &json!({"items":{"footprints":[footprint]},"expected_revision":s.revision()})).is_err());
@@ -544,7 +543,7 @@ fn component_reuse_refuses_removed_source_identities() {
     let mut s = fixture();
     let copied = s.execute(CUT, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap();
     let symbol = s.project().unwrap().symbols()[0].id();
-    s.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":s.revision()})).unwrap();
     s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let before = s.snapshot().unwrap();
     assert!(s.apply(PASTE, &json!({"text":copied["clipboard"],"reuse_components":true,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).is_err());
@@ -623,16 +622,16 @@ fn unsupported_internal_hierarchy_connections_refuse_copy_and_cut_without_loss()
         let a = p.endpoint_position(from).unwrap();
         let b = p.endpoint_position(to).unwrap();
         let bends = if a.x_nm != b.x_nm && a.y_nm != b.y_nm { vec![Point { x_nm: a.x_nm, y_nm: b.y_nm }] } else { vec![] };
-        s.apply_fixture(
+        s.apply(
             crate::DRAW_WIRE,
             &json!({"sheet":sheet.id(),"from":from.inspect(),"to":to.inspect(),"bends":bends,"auto_heal":false,"expected_revision":s.revision()}),
         )
         .unwrap();
     }
-    s.apply_fixture(ASSIGN_FOOTPRINT,&json!({"component":format!("component-{component}"),"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":s.revision()})).unwrap();
+    s.apply(ASSIGN_FOOTPRINT,&json!({"component":format!("component-{component}"),"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":s.revision()})).unwrap();
     let report = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
     s.apply(crate::APPLY_UPDATE, &json!({"plan_token":report["board_update_preview"]["plan_token"],"expected_revision":s.revision()})).unwrap();
-    s.apply_fixture(
+    s.apply(
         PLACE_ASSIGNED_FOOTPRINT,
         &json!({"component":format!("component-{component}"),"x_nm":20_000_000,"y_nm":0,"expected_revision":s.revision()}),
     )
@@ -669,4 +668,59 @@ fn circuit_copy_ignores_a_bus_label_over_a_dangling_stub() {
         }
     }
     assert_eq!(copied(&s), (pruned.0, pruned.1 + 1, pruned.2 + 1), "only the ordinary label keeps the stub and travels");
+}
+
+/// A destination without the copied circuit's project variable must refuse the paste atomically.
+#[test]
+fn board_paste_refuses_changed_electrical_expression_context() {
+    let mut source = fixture();
+    source
+        .apply(crate::parameters::SET, &json!({"scope":"project","name":"SIGNAL","value":"COPY_NET","expected_revision":source.revision()}))
+        .unwrap();
+    let project = source.project().unwrap();
+    let at = project.terminal_position(project.symbols()[0].terminals()[1]).unwrap();
+    source
+        .apply(
+            crate::net_labels::ADD,
+            &json!({"name":"${SIGNAL}","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":source.revision()}),
+        )
+        .unwrap();
+    let result = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+    let text = result["clipboard"].as_str().unwrap();
+    let mut destination = fixture();
+    let before = destination.snapshot().unwrap();
+    let error = destination.apply(PASTE, &paste_params(&destination, text)).unwrap_err();
+    assert!(error.to_string().contains("would change the electrical name"), "{error}");
+    assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+}
+
+/// Copy captures the original sheet's parameters so pasting to that sheet keeps the same name.
+#[test]
+fn board_clipboard_keeps_the_source_sheet_expression_context() {
+    let mut s = fixture();
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":s.revision()})).unwrap();
+    s.apply(crate::parameters::SET, &json!({"scope":"sheet","sheet":sheet,"name":"Title","value":"Copper","expected_revision":s.revision()}))
+        .unwrap();
+    let project = s.project().unwrap();
+    let at = project.terminal_position(project.symbols()[0].terminals()[1]).unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet":sheet,"name":"${SHEETNAME}-${TITLE}-${#}-${##}","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let accepted = s.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(
+        crate::board::update::APPLY_UPDATE,
+        &json!({"plan_token":accepted["board_update_preview"]["plan_token"],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let result = s.execute(COPY, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap();
+    let text = result["clipboard"].as_str().unwrap();
+    let fragment = BoardFragment::from_text(text).unwrap();
+    let captured = &fragment.circuits()[0].fragment.project;
+    let expected = format!("{}-Copper-1-2", s.project().unwrap().sheet_name());
+    assert_eq!(fragment.circuits()[0].source_page, Some((1, 2)));
+    assert_eq!(captured.resolved_net_name_on_page("${SHEETNAME}-${TITLE}-${#}-${##}", Some((1, 2))), expected);
+    s.apply(PASTE, &paste_params(&s, text)).unwrap();
 }

@@ -37,8 +37,7 @@ fn edit(session: &mut Session, command: &str, mut params: Value) {
         params["board"] = json!(board(session).target.board);
     }
     params["expected_revision"] = json!(session.revision());
-    let params = session.project().unwrap().editor_command_params(command, &params);
-    session.apply(command, params.as_ref()).unwrap();
+    session.apply(command, &params).unwrap();
 }
 
 /// Resolve only the explicit board registered in this project; schematic-only state is asserted separately.
@@ -94,12 +93,21 @@ fn terminal(project: &Project, part: &Part, number: &str) -> Terminal {
 }
 
 /// Draw an explicit hierarchy interface wire with an orthogonal path through public geometry APIs.
+/// Detour same-row connections below the resistor so a route from pin 2 back to
+/// the label cannot cross pin 1 and join it to the interface net.
 fn interface_wire(session: &mut Session, part: &Part, number: &str, endpoint: WireEndpoint) {
     let projection = session.project().unwrap().for_sheet(part.sheet).unwrap();
     let pin = terminal(&projection, part, number);
     let from = projection.terminal_position(pin).unwrap();
     let to = projection.endpoint_position(endpoint).unwrap();
-    let bends = if from.x_nm != to.x_nm && from.y_nm != to.y_nm { vec![Point { x_nm: from.x_nm, y_nm: to.y_nm }] } else { Vec::new() };
+    let bends = if from.x_nm == to.x_nm {
+        Vec::new()
+    } else if from.y_nm == to.y_nm {
+        let y_nm = from.y_nm + 2_540_000;
+        vec![Point { x_nm: from.x_nm, y_nm }, Point { x_nm: to.x_nm, y_nm }]
+    } else {
+        vec![Point { x_nm: from.x_nm, y_nm: to.y_nm }]
+    };
     edit(session, DRAW_WIRE, json!({"sheet":part.sheet.id(),"from":pin.inspect(),"to":endpoint.inspect(),"bends":bends,"auto_heal":false}));
 }
 
@@ -276,9 +284,7 @@ fn schematic_to_updatable_single_board_survives_flat_and_hierarchical_offline_wo
         assign(&mut session, &added, "resistor-0402", false);
         let package = session.project().unwrap().footprint_catalog().into_iter().find(|package| package.id == "resistor-0603").unwrap();
         let before_invalid = session.snapshot().unwrap();
-        let params = json!({"board":board(&session).target.board,"component":parts[0].component,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"1"},"expected_revision":session.revision()});
-        let params = before_invalid.editor_command_params(ASSIGN_FOOTPRINT, &params);
-        assert!(session.apply(ASSIGN_FOOTPRINT, params.as_ref()).is_err());
+        assert!(session.apply(ASSIGN_FOOTPRINT,&json!({"board":board(&session).target.board,"component":parts[0].component,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"1"},"expected_revision":session.revision()})).is_err());
         assert!(Arc::ptr_eq(&before_invalid, &session.snapshot().unwrap()));
         assign(&mut session, &parts[0], "resistor-0603", true);
         edit(

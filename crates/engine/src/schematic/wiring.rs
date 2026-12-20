@@ -38,18 +38,13 @@ impl PinNumber {
 }
 
 /// An exact terminal on a symbol, including each member of a shared contact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Terminal {
     pub(crate) symbol: u64,
     number: PinNumber,
 }
 
 impl Terminal {
-    /// Pair a resolved symbol with a validated pin token; existence is checked by the resolver.
-    pub(crate) const fn from_token(symbol: u64, number: PinNumber) -> Self {
-        Self { symbol, number }
-    }
-
     /// Return a placed symbol's terminals, one per pin of its definition, in pin order.
     pub(crate) fn for_symbol(symbol: u64, definition: &SymbolUnit) -> Vec<Self> {
         definition.pins.iter().filter_map(|pin| Some(Self { symbol, number: PinNumber::new(&pin.number)? })).collect()
@@ -87,7 +82,7 @@ impl Terminal {
 
 /// An explicit electrical endpoint. Ordinary coincident endpoints remain separate unless
 /// joined by a wire or an authored named contact marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WireEndpoint {
     Terminal(Terminal),
     Junction(u64),
@@ -143,6 +138,9 @@ pub struct Wire {
     pub(crate) ordinal: u64,
     pub(crate) endpoints: [WireEndpoint; 2],
     pub(crate) bends: Option<Vec<super::Point>>,
+    /// Reviewed-route intent: Clean Up Wires keeps a locked wire exactly as drawn. Other edits
+    /// do not check it yet; an edit that keeps the wire's ID keeps the lock.
+    pub(crate) locked: bool,
 }
 
 impl Wire {
@@ -177,12 +175,20 @@ impl Wire {
         self.bends.as_deref()
     }
 
+    /// Whether this wire is locked against Clean Up Wires.
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
     /// Publish the persistent identity, endpoints and authored geometry without display caches.
     pub(crate) fn inspect(&self) -> Value {
         let [from, to] = self.endpoints;
         let mut out = json!({"id": self.id(), "from": from.inspect(), "to": to.inspect()});
         if let Some(bends) = &self.bends {
             out["bends"] = json!(bends);
+        }
+        if self.locked {
+            out["locked"] = json!(true);
         }
         out
     }

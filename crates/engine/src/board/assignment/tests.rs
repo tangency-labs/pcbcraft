@@ -1,4 +1,5 @@
 use super::*;
+mod placement_pose;
 mod schematic_only;
 use crate::{
     PLACE_RESISTOR,
@@ -15,7 +16,7 @@ fn fixture() -> Session {
 
 /// Use a deliberately swapped map so tests detect accidental matching by pin number.
 fn choice(s: &Session) -> Value {
-    json!({"component":s.inspect()["project"]["components"][0]["uuid"], "library":"basic-components", "definition":"resistor-0402",
+    json!({"component":"component-1", "library":"basic-components", "definition":"resistor-0402",
         "definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":s.revision()})
 }
 
@@ -25,8 +26,9 @@ fn choice(s: &Session) -> Value {
 fn assignment_and_placement_are_independent_offline_transactions() {
     let mut s = fixture();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
-    let params = choice(&s);
-    let component = params["component"].clone();
+    let component = s.inspect()["project"]["components"][0]["id"].clone();
+    let mut params = choice(&s);
+    params["component"] = component.clone();
     s.apply(ASSIGN_FOOTPRINT, &params).unwrap();
     assert!(s.project().unwrap().board.footprints().is_empty());
     let assigned = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -46,7 +48,7 @@ fn assignment_and_placement_are_independent_offline_transactions() {
     }
     let mut deleted = Session::default();
     deleted.open_snapshot(s.snapshot().unwrap());
-    deleted.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":deleted.revision()})).unwrap();
+    deleted.apply(crate::DELETE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":deleted.revision()})).unwrap();
     assert!(deleted.project().unwrap().board.assignments.is_empty());
     assert!(deleted.project().unwrap().board.definitions.is_empty());
     let reopened = decode_packed(&encode_packed(s.snapshot().unwrap()).unwrap()).unwrap().project;
@@ -71,6 +73,7 @@ fn assignment_and_placement_are_independent_offline_transactions() {
 fn assignment_failures_are_atomic_and_placed_remaps_require_review() {
     let mut s = fixture();
     let mut params = choice(&s);
+    params["component"] = s.inspect()["project"]["components"][0]["id"].clone();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     for (field, value) in [
         ("mapping", json!({"1":"1","2":"1"})),
@@ -112,7 +115,8 @@ fn assignment_failures_are_atomic_and_placed_remaps_require_review() {
 #[test]
 fn unavailable_source_is_not_needed_for_pinned_assignment_or_placement() {
     let mut s = fixture();
-    let params = choice(&s);
+    let mut params = choice(&s);
+    params["component"] = s.inspect()["project"]["components"][0]["id"].clone();
     s.apply(ASSIGN_FOOTPRINT, &params).unwrap();
     let mut project = s.project().unwrap().clone();
     let board = Arc::make_mut(&mut project.board);
@@ -132,7 +136,7 @@ fn unavailable_source_is_not_needed_for_pinned_assignment_or_placement() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
     s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":params["component"],"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     assert_eq!(s.inspect()["project"]["board"]["footprints"][0]["definition_revision"], 19);
-    s.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":s.revision()})).unwrap();
+    s.apply(crate::DELETE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":s.revision()})).unwrap();
     assert!(s.project().unwrap().board.assignments.is_empty());
     assert!(s.project().unwrap().board.definitions.is_empty());
     s.apply("edit.undo", &json!({})).unwrap();
@@ -154,7 +158,8 @@ fn child_sheet_assignment_round_trips_and_deletes_with_its_component() {
     .unwrap();
     s.apply(PLACE_RESISTOR, &json!({"sheet":child.id(),"x_nm":10_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
-    let params = choice(&s);
+    let mut params = choice(&s);
+    params["component"] = s.inspect()["project"]["components"][0]["id"].clone();
     s.apply(ASSIGN_FOOTPRINT, &params).unwrap();
     let assigned = encode_documents(s.snapshot().unwrap()).unwrap();
     for (path, bytes) in &before {
@@ -200,7 +205,7 @@ fn alphanumeric_pad_ids_roundtrip_through_assignment_and_board_views() {
     let mut project = s.project().unwrap().clone();
     Arc::make_mut(&mut project.board).definitions.insert(definition.key(), Arc::new(definition.clone()));
     s.open_snapshot(Arc::new(project));
-    let component = s.inspect()["project"]["components"][0]["uuid"].clone();
+    let component = s.inspect()["project"]["components"][0]["id"].clone();
     let params = json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"B_2","2":"A1"},"expected_revision":s.revision()});
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     for mapping in [json!({"1":"A1","2":"A1"}), json!({"1":"A1","2":"MISSING"}), json!({"1":"A1","2":"bad pad"})] {
@@ -257,8 +262,7 @@ fn group_fixture() -> (Session, Vec<String>) {
         if index > 0 {
             session.apply(PLACE_RESISTOR, &json!({"x_nm":index*10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
         }
-        let inspected = session.inspect();
-        let component = inspected["project"]["components"].as_array().unwrap().last().unwrap()["uuid"].as_str().unwrap().to_owned();
+        let component = session.project().unwrap().components().last().unwrap().id();
         let mut params = choice(&session);
         params["component"] = json!(component);
         session.apply(ASSIGN_FOOTPRINT, &params).unwrap();
@@ -284,15 +288,6 @@ fn group_placement_preview_commit_history_and_offline_geometry_agree() {
     let before = session.snapshot().unwrap();
     let revision = session.revision();
     let params = json!({"components":components[1..],"x_nm":10_000_000,"y_nm":-5_000_000,"rotation":90,"expected_revision":revision});
-    let inspected = session.inspect();
-    let mut counter_request = params.clone();
-    counter_request["components"] =
-        Value::Array(inspected["project"]["components"].as_array().unwrap().iter().skip(1).map(|part| part["id"].clone()).collect());
-    // Command API version 2 addressing refuses display handles.
-    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
-    assert!(matches!(session.preview_footprint_placement(&counter_request), Err(CommandError::InvalidParams(_))));
-    assert!(matches!(session.apply(PLACE_ASSIGNED_FOOTPRINTS, &counter_request), Err(CommandError::InvalidParams(_))));
-    session.set_address_mode(crate::identity::AddressMode::HandleOrUuid);
     let preview = session.preview_footprint_placement(&params).unwrap();
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
@@ -387,7 +382,7 @@ fn placed_part_accepts_complete_package_change_and_names_mapping_errors() {
     session.apply(ASSIGN_FOOTPRINT, &change(&session, json!({"1":"1","2":"2"}))).unwrap();
     assert_eq!(session.revision(), revision + 1);
     let project = session.project().unwrap();
-    let id = project.resolve_object_uuid(uuid::Uuid::parse_str(&components[0]).unwrap()).unwrap().1;
+    let id: u64 = components[0].strip_prefix("component-").unwrap().parse().unwrap();
     let assignment = &project.board.assignments[&id];
     assert_eq!(assignment.key(), other.key());
     assert!(assignment.pending_update(project));
@@ -411,7 +406,7 @@ fn footprint_mapping_defaults_preserve_saved_choices_without_authoring_edits() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     let mut params = choice(&session);
     params["component"] = json!(component);
-    session.apply_fixture(ASSIGN_FOOTPRINT, &params).unwrap();
+    session.apply(ASSIGN_FOOTPRINT, &params).unwrap();
     assert_eq!(
         session.project().unwrap().default_footprint_mapping(&component, &package),
         Some(BTreeMap::from([("1".into(), "2".into()), ("2".into(), "1".into())]))

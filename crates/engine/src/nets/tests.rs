@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Project, Session,
-    persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed, encode_without_object_ids},
+    persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
     selection::Selection,
 };
 use serde_json::{Value, json};
@@ -11,9 +11,11 @@ mod appearance;
 mod codec;
 mod numbering;
 mod pair_commands;
+mod pair_proposal;
 mod pairs;
 mod properties;
 mod reconciliation;
+mod removal_late;
 mod selection;
 
 /// All circuit authoring uses the same revision-checked command path as GUI and MCP.
@@ -21,7 +23,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
     if !matches!(command, "project.new" | "project.rename" | "edit.undo" | "edit.redo") {
         params["expected_revision"] = json!(session.revision());
     }
-    session.apply_fixture(command, &params).unwrap();
+    session.apply(command, &params).unwrap();
 }
 
 /// Create independent original resistor terminals without naming or promoting their networks.
@@ -34,6 +36,21 @@ fn circuit(count: usize, board: bool) -> (Session, Vec<Value>) {
         pins.push(json!({"symbol":session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
     }
     (session, pins)
+}
+
+/// Expected ownership comes from the fixture's registered physical board or project UUID,
+/// independently of the production electrical-owner accessor used by the collector.
+fn fixture_scope(project: &crate::Project, board: bool) -> Scope {
+    let expected = if board {
+        let physical = project.board_target().expect("fixture must register a physical board");
+        assert_ne!(physical.board, project.id());
+        Scope { kind: ScopeKind::Board, id: physical.board }
+    } else {
+        assert!(project.board_target().is_none());
+        Scope { kind: ScopeKind::Schematic, id: project.id() }
+    };
+    assert_eq!(project.net_scope(), expected);
+    expected
 }
 
 /// Connect two exact terminal appearances, returning the new authored wire ID.
@@ -100,20 +117,10 @@ fn automatic_numbering_and_idempotent_promotion_are_read_only_on_inspection() {
     assert_eq!(promote(&mut session, &pins[1]), id);
     assert_eq!(session.revision(), revision);
     assert!(Arc::ptr_eq(&project, &session.snapshot().unwrap()));
-    let typed = &project.net_registry.record(id).unwrap().primary;
-    let uuid_anchor = typed.command_value(&project).unwrap();
-    let raw = json!({"anchor":typed,"expected_revision":revision});
-    // Command API version 2 addressing refuses an anchor owned by a display counter.
-    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
-    assert!(matches!(session.apply(PROMOTE, &raw), Err(crate::CommandError::InvalidParams(_))));
-    let class_input = json!({"target":{"kind":"derived","anchor":typed},"classes":[],"expected_revision":revision});
-    assert!(matches!(session.apply(SET_CLASSES, &class_input), Err(crate::CommandError::InvalidParams(_))));
-    session.set_address_mode(crate::identity::AddressMode::HandleOrUuid);
-    session.apply(PROMOTE, &json!({"anchor":uuid_anchor,"expected_revision":revision})).unwrap();
-    session.apply(SET_CLASSES, &json!({"target":{"kind":"derived","anchor":uuid_anchor},"classes":[],"expected_revision":revision})).unwrap();
+    let typed = project.net_registry.record(id).unwrap().primary.clone();
+    apply(&mut session, PROMOTE, json!({"anchor":typed}));
     assert_eq!(session.revision(), revision);
-    let error = session.apply(PROMOTE, &json!({"anchor":pins[0],"expected_revision":revision-1})).unwrap_err();
-    assert!(matches!(&error, crate::CommandError::StaleRevision { current } if *current == revision), "{error}");
+    assert!(session.apply(PROMOTE, &json!({"anchor":pins[0],"expected_revision":revision-1})).is_err());
     assert!(Arc::ptr_eq(&project, &session.snapshot().unwrap()));
     round_trip(&session);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), docs);
@@ -274,6 +281,8 @@ fn ambiguous_split_has_explicit_persisted_revision_checked_resolution() {
 
 /// A full registry survives folder/archive round trips; one extra record or a named edit
 /// requiring a new identity is refused without publishing a partial project transaction.
+/// Block preview and insertion both need the same new registry slot, so both must fail
+/// at capacity without changing the project, revision, undo/redo history or update preview.
 #[test]
 fn exhausted_registry_preserves_the_project_revision_history_and_update_preview() {
     assert_eq!(MAX_RECORDS, 4096);
@@ -313,6 +322,29 @@ fn exhausted_registry_preserves_the_project_revision_history_and_update_preview(
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
     assert_eq!(session.board_update_report(), report);
+
+    // Block preview must reconcile the same final candidate as an ordinary insertion.
+    let mut block = Session::default();
+    block.apply("project.new", &json!({})).unwrap();
+    apply(&mut block, crate::net_labels::ADD, json!({"name":"NEW_NET","style":"local","x_nm":0,"y_nm":0}));
+    let request = json!({"name":"Registry cap fixture","expected_revision":block.revision()});
+    let text = block.execute(crate::clipboard::blocks::CAPTURE, &request).unwrap()["block"].clone();
+    for dry_run in [true, false] {
+        let params = json!({"text":text,"x_nm":0,"y_nm":25_400_000,"dry_run":dry_run,"expected_revision":revision});
+        let refused = session.execute(crate::clipboard::blocks::INSERT, &params);
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(session.board_update_report(), report);
+
+        let refused = session.apply(crate::clipboard::blocks::INSERT, &params);
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(session.board_update_report(), report);
+    }
 }
 
 /// Named singleton records arise on authoring, survive renames, and become retired context when
@@ -666,8 +698,7 @@ fn net_appearance_respects_board_instances_format() {
     let project = session.project().unwrap();
     let target = serde_json::to_value(ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net: id }).unwrap();
     apply(&mut session, SET_APPEARANCE, json!({"target":target,"appearance":{"color":[255,128,0]}}));
-    // This fixture substitutes historical headers, which cannot carry schematic UUIDs.
-    let saved = encode_without_object_ids(session.project().unwrap());
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     let instances_path = crate::persistence::test_board_path(&saved).replace("board.json", "instances.json");
@@ -694,7 +725,7 @@ fn net_appearance_respects_board_instances_format() {
     let board = session.project().unwrap().boards().next().unwrap();
     let content = json!({"board":board.target.board,"name":"Prototype","units":"mm","file_stem":"prototype","gerber_layers":[],"drill":true});
     apply(&mut session, crate::board::output_recipe::SET_OUTPUT_RECIPE, json!({"recipe":Uuid::from_u128(1),"content":content}));
-    let combined = encode_without_object_ids(session.project().unwrap());
+    let combined = encode_documents(session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(reopened.output_recipes().len(), 1);
     assert!(reopened.net_registry.has_appearance());

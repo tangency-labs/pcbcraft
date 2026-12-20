@@ -278,7 +278,6 @@ fn codecs_refuse_wrong_versions_unknown_fields_and_limits() {
 fn lifecycle_file_is_optional_under_the_current_header_and_refused_under_older_ones() {
     let (mut session, _, draft, _) = placed();
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
-    let without_uuids = encode_documents(session.project().unwrap().without_held_ids()).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&before["project.json"]).unwrap()["format"], CURRENT);
     session.apply(ADOPT, &params(&session, &draft)).unwrap();
     let after = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -293,14 +292,10 @@ fn lifecycle_file_is_optional_under_the_current_header_and_refused_under_older_o
     assert!(decode_documents(&empty).unwrap_err().contains("assessment or policy count"));
     let overlay = edit_project_header(&after, |header| header["content_format"] = json!("pcbcraft-project/16"));
     assert!(decode_documents(&overlay).unwrap_err().contains("unknown field `content_format`"));
-    // Unshipped numbers are not board-folder formats, so without held UUIDs the board-folder
-    // registry refuses this project's layout_root before the envelope check names the format,
-    // while with held UUIDs the envelope rejects component UUIDs first.
+    // Unshipped numbers are not board-folder formats, so the board-folder registry refuses
+    // this project's layout_root before the envelope check names the format.
     for unshipped in ["pcbcraft-project/58", "pcbcraft-project/64"] {
         let header = edit_project_header(&before, |header| header["format"] = json!(unshipped));
-        let error = decode_documents(&header).unwrap_err();
-        assert!(error.contains(&format!("component uuids require {CURRENT}")), "{unshipped}: {error}");
-        let header = edit_project_header(&without_uuids, |header| header["format"] = json!(unshipped));
         let error = decode_documents(&header).unwrap_err();
         assert!(error.contains("layout_root requires a supported board-folder project format"), "{unshipped}: {error}");
     }

@@ -24,9 +24,8 @@ fn finishing_a_redraw_keeps_the_path_shown_in_its_preview() {
     s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":grid(14,12).x_nm,"y_nm":grid(14,12).y_nm,"expected_revision":s.revision()}))
         .unwrap();
     let pin = s.project().unwrap().symbols()[0].terminals()[0];
-    let params = json!({"from":grid(-10,0),"to":WireEndpoint::Terminal(pin).inspect(),"bends":[grid(10,0)],"expected_revision":s.revision()});
-    let params = s.project().unwrap().editor_command_params(DRAW_WIRE, &params);
-    s.apply(DRAW_WIRE, params.as_ref()).unwrap();
+    s.apply(DRAW_WIRE, &json!({"from":grid(-10,0),"to":WireEndpoint::Terminal(pin).inspect(),"bends":[grid(10,0)],"expected_revision":s.revision()}))
+        .unwrap();
     h.state_mut().browser.open = false;
     h.run();
     let before = h.state().session.snapshot().unwrap();
@@ -40,7 +39,7 @@ fn finishing_a_redraw_keeps_the_path_shown_in_its_preview() {
     let expected = vec![grid(-4, 0), grid(-4, 10), grid(10, 10)];
     let points: Vec<_> = expected.iter().map(|&p| screen(&h, p)).collect();
     assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,
-        egui::Shape::Path(path) if path.stroke.color==egui::epaint::ColorMode::Solid(pcbcraft_chrome::Tokens::get().accent) && path.points==points)));
+        egui::Shape::Path(path) if path.stroke.color==egui::epaint::ColorMode::Solid(pcbcraft_chrome::Tokens::drawing().accent) && path.points==points)));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     click_point(&mut h, grid(10, 10));
     assert_eq!(h.state().message, None);

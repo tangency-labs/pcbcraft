@@ -21,7 +21,7 @@ fn fixture() -> Session {
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["board"] = json!(session.project().unwrap().board_target().unwrap().board);
     params["expected_revision"] = json!(session.revision());
-    session.apply_fixture(command, &params).unwrap();
+    session.apply(command, &params).unwrap();
 }
 
 /// A refusal leaves all authored documents, the snapshot, revision and undo/redo authority intact.
@@ -31,7 +31,7 @@ fn refused(session: &mut Session, command: &str, mut params: Value) {
     let inspection = session.inspect();
     params["board"] = json!(before.board_target().unwrap().board);
     params["expected_revision"] = json!(revision);
-    let error = session.apply_fixture(command, &params).unwrap_err();
+    let error = session.apply(command, &params).unwrap_err();
     assert!(error.to_string().contains("locked"), "{command}: {error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
@@ -212,6 +212,42 @@ fn footprint_moves_rotations_and_alignment_cannot_carry_locked_tracks() {
         json!({"footprint":footprint,"x_nm":position.x_nm+1_000_000,"y_nm":position.y_nm,"rotation":0}),
     );
     assert_ne!(tests::view(&session).tracks()[0].start, pad);
+}
+
+/// A dry run of a footprint move that would drag a locked track is refused with the same error
+/// as the move itself, through `apply` and through `execute`, and changes nothing.
+#[test]
+fn footprint_move_dry_runs_refuse_locked_tracks_like_the_move() {
+    let mut session = tests::routed_fixture();
+    let (footprint, position, pad) = {
+        let footprint = tests::view(&session).footprints().next().unwrap();
+        (footprint.id.clone(), footprint.position, footprint.pads[0].center)
+    };
+    let layer = tests::copper_layers(&session)[0];
+    tests::route(&mut session, layer, &[pad, Point { x_nm: pad.x_nm, y_nm: pad.y_nm + 3_000_000 }]).unwrap();
+    let track = tests::view(&session).tracks()[0].id;
+    apply(&mut session, SET_COPPER_LOCKED, json!({"tracks":[track],"locked":true}));
+    let before = session.snapshot().unwrap();
+    let footprints: Vec<_> = tests::view(&session).footprints().map(|footprint| footprint.id).collect();
+    for (command, params) in [
+        (crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":position.x_nm+1_000_000,"y_nm":position.y_nm,"rotation":0})),
+        (crate::ALIGN_FOOTPRINTS, json!({"footprints":footprints,"mode":"left"})),
+    ] {
+        let mut params = params;
+        params["expected_revision"] = json!(session.revision());
+        let committed = session.apply(command, &params).unwrap_err().to_string();
+        params["dry_run"] = json!(true);
+        assert_eq!(session.apply(command, &params).unwrap_err().to_string(), committed, "{command} through apply");
+        assert_eq!(session.execute(command, &params).unwrap_err().to_string(), committed, "{command} through execute");
+        assert_eq!(session.execute_without_inspection(command, &params).unwrap_err().to_string(), committed, "{command} without inspection");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    // The lock is what refused it: unlocked, the same transform dry run is accepted and edits nothing.
+    apply(&mut session, SET_COPPER_LOCKED, json!({"tracks":[track],"locked":false}));
+    let unlocked = session.snapshot().unwrap();
+    let params = json!({"footprint":footprint,"x_nm":position.x_nm+1_000_000,"y_nm":position.y_nm,"rotation":0,"dry_run":true,"expected_revision":session.revision()});
+    assert_eq!(session.execute(crate::SET_FOOTPRINT_TRANSFORM, &params).unwrap()["dragged_tracks"]["count"], 1);
+    assert!(Arc::ptr_eq(&unlocked, &session.snapshot().unwrap()));
 }
 
 /// The lock extension retains format-17 mappings and a pending package choice alongside accepted history.

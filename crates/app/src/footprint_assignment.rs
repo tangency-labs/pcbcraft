@@ -539,7 +539,7 @@ impl PcbApp {
                 }
                 PLACE_ASSIGNED_FOOTPRINT
             };
-            match self.apply_editor_command(command, &params) {
+            match self.session.apply(command, &params) {
                 Ok(_) => {
                     self.message = None;
                     if assign && let Some(review) = edit.update_review.as_mut() {

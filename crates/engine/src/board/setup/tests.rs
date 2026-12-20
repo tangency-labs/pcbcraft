@@ -6,6 +6,10 @@ use std::sync::Arc;
 
 mod enums;
 mod integers;
+mod solder_mask;
+
+/// The board header written while the stackup records a solder mask entry.
+const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
 
 /// The reader's reason for refusing the stack fields under an older header.
 const STACK_REFUSAL: &str = "require board format 23";
@@ -49,7 +53,7 @@ fn technical_layer_builder_is_disposable_until_shared_command_adoption() {
 /// Supply the current revision as a GUI or headless MCP caller would.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply_fixture(command, &params).unwrap();
+    s.apply(command, &params).unwrap();
 }
 
 /// Read a candidate from public inspection instead of reconstructing stored records.
@@ -386,7 +390,7 @@ fn populated_initialization_explicitly_resolves_existing_copper_bindings() {
             } else {
                 params["mapping"] = json!({"1":"2","2":"1"});
             }
-            s.apply_fixture(PLACE_FOOTPRINT, &params).unwrap();
+            s.apply(PLACE_FOOTPRINT, &params).unwrap();
         }
         let layer = s.project().unwrap().boards().next().unwrap().layers()[0].id;
         apply(&mut s, crate::ADD_DRAWING, json!({"layer":layer,"points":[{"x_nm":0,"y_nm":0},{"x_nm":30_000_000,"y_nm":0}],"closed":false}));
@@ -632,18 +636,20 @@ fn initializing_a_created_board_keeps_its_outline_layer_identity() {
 fn saved_board(s: &Session) -> persistence::Documents {
     let documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let board: Value = serde_json::from_slice(&documents[&persistence::test_board_path(&documents)]).unwrap();
-    assert_eq!(board["format"], persistence::CURRENT_BOARD_FORMAT);
+    let masked = s.project().unwrap().board_setup().is_some_and(BoardSetup::has_solder_mask);
+    assert_eq!(board["format"], if masked { SOLDER_MASK_BOARD_FORMAT } else { persistence::CURRENT_BOARD_FORMAT });
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&documents).unwrap()).unwrap(), documents);
     documents
 }
 
-/// Replace the board header of saved documents, keeping its body.
+/// Replace the current or solder mask board header of saved documents, keeping its body.
 fn with_header(documents: &persistence::Documents, to: &str) -> persistence::Documents {
     let path = persistence::test_board_path(documents);
     let text = String::from_utf8(documents[&path].clone()).unwrap();
-    assert!(text.contains(persistence::CURRENT_BOARD_FORMAT));
+    let from = if text.contains(SOLDER_MASK_BOARD_FORMAT) { SOLDER_MASK_BOARD_FORMAT } else { persistence::CURRENT_BOARD_FORMAT };
+    assert!(text.contains(from));
     let mut changed = documents.clone();
-    changed.insert(path, text.replace(persistence::CURRENT_BOARD_FORMAT, to).into_bytes());
+    changed.insert(path, text.replace(from, to).into_bytes());
     changed
 }
 
@@ -737,16 +743,15 @@ fn board_format_23_carries_zone_outlines() {
         let layer = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
         let nets = s.project().unwrap().inspect_net_registry().unwrap();
         assert_eq!(nets["nets"].as_array().unwrap().len(), 1);
-        let anchor = nets["nets"][0]["anchor"].clone();
-        let project = s.project().unwrap();
-        let typed = crate::nets::Anchor::from_command_value(project, &anchor).unwrap();
-        typed.validate_form().unwrap();
-        assert_eq!(typed.scope, project.net_scope());
+        let anchor: crate::nets::Anchor = serde_json::from_value(nets["nets"][0]["anchor"].clone()).unwrap();
+        anchor.validate_form().unwrap();
+        assert_eq!(anchor.scope, s.project().unwrap().net_scope());
         apply(
             &mut s,
             crate::board::zones::ADD_ZONE,
             json!({
                 "layer":layer,
+                "options":crate::board::zones::Options::default(),
                 "points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}],
                 "target":{"kind":"derived","anchor":anchor}
             }),

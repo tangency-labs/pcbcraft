@@ -43,10 +43,22 @@ impl Network {
         })
     }
 
-    /// Preserve primary/fallback order while pruning lost/foreign-network keys. Refill only when
-    /// no stored anchor survives and the unique continuation needs a canonical replacement.
-    pub fn retained(&self, record: &Record) -> Result<Record, String> {
-        let surviving: Vec<_> = record.anchors().filter(|anchor| self.anchors.contains(*anchor)).cloned().collect();
+    /// Preserve primary/fallback order while pruning lost/foreign-network keys and following
+    /// caller-supplied anchor relocations. Refill only when no stored anchor survives and the
+    /// unique continuation needs a canonical replacement.
+    pub fn retained_with_anchors(&self, record: &Record, relocated: &BTreeMap<Anchor, Anchor>) -> Result<Record, String> {
+        let mut seen = BTreeSet::new();
+        let surviving: Vec<_> = record
+            .anchors()
+            .filter_map(|anchor| {
+                if self.anchors.contains(anchor) {
+                    Some(anchor.clone())
+                } else {
+                    relocated.get(anchor).filter(|mapped| self.anchors.contains(*mapped)).cloned()
+                }
+            })
+            .filter(|anchor| seen.insert(anchor.clone()))
+            .collect();
         if let Some(primary) = surviving.first() {
             Ok(Record { primary: primary.clone(), fallbacks: surviving.into_iter().skip(1).collect(), ..record.clone() })
         } else {
@@ -148,10 +160,17 @@ impl GraphBuilder {
         Ok(())
     }
 
-    /// Advance one graph-construction step, returning `Some(graph)` when complete.
+    /// Advance one graph-construction step over the project's own connectivity, building and
+    /// caching it on the first step if needed. Returns `Some(graph)` when complete.
     pub(super) fn step(&mut self, project: &Project) -> Result<Option<Graph>, String> {
+        self.step_over(project, project.borrowed_electrical_connectivity())
+    }
+
+    /// Advance one step over `connectivity`, which must be this project's topology. Only its
+    /// groups and authored names are read, so display names may still be missing.
+    fn step_over(&mut self, project: &Project, connectivity: &Connectivity) -> Result<Option<Graph>, String> {
         if let Some(&(index, next)) = self.pending_names.front() {
-            let names = project.borrowed_electrical_connectivity().net_names(index);
+            let names = connectivity.net_names(index);
             if let (Some(name), Some(network)) = (names.get(next), self.groups.get_mut(&Group::Connected(index))) {
                 network.names.insert(name.clone());
             }
@@ -164,7 +183,6 @@ impl GraphBuilder {
         }
         match self.phase {
             0 => {
-                project.borrowed_electrical_connectivity();
                 self.phase = 1;
             }
             1 => {
@@ -184,7 +202,7 @@ impl GraphBuilder {
                         id
                     }
                 };
-                let graph = project.borrowed_electrical_connectivity();
+                let graph = connectivity;
                 let scope = project.net_scope();
                 let sheet_id = sheet.sheet_id;
                 match self.substep {
@@ -314,12 +332,22 @@ impl Graph {
     /// Build from the existing complete project graph, deduplicating repeated physical-terminal
     /// appearances and including standalone authored labels/ports. Does not allocate net IDs.
     pub fn build(project: &Project) -> Result<Self, String> {
+        Self::build_over(project, project.borrowed_electrical_connectivity())
+    }
+
+    /// Build from `connectivity`, this project's topology, without touching its cached graph.
+    pub fn build_over(project: &Project, connectivity: &Connectivity) -> Result<Self, String> {
         let mut builder = GraphBuilder::default();
         loop {
-            if let Some(graph) = builder.step(project)? {
+            if let Some(graph) = builder.step_over(project, connectivity)? {
                 return Ok(graph);
             }
         }
+    }
+
+    /// Lookup an authored endpoint in its declaring sheet without reparsing a command target.
+    pub(super) fn endpoint_network(&self, sheet: SheetTarget, endpoint: WireEndpoint) -> Option<usize> {
+        self.endpoints.get(&(sheet.id(), endpoint)).and_then(|anchor| self.network(anchor))
     }
 
     /// Resolve a validated terminal/label/port command target in its explicit sheet context.

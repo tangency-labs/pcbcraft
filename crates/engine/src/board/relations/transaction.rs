@@ -2,7 +2,7 @@
 //! placement outputs; stage 3 may update relation records, never native geometry.
 
 use super::{
-    Kind, MAX_WITNESS_NM, Reference, State, Witness,
+    Kind, MAX_PERPENDICULAR_NM, MAX_WITNESS_NM, Reference, State, Witness,
     catalog::{self, Measure},
 };
 use crate::{CommandError, Project, Session, board::view::BoardTarget};
@@ -25,6 +25,8 @@ pub(crate) enum RelationStage {
 #[derive(Debug, Default)]
 pub(crate) struct RelationInput {
     pub(crate) review: bool,
+    /// Applying fewer changes than the ECO preview that supplied these choices.
+    pub(crate) narrowed: bool,
     pub(crate) choices: Vec<Choice>,
     pub(crate) explicit_poses: BTreeSet<u64>,
 }
@@ -49,7 +51,7 @@ enum RemapChoice {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 struct Loss {
     id: Uuid,
     refs: [Reference; 2],
@@ -67,6 +69,20 @@ struct Remap {
     after: Witness,
     #[serde(skip_serializing_if = "Option::is_none")]
     binding_change: Option<catalog::PadBindingChange>,
+}
+
+impl Remap {
+    /// True when two disclosed remaps describe the exact same reference change,
+    /// independent of their preview-local confirmation IDs.
+    fn same_effect(&self, other: &Self) -> bool {
+        self.relation == other.relation
+            && self.pick == other.pick
+            && self.old == other.old
+            && self.new == other.new
+            && self.before == other.before
+            && self.after == other.after
+            && self.binding_change == other.binding_change
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +115,30 @@ impl Disclosure {
         let may_omit = legacy && self.losses.is_empty() && self.remaps.is_empty();
         check_set(params.get("accept_loss"), self.losses.iter().map(|r| r.id), may_omit)?;
         check_set(params.get("confirm_remaps"), self.remaps.iter().map(|r| r.id), may_omit)
+    }
+
+    /// Check consent for a derived subset disclosure against what the current preview
+    /// already disclosed. Every loss and remap in `self` must have been disclosed in
+    /// `preview` with identical effect; otherwise refuse so the caller previews the subset.
+    pub(crate) fn consent_from_preview(&self, preview: Option<&Disclosure>, params: &Value) -> Result<(), CommandError> {
+        if self.losses.is_empty() && self.remaps.is_empty() {
+            return self.consent(params, true);
+        }
+        let Some(preview) = preview else {
+            return self.require_no_decisions();
+        };
+        if !self.losses.iter().all(|loss| preview.losses.contains(loss)) {
+            return self.require_no_decisions();
+        }
+        let mut expected_remaps = Vec::with_capacity(self.remaps.len());
+        for remap in &self.remaps {
+            let Some(disclosed) = preview.remaps.iter().find(|prior| prior.same_effect(remap)) else {
+                return self.require_no_decisions();
+            };
+            expected_remaps.push(disclosed.id);
+        }
+        check_set(params.get("accept_loss"), self.losses.iter().map(|r| r.id), false)?;
+        check_set(params.get("confirm_remaps"), expected_remaps.into_iter(), false)
     }
 
     /// Direct callers never get a token and cannot resubmit bare approvals.
@@ -202,8 +242,8 @@ impl Base {
 
 #[derive(Debug)]
 pub(crate) enum ReviewSlot {
-    GenericPrepared(super::commands::Generic),
-    Eco(crate::board::update::CachedPlan),
+    GenericPrepared(Box<super::commands::Generic>),
+    Eco(Box<crate::board::update::CachedPlan>),
 }
 
 /// Canonicalize the explicit choices and reject ambiguity before touching a private candidate.
@@ -231,6 +271,9 @@ pub(super) fn pick_literal(kind: Kind, measure: Measure) -> Result<(Option<i64>,
         (Kind::AlignH | Kind::AlignV, _) => Err(CommandError::InvalidParams("Align requires a zero pick projection.".into())),
         (Kind::Aligned, Measure::Aligned { distance_nm, .. }) if distance_nm > 0. => Ok((None, None)),
         (_, Measure::Projection { signed_nm, .. }) if signed_nm != 0 && signed_nm.abs() <= 2 * MAX_WITNESS_NM => {
+            Ok((Some(signed_nm.abs()), Some(signed_nm.signum() as i8)))
+        }
+        (_, Measure::Perpendicular { signed_nm, .. }) if signed_nm != 0 && signed_nm.abs() <= MAX_PERPENDICULAR_NM => {
             Ok((Some(signed_nm.abs()), Some(signed_nm.signum() as i8)))
         }
         _ => Err(error()),
@@ -285,7 +328,12 @@ pub(crate) fn verify_final_with_contacts(
         if let Some((base, prior)) = previous.zip(prior).filter(|(_, prior)| prior.refs == row.refs && matches!(prior.state, State::Ok {})) {
             for (pick, old_ref) in prior.refs.iter().enumerate() {
                 let offered = catalog::correspondence(base, &final_resolver, old_ref);
-                let choice = choices.remove(&(row.id, pick as u8));
+                // Deferring a package can restore the resolved original pick and binding.
+                // Ignore obsolete decisions before a redundant re-pick can rewrite the literal.
+                let choice = choices.remove(&(row.id, pick as u8)).filter(|choice| {
+                    let redirected = matches!(choice, RemapChoice::Repick { reference } if reference != old_ref);
+                    !input.narrowed || offered.as_ref() != Some(old_ref) || redirected
+                });
                 repick |= matches!(choice, Some(RemapChoice::Repick { .. }));
                 explicit_model |= matches!(choice, Some(RemapChoice::Correspond | RemapChoice::Repick { .. }));
                 let mut binding_change = None;

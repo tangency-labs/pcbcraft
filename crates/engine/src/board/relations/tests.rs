@@ -7,7 +7,7 @@ use super::{
 use crate::{
     CommandError, Project, Session,
     board::{self, update},
-    persistence::{Documents, decode_documents, encode_documents, test_board_path},
+    persistence::{Documents, decode_documents, decode_documents_with_relation_policy, encode_documents, test_board_path},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -249,7 +249,7 @@ fn a_cat_ref_transforms_and_closed_catalog() {
                 .collect();
             assert_eq!(corners, vec![expected[3], expected[2], expected[1], expected[0]]);
             let edges = available.iter().filter(|(r, _)| matches!(r, Reference::PadEdge {pad,..} if pad == &number)).count();
-            assert_eq!(edges, if angle % 90 == 0 && pad_turn % 90 == 0 { 4 } else { 0 });
+            assert_eq!(edges, 4, "a rectangle offers its four sides at any whole-degree turn");
         }
     }
     let mut p = base.clone();
@@ -319,8 +319,8 @@ fn a_cat_ref_ordered_measurement_and_refusal() {
     assert!(matches!(catalog::measure(&resolver, Kind::Gap, &[right,left]), Some(Measure::Projection {signed_nm,..}) if signed_nm == -gap));
 }
 
-/// F1 round-trips the original closed tags, adds no clipboard bytes, keeps the current board
-/// format, and drops the record once the final row has gone. Known driving rows,
+/// F1 round-trips the original closed tags, adds no clipboard bytes, saves board/96 while a
+/// relation exists, and drops the record and the header once the final row has gone. Known driving rows,
 /// unsupported headers and a null record are refused intact.
 #[test]
 fn a_format_p1_clipboard_and_driving_row_reader() {
@@ -336,7 +336,7 @@ fn a_format_p1_clipboard_and_driving_row_reader() {
     let docs = bytes(&s);
     let path = test_board_path(&docs);
     let board: Value = serde_json::from_slice(&docs[&path]).unwrap();
-    assert_eq!(board["format"], plain_format);
+    assert_eq!(board["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
     for (key, value) in [
         ("format", json!("pcbcraft-board/35")),
@@ -362,7 +362,7 @@ fn a_format_p1_clipboard_and_driving_row_reader() {
     let mut doc = docs.clone();
     doc.insert(path.clone(), serde_json::to_vec(&changed).unwrap());
     let untouched = doc.clone();
-    assert!(decode_documents(&doc).unwrap_err().contains("reference-only reader"));
+    assert!(decode_documents(&doc).unwrap_err().contains("format 80"));
     assert_eq!(doc, untouched);
     s.open_snapshot(decode_documents(&docs).unwrap());
     run(&mut s, EDIT, json!({"id":id,"edit":{"suppressed":true}})).unwrap();
@@ -386,12 +386,12 @@ fn a_format_p1_clipboard_and_driving_row_reader() {
     assert!(board.get("relations").is_none());
 }
 
-/// Relations are an optional board record, not a format: a board with relations keeps the current
-/// board format and reopens with the same relation and bytes. The pre-release
-/// board/39 and board/58 labels are unsupported, and deleting the last relation restores the
-/// plain bytes.
+/// A board with relations saves board/96 and reopens with the same relation and bytes. The
+/// pre-release board/39 and board/58 labels are unsupported, format 94 readable text and format
+/// 95 hatched zones take precedence over format 96, and deleting the last relation restores the
+/// plain header and bytes.
 #[test]
-fn a_format_relations_keep_the_board_format_and_reopen() {
+fn a_format_relations_select_board_96_and_reopen() {
     let mut s = fixture(false);
     let plain = bytes(&s);
     let a = pick(&mut s, 0, "fp.origin", None);
@@ -400,7 +400,8 @@ fn a_format_relations_keep_the_board_format_and_reopen() {
     let docs = bytes(&s);
     let path = test_board_path(&docs);
     let board: Value = serde_json::from_slice(&docs[&path]).unwrap();
-    assert_eq!(board["format"], serde_json::from_slice::<Value>(&plain[&path]).unwrap()["format"]);
+    assert_eq!(serde_json::from_slice::<Value>(&plain[&path]).unwrap()["format"], crate::persistence::CURRENT_BOARD_FORMAT);
+    assert_eq!(board["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
     assert!(board["relations"].is_object());
 
     let mut reopened = Session::default();
@@ -416,12 +417,12 @@ fn a_format_relations_keep_the_board_format_and_reopen() {
     let mut wrong_arity = board["relations"].clone();
     wrong_arity["relations"][0]["last_resolved"].as_array_mut().unwrap().pop();
     for (record, diagnostic) in [(out_of_bounds, "display witness"), (wrong_arity, "relations: invalid length")] {
-        for format in ["pcbcraft-board/39", "pcbcraft-board/58", crate::persistence::CURRENT_BOARD_FORMAT] {
+        for format in ["pcbcraft-board/39", "pcbcraft-board/58", crate::persistence::RELATIONS_BOARD_FORMAT] {
             let changed = json!({"format":format,"relations":record,"footprints":[]});
             let mut doc = docs.clone();
             doc.insert(path.clone(), serde_json::to_vec(&changed).unwrap());
             let error = decode_documents(&doc).unwrap_err();
-            if format == crate::persistence::CURRENT_BOARD_FORMAT {
+            if format == crate::persistence::RELATIONS_BOARD_FORMAT {
                 assert!(error.contains(diagnostic), "{format}: {error}");
             } else {
                 assert_eq!(error, format!("board.json: unsupported board format or incompatible setup: {format}"));
@@ -434,11 +435,154 @@ fn a_format_relations_keep_the_board_format_and_reopen() {
     doc.insert(path.clone(), serde_json::to_vec(&empty).unwrap());
     assert!(decode_documents(&doc).unwrap_err().contains("board relations"));
 
+    // Non-default silkscreen text_readability selects format 94 ahead of format 96 and carries
+    // the reference dimension; format 96 refuses text_readability, and turning it off returns 96.
+    let readable =
+        crate::board::silkscreen::Settings { text_readability: crate::board::silkscreen::TextReadability::BottomOrRight, ..Default::default() };
+    run(&mut reopened, crate::SET_SILKSCREEN, json!({"settings":readable})).unwrap();
+    let with_readable = bytes(&reopened);
+    let readable_board: Value = serde_json::from_slice(&with_readable[&path]).unwrap();
+    assert_eq!(readable_board["format"], crate::persistence::READABLE_TEXT_BOARD_FORMAT);
+    assert_eq!(readable_board["relations"], board["relations"]);
+    assert_eq!(encode_documents(decode_documents(&with_readable).unwrap()).unwrap(), with_readable);
+    let mut readable_as_96 = with_readable.clone();
+    let mut as_96 = readable_board;
+    as_96["format"] = json!(crate::persistence::RELATIONS_BOARD_FORMAT);
+    readable_as_96.insert(path.clone(), serde_json::to_vec(&as_96).unwrap());
+    assert!(decode_documents(&readable_as_96).unwrap_err().contains("silkscreen text_readability requires board format pcbcraft-board/94"));
+    run(&mut reopened, "edit.undo", json!(null)).unwrap();
+    assert_eq!(bytes(&reopened), docs);
+
     run(&mut reopened, DELETE, json!({"ids":[id]})).unwrap();
     assert_eq!(bytes(&reopened), plain);
+
+    // A hatched zone selects format 95 ahead of format 96 and carries the reference dimension;
+    // format 96 refuses hatched zones, and making the zone solid returns format 96.
+    let mut hatched = fixture(false);
+    let symbols = hatched.project().unwrap().symbols().iter().map(|sym| sym.id()).collect::<Vec<_>>();
+    run(&mut hatched, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"1"}})).unwrap();
+    run(&mut hatched, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})).unwrap();
+    let layer = crate::board::track::tests::copper_layers(&hatched)[0];
+    let net = hatched.project().unwrap().net_registry.records[0].id;
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
+    run(&mut hatched, crate::board::zones::ADD_ZONE, json!({"layer":layer,"net":net,"points":points})).unwrap();
+    let zone = hatched.project().unwrap().board.zones[0].id;
+    let solid = hatched.project().unwrap().board.zones[0].options.clone();
+    let a = pick(&mut hatched, 0, "fp.origin", None);
+    add(&mut hatched, "horizontal", origin(), a);
+    let ref_only = bytes(&hatched);
+    let hatch_path = test_board_path(&ref_only);
+    let ref_board: Value = serde_json::from_slice(&ref_only[&hatch_path]).unwrap();
+    assert_eq!(ref_board["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
+    let hatch_options = crate::board::zones::Options {
+        hatch: Some(crate::board::zones::Hatch { line_width_nm: 250_000, gap_nm: 3_000_000, angle_mdeg: 0 }),
+        ..solid.clone()
+    };
+    run(&mut hatched, crate::board::zones::SET_ZONE, json!({"zone":zone,"options":hatch_options})).unwrap();
+    let with_hatch = bytes(&hatched);
+    let hatched_board: Value = serde_json::from_slice(&with_hatch[&hatch_path]).unwrap();
+    assert_eq!(hatched_board["format"], crate::persistence::HATCHED_ZONE_BOARD_FORMAT);
+    assert_eq!(hatched_board["relations"], ref_board["relations"]);
+    assert_eq!(encode_documents(decode_documents(&with_hatch).unwrap()).unwrap(), with_hatch);
+    let mut hatched_as_96 = with_hatch.clone();
+    let mut as_96 = hatched_board;
+    as_96["format"] = json!(crate::persistence::RELATIONS_BOARD_FORMAT);
+    hatched_as_96.insert(hatch_path, serde_json::to_vec(&as_96).unwrap());
+    assert!(decode_documents(&hatched_as_96).unwrap_err().contains("hatched zones require board format pcbcraft-board/95"));
+    run(&mut hatched, crate::board::zones::SET_ZONE, json!({"zone":zone,"options":solid})).unwrap();
+    assert_eq!(bytes(&hatched), ref_only);
 }
 
-/// Pad and via marks share the current board format with a dimension on the marked pad. Mark edits do
+/// The compatibility reader upgrades #506-era boards without losing their dimensions. Disabling
+/// compatibility refuses the same records; neither policy permits pre-59 or future headers.
+#[test]
+fn a_format_early_relation_headers_follow_the_one_switch() {
+    use crate::persistence::{CURRENT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, RELATIONS_BOARD_FORMAT};
+    let mut s = fixture(false);
+    let plain = bytes(&s);
+    let a = pick(&mut s, 0, "fp.origin", None);
+    add(&mut s, "horizontal", origin(), a);
+    let docs = bytes(&s);
+    let path = test_board_path(&docs);
+    let board: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    let plain_board: Value = serde_json::from_slice(&plain[&path]).unwrap();
+    assert_eq!(plain_board["format"], CURRENT_BOARD_FORMAT);
+    assert_eq!(board["format"], RELATIONS_BOARD_FORMAT);
+    let edited = |source: &Documents, change: &dyn Fn(&mut Value)| {
+        let mut value: Value = serde_json::from_slice(&source[&path]).unwrap();
+        change(&mut value);
+        let mut documents = source.clone();
+        documents.insert(path.clone(), serde_json::to_vec_pretty(&value).unwrap());
+        documents
+    };
+    let refused = |format: &str| {
+        format!("{path}: reference-only relations require board format 82 or later (new saves use 96); {format} cannot carry a reference-only record")
+    };
+    let early_plain = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/59"));
+    let early_flagged = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/60"));
+    let early_protected = edited(&docs, &|board| {
+        board["format"] = json!("pcbcraft-board/68");
+        board["via_protection"] = json!("plugged");
+    });
+
+    for early in [&early_plain, &early_flagged, &early_protected] {
+        assert_eq!(decode_documents(early).is_ok(), READ_EARLY_RELATION_HEADERS);
+        let project = decode_documents_with_relation_policy(early, true).unwrap();
+        assert!(!crate::persistence::has_current_write_formats(early, &project));
+        let mut reopened = Session::default();
+        reopened.open_snapshot(project);
+        let saved = bytes(&reopened);
+        let saved_board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+        let early_board: Value = serde_json::from_slice(&early[&path]).unwrap();
+        assert_eq!(saved_board["format"], RELATIONS_BOARD_FORMAT);
+        assert_eq!(saved_board["relations"], early_board["relations"]);
+        assert_eq!(saved_board.get("via_protection"), early_board.get("via_protection"));
+        let upgraded = decode_documents(&saved).unwrap();
+        assert_eq!(upgraded.board.relations, s.project().unwrap().board.relations);
+        assert_eq!(encode_documents(upgraded.clone()).unwrap(), saved);
+        if early_board["format"] == "pcbcraft-board/60" {
+            assert!(upgraded.board.pad_override_format);
+        }
+        let error = decode_documents_with_relation_policy(early, false).unwrap_err();
+        assert_eq!(error, refused(early_board["format"].as_str().unwrap()));
+    }
+    let project = decode_documents_with_relation_policy(&early_plain, true).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(project);
+    assert_eq!(bytes(&reopened), docs);
+
+    for read_early in [true, false] {
+        let decode = |input: &Documents| decode_documents_with_relation_policy(input, read_early);
+        assert_eq!(encode_documents(decode(&plain).unwrap()).unwrap(), plain);
+        assert_eq!(encode_documents(decode(&docs).unwrap()).unwrap(), docs);
+        let marked = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/43"));
+        let error = decode(&marked).unwrap_err();
+        if read_early {
+            assert!(error.contains("pcbcraft-board/43 predates format 59"), "{error}");
+            assert!(error.contains("save a copy with a pre-96 release"), "{error}");
+        } else {
+            assert_eq!(error, refused("pcbcraft-board/43"));
+        }
+        let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
+        assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 96 requires a relations record"));
+        for newer in [&docs, &plain] {
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/98"));
+            assert!(decode(&raised).unwrap_err().contains("newer"));
+        }
+        // The waiver format keeps reference dimensions, and is written ahead of format 96.
+        let waived = edited(&docs, &|board| {
+            board["format"] = json!("pcbcraft-board/97");
+            board["waivers"] = json!([{"id":Uuid::from_u128(7),"kind":"courtyard_overlap","items":["footprint-1","footprint-2"],"at":{"x_nm":0,"y_nm":0},"reason":"Agreed"}]);
+        });
+        let project = decode(&waived).unwrap();
+        assert!(project.board.relations.is_some() && project.board.waivers.len() == 1);
+        let saved = encode_documents(project).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&saved[&path]).unwrap()["format"], "pcbcraft-board/97");
+        assert_eq!(decode(&saved).unwrap().board.relations, s.project().unwrap().board.relations);
+    }
+}
+
+/// Pad and via marks share format 96 with a dimension on the marked pad. Mark edits do
 /// not change the reference and invalidate an older Cut approval; new Cut previews refuse marks.
 #[test]
 fn a_format_board_43_marks_and_relations_round_trip_and_refuse_cut() {
@@ -472,7 +616,7 @@ fn a_format_board_43_marks_and_relations_round_trip_and_refuse_cut() {
     let saved = bytes(&s);
     let path = test_board_path(&saved);
     let stored: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(stored["format"], crate::persistence::CURRENT_BOARD_FORMAT);
+    assert_eq!(stored["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
     assert_eq!(stored["relations"]["relations"][0]["id"], id);
     assert_eq!(stored["test_points"], json!([{"target":pad,"flags":{"assembly":"top"}}, {"target":via,"flags":{"fabrication":"bottom"}}]));
     let mut reopened = Session::default();
@@ -525,10 +669,8 @@ fn a_legacy_project_six_keeps_project_json_across_relation_add_and_delete() {
     let with_relation = bytes(&s);
     assert_eq!(with_relation[crate::persistence::ENTRY_POINT], before[crate::persistence::ENTRY_POINT]);
     let path = test_board_path(&with_relation);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&with_relation[&path]).unwrap()["format"],
-        serde_json::from_slice::<Value>(&before[&path]).unwrap()["format"]
-    );
+    assert_eq!(serde_json::from_slice::<Value>(&before[&path]).unwrap()["format"], crate::persistence::CURRENT_BOARD_FORMAT);
+    assert_eq!(serde_json::from_slice::<Value>(&with_relation[&path]).unwrap()["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
     assert_eq!(encode_documents(decode_documents(&with_relation).unwrap()).unwrap(), with_relation);
 
     run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
@@ -845,10 +987,10 @@ fn sliced_track_ids(n: u128) -> Vec<Uuid> {
     (1..=n).map(Uuid::from_u128).collect()
 }
 
-/// This exact bundle is the source witness for the separate #443 reader. Here we only
-/// qualify the current reader on the lowest supported board format (board/1 with an optional
-/// relations record). Saving adopts the current project and board formats; the board keeps its
-/// relation, and re-encoding is byte-stable.
+/// This exact bundle is the source witness for the separate #443 reader. Its board/1 header
+/// cannot carry relations, so the bundle as stored is refused; with only the header raised to
+/// the board/59 used by #506 it is read. Saving adopts the current project format and board/96
+/// and preserves the original relation through another reopen.
 #[test]
 fn a_format_intact_f1_fixture_for_baseline_reader_qualification() {
     const ROOT: &str = "sheets/00000000-0000-4000-8000-000000000003.json";
@@ -857,17 +999,24 @@ fn a_format_intact_f1_fixture_for_baseline_reader_qualification() {
         ("board.json".into(), include_bytes!("../../../tests/fixtures/f1-intact/board.json").to_vec()),
         (ROOT.into(), include_bytes!("../../../tests/fixtures/f1-intact/sheets/00000000-0000-4000-8000-000000000003.json").to_vec()),
     ]);
+    let fixture_board: Value = serde_json::from_slice(&docs["board.json"]).unwrap();
+    assert_eq!(fixture_board["format"], "pcbcraft-board/1");
+    assert_eq!(
+        decode_documents_with_relation_policy(&docs, true).unwrap_err(),
+        "board.json: pcbcraft-board/1 predates format 59 and cannot carry reference-only relations here; open and save a copy with a pre-96 release that supports reference dimensions, then reopen it"
+    );
+    let mut docs = docs;
+    let raised = String::from_utf8(docs["board.json"].clone()).unwrap().replacen("pcbcraft-board/1", "pcbcraft-board/59", 1);
+    docs.insert("board.json".into(), raised.into_bytes());
     let mut s = Session::default();
-    s.open_snapshot(decode_documents(&docs).unwrap());
+    s.open_snapshot(decode_documents_with_relation_policy(&docs, true).unwrap());
     let saved = bytes(&s);
     assert_eq!(
         serde_json::from_slice::<Value>(&saved[crate::persistence::ENTRY_POINT]).unwrap()["format"],
         crate::persistence::CURRENT_PROJECT_FORMAT
     );
     let saved_board: Value = serde_json::from_slice(&saved[&test_board_path(&saved)]).unwrap();
-    let fixture_board: Value = serde_json::from_slice(&docs["board.json"]).unwrap();
-    assert_eq!(fixture_board["format"], "pcbcraft-board/1");
-    assert_eq!(saved_board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
+    assert_eq!(saved_board["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
     assert_eq!(saved_board["relations"], fixture_board["relations"]);
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let list = run(&mut s, LIST, json!({})).unwrap();
@@ -1038,6 +1187,7 @@ fn a_eco_compat_lazy_checked_and_target() {
                     "plan_token":plan_token,"revision":revision,"project":target.project,"board":target.board,
                     "source":{"capture_id":capture_id,"content_digest":content_digest},
                     "changes":{"components":[{"kind":"removed","component":component}],"removed_nets":[],"added_nets":[],"blockers":[]},
+                    "change_choices":[{"id":1}],
                     "can_apply":true,
                     "component_details":{(format!("component-{component}")):{
                         "accepted":{"library":"basic-components","definition":"resistor","revision":3,"reference":"R3","value":"R",
@@ -1131,9 +1281,9 @@ fn a_preview_first_eco_requires_both_decisions() {
     assert_eq!(transaction::certify(s.snapshot().unwrap()).unwrap(), r["candidate_digest"].as_str().unwrap());
 }
 
-/// Reference rows compose with native arc-bearing reads/saves, but do not broaden edit eligibility.
+/// Reference rows compose with native arc-bearing reads/saves and stay editable beside the arc.
 #[test]
-fn a_format_arc_read_save_and_edit_refusal() {
+fn a_format_arc_read_save_and_edit() {
     let mut s = board::track::tests::routed_fixture();
     let a = pick(&mut s, 0, "fp.origin", None);
     let row = add(&mut s, "horizontal", origin(), a);
@@ -1149,13 +1299,103 @@ fn a_format_arc_read_save_and_edit_refusal() {
     let saved = bytes(&s);
     s.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(bytes(&s), saved);
-    let err = unchanged(&mut s, |s| run(s, EDIT, json!({"id":row,"edit":{"suppressed":true}})));
-    assert_eq!(err.details()["reason"], "arc_board");
-    assert_eq!(err.to_string(), board::arc::UNSUPPORTED);
+    let arcs = s.project().unwrap().board.arcs.clone();
+    run(&mut s, EDIT, json!({"id":row,"edit":{"suppressed":true}})).unwrap();
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "suppressed");
+    assert_eq!(s.project().unwrap().board.arcs, arcs);
+    s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(bytes(&s), saved);
 }
 
-/// Real native alignment and quarter turns remeasure only; a non-quarter turn discloses loss.
+/// Relation-bearing arc boards allow move, delete, cut, paste, transform and relation edits,
+/// surface `would_lose` (rather than masking it as `arc_board`) when deleting or cutting a
+/// relation-referenced footprint without changing arcs, and keep the `arc_board` refusal for
+/// commands without arc support.
+#[test]
+fn a_format_arc_relations_allow_unchanged_arc_edits_and_disclose_loss() {
+    let mut s = board::track::tests::routed_fixture();
+    let layer = board::track::tests::copper_layers(&s)[0];
+    let target = s.project().unwrap().board_target().unwrap();
+    let pt = |x_nm, y_nm| crate::Point { x_nm, y_nm };
+    board::track::tests::route(&mut s, layer, &[pt(0, 15_000_000), pt(5_000_000, 15_000_000)]).unwrap();
+    let track1 = s.project().unwrap().board.tracks[0].id;
+    board::track::tests::route(&mut s, layer, &[pt(10_000_000, 15_000_000), pt(15_000_000, 15_000_000)]).unwrap();
+    let track2 = s.project().unwrap().board.tracks.iter().find(|t| t.id != track1).unwrap().id;
+    let referenced_fp = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+    let unreferenced_fp = format!("footprint-{}", s.project().unwrap().board.footprints()[2].id);
+    let a = pick(&mut s, 0, "fp.origin", None);
+    let row = add(&mut s, "horizontal", origin(), a);
+    run(
+        &mut s,
+        board::arc::SET_ARCS,
+        json!({
+            "board": target.board,
+            "arcs": [{
+                "id": Uuid::from_u128(23),
+                "layer": layer,
+                "width_nm": 250_000,
+                "center": {"x_nm": 0, "y_nm": 35_000_000},
+                "start": {"x_nm": 5_000_000, "y_nm": 35_000_000},
+                "end": {"x_nm": 0, "y_nm": 40_000_000},
+                "direction": "clockwise"
+            }]
+        }),
+    )
+    .unwrap();
+    let arcs_before = s.project().unwrap().board.arcs.clone();
+
+    // Unchanged-arc pcb.move_items succeeds on a relation-bearing arc board.
+    run(&mut s, board::movement::MOVE_ITEMS, json!({"board":target.board,"items":{"tracks":[track1]},"dx_nm":1_000_000,"dy_nm":0})).unwrap();
+    let moved = s.project().unwrap().board.tracks.iter().find(|t| t.id == track1).unwrap();
+    assert_eq!(moved.start.x_nm, 1_000_000);
+    assert_eq!(moved.end.x_nm, 6_000_000);
+    assert_eq!(s.project().unwrap().board.arcs, arcs_before);
+
+    // Unchanged-arc pcb.copy + pcb.paste succeeds on a relation-bearing arc board.
+    let copied = run(&mut s, board::clipboard::COPY, json!({"board":target.board,"items":{"tracks":[track1]}})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap().to_owned();
+    let before_tracks = s.project().unwrap().board.tracks.len();
+    run(&mut s, board::clipboard::PASTE, json!({"board":target.board,"text":text,"x_nm":0,"y_nm":22_000_000})).unwrap();
+    assert_eq!(s.project().unwrap().board.tracks.len(), before_tracks + 1);
+    let pasted_track = s.project().unwrap().board.tracks.iter().find(|t| t.id != track1 && t.id != track2).unwrap().id;
+    assert_eq!(s.project().unwrap().board.arcs, arcs_before);
+
+    // Unchanged-arc pcb.cut succeeds on a relation-bearing arc board.
+    let cut = run(&mut s, board::clipboard::CUT, json!({"board":target.board,"items":{"tracks":[track2]}})).unwrap();
+    assert!(cut["clipboard"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(!s.project().unwrap().board.tracks.iter().any(|t| t.id == track2));
+    assert_eq!(s.project().unwrap().board.arcs, arcs_before);
+
+    // Unchanged-arc pcb.delete_items succeeds for tracks and unreferenced footprints.
+    run(&mut s, board::clipboard::DELETE, json!({"board":target.board,"items":{"tracks":[pasted_track]}})).unwrap();
+    assert!(!s.project().unwrap().board.tracks.iter().any(|t| t.id == pasted_track));
+    run(&mut s, board::clipboard::DELETE, json!({"board":target.board,"items":{"footprints":[unreferenced_fp]}})).unwrap();
+    assert_eq!(s.project().unwrap().board.footprints().len(), 2);
+    assert_eq!(s.project().unwrap().board.arcs, arcs_before);
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "reference");
+
+    // Deleting or cutting a relation-referenced footprint without deleting an arc discloses
+    // `would_lose` instead of masking it as `arc_board`.
+    for cmd in [board::clipboard::DELETE, board::clipboard::CUT] {
+        let err = unchanged(&mut s, |s| run(s, cmd, json!({"board":target.board,"items":{"footprints":[referenced_fp]}})));
+        assert_eq!(err.details()["reason"], "would_lose", "{cmd}: {err:?}");
+        assert_eq!(err.details()["rows"][0]["id"], row);
+    }
+
+    // Other board and relation edits run too, and leave the arcs alone.
+    let fp1 = format!("footprint-{}", s.project().unwrap().board.footprints()[1].id);
+    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":fp1,"x_nm":9_000_000,"y_nm":2_000_000,"rotation":0})).unwrap();
+    run(&mut s, EDIT, json!({"id":row,"edit":{"suppressed":true}})).unwrap();
+    assert_eq!(s.project().unwrap().board.arcs, arcs_before);
+
+    // A command without arc support still refuses with `arc_board`.
+    let merge = json!({"board":target.board,"tracks":[track1, Uuid::from_u128(24)]});
+    let err = unchanged(&mut s, |s| run(s, crate::MERGE_TRACKS, merge));
+    assert_eq!(err.details()["reason"], "arc_board");
+}
+
+/// Real native alignment and turns remeasure only: a quarter turn changes the projection axis,
+/// any other whole-degree turn measures across the slanted edge, and none discloses a loss.
 #[test]
 fn a_preview_edge_align_and_reference_axis_turn_without_follow() {
     let mut s = fixture(false);
@@ -1178,9 +1418,12 @@ fn a_preview_edge_align_and_reference_axis_turn_without_follow() {
     run(&mut s, APPLY, decision(&p)).unwrap();
     assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["axis"], "y");
     let p = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform(0, y, 37));
+    assert_eq!(p["disclosure"]["losses"], json!([]));
     run(&mut s, APPLY, decision(&p)).unwrap();
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["kind"], "perpendicular");
     run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform(0, y, 0)).unwrap();
-    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "lost");
+    let row = run(&mut s, LIST, json!({})).unwrap()["relations"][0].clone();
+    assert_eq!((&row["status"], &row["measure"]["axis"]), (&json!("reference"), &json!("x")));
     assert_eq!(s.project().unwrap().board.footprints()[2], p0);
 }
 
@@ -1216,7 +1459,8 @@ fn a_preview_edge_quarter_turn_repick_repairs_ordered_gap() {
     let observer: Arc<Observe> = Arc::default();
     s.observe_edits(Some(observer.clone()));
     let moved = &original[1];
-    let native = json!({"footprint":format!("footprint-{}",moved.id),"x_nm":moved.x_nm,"y_nm":moved.y_nm,"rotation":90});
+    // A flip turns no edge-to-edge partner, so the quarter turn takes the gap out of parallel.
+    let native = json!({"footprint":format!("footprint-{}",moved.id),"x_nm":moved.x_nm,"y_nm":moved.y_nm,"rotation":90,"side":"back"});
     let loss = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, native.clone());
     let lost = s.checked_generic_candidate().unwrap().clone();
     let history = loss["disclosure"]["losses"][0]["last_resolved"].clone();
@@ -1261,7 +1505,7 @@ fn a_preview_edge_quarter_turn_repick_repairs_ordered_gap() {
     assert_eq!(remap["after"], json!(measured.witnesses()[1]));
     assert_eq!(lost.board.footprints(), candidate.board.footprints());
     let mut expected_poses = original;
-    expected_poses[1].rotation = 90;
+    (expected_poses[1].rotation, expected_poses[1].bottom) = (90, true);
     assert_eq!(candidate.board.footprints(), expected_poses.as_slice());
     let expected_disclosed: Vec<_> =
         expected_poses[..2].iter().map(|f| json!({"fp":f.id,"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":f.rotation,"bottom":f.bottom})).collect();
@@ -1400,12 +1644,14 @@ fn a_drc_relation_advisory_matches_sync_resumable_and_captured_history() {
     let first = pick(&mut s, 0, "fp.origin", None);
     let second = pick(&mut s, 1, "fp.origin", None);
     let edge = pick(&mut s, 2, "pad.edge", Some("1"));
-    let live = add(&mut s, "aligned", origin(), first.clone());
+    let parallel = pick(&mut s, 1, "pad.edge", Some("1"));
+    let live = add(&mut s, "aligned", origin(), first);
     let suppressed = add(&mut s, "horizontal", origin(), second.clone());
     run(&mut s, EDIT, json!({"id":suppressed,"edit":{"suppressed":true}})).unwrap();
-    let lost = add(&mut s, "point_edge", first, edge);
+    // Flipping one edge out of parallel loses the gap (a flip turns no partner).
+    let lost = add(&mut s, "gap", parallel, edge);
     let f = &s.project().unwrap().board.footprints()[2];
-    let transform = json!({"footprint":format!("footprint-{}",f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":37});
+    let transform = json!({"footprint":format!("footprint-{}",f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":37,"side":"back"});
     let review = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform);
     let witness = &review["disclosure"]["losses"][0]["last_resolved"];
     run(&mut s, APPLY, decision(&review)).unwrap();
@@ -1751,45 +1997,327 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
     }
 }
 
-/// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `076617f63e8d`.
+/// Check that existing contracts differ from the retained base only in the compatibility
+/// cases below, including optional net-class clearances. For `pcb.add_tracks`, allow the
+/// `segment_widths_nm` guard and the optional `remove_loops`, `remove_vias` and `dry_run`
+/// booleans, but no other parameter drift.
+/// The fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
+/// update and `annotate.preview.options`. The zone layer selectors (#1062) raise the version to 3.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
     let frozen = include_bytes!("base-command-contracts.json");
-    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "f7777bc639423be298bc4de8facc46a8496a9e0e4af71284570953ec1c509f12");
+    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "eb8b26560c267d3c5222ed95972591961326061b0836bac70dc807ee39a9b8a4");
     let base: Value = serde_json::from_slice(frozen).unwrap();
     let current: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
     let described: Vec<_> = crate::CATALOG.iter().map(crate::Command::to_json).collect();
     crate::command_api::check_snapshot(&current, "commands", &described, crate::command_api::COMMAND_API_VERSION).unwrap();
     let arms = current["commands"][PREVIEW]["params"]["properties"]["intent"]["oneOf"].as_array().unwrap();
     let mut seen = std::collections::BTreeSet::new();
-    assert_eq!(arms.len(), 17);
+    assert_eq!(arms.len(), 19);
     for arm in arms {
         let id = arm["properties"]["command"]["const"].as_str().unwrap();
         assert!(seen.insert(id));
-        let mut native = base["commands"][id]["params"].clone();
+        let mut native = current["commands"][id]["params"].clone();
         native["properties"].as_object_mut().unwrap().remove("expected_revision");
+        native["properties"].as_object_mut().unwrap().remove("dry_run");
         native["required"].as_array_mut().unwrap().retain(|p| p != "expected_revision");
         assert_eq!(arm["properties"]["params"], native, "nested native contract drift: {id}");
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
-    assert_eq!(base["command_api_version"], current["command_api_version"]);
+    // The zone layer selectors (#1062) raised the API version from the retained base's 2, and
+    // the check command's exclusive-selection oneOf raised it again to 4.
+    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
+    // Assembly is absent from the frozen base. Check both current output contracts directly.
+    let assembly = &current["commands"][crate::EXPORT_ASSEMBLY]["params"]["properties"];
+    let fabrication = &current["commands"][board::fabrication::EXPORT_FABRICATION]["params"]["properties"];
+    assert_eq!(assembly.get("configuration").unwrap(), fabrication.get("configuration").unwrap());
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
+        without_graphics(&mut now);
+        if name.as_str() == crate::ADD_TRACKS {
+            let params = now["params"].as_object_mut().unwrap();
+            assert!(params["properties"].as_object_mut().unwrap().remove("segment_widths_nm").is_some());
+            assert!(params.remove("if").is_some());
+            assert!(params.remove("then").is_some());
+        }
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            // Final pose is optional for single assigned placement (#841).
+            crate::PLACE_ASSIGNED_FOOTPRINT => {
+                assert_eq!(props.remove("rotation"), Some(json!({"type":"integer","minimum":0,"maximum":359})));
+                assert_eq!(props.remove("side"), Some(json!({"type":"string","enum":["front","back"]})));
+            }
+            // Composed pin-number column list and optional separator (#916).
+            crate::library::sources::PREVIEW_PIN_TABLE => {
+                // Optional captured symbol for the pin-table re-import difference preview.
+                assert_eq!(props.remove("item"), Some(json!({"type": "object"})), "{name}");
+                let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
+                assert_eq!(mapping.remove("number_separator"), Some(json!({"type": "string", "maxLength": 8})));
+                let col = json!({"type": "integer", "minimum": 0, "maximum": 63});
+                assert_eq!(
+                    mapping.insert("number".into(), col.clone()),
+                    Some(json!({"oneOf": [col.clone(), {"type": "array", "minItems": 1, "maxItems": 8, "items": col}]}))
+                );
+            }
+            crate::library::check::CHECK => {
+                // The optional mixed-contact warning (#968) adds one severity override. Only the
+                // new rules are removed, so any other change to the check's contract still shows as drift.
+                let severity = props["severity"]["properties"].as_object_mut().unwrap();
+                assert!(severity.remove("symbol.contact.mixed").is_some());
+                // The optional missing-courtyard warning adds one more override the same way.
+                assert!(severity.remove("footprint.courtyard.missing").is_some());
+                for rule in ["pad.annular_ring.plated", "hole.annular_ring.non_plated", "pad.paste.area_ratio"] {
+                    assert!(severity.remove(rule).is_some(), "missing optional rule {rule}");
+                }
+            }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
+                assert!(props.remove("exclude_changes").is_some());
             }
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+                assert!(props.remove("exclude_changes").is_some());
+            }
+            crate::netlist::COMPARE_NETLIST => {
+                assert!(props.remove("inputs").is_some());
+                assert!(props.remove("pin_map").is_some());
+                assert!(props.remove("report").is_some());
+                let params = now["params"].as_object_mut().unwrap();
+                assert_eq!(params.remove("oneOf"), Some(json!([{"required":["netlist"]}, {"required":["inputs"]}])));
+                assert_eq!(params.remove("if"), Some(json!({"required":["pin_map"]})));
+                assert_eq!(params.remove("then"), Some(json!({"properties":{"inputs":{"maxItems":2},"report":{"const":"summary"}}})));
+                assert_eq!(now["params"]["required"], json!([]));
+                now["params"]["required"] = json!(["netlist"]);
+            }
+            board::track::ADD_TRACKS => {
+                for flag in ["remove_loops", "remove_vias", "dry_run"] {
+                    assert_eq!(props.remove(flag), Some(json!({"type": "boolean"})), "{flag}");
+                }
+                // The optional corner radius of a new route (#910).
+                assert_eq!(props.remove("corner_radius_nm"), Some(json!({"type": "integer", "minimum": 1, "maximum": 100_000_000})));
+            }
+            board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
+                assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
+            }
+            crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
+                assert!(props.remove("dry_run").is_some());
+            }
+            // The placement catalog now includes both larger bundled chip capacitors.
+            crate::PLACE_FOOTPRINT => {
+                let definitions = props["definition"]["enum"].as_array_mut().unwrap();
+                assert_eq!(definitions.pop(), Some(json!("capacitor-1206")));
+                assert_eq!(definitions.pop(), Some(json!("capacitor-0805")));
+            }
+            // Optional report paging (#276), drill-spacing (#906) and solder mask sliver (#1217)
+            // inputs; every other check field is unchanged.
+            crate::board::drc::CHECK_DESIGN => {
+                for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
+                }
+            }
+            crate::board::rules::SET_RULES => {
+                assert!(props.remove("hole_spacing").is_some());
+                assert!(props.remove("solder_mask").is_some());
+                assert!(props.remove("parallel_runs").is_some());
+            }
+            board::fabrication::EXPORT_FABRICATION => {
+                assert!(props.remove("variant").is_some());
+                assert!(props.remove("recipe").is_some());
+                // The optional bare-board test netlist (#1425) adds one switch to the export settings.
+                let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(configuration.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
+                assert_eq!(configuration.remove("test_netlist"), Some(json!({"type": "boolean"})));
+                let params = now["params"].as_object_mut().unwrap();
+                assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
+                assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
+            }
+            // The saved export settings take the same optional test netlist switch (#1425).
+            crate::SET_OUTPUT_RECIPE => {
+                let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(content.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
+                assert_eq!(content.remove("test_netlist"), Some(json!({"type": "boolean"})));
+            }
+            // Optional solder mask entries added to the shared stackup schema (#907) and optional
+            // silkscreen text_readability added to the shared silkscreen schema (#1274). Reference
+            // intent ships as optional ECO inputs on the two setup commands.
+            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP => {
+                let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
+                assert!(stackup.remove("front_solder_mask").is_some());
+                assert!(stackup.remove("back_solder_mask").is_some());
+                let silkscreen = props["silkscreen"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    silkscreen.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
+            }
+            crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+                assert!(props.remove("reference_intent").is_some());
+                assert!(props.remove("review_reference_bindings").is_some());
+                let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
+                assert!(stackup.remove("front_solder_mask").is_some());
+                assert!(stackup.remove("back_solder_mask").is_some());
+                let silkscreen = props["silkscreen"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    silkscreen.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
+            }
+            crate::SET_SILKSCREEN => {
+                let settings = props["settings"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    settings.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
+            }
+            board::arc::SET_ARCS => {
+                // Inspection-only arc fields are accepted and ignored on replacement (#925). The
+                // list is spelled out so a new field in the implementation still shows as drift,
+                // and each must stay unconstrained so a copied row (`net_id: null`) is accepted.
+                let item = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
+                    assert_eq!(item.remove(field), Some(json!({})), "{field}");
+                }
+            }
+            crate::ADD_DRAWING | crate::SET_DRAWING => {
+                assert!(props.remove("arcs").is_some());
+                // An optional printed code (#1382); omission keeps the other drawing kinds.
+                assert!(props.remove("code").is_some());
+            }
+            // Optional multi-unit placement (#917): which units, columns and the gap between them.
+            crate::part_instances::PLACE_PART => {
+                for field in ["units", "columns", "spacing_nm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
+                }
+            }
+            crate::no_connect::SET => {
+                // Bulk marking (#918): optional `targets` lists the frozen `target` objects, and
+                // `target` is optional because either form may be sent; a top-level `oneOf`
+                // requires exactly one of them. Nothing else changes.
+                let targets = props.remove("targets").expect("targets");
+                let items = json!({"oneOf": prior["params"]["properties"]["target"]["oneOf"]});
+                assert_eq!(targets, json!({"type":"array","minItems":1,"maxItems":4096,"items":items}));
+                let exclusive = now["params"].as_object_mut().unwrap().remove("oneOf");
+                assert_eq!(exclusive, Some(json!([{"required":["target"]},{"required":["targets"]}])));
+                let required = now["params"]["required"].as_array_mut().unwrap();
+                assert!(!required.contains(&json!("target")));
+                required.insert(1, json!("target"));
+            }
+            // Optional keep-wires choice on schematic Delete (#1215); omission keeps the cleanup.
+            crate::DELETE_ITEMS | crate::DELETE_SYMBOL => {
+                assert_eq!(props.remove("keep_wires"), Some(json!({"type": "boolean", "default": false})), "{name}");
+            }
+            // Schematic moves reporting net changes (#963): optional `dry_run`, and every list of
+            // the moved `items` optional. Nothing else changes.
+            crate::MOVE_ITEMS | crate::MIRROR_ITEMS | crate::MOVE_SYMBOL | crate::ROTATE_SYMBOL | crate::MIRROR_SYMBOL => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+                if let Some(items) = props.get_mut("items") {
+                    let items = items.as_object_mut().unwrap();
+                    assert_eq!(items.insert("required".into(), json!(["symbols", "wires"])), None, "{name}");
+                }
+            }
+            // Optional global label shape (#876): one of five strings, or null to clear it.
+            crate::net_labels::ADD | crate::net_labels::SET => {
+                let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
+                assert_eq!(props.remove("shape"), Some(shape), "{name}");
+            }
+            // Optional part-instance scope and duplicate-repair mode (#45): nothing else changes.
+            crate::annotation::PREVIEW => {
+                let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
+                assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
+                let options = props["options"]["properties"].as_object_mut().unwrap();
+                assert_eq!(options.remove("reset_duplicates"), Some(json!({"type":"boolean","default":false})), "{name}");
+            }
+            // Independent Simulation source settings are optional (#1265). Compare every
+            // pre-existing field and the original required list below.
+            crate::SET_SYMBOL_FIELDS => {
+                assert_eq!(props.remove("simulation_source"), Some(crate::schematic::source::schema()));
+            }
+            // Optional zone connection settings of a net class (#304).
+            crate::net_classes::CREATE | crate::net_classes::UPDATE => {
+                assert!(props.remove("clearance_to").is_some());
+                let length = json!({"type": "integer", "minimum": 10_000, "maximum": 10_000_000});
+                let thermal = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "connection": {"enum": ["thermal", "solid", "none"]},
+                        "thermal_gap_nm": length.clone(),
+                        "spoke_width_nm": length,
+                    },
+                });
+                assert_eq!(props.remove("thermal"), Some(thermal), "{name}");
+            }
+            // Optional removal reference preview and part-group rebind; nothing else changes.
+            crate::net_classes::REMOVE => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+            }
+            crate::part_groups::REMOVE => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+                assert_eq!(props.remove("rebind"), Some(json!({"type": "string", "format": "uuid"})), "{name}");
+            }
+            // Optional percent text for the standard tolerance requirement (#889).
+            crate::part_instances::SET_FIELDS => {
+                let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
+                assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 2048})));
+                // Optional ranked alternate parts (#1377).
+                assert_eq!(row.remove("alternates"), Some(crate::part_instances::alternates::schema()));
+            }
+            // Optional copper layer list of a zone on several layers (#1062). Creation takes
+            // exactly one of `layer` or `layers`, so `layer` is no longer required there; editing
+            // takes at most one. These selectors are the command API version 3 break; nothing
+            // else changed. The shared zone options also add the optional minimum width (#855) and
+            // unconnected-island area limit (#1108).
+            board::zones::ADD_ZONE | board::zones::SET_ZONE => {
+                let options = props["options"]["properties"].as_object_mut().unwrap();
+                assert!(options.remove("min_width_nm").is_some());
+                // An optional hatch (#1378); omission keeps the fill solid.
+                assert!(options.remove("hatch").is_some());
+                let limit = json!({"type": "integer", "minimum": 0, "maximum": board::zones::MAX_ISLAND_AREA_NM2});
+                assert_eq!(options.remove("min_unconnected_island_area_nm2"), Some(limit), "{name}");
+                let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":crate::non_nil_uuid_schema()});
+                assert_eq!(props.remove("layers"), Some(layers), "{name}");
+                let params = now["params"].as_object_mut().unwrap();
+                if name == board::zones::ADD_ZONE {
+                    assert_eq!(params.remove("oneOf"), Some(json!([{"required":["layer"]}, {"required":["layers"]}])));
+                    let required = params["required"].as_array_mut().unwrap();
+                    assert_eq!(*required, [json!("expected_revision"), json!("points")]);
+                    *required = vec![json!("expected_revision"), json!("layer"), json!("points")];
+                } else {
+                    assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
+                }
+            }
+            // Optional recorded pointer samples for trace-mode routing; shares the `previous`
+            // path schema, and omission keeps ordinary walkaround/shove planning.
+            board::route::PLAN_ROUTE => {
+                assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
             }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
+    }
+}
+
+/// Drop the optional `graphics` list (#46) from every schematic selection schema in a contract,
+/// so selecting drawings shows as no drift while any other selection change still does.
+fn without_graphics(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(selection) = map.get_mut("items").and_then(|items| items.get_mut("properties")).and_then(Value::as_object_mut)
+                && selection.contains_key("symbols")
+                && selection.contains_key("wires")
+            {
+                selection.remove("graphics");
+            }
+            map.values_mut().for_each(without_graphics);
+        }
+        Value::Array(values) => values.iter_mut().for_each(without_graphics),
+        _ => {}
     }
 }
 
@@ -1975,7 +2503,7 @@ fn gap_parallel_saved_witness_remains_readable_when_original_features_are_missin
     assert_eq!(relations.relations.len(), 1);
     assert_eq!(relations.relations[0].kind, Kind::Gap);
     assert!(matches!(relations.relations[0].state, State::Lost { since_revision } if since_revision > 0));
-    assert!(relations.relations[0].last_resolved[0].parallel_segments(relations.relations[0].last_resolved[1]));
+    assert!(catalog::parallel(relations.relations[0].last_resolved[0], relations.relations[0].last_resolved[1]));
 
     // Horizontal parallel saved witnesses remain equally readable when original features are absent.
     let path = test_board_path(&docs);
@@ -1988,4 +2516,107 @@ fn gap_parallel_saved_witness_remains_readable_when_original_features_are_missin
     horizontal_doc.insert(path, serde_json::to_vec(&board).unwrap());
     let reopened_horizontal = decode_documents(&horizontal_doc).unwrap();
     assert_eq!(reopened_horizontal.board.relations.as_ref().unwrap().relations.len(), 1);
+}
+
+/// The canvas projection of each live row, in board nanometres: anchors, value line and value.
+fn drawn(s: &Session) -> Vec<(Point, Point, Point, Option<i64>, bool)> {
+    let p = s.project().unwrap();
+    let view = p.board_view(p.board_target().unwrap()).unwrap();
+    view.placement_dimensions().into_iter().map(|d| (d.anchors[1], d.ends[0], d.ends[1], d.value_nm, d.driving)).collect()
+}
+
+/// An axis dimension runs along its axis from the first pick to the second pick's foot, an
+/// aligned distance and an alignment relation join the picks, only dimensions carry a value,
+/// and driving rows are marked. A board without relations draws nothing.
+#[test]
+fn placement_dimensions_lay_out_live_rows_for_the_canvas() {
+    let mut s = fixture(false);
+    assert!(drawn(&s).is_empty());
+    let f = s.project().unwrap().board.footprints()[2].id;
+    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":format!("footprint-{f}"),"x_nm":23_000_000,"y_nm":6_000_000,"rotation":0}))
+        .unwrap();
+    let (a, b) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
+    let horizontal = add(&mut s, "horizontal", a.clone(), b.clone());
+    for kind in ["vertical", "aligned"] {
+        add(&mut s, kind, a.clone(), b.clone());
+    }
+    let level = pick(&mut s, 1, "fp.origin", None);
+    add(&mut s, "align_h", a.clone(), level);
+    run(&mut s, EDIT, json!({"id":horizontal,"edit":{"driving":true}})).unwrap();
+    let pt = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let (first, second) = (pt(3, 2), pt(23, 6));
+    assert_eq!(
+        drawn(&s),
+        vec![
+            (second, first, pt(23, 2), Some(20_000_000), true),
+            (second, first, pt(3, 6), Some(4_000_000), false),
+            (second, first, second, Some(20_396_078), false),
+            (pt(13, 2), first, pt(13, 2), None, false),
+        ]
+    );
+}
+
+/// A disposable pose moves the picks of one footprint before they are measured, as while the
+/// canvas drags it. The project is not changed, and an unknown footprint measures as committed.
+#[test]
+fn placement_dimensions_follow_a_posed_footprint() {
+    let mut s = fixture(false);
+    let f = s.project().unwrap().board.footprints()[2].id;
+    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":format!("footprint-{f}"),"x_nm":23_000_000,"y_nm":6_000_000,"rotation":0}))
+        .unwrap();
+    let (a, b) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
+    add(&mut s, "horizontal", a, b);
+    let committed = drawn(&s);
+    let pt = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let shift = |point: Point| Point { x_nm: point.x_nm + 10_000_000, ..point };
+    let posed = |footprint: &str| {
+        let p = s.project().unwrap();
+        let view = p.board_view(p.board_target().unwrap()).unwrap();
+        view.placement_dimensions_posed(footprint, &shift)
+            .into_iter()
+            .map(|d| (d.anchors[1], d.ends[0], d.ends[1], d.value_nm, d.driving))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(posed(&format!("footprint-{f}")), vec![(pt(33, 6), pt(3, 2), pt(33, 2), Some(30_000_000), false)]);
+    assert_eq!(posed("footprint-999999"), committed);
+    assert_eq!(drawn(&s), committed);
+}
+
+/// A pair the first version cannot measure is refused, with nothing changed and the same
+/// `lost_reference` reason, in words that say what to pick instead: two features of one part,
+/// the board origin as second pick, features the kind does not take, or edges that are not parallel.
+#[test]
+fn an_unmeasurable_pair_is_refused_with_what_to_pick_instead() {
+    let mut s = fixture(false);
+    let refused = |s: &mut Session, kind: &str, a: &Value, b: &Value| {
+        let error = unchanged(s, |s| run(s, ADD, json!({"relation":{"kind":kind,"refs":[a,b]}})));
+        assert_eq!(error.details()["reason"], "lost_reference", "{error}");
+        error.to_string()
+    };
+    let edge = |s: &mut Session, index: usize, side: &str| {
+        let id = s.project().unwrap().board.footprints()[index].id;
+        let response = run(s, FEATURES, json!({"fp":format!("footprint-{id}")})).unwrap();
+        response["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["reference"].clone())
+            .find(|r| r["tag"] == "pad.edge" && r["side"] == side)
+            .unwrap()
+    };
+    let (pad, same) = (pick(&mut s, 0, "pad.center", Some("1")), pick(&mut s, 0, "pad.center", Some("2")));
+    let other = pick(&mut s, 1, "pad.center", Some("1"));
+    let (top, left) = (edge(&mut s, 0, "top"), edge(&mut s, 1, "left"));
+    let cases = [
+        ("horizontal", &pad, &same, "Both picks are on the same part. Pick a feature of a different part."),
+        ("horizontal", &pad, &origin(), "The board origin can only be the first pick."),
+        ("point_edge", &pad, &other, "A point-to-edge dimension takes one point and one edge."),
+        ("gap", &top, &other, "An edge-to-edge dimension takes two edges."),
+        ("horizontal", &top, &other, "This dimension takes two points"),
+        ("gap", &top, &left, "The two edges are not parallel. Pick an edge parallel to the first one."),
+    ];
+    for (kind, a, b, expected) in cases {
+        let message = refused(&mut s, kind, a, b);
+        assert!(message.contains(expected), "{kind}: {message}");
+    }
 }

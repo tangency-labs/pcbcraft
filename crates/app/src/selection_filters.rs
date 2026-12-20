@@ -27,6 +27,7 @@ pub(super) struct Filters {
     pub footprints: bool,
     pub tracks: bool,
     pub vias: bool,
+    /// Board drawings in a board view; standalone lines and rectangles in a schematic view.
     pub graphics: bool,
     pub zones: bool,
     pub include_locked: bool,
@@ -88,6 +89,12 @@ impl Filters {
         Some(format!("Selection filters exclude {}", names.join(", ")))
     }
 
+    /// The board categories as [`PcbApp::set_selection_filters`] takes them.
+    pub(super) fn board_params(self) -> Value {
+        let rows = self.rows(Workspace::Board).into_iter().filter(|row| row.enabled);
+        Value::Object(rows.map(|row| (row.key.to_owned(), Value::Bool(row.checked))).collect())
+    }
+
     /// Local/global annotations follow Labels; native power instances follow Symbols normally.
     pub(super) fn allows_net_label(self, _style: pcbcraft_engine::net_labels::Style) -> bool {
         self.labels
@@ -100,7 +107,7 @@ impl Filters {
         Value::Object(self.rows(workspace).into_iter().filter(|row| row.enabled).map(|row| (row.key.to_owned(), Value::Bool(row.checked))).collect())
     }
 
-    /// Restrict components, wires and named anchors without changing geometry or connectivity.
+    /// Restrict components, wires, drawings and named anchors without changing geometry or connectivity.
     /// Named-anchor styles are resolved on the addressed sheet; absent anchors are dropped.
     pub(super) fn retain(self, selection: &mut Selection, project: Option<&pcbcraft_engine::Project>) {
         selection
@@ -111,6 +118,9 @@ impl Filters {
         }
         if !self.text {
             selection.texts.clear();
+        }
+        if !self.graphics {
+            selection.graphics.clear();
         }
         if !self.symbols {
             selection.symbols.clear();
@@ -159,8 +169,9 @@ impl Filters {
         if category(self.footprints, selection.footprints.is_empty(), "footprints") {
             selection.footprints.clear();
         }
-        if category(self.tracks, selection.tracks.is_empty(), "tracks") {
+        if category(self.tracks, selection.tracks.is_empty() && selection.arcs.is_empty(), "tracks") {
             selection.tracks.clear();
+            selection.arcs.clear();
         }
         if category(self.vias, selection.vias.is_empty(), "vias") {
             selection.vias.clear();
@@ -201,7 +212,7 @@ impl Filters {
                 row("wires", "Wires", self.wires),
                 row("labels", "Labels", self.labels),
                 row("no_connects", "No connects", self.no_connects),
-                planned("graphics", "Graphics"),
+                row("graphics", "Graphics", self.graphics),
                 planned("images", "Images"),
                 row("text", "Text", self.text),
                 row("sheets", "Sheets", self.sheets),
@@ -246,6 +257,7 @@ impl PcbApp {
                 (Workspace::Schematic, "labels") => &mut next.labels,
                 (Workspace::Schematic, "no_connects") => &mut next.no_connects,
                 (Workspace::Schematic, "text") => &mut next.text,
+                (Workspace::Schematic, "graphics") => &mut next.graphics,
                 (Workspace::Board, "footprints") => &mut next.footprints,
                 (Workspace::Board, "tracks") => &mut next.tracks,
                 (Workspace::Board, "vias") => &mut next.vias,
@@ -273,6 +285,7 @@ impl PcbApp {
             next.retain(&mut view.schematic.selection, project.as_deref());
             if !next.wires {
                 view.schematic.selected_leg = None;
+                view.schematic.selected_bus = None;
                 view.schematic.whole_wire_drag = false;
             }
             view.schematic.selected_hierarchy = view.schematic.selected_hierarchy.filter(|(kind, _)| kind.allowed(next));
@@ -325,7 +338,10 @@ impl PcbApp {
         let collapsed = view.filters_collapsed;
         let enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending();
         let mut changed = false;
-        let (rect, toggle) = self.views.active.panels[crate::workspace_panels::FILTERS].show(
+        let panel = &mut self.views.active.panels[crate::workspace_panels::FILTERS];
+        // The expanded dock uses its preferred height when space allows. A folded dock reports just its header.
+        panel.want_full_height();
+        let (rect, toggle, close) = panel.show_dismissible(
             ui,
             egui::Id::unique(("selection_filters", self.views.host)),
             "Selection filters",
@@ -339,12 +355,15 @@ impl PcbApp {
                 });
             },
         );
-        if changed || toggle {
+        if changed || toggle || close {
             let mut params = serde_json::Map::new();
             if changed {
                 for row in rows.into_iter().filter(|row| row.enabled) {
                     params.insert(row.key.to_owned(), Value::Bool(row.checked));
                 }
+            }
+            if close {
+                params.insert("open".into(), Value::Bool(false));
             }
             if toggle {
                 params.insert("collapsed".into(), Value::Bool(!collapsed));

@@ -26,10 +26,10 @@ fn fixture(board: bool) -> Session {
             .footprint()
             .unwrap();
         let mapping = session.project().unwrap().default_footprint_mapping(&component, &footprint).unwrap();
-        session.apply_fixture(crate::ASSIGN_FOOTPRINT, &json!({"component":component,"library":library,"definition":footprint.id,"definition_revision":footprint.revision,"mapping":mapping,"expected_revision":session.revision()})).unwrap();
+        session.apply(crate::ASSIGN_FOOTPRINT, &json!({"component":component,"library":library,"definition":footprint.id,"definition_revision":footprint.revision,"mapping":mapping,"expected_revision":session.revision()})).unwrap();
         if board {
             session
-                .apply_fixture(
+                .apply(
                     crate::PLACE_ASSIGNED_FOOTPRINT,
                     &json!({"component":component,"x_nm":index as i64*10_000_000,"y_nm":0,"expected_revision":session.revision()}),
                 )
@@ -188,7 +188,7 @@ fn f1_open_only_rewrites_proven_placed_binding_and_keeps_lost_history() {
 fn retained_board_packages_migrate_without_rewriting_the_capture_or_missing_symbols() {
     let mut session = fixture(true);
     let symbol = session.project().unwrap().symbols()[0].id();
-    session.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
     let before = session.snapshot().unwrap();
     let capture = before.board.baseline.as_ref().unwrap().source.clone();
     let opened = project(decode_documents(&encode_documents(before).unwrap()).unwrap()).unwrap();
@@ -222,6 +222,7 @@ fn part_dependency_addresses_and_source_resolution_migrate_together() {
         symbol: Some(legacy),
         category: Some(category),
         footprints: BTreeMap::from([("0603".into(), footprint)]),
+        models: BTreeMap::new(),
     });
     let mut before = session.snapshot().unwrap();
     Arc::make_mut(&mut Arc::make_mut(&mut before).components).values_mut().next().unwrap().part =

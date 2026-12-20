@@ -65,6 +65,7 @@ fn voltage_rating_round_trips_in_generic_and_manufacturer_parts() {
     part.packages.insert(
         "test".into(),
         Package {
+            model: None,
             name: "Synthetic test package".into(),
             footprint: Reference { library: "basic-components".into(), id: "capacitor-0603".into(), revision: 4 },
             mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
@@ -135,10 +136,7 @@ fn voltage_rating_round_trips_in_generic_and_manufacturer_parts() {
             let wrong_value =
                 json!({"symbol":placement.id(),"reference":project.reference(placement),"value":"50 A","expected_revision":session.revision()});
             let before = session.snapshot().unwrap();
-            assert_rating_error(
-                session.apply_fixture(crate::SET_SYMBOL_FIELDS, &wrong_value).unwrap_err(),
-                "Expected V or a compatible SI-prefixed unit",
-            );
+            assert_rating_error(session.apply(crate::SET_SYMBOL_FIELDS, &wrong_value).unwrap_err(), "Expected V or a compatible SI-prefixed unit");
             assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
             apply(
                 &mut session,
@@ -164,7 +162,7 @@ fn check_unrated_instance_requirement(session: &mut Session, number: &Json) {
     let wrong_unit = json!({"component":instance,"expected_revision":revision,"requirements":{
         (VOLTAGE_RATING_FIELD):{"operator":"at_least","value":{"type":"quantity","value":"50","unit":"A"}}
     }});
-    assert_voltage_unit_error(session.apply_fixture(SET_PART, &wrong_unit).unwrap_err());
+    assert_voltage_unit_error(session.apply(SET_PART, &wrong_unit).unwrap_err());
     assert_eq!(session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 

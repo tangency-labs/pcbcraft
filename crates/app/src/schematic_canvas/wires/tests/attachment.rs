@@ -11,8 +11,7 @@ fn add_target(h: &mut Harness<'_, PcbApp>, pin: bool) -> (WireEndpoint, Point) {
         (DRAW_WIRE, json!({"from":grid(12,10),"to":grid(18,10),"bends":[]}))
     };
     params["expected_revision"] = json!(session.revision());
-    let params = session.project().unwrap().editor_command_params(command, &params);
-    session.apply(command, params.as_ref()).unwrap();
+    session.apply(command, &params).unwrap();
     let project = session.project().unwrap();
     let endpoint = if pin { WireEndpoint::Terminal(project.symbols()[0].terminals()[0]) } else { project.wires()[1].endpoints()[0] };
     let point = project.endpoint_position(endpoint).unwrap();
@@ -37,7 +36,7 @@ fn endpoint_drags_attach_to_pins_and_junctions() {
         let pos = screen(&h, point);
         assert!(
             h.output().shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Circle(circle) if circle.center == pos && circle.stroke.color == pcbcraft_chrome::Tokens::get().accent)),
+            egui::Shape::Circle(circle) if circle.center == pos && circle.stroke.color == pcbcraft_chrome::Tokens::drawing().accent)),
             "the exact attachment target has a visible ring"
         );
         drop(&mut h, end);

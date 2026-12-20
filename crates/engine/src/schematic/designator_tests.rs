@@ -20,7 +20,7 @@ fn edit(session: &mut Session, command: &str, mut params: Value) {
     if params.is_object() {
         params["expected_revision"] = json!(session.revision());
     }
-    session.apply_fixture(command, &params).unwrap();
+    session.apply(command, &params).unwrap();
 }
 
 /// Change only the first instance's lock, retaining its visible fields.
@@ -28,14 +28,8 @@ fn lock(session: &mut Session, locked: bool) {
     edit(session, SET_SYMBOL_FIELDS, json!({"symbol":"symbol-2","reference":"R1","value":"R","designator_locked":locked}));
 }
 
-/// Use the production folder codec for byte and document-ownership comparisons, without the
-/// optional schematic UUIDs that every edit holds. `identified_documents` keeps them.
+/// Use the production folder codec for byte and document-ownership comparisons.
 fn documents(session: &Session) -> persistence::Documents {
-    persistence::encode_documents(session.snapshot().unwrap().without_held_ids()).unwrap()
-}
-
-/// The documents a Save writes for the session, including its held schematic UUIDs.
-fn identified_documents(session: &Session) -> persistence::Documents {
     persistence::encode_documents(session.snapshot().unwrap()).unwrap()
 }
 
@@ -85,55 +79,6 @@ fn designator_lock_roundtrip_eligibility_and_one_step_undo() {
     }
 }
 
-/// Held schematic UUIDs save in the current project format beside the same sparse true-only
-/// flags; reopening retains both with exact bytes. A file without UUIDs opens with fresh
-/// UUIDs and saves them in the same format; the unpublished /46 is refused.
-#[test]
-fn designator_lock_saves_in_identity_envelope_with_held_uuids() {
-    for board in [false, true] {
-        let mut session = fixture(board);
-        lock(&mut session, true);
-        let saved = identified_documents(&session);
-        let entry: Value = serde_json::from_slice(&saved[persistence::ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
-        assert_eq!(entry["components"][0]["designator_locked"], true);
-        assert!(entry["components"][1].get("designator_locked").is_none());
-        let snapshot = session.snapshot().unwrap();
-        let reopened = persistence::decode_documents(&saved).unwrap();
-        assert!(reopened.saves_object_ids());
-        assert!(snapshot.object_keys().all(|(kind, counter)| reopened.object_uuid(kind, counter) == snapshot.object_uuid(kind, counter)));
-        assert_eq!(reopened.components().map(|part| part.designator_locked()).collect::<Vec<_>>(), [true, false]);
-        assert_eq!(persistence::encode_documents(reopened).unwrap(), saved);
-        let mut explicit = saved.clone();
-        entry_edit(&mut explicit, |entry| entry["components"][1]["designator_locked"] = json!(false));
-        assert!(persistence::decode_documents(&explicit).unwrap_err().contains("omit unlocked"));
-        let mut retired = saved.clone();
-        entry_edit(&mut retired, |entry| entry["format"] = json!("pcbcraft-project/46"));
-        assert!(persistence::decode_documents(&retired).is_err());
-
-        let main = documents(&session);
-        let entry: Value = serde_json::from_slice(&main[persistence::ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
-        assert!(entry["components"][0].get("uuid").is_none());
-        let opened = persistence::adopt_object_ids(persistence::decode_documents(&main).unwrap()).unwrap();
-        assert!(opened.saves_object_ids());
-        let upgraded = persistence::encode_documents(opened).unwrap();
-        let entry: Value = serde_json::from_slice(&upgraded[persistence::ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
-        assert_eq!(entry["components"][0]["designator_locked"], true);
-        let reread = persistence::decode_documents(&upgraded).unwrap();
-        assert!(reread.saves_object_ids());
-        assert_eq!(reread.components().map(|part| part.designator_locked()).collect::<Vec<_>>(), [true, false]);
-        assert_eq!(persistence::encode_documents(reread).unwrap(), upgraded);
-
-        lock(&mut session, false);
-        let unlocked = identified_documents(&session);
-        let entry: Value = serde_json::from_slice(&unlocked[persistence::ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
-        assert!(entry["components"][0].get("designator_locked").is_none());
-    }
-}
-
 /// Omitting a lock retains it, and locking does not forbid deliberate reference edits.
 #[test]
 fn designator_lock_does_not_block_manual_reference_edits() {
@@ -172,8 +117,7 @@ fn designator_lock_unrelated_edits_skip_metadata_preparation() {
     });
 }
 
-/// A lock-only preview allocates no net or schematic identities and its proposed bytes,
-/// including held UUIDs, match Apply.
+/// A lock-only preview allocates no net identities and its proposed bytes match Apply.
 /// No preview publishes a snapshot, revision, observer event or undo entry, including a no-op.
 #[test]
 fn designator_lock_dry_run_matches_apply_without_mutation() {
@@ -197,30 +141,30 @@ fn designator_lock_dry_run_matches_apply_without_mutation() {
     session.observe_edits(Some(observer.clone()));
     assert_eq!(*observer.0.lock().unwrap(), [("opened".into(), 0)]);
     observer.0.lock().unwrap().clear();
-    let before = identified_documents(&session);
+    let before = documents(&session);
     let snapshot = session.snapshot().unwrap();
     let revision = session.revision();
     let params = json!({"symbol":"symbol-2","reference":"R1","value":"R","designator_locked":true,"dry_run":true,"expected_revision":revision});
-    let preview = session.execute_fixture(SET_SYMBOL_FIELDS, &params).unwrap();
+    let preview = session.execute(SET_SYMBOL_FIELDS, &params).unwrap();
     assert_eq!(preview["revision"], revision);
     assert_eq!(preview["provisional"], true);
     assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
     assert_eq!(preview["changes"][0]["path"], persistence::ENTRY_POINT);
     assert_eq!(preview["changes"][0]["before"], std::str::from_utf8(&before[persistence::ENTRY_POINT]).unwrap());
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
-    assert_eq!(session.apply_fixture(SET_SYMBOL_FIELDS, &params).unwrap(), revision);
+    assert_eq!(session.apply(SET_SYMBOL_FIELDS, &params).unwrap(), revision);
     assert!(observer.0.lock().unwrap().is_empty());
     lock(&mut session, true);
     assert_eq!(*observer.0.lock().unwrap(), [(SET_SYMBOL_FIELDS.into(), revision + 1)]);
-    assert_eq!(preview["changes"][0]["after"], std::str::from_utf8(&identified_documents(&session)[persistence::ENTRY_POINT]).unwrap());
+    assert_eq!(preview["changes"][0]["after"], std::str::from_utf8(&documents(&session)[persistence::ENTRY_POINT]).unwrap());
     let mut params = params;
     params["expected_revision"] = json!(session.revision());
-    assert_eq!(session.execute_fixture(SET_SYMBOL_FIELDS, &params).unwrap()["changes"], json!([]));
-    assert_eq!(session.apply_fixture(SET_SYMBOL_FIELDS, &params).unwrap(), revision + 1);
+    assert_eq!(session.execute(SET_SYMBOL_FIELDS, &params).unwrap()["changes"], json!([]));
+    assert_eq!(session.apply(SET_SYMBOL_FIELDS, &params).unwrap(), revision + 1);
     lock(&mut session, true);
     assert_eq!(*observer.0.lock().unwrap(), [(SET_SYMBOL_FIELDS.into(), revision + 1)]);
     edit(&mut session, "edit.undo", Value::Null);
-    assert_eq!(identified_documents(&session), before);
+    assert_eq!(documents(&session), before);
     assert_eq!(*observer.0.lock().unwrap(), [(SET_SYMBOL_FIELDS.into(), revision + 1), ("edit.undo".into(), revision + 2)]);
 }
 
@@ -240,21 +184,20 @@ fn designator_lock_topology_preview_has_provisional_identities() {
     let to = symbols[1].terminals()[0].inspect();
     let symbol = symbols[2].id();
     edit(&mut session, crate::DRAW_WIRE, json!({"from":from,"to":to,"bends":[]}));
-    // Previews encode the held schematic UUIDs, like Save.
-    let before = identified_documents(&session);
+    let before = documents(&session);
     let snapshot = session.snapshot().unwrap();
     assert_eq!(snapshot.net_registry.records.len(), 1);
     let history = (session.undo.len(), session.redo.len());
     let revision = session.revision();
     let mut params = json!({"symbol":symbol,"reference":"R3","value":"R","designator_locked":true,
         "x_nm":20*g,"y_nm":0,"dry_run":true,"expected_revision":revision});
-    let preview = session.execute_fixture(SET_SYMBOL_FIELDS, &params).unwrap();
+    let preview = session.execute(SET_SYMBOL_FIELDS, &params).unwrap();
     assert_eq!(preview["revision"], revision);
     assert_eq!(preview["provisional"], true);
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), history);
-    assert_eq!(identified_documents(&session), before);
+    assert_eq!(documents(&session), before);
     let mut proposed_documents = before.clone();
     for change in preview["changes"].as_array().unwrap() {
         let path = change["path"].as_str().unwrap();
@@ -283,11 +226,10 @@ fn designator_lock_topology_preview_has_provisional_identities() {
     assert_eq!(proposal_branch.lineage[0].net, applied_branch.lineage[0].net);
     assert_eq!(proposal_branch.lineage[0].anchor, applied_branch.lineage[0].anchor);
     assert_eq!(proposed.net_registry.records.len(), applied.net_registry.records.len());
-    // Only provisional identities differ: the net registry and the UUIDs of objects the split
-    // creates. All other native authored bytes agree.
+    // Only the provisional identity registry differs; all other native authored bytes agree.
     let mut normalized = crate::Project::clone(&proposed);
     normalized.net_registry = applied.net_registry.clone();
-    assert_eq!(persistence::encode_documents(normalized.without_held_ids()).unwrap(), actual_documents);
+    assert_eq!(persistence::encode_documents(Arc::new(normalized)).unwrap(), actual_documents);
     let mut missing_number = actual_documents.clone();
     entry_edit(&mut missing_number, |entry| {
         entry["schematic_instances"]["net_registry"]["records"][0].as_object_mut().unwrap().remove("generated_number");
@@ -295,7 +237,7 @@ fn designator_lock_topology_preview_has_provisional_identities() {
     let error = persistence::decode_documents(&missing_number).unwrap_err();
     assert!(error.contains("must specify generated_number on every record"), "{error}");
     params["dry_run"] = json!(true);
-    let error = session.execute_fixture(SET_SYMBOL_FIELDS, &params).unwrap_err();
+    let error = session.execute(SET_SYMBOL_FIELDS, &params).unwrap_err();
     assert_eq!(error, CommandError::StaleRevision { current: session.revision() });
     assert!(Arc::ptr_eq(&applied, &session.snapshot().unwrap()));
     assert_eq!((session.undo.len(), session.redo.len()), (history.0 + 1, 0));
@@ -318,7 +260,7 @@ fn designator_lock_invalid_commands_preserve_snapshot() {
                 let mut params = json!({"symbol":"symbol-2","reference":"R7","value":"10k","designator_locked":true,
                     "dry_run":preview,"expected_revision":session.revision()});
                 params[field] = value;
-                let error = session.apply_fixture(SET_SYMBOL_FIELDS, &params).unwrap_err();
+                let error = session.apply(SET_SYMBOL_FIELDS, &params).unwrap_err();
                 assert!(
                     matches!(&error, CommandError::InvalidParams(message) if message.contains(field) && message.contains("boolean")),
                     "{field}: {error}"
@@ -329,13 +271,13 @@ fn designator_lock_invalid_commands_preserve_snapshot() {
         use crate::error_codes::ErrorCode;
         for (extra, reason, code) in [
             (json!({"unexpected":true}), "unexpected", ErrorCode::InvalidParams),
-            (json!({"symbol":"00000000-0000-4000-8000-000000000999"}), "no schematic object has UUID", ErrorCode::NotFound),
+            (json!({"symbol":"symbol-999"}), "symbol does not exist", ErrorCode::NotFound),
             (json!({"expected_revision":0,"unexpected":true}), "project changed", ErrorCode::StaleRevision),
         ] {
             let mut params = json!({"symbol":"symbol-2","reference":"R7","value":"10k","designator_locked":true,
                 "dry_run":preview,"expected_revision":session.revision()});
             params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-            let error = session.execute_fixture(SET_SYMBOL_FIELDS, &params).unwrap_err();
+            let error = session.execute(SET_SYMBOL_FIELDS, &params).unwrap_err();
             assert_eq!(error.code(), code, "{error}");
             assert!(error.to_string().contains(reason), "{error}");
             if code == ErrorCode::StaleRevision {
@@ -400,12 +342,11 @@ fn designator_lock_codec_rejects_noncanonical_and_older_records() {
 fn designator_lock_clipboard_preserves_intent_and_lazy_envelopes() {
     let mut source = fixture(false);
     let params = json!({"items":{"symbols":["symbol-2"],"wires":[]},"expected_revision":source.revision()});
-    let plain = source.execute_fixture(clipboard::COPY, &params).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    let plain = source.execute(clipboard::COPY, &params).unwrap()["clipboard"].as_str().unwrap().to_owned();
     assert_eq!(serde_json::from_str::<Value>(&plain).unwrap()["format"], "pcbcraft-clipboard/1");
     lock(&mut source, true);
-    let text = source
-        .execute_fixture(clipboard::COPY, &json!({"items":{"symbols":["symbol-2"],"wires":[]},"expected_revision":source.revision()}))
-        .unwrap()["clipboard"]
+    let text = source.execute(clipboard::COPY, &json!({"items":{"symbols":["symbol-2"],"wires":[]},"expected_revision":source.revision()})).unwrap()
+        ["clipboard"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -637,14 +578,12 @@ fn designator_lock_adopts_legacy_metadata_without_changing_an_unlocked_save() {
     for board in [false, true] {
         let mut session = fixture(board);
         let historical = persistence::diagnostic_snapshot(session.snapshot().unwrap());
-        // Commands address permanent UUIDs; give the historical project its IDs as opening does.
-        session.open_snapshot(persistence::adopt_object_ids(historical).unwrap());
+        session.open_snapshot(historical);
         let before = documents(&session);
-        let identified = identified_documents(&session);
         assert_eq!(persistence::encode_documents(persistence::decode_documents(&before).unwrap()).unwrap(), before);
         let revision = session.revision();
         let preview = session
-            .execute_fixture(
+            .execute(
                 SET_SYMBOL_FIELDS,
                 &json!({"symbol":"symbol-2","reference":"R1","value":"R","designator_locked":true,
             "dry_run":true,"expected_revision":revision}),
@@ -653,18 +592,10 @@ fn designator_lock_adopts_legacy_metadata_without_changing_an_unlocked_save() {
         assert_eq!(documents(&session), before);
         lock(&mut session, true);
         let after = documents(&session);
-        // The preview reports changes to the saved documents, which hold the opened UUIDs;
-        // compare its proposal in the lock envelope, without them.
-        let mut proposed = identified.clone();
         for delta in preview["changes"].as_array().unwrap() {
             let path = delta["path"].as_str().unwrap();
-            match delta["after"].as_str() {
-                Some(text) => proposed.insert(path.into(), text.as_bytes().to_vec()),
-                None => proposed.remove(path),
-            };
+            assert_eq!(delta["after"], std::str::from_utf8(&after[path]).unwrap());
         }
-        let proposed = persistence::decode_documents(&proposed).unwrap();
-        assert_eq!(persistence::encode_documents(proposed.without_held_ids()).unwrap(), after);
         assert_eq!(persistence::encode_documents(persistence::decode_documents(&after).unwrap()).unwrap(), after);
         edit(&mut session, "edit.undo", Value::Null);
         assert_eq!(documents(&session), before);
@@ -811,11 +742,11 @@ fn designator_lock_hierarchy_copy_and_cut_relocation() {
     let symbol = source.project().unwrap().for_sheet(child).unwrap().symbols()[0].id();
     let block = format!("sheet-symbol-{}", source.project().unwrap().subsheets[0].id);
     let selection = |revision| json!({"sheet":root.id(),"items":{"symbols":[],"wires":[]},"objects":[block],"expected_revision":revision});
-    let plain = source.execute_fixture(clipboard::COPY, &selection(source.revision())).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    let plain = source.execute(clipboard::COPY, &selection(source.revision())).unwrap()["clipboard"].as_str().unwrap().to_owned();
     assert_eq!(serde_json::from_str::<Value>(&plain).unwrap()["format"], "pcbcraft-clipboard/2");
     edit(&mut source, SET_SYMBOL_FIELDS, json!({"sheet":child.id(),"symbol":symbol,"reference":"R3","value":"R","designator_locked":true}));
     let before = documents(&source);
-    let text = source.execute_fixture(clipboard::COPY, &selection(source.revision())).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    let text = source.execute(clipboard::COPY, &selection(source.revision())).unwrap()["clipboard"].as_str().unwrap().to_owned();
     let envelope: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(envelope["format"], "pcbcraft-clipboard/3");
     assert!(envelope["root_sheet"].is_string());
@@ -830,7 +761,7 @@ fn designator_lock_hierarchy_copy_and_cut_relocation() {
     assert!(destination.project().unwrap().components().next().unwrap().designator_locked());
     let copied = documents(&destination);
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&copied).unwrap()).unwrap(), copied);
-    let cut = source.execute_fixture(clipboard::CUT, &selection(source.revision())).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    let cut = source.execute(clipboard::CUT, &selection(source.revision())).unwrap()["clipboard"].as_str().unwrap().to_owned();
     assert!(source.project().unwrap().parent_sheet(child).is_none());
     edit(&mut source, clipboard::PASTE, json!({"text":cut,"sheet":root.id(),"x_nm":0,"y_nm":0,"reuse_sheets":true}));
     assert_eq!(source.project().unwrap().parent_sheet(child), Some(root));

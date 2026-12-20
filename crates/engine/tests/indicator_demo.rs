@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
 
 use pcbcraft_engine::{
     MOVE_SYMBOL, Project, Session,
-    persistence::{adopt_object_ids, decode_documents, decode_packed, encode_documents, encode_packed},
+    persistence::{decode_documents, decode_packed, encode_documents, encode_packed},
     schematic::GRID_NM,
 };
 use serde_json::json;
@@ -68,15 +68,10 @@ fn demo_connectivity_and_mappings_survive_an_undoable_edit() {
     }
     assert_eq!(pads.len(), 30);
 
-    let project = adopt_object_ids(project).unwrap();
     let r1 = project.symbols().iter().find(|symbol| project.reference(symbol) == "R1").unwrap();
-    let schematic = project.inspect_schematic();
-    let id = r1.id();
-    let uuid =
-        schematic["symbols"].as_array().unwrap().iter().find(|symbol| symbol["id"].as_str() == Some(id.as_str())).unwrap()["uuid"].as_str().unwrap();
     let mut session = Session::default();
     session.open_snapshot(Arc::clone(&project));
-    let params = json!({"symbol": uuid, "x_nm": r1.position.x_nm, "y_nm": r1.position.y_nm - 2 * GRID_NM,
+    let params = json!({"symbol": r1.id(), "x_nm": r1.position.x_nm, "y_nm": r1.position.y_nm - 2 * GRID_NM,
         "expected_revision": session.revision()});
     session.apply(MOVE_SYMBOL, &params).unwrap();
     let moved = session.snapshot().unwrap();

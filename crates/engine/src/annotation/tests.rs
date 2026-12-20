@@ -8,7 +8,7 @@ use crate::{PLACE_RESISTOR, PLACE_SYMBOL, SET_SYMBOL_FIELDS, persistence::encode
 /// Build an original schematic through the same commands used by the editor.
 fn place(session: &mut Session, command: &str, mut params: Value) -> String {
     params["expected_revision"] = json!(session.revision());
-    session.apply_fixture(command, &params).unwrap();
+    session.apply(command, &params).unwrap();
     session.project().unwrap().all_symbols().max_by_key(|unit| unit.ordinal).unwrap().id()
 }
 
@@ -18,19 +18,10 @@ fn second_sheet(session: &mut Session) -> SheetTarget {
     session.project().unwrap().sheets().nth(1).unwrap().target
 }
 
-/// The permanent UUID that public commands and preview rows use for a fixture's counter handle.
-fn uuid(session: &Session, handle: &str) -> Value {
-    let (kind, counter) = Kind::ALL
-        .iter()
-        .find_map(|&kind| Some((kind, handle.strip_prefix(kind.prefix())?.parse::<u64>().ok()?)))
-        .unwrap_or_else(|| panic!("not a schematic handle: {handle}"));
-    json!(session.project().unwrap().object_uuid(kind, counter).unwrap())
-}
-
 /// Set the displayed reference and lock independently of the placement's stored number.
 fn reference(session: &mut Session, symbol: &str, reference: &str, locked: bool, sheet: Uuid) {
     session
-        .apply_fixture(
+        .apply(
             SET_SYMBOL_FIELDS,
             &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"designator_locked":locked,"value":"fixture","expected_revision":session.revision()}),
         )
@@ -71,21 +62,20 @@ fn annotation_preview_fills_gaps_without_editing() {
     assert_eq!(preview["errors"], json!([]));
     let rows = preview["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0]["symbol"], uuid(&session, &kept));
+    assert_eq!(rows[0]["symbol"], kept);
     assert_eq!(rows[0]["current"], "R2");
     assert_eq!(rows[0]["proposed"], "R2");
-    assert_eq!(rows[1]["symbol"], uuid(&session, &locked));
+    assert_eq!(rows[1]["symbol"], locked);
     assert_eq!(rows[1]["locked"], true);
     assert_eq!(rows[1]["proposed"], "C?");
     // The keeper's displayed R2 reserves the gap, not its internal placement number 3.
-    let (part_instance, symbol) = (uuid(&session, &part_instance), uuid(&session, &pending));
     assert_eq!(
         rows[2],
-        json!({"part_instance":part_instance,"symbol":symbol,"sheet":second.id(),"sheets":[second.id()],"occurrence":occurrence,"at":{"x_nm":2_000_000,"y_nm":2_000_000},"locked":false,"current":"R?","proposed":"R3"})
+        json!({"part_instance":part_instance,"symbol":pending,"sheet":second.id(),"sheets":[second.id()],"occurrence":occurrence,"at":{"x_nm":2_000_000,"y_nm":2_000_000},"locked":false,"current":"R?","proposed":"R3"})
     );
     let all = session.execute(PREVIEW, &json!({})).unwrap();
     assert_eq!(all["annotation_preview"]["rows"].as_array().unwrap().len(), 4);
-    assert_eq!(all["annotation_preview"]["rows"][0]["symbol"], uuid(&session, &reserved));
+    assert_eq!(all["annotation_preview"]["rows"][0]["symbol"], reserved);
     assert_eq!(all["annotation_preview"]["rows"][0]["sheet"], json!(first));
     assert_eq!(all["annotation_preview"]["rows"][0]["proposed"], "R1");
     assert_eq!(session.apply(PREVIEW, &json!({"sheet":second.id()})).unwrap(), revision);
@@ -98,8 +88,8 @@ fn annotation_preview_fills_gaps_without_editing() {
     assert!(Arc::ptr_eq(&before_rename, &session.snapshot().unwrap()));
 }
 
-/// Native projects refuse duplicate references. Exercise the planner defensively by passing
-/// command-created parts with one duplicated reference, without constructing an invalid file.
+/// Editor commands refuse duplicate references, so this passes the planner command-created
+/// parts with one duplicated reference instead of opening a merged file that carries one.
 #[test]
 fn annotation_preview_reports_duplicates_across_scope_without_repairing_them() {
     let mut session = Session::default();
@@ -111,16 +101,17 @@ fn annotation_preview_reports_duplicates_across_scope_without_repairing_them() {
     let first = project.components().next().unwrap();
     let mut duplicate = project.components().nth(1).unwrap().clone();
     duplicate.reference = first.reference().to_owned();
-    let mut targets = targets(project, Some(second));
+    let options = Options::default();
+    let mut targets = targets(project, &Scope::Sheet(second), &options);
     targets[0].part = &duplicate;
-    let report = serde_json::to_value(plan(project, &targets, [first, &duplicate].into_iter())).unwrap();
-    let ids = [first, &duplicate].map(|part| project.object_uuid(Kind::PartInstance, part.ordinal).unwrap());
-    assert_eq!(report["errors"], json!([{"code":"duplicate_reference","reference":"R1","part_instances":ids}]));
+    let report = serde_json::to_value(plan(&targets, [first, &duplicate].into_iter(), &options)).unwrap();
+    assert_eq!(report["errors"], json!([{"code":"duplicate_reference","reference":"R1","part_instances":[first.id(),duplicate.id()]}]));
     assert_eq!(report["rows"][0]["current"], "R1");
     assert_eq!(report["rows"][0]["proposed"], "R1");
 }
 
-/// A cross-sheet part has one designator; narrow scope reports the unit on the selected sheet.
+/// A cross-sheet part has one designator. The lowest unit ID in scope supplies its location,
+/// while `sheets` always names every sheet holding a unit of the part.
 #[test]
 fn annotation_preview_uses_one_representative_for_a_multi_unit_part() {
     let mut session = Session::default();
@@ -139,20 +130,28 @@ fn annotation_preview_uses_one_representative_for_a_multi_unit_part() {
     let first = place(
         &mut session,
         PLACE_SYMBOL,
-        json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0}),
+        json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"unit":"b","x_nm":0,"y_nm":0}),
     );
     let part = session.project().unwrap().components().next().unwrap().id();
-    let main = session.project().unwrap().sheet_target().id();
+    let root = session.project().unwrap().sheet_target().id();
     let sheet = second_sheet(&mut session).id();
-    let second = place(&mut session, crate::PLACE_UNIT, json!({"sheet":sheet,"component":part,"unit":"b","x_nm":0,"y_nm":0}));
-    for (params, symbol) in [(json!({}), first), (json!({"sheet":sheet}), second)] {
+    let second = place(&mut session, crate::PLACE_UNIT, json!({"sheet":sheet,"component":part,"unit":"a","x_nm":100_000,"y_nm":200_000}));
+    for (params, symbol, representative, at) in [
+        (json!({}), &second, sheet, json!({"x_nm":100_000,"y_nm":200_000})),
+        (json!({"options":{}}), &second, sheet, json!({"x_nm":100_000,"y_nm":200_000})),
+        (json!({"sheet":root}), &first, root, json!({"x_nm":0,"y_nm":0})),
+        // Choosing the part keeps its units together; any unit stands for the whole part.
+        (json!({"part_instances":[part]}), &second, sheet, json!({"x_nm":100_000,"y_nm":200_000})),
+    ] {
         let report = session.execute(PREVIEW, &params).unwrap();
         let rows = report["annotation_preview"]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["symbol"], uuid(&session, &symbol));
+        assert_eq!(rows[0]["symbol"].as_str(), Some(symbol.as_str()));
+        assert_eq!(rows[0]["sheet"], json!(representative));
         // The shared designator changes on every sheet holding a unit, whatever the scope.
-        assert_eq!(rows[0]["sheets"], json!([main, sheet]));
-        assert_eq!(rows[0]["part_instance"], uuid(&session, &part));
+        assert_eq!(rows[0]["sheets"], json!([root, sheet]));
+        assert_eq!(rows[0]["at"], at);
+        assert_eq!(rows[0]["part_instance"], part);
         assert_eq!(report["annotation_preview"]["errors"], json!([]));
     }
 }
@@ -185,7 +184,7 @@ fn annotation_preview_resolves_every_accepted_sheet_uuid_spelling() {
     let canonical = session.execute(PREVIEW, &json!({"sheet":id.to_string()})).unwrap();
     let rows = canonical["annotation_preview"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["symbol"], uuid(&session, &pending));
+    assert_eq!(rows[0]["symbol"], pending);
     for spelling in [id.to_string().to_uppercase(), id.braced().to_string(), id.urn().to_string(), id.simple().to_string().to_uppercase()] {
         assert_ne!(spelling, id.to_string());
         let reply = session.execute(PREVIEW, &json!({"sheet":spelling})).unwrap();
@@ -195,31 +194,71 @@ fn annotation_preview_resolves_every_accepted_sheet_uuid_spelling() {
     }
 }
 
-/// Rows and findings name parts and symbols by permanent UUID, never by counter handle, and
-/// a row's UUIDs address the same objects through the public commands and inspection.
+/// A part-instance scope proposes names only for the listed parts, on any sheet. Unlisted
+/// parts keep and reserve their displayed references, and Apply renames exactly the reviewed
+/// parts in one undo step.
 #[test]
-fn annotation_preview_reports_permanent_uuids_that_commands_accept() {
+fn annotation_preview_and_apply_change_only_the_selected_part_instances() {
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
-    let sheet = session.project().unwrap().sheet_target().id();
+    let first = session.project().unwrap().sheet_target().id();
+    let numbered = place(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let unselected = place(&mut session, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":2_000_000,"y_nm":0}));
+    let second = second_sheet(&mut session).id();
+    let selected = place(&mut session, PLACE_RESISTOR, json!({"sheet":second,"x_nm":0,"y_nm":0}));
+    reference(&mut session, &numbered, "R1", false, first);
+    reference(&mut session, &unselected, "C?", false, first);
+    reference(&mut session, &selected, "R?", false, second);
+    let part = |session: &Session, symbol: &str| session.project().unwrap().all_symbols().find(|unit| unit.id() == symbol).unwrap().component_id();
+    let (selected_part, unselected_part) = (part(&session, &selected), part(&session, &unselected));
+    let revision = session.revision();
+    let reviewed = session.execute(PREVIEW, &json!({"part_instances":[selected_part]})).unwrap();
+    let rows = reviewed["annotation_preview"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["part_instance"], selected_part);
+    assert_eq!(rows[0]["sheet"], json!(second));
+    // R1 is kept outside the scope, so the first free name is R2.
+    assert_eq!(rows[0]["proposed"], "R2");
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.execute(APPLY, &json!({"token":reviewed["token"]})).unwrap()["revision"], revision + 1);
+    let after = session.project().unwrap();
+    let shown = |symbol: &str| after.component(after.all_symbols().find(|unit| unit.id() == symbol).unwrap()).unwrap().reference().to_owned();
+    assert_eq!((shown(&numbered), shown(&unselected), shown(&selected)), ("R1".into(), "C?".into(), "R2".into()));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let undone = session.project().unwrap();
+    assert_eq!(undone.components().map(|part| part.reference().to_owned()).collect::<Vec<_>>(), ["R1", "C?", "R?"]);
+
+    // A later edit to a part outside the selection still makes the token stale.
+    let token = session.execute(PREVIEW, &json!({"part_instances":[selected_part]})).unwrap()["token"].clone();
+    reference(&mut session, &unselected, "C7", false, first);
+    assert!(matches!(
+        session.execute(APPLY, &json!({"token":token})),
+        Err(CommandError::StaleAnnotation { part_instances, .. }) if part_instances == [unselected_part]
+    ));
+}
+
+/// An empty, repeated, malformed or unknown part list, or one combined with a sheet, is refused
+/// without a token or any change to the project.
+#[test]
+fn annotation_preview_refuses_an_invalid_part_instance_scope() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
     let symbol = place(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
-    reference(&mut session, &symbol, "R?", false, sheet);
-    let report = session.execute(PREVIEW, &json!({})).unwrap();
-    let row = &report["annotation_preview"]["rows"][0];
-    let inspected = session.inspect();
-    assert_eq!(row["symbol"], inspected["project"]["schematic"]["symbols"][0]["uuid"]);
-    assert_eq!(row["part_instance"], inspected["project"]["components"][0]["uuid"]);
-    for field in ["symbol", "part_instance"] {
-        let text = row[field].as_str().unwrap();
-        assert_eq!(crate::identity::parse_uuid(text).map(|id| id.to_string()).as_deref(), Some(text), "{field}");
-        assert!(Kind::ALL.iter().all(|kind| !text.starts_with(kind.prefix())), "{field}: {text}");
+    let part = session.project().unwrap().all_symbols().find(|unit| unit.id() == symbol).unwrap().component_id();
+    let sheet = session.project().unwrap().sheet_target().id();
+    let before = session.inspect();
+    for params in [
+        json!({"part_instances":[]}),
+        json!({"part_instances":[part, part]}),
+        json!({"part_instances":[symbol]}),
+        json!({"part_instances":"component-1"}),
+        json!({"part_instances":[part],"sheet":sheet}),
+    ] {
+        assert!(matches!(session.execute(PREVIEW, &params), Err(CommandError::InvalidParams(_))), "{params}");
     }
-    // The reported symbol UUID is a working public command address.
-    let params = json!({"symbol":row["symbol"],"reference":row["proposed"],"value":"fixture","expected_revision":session.revision()});
-    session.apply(SET_SYMBOL_FIELDS, &params).unwrap();
-    let after = session.execute(PREVIEW, &json!({})).unwrap();
-    assert_eq!(after["annotation_preview"]["rows"][0]["current"], "R1");
-    assert_eq!(after["annotation_preview"]["rows"][0]["symbol"], row["symbol"]);
+    assert!(matches!(session.execute(PREVIEW, &json!({"part_instances":["component-99"]})), Err(CommandError::NotFound(_))));
+    assert!(session.annotation_preview.is_none());
+    assert_eq!(session.inspect(), before);
 }
 
 /// Counts the shared command's work without a wall-clock requirement or non-test overhead.
@@ -284,11 +323,12 @@ fn measure_work<T>(run: impl FnOnce() -> T) -> (T, Work) {
 
 /// Exercise the same command as the live editor, but count operations rather than fixture time.
 /// Even a one-row review indexes all 2,000 references once; it must not sort off-sheet units.
+/// Whole-project renumber visits each part once per pass and skips the reserved explicit start
+/// at most once in the default cursor.
 #[test]
 fn annotation_preview_2000_parts_bounds_shared_command_work() {
     const PARTS: usize = LARGE_PARTS;
     let (mut session, sheet, placeholder) = large_annotation_fixture();
-    let placeholder = uuid(&session, &placeholder);
     let before = session.snapshot().unwrap();
     let revision = session.revision();
     for (params, count) in [(json!({"sheet":sheet.id()}), 1), (json!({}), PARTS)] {
@@ -309,6 +349,17 @@ fn annotation_preview_2000_parts_bounds_shared_command_work() {
         assert_eq!(session.revision(), revision);
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     }
+    let review = session
+        .execute(PREVIEW, &json!({"options":{"renumber_unlocked":true,"order":"up_then_across","sheets":{(sheet.id().to_string()):{"start":1}}}}))
+        .unwrap();
+    assert_eq!(review["annotation_preview"]["errors"], json!([]));
+    assert_eq!(review["annotation_preview"]["rows"][0]["proposed"], "R2");
+    assert_eq!(review["annotation_preview"]["rows"][PARTS - 1]["proposed"], "R1");
+    let (applied, work) = measure_work(|| session.apply(APPLY, &json!({"token":review["token"]})));
+    assert_eq!(applied.unwrap(), revision + 1);
+    assert_eq!((work.occurrences, work.references, work.units, work.rows, work.probes), (2, PARTS, PARTS, PARTS, PARTS + 1));
+    assert!(work.sort_keys <= 4 * PARTS * PARTS.ilog2() as usize, "sort key evaluations: {}", work.sort_keys);
+    assert_eq!(session.project().unwrap().components().count(), PARTS);
 }
 
 /// A scoped Apply may index the whole project but must not replan off-sheet rows, copy the
@@ -339,7 +390,7 @@ fn annotation_apply_2000_parts_bounds_shared_command_work() {
 
     let review = session.execute(PREVIEW, &scope).unwrap();
     let row = &review["annotation_preview"]["rows"][0];
-    assert_eq!(row["symbol"], uuid(&session, &placeholder));
+    assert_eq!(row["symbol"], placeholder);
     assert_eq!(row["proposed"], "R2000");
     let (applied, work) = measure_work(|| session.apply(APPLY, &json!({"token":review["token"]})));
     assert_eq!(applied.unwrap(), revision + 1);
@@ -347,7 +398,7 @@ fn annotation_apply_2000_parts_bounds_shared_command_work() {
     let after = session.project().unwrap();
     let unit = after.all_symbols().find(|unit| unit.id() == placeholder).unwrap();
     let part = after.component(unit).unwrap();
-    assert_eq!(row["part_instance"], uuid(&session, &part.id()));
+    assert_eq!(row["part_instance"], part.id());
     assert_eq!(part.reference(), "R2000");
     assert_eq!((work.occurrences, work.references, work.units, work.rows, work.probes), (2, LARGE_PARTS, 1, 1, LARGE_PARTS));
     assert!(work.sort_keys <= 2, "do not sort off-sheet units for scoped Apply");
@@ -374,7 +425,7 @@ fn annotation_apply_token_renames_only_parts_reviewed_on_its_sheet() {
     let reviewed = session.execute(PREVIEW, &json!({"sheet":second})).unwrap();
     let rows = reviewed["annotation_preview"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["symbol"], uuid(&session, &c));
+    assert_eq!(rows[0]["symbol"], c);
     assert_eq!(rows[0]["proposed"], "C1");
     assert_eq!(reviewed["revision"], revision);
     assert!(matches!(session.execute(APPLY, &json!({"token":reviewed["revision"]})), Err(CommandError::InvalidParams(_))));
@@ -393,7 +444,8 @@ fn annotation_apply_token_renames_only_parts_reviewed_on_its_sheet() {
 /// The last allowed reference number may be proposed; the following one may not.
 #[test]
 fn annotation_preview_stops_at_the_reference_number_limit() {
-    let occupied = BTreeMap::new();
-    assert_eq!(first_free_reference("R", MAX_REFERENCE_NUMBER, &occupied), Some(format!("R{MAX_REFERENCE_NUMBER}")));
-    assert_eq!(first_free_reference("R", MAX_REFERENCE_NUMBER + 1, &occupied), None);
+    let mut reserved = BTreeSet::new();
+    let mut cursor = MAX_REFERENCE_NUMBER;
+    assert_eq!(reserve_reference("R", "", &mut cursor, false, &mut reserved), Ok(Some(format!("R{MAX_REFERENCE_NUMBER}"))));
+    assert_eq!(reserve_reference("R", "", &mut cursor, false, &mut reserved), Ok(None));
 }

@@ -37,10 +37,12 @@ pub(super) async fn walk(
         Err(walkaround::Stop::Exhausted) => Ok(Plan {
             adjusted_target: None,
             start_blocked: false,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: None,
             points: vec![request.head],
+            narrowed: None,
             outcome: Outcome::Incomplete,
             blocker: None,
             collisions: Default::default(),
@@ -58,26 +60,83 @@ async fn run(query: &ClearanceQuery, request: &Request, budget: usize, progress:
     }
 }
 
+/// Follow a trace-mode guide over the same captured copper. Exhaustion and a blocked prefix
+/// map exactly as they do for a walkaround plan.
+async fn follow(
+    query: crate::board::clearance::RouteObstacles<'_>,
+    request: &Request,
+    guide: &[Point],
+    budget: usize,
+    progress: Arc<AtomicUsize>,
+) -> Result<Plan, CommandError> {
+    let mut walker = walkaround::Walker::new(query, request, budget, progress)?;
+    let result = walker.follow(request, guide).await;
+    match result {
+        Ok(mut plan) => {
+            if !plan.start_blocked
+                && plan.points.len() >= 2
+                && let Outcome::Blocked { last_legal } = plan.outcome
+            {
+                plan.adjusted_target = Some(last_legal);
+            }
+            Ok(plan)
+        }
+        Err(walkaround::Stop::Exhausted) => Ok(settled(vec![request.head], Outcome::Incomplete, walker.probes())),
+        Err(walkaround::Stop::Failed(error)) => Err(error),
+    }
+}
+
+/// A plan with nothing but `points` and `outcome`: no blocker, displacement or adjustment.
+pub(super) fn settled(points: Vec<Point>, outcome: Outcome, probes: usize) -> Plan {
+    Plan {
+        adjusted_target: None,
+        start_blocked: false,
+        start_blocker: None,
+        via_moves: Vec::new(),
+        replacements: Vec::new(),
+        shove: None,
+        points,
+        narrowed: None,
+        outcome,
+        blocker: None,
+        collisions: Default::default(),
+        probes,
+    }
+}
+
 /// Drain the same continuation for existing synchronous clients, checking cancellation at
 /// every work boundary. Cancellation never returns a partially validated path.
 pub(super) fn complete(query: &ClearanceQuery, request: &Request, budget: usize, cancel: &dyn Fn() -> bool) -> Result<Plan, CommandError> {
     let progress = Arc::new(AtomicUsize::new(0));
-    let mut future = Box::pin(run(query, request, budget, progress.clone()));
+    let future = run(query, request, budget, progress.clone());
+    drain(future, request.head, &progress, cancel)
+}
+
+/// Drain a trace-mode continuation with the same cancellation contract as [`complete`].
+pub(super) fn complete_trace(
+    query: &ClearanceQuery,
+    request: &Request,
+    guide: &[Point],
+    budget: usize,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Plan, CommandError> {
+    let progress = Arc::new(AtomicUsize::new(0));
+    let future = follow(query.into(), request, guide, budget, progress.clone());
+    drain(future, request.head, &progress, cancel)
+}
+
+/// Poll `future` to completion, returning a head-only canceled plan as soon as `cancel` is set.
+fn drain(
+    future: impl Future<Output = Result<Plan, CommandError>>,
+    head: Point,
+    progress: &AtomicUsize,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Plan, CommandError> {
+    let mut future = Box::pin(future);
     let mut cx = Context::from_waker(Waker::noop());
     loop {
         if cancel() {
-            return Ok(Plan {
-                adjusted_target: None,
-                start_blocked: false,
-                via_moves: Vec::new(),
-                replacements: Vec::new(),
-                shove: None,
-                points: vec![request.head],
-                outcome: Outcome::Canceled,
-                blocker: None,
-                collisions: Default::default(),
-                probes: progress.load(Ordering::Relaxed),
-            });
+            return Ok(settled(vec![head], Outcome::Canceled, progress.load(Ordering::Relaxed)));
         }
         if let Poll::Ready(plan) = future.as_mut().poll(&mut cx) {
             return plan;

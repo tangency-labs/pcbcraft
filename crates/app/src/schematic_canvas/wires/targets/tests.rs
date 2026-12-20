@@ -5,8 +5,7 @@ use serde_json::{Value, json};
 /// Execute a fixture edit at the current revision without hand-editing native documents.
 fn run(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    let params = s.project().unwrap().editor_command_params(command, &params);
-    s.apply(command, params.as_ref()).unwrap();
+    s.apply(command, &params).unwrap();
 }
 
 /// Cached targets must follow edits, undo and a reopened snapshot; camera and viewport

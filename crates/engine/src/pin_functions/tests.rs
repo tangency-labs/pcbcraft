@@ -43,18 +43,8 @@ fn fixture(board: bool) -> Session {
     session
 }
 
-/// Public commands address the part by its permanent UUID, never its display counter.
-fn part_uuid(project: &Project, part: u64) -> String {
-    project.object_uuid(crate::identity::Kind::PartInstance, part).unwrap().to_string()
-}
-
 fn part_target(session: &Session) -> Value {
-    let project = session.project().unwrap();
-    json!({"part":part_uuid(project, project.symbols()[0].component),"terminal":"1"})
-}
-
-fn format_of(docs: &crate::persistence::Documents) -> Value {
-    serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"].clone()
+    json!({"part":session.project().unwrap().symbols()[0].component_id(),"terminal":"1"})
 }
 
 fn params(session: &Session, function: Value) -> Value {
@@ -87,7 +77,6 @@ fn chooses_typed_function_without_changing_connectivity() {
     let mut choice = params(&session, json!("ADC_IN"));
     choice["dry_run"] = json!(true);
     let preview = session.execute(SET, &choice).unwrap();
-    assert_eq!(preview["pin_function_change"]["target"], choice["target"]);
     assert_eq!(preview["pin_function_change"]["before"]["electrical_type"], "bidirectional");
     assert_eq!(preview["pin_function_change"]["after"]["name"], "ADC_IN");
     assert_eq!(session.revision(), revision);
@@ -120,6 +109,31 @@ fn chooses_typed_function_without_changing_connectivity() {
     assert!(ink(session.project().unwrap()).contains(&"ADC_IN".to_owned()));
 }
 
+/// The conflict table sees the same selected name and type as the netlist.
+#[test]
+fn pin_conflicts_follow_the_selected_function() {
+    use crate::erc::{ConflictSeverity, ConflictTable, ConnectionKind::Pin, pin_conflict::Endpoint};
+
+    let mut session = fixture(false);
+    session.apply(crate::PLACE_SYMBOL, &json!({"definition":"op-amp","x_nm":50_800_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbols = session.project().unwrap().symbols();
+    let from = symbols[0].terminals()[0];
+    let to = symbols[1].terminals().into_iter().find(|p| p.number() == "OUT").unwrap();
+    session.apply(crate::CONNECT_PINS, &json!({"from":from.inspect(),"to":to.inspect(),"expected_revision":session.revision()})).unwrap();
+    let mut table = ConflictTable::defaults();
+    assert_eq!(table.get(Pin(ElectricalType::Output), Pin(ElectricalType::Bidirectional)), ConflictSeverity::Ok);
+    table.set(Pin(ElectricalType::Output), Pin(ElectricalType::Input), ConflictSeverity::Error);
+    let report = |s: &Session| s.project().unwrap().check_pin_conflicts_with_table(s.revision(), &table);
+    assert_eq!(report(&session).total_findings, 0);
+    session.apply(SET, &params(&session, json!("ADC_IN"))).unwrap();
+    let selected = report(&session);
+    assert_eq!(selected.total_findings, 1);
+    assert_eq!(selected.findings[0].cell, "input:output");
+    assert!(selected.findings[0].members.iter().any(|m| matches!(&m.endpoint, Endpoint::Pin { name: Some(name), .. } if name == "ADC_IN")));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(report(&session).total_findings, 0);
+}
+
 /// Extend the fixture with independent, uniquely placed parts without replaying thousands of edits.
 fn extend_fixture(project: &mut Project, count: usize) {
     let part = project.components().next().unwrap().clone();
@@ -139,8 +153,6 @@ fn extend_fixture(project: &mut Project, count: usize) {
         Arc::make_mut(&mut project.components).insert(extra.ordinal, extra);
         Arc::make_mut(&mut Arc::make_mut(&mut project.sheets)[0].symbols).push(placed);
     }
-    // Synthetic parts bypass the commands that assign UUIDs, so hold a fresh table.
-    *project = Project::clone(&project.without_held_ids().holding_ids());
 }
 
 /// At the placement limit, the checked edit still shares untouched project data and skips
@@ -155,7 +167,7 @@ fn pin_function_edit_shares_snapshot_and_drawing_uses_one_owner_in_a_large_proje
     assert_eq!(before.components.len(), crate::schematic::MAX_SYMBOLS);
     let target = before.symbols().last().unwrap();
     let symbol_id = target.id();
-    let target = json!({"part":part_uuid(&before, target.component),"terminal":"1"});
+    let target = json!({"part":target.component_id(),"terminal":"1"});
     let choice = |session: &Session, function: Value, dry_run| json!({"target":target,"function":function,"dry_run":dry_run,"expected_revision":session.revision()});
     FULL_PREPARATIONS.set(0);
     session.execute(SET, &choice(&session, json!("ADC_IN"), true)).unwrap();
@@ -195,7 +207,7 @@ fn pin_function_preview_and_apply_refuse_native_project_overflow() {
 
     let mut session = fixture(false);
     let mut project = session.project().unwrap().clone();
-    extend_fixture(&mut project, 140);
+    extend_fixture(&mut project, MAX_DOCUMENT_BYTES.div_ceil(64 * 2048));
     for part in Arc::make_mut(&mut project.components).values_mut() {
         for index in 1..=64 {
             part.metadata.fields.insert(uuid::Uuid::from_u128(index).to_string(), Field { name: format!("Padding {index}"), value: String::new() });
@@ -263,17 +275,10 @@ fn board_netlist_uses_selected_function_without_changing_accepted_state() {
     assert_eq!(board_netlist(&session), before);
 }
 
-fn symbol_uuid(session: &Session) -> String {
-    let project = session.project().unwrap();
-    project.object_uuid(crate::identity::Kind::Symbol, project.symbols()[0].ordinal).unwrap().to_string()
-}
-
-/// Unknown, malformed or stale requests cannot publish any part of the transaction. The part
-/// is addressed by UUID: a display id, a UUID of another kind or an unheld UUID is refused.
+/// Unknown, malformed or stale requests cannot publish any part of the transaction.
 #[test]
 fn refuses_unknown_terminal_function_and_stale_request() {
     let mut session = fixture(false);
-    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     let before = session.snapshot().unwrap();
     let valid = params(&session, json!("ADC_IN"));
     for (key, value, expected) in [
@@ -282,12 +287,7 @@ fn refuses_unknown_terminal_function_and_stale_request() {
         ("function", json!(" ADC_IN"), Some("must be a trimmed pin function name or null")),
         ("target", json!({"junction":"junction-1"}), Some("must be a logical {part, terminal} address")),
         ("target", json!({"part":part_target(&session)["part"],"terminal":"99"}), Some("Unknown terminal")),
-        (
-            "target",
-            json!({"part":session.project().unwrap().symbols()[0].component_id(),"terminal":"1"}),
-            Some("expected a permanent schematic UUID"),
-        ),
-        ("target", json!({"part":symbol_uuid(&session),"terminal":"1"}), Some("names an object of the wrong kind")),
+        ("target", json!({"part":"component-9999","terminal":"1"}), Some("Unknown part instance")),
     ] {
         let mut invalid = valid.clone();
         invalid[key] = value;
@@ -300,10 +300,6 @@ fn refuses_unknown_terminal_function_and_stale_request() {
         assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
         assert_eq!(session.revision(), valid["expected_revision"].as_u64().unwrap());
     }
-    let mut unknown = valid.clone();
-    unknown["target"]["part"] = json!(uuid::Uuid::from_u128(9999).to_string());
-    assert!(matches!(session.execute(SET, &unknown), Err(CommandError::NotFound(reason)) if reason.contains("no schematic object has UUID")));
-    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
     let mut missing = valid.clone();
     missing.as_object_mut().unwrap().remove("function");
     assert!(matches!(session.apply(SET, &missing), Err(CommandError::InvalidParams(reason)) if reason.contains("needs `function`")));
@@ -314,7 +310,7 @@ fn refuses_unknown_terminal_function_and_stale_request() {
 }
 
 /// Save and reopen a pin-function project with or without a board. Selecting or clearing
-/// a choice only changes project.json, whose components carry their object UUIDs.
+/// a choice stays on /48 and only changes project.json.
 #[test]
 fn pin_function_storage_writes_current_format_and_refuses_invalid_records() {
     for board in [false, true] {
@@ -331,7 +327,6 @@ fn pin_function_storage_writes_current_format_and_refuses_invalid_records() {
         let stored: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
         assert_eq!(stored["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         assert_eq!(stored["components"][0]["pin_functions"], json!([{"terminal":"1","function":"ADC_IN"}]));
-        assert_eq!(stored["components"][0]["uuid"], part_target(&session)["part"]);
         for (path, bytes) in &before {
             if path != ENTRY_POINT {
                 assert_eq!(docs.get(path), Some(bytes), "changed {path}");
@@ -343,9 +338,6 @@ fn pin_function_storage_writes_current_format_and_refuses_invalid_records() {
         assert_eq!(encode_documents(decode_packed(&encode_packed(selected).unwrap()).unwrap().project).unwrap(), docs);
         assert!(serde_json::to_vec(&stored["components"][0]["pin_functions"]).unwrap().len() <= 64);
         assert!(docs[ENTRY_POINT].len() <= before[ENTRY_POINT].len() + 256);
-        // The sheets without their optional UUIDs, so an old project header meets the
-        // pin-function rule rather than the UUID rule.
-        let without_ids = encode_documents(session.snapshot().unwrap().without_held_ids()).unwrap();
         for (change, expected) in [
             ("old format", "pin_functions are not allowed in pcbcraft-project/16."),
             ("empty", "Invalid alternate pin function record count"),
@@ -360,12 +352,9 @@ fn pin_function_storage_writes_current_format_and_refuses_invalid_records() {
                 "null" => component["pin_functions"] = Value::Null,
                 "unknown" => component["pin_functions"][0]["function"] = json!("FIXME"),
                 "duplicate" => component["pin_functions"] = json!([component["pin_functions"][0], component["pin_functions"][0]]),
-                _ => {
-                    invalid["format"] = json!("pcbcraft-project/16");
-                    invalid["components"].as_array_mut().unwrap().iter_mut().for_each(|part| _ = part.as_object_mut().unwrap().remove("uuid"));
-                }
+                _ => invalid["format"] = json!("pcbcraft-project/16"),
             }
-            let mut changed = if change == "old format" { without_ids.clone() } else { docs.clone() };
+            let mut changed = docs.clone();
             changed.insert(ENTRY_POINT.into(), serde_json::to_vec(&invalid).unwrap());
             let error = decode_documents(&changed).expect_err("invalid pin function record must be rejected");
             assert!(error.contains(expected), "{change}: {error}");
@@ -382,7 +371,7 @@ fn pin_function_symbol_placement_adopts_current_project_storage() {
     let mut session = fixture(false);
     let placed = &session.project().unwrap().symbols()[0];
     let definition = placed.definition.clone();
-    let symbol = symbol_uuid(&session);
+    let symbol = placed.id();
     session
         .execute(crate::clipboard::COPY, &json!({"items":{"symbols":[symbol],"wires":[],"net_labels":[]},"expected_revision":session.revision()}))
         .unwrap();
@@ -516,10 +505,10 @@ fn pin_function_storage_preserves_differential_pairs() {
         Arc::make_mut(&mut project.net_registry).pairs = Arc::new(vec![Arc::new(pair.clone())]);
         session.change(project).unwrap();
         let before = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(format_of(&before), crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(serde_json::from_slice::<Value>(&before[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         session.apply(SET, &params(&session, json!("ADC_IN"))).unwrap();
         let docs = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(format_of(&docs), crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         if let Some(path) = session.project().unwrap().instances_document_path() {
             assert_eq!(docs[&path], before[&path]);
             assert_eq!(serde_json::from_slice::<Value>(&docs[&path]).unwrap()["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
@@ -529,6 +518,7 @@ fn pin_function_storage_preserves_differential_pairs() {
         assert_eq!(encode_documents(reopened).unwrap(), docs);
         session.apply(SET, &params(&session, Value::Null)).unwrap();
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+        crate::design_rules::tests::rules_ride_along(&mut session);
     }
 }
 
@@ -541,7 +531,7 @@ fn pin_function_storage_with_designator_lock_keeps_the_current_header() {
         session.apply(SET, &params(&session, json!("ADC_IN"))).unwrap();
         let project = session.project().unwrap();
         let placed = &project.symbols()[0];
-        let fields = json!({"symbol":symbol_uuid(&session),"reference":project.reference(placed),"value":project.value(placed),
+        let fields = json!({"symbol":placed.id(),"reference":project.reference(placed),"value":project.value(placed),
             "designator_locked":true,"expected_revision":session.revision()});
         session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
         let saved = session.snapshot().unwrap();
@@ -555,6 +545,7 @@ fn pin_function_storage_with_designator_lock_keeps_the_current_header() {
         assert!(reopened.components().next().unwrap().designator_locked());
         assert_eq!(encode_documents(reopened).unwrap(), docs);
         assert_eq!(encode_documents(decode_packed(&encode_packed(saved).unwrap()).unwrap().project).unwrap(), docs);
+        crate::design_rules::tests::rules_ride_along(&mut session);
     }
 }
 
@@ -596,8 +587,10 @@ fn pin_function_storage_with_electrical_intent_keeps_the_current_header() {
             let format = |docs: &crate::persistence::Documents| serde_json::from_slice::<Value>(&docs[&path]).unwrap()["format"].clone();
             assert_eq!(format(&docs), format(&pins_only));
         }
-        // Keep the authored intent, but omit current-only UUIDs so this exercises the intent gate.
-        let mut changed = crate::persistence::historical_documents(saved.clone(), "pcbcraft-project/48");
+        let mut invalid = stored.clone();
+        invalid["format"] = json!("pcbcraft-project/48");
+        let mut changed = docs.clone();
+        changed.insert(ENTRY_POINT.into(), serde_json::to_vec(&invalid).unwrap());
         if let Some(path) = saved.instances_document_path() {
             let mut instances: Value = serde_json::from_slice(&changed[&path]).unwrap();
             instances["format"] = json!("pcbcraft-instances/4");
@@ -673,8 +666,7 @@ fn pin_function_storage_with_output_recipes_keeps_the_current_header() {
                 "designator_locked":true,"expected_revision":session.revision()});
             session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
         }
-        // These docs also synthesize older project headers, which never accepted UUIDs.
-        let saved = session.project().unwrap().without_held_ids();
+        let saved = session.snapshot().unwrap();
         let docs = encode_documents(saved.clone()).unwrap();
         let stored: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
         assert_eq!(stored["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
@@ -711,52 +703,6 @@ fn pin_function_storage_with_output_recipes_keeps_the_current_header() {
     let cleared = encode_documents(session.snapshot().unwrap()).unwrap();
     assert_eq!(format(&cleared), crate::persistence::CURRENT_PROJECT_FORMAT);
     assert_eq!(encode_documents(decode_documents(&cleared).unwrap()).unwrap(), cleared);
-}
-
-/// A saved project/56 file (pin function and designator lock, no UUIDs) decodes unchanged.
-/// Opened for editing, it saves in the current format with the same lock and choice and a
-/// UUID on every part and sheet object, and then reopens unchanged.
-#[test]
-fn project_56_with_pin_function_lock_opens_and_saves_with_object_ids() {
-    for board in [false, true] {
-        let mut session = fixture(board);
-        session.apply(SET, &params(&session, json!("ADC_IN"))).unwrap();
-        let project = session.project().unwrap();
-        let placed = &project.symbols()[0];
-        let fields = json!({"symbol":symbol_uuid(&session),"reference":project.reference(placed),"value":project.value(placed),
-            "designator_locked":true,"expected_revision":session.revision()});
-        session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
-        let snapshot = session.snapshot().unwrap();
-        let mut old = crate::persistence::historical_documents(snapshot.clone(), "pcbcraft-project/56");
-        // This fixture has no registry or memberships, so /56 pairs with instances/1.
-        if let Some(path) = snapshot.instances_document_path() {
-            let mut instances: Value = serde_json::from_slice(&old[&path]).unwrap();
-            assert!(instances.get("net_registry").is_none());
-            instances["format"] = json!("pcbcraft-instances/1");
-            old.insert(path, serde_json::to_vec(&instances).unwrap());
-        }
-        assert_eq!(format_of(&old), "pcbcraft-project/56");
-        let decoded = decode_documents(&old).unwrap();
-        assert!(!decoded.saves_object_ids());
-        let opened = crate::persistence::prepare_opened(decoded).unwrap();
-        let part = opened.components().next().unwrap();
-        assert!(part.designator_locked());
-        assert!(ink(&opened).contains(&"ADC_IN".to_owned()));
-        let saved = encode_documents(opened).unwrap();
-        let stored: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-        assert_eq!(stored["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
-        assert_eq!(stored["components"][0]["pin_functions"], json!([{"terminal":"1","function":"ADC_IN"}]));
-        assert_eq!(stored["components"][0]["designator_locked"], true);
-        assert!(stored["components"].as_array().unwrap().iter().all(|part| part["uuid"].is_string()));
-        let sheets: Vec<Value> =
-            saved.iter().filter(|(path, _)| path.starts_with("sheets/")).map(|(_, bytes)| serde_json::from_slice(bytes).unwrap()).collect();
-        assert!(
-            !sheets.is_empty() && sheets.iter().all(|sheet| sheet["symbols"].as_array().unwrap().iter().all(|symbol| symbol["uuid"].is_string()))
-        );
-        let reopened = decode_documents(&saved).unwrap();
-        assert!(reopened.components().next().unwrap().designator_locked());
-        assert_eq!(encode_documents(reopened).unwrap(), saved);
-    }
 }
 
 /// Edits stay on the new draft and symbol formats after removing alternates. Invalid

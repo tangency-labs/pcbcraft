@@ -197,23 +197,16 @@ fn connected_nodes_require_wire_mode_then_a_click_to_start() {
     for pin in [false, true] {
         let mut h = harness();
         let endpoint = if pin {
-            let app = h.state_mut();
-            app.session.apply("project.new", &json!({"name":"Connected pin"})).unwrap();
-            app.session
-                .apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":grid(-12,0).x_nm,"y_nm":0,"expected_revision":app.session.revision()}))
-                .unwrap();
-            let end = WireEndpoint::Terminal(app.session.project().unwrap().symbols()[0].terminals()[1]);
-            app.apply_editor_command(
-                DRAW_WIRE,
-                &json!({"from":end.inspect(),"to":grid(10,8),"bends":[grid(10,0)],"expected_revision":app.session.revision()}),
-            )
-            .unwrap();
+            let s = &mut h.state_mut().session;
+            s.apply("project.new", &json!({"name":"Connected pin"})).unwrap();
+            s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":grid(-12,0).x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            let end = WireEndpoint::Terminal(s.project().unwrap().symbols()[0].terminals()[1]);
+            s.apply(DRAW_WIRE, &json!({"from":end.inspect(),"to":grid(10,8),"bends":[grid(10,0)],"expected_revision":s.revision()})).unwrap();
             end
         } else {
-            let app = h.state_mut();
-            let end = app.session.project().unwrap().wires()[0].endpoints()[1];
-            app.apply_editor_command(DRAW_WIRE, &json!({"from":end.inspect(),"to":grid(20,6),"bends":[],"expected_revision":app.session.revision()}))
-                .unwrap();
+            let s = &mut h.state_mut().session;
+            let end = s.project().unwrap().wires()[0].endpoints()[1];
+            s.apply(DRAW_WIRE, &json!({"from":end.inspect(),"to":grid(20,6),"bends":[],"expected_revision":s.revision()})).unwrap();
             end
         };
         h.state_mut().browser.open = false;
@@ -232,7 +225,7 @@ fn connected_nodes_require_wire_mode_then_a_click_to_start() {
         let center = screen(&h, point);
         assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Circle(circle) if circle.center==center && circle.radius==pcbcraft_chrome::theme::WIRE_CURSOR_TARGET_RADIUS
-                && circle.stroke.color==pcbcraft_chrome::Tokens::get().schematic_wire)));
+                && circle.stroke.color==pcbcraft_chrome::Tokens::drawing().schematic_wire)));
         assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
         let to = Point { y_nm: point.y_nm + 6 * GRID_NM, ..point };
         h.hover_at(screen(&h, to));

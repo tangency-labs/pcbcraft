@@ -36,7 +36,7 @@ pub enum Fill {
     Background,
 }
 /// Shared, revision-checked transformations operate about an explicit local pivot.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transform {
     pub pivot: Point,
@@ -79,6 +79,16 @@ impl Transform {
         (angle + i32::from(self.quarter_turns) * 90).rem_euclid(360) as u16
     }
 }
+/// The circle or arc that one sampled path follows. The path gives the direction and, for an
+/// arc, where it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Curve {
+    pub center: Point,
+    pub radius_nm: i64,
+    /// The angle covered, 360 for a whole circle.
+    pub sweep_degrees: u32,
+}
+
 impl Graphic {
     /// A stable grab point for move/duplicate operations.
     pub fn anchor(&self) -> Point {
@@ -96,6 +106,16 @@ impl Graphic {
     /// Closed geometry can be filled; open strokes and lettering cannot.
     pub fn closed(&self) -> bool {
         matches!(self.geometry, Geometry::Rectangle { .. } | Geometry::Circle { .. } | Geometry::Polyline { closed: true, .. })
+    }
+    /// The exact circle or arc behind [`Self::paths`], for output that must not flatten it.
+    pub fn curve(&self) -> Option<Curve> {
+        match self.geometry {
+            Geometry::Circle { center, radius_nm } => Some(Curve { center, radius_nm, sweep_degrees: 360 }),
+            Geometry::Arc { center, radius_nm, sweep_degrees, .. } => {
+                Some(Curve { center, radius_nm, sweep_degrees: u32::from(sweep_degrees.unsigned_abs()) })
+            }
+            _ => None,
+        }
     }
     /// Project exact parameters into bounded polylines for painting, hit-testing and extents.
     /// Lettering reuses the already qualified PCBcraft Technical stroke data.
@@ -127,6 +147,7 @@ impl Graphic {
                     text_height_nm: *height_nm,
                     stroke_width_nm: self.stroke_nm.min(*height_nm / 3).max(1),
                     pad_clearance_nm: 0,
+                    ..Default::default()
                 };
                 let mut paths = crate::board::silkscreen::lettering(text, 0, style);
                 let left = paths.iter().flatten().map(|p| p.x_nm).min().unwrap_or(0);
@@ -147,6 +168,24 @@ impl Graphic {
                 paths
             }
         }
+    }
+    /// Lettering as a symbol placed in this pose draws it: the anchor follows the symbol, and the
+    /// glyphs stay readable, so a half turn swaps the alignment instead of putting a label upside
+    /// down. Other graphics are returned unchanged; their points follow [`crate::schematic::place`].
+    #[must_use]
+    pub fn in_pose(&self, turns: u8, mirrored: bool) -> Self {
+        let mut posed = self.clone();
+        if let Geometry::Text { at, rotation, align, .. } = &mut posed.geometry {
+            (at.x_nm, at.y_nm) = crate::schematic::place(at.x_nm, at.y_nm, turns, mirrored);
+            let local = if mirrored { 180 - i32::from(*rotation) } else { i32::from(*rotation) };
+            let mut degrees = (local - 90 * i32::from(turns % 4)).rem_euclid(360);
+            if (90..270).contains(&degrees) {
+                degrees = (degrees + 180) % 360;
+                *align = align.reversed();
+            }
+            *rotation = degrees as u16;
+        }
+        posed
     }
     /// Validate parameters before tessellation, then bound every generated point, including text extent.
     pub fn validate(&self, limit: i64) -> Result<(), String> {

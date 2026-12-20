@@ -21,13 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         params["expected_revision"] = json!(session.revision());
         session.apply(command, &params)?;
     }
-    let schematic = session.project().ok_or("missing project")?.inspect_schematic();
-    let symbols: Vec<_> = schematic["symbols"]
-        .as_array()
-        .ok_or("missing symbols")?
-        .iter()
-        .map(|symbol| symbol["uuid"].as_str().ok_or("missing symbol UUID"))
-        .collect::<Result<_, _>>()?;
+    let symbols: Vec<_> = session.project().ok_or("missing project")?.symbols().iter().map(|symbol| symbol.id()).collect();
     for pin in ["1", "2"] {
         let params =
             json!({"from":{"symbol":symbols[0],"terminal":pin},"to":{"symbol":symbols[1],"terminal":pin},"expected_revision":session.revision()});

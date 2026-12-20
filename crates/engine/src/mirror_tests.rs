@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// Keep commands on the same validated GUI/MCP path while supplying the current revision.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
-    session.apply_fixture(command, &params).unwrap();
+    session.apply(command, &params).unwrap();
 }
 
 /// Place the starter two-pin resistor at the origin and return its stable placement ID.
@@ -222,13 +222,13 @@ fn mirrored_symbols_round_trip_and_clear_without_changing_format() {
     // The diagnostic single-document codec refuses mirrors instead of silently dropping them.
     let legacy = include_bytes!("../../app/tests/fixtures/two-resistors.pc");
     let mut plain = Session::default();
-    plain.open_snapshot(crate::persistence::adopt_object_ids(decode(legacy).unwrap()).unwrap());
+    plain.open_snapshot(decode(legacy).unwrap());
     let mut single: Value = serde_json::from_slice(legacy).unwrap();
     single["sheet"]["symbols"][0]["mirrored"] = json!(true);
     assert!(decode(&serde_json::to_vec(&single).unwrap()).unwrap_err().contains("mirrored"));
     let plain_symbol = plain.project().unwrap().symbols()[0].id();
     apply(&mut plain, MIRROR_SYMBOL, json!({"symbol":plain_symbol,"axis":"horizontal"}));
-    assert!(encode(plain.snapshot().unwrap().without_held_ids()).unwrap_err().contains("mirrored"));
+    assert!(encode(plain.snapshot().unwrap()).unwrap_err().contains("mirrored"));
 
     apply(&mut session, MIRROR_SYMBOL, json!({"symbol":symbol,"axis":"horizontal"}));
     let restored = encode_documents(session.snapshot().unwrap()).unwrap();

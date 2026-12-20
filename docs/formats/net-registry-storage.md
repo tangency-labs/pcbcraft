@@ -105,9 +105,13 @@ or a canonical replacement on the unique meaningful continuation.
 
 An anchored split keeps the source UUID on its selected continuation and gives
 other meaningful branches fresh UUIDs. Missing/distributed anchor evidence records
-an ambiguity. A merge of meaningful networks receives a fresh UUID, with lineage
-to persistent or snapshot-qualified derived sources. A bare new pin is not a
-second source. No remaining meaningful network retires the identity without
+an ambiguity. Wholly joining unnamed networks (none of which splits across multiple results)
+without authored net intent, class bindings, appearance overrides or external
+pair, ambiguity, voltage or board references into a single named net whose chosen
+continuation is the resulting network keeps the named net's UUID and retires the
+absorbed records as merged into it. Any other merge of meaningful
+networks receives a fresh UUID, with lineage to persistent or snapshot-qualified
+derived sources. A bare new pin is not a second source. No remaining meaningful network retires the identity without
 promoting orphan geometry. Later edits keep ambiguity branch references current;
 resolving an ambiguity is explicit stored state.
 
@@ -125,10 +129,8 @@ historical source captures and accepted physical baselines retain their identity
 ## Commands and inspection
 
 Both commands require `expected_revision` and `anchor`. An anchor can be a
-terminal endpoint (`{"symbol":"<symbol UUID>","terminal":"1"}`), a net-label or
-hierarchical-port endpoint, or the complete typed anchor returned by inspection
-(command API 1 and unversioned requests also accept `symbol-N` / `net-label-N` /
-`label-N` display handles).
+terminal endpoint (`{"symbol":"symbol-1","terminal":"1"}`), a net-label or
+hierarchical-port endpoint, or the complete typed anchor returned by inspection.
 `sheet` is required when the project has multiple sheets; an optional `board`
 must match the current physical owner. `nets.resolve_ambiguity` also requires
 the ambiguous source UUID as `net`. The selected endpoint must belong to one

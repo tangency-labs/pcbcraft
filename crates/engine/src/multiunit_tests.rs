@@ -12,7 +12,7 @@ const SYMBOL: &str = include_str!("../../../examples/native-parts/symbols/dual-a
 /// Keep commands on the same validated GUI/MCP path while supplying the current revision.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
-    session.apply_fixture(command, &params).unwrap();
+    session.apply(command, &params).unwrap();
 }
 
 /// Install original native data and place the first drawing of one part.
@@ -113,8 +113,7 @@ fn designator_lock_partial_unit_clipboard_has_independent_destination_owner() {
     let fields = json!({"symbol":second,"reference":part.reference(),"value":part.value(),"designator_locked":true});
     apply(&mut source, SET_SYMBOL_FIELDS, fields);
     let before = encode_documents(source.snapshot().unwrap()).unwrap();
-    let response =
-        source.execute_fixture(clipboard::COPY, &json!({"items":{"symbols":[second],"wires":[]},"expected_revision":source.revision()})).unwrap();
+    let response = source.execute(clipboard::COPY, &json!({"items":{"symbols":[second],"wires":[]},"expected_revision":source.revision()})).unwrap();
     let text = response["clipboard"].as_str().unwrap();
     assert_eq!(serde_json::from_str::<Value>(text).unwrap()["format"], "pcbcraft-clipboard/3");
     apply(&mut source, clipboard::PASTE, json!({"text":text,"x_nm":76_200_000,"y_nm":0}));
@@ -475,7 +474,7 @@ fn hierarchy_relocation_keeps_current_package_of_a_retained_root_part() {
         "definition_revision":package.revision,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"}}),
     );
     let text = session
-        .execute_fixture(
+        .execute(
             clipboard::CUT,
             &json!({"sheet":root.id(),"items":selection::Selection::one_symbol(first.symbols()[0].id()),
         "objects":[block],"expected_revision":session.revision()}),
@@ -500,4 +499,19 @@ fn hierarchy_relocation_keeps_current_package_of_a_retained_root_part() {
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
     session.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&changed, &session.snapshot().unwrap());
+}
+
+/// A unit placed as if (0, 0) were the paper corner can land off the sheet (#1497). The unit is
+/// kept and its reply names the paper's corners, as for `schematic.place_symbol`.
+#[test]
+fn placing_a_unit_off_the_paper_is_kept_and_reported() {
+    let mut session = session();
+    let part = session.project().unwrap().symbols()[0].component_id();
+    let params = json!({"component":part,"unit":"b","x_nm":300_000_000,"y_nm":200_000_000,"expected_revision":session.revision()});
+    let reply = session.execute(PLACE_UNIT, &params).unwrap();
+    let [top_left, bottom_right] = session.project().unwrap().page().unwrap().corners();
+    assert_eq!(reply["off_sheet"]["x_nm"], 300_000_000, "{reply}");
+    assert_eq!(reply["off_sheet"]["paper"]["top_left_nm"], json!([top_left.x_nm, top_left.y_nm]));
+    assert_eq!(reply["off_sheet"]["paper"]["bottom_right_nm"], json!([bottom_right.x_nm, bottom_right.y_nm]));
+    assert_eq!(session.project().unwrap().symbols().len(), 2, "the off-sheet unit is kept");
 }

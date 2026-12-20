@@ -424,6 +424,8 @@ fn every_rule_holds_in_the_listed_schema_positions() {
         ("uniqueItems false made true", json!({"uniqueItems": false}), json!({"uniqueItems": true}), true),
         ("additionalProperties loosened", closed(json!({})), open(json!({})), false),
         ("items loosened", json!({"items": {"maximum": 3}}), json!({"items": {"maximum": 4}}), false),
+        ("propertyNames loosened", json!({"propertyNames": {"minLength": 3}}), json!({"propertyNames": {"minLength": 2}}), false),
+        ("propertyNames tightened", json!({"propertyNames": {"minLength": 2}}), json!({"propertyNames": {"minLength": 3}}), true),
         ("anyOf alternative appended", json!({"anyOf": [{"type": "string"}]}), json!({"anyOf": [{"type": "string"}, {"type": "null"}]}), false),
         ("prefixItems child loosened", json!({"prefixItems": [{"maximum": 3}]}), json!({"prefixItems": [{"maximum": 4}]}), false),
         ("prefixItems child tightened", json!({"prefixItems": [{"maximum": 4}]}), json!({"prefixItems": [{"maximum": 3}]}), true),
@@ -770,6 +772,25 @@ fn empty_reference_targets_cannot_disappear_without_a_diagnostic() {
     }
 }
 
+/// A UUID key constraint is independent of the permitted values in a sheet-override map.
+#[test]
+fn property_names_comparison_tracks_sheet_key_constraints() {
+    let sheets = |key_schema: Option<Value>| {
+        let mut map = json!({"type": "object", "additionalProperties": {"type": "object"}});
+        if let Some(key_schema) = key_schema {
+            map["propertyNames"] = key_schema;
+        }
+        json!({"type": "object", "properties": {"sheets": map}, "additionalProperties": false})
+    };
+    let uuid = || Some(json!({"format": "uuid"}));
+    let path = "`schematic.synthetic` params.properties.sheets.propertyNames";
+    assert_eq!(differences(sheets(None), sheets(uuid())), [format!("breaking: {path}: changed from absent to {{\"format\":\"uuid\"}}")]);
+    assert_eq!(differences(sheets(uuid()), sheets(None)), [format!("compatible: {path}: changed from {{\"format\":\"uuid\"}} to absent")]);
+    let date = Some(json!({"format": "date"}));
+    assert_eq!(differences(sheets(uuid()), sheets(date)), [format!("breaking: {path}.format: changed from \"uuid\" to \"date\"")]);
+    assert!(differences(sheets(uuid()), sheets(uuid())).is_empty());
+}
+
 /// Every keyword the real catalog uses has its own rule in `compare`; any other keyword falls to
 /// "unknown, so breaking". This keeps the list in `compare`'s documentation true of the catalog.
 #[test]
@@ -1045,6 +1066,32 @@ fn reshape_shove_limit_is_compatible_with_plain_reshape() {
     }
 }
 
+/// The conditional exclusion of `configuration` when `recipe` is supplied accepts the whole
+/// older `pcb.export_fabrication` contract, whose closed schema excluded `recipe`.
+#[test]
+fn export_fabrication_recipe_exclusion_is_compatible_with_base() {
+    let current = contract_of(&crate::command(crate::EXPORT_FABRICATION).unwrap().to_json());
+    let params = &current["params"];
+    assert_eq!(params["if"], json!({"required": ["recipe"]}));
+    assert_eq!(params["then"], json!({"properties": {"configuration": {"type": "null"}}}));
+
+    let mut old = current.clone();
+    let params = old["params"].as_object_mut().unwrap();
+    params.remove("if");
+    params.remove("then");
+    assert!(params.get_mut("properties").unwrap().as_object_mut().unwrap().remove("recipe").is_some());
+    let changes = compare(crate::EXPORT_FABRICATION, &old, &current);
+    assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+    let mut open = old.clone();
+    open["params"]["additionalProperties"] = json!(true);
+    old["params"]["patternProperties"] = json!({"^recipe$": true});
+    for allows_recipe in [open, old] {
+        let changes = compare(crate::EXPORT_FABRICATION, &allows_recipe, &current);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.if")), "{changes:?}");
+    }
+}
+
 /// Adding an `if`/`then` (without `else`) whose condition matches only values absent from the
 /// old schema's required property enum is compatible, whereas matching an old value, adding an
 /// `else`, or lacking an object/required enum guard remains breaking.
@@ -1090,9 +1137,65 @@ fn if_then_for_newly_added_enum_variant_is_compatible() {
     assert!(changes.iter().any(|c| c.breaking), "{changes:?}");
 }
 
-/// An `allOf` of `if`/`then` pairs added beside an existing top-level `if`/`then` is compatible
-/// when each guard matches only a newly added enum value; a guard on an old value, an `else`, a
-/// non-conditional entry or a changed existing `allOf` stays breaking.
+/// Adding `oneOf: [{"required":["netlist"]}, {"required":["inputs"]}]` to `project.compare_netlist`
+/// is compatible with the older closed single-`netlist` contract, whereas open schemas, extra
+/// branch keywords, branches matching existing optional keys, or pre-existing `oneOf` stay breaking.
+#[test]
+fn compare_netlist_one_of_is_compatible_with_single_netlist_contract() {
+    let current = contract_of(&crate::command(crate::netlist::COMPARE_NETLIST).unwrap().to_json());
+    let params = &current["params"];
+    assert_eq!(params["oneOf"], json!([{"required":["netlist"]}, {"required":["inputs"]}]));
+    assert_eq!(params["required"], json!([]));
+    assert_eq!(params["additionalProperties"], json!(false));
+
+    let old = json!({
+        "params": {
+            "additionalProperties": false,
+            "properties": {
+                "netlist": params["properties"]["netlist"].clone()
+            },
+            "required": ["netlist"],
+            "type": "object"
+        }
+    });
+    let changes = compare(crate::netlist::COMPARE_NETLIST, &old, &current);
+    assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+    // Negative controls: open schema, patternProperties, missing type: "object", or pre-existing oneOf.
+    let mut open = old.clone();
+    open["params"]["additionalProperties"] = json!(true);
+    let mut pattern = old.clone();
+    pattern["params"]["patternProperties"] = json!({"^inputs$":true});
+    let mut untyped = old.clone();
+    untyped["params"].as_object_mut().unwrap().remove("type");
+    let mut existing_one_of = old.clone();
+    existing_one_of["params"]["oneOf"] = json!([{"required":["netlist"]}]);
+    for invalid_old in [open, pattern, untyped, existing_one_of] {
+        let changes = compare(crate::netlist::COMPARE_NETLIST, &invalid_old, &current);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.oneOf")), "{changes:?}");
+    }
+
+    // Alternative requiring an existing optional property could match twice on valid old inputs.
+    let mut with_optional = old.clone();
+    with_optional["params"]["properties"]["inputs"] = params["properties"]["inputs"].clone();
+    let changes = compare(crate::netlist::COMPARE_NETLIST, &with_optional, &current);
+    assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.oneOf")), "{changes:?}");
+
+    // Extra keyword in a oneOf branch or two branches matching old required keys is breaking.
+    let mut extra_keyword = current.clone();
+    extra_keyword["params"]["oneOf"] = json!([{"required":["netlist"], "maxProperties": 1}, {"required":["inputs"]}]);
+    let mut duplicate_match = current.clone();
+    duplicate_match["params"]["oneOf"] = json!([{"required":["netlist"]}, {"required":["netlist"]}]);
+    for bad_new in [extra_keyword, duplicate_match] {
+        let changes = compare(crate::netlist::COMPARE_NETLIST, &old, &bad_new);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.oneOf")), "{changes:?}");
+    }
+}
+
+/// An `allOf` of `if`/`then` pairs added beside an existing top-level `if`/`then`, or appended
+/// to an existing `allOf` with earlier entries unchanged, is compatible when each added guard
+/// matches only a newly added enum value; a guard on an old value, an `else`, a non-conditional
+/// entry, or editing/removing an earlier `allOf` entry stays breaking.
 #[test]
 fn all_of_conditions_for_newly_added_enum_variants_are_compatible() {
     let courtyard = json!({"properties": {"operation": {"const": "generate_courtyard"}}, "required": ["operation"]});
@@ -1134,12 +1237,29 @@ fn all_of_conditions_for_newly_added_enum_variants_are_compatible() {
         assert!(changes.iter().any(|c| c.breaking), "{case}: {changes:?}");
     }
 
-    let mut existing = old.clone();
-    existing["allOf"] = json!([condition("edit_pins")]);
-    let mut changed = existing.clone();
-    changed["allOf"] = json!([condition("edit_pins"), condition("paste")]);
-    let changes = compare("app.library_edit", &contract_of(&command(existing)), &contract_of(&command(changed)));
-    assert!(changes.iter().any(|c| c.breaking), "changing an existing allOf: {changes:?}");
+    let mut existing = with_all_of(json!([condition("edit_pins")]), added.clone());
+    let mut appended = existing.clone();
+    appended["properties"]["operation"]["enum"] = json!(["undo", "generate_courtyard", "edit_pins", "generate_from_pin_table"]);
+    appended["allOf"] = json!([condition("edit_pins"), condition("generate_from_pin_table")]);
+    let changes = compare("app.library_edit", &contract_of(&command(existing.clone())), &contract_of(&command(appended)));
+    assert!(!changes.is_empty());
+    assert!(changes.iter().all(|c| !c.breaking), "appending disjoint allOf entry: {changes:?}");
+
+    let mut edited_existing = existing.clone();
+    edited_existing["allOf"] = json!([{"if": condition("edit_pins")["if"], "then": {"required": ["other"]}}]);
+    let mut appended_old_variant = existing.clone();
+    appended_old_variant["allOf"] = json!([condition("edit_pins"), condition("undo")]);
+    let mut dropped_existing = existing.clone();
+    dropped_existing["allOf"] = json!([]);
+    existing["properties"]["operation"]["enum"] = json!(["undo", "generate_courtyard", "edit_pins"]);
+    for (case, candidate) in [
+        ("editing an existing allOf entry", edited_existing),
+        ("appending a guard on an old value", appended_old_variant),
+        ("dropping an existing allOf entry", dropped_existing),
+    ] {
+        let changes = compare("app.library_edit", &contract_of(&command(existing.clone())), &contract_of(&command(candidate)));
+        assert!(changes.iter().any(|c| c.breaking), "{case}: {changes:?}");
+    }
 }
 
 /// An added conditional can restrict an old enum value even when equivalent numbers inside
@@ -1153,4 +1273,174 @@ fn all_of_guards_on_equivalent_composite_values_are_breaking() {
         let changes = differences(old, new);
         assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.allOf")), "{changes:?}");
     }
+}
+
+#[test]
+fn appended_distance_form_must_exclude_both_existing_selectors() {
+    let forms = json!([{"required":["profile"]}, {"required":["references"]}]);
+    let old = json!({"oneOf":forms});
+    let mut new = old.clone();
+    new["oneOf"].as_array_mut().unwrap().push(json!({"required":["maximum_return_via_distance_nm"],"not":{"anyOf":forms}}));
+    let changes = differences(old.clone(), new.clone());
+    assert!(changes.iter().any(|change| change.starts_with("compatible:") && change.contains("params.oneOf")), "{changes:?}");
+    new["oneOf"][2]["not"]["anyOf"].as_array_mut().unwrap().pop();
+    let changes = differences(old, new);
+    assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "{changes:?}");
+}
+
+/// A top-level `oneOf` of exclusive `required` forms joins a closed schema compatibly when the
+/// old required parameters select one form and every other form needs a parameter the old
+/// schema refused, as the bulk no-connect `target`/`targets` rule does. Other shapes stay breaking.
+#[test]
+fn exclusive_required_forms_added_beside_an_old_form_are_compatible() {
+    let one = json!({"type": "integer"});
+    let old = json!({"type": "object", "properties": {"target": one, "marked": one, "note": one}, "required": ["target", "marked"], "additionalProperties": false});
+    let with = |one_of: Value, required: Value| {
+        let mut new = old.clone();
+        new["properties"]["targets"] = json!({"type": "array"});
+        new["properties"]["extra"] = json!({"type": "integer"});
+        new["required"] = required;
+        new["oneOf"] = one_of;
+        new
+    };
+    let exclusive = json!([{"required": ["target"]}, {"required": ["targets"]}]);
+    let changes = differences(old.clone(), with(exclusive.clone(), json!(["marked"])));
+    assert!(changes.iter().any(|change| change.contains("params.oneOf")), "{changes:?}");
+    assert!(changes.iter().all(|change| change.starts_with("compatible:")), "{changes:?}");
+
+    for (case, one_of) in [
+        ("no form matches old calls", json!([{"required": ["targets"]}, {"required": ["extra"]}])),
+        ("two forms match old calls", json!([{"required": ["target"]}, {"required": ["marked"]}])),
+        ("a form an old call may match", json!([{"required": ["target"]}, {"required": ["note"]}])),
+        ("a form with another keyword", json!([{"required": ["target"]}, {"required": ["targets"], "type": "object"}])),
+        ("an empty form", json!([{"required": ["target"]}, {"required": []}])),
+    ] {
+        let changes = differences(old.clone(), with(one_of, json!(["marked"])));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "{case}: {changes:?}");
+    }
+
+    let mut open = old.clone();
+    open["additionalProperties"] = json!(true);
+    let mut open_new = with(exclusive.clone(), json!(["marked"]));
+    open_new["additionalProperties"] = json!(true);
+    let changes = differences(open, open_new);
+    assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "open schema: {changes:?}");
+
+    let mut existing = old.clone();
+    existing["oneOf"] = json!([{"required": ["target"]}]);
+    let changes = differences(existing, with(exclusive, json!(["marked"])));
+    assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "changed oneOf: {changes:?}");
+}
+
+/// Alternatives told apart by a required text `const` compare as ordinary schemas. Sharing the
+/// text, leaving it optional or changing it keeps the conservative rule.
+#[test]
+fn tagged_one_of_alternatives_compare_as_ordinary_schemas() {
+    let arm = |tag: &str, extra: bool, required: &[&str]| {
+        let mut arm = json!({"type": "object", "additionalProperties": false, "required": required,
+            "properties": {"command": {"const": tag}, "params": {"type": "object", "additionalProperties": false, "properties": {}}}});
+        if extra {
+            arm["properties"]["params"]["properties"]["code"] = json!({"type": "string"});
+        }
+        arm
+    };
+    let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"intent": {"oneOf": arms}}});
+    let both = ["command", "params"];
+    let old = wrap(json!([arm("a", false, &both), arm("b", false, &both)]));
+    for (case, new) in [
+        ("optional field", json!([arm("a", true, &both), arm("b", false, &both)])),
+        ("appended arm", json!([arm("a", false, &both), arm("b", false, &both), arm("c", false, &both)])),
+    ] {
+        let changes = differences(old.clone(), wrap(new));
+        assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:")), "{case}: {changes:?}");
+    }
+    for (case, new) in [
+        ("shared tag", json!([arm("a", true, &both), arm("a", false, &both)])),
+        ("optional tag", json!([arm("a", true, &["params"]), arm("b", false, &both)])),
+        ("changed tag", json!([arm("c", true, &both), arm("b", false, &both)])),
+        ("removed arm", json!([arm("a", false, &both)])),
+        ("new requirement", json!([arm("a", true, &["command", "params", "code"]), arm("b", false, &both)])),
+    ] {
+        let changes = differences(old.clone(), wrap(new));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
+}
+
+/// A tagged list beside one `null` arm, as an optional member reference, compares as a tagged
+/// list: an arm appended before the null arm is compatible. Dropping the null arm, removing or
+/// retagging an arm, or an untagged arm keeps the conservative rule.
+#[test]
+fn a_nullable_tagged_one_of_compares_as_a_tagged_list() {
+    let arm = |tag: &str| {
+        json!({"type": "object", "additionalProperties": false, "required": ["kind", "id"],
+            "properties": {"kind": {"const": tag}, "id": {"type": "string"}}})
+    };
+    let none = json!({"type": "null"});
+    let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"reference": {"oneOf": arms}}});
+    let old = wrap(json!([arm("net"), arm("path"), none.clone()]));
+    let changes = differences(old.clone(), wrap(json!([arm("net"), arm("path"), arm("pair"), none.clone()])));
+    assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:")), "{changes:?}");
+    for (case, new) in [
+        ("null dropped", json!([arm("net"), arm("path"), arm("pair")])),
+        ("arm removed", json!([arm("net"), none.clone()])),
+        ("arm retagged", json!([arm("net"), arm("pad"), none.clone()])),
+        ("untagged arm", json!([arm("net"), arm("path"), {"type": "string"}, none.clone()])),
+        ("second null", json!([arm("net"), arm("path"), none.clone(), none.clone()])),
+    ] {
+        let changes = differences(old.clone(), wrap(new));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
+}
+
+/// An optional field added to the schema of a nullable parameter is compatible. Without the
+/// `null` arm, or beside an arm of no type, the conservative rule stays.
+#[test]
+fn a_nullable_object_compares_as_an_ordinary_schema() {
+    let object = |extra: bool| {
+        let mut object = json!({"type": "object", "additionalProperties": false, "properties": {"name": {"type": "string"}}});
+        if extra {
+            object["properties"]["test"] = json!({"type": "boolean"});
+        }
+        object
+    };
+    let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"content": {"oneOf": arms}}});
+    let null = json!({"type": "null"});
+    for (first, compatible) in [(null, true), (json!({"type": "array"}), false), (json!({}), false)] {
+        let changes = differences(wrap(json!([first, object(false)])), wrap(json!([first, object(true)])));
+        assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:") == compatible), "{first}: {changes:?}");
+    }
+}
+
+/// Widening an integer column field to `oneOf [old, array]` is compatible only while the old arm
+/// is kept unchanged and the new arm's type is disjoint from it; each listed case (overlapping or
+/// untyped arm, tightened or duplicated old arm, extra sibling keyword) must stay breaking.
+#[test]
+fn disjoint_type_one_of_widening_is_compatible_only_when_old_arm_is_preserved_and_disjoint() {
+    let old_col = json!({"type": "integer", "minimum": 0, "maximum": 63});
+    let wrap = |field: Value| {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"number": field}
+        })
+    };
+    let array_arm = json!({"type": "array", "minItems": 1, "maxItems": 8, "items": old_col});
+    let ok = differences(wrap(old_col.clone()), wrap(json!({"oneOf": [old_col, array_arm]})));
+    assert_eq!(ok.len(), 1, "{ok:?}");
+    assert!(ok[0].starts_with("compatible:"), "{ok:?}");
+
+    for (case, bad) in [
+        ("overlapping number type", json!({"oneOf": [old_col, {"type": "number"}]})),
+        ("untyped other arm", json!({"oneOf": [old_col, {}]})),
+        ("tightened old arm", json!({"oneOf": [{"type": "integer", "minimum": 0, "maximum": 31}, array_arm]})),
+        ("duplicate old arm", json!({"oneOf": [old_col, old_col]})),
+        ("extra sibling keyword", json!({"oneOf": [old_col, array_arm], "minimum": 0})),
+    ] {
+        let changes = differences(wrap(old_col.clone()), wrap(bad));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
+
+    let with_default = json!({"type": "integer", "minimum": 0, "maximum": 63, "default": 0});
+    let default_changes = differences(wrap(with_default.clone()), wrap(json!({"oneOf": [with_default, array_arm]})));
+    assert!(default_changes.iter().any(|change| change.starts_with("breaking:")), "default moved: {default_changes:?}");
 }

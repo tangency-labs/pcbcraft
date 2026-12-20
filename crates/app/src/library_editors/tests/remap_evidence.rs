@@ -5,8 +5,7 @@ use pcbcraft_mcp::Failure;
 /// Synthetic project edits retain the production command's runtime revision check.
 fn edit(app: &mut PcbApp, command: &str, mut params: Value) -> Value {
     params["expected_revision"] = json!(app.session.revision());
-    let params = app.session.project().unwrap().editor_command_params(command, &params);
-    app.session.execute(command, params.as_ref()).unwrap()
+    app.session.execute(command, &params).unwrap()
 }
 
 /// Publish/load a native definition, bind its editor when requested, and place two copies.
@@ -142,7 +141,8 @@ fn pin_remap_live_catalog_quarantine_requires_refresh_without_revoking_cancel() 
     assert!(Arc::ptr_eq(&editor.snapshot(), &draft));
 }
 
-/// Both Assistant settings requests replace the remap form and must retire its live token.
+/// Both Assistant settings requests replace the remap form and invalidate its live token
+/// without changing either the project or the library draft.
 #[test]
 fn pin_remap_assistant_settings_retires_the_captured_review() {
     for add in [false, true] {

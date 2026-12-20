@@ -3,7 +3,6 @@ use crate::PcbApp;
 use pcbcraft_chrome::controls;
 use pcbcraft_engine::{
     Project,
-    identity::Kind,
     library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION},
 };
 use serde_json::{Value, json};
@@ -11,7 +10,6 @@ use std::{
     collections::BTreeSet,
     sync::{Arc, Weak},
 };
-use uuid::Uuid;
 
 /// A pane-local list and its current review. A new list never retains an old confirmation.
 #[derive(Clone, Debug)]
@@ -85,7 +83,7 @@ pub(super) fn panel(ui: &mut egui::Ui, app: &mut PcbApp, state: &mut Option<Revi
 }
 
 impl Review {
-    /// Show snapshot-local handles while retaining the chosen permanent IDs for Preview and Apply.
+    /// Accumulate the chosen instance IDs, then require explicit review before Apply.
     fn show(&mut self, ui: &mut egui::Ui, app: &mut PcbApp) {
         if let Some(result) = &self.result {
             ui.heading("Library revisions adopted");
@@ -100,9 +98,8 @@ impl Review {
             }
             return;
         }
-        let Some(project) = self.baseline.upgrade() else { return };
         ui.heading("Available library revisions");
-        ui.label("Choose instances to review their non-geometric updates.");
+        ui.label("Choose instances to review their updates. Connections always stay the same.");
         let mut count = 0;
         for entry in self.list["instances"].as_array().into_iter().flatten() {
             let supported = entry["items"]
@@ -114,14 +111,10 @@ impl Review {
                 continue;
             }
             let Some(id) = entry["part_instance"].as_str() else { continue };
-            let Some((kind @ Kind::PartInstance, counter)) = Uuid::parse_str(id).ok().and_then(|id| project.resolve_object_uuid(id)) else {
-                continue;
-            };
-            let handle = format!("{}{counter}", kind.prefix());
-            let label = entry["reference"].as_str().map_or_else(|| handle.clone(), |reference| format!("{reference} ({handle})"));
             count += 1;
             let mut checked = self.selected.contains(id);
-            if controls::checkbox(ui, &mut checked, label).changed() {
+            let reference = entry["reference"].as_str().unwrap_or(id);
+            if controls::checkbox(ui, &mut checked, format!("{reference} ({id})")).changed() {
                 if checked {
                     self.selected.insert(id.to_owned());
                 } else {
@@ -188,6 +181,9 @@ fn show_changes(ui: &mut egui::Ui, report: &Value) {
         for field in row["fields"].as_array().into_iter().flatten() {
             let text = |key: &str| field[key].as_str().unwrap_or_default();
             ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));
+        }
+        if row["drawing_changed"] == true {
+            ui.label("Drawing changed; pins and connection points stay the same.");
         }
     }
 }

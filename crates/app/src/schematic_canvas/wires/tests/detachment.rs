@@ -111,9 +111,7 @@ fn symbol_harness() -> Harness<'static, PcbApp> {
     s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let pins = s.project().unwrap().symbols()[0].terminals();
     for (pin, to) in [(pins[0], grid(-12, 0)), (pins[1], grid(12, 0))] {
-        let params = json!({"from":WireEndpoint::Terminal(pin).inspect(),"to":to,"bends":[],"expected_revision":s.revision()});
-        let params = s.project().unwrap().editor_command_params(DRAW_WIRE, &params);
-        s.apply(DRAW_WIRE, params.as_ref()).unwrap();
+        s.apply(DRAW_WIRE, &json!({"from":WireEndpoint::Terminal(pin).inspect(),"to":to,"bends":[],"expected_revision":s.revision()})).unwrap();
     }
     h.state_mut().browser.open = false;
     h.run();
@@ -242,7 +240,7 @@ fn detached_pieces_translate_freely_in_both_axes() {
             let preview_points = expected.map(|point| screen(&h, point)).to_vec();
             assert!(
                 h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Path(path)
-                if path.points==preview_points && path.stroke.color==egui::epaint::ColorMode::Solid(pcbcraft_chrome::Tokens::get().accent))),
+                if path.points==preview_points && path.stroke.color==egui::epaint::ColorMode::Solid(pcbcraft_chrome::Tokens::drawing().accent))),
                 "the detached preview must follow both pointer axes"
             );
             h.key_press(egui::Key::Escape);
@@ -317,9 +315,7 @@ fn break_on_two_attached_sides_releases_both_pins() {
     }
     let from = WireEndpoint::Terminal(s.project().unwrap().symbols()[0].terminals()[1]);
     let to = WireEndpoint::Terminal(s.project().unwrap().symbols()[1].terminals()[0]);
-    let params = json!({"from":from.inspect(),"to":to.inspect(),"bends":[],"expected_revision":s.revision()});
-    let params = s.project().unwrap().editor_command_params(DRAW_WIRE, &params);
-    s.apply(DRAW_WIRE, params.as_ref()).unwrap();
+    s.apply(DRAW_WIRE, &json!({"from":from.inspect(),"to":to.inspect(),"bends":[],"expected_revision":s.revision()})).unwrap();
     h.state_mut().browser.open = false;
     h.run();
     right_click(&mut h, grid(0, 0), egui::Vec2::ZERO);

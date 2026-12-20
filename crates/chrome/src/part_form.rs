@@ -18,8 +18,14 @@ pub fn document(ui: &mut Ui, mut add: impl FnMut(&mut Ui, bool)) {
 
 /// Use the shared primary action band after the fields; it stays outside the scrolling body.
 /// An empty Cancel label omits that action because document closing belongs to the workspace.
-pub fn publication(ui: &mut Ui, status: &str, enabled: bool) -> bool {
-    kit::footer(ui, "Publish…", "", enabled, kit::Footer { status: Some(status), confirm: true, ..Default::default() }) == kit::Action::Ok
+pub fn publication(ui: &mut Ui, status: &str, local: bool, enabled: bool) -> bool {
+    kit::footer(
+        ui,
+        if local { "Save to project" } else { "Publish…" },
+        "",
+        enabled,
+        kit::Footer { status: Some(status), confirm: true, ..Default::default() },
+    ) == kit::Action::Ok
 }
 
 /// Keep pad identities and terminal choices aligned with the app's shared selectable tables.
@@ -33,6 +39,7 @@ pub fn mapping(ui: &mut Ui, pads: &[String], selected: &mut Option<String>, mut 
             if table
                 .row_visible(ui, pad, selected.as_ref() == Some(pad), false, |row| {
                     row.cell(|ui| {
+                        crate::theme::selected_row_text(ui, selected.as_ref() == Some(pad));
                         ui.label(pad);
                     });
                     row.cell(|ui| edit(ui, pad));
@@ -45,9 +52,53 @@ pub fn mapping(ui: &mut Ui, pads: &[String], selected: &mut Option<String>, mut 
     });
 }
 
+/// Show terminal metadata and return the selected row; the host shows long values below the table.
+/// Horizontal scrolling keeps the columns reachable in compact panes.
+/// Each visible row publishes `{handle}:{terminal}` as a live target alongside its accessible name.
+pub fn terminal_map(ui: &mut Ui, rows: &[[&str; 4]], selected: &str, handle: &str) -> Option<usize> {
+    let columns = [
+        kit::Column::new("Terminal", 1.).flex().min_content_width(80.),
+        kit::Column::new("Name", 1.).flex().min_content_width(105.),
+        kit::Column::new("Electrical type", 1.).flex().min_content_width(120.),
+        kit::Column::new("Mapped pads", 2.).flex().min_content_width(155.),
+    ];
+    // Keep the selected row's details and remap controls within reach even on large packages.
+    let mut chosen = None;
+    let scroll = if rows.len() > 12 { egui::ScrollArea::both().max_height(320.) } else { egui::ScrollArea::horizontal() };
+    scroll.id_salt("terminal_map_columns").show(ui, |ui| {
+        ui.set_min_width(500.);
+        kit::table_custom(ui, "terminal_map", &columns, "No terminals", |ui, table| {
+            table.headers(ui, |_, _| false);
+            for (index, cells) in rows.iter().enumerate() {
+                let [terminal, ..] = *cells;
+                let active = terminal == selected;
+                let response = table.row_visible(ui, terminal, active, false, |row| {
+                    for text in cells {
+                        row.cell(|ui| {
+                            ui.add(egui::Label::new(*text).selectable(false).truncate().show_tooltip_when_elided(false)).on_hover_text(*text);
+                        });
+                    }
+                });
+                if ui.is_rect_visible(response.rect) {
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, format!("Select terminal {terminal}"))
+                    });
+                    crate::automation::publish(ui, &response, format!("{handle}:{terminal}"));
+                }
+                if response.clicked() {
+                    chosen = Some(index);
+                }
+            }
+        });
+    });
+    chosen
+}
+
 /// Reference rows show the current association; the shared Browse action opens a searchable
 /// chooser. Optional removal is explicit and never inferred from an empty search result.
-pub fn reference(ui: &mut Ui, label: &str, value: &str, clear: bool) -> ReferenceAction {
+/// Browse and Clear publish live targets `{handle}:browse` and `{handle}:clear`, so rows that
+/// share button labels stay distinct for named input.
+pub fn reference(ui: &mut Ui, label: &str, value: &str, clear: bool, handle: &str) -> ReferenceAction {
     let mut action = ReferenceAction::None;
     crate::properties::field(ui, label, |ui| {
         let reserved = if clear { 162. } else { 98. };
@@ -57,12 +108,14 @@ pub fn reference(ui: &mut Ui, label: &str, value: &str, clear: bool) -> Referenc
         });
         let response = crate::controls::bounded_button(ui, ("browse", label), "Browse…", 86., true);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("Choose {}", label.to_lowercase())));
+        crate::automation::publish(ui, &response, format!("{handle}:browse"));
         if response.clicked() {
             action = ReferenceAction::Browse;
         }
         if clear {
             let response = crate::controls::bounded_button(ui, ("clear", label), "Clear", 54., true);
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("Clear {}", label.to_lowercase())));
+            crate::automation::publish(ui, &response, format!("{handle}:clear"));
             if response.clicked() {
                 action = ReferenceAction::Clear;
             }
@@ -122,7 +175,9 @@ pub fn chooser_body(ui: &mut Ui, height: f32, compact: &mut usize, mut draw: imp
 
 /// Compose the shared selectable table, revealing keyboard selections through the kit's
 /// explicit row-reveal contract instead of constructing an unbounded list of widgets.
-pub fn reference_results(ui: &mut Ui, rows: &[crate::library_workspace::TableEntry], reveal: bool, empty: &str) -> Option<usize> {
+/// Each drawn row publishes the live target at the same index of `handles`; rows past its end
+/// publish none.
+pub fn reference_results(ui: &mut Ui, rows: &[crate::library_workspace::TableEntry], handles: &[String], reveal: bool, empty: &str) -> Option<usize> {
     let columns = [
         kit::Column::new("Name", 2.).flex().min_content_width(160.),
         kit::Column::new("Library", 1.).flex().min_content_width(95.),
@@ -135,10 +190,14 @@ pub fn reference_results(ui: &mut Ui, rows: &[crate::library_workspace::TableEnt
             let response = table.row_visible(ui, &entry.key, entry.selected, entry.selected && reveal, |row| {
                 for cell in &entry.cells {
                     row.cell(|ui| {
+                        crate::theme::selected_row_text(ui, entry.selected);
                         ui.add(egui::Label::new(cell).selectable(false).truncate()).on_hover_text(cell);
                     });
                 }
             });
+            if let Some(handle) = handles.get(index) {
+                crate::automation::publish(ui, &response, handle.clone());
+            }
             if response.clicked() {
                 picked = Some(index);
             }
@@ -181,21 +240,7 @@ pub fn documents(ui: &mut Ui, documents: &[(String, bool, String)], selected: Op
         title_bar: false,
         double_click_renames: false,
         rename: None,
-        menu: &[app_bar::TabMenuRow {
-            id: "close",
-            label: "Close",
-            key_on_selected: "",
-            needs_others: false,
-            needs_local_view: false,
-            needs_remote_view: false,
-            icon: "",
-            accent: None,
-            heading: false,
-            separator_before: false,
-            children: &[],
-            checked: false,
-            disabled_tip: None,
-        }],
+        menu: &[kit::Item::action("close", "Close", "")],
         close_name: "Close document",
         close_tip: "Close document",
         more_tip: "Open part documents",

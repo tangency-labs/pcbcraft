@@ -58,12 +58,14 @@ impl Fixture {
         Self { dir, path, session, files }
     }
 
-    /// Save through the production archive path against its retained snapshot and baseline.
+    /// Save through the production archive path and call the supplied hook only after staging.
     fn save(&mut self, after_staging: impl FnOnce() -> Result<(), String>) -> Option<Update> {
         let snapshot = self.session.snapshot().unwrap();
         let saved = self.files.saved.as_ref().unwrap();
         let mut after_staging = Some(after_staging);
-        let result = save_target(snapshot, Some(&saved.snapshot), saved.target.clone(), &mut |_| after_staging.take().unwrap()());
+        let result = save_target(snapshot, Some(&saved.snapshot), saved.target.clone(), &mut |phase| {
+            if phase == "staged" { after_staging.take().unwrap()() } else { Ok(()) }
+        });
         complete(&mut self.files, &mut self.session, result)
     }
 }
@@ -77,9 +79,7 @@ fn complete(files: &mut ProjectFiles, session: &mut Session, result: Result<Outc
 }
 
 fn move_symbol(session: &mut Session, id: &str, x_nm: i64, y_nm: i64) {
-    let inspected = session.inspect();
-    let symbol = inspected["project"]["schematic"]["symbols"].as_array().unwrap().iter().find(|symbol| symbol["id"] == id).unwrap();
-    session.apply(MOVE_SYMBOL, &json!({"symbol":symbol["uuid"], "x_nm":x_nm, "y_nm":y_nm, "expected_revision":session.revision()})).unwrap();
+    session.apply(MOVE_SYMBOL, &json!({"symbol":id, "x_nm":x_nm, "y_nm":y_nm, "expected_revision":session.revision()})).unwrap();
 }
 
 /// An archive includes unsaved edits and is readable before any cleanup. A blocked cleanup
@@ -205,10 +205,7 @@ fn assert_connectivity(schematic: &Value) {
     let right = json!({"symbol":"symbol-3", "terminal":"1"});
     let mut wires = schematic["wires"].clone();
     for wire in wires.as_array_mut().into_iter().flatten() {
-        let wire = wire.as_object_mut().unwrap();
-        wire.remove("path");
-        // Check the UUID separately from the established connectivity shape.
-        assert!(wire.remove("uuid").and_then(|id| id.as_str().map(str::to_owned)).is_some_and(|id| uuid::Uuid::parse_str(&id).is_ok()));
+        wire.as_object_mut().map(|wire| wire.remove("path"));
     }
     assert_eq!(wires, json!([{"id":"wire-4", "from":left, "to":right}]));
     assert_eq!(
@@ -489,7 +486,10 @@ fn assert_late_move() {
         let (ready, wait_ready) = mpsc::sync_channel(0);
         let (release, wait_release) = mpsc::sync_channel(0);
         scope.spawn(move || {
-            let result = save_target(staged, Some(&original), target, &mut |_| {
+            let result = save_target(staged, Some(&original), target, &mut |phase| {
+                if phase != "staged" {
+                    return Ok(());
+                }
                 ready.send(()).map_err(|error| error.to_string())?;
                 wait_release.recv().map_err(|error| error.to_string())
             });
@@ -497,13 +497,12 @@ fn assert_late_move() {
         });
         wait_ready.recv().unwrap();
         move_symbol(&mut fixture.session, "symbol-3", R2_X, STEP);
-        let symbol = fixture.session.inspect()["project"]["schematic"]["symbols"][1]["uuid"].clone();
         fixture
             .session
             .apply(
                 pcbcraft_engine::SET_SYMBOL_FIELDS,
                 &json!({
-                    "symbol": symbol, "reference": "R7", "value": "10k", "expected_revision": fixture.session.revision()
+                    "symbol": "symbol-3", "reference": "R7", "value": "10k", "expected_revision": fixture.session.revision()
                 }),
             )
             .unwrap();
@@ -525,12 +524,11 @@ fn assert_late_move() {
 #[test]
 fn convert_zip_round_trip_and_keep_the_existing_encoding() {
     let mut fixture = Fixture::open();
-    let symbol = fixture.session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
     fixture
         .session
         .apply(
             PLACE_FOOTPRINT,
-            &json!({"symbol":symbol, "definition":"generic-through-hole-2", "pin_1_pad":2,
+            &json!({"symbol":"symbol-2", "definition":"generic-through-hole-2", "pin_1_pad":2,
         "x_nm":0,"y_nm":0,"expected_revision":fixture.session.revision()}),
         )
         .unwrap();
@@ -635,4 +633,69 @@ fn device_named_targets_follow_how_windows_reads_them() {
         assert_eq!(target.to_string_lossy().starts_with(r"\\?\"), device, "{name}: {}", target.display());
         assert_eq!(target.file_name(), Some(std::ffi::OsStr::new(name)));
     }
+}
+
+/// A completed open captures the opened project's duplicate-reference groups on `file.last`,
+/// so repairing the open project or closing it via `release_project` leaves the completed open
+/// result intact while `project.duplicate_references` reflects live state.
+#[test]
+fn completed_open_retains_captured_duplicate_references_across_repair_and_close() {
+    let mut base = Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    let sheet = base.project().unwrap().sheet_target().id();
+    for (x_nm, reference) in [(0, "R5"), (STEP * 10, "R6")] {
+        let rev = base.revision();
+        base.apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            &json!({"sheet": sheet, "definition": "resistor", "x_nm": x_nm, "y_nm": 0, "expected_revision": rev}),
+        )
+        .unwrap();
+        let symbol = base.project().unwrap().symbols().last().unwrap().id();
+        let rev = base.revision();
+        base.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"sheet": sheet, "symbol": symbol, "reference": reference, "expected_revision": rev}))
+            .unwrap();
+    }
+    let mut docs = pcbcraft_engine::persistence::encode_documents(base.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();
+    entry["components"][1]["reference"] = json!("R5");
+    docs.insert(pcbcraft_engine::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("duplicate.pc");
+    save_new(loaded, None, SaveFormat::Archive, path.clone()).unwrap();
+
+    let mut session = Session::default();
+    let mut files = ProjectFiles::default();
+    let (send, receiver) = mpsc::channel();
+    files.job = Some(Job { receiver, revision: session.revision(), operation: "open", destination: Some(path.display().to_string()) });
+    send.send(load(&path).map(Outcome::Opened)).unwrap();
+    assert!(matches!(files.poll(&mut session, &egui::Context::default()), Some(Update::Opened)));
+
+    let opened = files.inspect(&session);
+    let expected = session.inspect()["project"]["duplicate_references"].clone();
+    assert_eq!(expected.as_array().map(Vec::len), Some(1));
+    assert_eq!(expected[0]["reference"], "R5");
+    assert_eq!(opened["last"]["id"], 1);
+    assert_eq!(opened["last"]["operation"], "open");
+    assert_eq!(opened["last"]["status"], "succeeded");
+    assert_eq!(opened["last"]["duplicate_references"], expected);
+
+    // Repairing duplicates clears live project.duplicate_references without mutating file.last.
+    let preview = session
+        .execute(pcbcraft_engine::annotation::PREVIEW, &json!({"expected_revision": session.revision(), "options": {"reset_duplicates": true}}))
+        .unwrap();
+    session.apply(pcbcraft_engine::annotation::APPLY, &json!({"token": preview["token"]})).unwrap();
+    assert!(session.inspect()["project"].get("duplicate_references").is_none());
+    let after_repair = files.inspect(&session);
+    assert_eq!(after_repair["last"]["id"], 1);
+    assert_eq!(after_repair["last"]["duplicate_references"], expected);
+
+    // Closing the project via release_project retains the completed open's path and duplicates.
+    files.release_project();
+    session = Session::default();
+    let after_close = files.inspect(&session);
+    assert_eq!(after_close["last"]["id"], 1);
+    assert_eq!(after_close["last"]["path"], opened["last"]["path"]);
+    assert_eq!(after_close["last"]["duplicate_references"], expected);
 }

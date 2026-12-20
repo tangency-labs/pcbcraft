@@ -23,6 +23,7 @@ fn without_sources() -> Session {
     let mut session = Session::default();
     session.set_builtin_library_enabled("basic-components", false).unwrap();
     session.set_builtin_library_enabled("power", false).unwrap();
+    session.set_builtin_library_enabled("simulation", false).unwrap();
     assert!(session.libraries().inspect().as_array().unwrap().is_empty());
     assert!(session.libraries().search("", None).is_empty());
     session
@@ -49,8 +50,7 @@ fn edit(session: &mut Session, command: &str, mut params: Value) {
         params["board"] = json!(session.project().unwrap().board_target().unwrap().board);
     }
     params["expected_revision"] = json!(session.revision());
-    let params = session.project().unwrap().editor_command_params(command, &params);
-    session.apply(command, params.as_ref()).unwrap();
+    session.apply(command, &params).unwrap();
 }
 
 /// Pin an external symbol/package and place physical geometry before removing its only registration.

@@ -9,9 +9,7 @@ project formats.
 
 `schematic.copy` and `schematic.cut` retain their required `items` object with
 symbol/wire arrays and accept optional `objects`, a bounded unique array of
-permanent UUIDs for root sheet symbols and hierarchical labels on the explicit
-source `sheet` (command API 1 and unversioned requests also accept
-`sheet-symbol-N` and `label-N` display handles). Both arrays in
+`sheet-symbol-N` and `label-N` IDs on the explicit source `sheet`. Both arrays in
 `items` may be empty for a hierarchy-only selection. Copy includes each selected
 body's entire child subtree, internal wiring, interfaces and pinned package
 intent, excluding unrelated root documents and siblings. Root wires enter the
@@ -19,13 +17,19 @@ payload only when selected; endpoints whose owners are omitted become shared
 free endpoints. Copy/Cut return portable text through `Session::execute` and MCP,
 including with inspection suppressed.
 
-Without locks, pinned holes or rated parts, flat data stays
+If any retained STEP file contains non-UTF-8 bytes, both flat and hierarchical
+selections use `pcbcraft-clipboard/16`. Only this version accepts `binary_steps`,
+and it takes precedence even when the selection includes designator locks,
+pinned holes, plated slots, device supply ranges or swap groups.
+
+For other selections without swap groups, locks, pinned holes or rated parts, flat data stays
 `pcbcraft-clipboard/1`; a rooted hierarchy/interface payload uses
-`pcbcraft-clipboard/2`. Pinned circular non-plated holes use `/6` and plated
-slots use `/7` in either scope. A payload carrying a
+`pcbcraft-clipboard/2`. Without swap groups, pinned circular non-plated holes use `/6` and plated
+slots use `/7` in either scope, and a payload carrying a
 [device supply range](../libraries/part-schema.md#device-supply-range) uses `/8`, or `/10`
-when it also carries plated slots. All have `kind: "schematic"`, an anchor and
-native `documents`.
+when it also carries plated slots. Without binary STEP files, pinned symbols with swap groups require
+`pcbcraft-clipboard/17`, which supports all of those records in either scope.
+All have `kind: "schematic"`, an anchor and native `documents`.
 Rooted payloads also carry an explicit `root_sheet` UUID and may carry
 `cut_sheets` metadata. Native document display order
 never determines the clipboard root. Native codecs qualify records, definitions,
@@ -34,7 +38,7 @@ owners, orphan sheets/components, empty roots and a hierarchy disguised as a
 legacy flat payload. The 8 MiB bound applies before JSON parsing. Older clients
 reject unsupported versions; source project paths and runtime providers are not required.
 A payload that needs an envelope solely for part-instance designator locks uses
-`pcbcraft-clipboard/3`. The envelopes for pinned holes and supply ranges also
+`pcbcraft-clipboard/3`. The envelopes for binary STEP files, swap groups, pinned holes and supply ranges also
 carry locks in the native documents. These formats use flat scope when
 `root_sheet` is omitted or null. Hierarchy requires an explicit non-nil root
 UUID. Copy and Cut relocation preserve locks

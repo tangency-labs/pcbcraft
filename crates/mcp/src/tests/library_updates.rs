@@ -15,7 +15,8 @@ use pcbcraft_engine::{
     library::{
         parts::Reference,
         sources::{
-            APPLY_ADOPTION, AVAILABLE_REVISIONS, Documents, Key, Kind as NativeKind, LOAD, PREVIEW_ADOPTION, PREVIEW_FOOTPRINT_REVISION, WHERE_USED,
+            APPLY_ADOPTION, APPLY_LOCAL_FOOTPRINT, AVAILABLE_REVISIONS, Documents, Key, Kind as NativeKind, LOAD, PREVIEW_ADOPTION,
+            PREVIEW_FOOTPRINT_REVISION, PREVIEW_LOCAL_FOOTPRINT, WHERE_USED,
             lifecycle::{self, Assertion, Policy, Provenance},
             symbol_digest,
         },
@@ -99,9 +100,7 @@ fn available_revisions_and_where_used_match_live_and_headless() {
     let headless_report = headless.call("engine.execute", query.clone()).unwrap();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless_report, live_report);
-    // Instances are reported by the permanent UUIDs that inspection shows and commands accept.
-    let components = before["project"]["components"].as_array().unwrap();
-    let ids: Vec<_> = components.iter().take(2).map(|component| component["uuid"].clone()).collect();
+    let ids: Vec<_> = snapshot.components().take(2).map(|instance| instance.id()).collect();
     assert_eq!(live_report["outdated_instances"], json!(ids));
     assert_eq!(live_report["board"], json!(snapshot.board_target().unwrap().board));
     let command = body(&call(&mut server(), "describe_command", json!({"command":WHERE_USED})));
@@ -111,9 +110,7 @@ fn available_revisions_and_where_used_match_live_and_headless() {
         "library":item.library,"kind":"symbol","definition":item.id,"definition_revision":item.revision}});
     let live_uses = call_editor(&mut editor, &json!({"method":"engine.execute","params":where_used})).unwrap();
     assert_eq!(headless.call("engine.execute", where_used).unwrap(), live_uses);
-    // Where-used rows keep naming part instances by display handle; only the revision report moved to UUIDs.
-    let handles: Vec<_> = snapshot.components().take(2).map(|instance| instance.id()).collect();
-    assert_eq!(live_uses["instances"].as_array().unwrap().iter().map(|row| row["part_instance"].as_str().unwrap()).collect::<Vec<_>>(), handles);
+    assert_eq!(live_uses["instances"].as_array().unwrap().iter().map(|row| row["part_instance"].as_str().unwrap()).collect::<Vec<_>>(), ids);
     assert_eq!(live_uses["newest_revision"], false);
     assert_eq!(headless.call("project.inspect", json!({})).unwrap(), before);
     assert_eq!(editor.session.inspect(), before);
@@ -263,24 +260,24 @@ fn footprint_revision_backends() -> (Headless, OpenEditor, Arc<pcbcraft_engine::
         "definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":setup.revision()}),
         )
         .unwrap();
-    // Board commands and the preview address the part by its permanent UUID.
-    let component = setup.inspect()["project"]["components"][0]["uuid"].clone();
+    let part = setup.project().unwrap().components().next().unwrap().id();
     let footprint = first.item().footprint().unwrap();
     setup
         .apply(
             ASSIGN_FOOTPRINT,
-            &json!({"component":component,"library":footprint.library,"definition":footprint.id,
+            &json!({"component":part,"library":footprint.library,"definition":footprint.id,
         "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()}),
         )
         .unwrap();
-    setup.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    setup.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":part,"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
     let snapshot = setup.snapshot().unwrap();
     let mut headless = Headless::with_project(snapshot.clone());
     headless.call("engine.execute", load.clone()).unwrap();
     let mut editor = OpenEditor { session: Session::default(), blocked: false };
     editor.session.open_snapshot(snapshot.clone());
     call_editor(&mut editor, &json!({"method":"engine.execute","params":load})).unwrap();
-    let query = json!({"command":PREVIEW_FOOTPRINT_REVISION,"params":{"board":snapshot.board_target().unwrap().board,"part_instance":component},"inspect":false});
+    let query =
+        json!({"command":PREVIEW_FOOTPRINT_REVISION,"params":{"board":snapshot.board_target().unwrap().board,"part_instance":part},"inspect":false});
     (headless, editor, snapshot, query, documents)
 }
 
@@ -294,12 +291,10 @@ fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
     assert_eq!(described["params"]["required"], json!(["board", "part_instance"]));
     let (mut headless, mut editor, snapshot, query, documents) = footprint_revision_backends();
     let before = editor.session.inspect();
-    let component = query["params"]["part_instance"].clone();
     let headless_report = headless.call("engine.execute", query.clone()).unwrap();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless_report, live_report);
     assert_eq!(live_report["delta"]["pads"][0]["center_shift_nm"], 200_000.0);
-    assert_eq!(live_report["part_instance"], component);
 
     let mut read_only = Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()));
     read_only.install_fixture_source("test", &documents);
@@ -313,7 +308,7 @@ fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
     assert_eq!(body(&call(&mut read_only, "inspect_project", json!({}))), read_only_before);
 
     let mut unknown = query.clone();
-    unknown["params"]["part_instance"] = json!("00000000-0000-0000-0000-000000000000");
+    unknown["params"]["part_instance"] = json!("component-9999");
     let headless_error = headless.call("engine.execute", unknown.clone()).unwrap_err();
     let live_error = call_editor(&mut editor, &json!({"method":"engine.execute","params":unknown})).unwrap_err();
     assert_eq!(headless_error.code(), ErrorCode::NotFound.as_str());
@@ -327,7 +322,7 @@ fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
 fn footprint_revision_apply_has_live_and_headless_edit_parity() {
     let (mut headless, mut editor, snapshot, query, _) = footprint_revision_backends();
     let report = headless.call("engine.execute", query.clone()).unwrap();
-    let mut request = json!({"command":APPLY_FOOTPRINT_REVISION,"version":2,"params":query["params"],"inspect":false});
+    let mut request = json!({"command":APPLY_FOOTPRINT_REVISION,"params":query["params"],"inspect":false});
     request["params"]["acceptance"] = report["acceptance"].clone();
     request["params"]["expected_revision"] = report["revision"].clone();
     let bad_headless = headless.call("engine.execute", request.clone()).unwrap_err();
@@ -336,13 +331,6 @@ fn footprint_revision_apply_has_live_and_headless_edit_parity() {
     assert_eq!(bad_live.code(), ErrorCode::InvalidParams.as_str());
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     request["params"]["mapping"] = json!({"1":"1","2":"2"});
-    let mut handle_request = request.clone();
-    handle_request["params"]["part_instance"] = json!(snapshot.components().next().unwrap().id());
-    let bad_headless = headless.call("engine.execute", handle_request.clone()).unwrap_err();
-    let bad_live = call_editor(&mut editor, &json!({"method":"engine.execute","params":handle_request})).unwrap_err();
-    assert_eq!(bad_headless, bad_live);
-    assert_eq!(bad_live.code(), ErrorCode::InvalidParams.as_str());
-    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     editor.blocked = true;
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err().message().contains("dialog"));
     editor.blocked = false;
@@ -436,4 +424,79 @@ impl Editor for OpenEditor {
     fn run_window_command(&mut self, _: &str, _: &Value) -> Result<(), Failure> {
         Err(Failure::new(ErrorCode::Unavailable, "not a window command"))
     }
+}
+
+/// Local footprint preview and apply are discoverable in MCP and return their full change record even with inspect:false.
+#[test]
+fn local_footprint_preview_and_apply_return_change_record_with_inspect_false() {
+    let mut server = server();
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let description = body(&call(&mut server, "describe_command", json!({"command":command})));
+        assert_eq!(description["id"], command);
+    }
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}})));
+    let project = body(&call(&mut server, "inspect_project", json!({})));
+    let component = project["project"]["components"][0]["id"].as_str().unwrap().to_owned();
+    let rev = project["revision"].as_u64().unwrap();
+    let assign = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": ASSIGN_FOOTPRINT,
+            "params": {
+                "component": component,
+                "library": "basic-components",
+                "definition": "resistor-0603",
+                "definition_revision": 4,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": rev,
+            }
+        }),
+    );
+    assert_ne!(assign["isError"], true, "{assign}");
+    let place = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": PLACE_ASSIGNED_FOOTPRINT,
+            "params": {"component": component, "x_nm": 0, "y_nm": 0, "expected_revision": rev + 1}
+        }),
+    );
+    assert_ne!(place["isError"], true, "{place}");
+    let mut draft = Item::new(Kind::Footprint).unwrap();
+    for primitive in draft.objects.values_mut() {
+        if let Primitive::Pad { pad } = primitive
+            && pad.number == "1"
+        {
+            pad.width_nm += 300_000;
+        }
+    }
+    let preview = body(&call(
+        &mut server,
+        "execute",
+        json!({
+            "command": PREVIEW_LOCAL_FOOTPRINT,
+            "params": {"part_instance": component, "item": draft, "expected_revision": rev + 2},
+            "inspect": false,
+        }),
+    ));
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["part_instance"], component);
+    assert!(preview["local_footprint"]["library"].as_str().unwrap().starts_with("project-"));
+    assert!(preview["delta"].is_object());
+
+    let applied = body(&call(
+        &mut server,
+        "execute",
+        json!({
+            "command": APPLY_LOCAL_FOOTPRINT,
+            "params": {"part_instance": component, "item": draft, "expected_revision": rev + 2},
+            "inspect": false,
+        }),
+    ));
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["revision"], rev + 3);
+    assert!(applied["local_footprint"]["library"].as_str().unwrap().starts_with("project-"));
+    assert!(applied["delta"].is_object());
 }

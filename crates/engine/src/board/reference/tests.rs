@@ -99,7 +99,7 @@ fn literal_print_text_and_component_rename_have_independent_ownership() {
     let symbol = session.project().unwrap().all_symbols().find(|symbol| symbol.component == component).unwrap().id();
     set(&mut session, &id, json!({"text":literal})).unwrap();
     session
-        .apply_fixture(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R99","value":value,"expected_revision":session.revision()}))
+        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R99","value":value,"expected_revision":session.revision()}))
         .unwrap();
     let changed = view(&session).footprints().find(|f| f.id == id).unwrap();
     assert_eq!(changed.reference, "R99");
@@ -108,9 +108,7 @@ fn literal_print_text_and_component_rename_have_independent_ownership() {
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let revision = session.revision();
     assert!(
-        session
-            .apply_fixture(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":duplicate,"value":value,"expected_revision":revision}))
-            .is_err()
+        session.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":duplicate,"value":value,"expected_revision":revision})).is_err()
     );
     assert_eq!(session.revision(), revision);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
@@ -205,4 +203,47 @@ fn fontless_footprints_keep_editor_labels_until_local_ink_is_enabled() {
         let loaded = reopened.board_view(reopened.board_target().unwrap()).unwrap().footprints().find(|f| f.id == id).unwrap();
         assert_eq!(loaded.physical_reference, ink);
     }
+}
+
+/// Cached print geometry follows parameter edits and immutable history without flattening data.
+#[test]
+fn expression_print_updates_cache_and_manufacturing_after_parameter_edits() {
+    let mut session = routed_fixture();
+    crate::board::drc::tests::outline(&mut session);
+    let id = view(&session).footprints().next().unwrap().id.clone();
+    set(&mut session, &id, json!({"text":"${PRINT}","font":"pcbcraft-technical-1"})).unwrap();
+    let parameter = |session: &mut Session, value| {
+        session
+            .apply(crate::parameters::SET, &json!({"scope":"project","name":"PRINT","value":value,"expected_revision":session.revision()}))
+            .unwrap();
+    };
+    parameter(&mut session, "~{RESET}");
+    assert_eq!(view(&session).footprints().find(|f| f.id == id).unwrap().reference_appearance.text, "~{RESET}");
+    let before = session.snapshot().unwrap();
+    let target = view(&session).target;
+    let paths = |project: &crate::Project| {
+        project
+            .board_view(target)
+            .unwrap()
+            .footprint(&id)
+            .unwrap()
+            .graphics
+            .iter()
+            .filter(|graphic| graphic.reference)
+            .flat_map(|graphic| graphic.points.clone())
+            .collect::<Vec<_>>()
+    };
+    let old_paths = paths(&before);
+    let old_outputs = view(&session).fabrication_outputs().unwrap();
+    parameter(&mut session, "A much longer print");
+    assert_ne!(paths(session.project().unwrap()), old_paths);
+    assert_ne!(view(&session).fabrication_outputs().unwrap(), old_outputs);
+    assert_eq!(paths(&before), old_paths);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(paths(session.project().unwrap()), old_paths);
+    assert_eq!(view(&session).fabrication_outputs().unwrap(), old_outputs);
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(paths(&reopened), old_paths);
+    assert_eq!(encode_documents(reopened).unwrap(), docs);
 }

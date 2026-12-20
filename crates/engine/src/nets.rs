@@ -2,6 +2,8 @@
 
 mod anchor;
 mod appearance;
+pub mod candidates;
+pub use candidates::FIND_CLASS_CANDIDATES;
 mod classes;
 mod commands;
 pub use appearance::{Appearance, DEFAULT_WIDTH_CP, INSPECT_APPEARANCE, MAX_WIDTH_CP, MIN_WIDTH_CP, SET_APPEARANCE};
@@ -14,9 +16,12 @@ pub mod intent;
 mod numbering;
 mod overview;
 mod pair_commands;
+mod pair_proposal;
 pub use overview::{CrossSheetNet, SHEET_OVERVIEW, SheetOverview, SheetOverviewBasis, SheetReach, Via};
 mod pairs;
 pub use pair_commands::{CREATE_PAIR, PairEditJob, PairEditSource, PreparedPairEdit, REMOVE_PAIR, UPDATE_PAIR, is_pair_edit, new_pair_id};
+pub use pair_proposal::{MAX_SUFFIX_CHARS, PROPOSE_PAIRS, PairCandidate, PairProposal, PairProposalJob, PairSkipReason, SkippedPairNet};
+pub(crate) use pair_proposal::{suffix_schema as pair_suffix_schema, valid_suffix_text as valid_pair_suffix_text};
 pub(crate) use pairs::name_schema as pair_name_schema;
 pub use pairs::{MAX_PAIR_NAME_CHARS, MAX_PAIRS, Pair, PairState};
 mod properties;
@@ -173,7 +178,15 @@ impl Registry {
     /// Check a validated registry's canonical UUID order without scanning the full list.
     /// Historical records count as registered; callers needing authority check state separately.
     pub(crate) fn has_canonical_record(&self, id: Uuid) -> bool {
-        self.records.binary_search_by_key(&id, |record| record.id).is_ok()
+        self.canonical_record(id).is_some()
+    }
+
+    /// Resolve an exact identity, including historical reservations, by binary search in a
+    /// validated registry's canonical UUID order. For such a registry this returns the same record
+    /// as [`Self::record`] in O(log n) comparisons instead of a scan; callers that may hold an
+    /// unvalidated, unsorted registry use [`Self::record`].
+    pub(crate) fn canonical_record(&self, id: Uuid) -> Option<&Record> {
+        self.records.binary_search_by_key(&id, |record| record.id).ok().map(|index| &self.records[index])
     }
 
     /// Resolve an exact identity, including historical reservations, without promoting a net.

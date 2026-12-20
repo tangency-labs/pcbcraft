@@ -52,17 +52,14 @@ pub(crate) fn fixture(shape: PadShape, width_nm: i64, height_nm: i64, probe: Poi
     session.open_snapshot(std::sync::Arc::new(project));
     let component = format!("component-{}", session.project().unwrap().symbols()[0].component);
     session
-        .apply_fixture(
+        .apply(
             ASSIGN_FOOTPRINT,
             &json!({"board":board,"component":component,"library":definition.library,"definition":definition.id,
         "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
         )
         .unwrap();
     session
-        .apply_fixture(
-            PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"board":board,"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
-        )
+        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"board":board,"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
         .unwrap();
     session
 }
@@ -273,7 +270,8 @@ fn zero_edge_clearance_still_reports_notches_entering_pad_copper() {
             ];
             if shape == PadShape::RoundedRectangle && tip == 0 {
                 let contour = lands(view(&session))[0].contour();
-                assert!(contour.core.iter().all(|point| in_polygon(*point, &points)), "The reported case bypasses the core-anchor check");
+                let outline = OutlineContour::straight(&points);
+                assert!(contour.core.iter().all(|point| in_contour(*point, &outline)), "The reported case bypasses the core-anchor check");
             }
             let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
             session

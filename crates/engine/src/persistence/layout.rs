@@ -84,6 +84,15 @@ pub(crate) fn is_instances_path(path: &str) -> bool {
     path.strip_suffix("instances.json").is_some_and(|prefix| is_board_path(&format!("{prefix}board.json")))
 }
 
+/// Classify portable variant document paths, `variants/<uuid>.json` beside the entry point,
+/// without granting ownership: only variants registered in the entry point are read.
+pub(crate) fn is_variant_path(path: &str) -> bool {
+    path.strip_prefix("variants/")
+        .and_then(|name| name.strip_suffix(".json"))
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .is_some_and(|id| path == format!("variants/{id}.json"))
+}
+
 impl Project {
     /// Instance records share the registered board folder; schematic-only records have no file.
     pub fn instances_document_path(&self) -> Option<String> {
@@ -254,7 +263,7 @@ mod migration_tests {
                 let mut metadata = crate::schematic::fields::Metadata::default();
                 metadata.attributes.do_not_populate = true;
                 session
-                    .apply_fixture(
+                    .apply(
                         crate::SET_SYMBOL_FIELDS,
                         &json!({"symbol":"symbol-2","reference":"R1","value":"10k","metadata":metadata,"expected_revision":session.revision()}),
                     )
@@ -262,13 +271,12 @@ mod migration_tests {
             }
             if version == 13 {
                 let component = session.project().unwrap().components().next().unwrap().id();
-                session.apply_fixture(crate::ASSIGN_FOOTPRINT, &json!({"component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()})).unwrap();
+                session.apply(crate::ASSIGN_FOOTPRINT, &json!({"component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()})).unwrap();
             }
             // Recreate a historical storage mode in memory, then use production codecs throughout.
             let mut historical = session.snapshot().unwrap();
             Arc::make_mut(&mut historical).layout = None;
             Arc::make_mut(&mut historical).circuit_use = None;
-            Arc::make_mut(&mut historical).object_ids = Arc::default();
             for sheet in Arc::make_mut(&mut Arc::make_mut(&mut historical).sheets) {
                 sheet.occurrence_id = None;
             }

@@ -112,7 +112,7 @@ impl Checks {
         } else if let Some(report) = &self.report {
             match report {
                 Ok(Rows { rows, omitted: 0 }) if rows.is_empty() => {
-                    ui.label("No duplicate-pad or package-map findings.");
+                    ui.label("No library check findings.");
                 }
                 Ok(Rows { rows, omitted }) => {
                     ui.label(format!("Library findings: {}", (rows.len() as u64).saturating_add(*omitted)));
@@ -162,7 +162,21 @@ fn omitted_notice(listed: usize, omitted: u64) -> Option<String> {
     })
 }
 
-/// Format the rule, revision-qualified subject and measured/allowed count outside the render loop.
+/// Format nanometres in millimetres without rounding sub-micrometre values up onto a limit.
+fn format_mm(nm: i64) -> String {
+    let sign = if nm < 0 { "-" } else { "" };
+    let abs = nm.unsigned_abs();
+    let whole = abs / 1_000_000;
+    let frac = abs % 1_000_000;
+    if frac.is_multiple_of(1_000) {
+        format!("{sign}{whole}.{:03} mm", frac / 1_000)
+    } else {
+        let decimals = format!("{frac:06}");
+        format!("{sign}{whole}.{} mm", decimals.trim_end_matches('0'))
+    }
+}
+
+/// Format the rule, revision-qualified subject and measured/allowed value outside the render loop.
 fn finding_text(finding: &Value) -> String {
     let subject = &finding["subject"];
     let identity = |label: &str| {
@@ -170,20 +184,58 @@ fn finding_text(finding: &Value) -> String {
         format!("{}/{} r{}", item["library"].as_str().unwrap_or_default(), item["id"].as_str().unwrap_or_default(), item["revision"])
     };
     let text = |field| subject[field].as_str().unwrap_or_default();
-    let target = if subject["footprint"].is_object() {
-        format!("{} · pad {}", identity("footprint"), text("number"))
+    let target = if subject["kind"] == "hole" {
+        format!("{} · hole {} · pad {}", identity("footprint"), subject["hole"], text("number"))
+    } else if subject["footprint"].is_object() {
+        subject["number"].as_str().map_or_else(|| identity("footprint"), |number| format!("{} · pad {number}", identity("footprint")))
+    } else if subject["symbol"].is_object() {
+        let terminals: Vec<_> = subject["terminals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|terminal| {
+                let number = terminal["terminal"].as_str().unwrap_or_default();
+                let electrical_type = terminal["electrical_type"].as_str().unwrap_or_default();
+                match terminal["name"].as_str() {
+                    Some(name) => format!("{number} {name} ({electrical_type})"),
+                    None => format!("{number} ({electrical_type})"),
+                }
+            })
+            .collect();
+        format!("{} · unit {} · terminals {}", identity("symbol"), text("unit"), terminals.join(", "))
     } else {
         let pad_or_terminal = subject["terminal"].as_str().map_or_else(|| format!("pad {}", text("number")), |n| format!("terminal {n}"));
         format!("{} · {} · {}", identity("part"), text("package"), pad_or_terminal)
     };
+    let comparator = match finding["limit"]["comparator"].as_str().unwrap_or_default() {
+        "exclusive_min" => ">",
+        other => other,
+    };
+    let format_quantity = |value: &Value, unit: &str| match (value.as_i64(), unit) {
+        (Some(nm), "nm") => format_mm(nm),
+        (Some(per_mille), "per_mille") => format!("{:.3}", per_mille as f64 / 1_000.0),
+        (_, "count") => format!("count {value}"),
+        (_, "") => value.to_string(),
+        (_, unit) => format!("{value} {unit}"),
+    };
+    let measured = format_quantity(&finding["measured"]["value"], finding["measured"]["unit"].as_str().unwrap_or_default());
+    let limit = format_quantity(&finding["limit"]["value"], finding["limit"]["unit"].as_str().unwrap_or_default());
+    let limit = limit.strip_prefix("count ").unwrap_or(&limit);
+    let basis = if finding["basis"]["kind"] == "standard" {
+        let doc = finding["basis"]["doc"].as_str().unwrap_or_default();
+        let clause = finding["basis"]["clause"].as_str().unwrap_or_default();
+        match finding["basis"]["table"].as_str() {
+            Some(table) => format!(" · {doc} {clause} Table {table}"),
+            None => format!(" · {doc} {clause}"),
+        }
+    } else {
+        String::new()
+    };
     format!(
-        "{} · {}: {} (count {}, {} {})",
+        "{} · {}: {} ({measured}, {comparator} {limit}{basis})",
         finding["severity"].as_str().unwrap_or_default(),
         finding["rule"].as_str().unwrap_or_default(),
         target,
-        finding["measured"]["value"],
-        finding["limit"]["comparator"].as_str().unwrap_or_default(),
-        finding["limit"]["value"],
     )
 }
 
@@ -283,6 +335,32 @@ mod tests {
         assert_eq!(clean, Rows::default());
     }
 
+    /// A mixed symbol contact names its symbol, unit and every joined terminal, like other rows.
+    #[test]
+    fn contact_finding_row_names_symbol_unit_and_terminals() {
+        let finding = serde_json::json!({
+            "rule": "symbol.contact.mixed",
+            "severity": "warning",
+            "subject": {
+                "kind": "contact",
+                "symbol": {"library": "power", "id": "regulator", "revision": 2},
+                "unit": "a",
+                "at_nm": [0, 2_540_000],
+                "terminals": [
+                    {"terminal": "3", "name": "VDD12A", "electrical_type": "power_in"},
+                    {"terminal": "4", "name": null, "electrical_type": "power_out"}
+                ],
+                "source": {"kind": "document", "path": "symbols/regulator-r2.json"}
+            },
+            "measured": {"value": 2, "unit": "count"},
+            "limit": {"value": 1, "unit": "count", "comparator": "max"}
+        });
+        assert_eq!(
+            finding_text(&finding),
+            "warning · symbol.contact.mixed: power/regulator r2 · unit a · terminals 3 VDD12A (power_in), 4 (power_out) (count 2, max 1)"
+        );
+    }
+
     /// A registered folder of 5,000 QFN-16 parts, each leaving its exposed pad 17 unaccounted,
     /// has more findings than one 4 MiB report lists. Check library shows the first rows in rule
     /// order and says how many more it counted, instead of only a report size error.
@@ -309,7 +387,7 @@ mod tests {
         fs::write(dir("symbols").join("tps62130.json"), symbol.to_string()).unwrap();
         let pads: Vec<Value> = (1..=17i64)
             .map(|n| {
-                json!({"number": n.to_string(), "center": {"x_nm": n * 500_000, "y_nm": 0}, "width_nm": 250_000, "height_nm": 250_000,
+                json!({"number": n.to_string(), "center": {"x_nm": n * 500_000, "y_nm": 0}, "width_nm": 400_000, "height_nm": 400_000,
                        "rotation": 0, "shape": "rectangle", "copper": "component_side"})
             })
             .collect();
@@ -346,5 +424,77 @@ mod tests {
         let notice = omitted_notice(rows.len(), omitted).unwrap();
         assert!(notice.contains(&format!("first {}", rows.len())) && notice.contains(&format!("{omitted} more")), "{notice}");
         assert_eq!(omitted_notice(3, 0), None);
+    }
+
+    /// Geometry findings show their exact units, comparators and standard clauses without rounding
+    /// sub-micrometre values up onto the limit.
+    #[test]
+    fn finding_text_formats_measured_geometry_rules_without_rounding_up() {
+        use serde_json::json;
+        let fp = json!({"library":"acme","id":"fp","revision":1});
+        let src = json!({"kind":"document","path":"footprints/fp.json"});
+        let plated = json!({
+            "rule": "pad.annular_ring.plated",
+            "severity": "warning",
+            "subject": {"kind":"pad","footprint":fp,"number":"4","source":src},
+            "measured": {"value":49_999,"unit":"nm"},
+            "limit": {"value":50_000,"unit":"nm","comparator":"min"},
+            "basis": {"kind":"standard","doc":"IPC-2221A","edition":"2003","clause":"9.1.2","table":"9-2","condition":"external layer, supported (plated) hole"}
+        });
+        assert_eq!(
+            finding_text(&plated),
+            "warning · pad.annular_ring.plated: acme/fp r1 · pad 4 (0.049999 mm, min 0.050 mm · IPC-2221A 9.1.2 Table 9-2)"
+        );
+        let hole = json!({
+            "rule": "hole.annular_ring.non_plated",
+            "severity": "warning",
+            "subject": {"kind":"hole","footprint":fp,"hole":2,"number":"4","source":src},
+            "measured": {"value":100_000,"unit":"nm"},
+            "limit": {"value":150_000,"unit":"nm","comparator":"min"},
+            "basis": {"kind":"standard","doc":"IPC-2221A","edition":"2003","clause":"9.1.2","table":"9-2","condition":"external layer, unsupported (non-plated) hole"}
+        });
+        assert_eq!(
+            finding_text(&hole),
+            "warning · hole.annular_ring.non_plated: acme/fp r1 · hole 2 · pad 4 (0.100 mm, min 0.150 mm · IPC-2221A 9.1.2 Table 9-2)"
+        );
+        let paste = json!({
+            "rule": "pad.paste.area_ratio",
+            "severity": "warning",
+            "subject": {"kind":"pad","footprint":fp,"number":"5","source":src},
+            "measured": {"value":500,"unit":"per_mille"},
+            "limit": {"value":660,"unit":"per_mille","comparator":"exclusive_min"},
+            "basis": {"kind":"standard","doc":"IPC-7525","edition":"May 2000","clause":"3.2.1.1","condition":"resolved paste aperture on a 0.125 mm foil (Table 1 thickness range)"}
+        });
+        assert_eq!(finding_text(&paste), "warning · pad.paste.area_ratio: acme/fp r1 · pad 5 (0.500, > 0.660 · IPC-7525 3.2.1.1)");
+        let repeated = json!({
+            "rule": "pad.number.repeated",
+            "severity": "error",
+            "subject": {"kind":"pad","footprint":fp,"number":"3","source":src},
+            "measured": {"value":2,"unit":"count"},
+            "limit": {"value":1,"unit":"count","comparator":"max"},
+            "basis": {"kind":"project_rule","doc":"docs/libraries/footprint-schema.md","section":"Semantic validation"}
+        });
+        assert_eq!(finding_text(&repeated), "error · pad.number.repeated: acme/fp r1 · pad 3 (count 2, max 1)");
+    }
+
+    /// Footprint-level findings (such as `footprint.courtyard.missing`) format cleanly without a
+    /// blank pad suffix.
+    #[test]
+    fn finding_text_formats_footprint_level_courtyard_finding() {
+        use serde_json::json;
+
+        let finding = json!({
+            "rule": "footprint.courtyard.missing",
+            "severity": "warning",
+            "subject": {
+                "kind": "footprint",
+                "footprint": {"library": "acme", "id": "r0603", "revision": 1},
+                "source": {"kind": "document", "path": "footprints/r0603.json"}
+            },
+            "occurrences": [],
+            "measured": {"value": 0, "unit": "count"},
+            "limit": {"value": 1, "unit": "count", "comparator": "min"}
+        });
+        assert_eq!(finding_text(&finding), "warning · footprint.courtyard.missing: acme/r0603 r1 (count 0, min 1)");
     }
 }

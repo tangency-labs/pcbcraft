@@ -4,15 +4,20 @@ use serde_json::json;
 
 /// Original fixtures use shared commands and discover IDs rather than editing native documents.
 fn fixture() -> Session {
+    schematic_fixture(false)
+}
+
+/// Optionally include a board for board-scoped project metadata.
+fn schematic_fixture(create_board: bool) -> Session {
     let mut session = Session::default();
-    session.apply("project.new", &json!({"name":"Clipboard source"})).unwrap();
+    session.apply("project.new", &json!({"name":"Clipboard source","create_board":create_board})).unwrap();
     for x in [0, 20 * GRID_NM] {
         session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
     let symbols = session.project().unwrap().symbols();
     let from = symbols[0].terminals()[1].inspect();
     let to = symbols[1].terminals()[0].inspect();
-    session.apply_fixture(DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"expected_revision":session.revision()})).unwrap();
+    session.apply(DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"expected_revision":session.revision()})).unwrap();
     session
 }
 
@@ -34,7 +39,7 @@ fn portable_copy_paste_is_atomic_and_offline() {
     let mut source = fixture();
     let before = source.snapshot().unwrap();
     let revision = source.revision();
-    let copied = source.execute_fixture(COPY, &json!({"items":all(&source),"expected_revision":revision})).unwrap();
+    let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":revision})).unwrap();
     assert!(Arc::ptr_eq(&source.snapshot().unwrap(), &before));
     assert_eq!(source.revision(), revision);
     let text = copied["clipboard"].as_str().unwrap();
@@ -60,6 +65,23 @@ fn portable_copy_paste_is_atomic_and_offline() {
     crate::assert_same_content(&after, &target.snapshot().unwrap());
 }
 
+/// Rules stay with the project, even when a clipboard sender injects a valid native rule.
+#[test]
+fn design_rules_do_not_travel_with_schematic_selections() {
+    let mut source = schematic_fixture(true);
+    crate::design_rules::tests::add_scoped_rules(&mut source);
+    let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap();
+    assert!(!text.contains("design_rules"));
+    let mut fragment = Fragment::from_text(text).unwrap();
+    let mut sender = Session::default();
+    sender.open_snapshot(fragment.project.clone());
+    crate::design_rules::tests::add_project_rule(&mut sender);
+    fragment.project = sender.snapshot().unwrap();
+    let error = Fragment::from_text(&fragment.to_text().unwrap()).unwrap_err();
+    assert!(error.to_string().contains("clipboard cannot transfer project-owned design rules"), "{error}");
+}
+
 /// Group catalogs and memberships stay project-owned for both selected and unrelated parts;
 /// Copy/Cut remain portable, Paste does not inherit groups, and Undo restores source membership.
 #[test]
@@ -70,10 +92,10 @@ fn part_groups_stay_in_the_source_project_on_copy_and_cut() {
             source.apply(crate::part_groups::CREATE, &json!({"name":"Source group","expected_revision":source.revision()})).unwrap();
             let group = source.project().unwrap().part_groups().groups[0].id;
             let grouped = source.project().unwrap().symbols()[1].component;
-            source.apply_fixture(crate::part_groups::SET_GROUPS, &json!({"part_instance":crate::part_groups::part_instance_address(grouped),"groups":[group],"expected_revision":source.revision()})).unwrap();
+            source.apply(crate::part_groups::SET_GROUPS, &json!({"part_instance":crate::part_groups::part_instance_address(grouped),"groups":[group],"expected_revision":source.revision()})).unwrap();
             let before = source.snapshot().unwrap();
             let items = Selection::one_symbol(before.symbols()[selected].id());
-            let result = source.execute_fixture(command, &json!({"items":items,"expected_revision":source.revision()})).unwrap();
+            let result = source.execute(command, &json!({"items":items,"expected_revision":source.revision()})).unwrap();
             let text = result["clipboard"].as_str().unwrap();
             let fragment = Fragment::from_text(text).unwrap();
             assert!(fragment.project.part_groups().groups.is_empty());
@@ -98,6 +120,7 @@ fn part_groups_stay_in_the_source_project_on_copy_and_cut() {
             }
             let mut envelope: Value = serde_json::from_str(text).unwrap();
             let mut native: Value = serde_json::from_str(envelope["documents"][persistence::ENTRY_POINT].as_str().unwrap()).unwrap();
+            native["format"] = json!("pcbcraft-project/24");
             native["part_groups"] = json!(before.part_groups());
             envelope["documents"][persistence::ENTRY_POINT] = json!(serde_json::to_string(&native).unwrap());
             let error = Fragment::from_text(&serde_json::to_string(&envelope).unwrap()).unwrap_err();
@@ -112,11 +135,10 @@ fn part_groups_stay_in_the_source_project_on_copy_and_cut() {
 fn partial_copy_detaches_absent_endpoints_and_preserves_branches() {
     let mut source = fixture();
     let end = source.project().unwrap().wires()[0].endpoints()[1].inspect();
-    source.apply_fixture(DRAW_WIRE, &json!({"from":end,"to":{"x_nm":40*GRID_NM,"y_nm":0},"bends":[],"expected_revision":source.revision()})).unwrap();
+    source.apply(DRAW_WIRE, &json!({"from":end,"to":{"x_nm":40*GRID_NM,"y_nm":0},"bends":[],"expected_revision":source.revision()})).unwrap();
     let items = Selection { wires: source.project().unwrap().wires().iter().map(|w| w.id()).collect(), ..Selection::default() };
     let fragment = Fragment::from_text(&Fragment::capture(source.project().unwrap(), &items).unwrap().to_text().unwrap()).unwrap();
     assert_eq!(fragment.project.symbols().len(), 0);
-    assert!(fragment.project.object_keys().all(|(kind, counter)| fragment.project.object_uuid(kind, counter).is_some()));
     assert_eq!(fragment.project.wires()[0].endpoints()[1], fragment.project.wires()[1].endpoints()[0]);
     for (a, b) in source.project().unwrap().wires().iter().zip(fragment.project.wires()) {
         assert_eq!(source.project().unwrap().wire_path(a), fragment.project.wire_path(b));
@@ -131,7 +153,7 @@ fn cut_keeps_unselected_incident_routes() {
     let mut source = fixture();
     let before = source.snapshot().unwrap();
     let items = Selection::one_symbol(before.symbols()[0].id());
-    let result = source.execute_fixture(CUT, &json!({"items":items,"expected_revision":source.revision()})).unwrap();
+    let result = source.execute(CUT, &json!({"items":items,"expected_revision":source.revision()})).unwrap();
     assert_eq!(Fragment::from_text(result["clipboard"].as_str().unwrap()).unwrap().counts(), (1, 0, 0));
     let after = source.snapshot().unwrap();
     assert_eq!(after.symbols().len(), 1);
@@ -195,7 +217,7 @@ fn paste_targets_the_requested_sheet_and_rotates_the_whole_fragment() {
 fn copied_package_assignments_keep_the_pinned_mapping() {
     let mut source = fixture();
     let component = source.project().unwrap().components().next().unwrap().id();
-    source.apply_fixture(crate::ASSIGN_FOOTPRINT,&json!({"component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":source.revision()})).unwrap();
+    source.apply(crate::ASSIGN_FOOTPRINT,&json!({"component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":source.revision()})).unwrap();
     let text = Fragment::capture(source.project().unwrap(), &all(&source)).unwrap().to_text().unwrap();
     let mut target = Session::default();
     target.apply("project.new", &Value::Null).unwrap();
@@ -338,18 +360,15 @@ fn marked_paste_adopts_legacy_destination_before_validation() {
         if kind != "wire" {
             let part = source.project().unwrap().symbols()[0].component_id();
             source
-                .apply_fixture(
-                    crate::no_connect::SET,
-                    &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":source.revision()}),
-                )
+                .apply(crate::no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":source.revision()}))
                 .unwrap();
         }
         if kind != "pin" {
             source.apply(DRAW_WIRE,&json!({"from":{"x_nm":-20*GRID_NM,"y_nm":20*GRID_NM},"to":{"x_nm":20*GRID_NM,"y_nm":20*GRID_NM},"bends":[],"expected_revision":source.revision()})).unwrap();
             let target = source.project().unwrap().wire_end_targets().find(|(_, at)| at.y_nm == 20 * GRID_NM).unwrap().0;
-            source.apply_fixture(crate::no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":source.revision()})).unwrap();
+            source.apply(crate::no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":source.revision()})).unwrap();
         }
-        let copied = source.execute_fixture(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+        let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
         let legacy = persistence::decode(include_bytes!("../../../app/tests/fixtures/two-resistors.pc")).unwrap().with_board_folders(".").unwrap();
         let docs = persistence::historical_documents(Arc::new(legacy.clone()), "pcbcraft-project/14");
         assert_eq!(serde_json::from_slice::<Value>(&docs["project.json"]).unwrap()["format"], "pcbcraft-project/14");
@@ -369,4 +388,75 @@ fn marked_paste_adopts_legacy_destination_before_validation() {
         target.apply("edit.redo", &Value::Null).unwrap();
         crate::assert_same_content(&after, &target.snapshot().unwrap());
     }
+}
+
+/// Reference-preserving paste allocates an unused destination-local internal reference number
+/// when display-only annotation or renaming causes internal numbers to collide without a
+/// displayed-reference collision, while still rejecting actual displayed-reference collisions.
+#[test]
+fn preserve_references_reallocates_colliding_internal_numbers_and_rejects_shown_collisions() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Annotated source"})).unwrap();
+    for x in [0, 20 * GRID_NM, 40 * GRID_NM] {
+        source.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":source.revision()})).unwrap();
+    }
+    let first = source.project().unwrap().symbols()[0].id();
+    source.apply(CUT, &json!({"items":Selection::one_symbol(first),"expected_revision":source.revision()})).unwrap();
+    let placeholder = source.project().unwrap().symbols()[0].id();
+    source
+        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":placeholder,"reference":"R?","value":"10k","expected_revision":source.revision()}))
+        .unwrap();
+    let preview = source.execute(crate::annotation::PREVIEW, &json!({})).unwrap();
+    source.apply(crate::annotation::APPLY, &json!({"token":preview["token"]})).unwrap();
+    let source_parts: Vec<_> = source.project().unwrap().components().map(|c| (c.reference().to_owned(), c.reference_number)).collect();
+    assert_eq!(source_parts, vec![("R1".into(), 2), ("R3".into(), 3)]);
+    let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap();
+
+    let mut destination = Session::default();
+    destination.apply("project.new", &json!({"name":"Destination"})).unwrap();
+    for x in [0, 20 * GRID_NM, 40 * GRID_NM] {
+        destination.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":destination.revision()})).unwrap();
+    }
+    let first = destination.project().unwrap().symbols()[0].id();
+    destination.apply(CUT, &json!({"items":Selection::one_symbol(first),"expected_revision":destination.revision()})).unwrap();
+    let dest_symbols: Vec<_> = destination.project().unwrap().symbols().iter().map(crate::SymbolPlacement::id).collect();
+    for (symbol, reference) in dest_symbols.iter().zip(["R9", "R10"]) {
+        let rev = destination.revision();
+        destination.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"1k","expected_revision":rev})).unwrap();
+    }
+    let dest_before: Vec<_> = destination.project().unwrap().components().map(|c| (c.reference().to_owned(), c.reference_number)).collect();
+    assert_eq!(dest_before, vec![("R9".into(), 2), ("R10".into(), 3)]);
+
+    // Actual displayed-reference collisions are still refused even when the copied internal number is free.
+    let mut collider = Session::default();
+    collider.apply("project.new", &json!({"name":"Collider"})).unwrap();
+    collider.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":collider.revision()})).unwrap();
+    let collider_sym = collider.project().unwrap().symbols()[0].id();
+    collider
+        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":collider_sym,"reference":"R9","value":"1k","expected_revision":collider.revision()}))
+        .unwrap();
+    let collider_copied = collider.execute(COPY, &json!({"items":all(&collider),"expected_revision":collider.revision()})).unwrap();
+    let collider_text = collider_copied["clipboard"].as_str().unwrap();
+    let before_collision = destination.snapshot().unwrap();
+    let err = destination
+        .apply(PASTE, &json!({"text":collider_text,"x_nm":0,"y_nm":40*GRID_NM,"references":"preserve","expected_revision":destination.revision()}))
+        .unwrap_err();
+    assert!(err.to_string().contains("reference R9 already exists"), "{err}");
+    assert!(Arc::ptr_eq(&before_collision, &destination.snapshot().unwrap()));
+
+    destination
+        .apply(PASTE, &json!({"text":text,"x_nm":0,"y_nm":20*GRID_NM,"references":"preserve","expected_revision":destination.revision()}))
+        .unwrap();
+    let after = destination.snapshot().unwrap();
+    let mut parts: Vec<_> = after.components().map(|c| (c.reference().to_owned(), c.reference_number)).collect();
+    parts.sort();
+    assert_eq!(parts, vec![("R1".into(), 1), ("R10".into(), 3), ("R3".into(), 4), ("R9".into(), 2)]);
+    let docs = persistence::encode_documents(after.clone()).unwrap();
+    assert_eq!(persistence::encode_documents(persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+
+    // Subsequent normal placement continues cleanly without colliding with preserved references or numbers.
+    let rev = destination.revision();
+    destination.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":60*GRID_NM,"y_nm":0,"expected_revision":rev})).unwrap();
+    assert_eq!(destination.project().unwrap().components().last().unwrap().reference(), "R5");
 }
