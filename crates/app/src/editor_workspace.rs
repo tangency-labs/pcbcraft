@@ -2002,7 +2002,6 @@ impl PcbApp {
             cards[POURS] = self.pour_inspector_panel(ui, area, dock(POURS, &cards));
             covered.push(cards[POURS]);
         }
-        let properties_rect = cards[crate::workspace_panels::PROPERTIES];
         // Compact columns close up beneath every card drawn above Selection filters.
         let filters_area = dock(crate::workspace_panels::FILTERS, &cards);
         // Filters are drawn before DRC so a Compact DRC card can start below a right-docked
@@ -2101,6 +2100,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.is_simulation() {
             let mut simulation_area = area;
+            let properties_rect = cards[crate::workspace_panels::PROPERTIES];
             let (nets, comments) = (cards[crate::workspace_panels::NETS], cards[crate::workspace_panels::COMMENTS]);
             for obstacle in [self.browser.rect(), self.parts.rect(), properties_rect, nets, comments, filters_rect] {
                 if obstacle.is_positive() && obstacle.left() < area.left() + (area.width() * 0.4).min(270.0) {
