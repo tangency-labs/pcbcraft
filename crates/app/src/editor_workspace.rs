@@ -1964,6 +1964,16 @@ impl PcbApp {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
                 }
+                crate::board_drc::Action::FocusItems { at, board, items } => {
+                    self.focus_reported_items(at, board, &items);
+                    // The card that listed the waived finding owns a frame that still waits, so
+                    // closing, rerunning or invalidating it cancels the frame.
+                    let deferred = self.views.active.board.target == Some(board) && self.views.active.camera.has_pending_frame();
+                    self.views.active.board.drc.set_deferred_frame_hint(deferred);
+                    self.repaint_editors(ui.ctx());
+                }
+                crate::board_drc::Action::Waive { index } => self.open_waive(index),
+                crate::board_drc::Action::RemoveWaiver { board, waiver } => self.remove_waiver(board, waiver),
                 crate::board_drc::Action::Rerun => self.run_drc(),
                 crate::board_drc::Action::Page { trail } => self.page_drc(trail),
                 crate::board_drc::Action::Cancel { cancel_deferred_frame: true }

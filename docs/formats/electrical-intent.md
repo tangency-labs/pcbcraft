@@ -1,6 +1,6 @@
 # Declare a working voltage
 
-Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against. The declaration describes what the designer entered: assigning a class does not copy it to a net or resolve precedence, and no ERC, DRC or solver checks or uses it yet, so every report calls it unverified. Requirements for current, temperature rise and isolation are outside this first slice.
+Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against. The declaration describes what the designer entered: assigning a class does not copy it to a net or resolve precedence, and no DRC rule or solver uses it. The electrical rules check compares it with [part voltage ratings](../schematic/voltage-ratings.md), but nothing verifies the declared value itself. The intent report marks every declaration `unverified`; the voltage rating findings of ERC use the declared value as entered and carry no such mark. Requirements for current, temperature rise and isolation are outside this first slice.
 
 ## In Rules
 
