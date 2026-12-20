@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod bsdl;
 mod generate;
 pub use generate::{GeneratedPin, GeneratedUnit, MAX_PINS, MAX_PINS_PER_LONE_SIDE, MAX_PINS_PER_SIDE, generate_from_params, layout_units};
 

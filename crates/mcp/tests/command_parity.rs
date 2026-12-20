@@ -591,6 +591,11 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("library.generate_symbol_from_pin_table", Payload("draft"), json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"})),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
+            (
+                "library.preview_bsdl",
+                Payload("preview"),
+                json!({"text":"entity TINY is port (TDI : in bit; TDO : out bit); constant SOT : PIN_MAP_STRING := \"TDI:1, TDO:2\"; end TINY;"}),
+            ),
             ("library.review_package_map", Payload("packages"), json!({"record":review_part,"package":"0402"})),
             ("library.search", Read, json!({"kind":"symbol","query":"resistor"})),
             (

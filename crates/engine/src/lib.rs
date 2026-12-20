@@ -699,6 +699,10 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// Bounded BSDL file text read as a pin table.
+    BsdlText,
+    /// Optional map from BSDL package name to an exact footprint reference.
+    BsdlFootprints,
     /// IPC-7351 package dimensions and process tolerances for land pattern comparison.
     LandPatternInput,
     /// Non-negative nanometer tolerance limit for land pattern deviation checks.
@@ -831,6 +835,8 @@ impl ParamKind {
             Self::PinTableText => json!({"type":"string","maxLength":authoring::pin_table::MAX_BYTES}),
             Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
+            Self::BsdlText => json!({"type":"string","maxLength":authoring::pin_table::bsdl::MAX_BYTES}),
+            Self::BsdlFootprints => authoring::pin_table::bsdl::footprints_schema(),
             Self::LandPatternInput => board::land_pattern::deviation::input_schema(),
             Self::LandPatternTolerance => json!({"type":"integer","minimum":0,"maximum":i64::MAX}),
             Self::LandPatternFootprint => board::land_pattern::generate::request_schema(),
@@ -1529,6 +1535,9 @@ impl ParamKind {
             Self::PinTableDelimiter if value.as_str().and_then(authoring::pin_table::Delimiter::parse).is_some() => Ok(()),
             Self::PinTableDelimiter => Err("must be auto, comma, tab or semicolon"),
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
+            Self::BsdlText if value.as_str().is_some_and(|text| text.len() <= authoring::pin_table::bsdl::MAX_BYTES) => Ok(()),
+            Self::BsdlText => Err("must be UTF-8 text of at most 1048576 bytes"),
+            Self::BsdlFootprints => authoring::pin_table::bsdl::validate_footprints_value(value).map(|_| ()),
             Self::LandPatternInput if board::land_pattern::deviation::validate_input_value(value).is_ok() => Ok(()),
             Self::LandPatternInput => Err("must contain valid IPC-7351 land pattern inputs"),
             Self::LandPatternTolerance if board::assembly_profile::integer(value).is_some_and(|n| n >= 0) => Ok(()),
@@ -4794,6 +4803,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[23],
     library::sources::COMMANDS[24],
     library::sources::COMMANDS[25],
+    library::sources::COMMANDS[26],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -8913,6 +8923,7 @@ impl Session {
             | library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | library::sources::CHECK_LAND_PATTERN_DEVIATION
             | library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
+            | library::sources::PREVIEW_BSDL
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,

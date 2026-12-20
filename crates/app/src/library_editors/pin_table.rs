@@ -209,6 +209,11 @@ impl Draft {
                 ));
             }
             Ok(Some(loaded)) => {
+                if is_bsdl_name(&loaded.name) {
+                    // The BSDL reader already wrote a tab-separated table with a header row.
+                    self.delimiter = Delimiter::Tab;
+                    self.has_header = true;
+                }
                 self.raw_text = loaded.text;
                 self.source_name = Some(loaded.name);
                 self.manual_mapping = false;
@@ -221,7 +226,7 @@ impl Draft {
         }
     }
 
-    /// Launch a background native file picker for `.csv`, `.tsv` or `.txt` files.
+    /// Launch a background native file picker for `.csv`, `.tsv`, `.txt`, `.bsd` or `.bsdl` files.
     fn start_file_load(&mut self, ctx: &Context) {
         if self.file_job.is_some() {
             return;
@@ -247,11 +252,24 @@ impl Draft {
     }
 }
 
-/// Read a bounded regular UTF-8 CSV/TSV file chosen from the native file dialog.
+/// Whether a loaded file name is a BSDL file (`.bsd` or `.bsdl`, any case).
+fn is_bsdl_name(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("bsd") || extension.eq_ignore_ascii_case("bsdl"))
+}
+
+/// Read a bounded regular UTF-8 CSV/TSV file chosen from the native file dialog. A BSDL file
+/// (`.bsd`/`.bsdl`, up to 1 MiB) is read by the engine's BSDL reader and returned as the
+/// tab-separated pin table it writes: one pin per port bit, typed from its port mode.
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_pin_table_file() -> Result<Option<LoadedFile>, String> {
     use std::io::Read;
-    let Some(path) = rfd::FileDialog::new().set_title("Load pin table").add_filter("Pin tables (CSV, TSV, TXT)", &["csv", "tsv", "txt"]).pick_file()
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Load pin table")
+        .add_filter("Pin tables (CSV, TSV, TXT, BSDL)", &["csv", "tsv", "txt", "bsd", "bsdl"])
+        .pick_file()
     else {
         return Ok(None);
     };
@@ -262,13 +280,21 @@ fn pick_pin_table_file() -> Result<Option<LoadedFile>, String> {
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("Choose a regular CSV or TSV file.".into());
     }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("pin-table").to_owned();
+    let bsdl = is_bsdl_name(&name);
+    let limit = if bsdl { pin_table::bsdl::MAX_BYTES } else { MAX_BYTES };
     let mut bytes = Vec::new();
-    file.by_ref().take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_BYTES {
-        return Err(format!("Selected file exceeds the {} KiB pin-table limit.", MAX_BYTES / 1024));
+    file.by_ref().take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        return Err(if bsdl {
+            format!("Selected file exceeds the {} MiB BSDL limit.", limit / (1 << 20))
+        } else {
+            format!("Selected file exceeds the {} KiB pin-table limit.", MAX_BYTES / 1024)
+        });
     }
     let text = String::from_utf8(bytes).map_err(|_| "Pin table file must be valid UTF-8 text.".to_owned())?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("pin-table").to_owned();
+    let text =
+        if bsdl { pin_table::bsdl::pin_table_text(&text).map_err(|error| format!("{name} could not be read as BSDL: {error}"))? } else { text };
     Ok(Some(LoadedFile { name, text }))
 }
 
@@ -2035,6 +2061,38 @@ mod tests {
         assert!(draft.preview.can_accept());
         h.get_by_label("Loaded file: mcu-pins.csv");
         assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Stage pin table").accesskit_node().is_disabled());
+    }
+
+    /// A loaded BSDL file is the tab-separated table its reader wrote: the dialog switches to the
+    /// tab delimiter with a header row, and every port bit previews with its type.
+    #[test]
+    fn loaded_bsdl_file_previews_as_a_tab_separated_pin_table() {
+        const TINY: &str = "entity TINY is port (TDI : in bit; TDO : out bit; VCC : linkage bit); constant SOT : PIN_MAP_STRING := \"TDI:1, TDO:2, VCC:3\"; end TINY;";
+        let (mut h, _doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.delimiter = Delimiter::Comma;
+            draft.has_header = false;
+        }
+        assert!(is_bsdl_name("tiny.BSDL") && is_bsdl_name("part.bsd") && !is_bsdl_name("pins.csv") && !is_bsdl_name("bsdl"));
+        let text = pin_table::bsdl::pin_table_text(TINY).unwrap();
+        let sender = begin_slow_file_load(&mut h);
+        sender.send(Ok(Some(LoadedFile { name: "tiny.BSDL".into(), text: text.clone() }))).unwrap();
+        h.run();
+
+        let draft = draft_of(&h);
+        assert!(draft.file_job.is_none());
+        assert_eq!(draft.io_error, None);
+        assert_eq!(draft.raw_text, text);
+        assert_eq!(draft.source_name.as_deref(), Some("tiny.BSDL"));
+        assert_eq!(draft.delimiter, Delimiter::Tab);
+        assert!(draft.has_header);
+        assert_eq!(draft.preview.rows.len(), 3);
+        assert!(draft.preview.rows.iter().all(|row| row.electrical_type.is_some()));
+        assert!(draft.preview.can_accept());
+        h.get_by_label("Loaded file: tiny.BSDL");
     }
 
     /// Snapshot state: short host viewport (960x420) scrolled to the dialog footer.
