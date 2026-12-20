@@ -3854,7 +3854,9 @@ fn drc_shows_and_focuses_an_existing_short() {
     click(&mut h, "Analyze");
     click(&mut h, "Run design rules check");
     finish_drc(&mut h);
+    click(&mut h, "Details");
     assert!(h.query_by_label_contains("1 short").is_some());
+    click(&mut h, "Details");
     let label = format!("Short · {finding}");
     h.get_by_label(&label).click();
     h.run();

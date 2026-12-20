@@ -744,6 +744,28 @@ impl Drc {
                         rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
                     }
                 }
+                let details = |ui: &mut Ui| {
+                    pcbcraft_chrome::controls::named_collapsing_unindented(
+                        ui,
+                        "drc_details",
+                        "Details",
+                        false,
+                        None,
+                        format!("board_drc:{}:details", view.0),
+                        |ui| {
+                            ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
+                            let summary: Vec<_> =
+                                report.overall.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
+                            if !summary.is_empty() {
+                                ui.label(format!("Overall: {}", summary.join(", ")));
+                            }
+                            ui.label(shell::dim(&rules));
+                        },
+                    );
+                };
+                if !short {
+                    details(ui);
+                }
                 if let Some(hint) = &self.hidden_layers_hint {
                     ui.label(shell::dim(hint));
                 }
@@ -827,7 +849,7 @@ impl Drc {
                 });
                 // Manual page turns and new filters start at the first row, even after
                 // stepping backwards scrolled this page to its last finding.
-                let list_height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 28.).max(56.);
+                let list_height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 4.).max(56.);
                 let mut list = egui::ScrollArea::vertical().id_salt("board_drc_list").min_scrolled_height(0.).max_height(list_height);
                 if std::mem::take(&mut self.reset_scroll) {
                     list = list.vertical_scroll_offset(0.);
@@ -866,26 +888,12 @@ impl Drc {
                         action = picked;
                     }
                 });
-                let revision = ran.source.revision();
-                let summary: Vec<_> = report.overall.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
-                if short && self.filter_section(ui, &header, view) {
-                    action = Action::Rerun;
+                if short {
+                    details(ui);
+                    if self.filter_section(ui, &header, view) {
+                        action = Action::Rerun;
+                    }
                 }
-                pcbcraft_chrome::controls::named_collapsing_unindented(
-                    ui,
-                    "drc_details",
-                    "Details",
-                    false,
-                    None,
-                    format!("board_drc:{}:details", view.0),
-                    |ui| {
-                        if !summary.is_empty() {
-                            ui.label(format!("Overall: {}", summary.join(", ")));
-                        }
-                        ui.label(shell::dim(format!("Revision {revision}")));
-                        ui.label(shell::dim(rules));
-                    },
-                );
             });
         self.panel = panel;
         self.rect = rect;
