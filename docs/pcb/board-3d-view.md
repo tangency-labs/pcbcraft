@@ -92,8 +92,8 @@ A desktop 3D render pane shares its board's selection with PCB Layout:
 - PCB Layout skips filtered objects when looking for a hit. The 3D view picks
   a part first, then checks the PCB Layout pane's selection filters. If the
   pane rejects the pick (for example, a locked part with **Locked objects**
-  off), you get a message and keep your previous selection. The 3D view
-  doesn't look for another part behind it.
+  off), your previous selection stays unchanged. The 3D view doesn't look
+  for another part behind it.
 - The pane outlines the parts that PCB Layout selects on its board. A schematic
   selection outlines its placed parts, and a report row that highlights parts in
   PCB Layout outlines the same parts. Selections on another board are ignored.
@@ -109,7 +109,7 @@ A desktop 3D render pane shares its board's selection with PCB Layout:
   a zoom, the view waits for them to appear. If the completed preview still
   shows none of them, you get a message instead of a zoom.
 - `view.select_footprints` addressed to the pane selects in PCB Layout as a
-  click does, with the same checks and messages. Reference selection
+  click does, with the same selection checks. Reference selection
   (`element: "reference"`) needs a PCB view.
 - `inspect_editor` reports the footprints highlighted in the pane as
   `selected_footprints`, even before the preview has geometry to outline or
