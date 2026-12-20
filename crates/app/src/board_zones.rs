@@ -9,7 +9,7 @@ use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::board::{
     view::BoardView,
     zones::{
-        Connection, Options, Zone,
+        Connection, Hatch, Options, Zone,
         reshape::{COPY_ZONE, MERGE_ZONES, SPLIT_ZONE, differing_settings},
     },
 };
@@ -264,7 +264,8 @@ pub(super) fn properties(
     let (layers, layers_changed) = layer_choice(ui, view, zone, &handle);
     changed |= layers_changed;
     let mut options = zone.options.clone();
-    edit_options(ui, &mut options, &handle, unit, (revision, false));
+    let board_min_nm = view.effective_rules().values.min_track_width_nm;
+    edit_options(ui, &mut options, &handle, unit, (revision, false), board_min_nm);
     class_thermal_note(ui, view, zone, &handle, unit);
     changed |= options != zone.options;
     changed.then(|| {
@@ -343,8 +344,16 @@ fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &st
 /// Edit ordinary zone options without issuing a command. Explicit forms keep hidden text and
 /// use the returned pending/invalid status to prevent review of settings not yet committed by the fields.
 /// Turning on Remove unconnected islands clears `min_unconnected_island_area_nm2` and hides its
-/// field, since every unconnected island is then removed.
-pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &str, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
+/// field, since every unconnected island is then removed. `board_min_nm` is the board's minimum
+/// track width, which a newly chosen hatch starts at or above so that the engine accepts it.
+pub(super) fn edit_options(
+    ui: &mut egui::Ui,
+    options: &mut Options,
+    handle: &str,
+    unit: pcbcraft_chrome::units::Unit,
+    source: (u64, bool),
+    board_min_nm: i64,
+) -> bool {
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     ui.label("Priority");
     let (priority, mut pending) = scalar(
@@ -430,7 +439,8 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
         pending |= waiting;
     }
     pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
-    // Valid but probably unintended settings, such as a width that removes every spoke.
+    pending |= hatch(ui, handle, options, unit, source, board_min_nm);
+    // Valid but probably unintended settings, such as a width that widens every spoke.
     for warning in options.warnings() {
         controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
     }
@@ -443,7 +453,7 @@ const MINIMUM_COPPER_WIDTH: &str = "Minimum copper width";
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
     use crate::board_panels::properties::discard_zone_length;
-    for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area")] {
+    for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area"), ("Hatch angle", "hatch_angle")] {
         ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with((label, format!("{handle}:{suffix}").as_str()))));
     }
     for (label, suffix) in [
@@ -452,6 +462,8 @@ pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
         ("Spoke width", "spoke_width"),
         ("Unconnected island area limit", "unconnected_island_area_limit"),
         (MINIMUM_COPPER_WIDTH, "minimum_width"),
+        ("Hatch line width", "hatch_line_width"),
+        ("Hatch gap", "hatch_gap"),
     ] {
         discard_zone_length(ui, (label, &format!("{handle}:{suffix}")));
     }
@@ -479,6 +491,54 @@ fn minimum_width(ui: &mut egui::Ui, handle: &str, width_nm: &mut i64, unit: pcbc
     let (next, waiting) = zone_length(ui, (MINIMUM_COPPER_WIDTH, &key), current, unit, source);
     *width_nm = next.unwrap_or(current);
     waiting
+}
+
+/// The fill style: solid, or a grid with its line width, gap and angle. Choosing Hatched starts
+/// with 0.25 mm lines, or the zone's or the board's (`board_min_nm`) minimum width when either
+/// is wider, and 0.5 mm gaps. Choosing Solid forgets the grid and any draft text. Returns whether
+/// a field holds uncommitted text.
+fn hatch(ui: &mut egui::Ui, handle: &str, options: &mut Options, unit: pcbcraft_chrome::units::Unit, source: (u64, bool), board_min_nm: i64) -> bool {
+    use crate::board_panels::properties::{discard_zone_length, zone_length};
+    let lengths = [("Hatch line width", "hatch_line_width"), ("Hatch gap", "hatch_gap")];
+    let mut style = if options.hatch.is_some() { "hatched" } else { "solid" }.to_owned();
+    properties::named_choice(
+        ui,
+        "Fill",
+        ui.make_persistent_id((handle, "fill_style")),
+        &mut style,
+        &[("solid", "Solid".into()), ("hatched", "Hatched".into())],
+        &format!("{handle}:fill_style"),
+    );
+    if style == "solid" {
+        if options.hatch.take().is_some() {
+            for (label, field) in lengths {
+                discard_zone_length(ui, (label, &format!("{handle}:{field}")));
+            }
+            ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with(("Hatch angle", format!("{handle}:hatch_angle").as_str()))));
+        }
+        return false;
+    }
+    let start = Hatch { line_width_nm: options.min_width_nm.max(board_min_nm).max(250_000), gap_nm: 500_000, angle_mdeg: 0 };
+    let hatch = options.hatch.get_or_insert(start);
+    let mut pending = false;
+    for ((label, field), value) in lengths.into_iter().zip([&mut hatch.line_width_nm, &mut hatch.gap_nm]) {
+        ui.label(label);
+        let (next, waiting) = zone_length(ui, (label, &format!("{handle}:{field}")), *value, unit, source);
+        *value = next.unwrap_or(*value);
+        pending |= waiting;
+    }
+    ui.label("Hatch angle (°)");
+    let (angle, waiting) = scalar(
+        ui,
+        ("Hatch angle", &format!("{handle}:hatch_angle")),
+        u64::from(hatch.angle_mdeg.unsigned_abs()),
+        (3, 89_999, "Enter an angle from 0 to under 90 degrees."),
+        source,
+    );
+    if let Some(angle) = angle {
+        hatch.angle_mdeg = angle as i32;
+    }
+    pending | waiting
 }
 
 /// Scalars commit on focus loss; stale revisions and Escape discard text without a transaction.
@@ -543,6 +603,9 @@ fn scalar(
         ui.label(shell::error(invalid_message));
     }
     let pending = draft.edited && draft.text != shown;
+    if !retain_hidden && response.has_focus() && pending {
+        crate::board_panels::mark_property_edit(ui);
+    }
     let keep = pending || response.has_focus();
     ui.data_mut(|d| {
         if keep {
