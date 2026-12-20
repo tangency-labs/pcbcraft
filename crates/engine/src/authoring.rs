@@ -504,6 +504,11 @@ pub enum Action {
     RemapPins {
         pins: Vec<remap::PinRemap>,
     },
+    /// Replace every unit of a symbol with the units of a validated pin table: one body and the
+    /// stated pins per unit, laid out by [`pin_table::layout_units`]. Undo restores the old units.
+    GenerateFromPinTable {
+        pins: Vec<pin_table::PlannedPin>,
+    },
     Delete {
         objects: Vec<u64>,
     },
@@ -1695,6 +1700,7 @@ impl Session {
                     }
                     Action::EditPins { changes } => pin_edit::apply(&mut next, changes, &mut cursor)?,
                     Action::RemapPins { pins } => remap::apply(&mut next, &pins)?,
+                    Action::GenerateFromPinTable { pins } => generate_units(&mut next, &pins, &mut cursor)?,
                     Action::Delete { objects } => {
                         if objects.is_empty() {
                             return Err("Choose at least one primitive.".into());
@@ -2059,6 +2065,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::ResizeRectangle { .. } => "resize_rectangle",
         Action::EditPins { .. } => "edit_pins",
         Action::RemapPins { .. } => "remap_pins",
+        Action::GenerateFromPinTable { .. } => "generate_from_pin_table",
         Action::Delete { .. } => "delete",
         Action::Transform { .. } => "transform",
         Action::SetOrigin { .. } => "set_origin",
@@ -2156,6 +2163,52 @@ fn restored(item: &Arc<Item>, allocation: Allocation) -> Result<Arc<Item>, Strin
     item.allocation = allocation;
     item.validate()?;
     Ok(Arc::new(item))
+}
+
+/// Replace a symbol's units with the units laid out from `pins`, in table order. Each unit holds
+/// its pins in table order followed by its body rectangle, under fresh primitive IDs from
+/// `cursor`; the first unit the table names becomes the default unit. Only the original
+/// single-unit editor format needs upgrading when the table produces multiple units.
+fn generate_units(item: &mut Item, pins: &[pin_table::PlannedPin], cursor: &mut u64) -> Result<(), String> {
+    if item.kind != Kind::Symbol {
+        return Err("Symbol generation from a pin table requires a symbol document.".into());
+    }
+    let mut drawings = Vec::new();
+    for unit in pin_table::layout_units(pins)? {
+        let mut objects = BTreeMap::new();
+        let primitives = unit
+            .pins
+            .into_iter()
+            .map(|pin| Primitive::Pin {
+                number: pin.number,
+                name: pin.name,
+                electrical_type: pin.electrical_type,
+                alternates: Vec::new(),
+                at: pin.at,
+                appearance: Some(pin.appearance),
+            })
+            .chain(std::iter::once(Primitive::Rectangle { min: unit.body_min, max: unit.body_max }));
+        for primitive in primitives {
+            objects.insert(*cursor, primitive);
+            *cursor = cursor.checked_add(1).ok_or("Primitive ID limit reached.")?;
+        }
+        drawings.push((unit.unit, objects));
+    }
+    let unit_order: Vec<String> = drawings.iter().map(|(unit, _)| unit.clone()).collect();
+    let mut drawings = drawings.into_iter();
+    let (unit, objects) = drawings.next().ok_or("A pin table needs at least one pin to generate a symbol.")?;
+    item.unit = unit;
+    item.objects = objects;
+    item.other_units = drawings.collect();
+    if item.other_units.is_empty() {
+        item.unit_order.clear();
+    } else {
+        if item.format == FORMAT {
+            item.format = MULTI_UNIT_FORMAT.into();
+        }
+        item.unit_order = unit_order;
+    }
+    Ok(())
 }
 
 /// Keep a bounded, unpadded copy label with the complete suffix and valid UTF-8 in both editors.
