@@ -116,7 +116,12 @@ requested centerline radius smaller than half the track width (where the arc's
 copper would overlap itself) is blocked, naming the track width, requested
 radius and minimum centerline radius, and reporting `invalid_params` with
 `details.reason` `radius_too_small` (`width_nm`, `radius_nm`, `min_radius_nm`)
-through `pcb.route_radius` and `pcb.route_circular_guide`.
+through `pcb.route_radius` and `pcb.route_circular_guide`. Equality is allowed.
+Numeric input uses whole nanometres, so its smallest supported value rounds half
+an odd width up to the next nanometre. Guide routing compares the offset radius
+before rounding to native points, including fractional nanometres. Neither tool
+increases a tight radius to make it fit. This limit applies to new routes, not
+to existing or imported arcs.
 
 The routing worker checks the entire sweep against copper, applicable class
 width/clearance, footprint track keepouts and the board edge. A refused sweep

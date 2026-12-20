@@ -299,6 +299,19 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
     }
     let Some((captured, _, circle)) = guide.selected.as_ref() else { return out };
     let (point, contact) = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), true);
+    // A width change can invalidate a captured fractional radius even when rounding
+    // the guide clearance to whole nanometres would put it back on the boundary.
+    if let Some((_, radius)) = guide.offset
+        && let Err(error) = pcbcraft_engine::board::radius_route::check_centerline_radius(state.width_nm, radius)
+    {
+        guide.preview = None;
+        guide.landing = None;
+        guide.next_start = None;
+        state.preview_target = None;
+        state.preparation.cancel();
+        out.error = geometry_refusal(response, error, clicked);
+        return out;
+    }
     // Validate text here as well as in the settings panel, which may be closed.
     let clearance = if guide.offset.is_some() {
         guide.preserved_clearance(state.width_nm)
@@ -524,7 +537,8 @@ mod tests {
                 });
                 output.textures_delta.clear();
                 assert!(!state.preparation.committing());
-                let expected = ["blocked", "150000", "400000", "200000"];
+                let radius = if state.radius.guide.offset.is_some() { "199999.75" } else { "150000" };
+                let expected = ["blocked", radius, "400000", "200000"];
                 output
                     .shapes
                     .iter()
@@ -539,6 +553,11 @@ mod tests {
             assert_eq!(state.radius.landing().is_some(), sweep);
             state.width_nm = 400_000;
             assert!(hover(&mut state));
+            if guided && sweep {
+                state.radius.guide.offset = Some((true, 199_999.75));
+                assert!(hover(&mut state));
+                assert!(state.radius.landing().is_none());
+            }
             state.radius.reset();
             assert!(!hover(&mut state));
         }

@@ -689,18 +689,30 @@ fn circular_guide_blocks_radius_smaller_than_half_width() {
     assert_eq!(odd_error.details()["width_nm"], json!(250_001));
     assert_eq!(odd_error.details()["radius_nm"], json!(124_999.5));
     assert_eq!(odd_error.details()["min_radius_nm"], json!(125_000.5));
-    let exact_boundary = Spec {
-        from: point(graphic.center.x_nm + 200_000, graphic.center.y_nm),
-        to: point(graphic.center.x_nm - 200_000, graphic.center.y_nm),
-        clearance_nm: (graphic.radius_nm as i64) - 400_000,
-        ..tight_spec
-    };
-    assert!(plan(&graphic, &exact_boundary).is_ok());
-    let odd_boundary = Spec {
-        from: point(graphic.center.x_nm + 125_000, graphic.center.y_nm),
-        to: point(graphic.center.x_nm - 125_000, graphic.center.y_nm),
-        clearance_nm: (graphic.radius_nm as i64) - 250_001,
-        ..odd_blocked
-    };
-    assert!(plan(&graphic, &odd_boundary).is_ok());
+    // One nanometre of clearance moves the nominal centerline by one nanometre.
+    // Keep endpoints within native tolerance even for the half-nanometre cases.
+    for width_nm in [400_000, 250_001] {
+        for delta in [-1, 0, 1] {
+            let r = width_nm / 2 + delta;
+            let spec = Spec {
+                from: point(graphic.center.x_nm + r, graphic.center.y_nm),
+                to: point(graphic.center.x_nm - r, graphic.center.y_nm),
+                clearance_nm: graphic.radius_nm as i64 - width_nm - delta,
+                width_nm,
+                ..tight_spec
+            };
+            let pickup = pointer_pickup(&graphic, &spec, spec.from);
+            let result = plan(&graphic, &spec);
+            if delta < 0 {
+                let error = result.unwrap_err();
+                assert!(matches!(error, CommandError::RadiusTooSmall { .. }));
+                assert_eq!(pickup.unwrap_err().details(), error.details());
+                assert_eq!(error.details()["radius_nm"].as_f64(), Some(width_nm as f64 / 2. - 1.));
+            } else {
+                pickup.unwrap();
+                let arc = result.unwrap().arc;
+                assert_eq!((arc.start, arc.end), (spec.from, spec.to));
+            }
+        }
+    }
 }

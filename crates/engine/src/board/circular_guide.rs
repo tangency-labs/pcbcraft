@@ -167,23 +167,13 @@ pub fn plan(circle: &Circle, spec: &Spec) -> Result<Plan, CommandError> {
     if ![spec.from, spec.to].iter().all(crate::wire::valid_point) || spec.from == spec.to || spec.clearance_nm < 0 {
         return Err(invalid("Choose distinct bounded route endpoints and a nonnegative guide clearance."));
     }
-    if !(super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&spec.width_nm) {
-        return Err(invalid("Track width is outside the supported range."));
-    }
     if circle.material_inside == Some(true) && !spec.inside {
         return Err(invalid("Route inside the selected outer board edge."));
     }
     if circle.physical_hole && spec.inside {
         return Err(invalid("Copper cannot route inside a physical hole."));
     }
-    let offset = spec.clearance_nm as f64 + spec.width_nm as f64 / 2.;
-    let radius = circle.radius_nm + if spec.inside { -offset } else { offset };
-    if radius.is_finite() && radius > 0. {
-        super::radius_route::check_centerline_radius(spec.width_nm, radius)?;
-    }
-    if !(1. ..=crate::schematic::MAX_CENTER_NM as f64).contains(&radius) {
-        return Err(invalid("Track width and clearance leave no supported guide radius."));
-    }
+    let radius = offset_radius(circle, spec)?;
     let start = tangent(circle.center, radius, spec.from, spec.clockwise, true)?;
     let represented = ((start.x_nm - circle.center.x_nm) as f64).hypot((start.y_nm - circle.center.y_nm) as f64);
     let end = tangent(circle.center, represented, spec.to, spec.clockwise, false)?;
@@ -294,12 +284,11 @@ fn offset_radius(circle: &Circle, spec: &Spec) -> Result<f64, CommandError> {
     if !(super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&spec.width_nm) {
         return Err(invalid("Track width is outside the supported range."));
     }
-    let radius = circle.radius_nm + if spec.inside { -1. } else { 1. } * (spec.clearance_nm as f64 + spec.width_nm as f64 / 2.);
-    if radius.is_finite() && radius > 0. {
-        super::radius_route::check_centerline_radius(spec.width_nm, radius)?;
-    }
+    let offset = spec.clearance_nm as f64 + spec.width_nm as f64 / 2.;
+    let radius = circle.radius_nm + if spec.inside { -offset } else { offset };
+    super::radius_route::check_centerline_radius(spec.width_nm, radius)?;
     if !(1. ..=crate::schematic::MAX_CENTER_NM as f64).contains(&radius) {
-        return Err(invalid("Choose a valid guide clearance."));
+        return Err(invalid("Track width and clearance leave no supported guide radius."));
     }
     Ok(radius)
 }
