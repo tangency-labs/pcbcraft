@@ -146,8 +146,9 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
 `zone_fabrication`, `silkscreen_clearance`, `solder_mask_bridge`, `mask_sliver` (only when the optional
-[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set) and `parallel_run`
-(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)). A
+[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set), `parallel_run`
+(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)), and `decoupling_distance` and
+`decoupling_unavailable` (only with [decoupling ties](../pcb/decoupling.md)). A
 `silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints

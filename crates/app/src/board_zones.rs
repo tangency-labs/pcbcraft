@@ -440,7 +440,7 @@ pub(super) fn edit_options(
     }
     pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
     pending |= hatch(ui, handle, options, unit, source, board_min_nm);
-    // Valid but probably unintended settings, such as a width that removes every spoke.
+    // Valid but probably unintended settings, such as a width that widens every spoke.
     for warning in options.warnings() {
         controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
     }

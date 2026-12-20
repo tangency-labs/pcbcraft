@@ -155,9 +155,10 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
 }
 
 pub(crate) fn query_schema() -> Value {
-    let kinds: Vec<_> = Property::ALL.iter().map(|kind| kind.as_str()).collect();
+    // Inspection accepts the same rule vocabulary as authoring, not every net-class property.
+    let kind = super::draft_schema()["properties"]["kind"].take();
     json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
         "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},"layer":{"type":"string","format":"uuid"},
-        "kind":{"type":"string","enum":kinds},"mode":{"type":"string","enum":["live","full"]}
+        "kind":kind,"mode":{"type":"string","enum":["live","full"]}
     }})
 }
