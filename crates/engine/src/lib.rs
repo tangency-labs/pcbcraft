@@ -6159,7 +6159,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: PLACE_FOOTPRINT_ARRAY,
         title: "Place Footprint Array",
-        summary: "Repeat a selection of unlocked footprints in a grid or circular array, creating new footprints with fresh stable identities and matching schematic counterparts in one undo step. Positions are exact to 1 nm; each copy keeps the source side and rotation (plus the step angle for rotated circular arrays). dry_run: true returns the full planned change without editing.",
+        summary: "Place a grid or circular array of footprints. Repeat unlocked footprints with fresh stable identities and matching schematic counterparts in one undo step. Positions are exact to 1 nm; each copy keeps the source side and rotation (plus the step angle for rotated circular arrays). dry_run: true returns the full planned change without editing.",
         params: &[
             BOARD,
             Param {
