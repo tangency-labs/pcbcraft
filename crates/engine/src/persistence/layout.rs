@@ -39,7 +39,7 @@ pub fn valid_root(root: &str) -> bool {
 }
 
 /// Derive a bounded ASCII slug without transliterating or assigning identity from a name.
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let mut slug = String::new();
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -82,6 +82,15 @@ pub(crate) fn is_board_path(path: &str) -> bool {
 /// Classify portable instance paths without granting ownership to unregistered neighboring files.
 pub(crate) fn is_instances_path(path: &str) -> bool {
     path.strip_suffix("instances.json").is_some_and(|prefix| is_board_path(&format!("{prefix}board.json")))
+}
+
+/// Classify portable variant document paths, `variants/<uuid>.json` beside the entry point,
+/// without granting ownership: only variants registered in the entry point are read.
+pub(crate) fn is_variant_path(path: &str) -> bool {
+    path.strip_prefix("variants/")
+        .and_then(|name| name.strip_suffix(".json"))
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .is_some_and(|id| path == format!("variants/{id}.json"))
 }
 
 impl Project {

@@ -1,6 +1,7 @@
 //! One authored working-voltage requirement per net or net class. Ownership and transaction
 //! policy stay separate from future rule resolution; neither class membership nor connectivity
-//! derives values here, and no checker verifies them yet.
+//! derives values here, and no checker verifies them. The ERC compares part ratings with them
+//! through [`Project::declared_voltage`].
 
 use super::{NetAddress, Record, Retirement, Scope, State, graph::Graph};
 use crate::{CommandError, Project, Session};
@@ -55,6 +56,75 @@ struct WorkingVoltage {
     reference_splits_seen: u32,
 }
 
+impl WorkingVoltage {
+    /// Why the declaration may no longer describe the nets it was made for: one reason for the
+    /// owning net, unless a class owns it, and one for the reference net. Empty while it is current.
+    fn review_reasons(&self, project: &Project, owner: Option<Uuid>) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
+            Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
+            Some(State::Active {}) => {}
+            Some(State::Ambiguous { .. }) => reasons.push(format!("{role}_ambiguous")),
+            Some(State::Retired { reason: Retirement::Merged, .. }) => reasons.push(format!("{role}_merged")),
+            Some(State::Retired { reason: Retirement::Resolution, .. }) => reasons.push(format!("{role}_resolved")),
+            Some(State::Retired { reason: Retirement::Removed, .. }) | None => reasons.push(format!("{role}_retired")),
+        };
+        if let Some(net) = owner {
+            check(net, self.net_splits_seen, "net");
+        }
+        if let Reference::Net { net } = self.reference {
+            check(net, self.reference_splits_seen, "reference");
+        }
+        reasons
+    }
+}
+
+/// The working voltage that applies to a net, for checks that compare it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Declared {
+    /// Neither the net nor one of its classes declares a voltage.
+    Missing,
+    /// The declaration needs review, or the net's classes declare different voltages.
+    Unclear,
+    /// Canonical decimal volts against a net, or against Earth without one. `peak` values go both ways.
+    Voltage { volts: String, peak: bool, reference: Option<Uuid> },
+}
+
+impl Project {
+    /// The voltage declared on an active net itself, else the one its classes agree on. A class
+    /// that measures against this very net says nothing about it.
+    pub(crate) fn declared_voltage(&self, net: Uuid) -> Declared {
+        let Some(record) = self.net_registry.record(net) else { return Declared::Missing };
+        let resolve = |voltage: &WorkingVoltage, owner: Option<Uuid>| {
+            if !voltage.review_reasons(self, owner).is_empty() {
+                return Declared::Unclear;
+            }
+            let reference = match voltage.reference {
+                Reference::Earth {} => None,
+                Reference::Net { net } => Some(net),
+            };
+            Declared::Voltage { volts: voltage.magnitude_volts.0.clone(), peak: voltage.basis == VoltageBasis::PeakAc, reference }
+        };
+        if let Some(voltage) = &record.authored_intent.voltage {
+            return resolve(voltage, Some(net));
+        }
+        let mut agreed = Declared::Missing;
+        for binding in &record.class_bindings {
+            let Some(voltage) = self.net_classes.get(binding.class).and_then(|class| class.authored_intent.voltage.as_ref()) else { continue };
+            if matches!(voltage.reference, Reference::Net { net: reference } if reference == net) {
+                continue;
+            }
+            let declared = resolve(voltage, None);
+            match &agreed {
+                Declared::Missing => agreed = declared,
+                earlier if *earlier != declared => return Declared::Unclear,
+                _ => {}
+            }
+        }
+        agreed
+    }
+}
+
 /// Omit an empty split baseline so declarations on unsplit nets keep their saved shape.
 fn is_zero(value: &u32) -> bool {
     *value == 0
@@ -66,8 +136,8 @@ fn splits_of(project: &Project, net: Uuid) -> u32 {
     splits_in(&project.net_registry.records, net)
 }
 
-/// Count the records whose lineage names this net, for a registry that is not yet installed.
-fn splits_in(records: &[Record], net: Uuid) -> u32 {
+/// Count the records whose immutable lineage names this net, including historical descendants.
+pub(crate) fn splits_in(records: &[Record], net: Uuid) -> u32 {
     let count = records.iter().filter(|record| record.lineage.iter().any(|source| source.net == Some(net))).count();
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -191,7 +261,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for NamedFields<T> {
 /// Decode a record from an object only. A positional array is refused rather than read in field
 /// declaration order (or, for an internally tagged enum, with its first element as the tag),
 /// which is not part of the command contract or the native format.
-fn named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
+pub(crate) fn named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
     de.deserialize_map(NamedFields(PhantomData))
 }
 
@@ -215,9 +285,14 @@ fn named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -
     Option::<Named<T>>::deserialize(de).map(|value| value.map(|Named(value)| value))
 }
 
+/// Decode an array of named records without permitting positional arrays for its elements.
+pub(crate) fn named_rows<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Vec<T>, D::Error> {
+    Vec::<Named<T>>::deserialize(de).map(|rows| rows.into_iter().map(|Named(row)| row).collect())
+}
+
 /// Decode a saved field that is present only when authored; null is refused and the value must be
 /// an object.
-fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     named(de).map(Some)
 }
 
@@ -313,10 +388,15 @@ impl IntentV1 {
     /// split. A smaller one is a pending review and stays valid across reopening. A class owner
     /// has no lineage of its own.
     pub(crate) fn validate_split_baselines(&self, owner: Option<Uuid>, records: &[Record]) -> Result<(), String> {
+        self.validate_split_baselines_with(owner, |net| splits_in(records, net))
+    }
+
+    /// Share the baseline checks with incremental registry validation's indexed counts.
+    pub(super) fn validate_split_baselines_with(&self, owner: Option<Uuid>, mut splits: impl FnMut(Uuid) -> u32) -> Result<(), String> {
         let Some(voltage) = &self.voltage else { return Ok(()) };
-        let owner_splits = owner.map_or(0, |net| splits_in(records, net));
+        let owner_splits = owner.map_or(0, &mut splits);
         let reference_splits = match voltage.reference {
-            Reference::Net { net } => splits_in(records, net),
+            Reference::Net { net } => splits(net),
             Reference::Earth {} => 0,
         };
         if voltage.net_splits_seen > owner_splits || voltage.reference_splits_seen > reference_splits {
@@ -369,25 +449,11 @@ impl IntentV1 {
     /// keeps the original declaration and reference but flags it for review; nothing is redirected.
     fn requirement(&self, project: &Project, target: Target) -> Value {
         let Some(voltage) = &self.voltage else { return Value::Null };
-        let mut reasons = Vec::new();
-        let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
-            Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
-            Some(State::Active {}) => {}
-            Some(State::Ambiguous { .. }) => reasons.push(format!("{role}_ambiguous")),
-            Some(State::Retired { reason: Retirement::Merged, .. }) => reasons.push(format!("{role}_merged")),
-            Some(State::Retired { reason: Retirement::Resolution, .. }) => reasons.push(format!("{role}_resolved")),
-            Some(State::Retired { reason: Retirement::Removed, .. }) | None => reasons.push(format!("{role}_retired")),
+        let (source, owner) = match target {
+            Target::Net { address } => ("authored_on_net", Some(address.net)),
+            Target::NetClass { .. } => ("authored_on_net_class", None),
         };
-        let source = match target {
-            Target::Net { address } => {
-                check(address.net, voltage.net_splits_seen, "net");
-                "authored_on_net"
-            }
-            Target::NetClass { .. } => "authored_on_net_class",
-        };
-        if let Reference::Net { net } = voltage.reference {
-            check(net, voltage.reference_splits_seen, "reference");
-        }
+        let reasons = voltage.review_reasons(project, owner);
         json!({
             "source": source,
             "verification": "unverified",
@@ -399,6 +465,14 @@ impl IntentV1 {
     /// A selected reference is not inherited or changed when other intent fields change.
     fn reference(&self) -> Option<Reference> {
         self.voltage.as_ref().map(|voltage| voltage.reference)
+    }
+
+    /// Return the local net UUID referenced by an authored working voltage, if any.
+    pub(crate) fn referenced_net(&self) -> Option<Uuid> {
+        match self.reference()? {
+            Reference::Net { net } => Some(net),
+            Reference::Earth {} => None,
+        }
     }
 }
 
@@ -449,8 +523,7 @@ impl Target {
         match self {
             Self::Net { address } => {
                 let registry = Arc::make_mut(&mut candidate.net_registry);
-                let record = registry
-                    .records
+                let record = Arc::make_mut(&mut registry.records)
                     .iter_mut()
                     .find(|record| record.id == address.net)
                     .ok_or_else(|| CommandError::InvalidParams("Unknown net identity.".into()))?;
@@ -509,6 +582,7 @@ impl Session {
         }
         let candidate = request.target.replace(project, intent)?;
         if !request.dry_run {
+            candidate.carry_net_proof_after_intent_edit(project);
             self.publish_prepared_change(candidate, 0);
         }
         Ok(())

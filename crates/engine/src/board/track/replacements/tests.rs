@@ -76,6 +76,136 @@ fn compound_route_preserves_branch_width_layer_identity_and_one_history_entry() 
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// Splitting a trace on either face preserves the original contact with that
+/// face's land, even though both lands have the same logical pad address.
+#[test]
+fn compound_route_matches_the_land_on_each_face() {
+    use super::super::tests::route;
+    use crate::board::padstack::tests::route_edit_fixture;
+
+    let mut s = route_edit_fixture();
+    let footprint = view(&s).footprints().next().unwrap();
+    let pad = &footprint.pads[0];
+    let center = pad.center;
+    let [front, back] = copper_layers(&s)[..] else { panic!("expected front and back") };
+    assert_ne!(pad.copper_land_on(front).unwrap().size_nm, pad.copper_land_on(back).unwrap().size_nm);
+    let key = (footprint.id.clone(), pad.number.clone());
+    let along = |dy| Point { y_nm: center.y_nm - dy, ..center };
+    for layer in [front, back] {
+        route(&mut s, layer, &[center, along(5_000_000)]).unwrap();
+    }
+    let paths: Vec<_> = view(&s).tracks().iter().map(|track| json!({"track":track.id,"points":[center,along(3_000_000),along(5_000_000)]})).collect();
+    let command = params(&s, json!(paths));
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    s.apply(ADD_TRACKS, &command).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    let board = view(&s);
+    let copper = board.copper().unwrap();
+    for layer in [front, back] {
+        let attached: Vec<_> = board.tracks().iter().filter(|track| track.layer == layer && copper.tracks[&track.id] == copper.pads[&key]).collect();
+        assert_eq!(attached.len(), 2);
+    }
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A route attached to a pad with distinct lands on each side can be dragged
+/// after removing pours. The fixed land contact and the zone outline both survive.
+#[test]
+fn padstack_track_drag_after_removing_pours_preserves_contact() {
+    use super::super::tests::route;
+
+    let mut s = crate::board::padstack::tests::route_edit_fixture();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":20_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let [first, second]: [String; 2] =
+        s.project().unwrap().symbols.iter().map(|symbol| symbol.id().to_owned()).collect::<Vec<_>>().try_into().unwrap();
+    s.apply(
+        crate::CONNECT_PINS,
+        &json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"},
+        "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let footprint = view(&s).footprints().next().unwrap();
+    let pad = &footprint.pads[0];
+    let center = pad.center;
+    let key = (footprint.id, pad.number.clone());
+    let layer = copper_layers(&s)[0];
+    let offset = |x_nm, y_nm| Point { x_nm: center.x_nm + x_nm, y_nm: center.y_nm + y_nm };
+    let joint = offset(0, -3_000_000);
+    route(&mut s, layer, &[center, joint, offset(5_000_000, -3_000_000)]).unwrap();
+    let follower = view(&s).tracks().iter().find(|track| track.start == center).unwrap().id;
+    let dragged = view(&s).tracks().iter().find(|track| track.start == joint).unwrap().id;
+    let anchor = s.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"layer":layer,"target":{"kind":"derived","anchor":anchor},
+        "points":[p(18,15),p(24,15),p(24,25)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let zones = view(&s).zones().to_vec();
+    s.apply(crate::UNFILL_ZONES, &json!({})).unwrap();
+    let new_joint = offset(0, -5_000_000);
+    s.apply(
+        crate::RESHAPE_TRACKS,
+        &json!({"mode":"highlight","expected_revision":s.revision(),"tracks":[
+            {"track":dragged,"start":new_joint,"end":offset(5_000_000,-5_000_000)},
+            {"track":follower,"start":center,"end":new_joint},
+        ]}),
+    )
+    .unwrap();
+    let board = view(&s);
+    let copper = board.copper().unwrap();
+    for (id, expected) in [(dragged, (new_joint, offset(5_000_000, -5_000_000))), (follower, (center, new_joint))] {
+        let track = board.tracks().iter().find(|track| track.id == id).unwrap();
+        assert_eq!((track.start, track.end), expected);
+    }
+    assert_eq!(copper.tracks[&dragged], copper.pads[&key]);
+    assert_eq!(copper.tracks[&follower], copper.pads[&key]);
+    assert_eq!(board.zones(), zones);
+}
+
+/// Every split fragment retains imported net intent after its copper island separates.
+#[test]
+fn standalone_track_replacement_retains_net_after_deletion_and_reopen() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (segment (start 10 0) (end 10 20) (width 0.25) (layer "F.Cu") (net "isolated")
+          (uuid "fb9d4c11-ac36-478a-8f6d-e543077c0da2")))"#;
+    let project = crate::kicad_import::board::import_standalone("Standalone", source, &mut |_| None).unwrap().project;
+    let mut s = Session::default();
+    s.open_snapshot(project);
+    let original = view(&s).tracks()[0].id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let command = params(&s, json!([{"track":original,"points":[p(10,0),p(10,5),p(10,10),p(10,20)]}]));
+    let prepared = finish(s.prepare_copper_edit(ADD_TRACKS, &command).unwrap()).unwrap();
+    s.commit_copper_edit(prepared).unwrap();
+    let split = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), split);
+
+    let middle = view(&s).tracks().iter().find(|track| track.start == p(10, 5)).unwrap().id;
+    let tail = view(&s).tracks().iter().find(|track| track.start == p(10, 10)).unwrap().id;
+    for removed in [middle, original] {
+        s.apply(DELETE_TRACKS, &json!({"board":view(&s).target.board,"tracks":[removed],"expected_revision":s.revision()})).unwrap();
+        let (copper, nets) = view(&s).copper_with_nets().unwrap();
+        assert_eq!(nets.get(&tail).map(String::as_str), Some("isolated"));
+        if removed == middle {
+            assert_ne!(copper.tracks[&original], copper.tracks[&tail]);
+        }
+    }
+
+    let deleted = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), deleted);
+    let reopened = decode_documents(&deleted).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), deleted);
+    let board = reopened.boards().next().unwrap();
+    assert_eq!(board.copper_nets().unwrap().get(&tail).map(String::as_str), Some("isolated"));
+}
+
 /// A moved via's follower may keep its far contact on a later fragment of a displaced track.
 #[test]
 fn a_via_follower_keeps_its_contact_on_a_later_replacement_fragment() {
@@ -530,4 +660,115 @@ fn highlight_reports_foreign_via_causing_short() {
     assert_eq!(session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert!(matches!(&error, CommandError::CopperCollision { blockers } if blockers.contains(&via.to_string())), "{error:?}");
+}
+
+/// Compound route pickup uses the resolved first segment width, not a wider scalar `width_nm`,
+/// so a narrower first segment that misses a pad cannot inherit that pad's net/island exemption.
+#[test]
+fn compound_route_pickup_uses_first_segment_width() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols().last().unwrap().id();
+    s.apply(
+        crate::PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"definition":"resistor-0805","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(
+        crate::board::rules::SET_RULES,
+        &json!({"board":view(&s).target.board,"rules":crate::board::rules::Values {
+            clearance_nm: 200_000, min_track_width_nm: 150_000, preferred_track_width_nm: 300_000, ..Default::default()
+        },"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let layer = copper_layers(&s)[0];
+    let pad = view(&s).footprints().next().unwrap().pads.iter().max_by_key(|pad| pad.center.x_nm).unwrap().clone();
+    let edge_x = pad.copper.unwrap().iter().map(|p| p.x_nm).max().unwrap();
+    let y = pad.center.y_nm;
+    let miss = [Point { x_nm: edge_x + 125_000, y_nm: y }, Point { x_nm: edge_x + 2_000_000, y_nm: y }, Point { x_nm: edge_x + 4_000_000, y_nm: y }];
+    let rev = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    // Actual 200,000 nm first segment misses the pad by 25,000 nm (< 200,000 nm clearance),
+    // even though the scalar 300,000 nm width would overlap it. Both with and without width_nm,
+    // compound validation must refuse the clearance violation.
+    for with_scalar in [true, false] {
+        let mut cmd = json!({
+            "layer": layer,
+            "points": miss,
+            "segment_widths_nm": [200_000, 300_000],
+            "replacements": [],
+            "expected_revision": rev
+        });
+        if with_scalar {
+            cmd["width_nm"] = json!(300_000);
+        }
+        assert!(s.apply(ADD_TRACKS, &cmd).is_err(), "with_scalar={with_scalar}");
+        assert_eq!(s.revision(), rev);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+
+    // Starting at edge_x + 100_000 lets the actual 200,000 nm first segment touch the pad,
+    // preserving the genuine pickup exemption.
+    let touch = [Point { x_nm: edge_x + 100_000, y_nm: y }, Point { x_nm: edge_x + 2_000_000, y_nm: y }, Point { x_nm: edge_x + 4_000_000, y_nm: y }];
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer": layer,
+            "width_nm": 300_000,
+            "points": touch,
+            "segment_widths_nm": [200_000, 300_000],
+            "replacements": [],
+            "expected_revision": rev
+        }),
+    )
+    .expect("actual first-segment contact preserves pickup exemption");
+    assert_eq!(s.revision(), rev + 1);
+}
+
+/// A route that splits shoved tracks names their new legs in `replacement_track_ids`, in
+/// replacement then leg order, apart from the route's own `track_ids`. The leg that keeps a
+/// replaced track's ID and a single-leg replacement add nothing. Prepared (live) and direct
+/// (headless) publication report the same shape, and the listed legs can be deleted by ID.
+#[test]
+fn compound_route_returns_new_replacement_leg_ids() {
+    let mut s = board();
+    let split = add(&mut s, vec![p(10, 0), p(10, 20)], 250_000)[0];
+    let kept = add(&mut s, vec![p(30, 0), p(30, 20)], 250_000)[0];
+    let plan = json!([
+        {"track":kept,"points":[p(30,0),p(30,20)]},
+        {"track":split,"points":[p(10,0),p(12,0),p(12,20),p(10,20)]},
+    ]);
+
+    let prepared = finish(s.prepare_copper_edit(ADD_TRACKS, &params(&s, plan.clone())).unwrap()).unwrap();
+    let report = prepared.created_report().expect("a published route names what it created");
+    s.commit_copper_edit(prepared).unwrap();
+    let live: Vec<Uuid> = serde_json::from_value(report["replacement_track_ids"].clone()).unwrap();
+    assert_eq!(live.len(), 2, "{report:?}");
+    assert!(live.iter().all(|id| view(&s).tracks().iter().any(|t| t.id == *id)));
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    let reply = s.execute(ADD_TRACKS, &params(&s, plan)).unwrap();
+    let route: Vec<Uuid> = serde_json::from_value(reply["track_ids"].clone()).unwrap();
+    let legs: Vec<Uuid> = serde_json::from_value(reply["replacement_track_ids"].clone()).unwrap();
+    let start = |id: &Uuid| view(&s).tracks().iter().find(|t| t.id == *id).map(|t| t.start);
+    assert_eq!(route.len(), 1);
+    assert_eq!(legs.iter().map(start).collect::<Vec<_>>(), [Some(p(12, 0)), Some(p(12, 20))]);
+    assert!(!legs.contains(&split) && !legs.contains(&kept) && !legs.contains(&route[0]));
+    assert_eq!(view(&s).tracks().len(), 5);
+
+    s.apply(DELETE_TRACKS, &json!({"board":view(&s).target.board,"tracks":legs,"expected_revision":s.revision()})).unwrap();
+    let left: BTreeSet<Uuid> = view(&s).tracks().iter().map(|t| t.id).collect();
+    assert_eq!(left, BTreeSet::from([split, kept, route[0]]));
+
+    let plain = s
+        .execute(
+            ADD_TRACKS,
+            &json!({"board":view(&s).target.board,"layer":copper_layers(&s)[0],"width_nm":250_000,
+        "points":[p(-10,10),p(-5,10)],"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(plain["replacement_track_ids"], json!([]));
 }

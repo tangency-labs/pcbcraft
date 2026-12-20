@@ -5,10 +5,12 @@
 //! for the person. Agents come from `craft-agents` (see `ATTRIBUTION.md`).
 
 mod chat;
+mod edit_menu;
 mod host;
 mod settings;
+mod transcript;
 
-pub(crate) use chat::{Answer, Approval, Source, Verdict, gate};
+pub(crate) use chat::{Answer, Approval, Source, Verdict, approval_scope, gate};
 pub(super) use settings::{Form as AgentForm, Request as SettingsRequest};
 
 use std::{
@@ -33,8 +35,12 @@ use serde::{Deserialize, Serialize};
 use chat::{Chat, Item, State};
 use settings::Settings;
 
-pub(super) const TOGGLE: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::A);
-const NEW_CHAT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::L);
+/// The main workspace supplies the panel bounds and the desktop decoration policy.
+pub(super) struct Workspace {
+    pub bounds: Rect,
+    pub integrated_titlebar: bool,
+}
+
 /// Longest tool input or output shown on its card.
 const MAX_TOOL_DETAIL: usize = 2000;
 
@@ -143,18 +149,19 @@ impl Assistant {
     }
 
     /// Report whether the view is open and whether an agent is connected and answering.
-    pub(super) fn toolbar_state(&self) -> (bool, bool) {
-        (self.visibility == Visibility::Open, matches!(self.chat.state, State::Ready | State::Running))
+    pub(super) fn toolbar_state(&self) -> (bool, chrome::Status) {
+        (self.visibility == Visibility::Open, self.connection_status())
     }
 
-    /// Handle chat shortcuts and return whether the conversation owns the editing keys.
-    pub(super) fn shortcuts(&mut self, ctx: &Context) -> bool {
+    /// Handle chat shortcuts and return whether the conversation owns the editing keys. Exact
+    /// bindings on the actions in `ignore` do not block modifier-tolerant matching of New Chat.
+    pub(super) fn shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap, ignore: &[&str]) -> bool {
         if ctx.input(|input| input.pointer.any_pressed()) {
             self.keyboard_active = self.panel_rect.zip(ctx.pointer_interact_pos()).is_some_and(|(rect, point)| rect.contains(point));
         }
         let owns_keys = self.keyboard_active || ctx.memory(|memory| memory.has_focus(egui::Id::unique("assistant_draft_input")));
         if owns_keys {
-            self.chat_shortcuts(ctx);
+            self.chat_shortcuts(ctx, keymap, ignore);
         }
         owns_keys
     }
@@ -207,11 +214,31 @@ impl Assistant {
         self.panel_rect = None;
     }
 
+    /// Receive backend events and retire expired approvals without dispatching editor work.
+    /// Logic-only passes also use this when the native window does not paint.
+    pub(super) fn poll_chat_events(&mut self, ctx: &Context) {
+        if !self.settings.show_features {
+            return;
+        }
+        self.chat.poll(self.mode(), self.settings.agents.auto_approve_bridge);
+        if let Some(due) = self.chat.next_expiry() {
+            ctx.request_repaint_after(due);
+        }
+    }
+
     /// Advance the agent and render the conversation. Home passes no workspace and suspends its
     /// view. Held tool calls the person answers are handed to the editor through
     /// [`Self::take_answers`]; the conversation itself never edits the session.
     /// `has_document` also admits independent library workspaces without a project.
-    pub(super) fn show(&mut self, ctx: &Context, workspace: Option<Rect>, session: &Session, can_edit: bool, has_document: bool) {
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        workspace: Option<Workspace>,
+        session: &Session,
+        can_edit: bool,
+        has_document: bool,
+        keymap: &crate::keymap::Keymap,
+    ) {
         self.sync_project(session);
         if !self.settings.show_features {
             return;
@@ -220,16 +247,13 @@ impl Assistant {
             self.ensure_detection(ctx);
         }
         self.poll_jobs();
-        self.chat.poll(self.mode(), self.settings.agents.auto_approve_bridge);
-        if let Some(due) = self.chat.next_expiry() {
-            ctx.request_repaint_after(due);
-        }
+        self.poll_chat_events(ctx);
         self.restore_model();
         if self.connect_on_first_frame && self.detection.is_some() {
             self.connect_on_first_frame = false;
             self.connect(ctx);
         }
-        let Some(workspace) = workspace else {
+        let Some(Workspace { bounds: workspace, integrated_titlebar }) = workspace else {
             self.release_focus(ctx);
             self.window_placed = false;
             return;
@@ -237,17 +261,16 @@ impl Assistant {
         let action = match self.visibility {
             Visibility::Hidden => None,
             Visibility::Minimized => {
-                if chrome::minimized(ctx, workspace) {
+                if chrome::minimized(ctx, workspace, self.connection_status()) {
                     self.visibility = Visibility::Open;
                     ctx.request_repaint();
                 }
                 None
             }
-            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document),
+            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document, keymap, integrated_titlebar),
             Visibility::Open => {
                 let mut dock = self.dock;
-                let ready = matches!(self.chat.state, State::Ready | State::Running);
-                let (action, rect) = chrome::drawer(ctx, workspace, &mut dock, self.connection_status(), ready, |ui| {
+                let (action, rect) = chrome::drawer(ctx, workspace, &mut dock, self.connection_status(), |ui| {
                     self.panel(ui, session, can_edit, has_document);
                 });
                 self.dock = dock;
@@ -262,9 +285,25 @@ impl Assistant {
     }
 
     /// Move the conversation into a native viewport and remember where it was on this run.
-    fn show_window(&mut self, ctx: &Context, session: &Session, can_edit: bool, has_document: bool) -> Option<chrome::Action> {
+    fn show_window(
+        &mut self,
+        ctx: &Context,
+        session: &Session,
+        can_edit: bool,
+        has_document: bool,
+        keymap: &crate::keymap::Keymap,
+        integrated_titlebar: bool,
+    ) -> Option<chrome::Action> {
         let title = session.project().map_or_else(|| "Assistant".to_owned(), |p| format!("{} — Assistant", p.name));
-        let mut builder = egui::ViewportBuilder::default().with_title(title).with_min_inner_size([320.0, 320.0]);
+        let builder = egui::ViewportBuilder::default().with_title(title).with_app_id(crate::APP_ID).with_min_inner_size([320.0, 320.0]);
+        // Embedded egui windows use the default title bar as their drag handle.
+        let mut builder = if ctx.embed_viewports() {
+            builder
+        } else if integrated_titlebar {
+            crate::desktop_window_chrome(builder)
+        } else {
+            builder.with_decorations(true)
+        };
         if !self.window_placed {
             builder = match self.window_place {
                 Some((position, size)) => builder.with_position(position).with_inner_size(size),
@@ -284,22 +323,27 @@ impl Assistant {
                 {
                     self.window_place = Some((outer.min, inner.size()));
                 }
-                if close || ui.ctx().input_mut(|input| input.consume_shortcut(&TOGGLE)) {
+                // A plain-key toggle stays with a focused text field; command chords still close.
+                let typing = ui.ctx().egui_wants_keyboard_input();
+                if close || keymap.consume_unless_typing(ui.ctx(), crate::keymap::ASSISTANT_TOGGLE, typing) {
                     return Some(chrome::Action::Close);
                 }
-                self.chat_shortcuts(ui.ctx());
+                self.chat_shortcuts(ui.ctx(), keymap, &[]);
             } else {
                 self.panel_rect = Some(ui.max_rect());
             }
             let status = self.connection_status();
-            let ready = matches!(self.chat.state, State::Ready | State::Running);
-            chrome::window(ui, status, ready, |ui| self.panel(ui, session, can_edit, has_document))
+            chrome::window(ui, status, integrated_titlebar && class != egui::ViewportClass::EmbeddedWindow, |ui| {
+                self.panel(ui, session, can_edit, has_document)
+            })
         })
     }
 
     /// Keep new-chat and stop shortcuts inside the conversation when it owns the keyboard.
-    fn chat_shortcuts(&mut self, ctx: &Context) {
-        if ctx.input_mut(|input| input.consume_shortcut(&NEW_CHAT)) {
+    /// While the draft (or another text field) has focus, only command chords start a new chat;
+    /// a plain-key binding keeps typing in the draft.
+    fn chat_shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap, ignore: &[&str]) {
+        if keymap.consume_unless_typing_ignoring(ctx, crate::keymap::ASSISTANT_NEW_CHAT, ctx.egui_wants_keyboard_input(), ignore) {
             self.request_new_chat();
         }
         if self.chat.state == State::Running && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -460,15 +504,15 @@ impl Assistant {
         agents::mode_for(&self.settings.agents, id.as_deref().unwrap_or_default())
     }
 
-    /// Whether the person always allows `command` for the connected agent.
-    pub(super) fn always_allowed(&self, command: &str) -> bool {
-        self.chat.agent.as_ref().is_some_and(|agent| agents::always_allowed(&self.settings.agents, &agent.id, command))
+    /// Whether the person always allows `scope` for the connected agent.
+    pub(super) fn always_allowed(&self, scope: &str) -> bool {
+        self.chat.agent.as_ref().is_some_and(|agent| agents::always_allowed(&self.settings.agents, &agent.id, scope))
     }
 
     /// Remember an "always allow" answer for the connected agent.
-    fn remember(&mut self, command: &str) {
+    fn remember(&mut self, scope: &str) {
         if let Some(agent) = self.chat.agent.as_ref().map(|agent| agent.id.clone()) {
-            agents::remember(&mut self.settings.agents, &agent, command);
+            agents::remember(&mut self.settings.agents, &agent, scope);
             self.settings_changed = true;
         }
     }
@@ -516,8 +560,8 @@ impl Assistant {
     }
 
     /// Hold a tool call from the chat's endpoint for the person's answer.
-    pub(super) fn hold(&mut self, request: crate::live_control::Request, command: String, detail: String) {
-        self.chat.hold(request, command, detail);
+    pub(super) fn hold(&mut self, request: crate::live_control::Request, command: String, scope: String, detail: String) {
+        self.chat.hold(request, command, scope, detail);
         if self.visibility != Visibility::Open {
             self.visibility = Visibility::Open;
         }
@@ -531,6 +575,11 @@ impl Assistant {
     /// Whether the chat is answering a message, so its tool calls may run.
     pub(crate) fn turn_open(&self) -> bool {
         self.chat.turn_open()
+    }
+
+    /// Chat can connect even when the local endpoint fails to start.
+    pub(crate) fn connected(&self) -> bool {
+        self.chat.connected()
     }
 
     /// The chat endpoint's current request generation, if it is running.
@@ -561,10 +610,10 @@ impl Assistant {
                 };
                 self.chat.answer_agent(*key, option);
             }
-            chat::Source::Tool { command, .. } => {
+            chat::Source::Tool { scope, .. } => {
                 if answer == Answer::AlwaysAllow {
-                    let command = command.clone();
-                    self.remember(&command);
+                    let scope = scope.clone();
+                    self.remember(&scope);
                 }
                 self.answers.push((approval, answer));
             }
@@ -573,7 +622,7 @@ impl Assistant {
 
     /// Note an edit the agent made, in the conversation.
     pub(super) fn note(&mut self, text: String) {
-        self.chat.push(Item::Notice(text));
+        self.chat.push(Item::Edit(text));
     }
 
     /// Draw the agent row, conversation and questions for the active document context.
@@ -611,10 +660,7 @@ impl Assistant {
             ScrollArea::vertical().id_salt("assistant_messages").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                 ui.vertical(|ui| {
                     let agent = self.chat.agent.as_ref().map_or("Agent", |agent| agent.name.as_str()).to_owned();
-                    for item in &self.chat.items {
-                        conversation_item(ui, item, &agent);
-                        ui.add_space(t.space_6);
-                    }
+                    transcript::show(ui, &self.chat.items, &agent, self.chat.turn_open());
                 });
             });
         });
@@ -630,14 +676,16 @@ impl Assistant {
                     ui.label(dim(&approval.detail));
                 }
                 ui.horizontal_wrapped(|ui| match &approval.source {
-                    chat::Source::Tool { .. } => {
+                    chat::Source::Tool { command, scope, .. } => {
                         if pcbcraft_chrome::controls::button(ui, "Allow").clicked() {
                             answered = Some((approval.id, Answer::Allow));
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Always allow")
-                            .on_hover_text("Allow this command for this agent from now on")
-                            .clicked()
-                        {
+                        let hover = if scope == command {
+                            "Allow this command for this agent from now on"
+                        } else {
+                            "Allow part-group rebind removal for this agent from now on"
+                        };
+                        if pcbcraft_chrome::controls::button(ui, "Always allow").on_hover_text(hover).clicked() {
                             answered = Some((approval.id, Answer::AlwaysAllow));
                         }
                         if pcbcraft_chrome::controls::button(ui, "Deny").clicked() {
@@ -664,15 +712,19 @@ impl Assistant {
         }
     }
 
-    /// The header's status text.
-    fn connection_status(&self) -> &'static str {
+    /// Show outstanding approvals and pending cancellation ahead of ordinary activity.
+    fn connection_status(&self) -> chrome::Status {
+        if !self.chat.approvals.is_empty() {
+            return chrome::Status::Waiting;
+        }
         match self.chat.state {
-            State::Disconnected => "Not connected",
-            State::Connecting => "Connecting…",
-            State::Ready => "Ready",
-            State::Running => "Working…",
-            State::SignIn(_) => "Sign-in required",
-            State::Failed(_) => "Connection failed",
+            State::Disconnected => chrome::Status::Disconnected,
+            State::Connecting => chrome::Status::Connecting,
+            State::Ready => chrome::Status::Ready,
+            State::Running if !self.chat.turn_open() => chrome::Status::Stopping,
+            State::Running => chrome::Status::Working,
+            State::SignIn(_) => chrome::Status::SignIn,
+            State::Failed(_) => chrome::Status::Failed,
         }
     }
 
@@ -855,10 +907,11 @@ impl Assistant {
             && ui.memory(|memory| memory.has_focus(draft_id))
             && ui.input_mut(|input| input.modifiers == egui::Modifiers::NONE && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         ScrollArea::vertical().id_salt("assistant_draft").max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
-            ui.add_enabled(
+            edit_menu::draft(
+                ui,
+                draft_id,
                 has_document,
                 TextEdit::multiline(&mut self.draft)
-                    .id(draft_id)
                     .interactive(human)
                     .hint_text("Ask about the document or request a change…")
                     .desired_rows(2)
@@ -903,12 +956,16 @@ fn test_endpoint(entry: &Entry, protocol: craft_agents::agents::Protocol) -> Res
 
 /// One conversation item: the person's message, the agent's reply or thought, a tool call card,
 /// its plan, or a notice.
-fn conversation_item(ui: &mut Ui, item: &Item, agent: &str) {
+fn conversation_item(ui: &mut Ui, item: &Item, agent: &str, active: bool) {
     match item {
-        Item::User(text) => chrome::user_bubble(ui, text),
+        Item::User(text) => {
+            let bubble = ui.scope(|ui| chrome::user_bubble(ui, text));
+            edit_menu::message(ui, &bubble.response, "Copy message", text);
+        }
         Item::Agent { thought: false, text, parsed, cut } => {
             ui.strong(agent);
-            markdown_view(ui, parsed.get_or_init(|| markdown::parse(text)));
+            let reply = ui.scope(|ui| chrome::prose(ui, |ui| markdown_view(ui, parsed.get_or_init(|| markdown::parse(text)))));
+            edit_menu::message(ui, &reply.response, "Copy reply", text);
             if *cut {
                 ui.label(dim("The rest of this reply was dropped: it passed 64 KiB."));
             }
@@ -917,20 +974,7 @@ fn conversation_item(ui: &mut Ui, item: &Item, agent: &str) {
             ui.label(dim(text.chars().take(MAX_TOOL_DETAIL).collect::<String>()));
         }
         Item::Tool { id, title, status, input, output } => {
-            let status = match status {
-                Some(craft_agents::acp::ToolStatus::Completed) => "Done",
-                Some(craft_agents::acp::ToolStatus::Failed) => "Failed",
-                Some(craft_agents::acp::ToolStatus::InProgress) => "Running",
-                Some(craft_agents::acp::ToolStatus::Pending) | None => "Waiting",
-            };
-            pcbcraft_chrome::controls::collapsing(ui, ("assistant_tool", id), &format!("{title} · {status}"), false, None, |ui| {
-                if let Some(input) = input {
-                    ui.monospace(input.to_string().chars().take(MAX_TOOL_DETAIL).collect::<String>());
-                }
-                if let Some(output) = output {
-                    ui.label(dim(output.chars().take(MAX_TOOL_DETAIL).collect::<String>()));
-                }
-            });
+            transcript::tool(ui, id, title, *status, input.as_ref(), output.as_deref(), active);
         }
         Item::Plan(entries) => {
             ui.strong("Plan");
@@ -943,7 +987,7 @@ fn conversation_item(ui: &mut Ui, item: &Item, agent: &str) {
                 ui.label(format!("{mark} {text}"));
             }
         }
-        Item::Notice(text) => {
+        Item::Notice(text) | Item::Edit(text) => {
             ui.label(dim(text));
         }
     }
@@ -1009,7 +1053,8 @@ mod tests {
     fn assistant_window_actions_keep_the_conversation() -> Result<(), Box<dyn std::error::Error>> {
         let mut app = PcbApp::default().with_integrated_titlebar(true);
         app.session.apply("project.new", &json!({"name": "Assistant fixture"}))?;
-        let mut harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        // Going through Home can need several preview frames before the editor settles.
+        let mut harness = Harness::builder().with_max_steps(16).with_size(egui::vec2(1280.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
         assert!(harness.query_by_label("Pop out Assistant").is_none());
 
@@ -1052,7 +1097,7 @@ mod tests {
         click(&mut harness, "Minimize Assistant");
         click(&mut harness, "Expand Assistant");
         click(&mut harness, "Close Assistant");
-        harness.key_press_modifiers(TOGGLE.modifiers, TOGGLE.logical_key);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::A);
         harness.run();
         assert_eq!(harness.state().assistant.draft, "Explain this schematic");
         assert!(!harness.state().assistant.chat.connected());
@@ -1230,6 +1275,40 @@ mod chat_tests {
         PermissionOption { id: id.to_owned(), name: id.to_owned(), kind: kind.to_owned() }
     }
 
+    // Isolate the process-wide logger and force tempdir creation to fail before bind.
+    #[cfg(unix)]
+    #[test]
+    fn diagnostics_revoke_preview_before_assistant_workdir_failure() {
+        const CHILD: &str = "PCBCRAFT_TEST_ASSISTANT_WORKDIR_FAILURE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("TMPDIR", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let _guard = crate::diagnostics::start(None, None, None);
+        let valid = crate::diagnostics::preview_validity();
+        assert!(valid());
+        let mut chat = Chat::default();
+        chat.connect(&egui::Context::default(), entry());
+        assert!(matches!(chat.state, State::Failed(ref msg) if msg.contains("working folder")));
+        assert!(!valid());
+    }
+
+    #[test]
+    fn diagnostics_restrict_history_for_chat_without_endpoint() {
+        let mut app = PcbApp::default();
+        app.assistant.chat.attach(Box::new(Fake(Arc::default())), entry());
+        assert!(app.assistant.generation().is_none());
+        assert!(app.assistant.connected());
+        app.assistant.chat.disconnect();
+        assert!(!app.assistant.connected());
+    }
+
     /// The window, the scripted agent and the chat endpoint's port and token file.
     type Fixture = (Harness<'static, PcbApp>, Arc<Mutex<Script>>, (u16, std::path::PathBuf));
 
@@ -1278,11 +1357,20 @@ mod chat_tests {
         params: Value,
         answer: Option<&str>,
     ) -> Result<Value, pcbcraft_mcp::Failure> {
+        bridge_call(harness, endpoint, "engine.execute", json!({"command": command, "params": params, "inspect": false}), answer)
+    }
+
+    fn bridge_call(
+        harness: &mut Harness<'_, PcbApp>,
+        endpoint: &(u16, std::path::PathBuf),
+        method: &str,
+        params: Value,
+        answer: Option<&str>,
+    ) -> Result<Value, pcbcraft_mcp::Failure> {
         thread::scope(|scope| {
-            let request = json!({"command": command, "params": params, "inspect": false});
             let worker = scope.spawn(move || {
                 let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(30);
-                remote.call("engine.execute", request)
+                remote.call(method, params)
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut answered = answer.is_none();
@@ -1297,11 +1385,73 @@ mod chat_tests {
                 }
                 thread::sleep(Duration::from_millis(2));
             }
-            assert!(worker.is_finished(), "the chat endpoint did not answer {command}");
+            assert!(worker.is_finished(), "the chat endpoint did not answer {method}");
             // Draw what the answer changed, such as the edit's note.
             harness.run_steps(2);
             worker.join().unwrap_or_else(|_| Err("worker panicked".into()))
         })
+    }
+
+    #[test]
+    fn minimized_assistant_tracks_the_turn() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        h.get_by_label("Minimize Assistant").click();
+        h.run_steps(4);
+        h.get_by_label("Expand Assistant");
+        h.get_by_label("Working…");
+        h.state_mut().assistant.chat.stop();
+        h.run_steps(3);
+        h.get_by_label("Stopping…");
+        push(&script, Event::TurnEnded { reason: "cancelled".into() });
+        h.run();
+        h.get_by_label("Ready");
+        assert!(h.query_by_label("Working…").is_none());
+        click(&mut h, "Expand Assistant");
+        h.get_by_label("Minimize Assistant");
+        Ok(())
+    }
+
+    #[test]
+    fn minimized_assistant_shows_an_approval_after_the_turn_ends() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        click(&mut h, "Minimize Assistant");
+        push(
+            &script,
+            Event::Permission {
+                key: 8,
+                title: "Read agent notes".to_owned(),
+                kind: Some("read".to_owned()),
+                options: vec![option("yes", "allow_once"), option("no", "reject_once")],
+            },
+        );
+        push(&script, Event::TurnEnded { reason: "end_turn".into() });
+        h.run_steps(4);
+        assert_eq!(h.state().assistant.chat.state, State::Ready);
+        h.get_by_label("Needs approval");
+        click(&mut h, "Expand Assistant");
+        click(&mut h, "no");
+        h.get_by_label("Ready");
+        assert!(h.query_by_label("Needs approval").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_accepts_a_follow_up_while_the_render_pane_has_focus() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside)?;
+        h.run_steps(3);
+        push(&script, Event::TurnEnded { reason: "end_turn".into() });
+        h.state_mut().assistant.draft = "Show the bottom side".into();
+        h.run_steps(4);
+        assert!(h.state().views.active.render.is_some());
+        click(&mut h, "Send");
+        assert_eq!(script.lock().map_err(|_| "poisoned")?.prompts, ["Go ahead", "Show the bottom side"]);
+        assert!(h.state().views.active.render.is_some());
+        Ok(())
     }
 
     /// Replies stream into the conversation as Markdown; the agent's questions about PCBCraft's
@@ -1412,6 +1562,41 @@ mod chat_tests {
         assert_eq!(reset.code(), "cancelled");
         assert!(reset.message().contains("did not run"), "{reset}");
         assert_eq!(harness.state().session.revision(), revision);
+        Ok(())
+    }
+
+    /// Ending the reply releases even an uncollected design check. A later reply may start its
+    /// own check, but cannot collect the previous reply's report.
+    #[test]
+    fn design_check_tickets_retire_when_the_assistant_turn_ends() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut harness, script, endpoint) = harness_with_agent()?;
+        let session = &mut harness.state_mut().session;
+        session.apply("pcb.create_board", &json!({"expected_revision":session.revision()}))?;
+        let revision = session.revision();
+        let snapshot = session.snapshot().ok_or("missing project")?;
+        let inspected = session.inspect();
+        let method = pcbcraft_mcp::design_check::METHOD;
+        open_turn(&mut harness);
+        for reason in ["cancelled", "end_turn"] {
+            let started = bridge_call(&mut harness, &endpoint, method, json!({"action":"start"}), None)?;
+            assert_eq!(started["state"], "running");
+            let poll = json!({"action":"poll","job":started["job"].as_str().ok_or("missing ticket")?});
+            if reason == "cancelled" {
+                harness.state_mut().assistant.chat.stop();
+                harness.run_steps(4);
+                assert!(harness.state().remote_check.idle());
+            }
+            push(&script, Event::TurnEnded { reason: reason.to_owned() });
+            harness.run_steps(4);
+            assert!(harness.state().remote_check.idle());
+            assert_eq!(bridge_call(&mut harness, &endpoint, method, poll.clone(), None).unwrap_err().code(), "cancelled");
+            open_turn(&mut harness);
+            assert_eq!(bridge_call(&mut harness, &endpoint, method, poll, None).unwrap_err().code(), "not_found");
+        }
+        let session = &harness.state().session;
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().ok_or("missing project after check")?));
+        assert_eq!(session.inspect(), inspected);
         Ok(())
     }
 
@@ -1556,6 +1741,130 @@ mod chat_tests {
             assert_eq!(error.code(), "unavailable");
             assert!(error.message().contains("nothing to undo"), "{error}");
         }
+        Ok(())
+    }
+
+    /// Under Ask, a remembered "Always allow" for `part_groups.remove` still prompts before
+    /// rebinding memberships to another group; Allow covers only that request, while Always allow
+    /// on rebind remembers the distinct rebind scope without auto-allowing plain removal.
+    #[test]
+    fn remembered_part_group_removal_still_asks_before_rebinding() -> Result<(), Box<dyn std::error::Error>> {
+        use chat::PART_GROUP_REBIND_APPROVAL;
+        use pcbcraft_engine::part_groups::{CREATE, INSPECT, INSPECT_GROUPS, REMOVE, SET_GROUPS};
+
+        let (mut harness, _script, endpoint) = harness_with_agent()?;
+        open_turn(&mut harness);
+
+        let create_group = |harness: &mut Harness<'_, PcbApp>, name: &str| -> Result<String, Box<dyn std::error::Error>> {
+            let rev = harness.state().session.revision();
+            harness.state_mut().session.apply(CREATE, &json!({"name": name, "expected_revision": rev}))?;
+            let report = harness.state_mut().session.execute(INSPECT, &json!({}))?;
+            let id = report["part_groups"]["groups"]
+                .as_array()
+                .and_then(|groups| groups.iter().rev().find(|g| g["name"] == name))
+                .and_then(|group| group["id"].as_str())
+                .ok_or("created group missing")?
+                .to_owned();
+            Ok(id)
+        };
+
+        let empty_a = create_group(&mut harness, "Empty A")?;
+        let empty_b = create_group(&mut harness, "Empty B")?;
+        let source_a = create_group(&mut harness, "Source A")?;
+        let source_b = create_group(&mut harness, "Source B")?;
+        let source_c = create_group(&mut harness, "Source C")?;
+        let dest = create_group(&mut harness, "Dest")?;
+
+        let part = harness.state().session.project().ok_or("project")?.part_instance_addresses().next().ok_or("part instance")?;
+        let rev = harness.state().session.revision();
+        harness
+            .state_mut()
+            .session
+            .apply(SET_GROUPS, &json!({"part_instance": part, "groups": [source_a, source_b, source_c], "expected_revision": rev}))?;
+        harness.run_steps(2);
+
+        harness.state_mut().assistant.settings.agents.ai_permissions = craft_agents::agents::Mode::Ask;
+
+        // Grant "Always allow" for plain `part_groups.remove` (no rebind).
+        let rev = harness.state().session.revision();
+        call(&mut harness, &endpoint, REMOVE, json!({"group": empty_a, "expected_revision": rev}), Some("Always allow"))?;
+        assert!(harness.state().assistant.always_allowed(REMOVE));
+        assert!(!harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
+
+        // A read-only dry_run preview (even with `rebind`) stays covered by plain removal and does not edit.
+        let rev = harness.state().session.revision();
+        let preview_params = json!({"group": source_a, "rebind": dest, "dry_run": true, "expected_revision": rev});
+        let preview = call(&mut harness, &endpoint, REMOVE, preview_params, None)?;
+        assert_eq!(preview["revision"], rev);
+        assert_eq!(harness.state().session.revision(), rev);
+
+        // A real rebind must still prompt despite the remembered plain removal grant; denying leaves state unchanged.
+        let before = harness.state().session.inspect();
+        let denied = thread::scope(|scope| {
+            let request = json!({"command": REMOVE, "params": {"group": source_a, "rebind": dest, "expected_revision": rev}, "inspect": false});
+            let endpoint = &endpoint;
+            let worker = scope.spawn(move || {
+                let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(30);
+                remote.call("engine.execute", request)
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while harness.state().assistant.chat.approvals.is_empty() && Instant::now() < deadline {
+                harness.run_steps(1);
+                thread::sleep(Duration::from_millis(2));
+            }
+            harness.run_steps(2);
+            harness.get_by_label("Allow `part_groups.remove` (rebind members)?");
+            click(&mut harness, "Deny");
+            while !worker.is_finished() && Instant::now() < deadline {
+                harness.run_steps(1);
+                thread::sleep(Duration::from_millis(2));
+            }
+            harness.run_steps(2);
+            worker.join().unwrap_or_else(|_| Err("worker panicked".into()))
+        })
+        .unwrap_err();
+        assert_eq!(denied.code(), "denied");
+        assert_eq!(harness.state().session.inspect(), before);
+        assert!(!harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
+
+        // One-time "Allow" executes that exact rebind through the background worker without remembering the rebind scope.
+        let rev = harness.state().session.revision();
+        let rebound_a = call(&mut harness, &endpoint, REMOVE, json!({"group": source_a, "rebind": dest, "expected_revision": rev}), Some("Allow"))?;
+        assert_eq!(rebound_a["revision"], rev + 1);
+        assert!(!harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
+
+        // Because Allow was one-time, the next rebind still prompts; "Always allow" remembers only the rebind scope.
+        let rev = harness.state().session.revision();
+        let rebind_b = json!({"group": source_b, "rebind": dest, "expected_revision": rev});
+        let rebound_b = call(&mut harness, &endpoint, REMOVE, rebind_b, Some("Always allow"))?;
+        assert_eq!(rebound_b["revision"], rev + 1);
+        assert!(harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
+
+        // Subsequent rebinds run without prompting.
+        let rev = harness.state().session.revision();
+        let rebound_c = call(&mut harness, &endpoint, REMOVE, json!({"group": source_c, "rebind": dest, "expected_revision": rev}), None)?;
+        assert_eq!(rebound_c["revision"], rev + 1);
+
+        // All three source groups were removed and every membership moved to `dest`.
+        let groups_report = harness.state_mut().session.execute(INSPECT_GROUPS, &json!({"part_instance": part}))?;
+        assert_eq!(groups_report["part_instance_memberships"], json!([{"part_instance": part, "groups": [dest]}]));
+
+        // Saved settings round-trip both remembered scopes.
+        let saved = serde_json::to_string(&harness.state().assistant.settings)?;
+        let reloaded = Settings::load(Some(&saved));
+        assert!(agents::always_allowed(&reloaded.agents, "fake", REMOVE));
+        assert!(agents::always_allowed(&reloaded.agents, "fake", PART_GROUP_REBIND_APPROVAL));
+
+        // Having only the rebind scope remembered still asks for plain removal.
+        if let Some(list) = harness.state_mut().assistant.settings.agents.agent_always_allow.get_mut("fake") {
+            list.retain(|scope| scope != REMOVE);
+        }
+        assert!(!harness.state().assistant.always_allowed(REMOVE));
+        assert!(harness.state().assistant.always_allowed(PART_GROUP_REBIND_APPROVAL));
+        let rev = harness.state().session.revision();
+        let denied_plain = call(&mut harness, &endpoint, REMOVE, json!({"group": empty_b, "expected_revision": rev}), Some("Deny")).unwrap_err();
+        assert_eq!(denied_plain.code(), "denied");
+        assert_eq!(harness.state().session.revision(), rev);
         Ok(())
     }
 

@@ -1,6 +1,8 @@
-//! Fabrication output export: one ZIP containing Gerber/drill files and their manifest.
+//! Output export: one ZIP of fabrication files, or of the BOM and placement files, with their
+//! manifest, one BOM file (CSV, TSV, XLSX or HTML), which needs no board, one assembly
+//! drawing PDF, or the board's layers as DXF.
 //!
-//! The UI thread captures the complete ZIP bytes. A native worker selects and writes the
+//! The UI thread captures the complete file bytes. A native worker selects and writes the
 //! destination; browser builds request one download instead. The editor allows one active
 //! export request; it does not lock destinations or track browser downloads. Dropping the
 //! application never joins the worker, and a worker that stops reports a disconnect.
@@ -29,24 +31,148 @@ pub(super) enum Outcome {
 pub(super) struct Source {
     pub board: BoardTarget,
     pub opening: u64,
+    pub kind: Kind,
+}
+
+impl Source {
+    /// Whether the export came from the project now open: the same opening, and the current
+    /// project still holds the captured board. The board address includes the project ID, so a
+    /// New Project (which keeps the opening revision) no longer matches, while ordinary edits to
+    /// the same project do.
+    pub(super) fn current(&self, session: &Session) -> bool {
+        self.opening == session.history_root_revision() && session.project().is_some_and(|project| project.board_view(self.board).is_some())
+    }
+}
+
+/// What a captured export holds. Only fabrication saves feed the Manufacturing review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Fabrication,
+    Assembly,
+    /// One BOM file from the BOM table.
+    Bom,
+    /// One assembly drawing PDF from Output Setup.
+    Drawing,
+    /// One DXF drawing, or a ZIP of one drawing per layer.
+    Dxf,
+    /// One fabrication drawing PDF from Output Setup.
+    FabricationDrawing,
+    /// One board statistics file from the statistics window.
+    Statistics,
+    /// The schematic PDF from the File menu.
+    Schematic,
+}
+
+impl Kind {
+    /// The ZIP's name in notices, such as "Saved fabrication ZIP".
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Fabrication => "fabrication ZIP",
+            Self::Assembly => "BOM and placement ZIP",
+            Self::Bom => "BOM file",
+            Self::Drawing => "assembly drawing",
+            Self::Dxf => "DXF",
+            Self::FabricationDrawing => "fabrication drawing",
+            Self::Statistics => "board statistics",
+            Self::Schematic => "schematic PDF",
+        }
+    }
+
+    /// The export's name in busy and worker-failure messages, such as "fabrication export".
+    fn export(self) -> &'static str {
+        match self {
+            Self::Fabrication => "fabrication export",
+            Self::Assembly => "BOM and placement export",
+            Self::Bom => "BOM export",
+            Self::Drawing => "assembly drawing export",
+            Self::Dxf => "DXF export",
+            Self::FabricationDrawing => "fabrication drawing export",
+            Self::Statistics => "board statistics export",
+            Self::Schematic => "schematic PDF export",
+        }
+    }
+}
+
+/// The browser download type of a file name's extension; ZIP for anything else.
+#[cfg(any(all(test, not(target_arch = "wasm32")), all(target_arch = "wasm32", not(test))))]
+pub(super) fn media_type(name: &str) -> &'static str {
+    match name.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("csv") => "text/csv",
+        Some("json") => "application/json",
+        Some("tsv") => "text/tab-separated-values",
+        Some("html") => "text/html",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("pdf") => "application/pdf",
+        Some("dxf") => "image/vnd.dxf",
+        _ => "application/zip",
+    }
+}
+
+/// A failed directory sync cannot undo a rename. Keep the replaced path until the
+/// UI has invalidated any earlier fabrication save at that destination.
+#[derive(Debug)]
+struct SaveError {
+    replaced: Option<PathBuf>,
+    message: String,
+}
+
+impl From<String> for SaveError {
+    fn from(message: String) -> Self {
+        Self { replaced: None, message }
+    }
 }
 
 #[derive(Debug)]
 struct Pending {
+    kind: Kind,
+    /// The board a ZIP describes; a BOM file has none.
+    source: Option<Source>,
+    /// Share the capture with the reader only for automatic review.
+    review: Option<std::sync::Arc<Vec<u8>>>,
+    result: Receiver<Result<Outcome, SaveError>>,
+}
+
+/// One completed export for the status bar.
+#[derive(Debug)]
+pub(super) struct Completed {
+    pub kind: Kind,
+
+    pub result: Result<Outcome, String>,
+}
+
+/// Keep the one-shot intent on the destination itself: replacing or overwriting the
+/// latest fabrication ZIP also supersedes any outstanding request to review it.
+#[derive(Debug)]
+struct SavedFabrication {
     source: Source,
-    result: Receiver<Result<Outcome, String>>,
+    path: PathBuf,
+    review: Option<std::sync::Arc<Vec<u8>>>,
+    /// Only this save owns the token, even when the next save reuses its path.
+    binding: std::sync::Arc<()>,
+}
+
+/// An automatic reader belongs to the captured project even if a later save replaces its
+/// destination. Only the latest save can still report an opening error in the status bar.
+#[derive(Debug)]
+pub(super) struct AutoReview {
+    pub source: Source,
+    pub binding: std::sync::Weak<()>,
+    pub bytes: std::sync::Arc<Vec<u8>>,
 }
 
 /// The single export slot and the most recent successful desktop destination.
 #[derive(Debug, Default)]
 pub(crate) struct Exports {
     pending: Option<Pending>,
-    latest: Option<(Source, PathBuf)>,
+    latest: Option<SavedFabrication>,
     /// Tests capture the archive instead of opening a save dialog.
     #[cfg(test)]
     pub(super) captured: Option<(String, Archive)>,
+    /// Tests capture a BOM file's name and bytes the same way.
     #[cfg(test)]
-    completion: Option<mpsc::SyncSender<Result<Outcome, String>>>,
+    pub(super) captured_file: Option<(String, Vec<u8>)>,
+    #[cfg(test)]
+    completion: Option<mpsc::SyncSender<Result<Outcome, SaveError>>>,
 }
 
 impl Exports {
@@ -55,32 +181,78 @@ impl Exports {
         self.pending.is_some()
     }
 
-    /// Take a finished export's result without waiting. A worker that stopped without reporting
-    /// is an error, and the slot is released either way.
-    pub(super) fn poll(&mut self) -> Option<Result<Outcome, String>> {
+    /// Record a saved ZIP and its viewer intent, returning the result without waiting. A worker
+    /// that stopped without reporting is an error, and the slot is released either way.
+    /// A failed sync invalidates the overwritten save but never schedules a new review.
+    pub(super) fn poll(&mut self) -> Option<Completed> {
         let pending = self.pending.as_ref()?;
         let result = match pending.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("The fabrication export stopped before reporting its result.".into()),
+            Err(TryRecvError::Disconnected) => Err(SaveError::from(format!("The {} stopped before reporting its result.", pending.kind.export()))),
         };
+        let Pending { kind, source, review, .. } = self.pending.take()?;
+        let result = result.map_err(|error| {
+            if let Some(path) = error.replaced {
+                self.invalidate_destination(&path);
+            }
+            error.message
+        });
         if let Ok(Outcome::Saved(path)) = &result {
-            self.latest = Some((pending.source, path.clone()));
+            match (kind, source) {
+                (Kind::Fabrication, Some(source)) => {
+                    self.latest = Some(SavedFabrication { source, path: path.clone(), review, binding: Default::default() });
+                }
+                _ => self.invalidate_destination(path),
+            }
         }
-        self.pending = None;
-        Some(result)
+        Some(Completed { kind, result })
+    }
+
+    /// Discard the path, deferred request and reader binding together on replacement.
+    fn invalidate_destination(&mut self, path: &Path) {
+        if self.latest.as_ref().is_some_and(|latest| latest.path == path) {
+            self.latest = None;
+        }
     }
 
     /// Successful saves are discoverable while their captured board belongs to this opening.
-    /// A later failed or cancelled save leaves the previous destination usable.
+    /// Cancellation or failure before publication leaves the previous destination usable.
     pub(super) fn latest(&self, session: &Session) -> Option<&Path> {
-        let (source, path) = self.latest.as_ref()?;
-        let project = session.project()?;
-        (source.opening == session.history_root_revision() && project.board_view(source.board).is_some()).then_some(path.as_path())
+        let saved = self.latest.as_ref()?;
+        saved.source.current(session).then_some(saved.path.as_path())
+    }
+
+    /// Only scan views for blocking pickers when a save is waiting for review.
+    pub(super) fn auto_open_pending(&self) -> bool {
+        self.latest.as_ref().is_some_and(|saved| saved.review.is_some())
+    }
+
+    /// A manual review supersedes the queued open without losing Last export.
+    pub(super) fn cancel_auto_open(&mut self) {
+        if let Some(saved) = &mut self.latest {
+            saved.review = None;
+        }
+    }
+
+    /// Wait out temporary blockers, but discard stale intent even while blocked. Consume
+    /// before trying the reader so a real failure never retries or clears Last export.
+    pub(super) fn take_auto_open(&mut self, session: &Session, blocked: bool) -> Option<(PathBuf, AutoReview)> {
+        let saved = self.latest.as_mut()?;
+        if !saved.source.current(session) {
+            saved.review = None;
+            return None;
+        }
+        if blocked {
+            return None;
+        }
+        let bytes = saved.review.take()?;
+        Some((saved.path.clone(), AutoReview { source: saved.source, binding: std::sync::Arc::downgrade(&saved.binding), bytes }))
     }
 
     /// Start desktop publication or request a browser download from the capture. Refuses while
-    /// this editor's export slot is busy; neither path rereads the design.
+    /// this editor's export slot is busy; neither path rereads the design. Only a successful desktop
+    /// fabrication save can schedule review via `open_in_viewer`; assembly exports ignore it.
     pub(super) fn start(
         &mut self,
         ctx: &egui::Context,
@@ -88,36 +260,91 @@ impl Exports {
         name: String,
         archive: Archive,
         directory: Option<PathBuf>,
+        open_in_viewer: bool,
     ) -> Result<(), String> {
-        if self.busy() {
-            return Err("Finish the current fabrication export first.".into());
-        }
-        let (send, receive) = mpsc::sync_channel(1);
+        self.idle()?;
         #[cfg(test)]
         {
-            let _ = (ctx, directory);
-            self.captured = Some((name, archive));
+            self.captured = Some((name.clone(), archive.clone()));
+        }
+        self.spawn(ctx, source.kind, Some(source), open_in_viewer && source.kind == Kind::Fabrication, name, archive.bytes().to_vec(), directory)
+    }
+
+    /// Save one BOM file, assembly drawing or DXF export (`kind`) under its suggested `name`, or request its
+    /// browser download. Refuses while the export slot is busy; it never feeds the review.
+    pub(super) fn start_file(
+        &mut self,
+        ctx: &egui::Context,
+        kind: Kind,
+        name: String,
+        bytes: Vec<u8>,
+        directory: Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.idle()?;
+        #[cfg(test)]
+        {
+            self.captured_file = Some((name.clone(), bytes.clone()));
+        }
+        self.spawn(ctx, kind, None, false, name, bytes, directory)
+    }
+
+    /// Refuse a second export while one is running.
+    pub(super) fn idle(&self) -> Result<(), String> {
+        match &self.pending {
+            Some(pending) => Err(format!("Finish the current {} first.", pending.kind.export())),
+            None => Ok(()),
+        }
+    }
+
+    /// Hand the captured bytes to the native save worker or the browser, and hold the slot.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        &mut self,
+        ctx: &egui::Context,
+        kind: Kind,
+        source: Option<Source>,
+        open_in_viewer: bool,
+        name: String,
+        bytes: Vec<u8>,
+        directory: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let (send, receive) = mpsc::sync_channel(1);
+        let bytes = std::sync::Arc::new(bytes);
+        let review = open_in_viewer.then(|| bytes.clone());
+        #[cfg(test)]
+        {
+            let _ = (ctx, name, bytes, directory);
             self.completion = Some(send);
         }
         #[cfg(not(test))]
         {
             let ctx = ctx.clone();
             #[cfg(not(target_arch = "wasm32"))]
+            let latest = self.latest.as_ref().map(|saved| saved.path.clone());
+            #[cfg(not(target_arch = "wasm32"))]
             std::thread::Builder::new()
                 .name("fabrication-export".into())
                 .spawn(move || {
-                    let _ = send.send(native(&name, &archive, directory.as_deref()));
+                    let mut result = native(kind, &name, &bytes, directory.as_deref());
+                    if let Some(latest) = latest {
+                        match &mut result {
+                            Ok(Outcome::Saved(path)) if kind != Kind::Fabrication => match_destination(path, latest),
+                            Err(SaveError { replaced: Some(path), .. }) => match_destination(path, latest),
+                            _ => {}
+                        }
+                    }
+                    let _ = send.send(result);
                     ctx.request_repaint();
                 })
                 .map_err(|e| e.to_string())?;
             #[cfg(target_arch = "wasm32")]
             {
                 let _ = directory;
-                let _ = send.send(download_archive(&name, &archive));
+                let _ = send.send(request_file_download(&name, &bytes, request_download).map_err(SaveError::from));
                 ctx.request_repaint();
             }
         }
-        self.pending = Some(Pending { source, result: receive });
+        self.pending = Some(Pending { kind, source, review, result: receive });
         Ok(())
     }
 
@@ -125,38 +352,73 @@ impl Exports {
     /// Refuses if no captured request owns a completion sender.
     #[cfg(test)]
     pub(super) fn complete_captured(&mut self, result: Result<Outcome, String>) -> Result<(), String> {
-        self.completion.take().ok_or("No captured export is pending.")?.send(result).map_err(|error| error.to_string())
+        let send = self.completion.take().ok_or("No captured export is pending.")?;
+        send.send(result.map_err(SaveError::from)).map_err(|error| error.to_string())
     }
 }
 
-/// Ask where to save, then publish the captured ZIP at the selected path.
-/// Cancellation writes nothing; publication errors are reported rather than success.
+/// After rename, report overwrites using the spelling Last export knows. Checking file
+/// identity on the worker handles case aliases without folding distinct case-sensitive names.
+#[cfg(not(target_arch = "wasm32"))]
+fn match_destination(path: &mut PathBuf, latest: PathBuf) {
+    if *path == latest {
+        return;
+    }
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        matches!((path.metadata(), latest.metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
+    };
+    #[cfg(not(unix))]
+    let same = same_file::is_same_file(&*path, &latest).unwrap_or(false);
+    if same {
+        *path = latest;
+    }
+}
+
+/// Ask where to save, then publish the captured bytes at the selected path. A BOM file or
+/// drawing is filtered by its own extension. Cancellation writes nothing; publication errors are reported
+/// rather than success.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-fn native(name: &str, archive: &Archive, directory: Option<&Path>) -> Result<Outcome, String> {
-    let mut dialog = rfd::FileDialog::new().set_title("Save fabrication outputs").set_file_name(name).add_filter("Zip archive", &["zip"]);
+fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Result<Outcome, SaveError> {
+    let extension = name.rsplit_once('.').map_or("zip", |(_, extension)| extension);
+    let (title, filter) = match kind {
+        Kind::Fabrication => ("Save fabrication outputs", "Zip archive"),
+        Kind::Assembly => ("Save BOM and placement files", "Zip archive"),
+        Kind::Bom => ("Save BOM", "BOM file"),
+        Kind::Drawing => ("Save assembly drawing", "PDF document"),
+        Kind::Dxf => ("Save DXF", if extension == "dxf" { "DXF drawing" } else { "Zip archive" }),
+        Kind::FabricationDrawing => ("Save fabrication drawing", "PDF document"),
+        Kind::Statistics => ("Save board statistics", "Report file"),
+        Kind::Schematic => ("Save schematic PDF", "PDF document"),
+    };
+    let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {
         dialog = dialog.set_directory(directory);
     }
     let Some(path) = dialog.save_file() else {
         return Ok(Outcome::Cancelled);
     };
-    publish_archive_with_sync(&path, archive.bytes(), sync_directory)?;
+    publish_archive_with_sync(&path, bytes, sync_directory)?;
     Ok(Outcome::Saved(path))
 }
 
 /// Stage, flush and rename before invoking the directory-sync boundary. Any earlier failure
 /// drops the staging file and leaves the destination intact; a later sync failure is propagated.
 #[cfg(not(target_arch = "wasm32"))]
-fn publish_archive_with_sync(path: &std::path::Path, bytes: &[u8], sync: impl FnOnce(&std::path::Path) -> std::io::Result<()>) -> Result<(), String> {
+fn publish_archive_with_sync(path: &Path, bytes: &[u8], sync: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<(), SaveError> {
     let permissions = match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => Some(metadata.permissions()),
-        Ok(_) => return Err("The archive destination is not a regular file.".into()),
+        Ok(_) => return Err("The archive destination is not a regular file.".to_owned().into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(error.to_string().into()),
     };
     let parent = output_directory(path);
     stage_output(parent, bytes, permissions).map_err(|error| error.to_string())?.persist(path).map_err(|error| error.error.to_string())?;
-    sync(parent).map_err(|error| format!("Archive published, but syncing its directory failed: {error}"))
+    sync(parent).map_err(|error| SaveError {
+        replaced: Some(path.to_owned()),
+        message: format!("Archive published, but syncing its directory failed: {error}"),
+    })
 }
 
 /// Use the destination directory for staging, including the current directory for a bare name.
@@ -229,24 +491,20 @@ export function downloadFabrication(bytes,name,type){
 }
 ")]
 extern "C" {
+    /// Ask the browser to download these bytes with the supplied filename and media type.
     #[wasm_bindgen(catch, js_name = downloadFabrication)]
-    fn download(bytes: &[u8], name: &str, media_type: &str) -> Result<(), JsValue>;
+    pub(super) fn request_download(bytes: &[u8], name: &str, media_type: &str) -> Result<(), JsValue>;
 }
 
-/// Request the captured ZIP through the browser bridge.
-#[cfg(all(target_arch = "wasm32", not(test)))]
-fn download_archive(name: &str, archive: &Archive) -> Result<Outcome, String> {
-    request_zip_download(name, archive, download)
-}
-
-/// Hand the full capture to a single download request, without claiming a filesystem save.
+/// Hand the full capture to a single download request with the media type of its name,
+/// without claiming a filesystem save.
 #[cfg(any(all(test, not(target_arch = "wasm32")), all(target_arch = "wasm32", not(test))))]
-fn request_zip_download<E: std::fmt::Debug>(
+fn request_file_download<E: std::fmt::Debug>(
     name: &str,
-    archive: &Archive,
+    bytes: &[u8],
     request: impl FnOnce(&[u8], &str, &str) -> Result<(), E>,
 ) -> Result<Outcome, String> {
-    request(archive.bytes(), name, "application/zip").map_err(|error| format!("ZIP download request failed: {error:?}"))?;
+    request(bytes, name, media_type(name)).map_err(|error| format!("Download request failed: {error:?}"))?;
     Ok(Outcome::DownloadRequested)
 }
 

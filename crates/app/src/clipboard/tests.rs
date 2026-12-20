@@ -31,6 +31,149 @@ fn source() -> egui_kittest::Harness<'static, PcbApp> {
     h
 }
 
+/// Exercise the same native key translation as the desktop app, without a window or OS data.
+#[cfg(not(target_arch = "wasm32"))]
+fn native_press(key: Key, modifiers: Modifiers) -> Event {
+    use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};
+
+    struct NoDisplay;
+    impl winit::raw_window_handle::HasDisplayHandle for NoDisplay {
+        fn display_handle(&self) -> Result<winit::raw_window_handle::DisplayHandle<'_>, winit::raw_window_handle::HandleError> {
+            Err(winit::raw_window_handle::HandleError::NotSupported)
+        }
+    }
+
+    let (_, code, logical) = [
+        (Key::C, KeyCode::KeyC, WinitKey::Character("c".into())),
+        (Key::X, KeyCode::KeyX, WinitKey::Character("x".into())),
+        (Key::V, KeyCode::KeyV, WinitKey::Character("v".into())),
+        (Key::Backspace, KeyCode::Backspace, WinitKey::Named(NamedKey::Backspace)),
+        (Key::Delete, KeyCode::Delete, WinitKey::Named(NamedKey::Delete)),
+    ]
+    .into_iter()
+    .find(|(candidate, _, _)| *candidate == key)
+    .expect("native press requires a clipboard or deletion test key");
+    let mut state = egui_winit::State::new(Context::default(), egui::ViewportId::ROOT, &NoDisplay, None, None, None);
+    state.set_test_clipboard(None, None);
+    state.set_modifiers_for_testing(modifiers);
+    state.translate_keyboard_input_for_testing(PhysicalKey::Code(code), &logical, None, winit::event::ElementState::Pressed);
+    let events = &state.egui_input().events;
+    assert_eq!(events.len(), 1);
+    events[0].clone()
+}
+
+/// Record through the Shortcuts page, including an optional modifier change while the key is
+/// down, then release everything and advance past the recorder's settle delay.
+#[cfg(not(target_arch = "wasm32"))]
+fn record_wire(h: &mut egui_kittest::Harness<'_, PcbApp>, key: Key, modifiers: Modifiers, late: Option<Modifiers>) {
+    h.state_mut().help_action(crate::Help::Shortcuts);
+    h.run();
+    h.state_mut().keymap.start_capture(crate::keymap::SCHEMATIC_DRAW_WIRE, 0);
+    h.event(native_press(key, modifiers));
+    h.step();
+    if let Some(modifiers) = late {
+        h.event(Event::ModifiersChanged(modifiers));
+        h.step();
+    }
+    h.event(Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+    h.input_mut().time = Some(h.ctx.input(|i| i.time) + crate::keymap::RECORD_SETTLE_SECONDS + 0.1);
+    h.step();
+    h.input_mut().time = None;
+    h.run();
+    assert!(!h.state().keymap.capturing());
+}
+
+/// Exact modified clipboard and deletion keys on a sheet must arm Wire without copying,
+/// cutting or deleting the selected resistor or requesting a paste.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recorded_shortcuts_override_clipboard_and_delete_on_a_selected_symbol() {
+    let command = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
+    let shifted = Modifiers { shift: true, ..command };
+    for (key, modifiers) in [
+        (Key::C, shifted),
+        (Key::X, shifted),
+        (Key::V, Modifiers { alt: true, ..command }),
+        (Key::Backspace, Modifiers::SHIFT),
+        (Key::Delete, Modifiers::ALT),
+        #[cfg(not(target_os = "windows"))] // Windows translates this to Cut, not a key press.
+        (Key::Delete, Modifiers::SHIFT),
+    ] {
+        let mut h = source();
+        record_wire(&mut h, key, modifiers, None);
+        click(&mut h, "OK");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(h.state().keymap.matches_chord(crate::keymap::SCHEMATIC_DRAW_WIRE, &crate::keymap::key_name(key, modifiers)));
+        assert!(h.state().views.active.schematic.selection.single_symbol().is_some());
+        let before = h.state().session.snapshot().unwrap();
+        h.event(native_press(key, modifiers));
+        h.step();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::Wire { .. })));
+        assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+        assert!(h.state().clipboard_request.is_none());
+        assert!(!h.output().platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(_))));
+    }
+}
+
+/// Application shortcuts win too, but a board-only binding cannot suppress deletion on a sheet.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn schematic_delete_fallback_respects_the_active_workspace() {
+    let mut h = source();
+    h.state_mut().keymap.bind(crate::keymap::FILE_PREFERENCES, "Alt+Delete", false).unwrap();
+    let before = h.state().session.snapshot().unwrap();
+    h.event(native_press(Key::Delete, Modifiers::ALT));
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    for (key, modifiers) in [(Key::Delete, Modifiers::NONE), (Key::Backspace, Modifiers::NONE), (Key::Backspace, Modifiers::SHIFT)] {
+        let mut h = source();
+        h.state_mut().keymap.bind(crate::keymap::BOARD_VIA, "Shift+Backspace", false).unwrap();
+        h.event(native_press(key, modifiers));
+        h.step();
+        assert!(h.state().session.project().unwrap().symbols().is_empty());
+    }
+}
+
+/// Exact clipboard actions still take precedence over raw Copy and Paste.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn modified_clipboard_keys_keep_duplicate_and_paste_options() {
+    let shifted = Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE };
+    let mut h = source();
+    h.state_mut().keymap.bind(crate::keymap::EDIT_DUPLICATE, "Ctrl+Shift+C", false).unwrap();
+    h.event(native_press(Key::C, shifted));
+    h.step();
+    assert!(h.state().views.active.schematic.clipboard.active());
+    assert!(!h.output().platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(_))));
+
+    let mut h = source();
+    h.event(native_press(Key::V, shifted));
+    h.step();
+    assert!(matches!(h.state().clipboard_request, Some((_, true))));
+}
+
+/// A late Command after physical Control+letter cannot create a dead shortcut: replay with
+/// both modifiers already held produces a clipboard event, not a dispatchable key.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn late_command_cannot_bypass_native_clipboard_reservations() {
+    let control = Modifiers { ctrl: true, ..Modifiers::NONE };
+    let both = Modifiers { mac_cmd: true, command: true, ..control };
+    for key in [Key::C, Key::X, Key::V] {
+        assert!(matches!(native_press(key, control), Event::Key { pressed: true, .. }));
+        assert!(matches!(native_press(key, both), Event::Copy | Event::Cut | Event::Paste(_)));
+        let mut h = source();
+        record_wire(&mut h, key, control, Some(both));
+        h.get_by_label(&format!("Ctrl+Cmd+{} is reserved by PCBCraft", key.name()));
+        click(&mut h, "OK");
+        assert_eq!(h.state().keymap.effective(crate::keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    }
+}
+
 /// Portable OS text from one app instance starts a cancellable preview in another; clicking the
 /// actual canvas creates fresh objects and one undo step, with no dependency on source memory.
 #[test]
@@ -159,6 +302,29 @@ fn paste_between_split_views_uses_the_destination_camera() {
             .screen(Point { x_nm: 0, y_nm: 0 }, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100., 100.))),
         camera_before
     );
+}
+
+/// With the destination view's snapping off, a paste lands where the pointer clicks, off the grid.
+#[test]
+fn paste_with_snapping_off_lands_at_the_pointer() {
+    let mut h = source();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().browser.open = false;
+    h.run();
+    let text = copied_text(&mut h);
+    h.run();
+    let id = h.state().views.active.id();
+    h.state_mut().set_view_snap(id, false);
+    h.event(Event::Paste(text));
+    h.run();
+    let rect = h.get_by_label("Schematic canvas").rect();
+    let at = h.state().views.active.camera.screen(Point { x_nm: 8 * GRID_NM, y_nm: 8 * GRID_NM }, rect) + egui::vec2(3.0, 2.0);
+    let exact = h.state().views.active.camera.unsnapped(at, rect);
+    crate::tests::click_canvas_at(&mut h, at);
+    let symbols = h.state().session.project().unwrap().symbols();
+    assert_eq!(symbols.len(), 2);
+    assert_eq!(symbols[1].position, exact);
+    assert_ne!(exact.x_nm % GRID_NM, 0);
 }
 
 /// A delayed platform response may never move a captured menu request into a newer revision.

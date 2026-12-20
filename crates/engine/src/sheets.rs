@@ -50,6 +50,14 @@ pub struct SchematicSheet {
     pub(crate) page: Option<page::Page>,
     /// The sheet's own parameter values, `@sheet.Name`; stored with its paper.
     pub(crate) parameters: Arc<crate::parameters::Parameters>,
+    /// Free text notes in ascending identity order; they carry no electrical meaning.
+    pub(crate) texts: Arc<Vec<crate::sheet_text::Text>>,
+    /// Standalone lines and rectangles in ascending identity order; they carry no electrical meaning.
+    pub(crate) graphics: Arc<Vec<crate::sheet_graphics::SheetGraphic>>,
+    /// Bus polylines in ascending identity order; they join no net.
+    pub(crate) buses: Arc<Vec<crate::buses::Bus>>,
+    /// Bus entries in ascending identity order; they join no net.
+    pub(crate) bus_entries: Arc<Vec<crate::buses::BusEntry>>,
 }
 
 impl SchematicSheet {
@@ -72,6 +80,10 @@ impl SchematicSheet {
             no_connect_ends: Arc::default(),
             page: None,
             parameters: Arc::default(),
+            texts: Arc::default(),
+            graphics: Arc::default(),
+            buses: Arc::default(),
+            bus_entries: Arc::default(),
         }
     }
 
@@ -172,6 +184,48 @@ impl Project {
         }
     }
 
+    /// Find the one sheet holding the symbols of the terminals named by `names` in `params`,
+    /// for a command that addresses symbol terminals without a sheet. Symbol IDs are unique
+    /// across the project and a sheet document has at most one use, so the sheet is the
+    /// terminals' only possible target. Only the symbol part of each terminal is checked here;
+    /// the command still validates the terminal itself on the chosen sheet.
+    ///
+    /// # Errors
+    /// `InvalidParams` when a terminal is malformed, its symbol is on no sheet, the terminals'
+    /// symbols are on different sheets, or a symbol is found on more than one sheet (reported
+    /// as the ambiguous omission it is: `sheet` is then required).
+    pub(crate) fn sheet_for_terminals(&self, params: &Value, names: [&str; 2]) -> Result<SheetTarget, CommandError> {
+        let [first, second] = names;
+        let (first_symbol, sheet) = self.terminal_sheet(params, first)?;
+        let (second_symbol, other) = self.terminal_sheet(params, second)?;
+        if sheet.sheet_id != other.sheet_id {
+            return Err(CommandError::InvalidParams(format!(
+                "`{first}` symbol symbol-{first_symbol} is on sheet \"{}\" and `{second}` symbol symbol-{second_symbol} is on sheet \"{}\"; a wire joins terminals on one sheet",
+                sheet.sheet_name, other.sheet_name
+            )));
+        }
+        Ok(SheetTarget { project: self.id, sheet: sheet.sheet_id })
+    }
+
+    /// Return the symbol ID of the terminal named `name` in `params` and the one sheet holding
+    /// that symbol, using each sheet's sorted placement IDs.
+    ///
+    /// # Errors
+    /// `InvalidParams` when the terminal is malformed, its symbol is on no sheet, or the symbol
+    /// is on more than one sheet, which leaves the omitted `sheet` ambiguous.
+    fn terminal_sheet(&self, params: &Value, name: &str) -> Result<(u64, &SchematicSheet), CommandError> {
+        let terminal = Terminal::parse(&params[name])
+            .ok_or_else(|| CommandError::InvalidParams(format!("`{name}` must reference an existing symbol terminal")))?;
+        let mut holders = self.sheets.iter().filter(|sheet| sheet.symbols.binary_search_by_key(&terminal.symbol, |unit| unit.ordinal).is_ok());
+        let sheet = holders
+            .next()
+            .ok_or_else(|| CommandError::InvalidParams(format!("`{name}` symbol symbol-{} is not on any sheet of the project", terminal.symbol)))?;
+        if holders.next().is_some() {
+            return Err(CommandError::InvalidParams("sheet is required when a project has multiple sheets".into()));
+        }
+        Ok((terminal.symbol, sheet))
+    }
+
     /// All units in project order, used for project-wide physical correspondence and validation.
     pub fn all_symbols(&self) -> impl Iterator<Item = &SymbolPlacement> {
         self.sheets.iter().flat_map(|sheet| sheet.symbols.iter())
@@ -193,6 +247,10 @@ impl Project {
                     .map(|l| l.id)
                     .chain(sheet.net_labels.iter().map(|l| l.id))
                     .chain(sheet.subsheets.iter().map(|s| s.id))
+                    .chain(sheet.texts.last().map(|t| t.id))
+                    .chain(sheet.graphics.last().map(|g| g.id))
+                    .chain(sheet.buses.last().map(|b| b.id))
+                    .chain(sheet.bus_entries.last().map(|e| e.id))
                     .max()
                     .unwrap_or(0)
                     .max(
@@ -210,44 +268,108 @@ impl Project {
             .max(self.net_registry.highest_object_id())
             .max(self.board.baseline.as_ref().and_then(|baseline| baseline.components.keys().next_back().copied()).unwrap_or(0))
             .max(self.board.footprints().last().map_or(0, |f| f.id))
+            // A stale variant choice, override or substitution keeps its component ID reserved.
+            .max(self.assembly_variants.iter().map(crate::board::assembly::variants::Variant::highest_component).max().unwrap_or(0))
     }
 }
 
 /// Authored schematic geometry takes a sheet target; portable text preparation is independent
-/// of any project/sheet. Logical no-connect intent, sheet lifecycle and board setup remain
-/// project operations; their targets do not depend on the current sheet projection.
+/// of any project/sheet. Logical no-connect intent, ERC, the symbol overlap check, text replacement, sheet lifecycle
+/// and board setup remain project operations; none depends on the current sheet projection.
 pub fn scoped_command(id: &str) -> bool {
-    (id.starts_with("schematic.") && !matches!(id, crate::clipboard_text::LABELS | crate::no_connect::SET | crate::no_connect::CHECK))
+    (id.starts_with("schematic.")
+        && !matches!(
+            id,
+            crate::clipboard_text::LABELS
+                | crate::no_connect::SET
+                | crate::no_connect::CHECK
+                | crate::erc::RUN
+                | crate::erc::REPORT
+                | crate::erc::voltage_rating::SET
+                | crate::erc::voltage_rating::INSPECT
+                | crate::erc::waivers::WAIVE
+                | crate::erc::waivers::REMOVE
+                | crate::schematic::overlaps::CHECK
+                | crate::schematic::replace_text::REPLACE_TEXT
+        ))
         || id == PLACE_FOOTPRINT
 }
 
 impl Session {
     /// Execute against an immutable sheet projection in an isolated transaction. A failure or
-    /// no-op preserves the exact canonical snapshot and history; success commits once project-wide.
+    /// no-op preserves the exact canonical snapshot and history; success commits once project-wide
+    /// and carries a drawn wire's lineage back for its reply. A dry run of a net-reporting
+    /// schematic move (see [`crate::schematic::net_changes::is_dry_run`]) prepares the candidate
+    /// as the commit would, refusing what it would refuse, and publishes nothing.
+    /// `schematic.connect_pins` and `schematic.route_wire` without `sheet` in a multi-sheet project
+    /// target the sheet holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
     pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
-        let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
-        check_params(command, params)?;
+        if crate::schematic::net_changes::is_dry_run(id, params) {
+            self.planned_sheet_edit(id, params)?;
+            return Ok(self.revision);
+        }
+        let Some((project, mut transaction)) = self.sheet_transaction(id, params)? else {
+            return Ok(self.revision);
+        };
+        crate::phase_timing::timed("adopt", || self.change_with_relocated_anchors(project, transaction.relocated_net_anchors))?;
+        self.wire_lineage = transaction.wire_lineage.take();
+        Ok(self.revision)
+    }
+
+    /// Run `id` in an isolated transaction on the addressed sheet's projection, as
+    /// [`Self::apply_to_sheet`] describes, and return the whole-project candidate (addressed
+    /// from the root sheet) with the transaction session, or `None` when the command changes
+    /// nothing. The session itself is not changed. Refuses invalid parameters, an unknown
+    /// sheet, a refused edit and a candidate over the symbol or wire limit.
+    fn sheet_transaction(&self, id: &str, params: &Value) -> Result<Option<(Project, Self)>, CommandError> {
+        let mut transaction = crate::phase_timing::timed("sheet_projection", || {
+            let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
+            check_params(command, params)?;
+            self.sheet_projection(id, params)
+        })?;
+        crate::phase_timing::timed("transaction", || transaction.apply_inner(id, params))?;
+        if transaction.revision == self.revision {
+            return Ok(None);
+        }
+        let mut project = transaction.open_project()?.clone();
+        if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
+            return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
+        }
+        project.sheet_index = 0;
+        Ok(Some((project, transaction)))
+    }
+
+    /// Plan a sheet-scoped edit without publishing it: run its transaction (see
+    /// [`Self::sheet_transaction`]) and prepare the candidate through the same validation and
+    /// net reconciliation as a commit. Returns the prepared project, or `None` when the command
+    /// would change nothing. The project, revision, Undo/Redo and the edit observer are left
+    /// untouched; a refusal is the one the commit would meet.
+    pub(crate) fn planned_sheet_edit(&self, id: &str, params: &Value) -> Result<Option<Arc<Project>>, CommandError> {
+        let Some((project, transaction)) = self.sheet_transaction(id, params)? else { return Ok(None) };
+        Ok(Some(self.prepare_change_with_relocated_anchors(project, &transaction.relocated_net_anchors)?.snapshot))
+    }
+
+    /// An isolated session on the projection of the sheet that command `id` addresses with
+    /// `params`, at this session's revision. Edits in it reach this session only through
+    /// [`Self::apply_to_sheet`]; read-only previews use it to see exactly what an edit would.
+    pub(super) fn sheet_projection(&self, id: &str, params: &Value) -> Result<Self, CommandError> {
         let project = self.open_project()?;
-        let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
+        let target = match params.get("sheet").and_then(Value::as_str) {
+            None if matches!(id, CONNECT_PINS | crate::wire::route::ROUTE_WIRE) && project.sheets.len() > 1 => {
+                project.sheet_for_terminals(params, ["from", "to"])?
+            }
+            sheet => project.resolve_sheet(sheet)?,
+        };
         let projected = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
-        let mut transaction = Self {
+        Ok(Self {
             libraries: self.libraries.clone(),
             project: Some(Arc::new(projected)),
             revision: self.revision,
             history_root_revision: self.history_root_revision,
             defer_net_reconciliation: true,
+            relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
-        };
-        transaction.apply_inner(id, params)?;
-        if transaction.revision != self.revision {
-            let mut project = transaction.open_project()?.clone();
-            if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
-                return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
-            }
-            project.sheet_index = 0;
-            self.change(project)?;
-        }
-        Ok(self.revision)
+        })
     }
 
     /// Create, rename or delete a sheet in one project undo step. Names are unique without case;
@@ -303,6 +425,7 @@ impl Session {
                     sheet.connectivity = Arc::default();
                 }
                 let removed = Arc::make_mut(&mut project.sheets).remove(index);
+                Arc::make_mut(&mut project.simulation_setups).remove(&removed.sheet_id);
                 let retired: std::collections::BTreeSet<_> = removed
                     .symbols
                     .iter()

@@ -19,6 +19,13 @@ pub(crate) enum Then {
     /// Start an empty project in PCB layout after the same save decision as New Project.
     NewBoard,
     Open,
+    /// Open a fresh copy of the bundled example with this stable ID.
+    OpenExample(&'static str),
+    #[cfg(not(target_arch = "wasm32"))]
+    ImportKiCad,
+    /// Pick a project to start a new one from.
+    #[cfg(not(target_arch = "wasm32"))]
+    NewFromTemplate,
     /// Capture the chosen path so a save can reorder history without changing the destination.
     #[cfg(not(target_arch = "wasm32"))]
     OpenRecent(std::path::PathBuf),
@@ -60,10 +67,13 @@ impl PcbApp {
     }
 
     /// Carry out `then` at once when nothing unsaved would be lost, otherwise ask first.
-    /// Displacing a remap form retires its review without editing either document.
+    /// Displacing a remap form retires its review without editing either document. Detach Branch
+    /// and its canvas mark are dismissed before asking; Cancel does not restore the preview.
     pub(crate) fn unless_unsaved(&mut self, then: Then, ctx: &egui::Context) {
         self.dismiss_library_pin_remap();
+        self.dismiss_detach_branch(ctx);
         if self.files.dirty(&self.session) {
+            self.dismiss_unapplied_preferences();
             self.dialog = Dialog::SaveChanges(then);
         } else {
             self.carry_on(then, ctx);
@@ -90,9 +100,13 @@ impl PcbApp {
     /// Ask once before ending the project. Running file jobs retain their owner and captured
     /// decision; a repeated request cannot overwrite a pending Save or Don't Save answer.
     /// A displaced remap form loses its authority even if the close question is cancelled.
+    /// Closing also dismisses Detach Branch and clears its mark before any prompt. Cancelling
+    /// the close does not restore the preview.
     pub(super) fn begin_project_close(&mut self, ctx: &egui::Context) {
         self.dismiss_library_pin_remap();
+        self.dismiss_detach_branch(ctx);
         if self.library_editors.unsaved() || self.library_editors.busy() {
+            self.dismiss_unapplied_preferences();
             self.dialog = Dialog::LibraryClose(None);
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
             return;
@@ -105,6 +119,7 @@ impl PcbApp {
             self.waiting = Some(Waiting::ToDecide(Then::Close));
             self.file_notice = Some("PCBCraft will close when the file operation finishes".to_owned());
         } else if self.files.dirty(&self.session) {
+            self.dismiss_unapplied_preferences();
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
             self.dialog = Dialog::SaveChanges(Then::Close);
         } else {
@@ -113,12 +128,17 @@ impl PcbApp {
     }
 
     /// Once the file operation an action waits on has finished, carry it out if nothing is left
-    /// unsaved. A close that was waiting to decide asks now when there is. After a Save answer,
+    /// unsaved. If changes remain and a close still needs a decision, ask now. Before asking,
+    /// dismiss Detach Branch and clear its canvas mark. Cancel does not restore the preview.
+    ///
+    /// If the person chose Save, do not ask again when the operation finishes. Any
     /// unsaved work left behind (a cancelled or failed save, or edits made while it ran) keeps the
     /// project open; the save's own status explains why. After Don't Save, carry on regardless.
-    /// If the delayed prompt displaces a remap form, retire its captured review.
+    /// If the delayed prompt displaces Preferences, roll back unapplied shortcuts. If it displaces
+    /// a remap form, retire its captured review. An open report draft holds the action until its
+    /// own Close or Escape, so the action never discards it.
     pub(crate) fn finish_waiting(&mut self, ctx: &egui::Context) {
-        if self.files.busy() {
+        if self.files.busy() || matches!(self.dialog, Dialog::Report(_)) {
             return;
         }
         let Some(waiting) = self.waiting.take() else { return };
@@ -133,7 +153,9 @@ impl PcbApp {
         if !self.files.dirty(&self.session) {
             self.carry_on(then, ctx);
         } else if ask {
+            self.dismiss_unapplied_preferences();
             self.dismiss_library_pin_remap();
+            self.dismiss_detach_branch(ctx);
             self.dialog = Dialog::SaveChanges(then);
         }
     }
@@ -148,6 +170,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.startup_open_pending = false;
+            self.startup_live_mcp = None;
         }
         self.file_notice = None;
         Ok(())
@@ -182,7 +205,12 @@ impl PcbApp {
             Then::New => self.start_new_project(),
             Then::CloseProject => self.unload_project(),
             Then::NewBoard => self.start_new_project_in(crate::editor_view::Workspace::Board),
-            Then::Open => self.choose_open_location(ctx),
+            Then::Open => self.pick_project_file(ctx),
+            Then::OpenExample(id) => self.begin_example_open(id, ctx),
+            #[cfg(not(target_arch = "wasm32"))]
+            Then::ImportKiCad => self.pick_kicad_source(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Then::NewFromTemplate => self.pick_template(ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::OpenRecent(path) => {
                 self.file_notice = None;
@@ -196,12 +224,18 @@ impl PcbApp {
     fn unload_project(&mut self) {
         self.checkpoint_arrangements();
         self.arrangements.release_project();
+        #[cfg(target_arch = "wasm32")]
+        let recovery_error = self.browser_recovery.discard_open().err();
+        #[cfg(not(target_arch = "wasm32"))]
+        let recovery_error: Option<String> = None;
         self.session.close_project();
         self.files.release_project();
         self.views.bind_opened_project(&self.session);
         self.file_notice = None;
-        self.message = None;
+        self.message = recovery_error.map(|error| format!("Project closed, but its recovery copy could not be removed: {error}"));
         self.show_home();
+        #[cfg(target_arch = "wasm32")]
+        self.warn_before_leaving();
     }
 
     /// Draw the question and act on the answer. Save starts the ordinary save, which asks for a

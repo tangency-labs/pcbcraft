@@ -4,7 +4,7 @@
 //! length API below retains its existing integer-nanometre conversion and editable text contract.
 //!
 //! Geometry lengths in command payloads remain whole integer nanometres. A caller supplies the default
-//! unit for bare text; a suffix overrides it. Conversion rounds once to the nearest nanometre,
+//! unit for bare text; a suffix overrides it. Simple arithmetic is evaluated first. Conversion rounds once to the nearest nanometre,
 //! while callers apply their own coordinate, thickness or clearance constraints afterward.
 //!
 //! ```
@@ -12,10 +12,12 @@
 //!
 //! assert_eq!(parse_length("100 mil", Unit::Mm), Ok(2_540_000));
 //! assert_eq!(parse_length("2.54 mm", Unit::Mil), Ok(2_540_000));
+//! assert_eq!(parse_length("1 in + 2 mm", Unit::Mm), Ok(27_400_000));
 //! let draft = edit_label(-25_401, Unit::Mil);
 //! assert_eq!(parse_length(&draft, Unit::Mm), Ok(-25_401));
 //! ```
 
+mod expression;
 /// Canonical physical quantities and standard unit definitions shared by every host.
 pub mod quantity;
 
@@ -79,8 +81,45 @@ pub enum LengthError {
     NotANumber,
     /// The text after the number, which is not a known unit.
     Unit(String),
+    /// The arithmetic has no length as its result.
+    Math(MathError),
     /// Further from zero than [`MAX_LENGTH_NM`].
     OutOfRange,
+}
+
+/// Why typed arithmetic is not a length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathError {
+    /// Two lengths are multiplied.
+    LengthTimesLength,
+    /// The divisor is a length.
+    DivideByLength,
+    /// The divisor is zero.
+    DivideByZero,
+    /// A unit follows a bracketed part that already has one.
+    SecondUnit,
+    /// Brackets do not pair up, or are nested too deeply.
+    Brackets,
+}
+
+impl From<MathError> for LengthError {
+    /// Keep the arithmetic error whole, so callers can match on its exact reason.
+    fn from(error: MathError) -> Self {
+        Self::Math(error)
+    }
+}
+
+impl fmt::Display for MathError {
+    /// Say what to change in the typed text. Field names and limits belong to the caller.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::LengthTimesLength => "A length can't be multiplied by a length. Remove one unit",
+            Self::DivideByLength => "A length can't be divided by a length. Remove the unit after /",
+            Self::DivideByZero => "Can't divide by zero",
+            Self::SecondUnit => "The part in brackets already has a unit. Remove one unit",
+            Self::Brackets => "Check the brackets: each ( needs a )",
+        })
+    }
 }
 
 impl fmt::Display for LengthError {
@@ -90,6 +129,7 @@ impl fmt::Display for LengthError {
             Self::Empty => write!(f, "Enter a length, such as 20 mil or 0.5 mm"),
             Self::NotANumber => write!(f, "Enter a number, such as 20 mil or 0.5 mm"),
             Self::Unit(unit) => write!(f, "Unknown unit \"{unit}\". Use mil, mm or in"),
+            Self::Math(error) => error.fmt(f),
             Self::OutOfRange => write!(f, "That length is too large"),
         }
     }
@@ -97,38 +137,26 @@ impl fmt::Display for LengthError {
 
 /// Read a typed length in whole nanometres. An optional `-` or `+` may lead; then a decimal
 /// number; then, with or without a space and in any case, `mil`, `mils`, `th`, `thou`, `mm`, `in`
-/// or `"`. A number with no unit is in `default`. The value is rounded once to the nearest
-/// nanometre and must be within [`MAX_LENGTH_NM`] of zero. Exponents and unknown units are refused,
-/// so nothing is guessed. Callers check any narrower range of their own.
+/// or `"`. A number with no unit is in `default`.
+///
+/// Numbers and lengths combine with `+`, `-`, `*`, `/` and round brackets, as in `25.4/2`,
+/// `3*50 mil`, `1 in + 2 mm` or `(1.6 - 0.2) mm`. A number with no unit stays a plain number while
+/// it is multiplied or divided and is in `default` beside a length or as the result. The unit in
+/// `1/16 in` belongs to the fraction.
+///
+/// The result is rounded once to the nearest nanometre and must be within [`MAX_LENGTH_NM`] of
+/// zero. Exponents, unknown units and arithmetic whose result is not a length are refused, so
+/// nothing is guessed. Callers check any narrower range of their own.
 pub fn parse_length(text: &str, default: Unit) -> Result<i64, LengthError> {
     let text = text.trim();
     if text.is_empty() {
         return Err(LengthError::Empty);
     }
-    let (negative, rest) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let split = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
-    let (number, unit) = rest.split_at(split);
-    let nm_per_unit = match unit.trim().to_ascii_lowercase().as_str() {
-        "" => default.nm_per_unit(),
-        "mil" | "mils" | "th" | "thou" => NM_PER_MIL,
-        "mm" => NM_PER_MM,
-        "in" | "\"" => NM_PER_INCH,
-        _ if number.is_empty() => return Err(LengthError::NotANumber),
-        other => return Err(LengthError::Unit(other.to_owned())),
-    };
-    if !number.bytes().any(|b| b.is_ascii_digit()) {
-        return Err(LengthError::NotANumber);
-    }
-    let value: f64 = number.parse().map_err(|_| LengthError::NotANumber)?;
-    let nm = (value * nm_per_unit as f64).round();
-    if !nm.is_finite() || nm > MAX_LENGTH_NM as f64 {
+    let nm = expression::evaluate(text, default)?.round();
+    if !nm.is_finite() || nm.abs() > MAX_LENGTH_NM as f64 {
         return Err(LengthError::OutOfRange);
     }
-    let nm = nm as i64;
-    Ok(if negative { -nm } else { nm })
+    Ok(nm as i64)
 }
 
 /// Format an editable length with enough precision to round-trip whole nanometres through
@@ -215,6 +243,68 @@ mod tests {
         assert_eq!(parse_length("5 cm", Unit::Mil), Err(LengthError::Unit("cm".into())));
         assert_eq!(parse_length("5 mm mil", Unit::Mil), Err(LengthError::Unit("mm mil".into())));
         assert_eq!(LengthError::Unit("cm".into()).to_string(), "Unknown unit \"cm\". Use mil, mm or in");
+    }
+
+    /// Plain numbers calculate in the default unit, with the usual precedence and brackets.
+    #[test]
+    fn plain_arithmetic_is_in_the_default_unit() {
+        assert_eq!(parse_length("25.4/2", Unit::Mm), Ok(12_700_000));
+        assert_eq!(parse_length("10/2", Unit::Mil), Ok(5 * NM_PER_MIL));
+        assert_eq!(parse_length("1 + 2 * 3", Unit::Mm), Ok(7 * NM_PER_MM));
+        assert_eq!(parse_length("(1 + 2) * 3", Unit::Mm), Ok(9 * NM_PER_MM));
+        assert_eq!(parse_length("8/2/2", Unit::Mm), Ok(2 * NM_PER_MM));
+        assert_eq!(parse_length("5 - 2 - 1", Unit::Mm), Ok(2 * NM_PER_MM));
+        assert_eq!(parse_length("-(1 + 2) * -2", Unit::Mm), Ok(6 * NM_PER_MM));
+        assert_eq!(parse_length("1--2", Unit::Mm), Ok(3 * NM_PER_MM));
+    }
+
+    /// Units mix in a sum, scale by plain numbers and may follow a fraction or brackets.
+    #[test]
+    fn lengths_combine_across_units() {
+        assert_eq!(parse_length("1 in + 2 mm", Unit::Mil), Ok(27_400_000));
+        assert_eq!(parse_length("1.6 - 0.2 mm", Unit::Mm), Ok(1_400_000));
+        assert_eq!(parse_length("1.6 + 10 mil", Unit::Mm), Ok(1_854_000));
+        assert_eq!(parse_length("3*50 mil", Unit::Mm), Ok(150 * NM_PER_MIL));
+        assert_eq!(parse_length("50mil*3", Unit::Mm), Ok(150 * NM_PER_MIL));
+        assert_eq!(parse_length("(1.6-0.2)mm/2", Unit::Mil), Ok(700_000));
+        assert_eq!(parse_length("1/16 in", Unit::Mm), Ok(1_587_500));
+        assert_eq!(parse_length("3*1/4\"", Unit::Mm), Ok(19_050_000));
+        assert_eq!(parse_length("1 mm + 1/(2+2) in", Unit::Mm), Ok(7_350_000));
+    }
+
+    /// Only the result is rounded, so parts below a nanometre still count.
+    #[test]
+    fn arithmetic_rounds_once() {
+        assert_eq!(parse_length("1/3*3", Unit::Mm), Ok(NM_PER_MM));
+        assert_eq!(parse_length("0.0000004 mm + 0.0000004 mm", Unit::Mm), Ok(1));
+        assert_eq!(parse_length("2000000 mm - 1500000 mm", Unit::Mm), Ok(500_000 * NM_PER_MM));
+    }
+
+    /// Results that are not a length, and unfinished text, are refused with the reason.
+    #[test]
+    fn arithmetic_without_a_length_is_refused() {
+        for (text, error) in [
+            ("5 mm * 2 mm", MathError::LengthTimesLength),
+            ("10 mm / 2 mm", MathError::DivideByLength),
+            ("1/(2 mm)", MathError::DivideByLength),
+            ("1/0", MathError::DivideByZero),
+            ("1 mm/(2-2)", MathError::DivideByZero),
+            ("(1 mm + 2) mil", MathError::SecondUnit),
+            ("(1 + 2", MathError::Brackets),
+            ("1 + 2)", MathError::Brackets),
+        ] {
+            assert_eq!(parse_length(text, Unit::Mm), Err(LengthError::Math(error)), "{text}");
+        }
+        for text in ["1 +", "*2", "2 ** 3", "()", "2(3)", "(1)2", "1 + mm"] {
+            assert_eq!(
+                parse_length(text, Unit::Mm).map_err(|error| matches!(error, LengthError::NotANumber | LengthError::Unit(_))),
+                Err(true),
+                "{text}"
+            );
+        }
+        assert_eq!(parse_length("1 mm + 5 cm", Unit::Mm), Err(LengthError::Unit("cm".into())));
+        assert_eq!(parse_length("1000000 * 1000 mm", Unit::Mm), Err(LengthError::OutOfRange));
+        assert_eq!(parse_length(&"(".repeat(100_000), Unit::Mm), Err(LengthError::Math(MathError::Brackets)));
     }
 
     /// Unit identity, default and toggling stay independent of any view.

@@ -55,7 +55,13 @@ fn project_tree_browses_pins_without_mutating_or_requiring_a_source() {
         if width < 1050. {
             click(&mut h, "Browser");
         }
-        click(&mut h, "Project Generic parts in Native Parts Demo");
+        if width < 1050. {
+            click(&mut h, "Project Generic parts in Native Parts Demo");
+        } else {
+            click(&mut h, "Project library Native Parts Demo");
+            assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+        }
+        h.get_by_label("Project copy");
         click(&mut h, "Project Generic part parts-demo/resistor r1");
         if width < 1050. {
             click(&mut h, "Preview");
@@ -180,4 +186,190 @@ fn project_inventory_cache_tracks_snapshot_identity() {
     assert!(placed.entries().next().is_some());
     h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
     assert!(h.state().project_library_inventory().unwrap().entries().next().is_none());
+}
+
+/// A project copy uses its own pins without installing a session-wide source.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn right_click_copies_the_clicked_project_part_with_embedded_dependencies() {
+    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+        let mut h = fixture(1800.);
+        let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
+        let app = h.state_mut();
+        app.preferences.theme = theme;
+        app.session.open_snapshot(project.clone());
+        let state = app.views.active.library.as_mut().unwrap();
+        state.project = Some(project.id());
+        state.source = None;
+        state.kind = kind_index(Kind::Part);
+        state.query = "bme280".into();
+        h.run();
+        h.get_by_label("Project Generic part pcbcraft-demos/bme280 r1").click_secondary();
+        h.run();
+        h.query_all_by_label("Edit copy").last().unwrap().click();
+        h.run();
+        let app = h.state();
+        let id = app.views.active.library.as_ref().unwrap().part_document.unwrap();
+        let doc = &app.library_editors.parts[&id];
+        let catalog = app.draft_catalog(doc.project).unwrap();
+        let (model, footprint, _) = doc.preview_binding().unwrap();
+        assert_eq!(model.id, "bme280");
+        assert!(catalog.footprint(&footprint.library, &footprint.id, footprint.revision).is_some());
+        let key = Key { library: model.library, kind: Kind::Model, id: model.id, revision: model.revision };
+        let record = catalog.item(&key).unwrap().model().unwrap();
+        assert!(project.embedded_model_bytes(&record).is_some());
+        assert!(catalog.search("bme280", Some(Kind::Model)).iter().any(|(_, item)| item.key == key));
+        assert!(app.session.libraries().item(&key).is_err());
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn builtin_footprint_context_menu_opens_model_on_copy() {
+    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+        let mut h = fixture(1800.);
+        let ctx = h.ctx.clone();
+        let view = h.state().views.active.id().0;
+        h.state_mut().preferences.theme = theme;
+        h.state_mut()
+            .run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"bundled-basic-components","type":2,"query":"0603"}))
+            .unwrap();
+        h.run();
+        h.get_by_label("Footprint basic-components/resistor-0603 r4").click_secondary();
+        h.run();
+        click(&mut h, "3D model on copy…");
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::FootprintModel(_)), "{:?}", h.state().message);
+    }
+}
+
+#[test]
+fn imported_part_previews_its_project_assets() {
+    for embed in [false, true] {
+        check_imported_preview(embed);
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+fn check_imported_preview(embed: bool) {
+    let sheet = r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+           (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")
+           (property "Value" "1k") (property "Manufacturer" "Example") (property "MPN" "R-1000")))"#;
+    let board = r#"(kicad_pcb (version 20260206)
+        (footprint "Test:R_0402_1005Metric_Pad0.72x0.64mm_HandSolder" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+           (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+           (model "body.step")))"#;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("Preview.kicad_sch");
+    let pcb = path.with_extension("kicad_pcb");
+    std::fs::write(&path, sheet).unwrap();
+    std::fs::write(&pcb, board).unwrap();
+    std::fs::write(source.path().join("body.step"), include_bytes!("../../../../geometry/tests/fixtures/step/box.step")).unwrap();
+    let options = pcbcraft_storage::kicad::ModelOptions { embed, directory: None };
+    let project = pcbcraft_storage::kicad::import_with_models(&path, Some(&pcb), None, Some(&options)).unwrap().project;
+    let mut h = fixture(1800.);
+    h.state_mut().session.open_snapshot(project.clone());
+    h.run();
+    click(&mut h, "Project library KiCad import");
+    let inv = h.state().project_library_inventory().unwrap();
+    assert!(inv.entries().all(|e| inv.project_collection(&e.item.key.library) == "KiCad import"));
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+    let generic = &inv.entries().find(|e| e.item.key.kind == Kind::Part).unwrap().item.key;
+    click(&mut h, &format!("Project Generic part {}/{} r1", generic.library, generic.id));
+    let status = if embed { "Embedded" } else { "Linked" };
+    h.get_by_label(status);
+    assert_step_geometry(&mut h);
+    h.state_mut().views.active.library.as_mut().unwrap().opened.insert("project/KiCad import".into());
+    h.run();
+    click(&mut h, "Project Orderable parts in KiCad import");
+    let entry = inv.entries().find(|e| e.item.manufacturer_part().is_some()).unwrap();
+    let record = entry.item.manufacturer_part().unwrap();
+    record.validate_part(inv.resolve_part(&record.part).unwrap()).unwrap();
+    assert_eq!(record.manufacturer, "Example");
+    assert_eq!(record.mpn, "R-1000");
+    let key = &entry.item.key;
+    click(&mut h, &format!("Project Orderable part {}/{} r1", key.library, key.id));
+    h.get_by_label(status);
+    assert_step_geometry(&mut h);
+    h.get_by_label("Pin map");
+    let button = egui::accesskit::Role::Button;
+    h.get_by_role_and_label(button, "body.step").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(button, "body.step").click();
+    h.run();
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().selected_key().unwrap().kind, Kind::Model);
+    assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
+
+    // A project edit uses the same form as a published orderable but never needs a folder.
+    let app = h.state_mut();
+    app.views.active.library.as_mut().unwrap().selected = Some(key.clone());
+    app.edit_catalog_selection(&egui::Context::default(), false).unwrap();
+    let id = app.views.active.library.as_ref().unwrap().part_document.unwrap();
+    let doc = &app.library_editors.parts[&id];
+    let mut changed = (*record).clone();
+    changed.mpn = "R-2000".into();
+    app.replace_part_document(id, doc.session.revision(), pcbcraft_engine::part_authoring::Record::Orderable(changed)).unwrap();
+    app.session.apply("project.rename", &serde_json::json!({"name":"Renamed during edit"})).unwrap();
+    h.run();
+    h.get_by_role_and_label(button, "Save to project").click();
+    h.run();
+    let app = h.state();
+    let latest = Key { revision: 2, ..key.clone() };
+    let reopened =
+        pcbcraft_engine::persistence::decode_packed(&pcbcraft_engine::persistence::encode_packed(app.session.snapshot().unwrap()).unwrap())
+            .unwrap()
+            .project;
+    let inventory = sources::inventory::Inventory::for_browser(&reopened).unwrap();
+    assert_eq!(inventory.item(&latest).unwrap().manufacturer_part().unwrap().mpn, "R-2000");
+    assert_eq!(inventory.item(key).unwrap().manufacturer_part().unwrap().mpn, "R-1000");
+    assert!(app.session.libraries().item(&latest).is_err());
+    assert_eq!(app.project_source_status(&inventory, inventory.item(key).unwrap()), "Update available");
+    if embed {
+        let model = inventory.entries().find_map(|entry| entry.item.model()).unwrap();
+        let mut part = (*inventory.item(generic).unwrap().part().unwrap()).clone();
+        part.format = pcbcraft_engine::library::parts::BOUND_PART_FORMAT.into();
+        part.packages.values_mut().next().unwrap().model =
+            Some(pcbcraft_engine::library::parts::ModelBinding::Library { definition: model.reference(), alignment: None });
+        let mut session = pcbcraft_engine::Session::default();
+        session.open_snapshot(reopened.clone());
+        let saved =
+            session.save_import_item(reopened.id(), session.revision(), Some(generic), Kind::Part, serde_json::to_value(part).unwrap()).unwrap();
+        let mut docs = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+        docs.retain(|path, _| !path.ends_with(".step"));
+        let offline = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+        let items = sources::inventory::Inventory::for_browser(&offline).unwrap();
+        assert_eq!(items.item(&latest).unwrap().manufacturer_part().unwrap().mpn, "R-2000");
+        assert!(items.item(&saved).unwrap().part().unwrap().packages.values().any(|package| package.model.is_some()));
+        assert!(items.entries().any(|entry| entry.item.model().is_some()));
+    }
+    let app = h.state_mut();
+    app.run_window_command(&egui::Context::default(), "app.library_new", &serde_json::json!({"kind":"footprint"})).unwrap();
+    h.run();
+    h.get_by_role_and_label(button, "Save to project");
+}
+
+/// Wait for the preview worker so a binding without renderable geometry cannot pass.
+#[allow(clippy::unwrap_used)]
+fn assert_step_geometry(h: &mut Harness<'_, PcbApp>) {
+    use std::time::{Duration, Instant};
+    for prefix in ["Fit ", ""] {
+        let symbol = h.get_by_label(&format!("{prefix}Symbol preview")).rect();
+        let footprint = h.get_by_label(&format!("{prefix}Footprint preview")).rect();
+        assert_eq!(symbol.y_range(), footprint.y_range());
+    }
+    assert!(h.get_by_label("Orderable parts").rect().bottom() <= h.get_by_label("body.step").rect().top());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let preview = h.state().views.active.library.as_ref().unwrap().model_preview.inspect();
+        if preview["status"] != "loading" || Instant::now() >= deadline {
+            assert_eq!(preview["status"], "ready", "{preview}");
+            assert_eq!(preview["selected"]["kind"], "model");
+            assert!(preview["triangles"].as_u64().unwrap() >= 12);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        h.step();
+    }
 }

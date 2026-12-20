@@ -55,46 +55,51 @@ impl Appearance {
         }
     }
     /// Show the shared physical text controls; the caller owns default/reset policy.
-    pub(crate) fn controls(&mut self, ui: &mut Ui, visibility: bool) -> bool {
-        if visibility {
-            pcbcraft_chrome::controls::checkbox(ui, &mut self.layout.visible, "Show net name");
-        }
+    fn controls(&mut self, ui: &mut Ui, handle: &str) -> bool {
+        use pcbcraft_chrome::{automation, controls};
+
         ui.horizontal_wrapped(|ui| {
-            pcbcraft_chrome::controls::checkbox(ui, &mut self.layout.show_name, "Show name");
-            pcbcraft_chrome::controls::checkbox(ui, &mut self.automatic, "Automatic position");
+            controls::named_checkbox(ui, &mut self.layout.show_name, "Show name", format!("{handle}:show_name"));
+            controls::named_checkbox(ui, &mut self.automatic, "Automatic position", format!("{handle}:automatic"));
         });
         if !self.automatic {
-            chrome::text(ui, "Text X", &mut self.x);
-            chrome::text(ui, "Text Y", &mut self.y);
+            chrome::named_text(ui, "Text X", &mut self.x, format!("{handle}:x"));
+            chrome::named_text(ui, "Text Y", &mut self.y, format!("{handle}:y"));
         }
-        chrome::text(ui, "Text height", &mut self.height);
+        chrome::named_text(ui, "Text height", &mut self.height, format!("{handle}:height"));
         chrome::field(ui, "Text rotation", |ui| {
-            pcbcraft_chrome::controls::Choice::from_id_salt("field_rotation")
+            let response = controls::Choice::from_id_salt("field_rotation")
                 .selected_text(format!("{}°", self.layout.rotation))
                 .show_ui(ui, |ui| {
                     for rotation in [0, 90, 180, 270] {
-                        ui.selectable_value(&mut self.layout.rotation, rotation, format!("{rotation}°"));
+                        let response = ui.selectable_value(&mut self.layout.rotation, rotation, format!("{rotation}°"));
+                        automation::publish(ui, &response, format!("{handle}:rotation:{rotation}"));
                     }
                 })
                 .response
                 .accessible_name("Field rotation");
+            automation::publish(ui, &response, format!("{handle}:rotation"));
         });
         chrome::field(ui, "Align", |ui| {
-            pcbcraft_chrome::controls::Choice::from_id_salt("text_align")
+            let response = controls::Choice::from_id_salt("text_align")
                 .selected_text(match self.layout.align {
                     TextAlign::Start => "Left",
                     TextAlign::Middle => "Center",
                     TextAlign::End => "Right",
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.layout.align, TextAlign::Start, "Left");
-                    ui.selectable_value(&mut self.layout.align, TextAlign::Middle, "Center");
-                    ui.selectable_value(&mut self.layout.align, TextAlign::End, "Right");
+                    for (align, key, label) in
+                        [(TextAlign::Start, "left", "Left"), (TextAlign::Middle, "center", "Center"), (TextAlign::End, "right", "Right")]
+                    {
+                        let response = ui.selectable_value(&mut self.layout.align, align, label);
+                        automation::publish(ui, &response, format!("{handle}:align:{key}"));
+                    }
                 })
                 .response
                 .accessible_name("Field text alignment");
+            automation::publish(ui, &response, format!("{handle}:align"));
         });
-        pcbcraft_chrome::controls::button(ui, "Reset appearance").clicked()
+        controls::named_button(ui, true, "Reset appearance", format!("{handle}:reset")).clicked()
     }
 }
 
@@ -130,18 +135,19 @@ impl Edit {
 
     /// Standard optional fields remain absent until authored; custom fields have independent IDs.
     pub(super) fn metadata_fields(&mut self, ui: &mut Ui) -> bool {
+        let scope = self.scope();
         chrome::field_header(ui);
-        let reference = row(ui, "Reference", &mut self.reference, self.appearance.get_mut("reference"), None);
+        let reference = row(ui, "Reference", &mut self.reference, self.appearance.get_mut("reference"), None, &format!("{scope}:reference"));
         if !self.focused {
             reference.request_focus();
             self.focused = true;
         }
         self.designator_lock(ui);
-        let value = row(ui, "Value", &mut self.value, self.appearance.get_mut("value"), None);
+        let value = row(ui, "Value", &mut self.value, self.appearance.get_mut("value"), None, &format!("{scope}:value"));
         let enter = (reference.lost_focus() || value.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
         for (id, name) in fields::STANDARD {
             let mut value = self.metadata.fields.get(id).map(|f| f.value.clone()).unwrap_or_default();
-            if row(ui, name, &mut value, self.appearance.get_mut(id), (id == "datasheet").then_some(name)).changed() {
+            if row(ui, name, &mut value, self.appearance.get_mut(id), (id == "datasheet").then_some(name), &format!("{scope}:field:{id}")).changed() {
                 if value.is_empty() {
                     self.metadata.fields.remove(id);
                     self.appearance.remove(id);
@@ -162,10 +168,11 @@ impl Edit {
                 continue;
             }
             ui.push_id(id, |ui| {
+                let handle = format!("{scope}:field:{id}");
                 ui.separator();
-                chrome::text(ui, "Field name", &mut field.name);
-                row(ui, &field.name, &mut field.value, self.appearance.get_mut(id), Some(&field.name));
-                if pcbcraft_chrome::controls::button(ui, "Remove field").clicked() {
+                chrome::named_text(ui, "Field name", &mut field.name, format!("{handle}:name"));
+                row(ui, &field.name, &mut field.value, self.appearance.get_mut(id), Some(&field.name), &handle);
+                if pcbcraft_chrome::controls::named_button(ui, true, "Remove field", format!("{handle}:remove")).clicked() {
                     remove = Some(id.clone());
                 }
             });
@@ -177,10 +184,10 @@ impl Edit {
         let mut added = None;
         ui.horizontal(|ui| {
             let enabled = self.metadata.fields.len() < 64;
-            if pcbcraft_chrome::controls::enabled_button(ui, enabled, "Add field").clicked() {
+            if pcbcraft_chrome::controls::named_button(ui, enabled, "Add field", format!("{scope}:add_field")).clicked() {
                 added = Some("Field");
             }
-            if pcbcraft_chrome::controls::enabled_button(ui, enabled, "Add link").clicked() {
+            if pcbcraft_chrome::controls::named_button(ui, enabled, "Add link", format!("{scope}:add_link")).clicked() {
                 added = Some("Link");
             }
         });
@@ -188,7 +195,7 @@ impl Edit {
             let id = match fields::new_id() {
                 Ok(id) => id,
                 Err(error) => {
-                    self.error = Some(error);
+                    self.refuse(error);
                     return false;
                 }
             };
@@ -204,6 +211,7 @@ impl Edit {
 
     /// Each field's controls edit the same draft as canvas movement, with offsets in symbol space.
     pub(super) fn field_appearance(&mut self, ui: &mut Ui) {
+        let scope = format!("{}:appearance:field", self.scope());
         let names: Vec<_> = [("reference".to_owned(), "Reference".to_owned()), ("value".to_owned(), "Value".to_owned())]
             .into_iter()
             .chain(self.metadata.fields.iter().map(|(id, f)| (id.clone(), f.name.clone())))
@@ -213,19 +221,21 @@ impl Edit {
         }
         chrome::field(ui, "Field", |ui| {
             let current = names.iter().find(|(id, _)| id == &self.appearance_field).map(|(_, name)| name.as_str()).unwrap_or("Reference");
-            pcbcraft_chrome::controls::Choice::from_id_salt("appearance_field")
+            let response = pcbcraft_chrome::controls::Choice::from_id_salt("appearance_field")
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     for (id, name) in &names {
-                        ui.selectable_value(&mut self.appearance_field, id.clone(), name);
+                        let response = ui.selectable_value(&mut self.appearance_field, id.clone(), name);
+                        pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:{id}"));
                     }
                 })
                 .response
                 .accessible_name("Field appearance target");
+            pcbcraft_chrome::automation::publish(ui, &response, &scope);
         });
         let Some(draft) = self.appearance.get_mut(&self.appearance_field) else { return };
         ui.push_id(&self.appearance_field, |ui| {
-            if draft.controls(ui, false) {
+            if draft.controls(ui, &format!("{scope}:{}:layout", self.appearance_field)) {
                 *draft = Appearance::new(
                     Layout { visible: matches!(self.appearance_field.as_str(), "reference" | "value"), ..Layout::default() },
                     self.units,
@@ -249,6 +259,6 @@ impl Edit {
 }
 
 /// Field content and visibility share a row so routine editing does not require another page.
-fn row(ui: &mut Ui, name: &str, value: &mut String, appearance: Option<&mut Appearance>, link: Option<&str>) -> egui::Response {
-    chrome::field_row(ui, name, value, appearance.map(|appearance| &mut appearance.layout.visible), link)
+fn row(ui: &mut Ui, name: &str, value: &mut String, appearance: Option<&mut Appearance>, link: Option<&str>, handle: &str) -> egui::Response {
+    chrome::field_row(ui, name, value, appearance.map(|appearance| &mut appearance.layout.visible), link, handle)
 }

@@ -18,15 +18,22 @@ use serde_json::Value;
 #[cfg(test)]
 use crate::schematic::GRID_NM;
 use crate::schematic::{
-    ElectricalType, MAX_EXACT_PIN_OFFSET_NM, PinDefinition, Point, Shape, SymbolDefinition, SymbolUnit, TextAlign, check_value, legacy_pin_offset,
+    ElectricalType, PinDefinition, Point, Shape, SwapGroups, SymbolDefinition, SymbolUnit, TextAlign, check_value, legacy_pin_offset,
 };
 
 #[cfg(test)]
 mod bundled_tests;
+pub mod check;
+#[cfg(test)]
+mod compare_tests;
 pub(crate) mod compatibility;
+pub mod file_names;
 pub mod filter;
+pub mod model_import;
 pub mod parts;
 pub mod sources;
+#[cfg(test)]
+mod symbol_source_tests;
 #[cfg(test)]
 use crate::schematic::PIN_OFFSET_NM;
 
@@ -49,6 +56,21 @@ mod bundled_files {
     include!(concat!(env!("OUT_DIR"), "/bundled_libraries.rs"));
 }
 
+/// Only compiled assets whose digest and size match the supplied record.
+pub fn bundled_model_bytes(record: &parts::ModelRecord) -> Option<std::sync::Arc<[u8]>> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, LazyLock};
+    type Assets = std::collections::BTreeMap<(&'static str, &'static str), Arc<[u8]>>;
+    static ASSETS: LazyLock<Assets> = LazyLock::new(|| {
+        bundled_files::MODELS
+            .iter()
+            .filter(|(_, hash, bytes)| format!("{:x}", Sha256::digest(bytes)) == *hash)
+            .map(|(library, hash, bytes)| ((*library, *hash), Arc::from(*bytes)))
+            .collect()
+    });
+    ASSETS.get(&(record.library.as_str(), record.geometry.sha256.as_str())).filter(|b| b.len() as u64 == record.geometry.size_bytes).cloned()
+}
+
 /// Embedded delivery only: each registration uses the same documents as a native folder.
 pub fn bundled_documents() -> impl Iterator<Item = (&'static str, sources::Documents)> {
     bundled_files::LIBRARIES.iter().map(|(id, files)| (*id, files.iter().map(|(path, text)| ((*path).into(), (*text).into())).collect()))
@@ -69,6 +91,89 @@ pub const SYMBOL_FORMAT_V5: &str = "pcbcraft-symbol/5";
 pub const SYMBOL_FORMAT_V6: &str = "pcbcraft-symbol/6";
 /// Distinct terminals in one unit can share an exact electrical contact.
 pub const SYMBOL_FORMAT_V7: &str = "pcbcraft-symbol/7";
+/// Pins, lead ends and drawings may sit up to 500 mm from the origin instead of 100 mm.
+pub const SYMBOL_FORMAT_V8: &str = "pcbcraft-symbol/8";
+/// Format 8 plus an optional per-symbol `source` provenance record, as footprints and parts carry.
+pub const SYMBOL_FORMAT_V9: &str = "pcbcraft-symbol/9";
+/// Native symbol definitions with an optional explicit simulation model binding.
+pub const SYMBOL_FORMAT_V10: &str = "pcbcraft-symbol/10";
+/// Native symbol definitions with semiconductor models and ordered terminal mappings.
+pub const SYMBOL_FORMAT_V11: &str = "pcbcraft-symbol/11";
+
+/// Solver-independent identity of a supported schematic primitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimulationModel {
+    VoltageSource,
+    CurrentSource,
+    Resistor,
+    Capacitor,
+    Diode,
+    Npn,
+    Pnp,
+}
+
+impl SimulationModel {
+    /// Whether this primitive has instance-authored independent source settings.
+    pub fn is_source(self) -> bool {
+        matches!(self, Self::VoltageSource | Self::CurrentSource)
+    }
+
+    /// Number of logical terminals in model order.
+    pub fn terminal_count(self) -> usize {
+        match self {
+            Self::Npn | Self::Pnp => 3,
+            _ => 2,
+        }
+    }
+
+    /// The SPICE element prefix and .MODEL type for semiconductor devices.
+    pub fn semiconductor(self) -> Option<(char, &'static str)> {
+        match self {
+            Self::Diode => Some(('D', "D")),
+            Self::Npn => Some(('Q', "NPN")),
+            Self::Pnp => Some(('Q', "PNP")),
+            _ => None,
+        }
+    }
+}
+
+/// Ordered logical terminal IDs and reusable device parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulationBinding {
+    pub model: SimulationModel,
+    pub terminals: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
+}
+
+pub const MAX_SIMULATION_PARAMETERS: usize = 128;
+
+/// Model parameters admit only names and finite SPICE scalars.
+pub fn validate_simulation_parameters(parameters: &BTreeMap<String, String>) -> Result<(), String> {
+    let mut names = BTreeSet::new();
+    if parameters.len() > MAX_SIMULATION_PARAMETERS {
+        return Err(format!("A semiconductor model supports at most {MAX_SIMULATION_PARAMETERS} parameters."));
+    }
+    for (name, value) in parameters {
+        if name.len() > 32
+            || !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || !names.insert(name.to_ascii_lowercase())
+        {
+            return Err(format!("Invalid or repeated simulation model parameter {name:?}."));
+        }
+        if value.len() > 64 || crate::schematic::source::scalar(value).is_err() {
+            return Err(format!("Simulation model parameter {name} needs a finite SPICE scalar."));
+        }
+    }
+    Ok(())
+}
+
+/// Native symbols with explicit groups of interchangeable pins or gates.
+pub const SWAP_GROUP_FORMAT: &str = "pcbcraft-symbol/12";
+pub(crate) const SWAP_GROUP_FORMAT_VERSION: u8 = 12;
 
 /// Electrical roles survive copying and never follow from an item or library name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,8 +198,17 @@ pub const LIBRARY_FORMAT: &str = "pcbcraft-library/1";
 pub(crate) const MAX_SHAPES: usize = 256;
 /// Most points in one polyline.
 const MAX_POINTS: usize = 64;
-/// How far a drawing may reach from the symbol's center on either axis, in nanometers.
+/// How far pins, lead ends and drawings may reach from the symbol's center on either axis in
+/// formats 1–7, in nanometers.
 pub(crate) const MAX_DRAWING_NM: i64 = 100_000_000;
+/// The same reach in format 8: half the distance from the sheet's center to its edge.
+pub(crate) const MAX_WIDE_REACH_NM: i64 = 500_000_000;
+
+/// How far a symbol's pins, lead ends and drawings may sit from its center on either axis, in
+/// nanometers: [`MAX_DRAWING_NM`] up to format 7 and [`MAX_WIDE_REACH_NM`] from format 8.
+pub(crate) const fn symbol_reach_nm(format_version: u8) -> i64 {
+    if format_version >= 8 { MAX_WIDE_REACH_NM } else { MAX_DRAWING_NM }
+}
 /// Most terminals in one symbol, and so in one part's terminal-to-pad map. Legacy units
 /// have only 441 grid positions for pin appearances, while exact units allow more.
 pub(crate) const MAX_TERMINALS: usize = 1024;
@@ -221,6 +335,12 @@ struct SymbolFile {
     defaults: Option<Defaults>,
     #[serde(default)]
     category: Option<parts::CategoryBinding>,
+    #[serde(default)]
+    source: Option<crate::board::definition::Source>,
+    #[serde(default, deserialize_with = "crate::persistence::present")]
+    simulation: Option<SimulationBinding>,
+    #[serde(default)]
+    swap_groups: SwapGroups,
     terminals: Vec<TerminalFile>,
     units: Vec<UnitFile>,
 }
@@ -284,25 +404,79 @@ struct PinFile {
 
 /// Parse and check one symbol file.
 ///
-/// The file must use one of formats 1–7 with no unknown fields.
+/// The file must use one of formats 1–12 with no unknown fields.
 /// Version 2 validates explicit electrical roles and instance defaults; version 3 adds an explicit category binding.
 /// A symbol has up to 1,024 logical terminals, each with a unique ID of 1 to 8 letters, digits, `+`, `-` or `_`.
-/// Formats 1–3 contain one unit; formats 4–7 support up to 32 units sharing the logical terminal table.
+/// Formats 1–3 contain one unit; formats 4–12 support up to 32 units sharing the logical terminal table.
 /// Format 5 adds alternate functions. Each unit has at most one appearance per terminal.
 /// Formats 1–5 require a nonempty unit and pins on the 1.27 mm grid within 12.7 mm of the origin.
 /// Format 6 permits pinless units and exact pin coordinates within 100 mm of the origin.
 /// Format 7 allows multiple terminals in one unit to share a position and electrical contact.
+/// Format 8 widens the reach of pins, lead ends and drawings from 100 mm to 500 mm.
+/// Format 9 keeps format 8 and adds an optional `source` provenance record, validated as a
+/// footprint's; earlier formats refuse the field.
+/// Format 12 is format 11 plus required authored swap groups, checked against the logical terminals
+/// and unit drawings.
 /// Drawings have at most 256 strokes within
-/// 100 mm of the center. Errors name the first problem found.
+/// that reach of the center. Errors name the first problem found.
 pub fn parse_symbol(text: &str) -> Result<SymbolDefinition, String> {
-    let value: Value = serde_json::from_str(text).map_err(|error| format!("invalid symbol JSON: {error}"))?;
-    parse_symbol_value(value)
+    let value = parse_symbol_json(text.as_bytes()).map_err(|error| format!("invalid symbol JSON: {error}"))?;
+    parse_symbol_mode(value, false)
 }
 
-/// [`parse_symbol`] for a symbol already read as JSON, such as a project's saved copy. The
-/// definition's `library` is left empty for the caller to fill in.
-fn parse_symbol_value(value: Value) -> Result<SymbolDefinition, String> {
-    parse_symbol_mode(value, false)
+/// Parse standalone and pinned symbol JSON without letting map normalization hide duplicate
+/// swap declarations. The typed pass leaves unrelated fields for the version-aware reader.
+pub(crate) fn parse_symbol_json(bytes: &[u8]) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    struct Declaration<'a> {
+        #[serde(borrow)]
+        swap_groups: Option<&'a serde_json::value::RawValue>,
+    }
+    let declaration: Declaration<'_> = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    if let Some(raw) = declaration.swap_groups
+        && let Err(error) = serde_json::from_str::<SwapGroups>(raw.get())
+    {
+        // Keep the specific shape diagnostics, but never accept a failed typed parse.
+        let shape = serde_json::from_str(raw.get()).map_err(|error| error.to_string())?;
+        validate_swap_groups_json(&shape)?;
+        return Err(error.to_string());
+    }
+    serde_json::from_slice(bytes).map_err(|error| error.to_string())
+}
+
+/// Validate raw JSON shape for `swap_groups` so both symbol and editable-item decoders reject
+/// empty objects, positional arrays, and explicit empty `pins`/`gates` arrays before typed deserialization.
+pub(crate) fn validate_swap_groups_json(swap_groups: &Value) -> Result<(), String> {
+    let Some(object) = swap_groups.as_object() else {
+        return Err("`swap_groups` must be an object".into());
+    };
+    if object.is_empty() {
+        return Err("the swap-group format requires at least one declared group".into());
+    }
+    if let Some(pins) = object.get("pins") {
+        let Some(groups) = pins.as_array() else {
+            return Err("`swap_groups.pins` must be an array".into());
+        };
+        if groups.is_empty() {
+            return Err("`swap_groups.pins` must contain at least one group when present".into());
+        }
+    }
+    if let Some(gates) = object.get("gates") {
+        let Some(groups) = gates.as_array() else {
+            return Err("`swap_groups.gates` must be an array".into());
+        };
+        if groups.is_empty() {
+            return Err("`swap_groups.gates` must contain at least one group when present".into());
+        }
+        for group in groups {
+            if let Some(members) = group.as_array()
+                && members.iter().any(|member| !member.is_object())
+            {
+                return Err("each gate swap group member must be an object".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Legacy drafts may temporarily have no pins. Format 6 also allows published pinless units.
@@ -316,6 +490,11 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         Some(SYMBOL_FORMAT_V5) => 5,
         Some(SYMBOL_FORMAT_V6) => 6,
         Some(SYMBOL_FORMAT_V7) => 7,
+        Some(SYMBOL_FORMAT_V8) => 8,
+        Some(SYMBOL_FORMAT_V10) => 10,
+        Some(SYMBOL_FORMAT_V11) => 11,
+        Some(SYMBOL_FORMAT_V9) => 9,
+        Some(SWAP_GROUP_FORMAT) => SWAP_GROUP_FORMAT_VERSION,
         _ => return Err("unsupported symbol format".into()),
     };
     if format_version == 1 && (value.get("behavior").is_some() || value.get("defaults").is_some()) {
@@ -324,12 +503,38 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
     if format_version < 3 && value.get("category").is_some() {
         return Err("default category bindings require pcbcraft-symbol/3".into());
     }
+    if let Some(source) = value.get("source") {
+        if format_version < 9 {
+            return Err("source provenance requires pcbcraft-symbol/9".into());
+        }
+        if source.is_null() {
+            return Err("Omit source provenance when a symbol has no source.".into());
+        }
+    }
+    if format_version < 10 && value.get("simulation").is_some() {
+        return Err("simulation bindings require pcbcraft-symbol/10".into());
+    }
+    if format_version < 11 && value["simulation"].get("parameters").is_some() {
+        return Err("Simulation model parameters require pcbcraft-symbol/11.".into());
+    }
+    if let Some(swap_groups) = value.get("swap_groups") {
+        if format_version != SWAP_GROUP_FORMAT_VERSION {
+            return Err(format!("swap groups require {SWAP_GROUP_FORMAT}"));
+        }
+        validate_swap_groups_json(swap_groups)?;
+    }
     let file: SymbolFile = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    if format_version == SWAP_GROUP_FORMAT_VERSION && file.swap_groups.is_empty() {
+        return Err("the swap-group format requires at least one declared group".into());
+    }
     if format_version == 3 && file.category.is_none() {
         return Err("pcbcraft-symbol/3 requires an explicit category binding".into());
     }
     if let Some(category) = &file.category {
         category.validate()?;
+    }
+    if let Some(source) = &file.source {
+        source.validate()?;
     }
     if let Some(defaults) = &file.defaults {
         defaults.metadata.validate()?;
@@ -356,6 +561,25 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
     if format_version < 5 && file.terminals.iter().any(|terminal| terminal.alternates.is_some()) {
         return Err("Alternate pin functions require pcbcraft-symbol/5 or later.".into());
     }
+    if let Some(binding) = &file.simulation {
+        let count = binding.model.terminal_count();
+        if file.behavior.is_some()
+            || file.terminals.len() != count
+            || binding.terminals.len() != count
+            || binding.terminals.iter().collect::<BTreeSet<_>>().len() != count
+            || !binding.terminals.iter().all(|id| file.terminals.iter().any(|pin| &pin.id == id))
+        {
+            return Err(format!("This simulation model must map {count} distinct logical terminals on an ordinary symbol."));
+        }
+        if binding.model.semiconductor().is_some() {
+            if format_version < 11 {
+                return Err("Semiconductor models require pcbcraft-symbol/11.".into());
+            }
+            validate_simulation_parameters(&binding.parameters)?;
+        } else if !binding.parameters.is_empty() {
+            return Err("Model parameters are supported on semiconductor bindings.".into());
+        }
+    }
     let mut numbers = BTreeSet::new();
     for terminal in &file.terminals {
         check_pin_number(&terminal.id)?;
@@ -370,8 +594,9 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         }
     }
     if file.units.is_empty() || file.units.len() > 32 || (format_version < 4 && file.units.len() != 1) {
-        return Err("formats 1–3 require one unit; formats 4–7 support 1 to 32 units".into());
+        return Err("formats 1–3 require one unit; formats 4–12 support 1 to 32 units".into());
     }
+    let reach_nm = symbol_reach_nm(format_version);
     let mut unit_ids = BTreeSet::new();
     let mut units = Vec::new();
     for unit in file.units {
@@ -400,14 +625,14 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
             if format_version < 6 && !legacy_pin_offset(x_nm, y_nm) {
                 return Err(format!("pin {} must sit on the 1.27 mm grid within 12.7 mm of the center", terminal.id));
             }
-            if [x_nm, y_nm].into_iter().any(|nm| nm.unsigned_abs() > MAX_EXACT_PIN_OFFSET_NM as u64) {
-                return Err(format!("pin {} must be within 100 mm of the center", terminal.id));
+            if [x_nm, y_nm].into_iter().any(|nm| nm.unsigned_abs() > reach_nm.unsigned_abs()) {
+                return Err(format!("pin {} must be within {} mm of the center", terminal.id, reach_nm / 1_000_000));
             }
             if format_version < 7 && !positions.insert((x_nm, y_nm)) {
                 return Err(format!("pin {} shares a position with another pin", terminal.id));
             }
             if let Some(appearance) = &pin.appearance {
-                appearance.validate(Point { x_nm, y_nm })?;
+                appearance.validate(Point { x_nm, y_nm }, reach_nm)?;
             } else if terminal.alternates.is_some() {
                 return Err(format!("Terminal {} needs an integrated pin lead on every appearance to define alternate functions.", terminal.id));
             }
@@ -423,7 +648,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         if unit.drawing.len() > MAX_SHAPES {
             return Err(format!("a drawing has at most {MAX_SHAPES} strokes"));
         }
-        let drawing = unit.drawing.into_iter().map(shape).collect::<Result<Vec<_>, _>>()?;
+        let drawing = unit.drawing.into_iter().map(|file| shape(file, reach_nm)).collect::<Result<Vec<_>, _>>()?;
         if pins.is_empty() && !draft && format_version < 6 {
             return Err("a unit must contain at least one terminal appearance".into());
         }
@@ -444,11 +669,16 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
                 .ok_or_else(|| format!("terminal {} needs exactly one pin in at least one unit", terminal.id))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if !file.swap_groups.is_empty() {
+        file.swap_groups.validate(&pins, &units)?;
+    }
     Ok(SymbolDefinition {
         format_version,
         behavior: file.behavior,
         defaults: file.defaults,
         category: file.category,
+        source: file.source,
+        simulation: file.simulation,
         provenance: None,
         library: String::new(),
         id: file.id,
@@ -458,6 +688,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         value: file.default_value,
         pins,
         units,
+        swap_groups: file.swap_groups,
     })
 }
 
@@ -520,11 +751,28 @@ pub(crate) fn write_saved_copy(bytes: &mut Vec<u8>, definition: &SymbolDefinitio
         behavior,
         defaults,
         category,
+        source,
+        simulation,
+        swap_groups,
         terminals,
         units,
     } = saved_copy(definition);
-    let header =
-        compact(&SavedHeader { library, format, id, revision, name, reference_prefix, default_value, provenance, behavior, defaults, category })?;
+    let header = compact(&SavedHeader {
+        library,
+        format,
+        id,
+        revision,
+        name,
+        reference_prefix,
+        default_value,
+        provenance,
+        behavior,
+        defaults,
+        category,
+        source,
+        simulation,
+        swap_groups,
+    })?;
     // The header object stays open so the lists below continue it.
     let header = header.strip_suffix('}').unwrap_or(&header);
     let list = |bytes: &mut Vec<u8>, indent: &str, items: Vec<String>| {
@@ -572,6 +820,12 @@ struct SavedHeader<'a> {
     defaults: Option<&'a Defaults>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'a parts::CategoryBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a crate::board::definition::Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulation: Option<&'a SimulationBinding>,
+    #[serde(skip_serializing_if = "SwapGroups::is_empty")]
+    swap_groups: &'a SwapGroups,
 }
 
 /// The saved form of a symbol in a project: its library ID, then the same fields as its
@@ -582,6 +836,8 @@ pub(crate) fn saved_copy(definition: &SymbolDefinition) -> SavedSymbol<'_> {
         behavior: definition.behavior.as_ref(),
         defaults: definition.defaults.as_ref(),
         category: definition.category.as_ref(),
+        source: definition.source.as_ref(),
+        simulation: definition.simulation.as_ref(),
         provenance: definition.provenance.as_ref(),
         library: &definition.library,
         format: definition.format(),
@@ -590,6 +846,7 @@ pub(crate) fn saved_copy(definition: &SymbolDefinition) -> SavedSymbol<'_> {
         name: &definition.name,
         reference_prefix: &definition.reference_prefix,
         default_value: &definition.value,
+        swap_groups: definition.swap_groups(),
         terminals: definition
             .pins
             .iter()
@@ -644,6 +901,13 @@ pub(crate) struct SavedSymbol<'a> {
     defaults: Option<&'a Defaults>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'a parts::CategoryBinding>,
+    /// Per-symbol provenance; `pcbcraft-symbol/9` and later carry it, so older copies keep their bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a crate::board::definition::Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulation: Option<&'a SimulationBinding>,
+    #[serde(skip_serializing_if = "SwapGroups::is_empty")]
+    swap_groups: &'a SwapGroups,
     terminals: Vec<SavedTerminal<'a>>,
     units: Vec<SavedUnit<'a>>,
 }
@@ -694,19 +958,19 @@ fn versioned(value: Value, format: &str, what: &str) -> Result<Value, String> {
     }
 }
 
-/// Convert one stroke, checking that it stays near the center and that polylines and circles
-/// have something to draw. Coordinates outside the inclusive drawing bounds, including integer
-/// extremes, return an error without overflowing.
-fn shape(file: ShapeFile) -> Result<Shape, String> {
+/// Convert one stroke, checking that it stays within `reach_nm` of the center on each axis and
+/// that polylines and circles have something to draw. Coordinates outside the inclusive drawing
+/// bounds, including integer extremes, return an error without overflowing.
+fn shape(file: ShapeFile, reach_nm: i64) -> Result<Shape, String> {
     let point = |[x_nm, y_nm]: [i64; 2]| -> Result<Point, String> {
-        if !(-MAX_DRAWING_NM..=MAX_DRAWING_NM).contains(&x_nm) || !(-MAX_DRAWING_NM..=MAX_DRAWING_NM).contains(&y_nm) {
-            return Err("a drawing must stay within 100 mm of the symbol's center".to_owned());
+        if !(-reach_nm..=reach_nm).contains(&x_nm) || !(-reach_nm..=reach_nm).contains(&y_nm) {
+            return Err(format!("a drawing must stay within {} mm of the symbol's center", reach_nm / 1_000_000));
         }
         Ok(Point { x_nm, y_nm })
     };
     Ok(match file {
         ShapeFile::Graphic { graphic } => {
-            graphic.validate(MAX_DRAWING_NM)?;
+            graphic.validate(reach_nm)?;
             Shape::Graphic(graphic)
         }
         ShapeFile::Line { from_nm, to_nm } => Shape::Line(point(from_nm)?, point(to_nm)?),
@@ -718,8 +982,8 @@ fn shape(file: ShapeFile) -> Result<Shape, String> {
         }
         ShapeFile::Rect { min_nm, max_nm } => Shape::Rect(point(min_nm)?, point(max_nm)?),
         ShapeFile::Circle { center_nm, radius_nm } => {
-            if !(1..=MAX_DRAWING_NM).contains(&radius_nm) {
-                return Err("a circle's radius must be positive and at most 100 mm".to_owned());
+            if !(1..=reach_nm).contains(&radius_nm) {
+                return Err(format!("a circle's radius must be positive and at most {} mm", reach_nm / 1_000_000));
             }
             Shape::Circle(point(center_nm)?, radius_nm)
         }
@@ -732,7 +996,7 @@ fn shape(file: ShapeFile) -> Result<Shape, String> {
 
 /// IDs are 1 to 64 lowercase letters, digits and inner hyphens, so they read well in project
 /// files and command parameters.
-fn check_id(id: &str) -> Result<(), String> {
+pub(crate) fn check_id(id: &str) -> Result<(), String> {
     let valid = (1..=64).contains(&id.len())
         && id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         && !id.starts_with('-')
@@ -897,6 +1161,36 @@ mod tests {
         let label = |text: &str| json!({"type": "text", "at_nm": [0, 0], "text": text, "align": "middle"});
         assert!(error(|file| file["units"][0]["drawing"][0] = label("")).contains("`text`"));
         assert!(error(|file| file["units"][0]["drawing"][0] = label("seventeen letters")).contains("`text`"));
+    }
+
+    /// Format 8 holds pins, lead ends and drawings up to 500 mm from the center and refuses
+    /// anything beyond; the same content is refused in format 7, which stops at 100 mm.
+    #[test]
+    fn format_8_widens_the_symbol_reach_to_500_mm() {
+        let lead = json!({"orientation": "left", "length_nm": 2_540_000, "style": "line", "show_name": false, "show_number": true,
+            "name_height_nm": 1_270_000, "number_height_nm": 1_270_000});
+        let wide = |format: &str, pin_nm: i64, corner_nm: i64| {
+            json!({
+                "format": format, "id": "tall", "revision": 1, "name": "Tall", "reference_prefix": "U", "default_value": "Tall",
+                "terminals": [{"id": "1", "electrical_type": "passive"}],
+                "units": [{"id": "main",
+                    "drawing": [{"type": "rect", "min_nm": [-corner_nm, -corner_nm], "max_nm": [corner_nm, corner_nm]}],
+                    "pins": [{"terminal": "1", "at_nm": [pin_nm, 0], "appearance": lead}]}]
+            })
+            .to_string()
+        };
+        let edge = MAX_WIDE_REACH_NM;
+        let symbol = parse_symbol(&wide(SYMBOL_FORMAT_V8, edge, edge)).unwrap();
+        assert_eq!(symbol.format(), SYMBOL_FORMAT_V8);
+        assert_eq!(symbol.pins()[0].offset, Point { x_nm: edge, y_nm: 0 });
+        assert!(parse_symbol(&wide(SYMBOL_FORMAT_V8, edge + 1, edge)).unwrap_err().contains("pin 1 must be within 500 mm"));
+        assert!(parse_symbol(&wide(SYMBOL_FORMAT_V8, edge, edge + 1)).unwrap_err().contains("drawing must stay within 500 mm"));
+        // A lead may not end beyond the reach either: this one points outward from the last allowed position.
+        let outward = wide(SYMBOL_FORMAT_V8, -edge, edge);
+        assert!(parse_symbol(&outward).unwrap_err().contains("lead extent"));
+        assert!(parse_symbol(&wide(SYMBOL_FORMAT_V7, MAX_DRAWING_NM, MAX_DRAWING_NM)).is_ok());
+        assert!(parse_symbol(&wide(SYMBOL_FORMAT_V7, MAX_DRAWING_NM + 1, MAX_DRAWING_NM)).unwrap_err().contains("pin 1 must be within 100 mm"));
+        assert!(parse_symbol(&wide(SYMBOL_FORMAT_V7, MAX_DRAWING_NM, MAX_DRAWING_NM + 1)).unwrap_err().contains("drawing must stay within 100 mm"));
     }
 
     /// Multi-pin symbols keep their terminals in file order with names, numbers and positions,
