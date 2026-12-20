@@ -971,7 +971,7 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     assert_eq!(width(&h), 150_000);
     assert_eq!(h.state().session.revision(), revision + 2);
     let warning = pcbcraft_engine::board::zones::SettingWarning::MinWidthExceedsSpokeWidth.message();
-    assert!(h.query_by_label(warning).is_none(), "0.15 mm keeps the 0.3 mm spokes");
+    assert!(h.query_by_label(warning).is_none(), "0.15 mm keeps the 0.3 mm spoke width");
     h.get_by_role_and_label(Role::TextInput, "Minimum copper width").click();
     h.run();
     h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.4 mm");
@@ -979,7 +979,7 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     h.key_press(Key::Enter);
     h.run();
     assert_eq!(width(&h), 400_000);
-    assert!(h.query_by_label(warning).is_some(), "0.4 mm removes the 0.3 mm spokes");
+    assert!(h.query_by_label(warning).is_some(), "0.4 mm draws the 0.3 mm spokes at 0.4 mm");
     for _ in 0..3 {
         h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
         h.run();

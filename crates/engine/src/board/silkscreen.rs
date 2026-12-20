@@ -165,6 +165,7 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            castellated: false,
             finished_hole: None,
         })
         .collect::<Vec<_>>();

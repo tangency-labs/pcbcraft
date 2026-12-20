@@ -4,6 +4,10 @@
 
 ### Available
 
+- [Cancellable design checks](../mcp.md#design-check-progress-and-cancellation) with stage
+  progress in headless and live MCP.
+- [Paged project inspection](../mcp.md#inspecting-large-projects) for schematic terminals, board
+  tracks, vias and chunked full project summaries through live and headless MCP.
 - [Read-only headless MCP sessions](../mcp.md) and the headless command catalog with a command API
   version and a catalog revision in discovery, and a published error code on failed project commands
   and live requests.
@@ -16,6 +20,9 @@
   OpenAI-/Anthropic-compatible model endpoints, running the same commands with SolidCraft's
   permission modes and approvals.
 - Endpoint keys in the system keychain.
+- [Review comments](../review-comments.md) pinned to schematic and board objects, with replies and an open
+  or resolved state, through `comment.*` commands. In the editor, the Comments card lists them and markers show them on
+  the canvas.
 - Read-only `project.export_netlist` writes the schematic's components, logical terminals and nets
   across all sheets as a deterministic [JSON netlist](../formats/netlist-format.md), `project.compare_netlist`
   reads an export back to compare counts and connectivity, with notes for annotation or net-metadata

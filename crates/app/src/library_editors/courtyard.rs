@@ -1402,6 +1402,7 @@ mod tests {
                             opposite_copper: None,
                             pad_stack: None,
                             process: None,
+                            castellated: false,
                             finished_hole: None,
                         },
                     },
@@ -2617,6 +2618,7 @@ mod tests {
                         opposite_copper: None,
                         pad_stack: None,
                         process: None,
+                        castellated: false,
                         finished_hole: None,
                     },
                 });

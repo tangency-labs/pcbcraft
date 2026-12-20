@@ -548,13 +548,13 @@ Every footprint format this build reads is accepted, including footprints with
 plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
 stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`), assembly label settings
 (`pcbcraft-footprint/21`), courtyard height metadata (`pcbcraft-footprint/22`),
-filled silkscreen artwork (`pcbcraft-footprint/23`), rule areas that allow pad nets (`pcbcraft-footprint/24`)
-and hole tolerances and press-fit (`pcbcraft-footprint/25`). Format `pcbcraft-footprint/7` and later accept
+filled silkscreen artwork (`pcbcraft-footprint/23`), rule areas that allow pad nets (`pcbcraft-footprint/24`),
+hole tolerances and press-fit (`pcbcraft-footprint/25`), and castellated pads (`pcbcraft-footprint/26`). Format `pcbcraft-footprint/7` and later accept
 any supported mix of holes and optional orientation metadata;
 `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
-match their authored pad-stack fields, only `pcbcraft-footprint/21` to `/25`
+match their authored pad-stack fields, only `pcbcraft-footprint/21` to `/26`
 accept `assembly_label` (with optional per-layer pad stacks), and only
-`pcbcraft-footprint/22` to `/25` accept courtyard height bands and `courtyard_required`. An older format
+`pcbcraft-footprint/22` to `/26` accept courtyard height bands and `courtyard_required`. An older format
 must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.

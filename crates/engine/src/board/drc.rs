@@ -295,6 +295,11 @@ pub enum Kind {
     ParallelRun,
     /// A saved parallel run limit names a net class that no longer exists, so it was not checked.
     ParallelRunUnavailable,
+    /// A decoupling capacitor is farther from its supply pin than its tie or the project allows.
+    DecouplingDistance,
+    /// A decoupling tie names a part or pin that is gone, or no pads that share a net, or pads
+    /// whose distance cannot be measured.
+    DecouplingUnavailable,
     RuleArea,
 }
 
@@ -527,6 +532,12 @@ impl Findings {
             relations: RelationAdvisory::capture(view.project()),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(super) struct ConnectivityCounts {
+    pub airwires: usize,
+    pub missing: usize,
 }
 
 /// Report every unrouted ratsnest edge, each with the accepted net it belongs to. A net's
@@ -930,12 +941,26 @@ impl BoardView<'_> {
 
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
+    #[cfg(test)]
     pub(super) fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
-        self.check_design_resolved_with_workers(effective, page, super::parallel::default_worker_count())
+        self.check_design_with_connectivity(effective, page).0
     }
 
-    /// [`Self::check_design_resolved`] using at most `workers` native threads.
     fn check_design_resolved_with_workers(self, effective: super::rules::Effective, page: Page, workers: usize) -> Report {
+        self.check_design_with_connectivity_and_workers(effective, page, workers).0
+    }
+
+    /// Return the actual edge and missing-terminal counts from the same ratsnest used by DRC.
+    pub(super) fn check_design_with_connectivity(self, effective: super::rules::Effective, page: Page) -> (Report, Option<ConnectivityCounts>) {
+        self.check_design_with_connectivity_and_workers(effective, page, super::parallel::default_worker_count())
+    }
+
+    fn check_design_with_connectivity_and_workers(
+        self,
+        effective: super::rules::Effective,
+        page: Page,
+        workers: usize,
+    ) -> (Report, Option<ConnectivityCounts>) {
         let rules = effective.values;
         let mut found = Findings::new(page.clone());
         let (geometry, copper) = match self
@@ -945,7 +970,7 @@ impl BoardView<'_> {
             .and_then(|()| BoardGeometry::try_with_arcs_and_copper_with_workers(self, workers))
         {
             Ok(geometry) => geometry,
-            Err(message) => return self.unsupported_geometry(&effective, page, message),
+            Err(message) => return (self.unsupported_geometry(&effective, page, message), None),
         };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let holes = holes::board_holes(self, &effective.hole_spacing);
@@ -971,6 +996,7 @@ impl BoardView<'_> {
         } else {
             geometry.lands.iter().try_for_each(Land::validate_material).and_then(|()| self.ratsnest_with_copper_and_workers(&copper, workers))
         };
+        let connectivity = ratsnest.as_ref().ok().map(|result| ConnectivityCounts { airwires: result.lines.len(), missing: result.missing.len() });
         push_unrouted(self, ratsnest, &mut found);
 
         let keepouts = CopperKeepouts::new(self);
@@ -994,8 +1020,9 @@ impl BoardView<'_> {
         while !drills.step(&geometry, 4096, &mut found) {}
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
+        self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
 
-        found.finish(self, effective, class_rules)
+        (found.finish(self, effective, class_rules), connectivity)
     }
 
     /// Report each copper item in a footprint rule area that forbids its kind, unless the item is
@@ -2313,12 +2340,12 @@ pub(crate) mod parallel_workers_tests;
 
 mod courtyard;
 mod holes;
-pub(in crate::board) use holes::drilled_holes;
+pub(in crate::board) use holes::{drilled_holes, same_net as same_drill_net, violates as violates_drill_spacing};
 mod mask;
 mod mask_bridge;
 mod parallel;
 pub(crate) mod placement;
-mod silkscreen;
+pub(super) mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
     let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };

@@ -551,7 +551,7 @@ fn target_at(
 
 /// The centerline to `target`, with its sideways steps. `None` over a pad to pick.
 fn course(draft: &Draft, target: &Target, style: Style) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
-    let (to, extend) = match target {
+    let (to, free) = match target {
         Target::Free(point) => (*point, true),
         Target::Pads(pads) => (middle(pads.iter().map(|pad| pad.center)), false),
         Target::Open(group, meeting) => {
@@ -561,7 +561,7 @@ fn course(draft: &Draft, target: &Target, style: Style) -> Option<(Vec<Point>, V
         }
         Target::Pick(_) => return None,
     };
-    Some(course_to(&draft.course(), &draft.steps, to, style, extend))
+    Some(course_to(&draft.course(), &draft.steps, to, style, free))
 }
 
 /// The `pcb.route_bundle` parameters for the fixed centerline extended to `target`. The width is left
