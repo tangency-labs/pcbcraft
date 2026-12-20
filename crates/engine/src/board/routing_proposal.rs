@@ -542,7 +542,15 @@ impl Session {
 
     #[cfg(test)]
     fn apply_routing_proposal_checked(&mut self, proposal: &RoutingProposal, before_publish: impl FnOnce()) -> Result<u64, CommandError> {
-        self.apply_routing_proposal_inner(proposal, before_publish, |prepared| prepared).map(|report| report.revision)
+        self.apply_routing_proposal_inner(
+            proposal,
+            || {},
+            |prepared| {
+                before_publish();
+                prepared
+            },
+        )
+        .map(|report| report.revision)
     }
 
     #[cfg(test)]
@@ -564,7 +572,7 @@ impl Session {
     fn apply_routing_proposal_inner(
         &mut self,
         proposal: &RoutingProposal,
-        before_publish: impl FnOnce(),
+        after_census: impl FnOnce(),
         transform_prepared: impl FnOnce(super::relations::Prepared) -> super::relations::Prepared,
     ) -> Result<ProposalApplyReport, CommandError> {
         self.authorize_command(ADD_TRACKS)?;
@@ -576,10 +584,19 @@ impl Session {
             .project()
             .and_then(|project| project.board_view(target))
             .ok_or_else(|| CommandError::NotFound("captured board is no longer available".into()))?;
+        // The census verifies authored copper, not the shared pour policy. Make the final
+        // freshness decision after traversal, while a published edit can still roll back.
+        let accept_census = |census| {
+            after_census();
+            if !proposal.authority.fill_is_current() {
+                return Err(CommandError::StaleRevision { current });
+            }
+            Ok(census)
+        };
         let before_census = before_view.capture_for_apply_gate(current)?;
         if proposal.is_empty() {
             let census = before_census.verify_add_only_apply(before_view, current, &[], &[])?;
-            return Ok(ProposalApplyReport { revision: current, census });
+            return Ok(ProposalApplyReport { revision: current, census: accept_census(census)? });
         }
         source.complete_view()?.profile_drawings().map_err(CommandError::InvalidParams)?;
         proposal.refuse_unassigned_contacts(&source)?;
@@ -599,7 +616,6 @@ impl Session {
         let prepared = self.prepare_with(candidate, &super::relations::RelationInput::default())?;
         prepared.disclosure.require_no_decisions()?;
         let prepared = transform_prepared(prepared);
-        before_publish();
         let proposed_tracks: Vec<&Track> = proposal.tracks().collect();
         let proposed_vias: Vec<&Via> = proposal.vias().collect();
         // Another session sharing the source can change pour policy during DRC or preparation,
@@ -614,7 +630,8 @@ impl Session {
                 .project()
                 .and_then(|project| project.board_view(target))
                 .ok_or_else(|| CommandError::NotFound("captured board is no longer available".into()))?;
-            gate = Some(before_census.verify_add_only_apply(after_view, published.revision(), &proposed_tracks, &proposed_vias)?);
+            let census = before_census.verify_add_only_apply(after_view, published.revision(), &proposed_tracks, &proposed_vias)?;
+            gate = Some(accept_census(census)?);
             Ok(())
         })?;
         let census = gate.ok_or_else(|| CommandError::Unavailable("Census gate did not complete.".into()))?;

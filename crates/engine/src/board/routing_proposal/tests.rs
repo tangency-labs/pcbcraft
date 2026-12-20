@@ -1524,6 +1524,47 @@ fn shared_pour_revocation_after_preparation_rolls_back_publication() {
 }
 
 #[test]
+fn census_gate_rechecks_shared_pour_before_acceptance() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    fixture.session.apply_routing_proposal(&proposal).unwrap();
+    fixture.session.apply("edit.undo", &json!({})).unwrap();
+    let snapshot = fixture.session.snapshot().unwrap();
+    let mut other = Session::default();
+    other.open_snapshot(snapshot.clone());
+    let log = Arc::new(EditLog::default());
+    fixture.session.observe_edits(Some(log.clone()));
+    for empty in [false, true] {
+        let query = fixture.session.clearance_query(target, 200_000).unwrap();
+        let proposal = if empty { RoutingProposal::new(&query) } else { build_five_track_proposal(&fixture, &query) };
+        let session = &mut fixture.session;
+        let current = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let mut refreshed = None;
+        // Interleave a repour at the end of a successful traversal, before accepting its proof.
+        let result = session.apply_routing_proposal_inner(
+            &proposal,
+            || {
+                other.prepare_zone_fill(target, true).unwrap();
+                refreshed = Some(snapshot.fill_authority());
+            },
+            |prepared| prepared,
+        );
+        assert_eq!(result, Err(CommandError::StaleRevision { current }));
+        assert_eq!(session.revision(), current);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        assert!(Arc::ptr_eq(&refreshed.unwrap(), &snapshot.fill_authority()));
+        assert!(!query.authority().fill_is_current());
+        assert!(log.0.lock().unwrap().is_empty());
+    }
+    fixture.session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(fixture.session.project().unwrap().board.tracks.len(), 5);
+}
+
+#[test]
 fn preview_refuses_revoked_pour_authority_even_after_refill() {
     use crate::board::{fill, track::tests::view, zones::Connection};
     let mut session = fill::tests::fixture(Connection::Solid, 0);
