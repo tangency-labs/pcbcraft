@@ -539,7 +539,7 @@ impl Selection {
         let reflected = poses.iter().filter_map(|&(index, ..)| project.symbols().get(index)).map(|symbol| symbol.ordinal).collect();
         let next = next.linked_where_moved(project, &reflected, revision, landing)?;
         self.check_stationary_power_contacts(project, &next)?;
-        next.check_label_contacts(project, &poses.iter().map(|&(index, ..)| index).collect::<Vec<_>>(), &self.net_labels)?;
+        next.check_label_contacts(project, &poses.iter().map(|&(index, ..)| index).collect::<Vec<_>>(), &self.net_labels, landing)?;
         next.check_followed_wires(project, &self.wires, landing)?;
         Ok(next)
     }

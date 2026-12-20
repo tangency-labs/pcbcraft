@@ -12445,8 +12445,13 @@ impl Session {
         component.part = part_selection;
         component.metadata = metadata;
         component.simulation_source = simulation_source;
+        // The new Value is in place before the pose, so that a renamed power symbol is reviewed under
+        // the name it ends up with.
+        let mut valued = project.clone();
+        Arc::make_mut(&mut valued.components).insert(component.ordinal, component);
+        valued.named_graph = Arc::default();
         let mut next = if position != original_position {
-            project.transformed_symbol(
+            valued.transformed_symbol(
                 &project.symbols[index].id(),
                 position,
                 Some(rotation),
@@ -12457,11 +12462,10 @@ impl Session {
             )?
         } else if project.symbols[index].rotation != rotation {
             let landing = wire::Landing::from_params(params);
-            project.retained_symbol_pose(index, position, rotation, project.symbols[index].mirrored, self.revision(), landing)?
+            valued.retained_symbol_pose(index, position, rotation, project.symbols[index].mirrored, self.revision(), landing)?
         } else {
-            project.clone()
+            valued
         };
-        Arc::make_mut(&mut next.components).insert(component.ordinal, component);
         let symbol = &mut Arc::make_mut(&mut next.sheet_mut().symbols)[index];
         symbol.field_layout = field_layout;
         if introduced_lock {

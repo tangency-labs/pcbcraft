@@ -412,7 +412,14 @@ impl Edit {
                 }
                 // A run that ends on another part's pin can only be replaced by linking the two pins,
                 // so it stays whole when touching pins are left apart.
-                let apart = !landing.connect_pins && contacts.iter().flatten().any(|anchor| is_pin(*anchor));
+                // Another wire crossing at that pin does not change this, so the run's own ends count.
+                let apart = !landing.connect_pins
+                    && (contacts.iter().flatten().any(|anchor| is_pin(*anchor))
+                        || spans.first().and_then(|&id| self.project.wires.iter().find(|wire| wire.ordinal == id)).is_some_and(|wire| {
+                            wire.terminals()
+                                .iter()
+                                .any(|&end| self.project.terminal_position(end).is_some_and(|at| pins.iter().any(|(_, pin)| *pin == at)))
+                        }));
                 if let Some(&wire) = spans.first().filter(|_| !apart) {
                     let net = self.anchor_end(Anchor::Split { wire, at: pins[0].1 });
                     let known = connections.get_or_insert_with(|| Connections::new(&self.project, before));

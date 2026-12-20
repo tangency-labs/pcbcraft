@@ -368,3 +368,130 @@ fn placing_a_part_joins_without_a_review() {
     let ground = nets.net_index_for(pin(&s, 1, 2));
     assert!(ground.is_some() && ground == nets.net_index_for(pin(&s, 2, 2)));
 }
+
+/// A pin turned onto another part's labelled pin is one contact to review: the label does not refuse it a
+/// second time once the join is accepted, and a pin without a net of its own connects at once.
+#[test]
+fn a_turned_pin_connects_to_a_labelled_pin() {
+    for wired in [true, false] {
+        let mut s = session();
+        resistor(&mut s, p(0, 0), json!({})).unwrap();
+        resistor(&mut s, p(4, 4), json!({})).unwrap();
+        label(&mut s, "GND", p(4, 0));
+        if wired {
+            draw(&mut s, p(0, 4), p(0, 10));
+            draw(&mut s, p(8, 4), p(8, 10));
+        }
+        let turn = |s: &mut Session, landing: Value| {
+            let mut params = json!({"symbol":s.project().unwrap().symbols()[1].id(),"expected_revision":s.revision()});
+            with(&mut params, landing);
+            s.apply(ROTATE_SYMBOL, &params).map(|_| ())
+        };
+        if wired {
+            assert_eq!(refused(&mut s, |s| turn(s, json!({}))).details()["reason"], "joins_nets");
+        }
+        turn(&mut s, if wired { json!({"join_nets":true}) } else { json!({}) }).unwrap();
+        let nets = s.project().unwrap().electrical_connectivity();
+        let net = nets.net_index_for(pin(&s, 0, 2)).unwrap();
+        assert!([1, 2].iter().any(|&number| nets.net_index_for(pin(&s, 1, number)) == Some(net)), "wired {wired}");
+    }
+}
+
+/// A power symbol that gets a new Value and a new place in one edit is reviewed under its new name.
+#[test]
+fn a_renamed_power_symbol_lands_under_its_new_name() {
+    let mut s = session();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(30, 20), json!({})).unwrap();
+    label(&mut s, "GND", p(4, 0));
+    super::named_contacts::power(&mut s, p(34, 20));
+    super::named_contacts::power(&mut s, p(60, 20));
+    let edit = |s: &mut Session, index: usize, value: &str, at: Point| {
+        let project = s.project().unwrap();
+        let symbol = &project.symbols()[index];
+        let (id, reference) = (symbol.id(), project.reference(symbol));
+        s.apply(
+            crate::SET_SYMBOL_FIELDS,
+            &json!({"symbol":id,"reference":reference,"value":value,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+        )
+        .map(|_| ())
+    };
+    for index in [2, 3] {
+        let at = s.project().unwrap().symbols()[index].position;
+        edit(&mut s, index, "VCC", at).unwrap();
+    }
+    let symbol = &s.project().unwrap().symbols()[3];
+    let (position, from) = (symbol.position, symbol.pins()[0]);
+    let at = Point { x_nm: p(4, 0).x_nm + position.x_nm - from.x_nm, y_nm: position.y_nm - from.y_nm };
+    assert_eq!(refused(&mut s, |s| edit(s, 3, "VCC", at)).details()["reason"], "joins_nets");
+    edit(&mut s, 3, "GND", at).unwrap();
+    let nets = s.project().unwrap().electrical_connectivity();
+    assert_eq!(nets.net_index_for(pin(&s, 3, 1)), nets.net_index_for(pin(&s, 0, 2)));
+    assert_ne!(nets.net_index_for(pin(&s, 3, 1)), nets.net_index_for(pin(&s, 2, 1)));
+}
+
+/// A pasted wired pin that lands on a labelled pin joins its net to the label's, so the paste asks first.
+/// A pasted net that already has the label's name is the same net.
+#[test]
+fn a_pasted_wired_pin_on_a_labelled_pin_asks_first() {
+    for named in [false, true] {
+        let mut s = session();
+        resistor(&mut s, p(0, 0), json!({})).unwrap();
+        resistor(&mut s, p(40, 0), json!({})).unwrap();
+        label(&mut s, "GND", p(4, 0));
+        draw(&mut s, p(36, 0), p(36, -4));
+        let mut items = json!({"symbols":[s.project().unwrap().symbols()[1].id()],"wires":[s.project().unwrap().wires()[0].id()]});
+        if named {
+            label(&mut s, "GND", p(36, -4));
+            items["net_labels"] = json!([s.project().unwrap().net_labels()[1].object_id()]);
+        }
+        let copy = json!({"items":items,"expected_revision":s.revision()});
+        let text = s.execute(crate::clipboard::COPY, &copy).unwrap()["clipboard"].as_str().unwrap().to_owned();
+        let anchor = crate::clipboard::Fragment::from_text(&text).unwrap().anchor();
+        let paste = |s: &mut Session, landing: Value| {
+            let mut params = json!({"text":text,"x_nm":anchor.x_nm - p(32, 0).x_nm,"y_nm":anchor.y_nm,"expected_revision":s.revision()});
+            with(&mut params, landing);
+            s.apply(crate::clipboard::PASTE, &params).map(|_| ())
+        };
+        if !named {
+            let error = refused(&mut s, |s| paste(s, json!({})));
+            let merges = error.details()["merges"].clone();
+            assert_eq!(merges.as_array().map(Vec::len), Some(1), "{error}");
+            assert!(merges[0]["nets"].as_array().unwrap().contains(&json!("GND")), "{merges}");
+        }
+        paste(&mut s, if named { json!({}) } else { json!({"join_nets":true}) }).unwrap();
+        let nets = s.project().unwrap().electrical_connectivity();
+        assert_eq!(nets.net_index_for(pin(&s, 2, 1)), nets.net_index_for(pin(&s, 0, 2)));
+    }
+}
+
+/// A run between two pins stays when a part on it is left apart, also where other wires cross at those pins.
+#[test]
+fn crossing_wires_do_not_cost_a_run_its_pins() {
+    let mut s = session();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(16, 0), json!({})).unwrap();
+    let params = json!({"from":pin(&s,0,2).inspect(),"to":pin(&s,1,1).inspect(),"bends":[]});
+    run(&mut s, DRAW_WIRE, params);
+    for (from, to) in [(-20, 4), (-30, 12)] {
+        draw(&mut s, p(from, -6), p(from, 6));
+        let wire = s.project().unwrap().wires().last().unwrap().id();
+        run(&mut s, crate::MOVE_WIRE_SEGMENT, json!({"wire":wire,"at":p(from,3),"to":p(to,3)}));
+    }
+    assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
+    resistor(&mut s, p(8, 0), json!({"connect_pins":false})).unwrap();
+    assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
+}
+
+/// Accepting joined nets covers the pins that land, not a wire of another pin that follows across the same
+/// marker.
+#[test]
+fn accepting_a_landing_does_not_accept_a_wire_swept_over_the_marker() {
+    let mut s = session();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(-16, 10), json!({})).unwrap();
+    label(&mut s, "GND", p(4, 0));
+    run(&mut s, DRAW_WIRE, json!({"from":pin(&s,1,2).inspect(),"to":p(2,20),"bends":[p(2,10)]}));
+    let error = refused(&mut s, |s| move_to(s, 1, p(8, 0), json!({"auto_heal":false,"join_nets":true})));
+    assert!(error.to_string().contains("would run through GND"), "{error}");
+}

@@ -103,6 +103,9 @@ pub(super) struct Connections {
     project: Project,
     /// The sheet before the edit, whose nets a name can already have joined in `project`.
     before: Project,
+    /// What the edit added to the sheet, on its own, so that the nets it brought along can be
+    /// told from those it landed on.
+    added: std::cell::OnceCell<Project>,
     parents: BTreeMap<Group, Group>,
     /// Groups that became established through a connection.
     established: BTreeSet<Group>,
@@ -115,7 +118,14 @@ impl Connections {
         let mut project = project.clone();
         // Wires may have changed since the graph was last built.
         project.named_graph = Arc::default();
-        Self { project, before: before.clone(), parents: BTreeMap::new(), established: BTreeSet::new(), merges: Vec::new() }
+        Self {
+            project,
+            before: before.clone(),
+            added: Default::default(),
+            parents: BTreeMap::new(),
+            established: BTreeSet::new(),
+            merges: Vec::new(),
+        }
     }
 
     fn graph(&self) -> &Connectivity {
@@ -144,19 +154,66 @@ impl Connections {
         self.established.contains(&group) || matches!(group, Group::Net(index) if established_net(&self.project, index))
     }
 
+    /// The symbols, wires and net labels that `before` does not have, without the rest of the sheet.
+    fn added(&self) -> &Project {
+        self.added.get_or_init(|| {
+            let before = &self.before;
+            let symbols: BTreeSet<_> = before.symbols.iter().map(|symbol| symbol.ordinal).collect();
+            let wires: BTreeSet<_> = before.wires.iter().map(|wire| wire.ordinal).collect();
+            let labels: BTreeSet<_> = before.net_labels().iter().map(|label| label.id).collect();
+            let mut added = self.project.clone();
+            let sheet = added.sheet_mut();
+            Arc::make_mut(&mut sheet.symbols).retain(|symbol| !symbols.contains(&symbol.ordinal));
+            Arc::make_mut(&mut sheet.wires).retain(|wire| !wires.contains(&wire.ordinal));
+            Arc::make_mut(&mut sheet.net_labels).retain(|label| !labels.contains(&label.id));
+            sheet.connectivity = Arc::default();
+            added.named_graph = Arc::default();
+            added
+        })
+    }
+
+    /// The wired net that a new part's `pin` brought along when it joined net `a` of the sheet
+    /// before the edit through a name, or `None` when that merges nothing: `a` is free to take,
+    /// the pin has no wire of its own, or both nets already share a name.
+    fn added_net(&self, a: usize, pin: Terminal) -> Option<usize> {
+        let added = self.added();
+        let landed = WireEndpoint::Terminal(pin);
+        if !established_net(&self.before, a) || !added.wires.iter().any(|wire| wire.endpoints.contains(&landed)) {
+            return None;
+        }
+        let (old, new) = (self.before.borrowed_electrical_connectivity(), added.borrowed_electrical_connectivity());
+        let index = new.net_index_for_endpoint(landed)?;
+        let shared = new.net_names(index).iter().any(|name| old.net_names(a).contains(name));
+        (!shared && established_net(added, index)).then_some(index)
+    }
+
     /// Note a merge that a name made before the pins were compared: `pin` landed on the point of a
     /// label or power pin, which joins every contact there, so both are one net in the edit although
     /// they were two before it. A pin that left its old net behind merges nothing.
     fn note_named_merge(&mut self, end: WireEndpoint, pin: Terminal, at: Point) {
         let (before, after) = (self.before.borrowed_electrical_connectivity(), self.graph());
         let landed = WireEndpoint::Terminal(pin);
-        let (Some(a), Some(b)) = (before.net_index_for_endpoint(end), before.net_index_for_endpoint(landed)) else { return };
+        let Some(a) = before.net_index_for_endpoint(end) else { return };
+        let Some(b) = before.net_index_for_endpoint(landed) else {
+            if self.before.terminal_symbol(pin).is_none()
+                && let Some(b) = self.added_net(a, pin)
+            {
+                let nets = [net_label(&self.before, a), net_label(self.added(), b)];
+                self.note(nets, pin, at);
+            }
+            return;
+        };
         let net = after.net_index_for_endpoint(landed);
         let followed = net.is_some() && before.endpoints(b).any(|other| other != landed && after.net_index_for_endpoint(other) == net);
         if a == b || !followed || !established_net(&self.before, a) || !established_net(&self.before, b) {
             return;
         }
         let nets = [a, b].map(|index| net_label(&self.before, index));
+        self.note(nets, pin, at);
+    }
+
+    /// Add a merge to the review, once per point and pair of nets.
+    fn note(&mut self, nets: [Option<String>; 2], pin: Terminal, at: Point) {
         if !self.merges.iter().any(|merge| merge.at == at && merge.nets == nets) {
             self.merges.push(Merge { nets, pin, at });
         }
