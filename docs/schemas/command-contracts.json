@@ -35576,6 +35576,10 @@
             ],
             "type": "string"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "dry_run": {
             "type": "boolean"
           },
@@ -35674,17 +35678,11 @@
             },
             "type": "object"
           },
+          "join_nets": {
+            "type": "boolean"
+          },
           "sheet": {
             "format": "uuid",
-            "type": "string"
-          },
-          "touching_pins": {
-            "default": "join",
-            "enum": [
-              "join",
-              "merge",
-              "separate"
-            ],
             "type": "string"
           }
         },
@@ -35707,6 +35705,10 @@
             ],
             "type": "string"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "dry_run": {
             "type": "boolean"
           },
@@ -35714,21 +35716,15 @@
             "minimum": 0,
             "type": "integer"
           },
+          "join_nets": {
+            "type": "boolean"
+          },
           "sheet": {
             "format": "uuid",
             "type": "string"
           },
           "symbol": {
             "pattern": "^symbol-[1-9][0-9]*$",
-            "type": "string"
-          },
-          "touching_pins": {
-            "default": "join",
-            "enum": [
-              "join",
-              "merge",
-              "separate"
-            ],
             "type": "string"
           }
         },
@@ -35745,6 +35741,10 @@
         "additionalProperties": false,
         "properties": {
           "auto_heal": {
+            "default": true,
+            "type": "boolean"
+          },
+          "connect_pins": {
             "default": true,
             "type": "boolean"
           },
@@ -35860,17 +35860,11 @@
             },
             "type": "object"
           },
+          "join_nets": {
+            "type": "boolean"
+          },
           "sheet": {
             "format": "uuid",
-            "type": "string"
-          },
-          "touching_pins": {
-            "default": "join",
-            "enum": [
-              "join",
-              "merge",
-              "separate"
-            ],
             "type": "string"
           }
         },
@@ -36017,6 +36011,10 @@
             "default": true,
             "type": "boolean"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "disconnect": {
             "default": false,
             "type": "boolean"
@@ -36027,6 +36025,9 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "rotation": {
             "enum": [
@@ -36043,15 +36044,6 @@
           },
           "symbol": {
             "pattern": "^symbol-[1-9][0-9]*$",
-            "type": "string"
-          },
-          "touching_pins": {
-            "default": "join",
-            "enum": [
-              "join",
-              "merge",
-              "separate"
-            ],
             "type": "string"
           },
           "x_nm": {
@@ -36640,6 +36632,10 @@
             "minimum": 1,
             "type": "integer"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "definition": {
             "maxLength": 64,
             "minLength": 1,
@@ -36657,6 +36653,9 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "library": {
             "maxLength": 64,
@@ -36876,15 +36875,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "touching_pins": {
-            "default": "join",
-            "enum": [
-              "join",
-              "merge",
-              "separate"
-            ],
-            "type": "string"
-          },
           "unit": {
             "maxLength": 64,
             "minLength": 1,
@@ -36945,21 +36935,19 @@
             "default": true,
             "type": "boolean"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
           },
+          "join_nets": {
+            "type": "boolean"
+          },
           "sheet": {
             "format": "uuid",
-            "type": "string"
-          },
-          "touching_pins": {
-            "default": "join",
-            "enum": [
-              "join",
-              "merge",
-              "separate"
-            ],
             "type": "string"
           },
           "x_nm": {
@@ -37025,6 +37013,10 @@
             "default": true,
             "type": "boolean"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "definition": {
             "maxLength": 64,
             "minLength": 1,
@@ -37043,6 +37035,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "join_nets": {
+            "type": "boolean"
+          },
           "library": {
             "maxLength": 64,
             "minLength": 1,
@@ -37059,15 +37054,6 @@
           },
           "sheet": {
             "format": "uuid",
-            "type": "string"
-          },
-          "touching_pins": {
-            "default": "join",
-            "enum": [
-              "join",
-              "merge",
-              "separate"
-            ],
             "type": "string"
           },
           "unit": {
@@ -37166,9 +37152,16 @@
           "component": {
             "type": "string"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "rotation": {
             "enum": [
@@ -37181,15 +37174,6 @@
           },
           "sheet": {
             "format": "uuid",
-            "type": "string"
-          },
-          "touching_pins": {
-            "default": "join",
-            "enum": [
-              "join",
-              "merge",
-              "separate"
-            ],
             "type": "string"
           },
           "unit": {
@@ -37659,6 +37643,10 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "dry_run": {
             "type": "boolean"
           },
@@ -37666,21 +37654,15 @@
             "minimum": 0,
             "type": "integer"
           },
+          "join_nets": {
+            "type": "boolean"
+          },
           "sheet": {
             "format": "uuid",
             "type": "string"
           },
           "symbol": {
             "pattern": "^symbol-[1-9][0-9]*$",
-            "type": "string"
-          },
-          "touching_pins": {
-            "default": "join",
-            "enum": [
-              "join",
-              "merge",
-              "separate"
-            ],
             "type": "string"
           }
         },

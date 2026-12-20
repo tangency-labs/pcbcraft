@@ -2,12 +2,17 @@
 use super::*;
 use crate::{CommandError, ROTATE_SYMBOL, schematic::Terminal};
 
-/// Place a resistor with its center at `at`. Its pins lie 4 units to the left and right.
-fn resistor(s: &mut Session, at: Point, touching: Option<&str>) -> Result<(), CommandError> {
-    let mut params = json!({"definition":"resistor","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()});
-    if let Some(touching) = touching {
-        params["touching_pins"] = json!(touching);
+/// Add the keys of `more` to a command's parameters.
+fn with(params: &mut Value, more: Value) {
+    for (key, value) in more.as_object().unwrap() {
+        params[key] = value.clone();
     }
+}
+
+/// Place a resistor with its center at `at`. Its pins lie 4 units to the left and right.
+fn resistor(s: &mut Session, at: Point, landing: Value) -> Result<(), CommandError> {
+    let mut params = json!({"definition":"resistor","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()});
+    with(&mut params, landing);
     s.apply(PLACE_SYMBOL, &params).map(|_| ())
 }
 
@@ -21,9 +26,11 @@ fn joined(s: &Session, a: Terminal, b: Terminal) -> bool {
     nets.net_index_for(a).is_some_and(|net| nets.net_index_for(b) == Some(net))
 }
 
-fn move_to(s: &mut Session, index: usize, at: Point, touching: &str) -> Result<(), CommandError> {
+fn move_to(s: &mut Session, index: usize, at: Point, landing: Value) -> Result<(), CommandError> {
     let id = s.project().unwrap().symbols()[index].id();
-    s.apply(MOVE_SYMBOL, &json!({"symbol":id,"x_nm":at.x_nm,"y_nm":at.y_nm,"touching_pins":touching,"expected_revision":s.revision()})).map(|_| ())
+    let mut params = json!({"symbol":id,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()});
+    with(&mut params, landing);
+    s.apply(MOVE_SYMBOL, &params).map(|_| ())
 }
 
 /// An edit that fails leaves the project and its history alone.
@@ -41,10 +48,10 @@ fn refused(s: &mut Session, edit: impl FnOnce(&mut Session) -> Result<(), Comman
 fn touching_pins_connect_when_a_part_is_placed_or_moved() {
     for first in [p(0, 0), p(8, 0)] {
         let mut s = session();
-        resistor(&mut s, first, None).unwrap();
+        resistor(&mut s, first, json!({})).unwrap();
         let before = s.snapshot().unwrap();
         let second = if first == p(0, 0) { p(8, 0) } else { p(0, 0) };
-        resistor(&mut s, second, None).unwrap();
+        resistor(&mut s, second, json!({})).unwrap();
         let (left, right) = if first == p(0, 0) { (0, 1) } else { (1, 0) };
         assert!(joined(&s, pin(&s, left, 2), pin(&s, right, 1)));
         assert_eq!(s.project().unwrap().connectivity().nets.len(), 1);
@@ -58,12 +65,12 @@ fn touching_pins_connect_when_a_part_is_placed_or_moved() {
         assert!(joined(&s, pin(&s, left, 2), pin(&s, right, 1)));
     }
     let mut s = session();
-    resistor(&mut s, p(0, 0), None).unwrap();
-    resistor(&mut s, p(20, 10), None).unwrap();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(20, 10), json!({})).unwrap();
     for auto_heal in [true, false] {
         run(&mut s, MOVE_SYMBOL, json!({"symbol":s.project().unwrap().symbols()[1].id(),"x_nm":p(8,0).x_nm,"y_nm":0,"auto_heal":auto_heal}));
         assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
-        move_to(&mut s, 1, p(20, 10), "join").unwrap();
+        move_to(&mut s, 1, p(20, 10), json!({})).unwrap();
         assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)), "the join follows as a wire");
         s.apply("edit.undo", &Value::Null).unwrap();
         s.apply("edit.undo", &Value::Null).unwrap();
@@ -77,35 +84,37 @@ fn touching_pins_connect_when_a_part_is_placed_or_moved() {
 fn two_nets_join_only_when_asked() {
     let mut s = session();
     for at in [p(0, 0), p(20, 10), p(40, 20)] {
-        resistor(&mut s, at, None).unwrap();
+        resistor(&mut s, at, json!({})).unwrap();
     }
     draw(&mut s, p(4, 0), p(4, -6));
     let wired = pin(&s, 0, 2);
-    move_to(&mut s, 1, p(8, 0), "join").unwrap();
+    move_to(&mut s, 1, p(8, 0), json!({})).unwrap();
     assert!(joined(&s, wired, pin(&s, 1, 1)), "a bare pin joins a wired one");
     s.apply("edit.undo", &Value::Null).unwrap();
-    move_to(&mut s, 0, p(12, 10), "join").unwrap();
+    move_to(&mut s, 0, p(12, 10), json!({})).unwrap();
     assert!(joined(&s, wired, pin(&s, 1, 1)), "a wired pin takes a bare one along");
     s.apply("edit.undo", &Value::Null).unwrap();
 
     draw(&mut s, p(16, 10), p(16, 16));
-    let error = refused(&mut s, |s| move_to(s, 1, p(8, 0), "join"));
+    let error = refused(&mut s, |s| move_to(s, 1, p(8, 0), json!({})));
     let details = error.details();
-    assert_eq!(details["reason"], "touching_pins", "{error}");
-    assert_eq!(details["pins"], json!([wired.inspect(), pin(&s, 1, 1).inspect()]));
-    assert!(details["nets"].as_array().unwrap().iter().all(Value::is_string), "{details}");
-    assert_ne!(details["nets"][0], details["nets"][1]);
-    move_to(&mut s, 1, p(8, 0), "merge").unwrap();
+    assert_eq!(details["reason"], "joins_nets", "{error}");
+    let merges = details["merges"].as_array().unwrap();
+    assert_eq!(merges.len(), 1);
+    assert_eq!(merges[0]["pin"], pin(&s, 1, 1).inspect());
+    assert!(merges[0]["nets"][0].is_string() && merges[0]["nets"][1].is_string(), "{details}");
+    assert_ne!(merges[0]["nets"][0], merges[0]["nets"][1]);
+    move_to(&mut s, 1, p(8, 0), json!({"join_nets":true})).unwrap();
     assert!(joined(&s, wired, pin(&s, 1, 1)));
 }
 
-/// `separate` leaves the pins apart, and so does everything that does not move one onto the other: opening
+/// `connect_pins: false` leaves the pins apart, and so does everything that does not move one onto the other: opening
 /// the project, an edit elsewhere and moving both parts together.
 #[test]
 fn pins_left_apart_stay_apart() {
     let mut s = session();
-    resistor(&mut s, p(0, 0), None).unwrap();
-    resistor(&mut s, p(8, 0), Some("separate")).unwrap();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(8, 0), json!({"connect_pins":false})).unwrap();
     let apart = |s: &Session| assert!(s.project().unwrap().connectivity().nets.is_empty());
     apart(&s);
     let documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
@@ -114,7 +123,7 @@ fn pins_left_apart_stay_apart() {
     let ids: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
     run(&mut s, MOVE_ITEMS, json!({"items":{"symbols":ids,"wires":[]},"dx_nm":p(4,0).x_nm,"dy_nm":0}));
     apart(&s);
-    resistor(&mut s, p(40, 0), None).unwrap();
+    resistor(&mut s, p(40, 0), json!({})).unwrap();
     apart(&s);
 }
 
@@ -123,24 +132,24 @@ fn pins_left_apart_stay_apart() {
 #[test]
 fn stacks_and_no_connect_markers_refuse_a_join() {
     let mut s = session();
-    resistor(&mut s, p(0, 0), None).unwrap();
-    resistor(&mut s, p(8, 0), Some("separate")).unwrap();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(8, 0), json!({"connect_pins":false})).unwrap();
     s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":p(4,20).x_nm,"y_nm":p(4,20).y_nm,"rotation":90,"expected_revision":s.revision()}))
         .unwrap();
     for at in [p(4, 4), p(4, -4)] {
-        assert!(refused(&mut s, |s| move_to(s, 2, at, "join")).to_string().contains("coincident"));
+        assert!(refused(&mut s, |s| move_to(s, 2, at, json!({}))).to_string().contains("coincident"));
     }
     run(&mut s, crate::CONNECT_PINS, json!({"from":pin(&s,0,2).inspect(),"to":pin(&s,1,1).inspect()}));
-    move_to(&mut s, 2, p(4, 4), "join").unwrap();
+    move_to(&mut s, 2, p(4, 4), json!({})).unwrap();
     assert_eq!(s.project().unwrap().connectivity().nets.len(), 1);
     assert_eq!(s.project().unwrap().connectivity().nets[0].len(), 3);
 
     let mut s = session();
-    resistor(&mut s, p(0, 0), None).unwrap();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
     let part = s.project().unwrap().symbols()[0].component_id();
     run(&mut s, crate::no_connect::SET, json!({"target":{"part":part,"terminal":"2"},"marked":true}));
-    assert!(refused(&mut s, |s| resistor(s, p(8, 0), None)).to_string().contains("no-connect"));
-    resistor(&mut s, p(8, 0), Some("separate")).unwrap();
+    assert!(refused(&mut s, |s| resistor(s, p(8, 0), json!({}))).to_string().contains("no-connect"));
+    resistor(&mut s, p(8, 0), json!({"connect_pins":false})).unwrap();
 }
 
 /// A part dropped onto a wire that ends on two other parts' pins takes the wire's place, so that it is
@@ -148,10 +157,10 @@ fn stacks_and_no_connect_markers_refuse_a_join() {
 #[test]
 fn a_part_in_place_of_a_wire_connects_to_the_pins_at_its_ends() {
     let mut s = session();
-    resistor(&mut s, p(0, 0), None).unwrap();
-    resistor(&mut s, p(16, 0), None).unwrap();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(16, 0), json!({})).unwrap();
     run(&mut s, DRAW_WIRE, json!({"from":pin(&s,0,2).inspect(),"to":pin(&s,1,1).inspect(),"bends":[]}));
-    resistor(&mut s, p(8, 0), None).unwrap();
+    resistor(&mut s, p(8, 0), json!({})).unwrap();
     assert!(joined(&s, pin(&s, 0, 2), pin(&s, 2, 1)));
     assert!(joined(&s, pin(&s, 2, 2), pin(&s, 1, 1)));
     assert!(!joined(&s, pin(&s, 2, 1), pin(&s, 2, 2)));
@@ -161,11 +170,36 @@ fn a_part_in_place_of_a_wire_connects_to_the_pins_at_its_ends() {
 #[test]
 fn a_turned_part_connects() {
     let mut s = session();
-    resistor(&mut s, p(0, 0), None).unwrap();
-    resistor(&mut s, p(4, 4), None).unwrap();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(4, 4), json!({})).unwrap();
     assert!(s.project().unwrap().connectivity().nets.is_empty());
     run(&mut s, ROTATE_SYMBOL, json!({"symbol":s.project().unwrap().symbols()[1].id()}));
     let nets = &s.project().unwrap().connectivity().nets;
     assert_eq!(nets.len(), 1);
     assert!(nets[0].contains(&pin(&s, 0, 2)));
+}
+
+/// A connected pin that lands on a wire of another net is refused like one that lands on a pin, and one
+/// refusal lists every pair of nets. A loose wire without a name is free to take.
+#[test]
+fn one_refusal_lists_every_merge_with_wires_and_pins() {
+    let mut s = session();
+    for at in [p(0, 0), p(0, 10), p(30, 0)] {
+        resistor(&mut s, at, json!({})).unwrap();
+    }
+    draw(&mut s, p(4, 0), p(4, -6));
+    draw(&mut s, p(4, 10), p(16, 10));
+    draw(&mut s, p(26, 0), p(26, 6));
+    draw(&mut s, p(34, 0), p(34, 6));
+    draw(&mut s, p(40, 40), p(50, 40));
+    move_to(&mut s, 2, p(36, 40), json!({})).unwrap();
+    assert_eq!(s.project().unwrap().connectivity().nets.iter().filter(|net| !net.is_empty()).count(), 4, "the loose wire joins one net");
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    let error = refused(&mut s, |s| move_to(s, 2, p(12, 10), json!({})));
+    assert_eq!(error.details()["merges"].as_array().unwrap().len(), 2, "{error}");
+    let error = refused(&mut s, |s| move_to(s, 2, p(8, 0), json!({})));
+    assert_eq!(error.details()["merges"].as_array().unwrap().len(), 1, "{error}");
+    move_to(&mut s, 2, p(8, 0), json!({"join_nets":true})).unwrap();
+    assert!(joined(&s, pin(&s, 0, 2), pin(&s, 2, 1)));
 }

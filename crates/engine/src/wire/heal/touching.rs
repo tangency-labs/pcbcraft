@@ -1,34 +1,33 @@
-//! Joins between the pins of a placed or moved part and the stationary pins they land on.
+//! Connections that the pins of a placed or moved part make where they land: which nets they would
+//! join, and the links to other parts' pins.
 use super::*;
 use crate::schematic::{Connectivity, Terminal};
 use serde_json::{Value, json};
 
-/// What an edit does with a moved pin that lands exactly on a stationary pin of another symbol.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TouchingPins {
-    /// Connect the two, and refuse the edit if that would join two established nets.
-    #[default]
-    Join,
-    /// Connect the two, also when that joins two established nets.
-    Merge,
-    /// Leave them unconnected.
-    Separate,
+/// What an edit does where the pins of a placed or moved part land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Landing {
+    /// Connect a pin to another symbol's pin at exactly the same point. Wires connect either way.
+    pub connect_pins: bool,
+    /// Accept connections that join two established nets, instead of refusing the edit.
+    pub join_nets: bool,
 }
 
-impl TouchingPins {
-    /// Read the command parameter; `None` for any other value.
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "join" => Some(Self::Join),
-            "merge" => Some(Self::Merge),
-            "separate" => Some(Self::Separate),
-            _ => None,
-        }
+impl Default for Landing {
+    fn default() -> Self {
+        Self { connect_pins: true, join_nets: false }
     }
+}
 
-    /// The choice in a command's `touching_pins` parameter, [`Self::Join`] when it is omitted.
+impl Landing {
+    /// The choices in a command's `connect_pins` and `join_nets` parameters, with the defaults for
+    /// those omitted.
     pub(crate) fn from_params(params: &Value) -> Self {
-        params["touching_pins"].as_str().and_then(Self::parse).unwrap_or_default()
+        let default = Self::default();
+        Self {
+            connect_pins: params["connect_pins"].as_bool().unwrap_or(default.connect_pins),
+            join_nets: params["join_nets"].as_bool().unwrap_or(default.join_nets),
+        }
     }
 }
 
@@ -37,59 +36,138 @@ impl TouchingPins {
 pub struct Healing {
     /// Clean up the routes that the edit touched. Exact contacts connect either way.
     pub auto_heal: bool,
-    pub touching_pins: TouchingPins,
+    pub landing: Landing,
 }
 
 impl Healing {
     /// The choices in a command's parameters, with the defaults for those omitted.
     pub(crate) fn from_params(params: &Value) -> Self {
-        Self { auto_heal: crate::wire::auto_heal(params), touching_pins: TouchingPins::from_params(params) }
+        Self { auto_heal: crate::wire::auto_heal(params), landing: Landing::from_params(params) }
     }
 }
 
 impl From<bool> for Healing {
-    /// Route cleanup on or off, with the default for touching pins.
+    /// Route cleanup on or off, with the defaults for landing pins.
     fn from(auto_heal: bool) -> Self {
-        Self { auto_heal, touching_pins: TouchingPins::default() }
+        Self { auto_heal, landing: Landing::default() }
     }
 }
 
-/// One group of pins that the joins of an edit connect: a net of the graph, or a pin outside all nets.
+/// What a landing pin can connect to: a net, or an endpoint that is in none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
     Net(usize),
-    Pin(Terminal),
+    End(WireEndpoint),
 }
 
-/// The groups as the planned joins connect them, without rebuilding the graph for each join.
-struct Groups<'a> {
-    graph: &'a Connectivity,
+/// Two established nets that a pin would join.
+struct Merge {
+    nets: [Option<String>; 2],
+    pin: Terminal,
+    at: Point,
+}
+
+/// The connections that the landing pins of one edit make, compared with the nets before them.
+/// The graph is built once; connections are added on top of it, so that the edit's later pins see
+/// the earlier ones.
+pub(super) struct Connections {
+    /// The edit before any pin connected, for its graph and references.
+    project: Project,
     parents: BTreeMap<Group, Group>,
-    /// Groups that became established by a join.
+    /// Groups that became established through a connection.
     established: BTreeSet<Group>,
+    merges: Vec<Merge>,
 }
 
-impl Groups<'_> {
-    fn of(&self, pin: Terminal) -> Group {
-        let mut group = self.graph.net_index_for(pin).map_or(Group::Pin(pin), Group::Net);
+impl Connections {
+    /// Start from the nets of `project`.
+    pub(super) fn new(project: &Project) -> Self {
+        let mut project = project.clone();
+        // Wires may have changed since the graph was last built.
+        project.named_graph = Arc::default();
+        Self { project, parents: BTreeMap::new(), established: BTreeSet::new(), merges: Vec::new() }
+    }
+
+    fn graph(&self) -> &Connectivity {
+        self.project.borrowed_electrical_connectivity()
+    }
+
+    fn root(&self, mut group: Group) -> Group {
         while let Some(&parent) = self.parents.get(&group) {
             group = parent;
         }
         group
     }
 
-    /// Whether a group is more than one bare pin: it has a name, a wire or pins of two symbols.
-    /// The pins that one symbol draws on top of each other count as one.
-    fn established(&self, group: Group) -> bool {
-        self.established.contains(&group)
-            || matches!(group, Group::Net(index) if !self.graph.net_names(index).is_empty()
-                || self.graph.endpoints(index).any(|end| !matches!(end, WireEndpoint::Terminal(_)))
-                || self.graph.nets[index].windows(2).any(|pins| pins[0].symbol != pins[1].symbol))
+    fn own(&self, end: WireEndpoint) -> Group {
+        self.graph().net_index_for_endpoint(end).map_or(Group::End(end), Group::Net)
     }
 
-    fn join(&mut self, a: Group, b: Group) {
+    /// Whether two endpoints are connected, counting the connections added so far.
+    fn joined(&self, a: WireEndpoint, b: WireEndpoint) -> bool {
+        self.root(self.own(a)) == self.root(self.own(b))
+    }
+
+    /// Whether joining a group to another one merges nets: it has a name or a hierarchical port, or
+    /// it has a pin and besides that a wire or a pin of another symbol. A loose wire without a name
+    /// is free to take, and so are the pins that one symbol draws on top of each other.
+    fn is_established(&self, group: Group) -> bool {
+        let Group::Net(index) = group else { return self.established.contains(&group) };
+        let graph = self.graph();
+        let pins = &graph.nets[index];
+        let wired = || graph.endpoints(index).any(|end| matches!(end, WireEndpoint::Junction(_)));
+        self.established.contains(&group)
+            || !graph.net_names(index).is_empty()
+            || graph.endpoints(index).any(|end| !matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Junction(_)))
+            || pins.windows(2).any(|pins| pins[0].symbol != pins[1].symbol)
+            || (!pins.is_empty() && wired())
+    }
+
+    /// Connect `pin`, which lands at `at`, to `end`, and note it when that merges two established
+    /// nets. `false` when they already were connected.
+    pub(super) fn connect(&mut self, end: WireEndpoint, pin: Terminal, at: Point) -> bool {
+        let own = [self.own(end), self.own(WireEndpoint::Terminal(pin))];
+        let [a, b] = own.map(|group| self.root(group));
+        if a == b {
+            return false;
+        }
+        if self.is_established(a) && self.is_established(b) {
+            // An endpoint in no net joined one through an earlier pin of the same edit.
+            let name = |group| match (group, self.root(group)) {
+                (Group::Net(index), _) | (_, Group::Net(index)) => self.graph().borrowed_net_name(index).map(str::to_owned),
+                _ => None,
+            };
+            self.merges.push(Merge { nets: own.map(name), pin, at });
+        }
+        let established = self.is_established(a) || self.is_established(b) || matches!((a, b), (Group::End(_), Group::End(_)));
         self.parents.insert(b, a);
-        self.established.insert(a);
+        // A pin on a loose wire makes the two a net of their own.
+        if established || matches!(end, WireEndpoint::Junction(_)) {
+            self.established.insert(a);
+        }
+        true
+    }
+
+    /// Refuse the edit when it merges nets and `landing` does not accept that. The error lists every
+    /// merge, so that they can be reviewed together and accepted at the same revision.
+    pub(super) fn review(self, landing: Landing) -> Result<(), CommandError> {
+        if landing.join_nets || self.merges.is_empty() {
+            return Ok(());
+        }
+        let pairs: Vec<_> = self
+            .merges
+            .iter()
+            .map(|merge| {
+                let [a, b] = merge.nets.each_ref().map(|net| net.as_deref().unwrap_or("an unnamed net"));
+                let part = self.project.terminal_symbol(merge.pin).map_or_else(String::new, |symbol| self.project.reference(symbol).to_owned());
+                format!("{a} and {b} at pin {} of {part}", merge.pin.number())
+            })
+            .collect();
+        let merges: Vec<_> = self.merges.iter().map(|merge| json!({"nets": merge.nets, "pin": merge.pin.inspect(), "at": merge.at})).collect();
+        Err(CommandError::JoinsNets {
+            message: format!("This would join nets: {}", pairs.join("; ")),
+            details: json!({"reason": "joins_nets", "merges": merges}),
+        })
     }
 }
 
@@ -97,85 +175,74 @@ impl Edit {
     /// Connect the pins of `moved` symbols to the stationary pins of other symbols at exactly the
     /// same point, with the zero-length wire that drawing a wire between them makes. Pins that were
     /// already there in `before`, and pins of symbols that moved together, keep the connections
-    /// they have, so a reviewed sheet is not rewired by an unrelated edit.
+    /// they have, so an unrelated edit does not rewire a sheet.
     ///
     /// Pins already on one net, also through a name, gain no wire. Refused where several pins at
-    /// the point are not one net yet, at a no-connect marker, and, for [`TouchingPins::Join`],
-    /// where two established nets would become one; that error carries both nets.
-    pub(super) fn link_touching_pins(&mut self, before: &Project, moved: &BTreeSet<u64>, touching: TouchingPins) -> Result<(), CommandError> {
-        if touching == TouchingPins::Separate || moved.is_empty() {
-            return Ok(());
-        }
+    /// the point are not one net yet, and at a no-connect marker. `connections` collects the nets
+    /// this joins, for [`Connections::review`].
+    pub(super) fn link_touching_pins(
+        &mut self,
+        before: &Project,
+        moved: &BTreeSet<u64>,
+        connections: &mut Option<Connections>,
+    ) -> Result<(), CommandError> {
         /// The moved pins at one point, then the stationary ones.
-        type Landing = (Vec<Terminal>, Vec<Terminal>);
-        let mut landings: BTreeMap<(i64, i64), Landing> = BTreeMap::new();
+        type Contact = (Vec<Terminal>, Vec<Terminal>);
+        let mut contacts: BTreeMap<(i64, i64), Contact> = BTreeMap::new();
         for symbol in self.project.symbols.iter().filter(|symbol| moved.contains(&symbol.ordinal)) {
             for (pin, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
                 if before.terminal_position(pin) != Some(at) {
-                    landings.entry((at.x_nm, at.y_nm)).or_default().0.push(pin);
+                    contacts.entry((at.x_nm, at.y_nm)).or_default().0.push(pin);
                 }
             }
         }
+        if contacts.is_empty() {
+            return Ok(());
+        }
         for symbol in self.project.symbols.iter().filter(|symbol| !moved.contains(&symbol.ordinal)) {
             for (index, at) in symbol.pins().into_iter().enumerate() {
-                if let Some((_, fixed)) = landings.get_mut(&(at.x_nm, at.y_nm)) {
+                if let Some((_, fixed)) = contacts.get_mut(&(at.x_nm, at.y_nm)) {
                     fixed.extend(symbol.terminals().get(index));
                 }
             }
         }
-        landings.retain(|_, (_, fixed)| !fixed.is_empty());
-        if landings.is_empty() {
+        contacts.retain(|_, (_, fixed)| !fixed.is_empty());
+        if contacts.is_empty() {
             return Ok(());
         }
-        // Wire contacts of this edit have changed the graph since it was last built.
-        self.project.sheet_mut().connectivity = Arc::default();
-        self.project.named_graph = Arc::default();
+        // The markers as they lie after the move.
         self.attachments = self.project.wire_attachment_policy();
-        let mut links = Vec::new();
-        {
-            let mut groups =
-                Groups { graph: self.project.borrowed_electrical_connectivity(), parents: BTreeMap::new(), established: BTreeSet::new() };
-            for (&(x_nm, y_nm), (landed, fixed)) in &landings {
-                let at = Point { x_nm, y_nm };
-                for stack in [landed, fixed] {
-                    if stack.iter().any(|pin| pin.symbol != stack[0].symbol && groups.of(*pin) != groups.of(stack[0])) {
-                        return Err(CommandError::InvalidParams(
-                            "a pin would land on coincident pins that are not connected; join them with a wire first".into(),
-                        ));
-                    }
-                }
-                let pairs = fixed.iter().map(|pin| (*pin, landed[0])).chain(landed[1..].iter().map(|pin| (fixed[0], *pin)));
-                for (kept, landing) in pairs {
-                    let (a, b) = (groups.of(kept), groups.of(landing));
-                    if a == b {
-                        continue;
-                    }
-                    if touching == TouchingPins::Join && groups.established(a) && groups.established(b) {
-                        return Err(self.joins_nets([kept, landing], groups.graph, at));
-                    }
-                    groups.join(a, b);
-                    links.push((kept, landing, at));
+        let connections = connections.get_or_insert_with(|| Connections::new(&self.project));
+        for ((x_nm, y_nm), (landed, fixed)) in contacts {
+            let at = Point { x_nm, y_nm };
+            for stack in [&landed, &fixed] {
+                let first = stack[0];
+                if stack
+                    .iter()
+                    .any(|pin| pin.symbol != first.symbol && !connections.joined(WireEndpoint::Terminal(*pin), WireEndpoint::Terminal(first)))
+                {
+                    return Err(CommandError::InvalidParams(
+                        "a pin would land on coincident pins that are not connected; join them with a wire first".into(),
+                    ));
                 }
             }
-        }
-        for (kept, landing, at) in links {
-            self.push_link(WireEndpoint::Terminal(kept), WireEndpoint::Terminal(landing), at)?;
+            let pairs = fixed.iter().map(|pin| (*pin, landed[0])).chain(landed[1..].iter().map(|pin| (fixed[0], *pin)));
+            for (kept, landing) in pairs {
+                let kept = WireEndpoint::Terminal(kept);
+                if connections.connect(kept, landing, at) {
+                    self.push_link(kept, WireEndpoint::Terminal(landing), at)?;
+                }
+            }
         }
         Ok(())
     }
 
-    /// The refusal to join the nets of a stationary pin and the pin that lands on it.
-    fn joins_nets(&self, pins: [Terminal; 2], graph: &Connectivity, at: Point) -> CommandError {
-        let [kept, landing] = pins.map(|pin| {
-            let part = self.project.terminal_symbol(pin).map_or_else(String::new, |symbol| self.project.reference(symbol).to_owned());
-            format!("pin {} of {part}", pin.number())
-        });
-        // A pin without a net here joined one through an earlier pin of the same edit.
-        let nets = pins.map(|pin| graph.net_index_for(pin).map(|index| graph.net_name(index)));
-        let [kept_net, landing_net] = nets.each_ref().map(|net| net.as_deref().unwrap_or("its net"));
-        CommandError::JoinsNets {
-            message: format!("{landing} ({landing_net}) would land on {kept} ({kept_net}) and join the two nets"),
-            details: json!({"reason": "touching_pins", "pins": pins.map(Terminal::inspect), "nets": nets, "at": at}),
+    /// An endpoint of what a contact found, to look its net up before the contact changes a wire.
+    pub(super) fn anchor_end(&self, anchor: Anchor) -> Option<WireEndpoint> {
+        match anchor {
+            Anchor::Existing(end) => Some(end),
+            Anchor::Split { wire, .. } => self.project.wires.iter().find(|other| other.ordinal == wire).map(|wire| wire.endpoints[0]),
+            Anchor::Free(_) => None,
         }
     }
 }

@@ -844,8 +844,8 @@ impl Project {
         }
         let followed: BTreeSet<String> = motion.wires.keys().filter_map(|&index| self.wires().get(index)).map(crate::schematic::Wire::id).collect();
         let allowed = params["allow_connectivity_change"].as_bool() == Some(true);
-        let touching_pins = if allowed { crate::wire::TouchingPins::Merge } else { crate::wire::TouchingPins::Join };
-        let healing = crate::wire::Healing { auto_heal: crate::wire::auto_heal(params), touching_pins };
+        let landing = crate::wire::Landing { join_nets: allowed, ..Default::default() };
+        let healing = crate::wire::Healing { auto_heal: crate::wire::auto_heal(params), landing };
         let outside = motion
             .symbols
             .keys()

@@ -21,7 +21,8 @@ mod protected;
 mod tails;
 mod touching;
 
-pub use touching::{Healing, TouchingPins};
+use touching::Connections;
+pub use touching::{Healing, Landing};
 
 /// Normalize one orthogonal draft using the same retrace and self-loop cleanup as committed
 /// edits. Endpoints stay fixed; this never inspects other wires or creates electrical links.
@@ -317,10 +318,10 @@ impl Edit {
     /// Connect moved/placed pins at exact contacts. A two-pin part dropped across one straight
     /// run replaces the run between its pins, so insertion does not short out the component.
     /// Moved free wire ends also attach to stationary pins, never to a nearby body or crossing.
-    /// `touching` decides what happens to pins that land on stationary pins.
-    fn contacts(&mut self, before: &Project, touching: TouchingPins) -> Result<(), CommandError> {
+    /// `landing` decides about pins that land on stationary pins and about joining nets.
+    fn contacts(&mut self, before: &Project, landing: Landing) -> Result<(), CommandError> {
         self.ends = Some(RefCell::default());
-        let result = self.contacts_inner(before, touching);
+        let result = self.contacts_inner(before, landing);
         self.ends = None;
         result
     }
@@ -331,14 +332,14 @@ impl Edit {
     /// whose pins both lie on one straight run replaces that run between them. Then moved pins
     /// connect to the stationary pins they lie on, and moved free points attach to coincident
     /// pins through `connect_pins`. Errors: an ambiguous contact, a
-    /// two-pin insertion that crosses a branch or meets overlapping wires, and any refusal of
+    /// pin that joins two nets unless `landing` accepts it, a two-pin insertion that crosses a branch or meets overlapping wires, and any refusal of
     /// the capture, cut, merge or pin-connection steps.
     ///
     /// Cache assumptions: the endpoint cache set by `contacts` stays valid only because this
     /// pass never moves a fixed endpoint, and the `WireQuery` box index describes the wire list
     /// it was built from, so every wire mutation here calls `query.invalidate()` before the
     /// next lookup.
-    fn contacts_inner(&mut self, before: &Project, touching: TouchingPins) -> Result<(), CommandError> {
+    fn contacts_inner(&mut self, before: &Project, landing: Landing) -> Result<(), CommandError> {
         // A symbol whose placement is unchanged keeps every terminal where it was.
         let moved: Vec<_> = self
             .project
@@ -353,6 +354,7 @@ impl Edit {
         let total_pins: usize = moved.iter().map(|s| s.terminals().len()).sum();
         let ordinals: BTreeSet<u64> = moved.iter().map(|symbol| symbol.ordinal).collect();
         let mut query = WireQuery::new(moved.len() > DIRECT_TOUCHED_LIMIT || total_pins > 2 * DIRECT_TOUCHED_LIMIT);
+        let mut connections = None;
         for symbol in moved {
             let named = symbol
                 .definition
@@ -408,11 +410,16 @@ impl Edit {
                     return Err(CommandError::InvalidParams("part insertion meets overlapping wires; heal them first".into()));
                 }
                 if let Some(&wire) = spans.first() {
+                    let net = self.anchor_end(Anchor::Split { wire, at: pins[0].1 });
+                    let known = connections.get_or_insert_with(|| Connections::new(&self.project));
                     let (a, b) = self.cut_pair(wire, pins[0].1, pins[1].1)?;
                     Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|w| w.endpoints != [a, b] && w.endpoints != [b, a]);
                     // A run that ended on another symbol's pin leaves the two pins touching.
-                    for (end, (pin, _)) in [a, b].into_iter().zip(&pins) {
+                    for (end, (pin, at)) in [a, b].into_iter().zip(&pins) {
                         if !is_pin(Anchor::Existing(end)) {
+                            if let (Some(net), WireEndpoint::Terminal(pin)) = (net, *pin) {
+                                known.connect(net, pin, *at);
+                            }
                             self.merge(end, *pin)?;
                         }
                     }
@@ -423,6 +430,9 @@ impl Edit {
             for ((pin, point), initial_contact) in pins.into_iter().zip(contacts) {
                 let anchor = if mutated { self.contact_at(point, symbol.ordinal, &mut query)? } else { initial_contact };
                 if let Some(anchor) = anchor.filter(|anchor| !is_pin(*anchor)) {
+                    if let (Some(net), WireEndpoint::Terminal(pin)) = (self.anchor_end(anchor), pin) {
+                        connections.get_or_insert_with(|| Connections::new(&self.project)).connect(net, pin, point);
+                    }
                     let other = self.resolve(anchor)?;
                     self.merge(other, pin)?;
                     query.invalidate();
@@ -430,7 +440,12 @@ impl Edit {
                 }
             }
         }
-        self.link_touching_pins(before, &ordinals, touching)?;
+        if landing.connect_pins {
+            self.link_touching_pins(before, &ordinals, &mut connections)?;
+        }
+        if let Some(connections) = connections {
+            connections.review(landing)?;
+        }
         let moved_ends: Vec<_> =
             super::junction_changes(&before.junctions, &self.project.junctions).into_iter().filter_map(|(id, at)| Some((id, at?))).collect();
         self.connect_pins(moved_ends)?;
@@ -1445,7 +1460,7 @@ impl Project {
         healing: impl Into<Healing>,
         connect_ends: &[u64],
     ) -> Result<Project, CommandError> {
-        let Healing { auto_heal, touching_pins } = healing.into();
+        let Healing { auto_heal, landing } = healing.into();
         if connect_ends.len() > 2 || (connect_ends.len() == 2 && connect_ends[0] == connect_ends[1]) {
             return Err(CommandError::InvalidParams("choose at most two distinct free ends".into()));
         }
@@ -1466,7 +1481,7 @@ impl Project {
             }
         }
         edit.connect_wire_ends(connect_ends)?;
-        edit.contacts(before, touching_pins)?;
+        edit.contacts(before, landing)?;
         if edit.touched.is_empty() && edit.project.wires.len() == self.wires.len() {
             return Ok(self.clone());
         }

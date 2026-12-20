@@ -90,7 +90,7 @@ fn unmarked_coincident_pins_remain_atomic_refusals() {
         for auto_heal in [false, true] {
             let mut s = session();
             for x in [6, 14] {
-                run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x,8).x_nm,"y_nm":p(x,8).y_nm,"touching_pins":"separate"}));
+                run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x,8).x_nm,"y_nm":p(x,8).y_nm,"connect_pins":false}));
             }
             draw(&mut s, p(0, 0), p(10, 0));
             let wire = s.project().unwrap().wires[0].clone();
@@ -124,7 +124,7 @@ fn declared_contacts_without_one_unique_component_pin_keep_the_marker_identity()
             let mut s = session();
             if physical_pins == 2 {
                 for x in [6, 14] {
-                    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x,8).x_nm,"y_nm":p(x,8).y_nm,"touching_pins":"separate"}));
+                    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x,8).x_nm,"y_nm":p(x,8).y_nm,"connect_pins":false}));
                 }
             }
             let marker = power(&mut s, p(10, 8));
