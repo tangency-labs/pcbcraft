@@ -476,8 +476,8 @@ fn scales_across_max_sheets_and_six_levels() {
 }
 
 /// Across the combined ERC registry, a sheet interface never acts as a duplicate physical driver:
-/// a clean parent-output to child-input boundary passes all three pin rules, a lone child output
-/// behind an input label triggers only `boundary_direction`, and adding a parent output triggers
+/// a clean parent-output to child-input boundary passes all four pin rules, a lone child output
+/// behind an input label triggers both interface checks, and adding a parent output triggers
 /// `multiply_driven` with exactly the two physical drivers.
 #[test]
 fn erc_run_keeps_boundary_direction_distinct_from_driver_rules() {
@@ -489,6 +489,7 @@ fn erc_run_keeps_boundary_direction_distinct_from_driver_rules() {
     wire(&mut s, child, child_in, "2", json!({"label": format!("label-{sig}")}));
     let clean = erc::run(s.project().unwrap(), s.revision());
     assert_eq!(clean.boundary_direction().unwrap().total_findings, 0);
+    assert_eq!(clean.pin_conflict().unwrap().total_findings, 0);
     assert_eq!(clean.undriven_input().unwrap().total_findings, 0);
     assert_eq!(clean.multiply_driven().unwrap().total_findings, 0);
 
@@ -496,10 +497,19 @@ fn erc_run_keeps_boundary_direction_distinct_from_driver_rules() {
     let sig = add_label(&mut s, child, "SIG", "input", 0);
     let child_drv = place(&mut s, child, 25_400_000);
     wire(&mut s, child, child_drv, "1", json!({"label": format!("label-{sig}")}));
-    let lone = erc::run(s.project().unwrap(), s.revision());
+    let mut lone = erc::run(s.project().unwrap(), s.revision());
     assert_eq!(lone.boundary_direction().unwrap().total_findings, 1);
+    assert_eq!(lone.pin_conflict().unwrap().total_findings, 1);
     assert_eq!(lone.undriven_input().unwrap().total_findings, 0);
     assert_eq!(lone.multiply_driven().unwrap().total_findings, 0, "the interface is not a second physical driver");
+
+    // The last rule yields detail first when the shared response exceeds its frame budget.
+    let frame = json!({"result": erc::budget::current(&lone)});
+    erc::budget::fit(&mut lone, serde_json::to_vec(&frame).unwrap().len() - 1);
+    let trimmed = lone.boundary_direction().unwrap();
+    assert!(trimmed.truncated && trimmed.findings.is_empty());
+    assert_eq!((trimmed.total_findings, trimmed.total_errors), (1, 1));
+    assert_eq!(lone.pin_conflict().unwrap().findings.len(), 1);
 
     let main_drv = place(&mut s, main, 0);
     wire(&mut s, main, main_drv, "1", json!({"sheet_pin": format!("label-{sig}")}));

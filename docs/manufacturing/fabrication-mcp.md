@@ -11,8 +11,26 @@ grow downward, so with no saved origin a board drawn at positive y has negative 
 in the output. To measure such exports from the outline's lower-left corner, which
 gives the board nonnegative coordinates, set
 [`pcb.set_placement_origin`](../automation/board-commands.md#placement-origin) with
-`{"kind":"outline_lower_left"}`; no export configuration is needed. A configured
-`origin` always takes precedence for that run. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
+`{"kind":"outline_lower_left"}`; no export configuration is needed. The corner follows
+the closed contours on the selected outline layers. Omitted open paths and unselected
+layers do not shift the output. If no outline layer is selected, the corner follows
+the board-wide profile. A configured `origin` always takes precedence for that run.
+Pass the same `configuration` to [`pcb.export_assembly`](bom-and-placement.md)
+to measure `Placement.csv` from the same corner or configured origin. Without it,
+assembly uses the board-wide placement origin.
+
+**Upgrading an existing output set:** Regenerate fabrication files and
+`Placement.csv` together. Earlier versions counted open Board Outline paths
+when resolving `outline_lower_left`, even when Gerber omitted those paths.
+On a straight board without footprint outlines, an open path extending left
+of or below the closed profile could therefore shift the old origin. This
+can affect an unchanged board with a saved lower-left origin and no recipe.
+Matching configurations on new exports cannot realign a retained older file.
+If you must replace just one output, verify the old resolved `origin.at` and
+set `configuration.origin` to a `point` with those exact board coordinates
+in nanometres, for example `{"kind":"point","x_nm":-20000000,"y_nm":43000000}`.
+Check the replacement's reported `origin.at` against the old one before use.
+The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
 holes also get a separate non-plated drill file. When drill files are selected and a
 via has a stated [protection](../pcb/via-protection.md#fabrication-output), the set
@@ -20,8 +38,16 @@ also contains `-Via-Protection.csv`, listing those vias with their IPC-4761 type
 mask files write a via's own opening only on the faces its protection leaves
 uncovered. Pad openings and authored mask artwork are written independently and
 can still expose a covered face. Export requires a board setup, a
-resolvable placement origin, and at least one closed Board Outline loop. The Gerber
-profile includes the closed loops and omits open outline paths. Copper zones are
+resolvable placement origin, and at least one closed Board Outline loop.
+
+Without footprint outline paths, Gerber omits open Board Outline paths. If a
+footprint contributes any outline path, even a closed cutout, export rejects
+curves in both open and closed Board Outline drawings. If a footprint contributes
+an open outline segment, all open outline paths must join into closed loops.
+Gerber plots those loops, but an unmatched endpoint even on an unrelated path
+causes export to fail.
+
+Copper zones are
 written from the board's current fill as conductor regions in their layer's copper
 file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). In an edit
 session, export does not pour copper: while the fill is pending, after `pcb.unfill_zones`,
@@ -44,10 +70,12 @@ A tool for holes with a tolerance or press-fit also has
 [`finished_hole`](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
 The rows are built from the same holes as the drill files, so their counts always
 match the files' hits. `fabrication.outline` describes the board edge the outline
-file draws, in the same output frame: `contours` lists every closed Board Outline
-drawing (cut-outs included; open outline lines are not the edge and are left out)
-as its vertices, `min` and `max` are the lower-left and upper-right corners of
-the box enclosing them, `width_nm` and `height_nm` are the overall dimensions,
+file draws, in the same output frame: `contours` lists the vertices of each
+closed loop in the resolved Board Outline, including cut-outs. When a contour
+has curved edges, `arcs` maps its zero-based contour
+index to those edges, each with an `edge` index, output-frame `center` and winding
+`direction`. The `min` and `max` corners include the extrema of those curves;
+`width_nm` and `height_nm` are the overall dimensions,
 and `width_mm` and `height_mm` give them in millimeters rounded to 0.01 mm.
 Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.
@@ -131,6 +159,53 @@ support byte checks. Source identity and design-check freshness are reported in
 `fabrication.run` for saved `recipe` runs and remain unavailable on default or
 inline-`configuration` runs. See [desktop/browser publication limits](../editor-guide.md).
 
+## Inspect a pad's openings
+
+Call `pcb.inspect_pad_openings` with `target: {"footprint":"footprint-1","pad":"1"}`
+(using the IDs from board inspection), `side: "front"` or `"back"`, and `board`
+when needed. The command requires a board setup but does not require a
+manufacturable outline or generate files. It works in read-only sessions without
+changing the revision or undo history, and uses the same opening resolver as
+Gerber fabrication output.
+
+`openings.mask` and `openings.paste` each report:
+
+- `mode`: `"windows"` (2–64 separate paste openings), `"shape"` (explicit single
+  shape override), `"omitted"` (explicitly omitted or closed to empty by a negative
+  process margin/ratio), `"expansion"` (derived from nonzero process mask/paste
+  margin or paste ratio), `"default"` (unexpanded copper-derived default), or
+  `null` when not applicable on that side or for that output kind.
+- `source`: `"board_override"` (from `Footprint.pad_overrides`), `"pad_stack"`
+  (from `RectPad.pad_stack`), `"pad_process"` (from `RectPad.process`),
+  `"footprint_process"` (inherited from `FootprintDefinition.process`), `"default"`
+  (0 nm copper-derived default), or `null` when not applicable. Removing a
+  library omission, shape or window pattern on the board also counts as
+  `"board_override"`, even when the resulting mode is `"default"`.
+- `openings`: an ordered array of resolved opening objects (`[]` when omitted,
+  closed, or not applicable; 1 element for single openings; 2–64 elements for
+  windowed paste), each with `shape` (including variant metadata for polygon and
+  analytic shapes), `center`, `width_nm`, `height_nm`, `corner_radius_nm`, and
+  `bounds` in board nanometers. Analytic openings also include `boundaries`
+  in placed board coordinates, one `outer` loop and an array of `holes` per
+  region. Each edge runs from its `[x,y]` `start_nm` to the next start (wrapping
+  to the first). Arcs also give `center_nm`, `radius_nm` and signed `sweep_rad`
+  (positive counterclockwise).
+- `area_nm2`: integer total opening area in square nanometers (`0` when `openings`
+  is empty; sum of window areas for `"windows"`).
+
+`openings.paste_coverage_ppm` reports paste opening area as integer parts per
+million of the resolved copper land area on that side (`1_000_000` is 100%,
+uncapped for positive expansion, `0` when paste is omitted or closed, and `null`
+when paste does not apply or no copper land exists on that side). Connected
+pad-owned copper artwork counts toward the land area without enlarging inherited
+openings. Ratios above the unsigned 64-bit range use an exact decimal string
+in an object, e.g. `{"status":"overflow","decimal":"25000000000000000000"}`.
+On a copperless side, explicit openings retain their mode and source; empty
+outputs (including explicit omissions) have both fields `null`. Areas use exact
+analytic contours across all pad shapes before rounding, and reflect pad-derived
+openings before Gerber grid quantization; separate authored mask/paste artwork is
+not included.
+
 ## Review a fabrication ZIP
 
 [![Manufacturing workspace showing the LED flasher archive's verified layers, preflight, and drill counts.](../book/images/manufacturing-review.png)](../book/images/manufacturing-review.png)
@@ -145,9 +220,10 @@ Manufacturing flattens circular strokes into display chords against its shared
 1,000,000-mark review budget, so a bare-board ZIP without assembly layers can
 still be refused on open if its total review marks exceed that budget.
 Inspect `views[].manufacturing` for the pending read, verified layer and drill-tool
-details, preflight findings, or an error. A failed read preserves the previous
-package. Use `app.set_fabrication_layer` with the exact member filename to set
-visibility in that pane, and `view.fit` to frame the package.
+details, preflight findings, or an error. The review displays native circular
+Gerber strokes with short segments. A failed read preserves the previous package.
+Use `app.set_fabrication_layer` with the exact member filename to set visibility
+in that pane, and `view.fit` to frame the package.
 
 ## Check connectivity against the schematic
 

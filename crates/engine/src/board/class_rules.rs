@@ -172,6 +172,53 @@ impl Applied {
     }
 }
 
+/// Sparse, symmetric copper minima. Retain the stronger entry when both classes name each other.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PairRules(std::sync::Arc<BTreeMap<(Uuid, Uuid), i64>>);
+
+impl PairRules {
+    pub(super) fn new(project: &Project) -> Self {
+        let mut entries = BTreeMap::new();
+        for class in &project.net_classes().definitions {
+            for (&other, &value) in &class.clearance_to {
+                let key = (class.id.min(other), class.id.max(other));
+                let floor = entries.entry(key).or_insert(value);
+                *floor = (*floor).max(value);
+            }
+        }
+        Self(std::sync::Arc::new(entries))
+    }
+
+    pub(super) fn between(&self, left: &[Uuid], right: &[Uuid], mut floor: i64) -> i64 {
+        if !self.0.is_empty() {
+            for &a in left {
+                for &b in right {
+                    if let Some(&value) = self.0.get(&(a.min(b), a.max(b))) {
+                        floor = floor.max(value);
+                    }
+                }
+            }
+        }
+        floor
+    }
+
+    fn maximum(&self, baseline: i64) -> i64 {
+        self.0.values().copied().fold(baseline, i64::max)
+    }
+}
+
+/// Persistent clearance minimum and deduplicated class IDs for one active zone net, resolved
+/// directly from the net registry even when the net has no projected PCB membership.
+pub(super) fn zone_clearance_rules(view: BoardView<'_>, net: Uuid) -> Result<(i64, Vec<Uuid>), CommandError> {
+    let project = view.project();
+    let classes: BTreeSet<_> =
+        project.net_registry.record(net).into_iter().flat_map(|record| record.class_bindings.iter().map(|binding| binding.class)).collect();
+    let classes: Vec<_> = classes.into_iter().collect();
+    let resolved = project.resolve_net_classes(&classes, Some(view.target))?;
+    let minimum = resolved.values[&Property::ClearanceNm].unwrap_or(view.effective_rules().values.clearance_nm);
+    Ok((minimum, classes))
+}
+
 /// Deduplicated object policies explain each finding/query without copying complete rule
 /// contributions into every geometric pair. Indices are local to this captured result.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -182,7 +229,9 @@ pub struct Context {
     pub(crate) by_object: Vec<Option<usize>>,
     /// Bridge spacing inherits member minima without treating the bridge as a net.
     #[serde(skip)]
-    bridge_clearance: BTreeMap<usize, i64>,
+    bridge_clearance: BTreeMap<usize, (i64, Vec<Uuid>)>,
+    #[serde(skip)]
+    pairs: PairRules,
 }
 
 impl Context {
@@ -205,20 +254,21 @@ impl Context {
         self.policies
             .iter()
             .filter_map(|policy| policy.value(Property::ClearanceNm).ok())
-            .chain(self.bridge_clearance.values().copied())
-            .fold(baseline, net_classes::pair_clearance)
+            .chain(self.bridge_clearance.values().map(|entry| entry.0))
+            .fold(self.pairs.maximum(baseline), net_classes::pair_clearance)
     }
 
     /// The same symmetric spacing rule as #300, without resolving unrelated route preferences.
     pub(crate) fn clearance(&self, left: Option<usize>, right: usize, baseline: i64) -> i64 {
-        let value = |index| {
-            self.bridge_clearance
-                .get(&index)
-                .copied()
-                .or_else(|| self.object(index).and_then(|policy| policy.value(Property::ClearanceNm).ok()))
-                .unwrap_or(baseline)
+        let spacing = |index| {
+            if let Some((value, classes)) = self.bridge_clearance.get(&index) {
+                return (*value, classes.as_slice());
+            }
+            self.object(index).map_or((baseline, &[][..]), |policy| (policy.clearance_nm().unwrap_or(baseline), policy.resolution.classes.as_slice()))
         };
-        net_classes::pair_clearance(left.map_or(baseline, value), value(right))
+        let (a, first) = left.map_or((baseline, &[][..]), spacing);
+        let (b, second) = spacing(right);
+        self.pairs.between(first, second, baseline.max(a).max(b))
     }
 }
 
@@ -324,7 +374,8 @@ impl crate::Session {
 pub(crate) struct NetRules {
     baseline: rules::Effective,
     by_membership: BTreeMap<usize, BTreeSet<Uuid>>,
-    clearances: BTreeMap<usize, i64>,
+    clearances: BTreeMap<usize, (i64, Vec<Uuid>)>,
+    pairs: PairRules,
 }
 
 #[cfg(test)]
@@ -362,7 +413,9 @@ impl NetRules {
                 by_membership.entry(membership).or_default().insert(id);
             }
         }
-        let intent = project.board_intent_memberships();
+        // The caller can supply the first assignment before the board contains any vias.
+        // Resolve its synthetic membership exactly as the candidate geometry will.
+        let intent = if assigned.peek().is_some() { project.accepted_net_memberships() } else { Default::default() };
         for address in assigned {
             #[cfg(test)]
             VIA_TARGETS.set(VIA_TARGETS.get() + 1);
@@ -377,30 +430,62 @@ impl NetRules {
         if by_membership.is_empty() {
             return Ok(None);
         }
-        let mut result = Self { baseline, by_membership, clearances: BTreeMap::new() };
+        let mut result = Self { baseline, by_membership, clearances: BTreeMap::new(), pairs: PairRules::new(project) };
         for (&member, ids) in &result.by_membership {
             let ids: Vec<_> = ids.iter().copied().collect();
             let policy = result.resolve_ids(project, &ids)?.ok_or_else(|| CommandError::InvalidParams("Missing net rule policy.".into()))?;
-            result.clearances.insert(member, policy.value(Property::ClearanceNm)?);
+            result.clearances.insert(member, (policy.clearance_nm()?, policy.resolution.classes));
+        }
+        // Unassigned classes cannot occur on a probe or obstacle in this projection.
+        if result.has_pairs() {
+            let active: BTreeSet<_> = result.clearances.values().flat_map(|entry| entry.1.iter().copied()).collect();
+            std::sync::Arc::make_mut(&mut result.pairs.0).retain(|(a, b), _| active.contains(a) && active.contains(b));
         }
         Ok(Some(result))
     }
 
-    /// Resolve only spacing for probe/overlay memberships without recomputing all dimensions.
-    pub(crate) fn clearance(&self, members: &[usize]) -> i64 {
-        members.iter().filter_map(|member| self.clearances.get(member).copied()).fold(self.baseline.values.clearance_nm, net_classes::pair_clearance)
+    pub(super) fn has_pairs(&self) -> bool {
+        !self.pairs.0.is_empty()
     }
 
-    /// The stricter of board clearance and every captured membership's hard spacing.
-    /// Combining memberships cannot increase this bound: pair clearance uses the maximum.
+    /// Resolve only spacing for probe/overlay memberships without recomputing all dimensions.
+    pub(crate) fn clearance(&self, members: &[usize]) -> i64 {
+        members
+            .iter()
+            .filter_map(|member| self.clearances.get(member).map(|entry| entry.0))
+            .fold(self.baseline.values.clearance_nm, net_classes::pair_clearance)
+    }
+
+    /// Bridge and pour obstacles inherit all classes, not only the strongest unary rule.
+    pub(super) fn classes(&self, members: &[usize]) -> Vec<Uuid> {
+        members.iter().filter_map(|member| self.clearances.get(member)).flat_map(|entry| entry.1.iter().copied()).collect()
+    }
+
+    pub(super) fn between(&self, left: &[usize], right: &[usize]) -> i64 {
+        let mut floor = self.clearance(left).max(self.clearance(right));
+        if self.has_pairs() {
+            for (_, a) in left.iter().filter_map(|member| self.clearances.get(member)) {
+                for (_, b) in right.iter().filter_map(|member| self.clearances.get(member)) {
+                    floor = self.pairs.between(a, b, floor);
+                }
+            }
+        }
+        floor
+    }
+
+    /// Conservative broad phase, including pairs stronger than either unary minimum.
     pub(super) fn max_clearance(&self) -> i64 {
-        self.clearances.values().copied().fold(self.baseline.values.clearance_nm, net_classes::pair_clearance)
+        self.clearances.values().map(|entry| entry.0).fold(self.pairs.maximum(self.baseline.values.clearance_nm), i64::max)
     }
 
     /// Free at most `budget` captured memberships, returning the unused budget. A long-running
     /// job calls this after its last query, so finishing it releases no whole table at once.
     pub(super) fn release(&mut self, mut budget: usize) -> usize {
-        while budget > 0 && (self.by_membership.pop_first().is_some() || self.clearances.pop_first().is_some()) {
+        while budget > 0
+            && (self.by_membership.pop_first().is_some()
+                || self.clearances.pop_first().is_some()
+                || std::sync::Arc::get_mut(&mut self.pairs.0).is_some_and(|pairs| pairs.pop_first().is_some()))
+        {
             budget -= 1;
         }
         budget
@@ -442,7 +527,8 @@ impl NetRules {
     pub(super) fn capture(&self, view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Context, CommandError> {
         let mut context = self.capture_named(view.project(), geometry.items.iter().map(|item| (item.name.clone(), item)))?;
         for index in (0..geometry.items.len()).filter(|&index| geometry.is_tie_bridge(index)) {
-            context.bridge_clearance.insert(index, self.clearance(geometry.spacing_memberships(index)));
+            let members = geometry.spacing_memberships(index);
+            context.bridge_clearance.insert(index, (self.clearance(members), self.classes(members)));
         }
         Ok(context)
     }
@@ -454,7 +540,7 @@ impl NetRules {
         project: &Project,
         items: impl IntoIterator<Item = (String, &'a super::clearance::Object)>,
     ) -> Result<Context, CommandError> {
-        let mut context = Context::default();
+        let mut context = Context { pairs: self.pairs.clone(), ..Context::default() };
         let mut unique = BTreeMap::new();
         for (name, item) in items {
             let ids = self.ids(&item.intended_nets);

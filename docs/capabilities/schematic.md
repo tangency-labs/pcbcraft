@@ -56,6 +56,9 @@
 - Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
+- **Find and Replace…** and `schematic.replace_text` change text in labels, notes, values and
+  fields on one sheet or all of them. The window first shows the changes and names nets the new
+  text joins or splits; the command does so with `dry_run: true`, and edits at once without it. See [find and replace text](../schematic/find-and-replace.md).
 - **Label Pins…** in the Modify menu and the symbol's context menu, and `schematic.label_pins`, add a
   short wire and a local, global or hierarchical label to many pins of one symbol in one undo step.
   Connected, no-connect and blocked pins are left alone and names that join nets are listed. See
@@ -230,11 +233,13 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 without a parent placement. It also warns once per wired or named net with input pins but no
 [driving pin](../automation/board-commands.md#electrical-rules-check). It checks pairs of physical driver types
 against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
-one warning or error per conflicting net, and checks component pins against each distinct side
-of a sheet boundary without counting the interface as another physical driver (if another path
-connects the two sides, ERC checks the shared net once per boundary). Use **Show** to navigate
-to a receiver, a conflicting driver or a conflicting pin at a sheet boundary. Independent
-parent sheet-pin mismatch checks, other pin-type conflicts, missing power drivers,
+one warning or error per conflicting net. Use **Show** to navigate to a receiver
+or a conflicting driver. The `pin_conflict` rule also reports each conflicting type
+pair, including sheet-local interface conflicts, with navigable endpoints.
+The `boundary_direction` rule checks pins reachable from each distinct side of a
+sheet boundary without counting the interface as a physical driver. If another path
+joins the two sides, it checks the shared net once per boundary. **Show** goes to the pin.
+Independent parent sheet-pin mismatch checks, missing power drivers,
 duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).
 

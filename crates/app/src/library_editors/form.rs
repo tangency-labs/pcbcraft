@@ -160,7 +160,7 @@ impl Draft {
         // Shown as its own checkboxes; see `finished_hole`.
         hidden.push("finished_hole");
         if pad {
-            hidden.extend(["copper", "pad_stack", "opposite_copper"]);
+            hidden.extend(["copper", "pad_stack", "opposite_copper", "castellated"]);
             if self.value["pad"]["shape"] != "rounded_rectangle" {
                 hidden.push("corner_radius_nm");
             }
@@ -207,6 +207,20 @@ impl Draft {
                 self.numbers.retain(|path, _| {
                     path != ".pad.drill_nm" && !path.starts_with(".pad.plated_slot.") && !(smd && path.starts_with(".hole.tolerance."))
                 });
+            }
+            if kind == "through_hole" {
+                let mut castellated = self.value["pad"]["castellated"].as_bool().unwrap_or(false);
+                let response = ui.checkbox(&mut castellated, "Castellated");
+                automation::publish(ui, &response, format!("{scope}:castellated"));
+                if response.changed()
+                    && let Some(fields) = self.value["pad"].as_object_mut()
+                {
+                    if castellated {
+                        fields.insert("castellated".into(), json!(true));
+                    } else {
+                        fields.remove("castellated");
+                    }
+                }
             }
         }
         let old_shape = self.value["pad"]["shape"].clone();
@@ -1069,6 +1083,7 @@ fn reconcile_pad_type(pad: &mut Value, kind: &str) {
     }
     if let Some(pad) = pad.as_object_mut() {
         pad.remove("opposite_copper");
+        pad.remove("castellated");
         if let Some(value) = pad.get_mut("pad_stack")
             && let Ok(mut stack) = serde_json::from_value::<PadStack>(value.clone())
         {
@@ -1110,6 +1125,66 @@ mod pad_type_tests {
         let LayerFeature::Shape { land } = &pad.pad_stack.as_ref().unwrap().copper[0].feature else { panic!("expected custom copper") };
         assert_eq!((pad.width_nm, pad.height_nm), (2_400_000, 1_800_000));
         assert_eq!((land.geometry.width_nm, land.geometry.height_nm), (pad.width_nm, pad.height_nm));
+    }
+
+    /// Render the Castellated checkbox only for through-hole pads, toggle true/omitted, and clear on type switches.
+    #[test]
+    fn castellated_checkbox_tracks_through_hole_pad_type() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use pcbcraft_engine::authoring::Primitive;
+
+        let item = Item::new(Kind::Footprint).unwrap();
+        let draft = Draft::new(&item, Some(1), 0);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900., 700.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_definition"), draft);
+
+        // Default pad 1 is SMD, so Castellated is hidden and absent.
+        assert!(h.query_by_label("Castellated").is_none());
+        assert!(h.state().value["pad"].get("castellated").is_none());
+
+        // Switch to Through hole: Castellated appears unchecked, toggles true and omitted via draft.action().
+        h.get_by_role_and_label(egui::Role::ComboBox, "Pad type").click();
+        h.run();
+        h.get_by_label("Through hole").click();
+        h.run();
+        assert!(h.query_by_role_and_label(egui::Role::CheckBox, "Castellated").is_some());
+        assert!(h.state().value["pad"].get("castellated").is_none());
+
+        h.get_by_role_and_label(egui::Role::CheckBox, "Castellated").click();
+        h.run();
+        assert_eq!(h.state().value["pad"]["castellated"], json!(true));
+        let Action::Replace { primitive: Primitive::Pad { pad }, .. } = h.state().action().unwrap() else { panic!("expected updated pad") };
+        assert!(pad.castellated);
+
+        // Unchecking removes the key (never writes explicit false).
+        h.get_by_role_and_label(egui::Role::CheckBox, "Castellated").click();
+        h.run();
+        assert!(h.state().value["pad"].get("castellated").is_none());
+        let Action::Replace { primitive: Primitive::Pad { pad }, .. } = h.state().action().unwrap() else { panic!("expected updated pad") };
+        assert!(!pad.castellated);
+
+        // Re-check, then switch to Plated slot and SMD: checkbox hides and castellated clears in both transitions.
+        for next_type in ["Plated slot", "SMD"] {
+            if next_type == "SMD" {
+                h.get_by_role_and_label(egui::Role::ComboBox, "Pad type").click();
+                h.run();
+                h.get_by_label("Through hole").click();
+                h.run();
+            }
+            h.get_by_role_and_label(egui::Role::CheckBox, "Castellated").click();
+            h.run();
+            assert_eq!(h.state().value["pad"]["castellated"], json!(true));
+
+            h.get_by_role_and_label(egui::Role::ComboBox, "Pad type").click();
+            h.run();
+            h.get_by_label(next_type).click();
+            h.run();
+            assert!(h.query_by_label("Castellated").is_none(), "checkbox should hide on {next_type}");
+            assert!(h.state().value["pad"].get("castellated").is_none(), "castellated should clear on {next_type}");
+            let Action::Replace { primitive: Primitive::Pad { pad }, .. } = h.state().action().unwrap() else { panic!("expected updated pad") };
+            assert!(!pad.castellated);
+        }
     }
 
     /// Tolerance and press-fit are off until chosen, take typed lengths, and go away again
@@ -1191,6 +1266,7 @@ mod pad_type_tests {
     #[test]
     fn pad_stack_type_change_reconciles_incompatible_copper() {
         let pad = json!({
+            "castellated": true,
             "opposite_copper":{"shape":"circle"},
             "pad_stack":{
                 "copper":[
@@ -1210,6 +1286,7 @@ mod pad_type_tests {
             assert_eq!(stack["copper"].as_array().map_or(0, Vec::len), copper_count);
             assert_eq!(stack["mounting_mask"]["kind"], "omitted");
             assert_eq!(draft.get("opposite_copper").is_some(), kind == "through_hole");
+            assert_eq!(draft.get("castellated").is_some(), kind == "through_hole");
         }
     }
 }
@@ -1309,6 +1386,7 @@ mod assembly_label_form_tests {
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                castellated: false,
                 finished_hole: None,
             },
         };
