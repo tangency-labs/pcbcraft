@@ -12450,6 +12450,7 @@ impl Session {
         let mut valued = project.clone();
         Arc::make_mut(&mut valued.components).insert(component.ordinal, component);
         valued.named_graph = Arc::default();
+        valued.sheet_mut().connectivity = Arc::default();
         let mut next = if position != original_position {
             valued.transformed_symbol(
                 &project.symbols[index].id(),

@@ -397,6 +397,25 @@ fn a_turned_pin_connects_to_a_labelled_pin() {
     }
 }
 
+/// A label on the other pin does not connect one that is marked as not connected.
+#[test]
+fn a_marked_pin_does_not_turn_onto_a_labelled_pin() {
+    let mut s = session();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    resistor(&mut s, p(4, 4), json!({})).unwrap();
+    label(&mut s, "GND", p(4, 0));
+    let part = s.project().unwrap().symbols()[1].component_id();
+    for terminal in ["1", "2"] {
+        run(&mut s, crate::no_connect::SET, json!({"target":{"part":part,"terminal":terminal},"marked":true}));
+    }
+    let turn = |s: &mut Session| {
+        let params = json!({"symbol":s.project().unwrap().symbols()[1].id(),"expected_revision":s.revision()});
+        s.apply(ROTATE_SYMBOL, &params).map(|_| ())
+    };
+    let error = refused(&mut s, turn);
+    assert!(error.to_string().contains("no-connect"), "{error}");
+}
+
 /// A power symbol that gets a new Value and a new place in one edit is reviewed under its new name.
 #[test]
 fn a_renamed_power_symbol_lands_under_its_new_name() {
@@ -423,6 +442,8 @@ fn a_renamed_power_symbol_lands_under_its_new_name() {
     let symbol = &s.project().unwrap().symbols()[3];
     let (position, from) = (symbol.position, symbol.pins()[0]);
     let at = Point { x_nm: p(4, 0).x_nm + position.x_nm - from.x_nm, y_nm: position.y_nm - from.y_nm };
+    // As an inspection would leave it.
+    s.project().unwrap().connectivity();
     assert_eq!(refused(&mut s, |s| edit(s, 3, "VCC", at)).details()["reason"], "joins_nets");
     edit(&mut s, 3, "GND", at).unwrap();
     let nets = s.project().unwrap().electrical_connectivity();

@@ -366,6 +366,8 @@ impl Edit {
                     ));
                 }
             }
+            // A name at the point can have joined the pins already, so no link would check this.
+            self.attachments.check(at)?;
             let pairs = fixed.iter().map(|pin| (*pin, landed[0])).chain(landed[1..].iter().map(|pin| (fixed[0], *pin)));
             for (kept, landing) in pairs {
                 let kept = WireEndpoint::Terminal(kept);
