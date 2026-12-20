@@ -458,10 +458,10 @@ fn a_reviewed_paste_selects_what_it_added() {
         let project = h.state().session.snapshot().unwrap();
         let original = project.symbols()[0].id();
         let wires = project.wires().iter().map(|wire| wire.id()).collect();
-        h.state_mut().select(Selection { wires, ..Selection::one_symbol(original) });
+        h.state_mut().select(Selection { wires, ..Selection::one_symbol(original.clone()) });
         h.run();
         let text = copied_text(&mut h);
-        h.state_mut().select(Selection::one_symbol(original));
+        h.state_mut().select(Selection::one_symbol(original.clone()));
         let anchor = pcbcraft_engine::clipboard::Fragment::from_text(&text).unwrap().anchor();
         h.event(Event::Paste(text));
         h.run();
