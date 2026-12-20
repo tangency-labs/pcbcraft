@@ -189,3 +189,17 @@ fn choices_are_read_and_bounded() {
     let many: Vec<Value> = (0..=MAX_CHOICES).map(|n| json!({"name":format!("S{n}")})).collect();
     assert!(parse_choices(&Value::from(many)).is_err());
 }
+
+/// Importing one symbol converts that symbol only, however many the library has (review of
+/// #1471).
+#[test]
+fn importing_one_symbol_converts_only_that_symbol() {
+    use crate::kicad_import::symbol_library::CONVERSIONS;
+    let library = KicadSymbolLibrary::packed(KICAD10).unwrap();
+    assert!(library.symbols().len() > 1);
+    let (manifest, documents) = empty();
+    let before = CONVERSIONS.with(|count| count.get());
+    let outcomes = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &manifest).unwrap();
+    assert_eq!(outcomes[0].1.inspect()["status"], "new");
+    assert_eq!(CONVERSIONS.with(|count| count.get()), before + 1);
+}

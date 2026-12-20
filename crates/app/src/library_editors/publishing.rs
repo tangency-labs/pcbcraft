@@ -171,9 +171,13 @@ pub(crate) enum Completion {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub(crate) struct KicadTarget {
+    /// The destination's registered source ID.
     source: String,
+    /// The destination's registered folder.
     path: String,
+    /// The catalog generation when the import started; a later one refuses adopting the result.
     generation: u64,
+    /// Report what the import would do and write nothing.
     dry_run: bool,
 }
 
@@ -812,6 +816,8 @@ impl PcbApp {
             let result = self.library_editors.publisher.start(ctx, move |_| verify_publication(recovery));
             if result.is_ok() {
                 self.message = None;
+                // The summary named this symbol as unconfirmed; the notice now reports it.
+                self.library_editors.publisher.kicad_import = None;
                 self.library_editors.notice = Some("Verifying the unconfirmed KiCad symbol…".into());
             }
             return result;
@@ -1124,9 +1130,14 @@ impl PcbApp {
                     } else {
                         publisher.package = None;
                     }
+                    let again = match publisher.recovery.as_ref().map(|request| &request.prepared) {
+                        // The next import verifies the symbol and reloads the destination, which
+                        // also adopts the symbols written before it.
+                        Some(Capture::KicadSymbol(_)) => "Import KiCad symbols again to verify the captured symbol before retrying.",
+                        _ => "Publish again to verify the captured revision before retrying.",
+                    };
                     self.library_editors.notice_written = true;
-                    self.library_editors.notice =
-                        Some("Library publisher stopped unexpectedly. Publish again to verify the captured revision before retrying.".into());
+                    self.library_editors.notice = Some(format!("Library publisher stopped unexpectedly. {again}"));
                     return;
                 }
             };
@@ -1540,6 +1551,7 @@ fn publish_kicad_symbols(
                     }
                     Err(Failure::Published(error)) => {
                         entry["status"] = json!("unconfirmed");
+                        entry["reason"] = json!(error);
                         written = true;
                         unconfirmed = Some((request, error));
                     }

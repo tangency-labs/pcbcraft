@@ -204,7 +204,7 @@ impl Batch {
             Some(copy) => copy.clone(),
             None => converted.id.clone(),
         };
-        if !self.reserved_ids.insert(id.clone()) {
+        if self.reserved_ids.contains(&id) {
             return Err(format!("another chosen symbol is imported as `{id}`"));
         }
         let mut document: Value = serde_json::from_str(&converted.text).map_err(|error| error.to_string())?;
@@ -218,6 +218,8 @@ impl Batch {
         let mut text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
         text.push('\n');
         let candidate = symbol_in(manifest, &path, &text)?;
+        // Only a choice that gets an outcome takes its ID; a refused one leaves it to the others.
+        self.reserved_ids.insert(id.clone());
         if choice.copy_as.is_none()
             && let Some(existing) = latest(destination, &id)
         {

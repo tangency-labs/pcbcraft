@@ -1371,6 +1371,7 @@ fn an_unconfirmed_kicad_symbol_is_verified_by_the_next_import() {
         generation: app.session.libraries().generation(),
         prepared: Capture::KicadSymbol(prepared),
     });
+    app.library_editors.publisher.kicad_import = Some(json!({"dry_run":false,"symbols":[{"name":"R_TEST","status":"unconfirmed"}]}));
     let files = std::fs::read_dir(root.join("symbols")).unwrap().count();
     let model = live_command(
         &mut app,
@@ -1392,5 +1393,6 @@ fn an_unconfirmed_kicad_symbol_is_verified_by_the_next_import() {
     finish(&mut app, &ctx);
     assert_eq!(app.library_editors.notice.as_deref(), Some("Saved R_TEST to the library."));
     assert!(app.library_editors.publisher.recovery.is_none());
+    assert!(app.library_editors.publisher.inspect()["kicad_import"].is_null());
     assert_eq!(std::fs::read_dir(root.join("symbols")).unwrap().count(), files);
 }

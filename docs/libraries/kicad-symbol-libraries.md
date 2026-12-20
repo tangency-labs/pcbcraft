@@ -154,7 +154,9 @@ a registered writable native library, in the desktop app:
 | `dry_run` | `true` reports what the import would do and writes nothing |
 
 The library is read and the symbols are converted and written on a worker. Each
-chosen symbol gets one status in `library_editors.publication.kicad_import`:
+chosen symbol gets an entry in `library_editors.publication.kicad_import` with
+its `name`, its `status`, the native `id` where it has one, the record's `file`
+for a new symbol and the `reason` of a refusal, failed or unconfirmed write:
 
 | Status | Meaning |
 | --- | --- |
@@ -165,7 +167,7 @@ chosen symbol gets one status in `library_editors.publication.kicad_import`:
 | `refused` | Not imported, with the `reason` |
 | `not_written` | Its write failed before it became visible, with the `reason`; the import went on |
 | `unconfirmed` | It may be visible, but its write isn't confirmed; the import stopped there |
-| `not_attempted` | Chosen after an `unconfirmed` symbol |
+| `not_attempted` | Not tried: chosen after an `unconfirmed` symbol, or the app stopped waiting for the import |
 
 Each imported symbol is an ordinary native symbol in format
 `pcbcraft-symbol/9`. Its `source` record keeps where it came from: `kind` is
@@ -186,7 +188,8 @@ when its `copy_as` isn't a valid native ID or is already used in the
 destination, and when another chosen symbol is imported under the same ID.
 
 While a symbol is `unconfirmed`, the next call verifies that symbol and imports
-nothing else, and other publications are refused until it is verified.
+nothing else, and other publications are refused until it is verified. The
+summary is cleared when the verification starts; the notice reports its result.
 
 ## Coverage
 
