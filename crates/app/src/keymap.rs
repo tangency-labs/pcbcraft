@@ -1156,7 +1156,7 @@ impl Keymap {
     /// (so a macOS `Ctrl+Cmd` press never bypasses) is also tried with `Ctrl` stripped, always in
     /// [`MatchMode::Logical`] whatever `options.mode` is; that retry is skipped when the full
     /// chord is reserved, held exactly by a clashing action, or accepted by another clashing
-    /// action ([`Self::claimed_by_other`]). Only the matched event is touched: an
+    /// action ([`Self::claimed_by_other`]) while `id` is not bound to exactly the stripped chord. Only the matched event is touched: an
     /// `AltRight` transition is kept and marked as a repeat (so later scans keep its AltGr
     /// history) instead of being removed.
     fn consume_with(&self, input: &mut egui::InputState, id: &str, options: ConsumeOptions<'_>) -> bool {
@@ -1187,11 +1187,14 @@ impl Keymap {
             }
             if ctrl_bypass && !chord_key.from_altgr() && normalized.ctrl && !normalized.mac_cmd {
                 let full_chord = key_name(*key, normalized);
+                let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
+                // Alt+Comma with Ctrl held is nearer to an Alt+Comma binding than to a Ctrl+Comma one,
+                // which would have to ignore Alt.
+                let exact = || self.matches_key_event_with(id, *key, stripped, MatchMode::Exact, ignore, mac);
                 if !is_reserved(&full_chord)
                     && !self.has_clashing_exact_binding(id, &full_chord, ignore)
-                    && !self.claimed_by_other(id, *key, normalized, ignore, mac, cfg!(target_arch = "wasm32"))
+                    && (exact() || !self.claimed_by_other(id, *key, normalized, ignore, mac, cfg!(target_arch = "wasm32")))
                 {
-                    let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
                     if self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore, mac) {
                         matched_index = Some(index);
                         break;
@@ -3384,6 +3387,12 @@ mod tests {
         assert!(alone.consume_in_input_on(&mut input, BOARD_BACK_LAYER, false, true, &[]), "unclaimed Ctrl+Shift+J still bypasses");
         let mut input = input_with(vec![pressed(egui::Key::PageUp, CTRL)]);
         assert!(Keymap::default().consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true, &[]));
+        // Preferences on Ctrl+Comma would also accept extra Alt, but Alt+Comma is bound exactly.
+        let ctrl_alt = egui::Modifiers { alt: true, ..CTRL };
+        let mut input = input_with(vec![pressed(egui::Key::Comma, ctrl_alt)]);
+        assert!(Keymap::default().consume_in_input_on(&mut input, BOARD_GAP_DOWN, false, true, &[]));
+        let mut input = input_with(vec![pressed(egui::Key::Comma, CTRL)]);
+        assert!(!Keymap::default().consume_in_input_on(&mut input, BOARD_RADIUS_DOWN, false, true, &[]), "Ctrl+Comma stays with Preferences");
     }
 
     #[test]
