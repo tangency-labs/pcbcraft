@@ -640,6 +640,9 @@ impl PcbApp {
             Dialog::ArtworkImport(edit) => {
                 self.views.bind(edit.view);
             }
+            Dialog::OutlinePreview { view, .. } => {
+                self.views.bind(*view);
+            }
             Dialog::TestPoints(edit) => {
                 self.views.bind(edit.view);
             }
@@ -806,13 +809,14 @@ impl PcbApp {
             self.begin_project_close(ctx);
             return;
         }
-        let report = match &self.dialog {
+        let dialog_view = match &self.dialog {
             Dialog::Statistics(report) => Some(report.view),
             Dialog::FabricationCheck(edit) => Some(edit.view),
+            Dialog::OutlinePreview { view, .. } => Some(*view),
             _ => None,
         };
-        let report = report.is_some_and(|view| self.views.owner(view) == Some(host));
-        let close_dialog = report || self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
+        let owned = dialog_view.is_some_and(|view| self.views.owner(view) == Some(host));
+        let close_dialog = owned || self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
         let next = if host == self.views.main { self.views.hosts.keys().copied().find(|id| *id != host) } else { Some(self.views.main) };
         if let Some(next) = next {
             self.bind_editor_host(next);
