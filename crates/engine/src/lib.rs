@@ -5421,7 +5421,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: SET_OUTLINE_DIMENSION,
         title: "Set Outline Dimension",
-        summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
+        summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. With arc edges only the width and height can be set: straight edges along that axis change length and every radius stays. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
