@@ -987,7 +987,7 @@ fn validate_with_hierarchy(
             return Err("Alternate parts require split project format 76.".into());
         }
         if record.bom_parts.is_some() {
-            return Err("BOM-only parts require split project format 79.".into());
+            return Err(format!("BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}."));
         }
         if record.no_connects.is_some() {
             return Err("No-connect intent requires the split marker format.".into());
