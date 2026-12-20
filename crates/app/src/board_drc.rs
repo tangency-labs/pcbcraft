@@ -39,6 +39,23 @@ impl Ran {
 /// the board.
 pub(super) const OUT_OF_DATE: &str = "This check is out of date. Run it again to inspect its findings.";
 
+/// Preserve one finding across edits, not a position or an obsolete snapshot.
+#[derive(Debug)]
+struct Bookmark {
+    board: BoardTarget,
+    opening: u64,
+    filter: Filter,
+    kind: Kind,
+    items: Vec<String>,
+    at: Point,
+}
+
+impl Bookmark {
+    fn find(&self, report: &Report) -> Option<usize> {
+        report.violations.iter().position(|row| row.kind == self.kind && row.items == self.items && row.at == self.at).map(|i| report.offset + i)
+    }
+}
+
 /// Per-view DRC state: whether the card is open, the last result and the focused finding, by
 /// its global position in the canonical finding order.
 #[derive(Debug)]
@@ -46,6 +63,12 @@ pub(super) struct Drc {
     pub(super) open: bool,
     collapsed: bool,
     pub(super) rect: Rect,
+    pub(super) panel: workspace::panels::Panel,
+    pub(super) canvas: Rect,
+    pub(super) uncovered: Option<Rect>,
+    bookmark: Option<Bookmark>,
+    restoring: bool,
+    opening: u64,
     result: Option<Ran>,
     focus: Option<usize>,
     draft: Filter,
@@ -73,6 +96,12 @@ impl Default for Drc {
             open: false,
             collapsed: false,
             rect: Rect::NOTHING,
+            panel: workspace::panels::Panel::new(workspace::panels::Position::Right),
+            canvas: Rect::NOTHING,
+            uncovered: None,
+            bookmark: None,
+            restoring: false,
+            opening: 0,
             result: None,
             focus: None,
             draft: Filter::default(),
@@ -201,6 +230,7 @@ impl Drc {
     }
 
     fn filter_section(&mut self, ui: &mut Ui, header: &str, view: crate::ViewId) -> bool {
+        let apply = self.net_controls(ui);
         pcbcraft_chrome::controls::named_collapsing_unindented(
             ui,
             "finding_filters",
@@ -209,10 +239,11 @@ impl Drc {
             None,
             format!("board_drc:{}:filters", view.0),
             |ui| self.filters(ui),
-        ) == Some(true)
+        );
+        apply
     }
 
-    fn filters(&mut self, ui: &mut Ui) -> bool {
+    fn filters(&mut self, ui: &mut Ui) {
         let severities = &mut self.draft.severities;
         ui.horizontal_wrapped(|ui| {
             ui.label("Severity");
@@ -249,6 +280,9 @@ impl Drc {
                 }
             }
         });
+    }
+
+    fn net_controls(&mut self, ui: &mut Ui) -> bool {
         properties::text_hint(ui, "Net", &mut self.net, "Exact name");
         let mut apply = false;
         ui.horizontal_wrapped(|ui| {
@@ -285,7 +319,13 @@ impl Drc {
     /// interactive path.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
         self.destination = None;
-        self.request(session, target, Vec::new(), self.criteria())
+        let filter = self.criteria();
+        self.opening = session.history_root_revision();
+        self.restoring = self.bookmark.as_ref().is_some_and(|b| b.board == target && b.opening == self.opening && b.filter == filter);
+        if !self.restoring {
+            self.bookmark = None;
+        }
+        self.request(session, target, Vec::new(), filter)
     }
 
     /// List another page of the displayed result by running the same check job after the last
@@ -337,6 +377,7 @@ impl Drc {
             self.generation = self.generation.wrapping_add(1);
             self.waiting = false;
             self.destination = None;
+            self.restoring = false;
             self.notice = Some("Check canceled".into());
             self.focus = None;
             let cancel_deferred_frame = self.deferred_frame_hint;
@@ -380,6 +421,19 @@ impl Drc {
                 match completion.report {
                     Ok(Some(report)) => {
                         self.destination = destination.filter(|&index| index < report.total);
+                        if self.restoring {
+                            self.destination = self.bookmark.as_ref().and_then(|b| b.find(&report));
+                            if self.destination.is_some() || report.next.is_none() {
+                                self.restoring = false;
+                                if self.destination.is_none() {
+                                    self.bookmark = None;
+                                    self.destination = (report.total > 0).then_some(report.offset);
+                                }
+                            } else {
+                                // Continue through the existing page action, one job at a time.
+                                self.destination = report.next_offset;
+                            }
+                        }
                         self.reset_scroll = true;
                         let trail = std::mem::take(&mut self.requested);
                         self.result = Some(Ran { source: completion.source, report, trail });
@@ -403,6 +457,17 @@ impl Drc {
     /// Record read-only cues for the most recently focused finding.
     fn set_focus_hints(&mut self, index: usize, hidden_layers_hint: Option<String>, hidden_layers: &BTreeSet<String>, deferred_frame_hint: bool) {
         self.focus = Some(index);
+        self.bookmark = self.result.as_ref().and_then(|ran| {
+            let row = ran.report.violations.get(index.checked_sub(ran.report.offset)?)?;
+            Some(Bookmark {
+                board: ran.source.target(),
+                opening: self.opening,
+                filter: ran.report.filter.clone(),
+                kind: row.kind,
+                items: row.items.clone(),
+                at: row.at,
+            })
+        });
         self.hidden_layers_hint = hidden_layers_hint;
         self.hidden_layers_synced = Some(hidden_layers.clone());
         self.deferred_frame_hint = deferred_frame_hint;
@@ -521,10 +586,16 @@ impl Drc {
                     0 => String::new(),
                     count => format!(", {count} waived"),
                 };
-                match ran.report.overall.total {
+                let status = match ran.report.overall.total {
                     0 => format!("DRC clean{waived}"),
                     1 => format!("DRC 1 issue{waived}"),
                     total => format!("DRC {total} issues{waived}"),
+                };
+                if self.collapsed || ran.report.filter.active() {
+                    let overall = &ran.report.overall;
+                    format!("{status} · {} errors · {} warnings · {} matches", overall.errors, overall.warnings, ran.report.total)
+                } else {
+                    status
                 }
             }
             _ => "DRC not run".into(),
@@ -553,6 +624,10 @@ impl Drc {
             return None;
         }
         Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
+    }
+
+    pub(super) fn focused(&self) -> Option<usize> {
+        self.open.then_some(self.focus).flatten()
     }
 
     /// Start a waiver for the finding at a global position of the current result for `board`,
@@ -598,199 +673,217 @@ impl Drc {
         let mut action = Action::None;
         let mut close = false;
         let mut cancel_deferred_frame = false;
-        let width = if area.width() < 600. { area.width() } else { 300. };
-        let (rect, collapse) = workspace::floating_card_width(ui, ui.scope_id().with("board_drc"), "DRC", area, self.collapsed, true, width, |ui| {
-            properties::inspector_body(ui);
-            ui.horizontal(|ui| {
-                if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
-                    cancel_deferred_frame |= self.cancel();
+        let mut panel = std::mem::take(&mut self.panel);
+        let (rect, collapse, header_close) =
+            panel.show_responsive(ui, ui.scope_id().with("board_drc"), "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", |ui| {
+                ui.horizontal(|ui| {
+                    if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
+                        cancel_deferred_frame |= self.cancel();
+                    }
+                    if pcbcraft_chrome::controls::button(ui, "Run again").clicked() {
+                        action = Action::Rerun;
+                    }
+                    if pcbcraft_chrome::controls::button(ui, "Close").clicked() {
+                        close = true;
+                    }
+                });
+                if self.waiting {
+                    if let Some(progress) = self.queue.progress() {
+                        ui.label(progress.stage);
+                        let fraction = progress.completed as f32 / progress.total.max(1) as f32;
+                        pcbcraft_chrome::controls::progress(ui, "drc", fraction);
+                    }
+                } else if let Some(notice) = &self.notice {
+                    ui.label(shell::dim(notice));
                 }
-                if pcbcraft_chrome::controls::button(ui, "Run again").clicked() {
+                let Some(ran) = self.result.as_ref().filter(|ran| ran.current(session, board)) else {
+                    if !self.waiting && self.notice.is_none() {
+                        ui.label(shell::dim("Not run"));
+                    }
+                    return;
+                };
+                let report = &ran.report;
+                let overall = &report.overall;
+                let status = if overall.passed { "Clean" } else { "Not passed" };
+                let short = area.height() < 300.;
+                let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
+                ui.label(format!("{status} · {} errors · {} warnings{incomplete}", overall.errors, overall.warnings));
+                let count = report.filter.kinds.len() + report.filter.nets.len() + report.filter.severities.len();
+                let header = if count == 0 { "Finding filters".to_owned() } else { format!("Finding filters ({count})") };
+                // Keep the first row reachable even when a split pane only has room for
+                // the summary and navigation. The card itself scrolls to the controls.
+                if !short && self.filter_section(ui, &header, view) {
                     action = Action::Rerun;
                 }
-                if pcbcraft_chrome::controls::button(ui, "Close").clicked() {
-                    close = true;
-                }
-            });
-            if self.waiting {
-                if let Some(progress) = self.queue.progress() {
-                    ui.label(progress.stage);
-                    let fraction = progress.completed as f32 / progress.total.max(1) as f32;
-                    pcbcraft_chrome::controls::progress(ui, "drc", fraction);
-                }
-            } else if let Some(notice) = &self.notice {
-                ui.label(shell::dim(notice));
-            }
-            let Some(ran) = self.result.as_ref().filter(|ran| ran.current(session, board)) else {
-                if !self.waiting && self.notice.is_none() {
-                    ui.label(shell::dim("Not run"));
-                }
-                return;
-            };
-            let report = &ran.report;
-            let overall = &report.overall;
-            let status = if overall.passed { "Clean" } else { "Not passed" };
-            let short = area.height() < 360.;
-            if short {
-                ui.label(format!("{status} · {} matching of {} overall", report.total, overall.total));
-            } else {
-                ui.label(format!("{status} · {} errors · {} warnings", overall.errors, overall.warnings));
-                ui.label(format!("{} matching of {} overall", report.total, overall.total));
-            }
-            let header = if report.filter.active() { "Finding filters (active)" } else { "Finding filters" };
-            // Keep the first row reachable even when a split pane only has room for
-            // the summary and navigation. The card itself scrolls to the controls.
-            if !short && self.filter_section(ui, header, view) {
-                action = Action::Rerun;
-            }
-            let Some(ran) = &self.result else { return };
-            let report = &ran.report;
-            let mut rules = format!(
-                "Clearance {} · track ≥ {} · edge {} · ring ≥ {}",
-                units::label(report.rules.clearance_nm, unit),
-                units::label(report.rules.min_track_width_nm, unit),
-                units::label(report.rules.edge_clearance_nm, unit),
-                units::label(report.rules.min_annular_ring_nm, unit),
-            );
-            for (name, value) in [
-                ("hole to hole", report.hole_spacing.hole_to_hole_nm),
-                ("hole to copper", report.hole_spacing.hole_to_copper_nm),
-                ("mask sliver", report.solder_mask.min_mask_sliver_nm),
-            ] {
-                if let Some(value) = value {
-                    rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
-                }
-            }
-            if let Some(hint) = &self.hidden_layers_hint {
-                ui.label(shell::dim(hint));
-            }
-            if self.deferred_frame_hint {
-                ui.label(shell::dim(NARROW_PANE_HINT));
-            }
-            if report.offset > 0 || report.next_offset.is_some() {
-                let pageable = !self.waiting;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(page_range(report));
-                    let previous = pcbcraft_chrome::controls::named_button(
-                        ui,
-                        pageable && !ran.trail.is_empty(),
-                        "Previous page",
-                        format!("board_drc:{}:page:previous", view.0),
-                    );
-                    if previous.clicked() {
-                        let mut trail = ran.trail.clone();
-                        trail.pop();
-                        action = Action::Page { trail };
+                let Some(ran) = &self.result else { return };
+                let report = &ran.report;
+                let mut rules = format!(
+                    "Clearance {} · track ≥ {} · edge {} · ring ≥ {}",
+                    units::label(report.rules.clearance_nm, unit),
+                    units::label(report.rules.min_track_width_nm, unit),
+                    units::label(report.rules.edge_clearance_nm, unit),
+                    units::label(report.rules.min_annular_ring_nm, unit),
+                );
+                for (name, value) in [
+                    ("hole to hole", report.hole_spacing.hole_to_hole_nm),
+                    ("hole to copper", report.hole_spacing.hole_to_copper_nm),
+                    ("mask sliver", report.solder_mask.min_mask_sliver_nm),
+                ] {
+                    if let Some(value) = value {
+                        rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
                     }
-                    let next = pcbcraft_chrome::controls::named_button(
-                        ui,
-                        pageable && report.next.is_some(),
-                        "Next page",
-                        format!("board_drc:{}:page:next", view.0),
-                    );
-                    if next.clicked()
-                        && let Some(cursor) = &report.next
-                    {
-                        action = Action::Page { trail: ran.trail.iter().cloned().chain([cursor.clone()]).collect() };
-                    }
-                });
-            }
-            let enabled = !self.waiting && report.total > 0;
-            let mut scroll_to = None;
-            ui.add_enabled_ui(enabled, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let previous = pcbcraft_chrome::controls::button(ui, "Previous").on_hover_text("Previous finding");
-                    ui.label(format!("{} of {}", self.focus.map_or(0, |index| index + 1), report.total));
-                    let next = pcbcraft_chrome::controls::button(ui, "Next").on_hover_text("Next finding");
-                    if !enabled || !matches!(action, Action::None) {
-                        return;
-                    }
-                    let back = previous.clicked();
-                    let forward = next.clicked();
-                    let target = self.destination.take().or_else(|| {
-                        if !back && !forward {
-                            return None;
-                        }
-                        step_index(self.focus, report.offset, report.violations.len(), report.total, !back)
-                    });
-                    let Some(index) = target else { return };
-                    if let Some(row) = index.checked_sub(report.offset).and_then(|i| report.violations.get(i)) {
-                        self.waiver = None;
-                        scroll_to = Some(index);
-                        action = Action::Focus { at: row.at, board: ran.source.target(), index };
-                    } else {
-                        // A backwards wrap from the first page may not have a last-page cursor
-                        // yet. Follow one bounded request at a time until that row is listed.
-                        let mut trail = ran.trail.clone();
-                        if index == 0 {
-                            trail.clear();
-                        } else if index < report.offset {
+                }
+                if let Some(hint) = &self.hidden_layers_hint {
+                    ui.label(shell::dim(hint));
+                }
+                if self.deferred_frame_hint {
+                    ui.label(shell::dim(NARROW_PANE_HINT));
+                }
+                if report.offset > 0 || report.next_offset.is_some() {
+                    let pageable = !self.waiting;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(page_range(report));
+                        let previous = pcbcraft_chrome::controls::named_button(
+                            ui,
+                            pageable && !ran.trail.is_empty(),
+                            "Previous page",
+                            format!("board_drc:{}:page:previous", view.0),
+                        );
+                        if previous.clicked() {
+                            let mut trail = ran.trail.clone();
                             trail.pop();
-                        } else if let Some(next) = &report.next {
-                            trail.push(next.clone());
+                            action = Action::Page { trail };
+                        }
+                        let next = pcbcraft_chrome::controls::named_button(
+                            ui,
+                            pageable && report.next.is_some(),
+                            "Next page",
+                            format!("board_drc:{}:page:next", view.0),
+                        );
+                        if next.clicked()
+                            && let Some(cursor) = &report.next
+                        {
+                            action = Action::Page { trail: ran.trail.iter().cloned().chain([cursor.clone()]).collect() };
+                        }
+                    });
+                }
+                let enabled = !self.waiting && report.total > 0;
+                let mut scroll_to = None;
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let previous = pcbcraft_chrome::controls::button(ui, "Previous").on_hover_text("Previous finding");
+                        let position = self.focus.map_or(0, |index| index + 1);
+                        if report.total == 0 {
+                            ui.label(format!("0 matching of {} total", report.overall.total));
                         } else {
+                            ui.label(format!("{position} of {}", report.total));
+                            ui.label(format!("matches · {} total", report.overall.total));
+                        }
+                        let next = pcbcraft_chrome::controls::button(ui, "Next").on_hover_text("Next finding");
+                        if !enabled || !matches!(action, Action::None) {
                             return;
                         }
-                        self.destination = Some(index);
-                        action = Action::Page { trail };
+                        let back = previous.clicked();
+                        let forward = next.clicked();
+                        let target = self.destination.take().or_else(|| {
+                            if !back && !forward {
+                                return None;
+                            }
+                            step_index(self.focus, report.offset, report.violations.len(), report.total, !back)
+                        });
+                        let Some(index) = target else { return };
+                        if let Some(row) = index.checked_sub(report.offset).and_then(|i| report.violations.get(i)) {
+                            self.waiver = None;
+                            scroll_to = Some(index);
+                            action = Action::Focus { at: row.at, board: ran.source.target(), index };
+                        } else {
+                            // A backwards wrap from the first page may not have a last-page cursor
+                            // yet. Follow one bounded request at a time until that row is listed.
+                            let mut trail = ran.trail.clone();
+                            if index == 0 {
+                                trail.clear();
+                            } else if index < report.offset {
+                                trail.pop();
+                            } else if let Some(next) = &report.next {
+                                trail.push(next.clone());
+                            } else {
+                                return;
+                            }
+                            self.destination = Some(index);
+                            action = Action::Page { trail };
+                        }
+                    });
+                });
+                // Manual page turns and new filters start at the first row, even after
+                // stepping backwards scrolled this page to its last finding.
+                let list_height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 28.).max(56.);
+                let mut list = egui::ScrollArea::vertical().id_salt("board_drc_list").min_scrolled_height(0.).max_height(list_height);
+                if std::mem::take(&mut self.reset_scroll) {
+                    list = list.vertical_scroll_offset(0.);
+                }
+                list.show(ui, |ui| {
+                    for (position, violation) in report.violations.iter().enumerate() {
+                        let index = report.offset + position;
+                        let text = format!("{} · {}", label(violation.kind), violation.message);
+                        let row = ui.add_enabled(!self.waiting, egui::Button::selectable(self.focus == Some(index), text));
+                        automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
+                        if scroll_to == Some(index) {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() && !self.waiting {
+                            self.destination = None;
+                            self.focus = Some(index);
+                            self.waiver = None;
+                            action = Action::Focus { at: violation.at, board: ran.source.target(), index };
+                        }
+                        if self.focus == Some(index)
+                            && violation.can_be_waived()
+                            && pcbcraft_chrome::controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0)).clicked()
+                        {
+                            action = Action::Waive { index };
+                        }
+                    }
+                    let usable = !self.waiting;
+                    let before = self.waiver;
+                    let picked = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver);
+                    // Selecting any waiver row, stale ones included, ends the finding's focus and its Waive… control.
+                    if picked.is_some() || self.waiver != before {
+                        self.focus = None;
+                        self.bookmark = None;
+                    }
+                    if let Some(picked) = picked {
+                        action = picked;
                     }
                 });
+                let revision = ran.source.revision();
+                let summary: Vec<_> = report.overall.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
+                if short && self.filter_section(ui, &header, view) {
+                    action = Action::Rerun;
+                }
+                pcbcraft_chrome::controls::named_collapsing_unindented(
+                    ui,
+                    "drc_details",
+                    "Details",
+                    false,
+                    None,
+                    format!("board_drc:{}:details", view.0),
+                    |ui| {
+                        if !summary.is_empty() {
+                            ui.label(format!("Overall: {}", summary.join(", ")));
+                        }
+                        ui.label(shell::dim(format!("Revision {revision}")));
+                        ui.label(shell::dim(rules));
+                    },
+                );
             });
-            // Manual page turns and new filters start at the first row, even after
-            // stepping backwards scrolled this page to its last finding.
-            let mut list = egui::ScrollArea::vertical().id_salt("board_drc_list").max_height(320.);
-            if std::mem::take(&mut self.reset_scroll) {
-                list = list.vertical_scroll_offset(0.);
-            }
-            list.show(ui, |ui| {
-                for (position, violation) in report.violations.iter().enumerate() {
-                    let index = report.offset + position;
-                    let text = format!("{} · {}", label(violation.kind), violation.message);
-                    let row = ui.add_enabled(!self.waiting, egui::Button::selectable(self.focus == Some(index), text));
-                    automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
-                    if scroll_to == Some(index) {
-                        row.scroll_to_me(Some(egui::Align::Center));
-                    }
-                    if row.clicked() && !self.waiting {
-                        self.destination = None;
-                        self.focus = Some(index);
-                        self.waiver = None;
-                        action = Action::Focus { at: violation.at, board: ran.source.target(), index };
-                    }
-                    if self.focus == Some(index)
-                        && violation.can_be_waived()
-                        && pcbcraft_chrome::controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0)).clicked()
-                    {
-                        action = Action::Waive { index };
-                    }
-                }
-                let usable = !self.waiting;
-                let before = self.waiver;
-                let picked = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver);
-                // Selecting any waiver row, stale ones included, ends the finding's focus and its Waive… control.
-                if picked.is_some() || self.waiver != before {
-                    self.focus = None;
-                }
-                if let Some(picked) = picked {
-                    action = picked;
-                }
-            });
-            let revision = ran.source.revision();
-            let summary: Vec<_> = report.overall.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
-            if short && self.filter_section(ui, header, view) {
-                action = Action::Rerun;
-            }
-            if !summary.is_empty() {
-                ui.label(format!("Overall: {}", summary.join(", ")));
-            }
-            ui.label(shell::dim(format!("Revision {revision}")));
-            ui.label(shell::dim(rules));
-        });
+        self.panel = panel;
         self.rect = rect;
         if collapse {
             self.collapsed = !self.collapsed;
         }
-        if close {
+        if close || header_close {
+            self.bookmark = None;
+            self.restoring = false;
             cancel_deferred_frame |= self.deferred_frame_hint;
             cancel_deferred_frame |= self.cancel();
             self.clear_focus_hints();

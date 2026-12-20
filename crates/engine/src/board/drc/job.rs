@@ -106,8 +106,8 @@ impl Session {
             Some(view) => Findings::with_waivers(page, view),
             None => Findings::new(page),
         };
-        CheckJob {
-            source: CheckSource {
+        CheckJob::start(
+            CheckSource {
                 fill_authority: fill.authority,
                 fill_slot_stamp: fill.stamp,
                 snapshot,
@@ -117,6 +117,22 @@ impl Session {
                 target,
                 effective,
             },
+            found,
+            fill.worker,
+            fill.ready,
+        )
+    }
+}
+
+impl CheckJob {
+    fn start(
+        source: CheckSource,
+        found: Findings,
+        zone_worker: Option<super::super::fill::FillJob>,
+        zone_fill: Option<std::sync::Arc<super::super::fill::Fill>>,
+    ) -> Self {
+        Self {
+            source,
             phase: 0,
             lands: Vec::new(),
             builder: None,
@@ -143,9 +159,9 @@ impl Session {
             parallel_check: None,
             mask_check: None,
             report: None,
-            zone_worker: fill.worker,
+            zone_worker,
             zone_problems: None,
-            zone_fill: fill.ready,
+            zone_fill,
         }
     }
 }
@@ -359,6 +375,9 @@ impl CheckJob {
                         // No job was captured for empty or explicitly unfilled boards.
                         super::super::fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into())
                     };
+                    if self.found.resolving() {
+                        self.zone_problems = Some(problems.clone());
+                    }
                     BoardView::add_zone_problems(problems, &mut self.found);
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);
@@ -501,6 +520,16 @@ impl CheckJob {
             }
             14 => {
                 view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
+                if let Some(page) = self.found.replay() {
+                    // Reuse the exact captured material and diagnostics. The second pass
+                    // remains cancellable and consumes the same step budgets as the first.
+                    let mut found = Findings::with_waivers(page, view);
+                    found.filter = std::mem::take(&mut self.found.filter);
+                    let mut replay = Self::start(self.source.clone(), found, None, self.zone_fill.take());
+                    replay.zone_problems = self.zone_problems.take();
+                    *self = replay;
+                    return false;
+                }
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = (!report.filter.active()).then_some(report.total);
                 self.report = Some(report);

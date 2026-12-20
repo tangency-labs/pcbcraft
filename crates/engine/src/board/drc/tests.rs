@@ -249,6 +249,42 @@ fn filtered_clearance_pages_match_across_reruns() {
     assert_eq!(run(json!({"kinds":["clearance","short"],"nets":["missing","N1"]}))["violations"], all["violations"]);
 }
 
+/// The short's UUIDs alone would overflow the wire limit. The continuation must
+/// recover its full key, not compare a digest or truncated prefix against item IDs.
+#[test]
+fn filtered_large_short_cursor_replays_in_command_and_job() {
+    use super::short_tests::{Bridge, bridged_split_with};
+    let s = bridged_split_with(Bridge::Track, |s, start| {
+        let layer = copper_layers(s)[0];
+        for chunk in 0..2 {
+            let points: Vec<_> = (0..=200)
+                .map(|i| {
+                    let step = chunk * 200 + i;
+                    Point { x_nm: start.x_nm + step * 500_000, y_nm: start.y_nm + (step % 2) * 500_000 }
+                })
+                .collect();
+            s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":s.revision()})).unwrap();
+        }
+    });
+    let mut params = json!({"kinds":["short","track_width"],"min_track_width_nm":300_000});
+    let all = s.check_design(&params).unwrap();
+    let rows = all["violations"].as_array().unwrap();
+    assert_eq!(rows[0]["kind"], "short");
+    assert!(rows[0]["items"].as_array().unwrap().len() >= 400);
+    params["limit"] = json!(1);
+    let first = s.check_design(&params).unwrap();
+    assert!(first["next"].as_str().unwrap().len() <= MAX_CURSOR_LEN);
+    params["after"] = first["next"].clone();
+    params["limit"] = json!(MAX_LISTED);
+    let rest = s.check_design(&params).unwrap();
+    assert_eq!(rest["offset"], 1);
+    assert_eq!(rest["violations"], json!(&rows[1..]));
+    assert!(rest["next"].is_null());
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(4096) {}
+    assert_eq!(json!(job.take_report()), rest);
+}
+
 /// A width row names only a via-free track, but either accepted shorted membership matches.
 #[test]
 fn exact_net_matches_both_memberships_of_a_via_free_track() {

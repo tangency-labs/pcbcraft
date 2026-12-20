@@ -1,10 +1,15 @@
 //! Physical component surfaces shared by the desktop raster and ray-traced views.
+#[cfg(not(target_arch = "wasm32"))]
 mod cache;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::model_preview::geometry;
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) use cache::Cache as MeshCache;
+#[cfg(not(target_arch = "wasm32"))]
+use pcbcraft_engine::Project;
+#[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::library::parts::ModelRecord;
 use pcbcraft_engine::{
-    Project,
     board::model_states::{ModelGroupKey, ModelPlacement, PlacedModel},
     library::sources::Catalog,
 };
@@ -19,6 +24,7 @@ const MAX_TRIANGLES: usize = 1_000_000;
 type Triangle = ([Vec3; 3], Option<[u8; 4]>);
 
 struct Group {
+    #[cfg(not(target_arch = "wasm32"))]
     record: Arc<ModelRecord>,
     local: Arc<Vec<Triangle>>,
     placements: Vec<ModelPlacement>,
@@ -33,6 +39,7 @@ pub(super) struct Bodies {
 }
 
 /// Read linked files even on cache hits. A removed or changed library asset must disappear.
+#[cfg(not(target_arch = "wasm32"))]
 fn local_mesh(
     model: &PlacedModel,
     catalog: &Catalog,
@@ -56,9 +63,13 @@ fn local_mesh(
     Some(Arc::new(local))
 }
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
+
 impl Bodies {
     /// Read each pinned record once on the scene worker. A failed model never leaves
     /// partial geometry behind or prevents the rest of the board from rendering.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn build(
         project: &Project,
         catalog: Option<&Catalog>,
@@ -144,6 +155,7 @@ impl Bodies {
     }
 
     /// Visit one occurrence at a time in board/1, before viewport recentering.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn visit_meshes<E>(&self, mut visit: impl FnMut(&BoardMesh) -> Result<(), E>) -> Result<(), E> {
         for group in self.groups.values() {
             for &placement in &group.placements {
@@ -184,7 +196,7 @@ impl Bodies {
 /// The reader has applied the source frame. Apply T · Rz · side · alignment
 /// in board/1 millimetres, then recenter exactly as for the substrate.
 fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
-    let mut alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
+    let mut alignment = crate::model_frame::alignment_transform(p.alignment);
     if p.kicad_rotation {
         // KiCad's Rz(-z) · Ry(-y) · Rx(-x) is the transpose of the native
         // Rx(x) · Ry(y) · Rz(z). The offset stays in the footprint frame.
@@ -248,7 +260,7 @@ fn kicad_import_builds_component_surfaces_offline() {
           (model "body.step" (rotate (xyz -90 0 0)))))"#,
     )
     .unwrap();
-    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directories: Vec::new() })).unwrap().project;
     let linked = import_with_models(&path, None, None, None).unwrap().project;
     source.close().unwrap();
     let mut placement = project.placed_models()[0].placements[0];
@@ -302,7 +314,7 @@ fn kicad_back_connector_pins_follow_the_drill_row() {
           (model "body.step" (offset (xyz 0.5 0 0)))))"#,
     )
     .unwrap();
-    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directories: Vec::new() })).unwrap().project;
     let placement = project.placed_models()[0].placements[0];
     let transform = pose(placement, 1_600_000, Vec3::new(0., 0., 0.));
     for x in [0., 2.5] {

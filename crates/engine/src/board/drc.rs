@@ -95,6 +95,21 @@ impl Cursor {
         vec![digest.to_string()]
     }
 
+    fn compact(&self) -> bool {
+        matches!(self.0.3.as_slice(), [tag] if tag.starts_with("@finding:"))
+    }
+
+    fn boundary(key: &Key, violation: &Violation) -> Self {
+        let items = if key.0 == Kind::SolderMaskBridge {
+            Self::bridge_tag(violation)
+        } else if serde_json::to_vec(key).expect("serializable finding key").len() > MAX_CURSOR_LEN / 4 * 3 {
+            vec![format!("@finding:{}", Self::bridge_tag(violation)[0])]
+        } else {
+            key.3.clone()
+        };
+        Self((key.0, key.1, key.2, items, key.4))
+    }
+
     /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
     /// base64, or a payload that is not a canonical key is `None`.
     pub fn parse(text: &str) -> Option<Self> {
@@ -556,6 +571,9 @@ struct Findings {
     before: usize,
     /// Fail closed until replay verifies the compact bridge cursor's identity.
     stale_bridge: bool,
+    // An oversized boundary needs one lookup pass before ordinary ordered retention.
+    // Never compare abbreviated IDs against the canonical item vectors.
+    resolved: Option<Cursor>,
     fingerprint: Fingerprint,
     page: Page,
     waivers: waivers::Applied,
@@ -603,6 +621,15 @@ impl Findings {
         Self { page, stale_bridge, ..Self::default() }
     }
 
+    fn resolving(&self) -> bool {
+        self.page.after.as_ref().is_some_and(Cursor::compact)
+    }
+
+    fn replay(&mut self) -> Option<Page> {
+        let after = self.resolved.take()?;
+        Some(Page { after: Some(after), ..self.page.clone() })
+    }
+
     /// Collect findings for one page, setting aside those the board's waivers cover.
     fn with_waivers(page: Page, view: BoardView<'_>) -> Self {
         Self { waivers: waivers::Applied::new(view), ..Self::new(page) }
@@ -642,6 +669,12 @@ impl Findings {
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
+        if self.resolving() {
+            if self.page.after.as_ref().is_some_and(|after| after.0.4 == ordinal && *after == Cursor::boundary(&key, &violation)) {
+                self.resolved = Some(Cursor(key));
+            }
+            return;
+        }
         if self.page.after.as_ref().is_some_and(|after| key <= after.0) {
             self.before += 1;
             return;
@@ -663,14 +696,13 @@ impl Findings {
     /// at or past the end lists nothing and has no next page. A page that names a fingerprint
     /// is marked stale when this check's fingerprint differs.
     fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        let missing_boundary = self.resolving();
         let Page { offset, after, limit, fingerprint: requested } = self.page;
         let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
         let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
         let end = offset.saturating_add(listed.len());
         let more = end < self.total;
-        let next = listed.last().filter(|_| more).map(|(key, violation)| {
-            if key.0 == Kind::SolderMaskBridge { Cursor((key.0, key.1, key.2, Cursor::bridge_tag(violation), key.4)) } else { Cursor(key.clone()) }
-        });
+        let next = listed.last().filter(|_| more).map(|(key, violation)| Cursor::boundary(key, violation));
         let total: usize = self.overall_counts.values().sum();
         let warnings: usize = self.overall_counts.iter().filter(|(kind, _)| kind.is_incomplete()).map(|(_, n)| n).sum();
         let (waived, stale_waivers) = self.waivers.finish(view, warnings == 0);
@@ -693,7 +725,7 @@ impl Findings {
             next_offset: more.then_some(end),
             next,
             fingerprint: self.fingerprint,
-            stale: if self.stale_bridge { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
+            stale: if self.stale_bridge || missing_boundary { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
             relations: RelationAdvisory::capture(view.project()),
         }
     }
@@ -1186,6 +1218,9 @@ impl BoardView<'_> {
         while !parallel.step(self, &geometry, 4096, &mut found) {}
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
 
+        if let Some(page) = found.replay() {
+            return self.check_filtered(effective, page, found.filter);
+        }
         (found.finish(self, effective, class_rules), connectivity)
     }
 

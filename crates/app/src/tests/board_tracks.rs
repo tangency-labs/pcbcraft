@@ -1035,6 +1035,38 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
     assert!(tracks(&h).is_empty());
 }
 
+/// Near the horizontal line through the pad it can end on, a route's free point moves onto that line,
+/// so the last run enters the pad straight. Ctrl, Snap to grid off and points away from the line leave it alone.
+#[test]
+fn a_track_lines_up_with_its_end_pad() {
+    let mut h = routable();
+    let line = airwires(&h)[0].clone();
+    let (start, end) = (line.from.position, line.to.position);
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
+    let middle = at(&h, Point { x_nm: (start.x_nm + end.x_nm) / 2, y_nm: end.y_nm });
+    let hover = |h: &mut Harness<'_, PcbApp>, dy: f32| {
+        h.hover_at(middle + egui::vec2(0., dy));
+        h.run();
+        h.state().views.active.board.tracks.lined_up_for_test()
+    };
+    let (target, lined_up) = hover(&mut h, 5.);
+    assert_eq!((target.map(|at| at.y_nm), lined_up), (Some(end.y_nm), Some(end)));
+    let (target, lined_up) = hover(&mut h, 60.);
+    assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none());
+    h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
+    let (target, lined_up) = hover(&mut h, 5.);
+    assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none());
+    assert!(preview_ends_at(&h, copper, middle + egui::vec2(0., 5.)));
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    assert_eq!(hover(&mut h, 4.).1, Some(end));
+    h.state_mut().views.active.camera.set_snap_enabled(false);
+    let (target, lined_up) = hover(&mut h, 5.);
+    assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none(), "with Snap to grid off a free point is exact");
+}
+
 /// Held Ctrl updates the preview without pointer movement, places free vertices and vias off-grid,
 /// and still attaches exactly to a nearby pad. Releasing Ctrl restores the current view grid.
 #[test]
@@ -2027,6 +2059,43 @@ fn preserving_preview_matches_the_committed_move() {
     for (original, moved) in before.iter().zip(tracks(&h)) {
         let drawn = preview.get(&original.id).copied().unwrap_or([original.start, original.end]);
         assert_eq!(drawn, [moved.start, moved.end], "preview and commit agree for {}", original.id);
+    }
+}
+
+#[test]
+fn via_moves_hatch_the_follower_but_not_stationary_copper() {
+    for drag in [false, true] {
+        let (mut h, _, _, far, joint) = via_track_board();
+        let control = [far, joint].map(|pt| Point { y_nm: pt.y_nm - 5_080_000, ..pt });
+        add_track(&mut h, control[0], control[1]);
+        let target = Point { x_nm: 6_350_000, y_nm: -5_080_000 };
+        if drag {
+            hold_drag(&mut h, joint, target);
+        } else {
+            let grab = at(&h, joint);
+            click_canvas_at(&mut h, grab);
+            h.hover_at(grab);
+            h.run();
+            h.key_press(Key::M);
+            h.run();
+            h.hover_at(at(&h, target));
+        }
+        h.run_steps(5);
+        assert!(stroke_between(&h, far, target));
+        h.state_mut().preferences.hatch_unconfirmed_previews = true;
+        h.run_steps(3);
+        let hatched = |a, b| {
+            let mid = at(&h, a).lerp(at(&h, b), 0.5);
+            h.output().shapes.iter().any(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01
+                        && points[0].lerp(points[1], 0.5).distance(mid) < 6.
+                }
+                _ => false,
+            })
+        };
+        assert!(hatched(far, target));
+        assert!(!hatched(control[0], control[1]));
     }
 }
 
