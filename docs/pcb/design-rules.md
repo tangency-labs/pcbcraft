@@ -15,6 +15,32 @@ winner among rules that match the same object, explaining that choice, and
 reporting rule ids on check results are separate work. Until that
 work lands, routing and checks do not read these rules.
 
+## Find the owner of a rule kind
+
+Run `rules.kinds` with `{}` in an open project, including a schematic without
+boards. This read-only command returns `revision`, `format` (`pcbcraft-rule-kinds/1`),
+`evaluation` (`not_evaluated`) and a stable list `kinds`. Look up the `kind`
+key, not its position. Each entry names one `owner` (the record family for
+this kind), its `targets`, `unit` (null for references and sets) and the
+`authoring_command` to use. A null command reserves vocabulary only: the kind
+cannot be authored through the catalogue or passed to `rules.create`.
+
+- `design_rule` lists the dimensions below with inclusive `minimum` and
+  `maximum` input bounds and a `role` of minimum, maximum or preference.
+  It describes scoped rules, not the source of a resolved value. Existing net
+  classes and board defaults still have their own commands.
+- `electrical_intent` includes working voltage on a net or net class.
+  Impedance, length and delay targets are reserved.
+- `matching_group` points to [board matching groups](../formats/matching-groups.md)
+  for length tolerance and intra-pair skew. These limits are not pair-class defaults.
+- `pair_class` reserves pair targets, and `routing_policy` reserves layer,
+  via and reference-net requirements. A logical reference requirement is
+  distinct from [board reference planes](reference-planes.md).
+
+Discovery does not inspect assignments, resolve conflicts or verify physical
+support. Neither a width nor a layer name establishes impedance, delay or
+reference coverage. Use the owner's inspection command for actual records.
+
 ## The rule record
 
 | Field | Meaning |
@@ -22,7 +48,7 @@ work lands, routing and checks do not read these rules.
 | `id` | Stable UUID. It never changes when the rule or the objects it names are edited. |
 | `revision` | 1 when created; increased by each update that changes a field. |
 | `name` | Display name, 1–200 characters. Names need not be unique; the UUID identifies the rule. |
-| `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. |
+| `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. The plated drill and slot limits of the net-class list are not rule kinds; set them as [board rules](board-rules.md) or net-class overrides. |
 | `scope` | The objects the rule applies to (below). |
 | `value_nm` | The value in integer nanometres, within the range command discovery lists for the kind. |
 | `priority` | A non-negative integer. Among rules of equal specificity a larger priority wins; priority never beats a more specific scope. |
@@ -69,6 +95,11 @@ takes `expected_revision` and is one undo step. A refused edit changes nothing.
 
 To turn off live checking only, update the rule with `"enabled":{"live":false,"full":true}`.
 
+### Reusing rules on another project
+
+`rules.export_set` returns the design rules with the board rules and net classes as one file, and
+`rules.import_set` applies such a file to another project. See [Rule sets](../formats/rule-sets.md).
+
 ### Removing a class that a rule names
 
 `net_classes.remove` refuses a class that any rule scope names, even with
@@ -77,9 +108,10 @@ A rebind never rewrites a rule's scope.
 
 ## Storage
 
-Rules are an optional `design_rules` record of the current project format,
-`pcbcraft-project/68`, in `project.json` after the net classes. They add no
-format number. Earlier project headers refuse the record, and builds that do
+Rules are an optional `design_rules` record in `project.json` after the net
+classes. They use `pcbcraft-project/68` or the format already required by other
+features, such as `/69` for assembly variants. They add no format number.
+Earlier project headers refuse the record, and builds that do
 not know it refuse it as an unknown field:
 
 ```json

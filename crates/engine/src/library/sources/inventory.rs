@@ -65,6 +65,8 @@ impl Inventory {
                     documents: Default::default(),
                     reference_images: Default::default(),
                     model_reader: None,
+                    git: None,
+                    git_history: Default::default(),
                 }),
             );
         }
@@ -79,6 +81,7 @@ impl Inventory {
         for library in project.local_library.owned_libraries() {
             inventory.imported_collections.insert(library.to_owned(), "KiCad import");
         }
+        let categories = project.local_library.categories();
         for component in project.components() {
             let used_by = component.reference();
             inventory.insert(Definition::Symbol(component.definition.clone()), used_by)?;
@@ -98,6 +101,11 @@ impl Inventory {
                 if let Some(manufacturer) = &selection.manufacturer {
                     inventory.insert(Definition::ManufacturerPart(manufacturer.clone()), used_by)?;
                 }
+            } else if let Some(binding) = &component.definition.category
+                && let Some(category) = categories.get(&binding.definition)
+                && binding.validate_category(category).is_ok()
+            {
+                inventory.insert(Definition::Category(category.clone()), used_by)?;
             }
         }
         for (assignments, definitions) in [
@@ -132,6 +140,7 @@ impl Inventory {
     /// Returns the inventory error if saved definitions conflict.
     pub fn for_browser(project: &Project) -> Result<Self, String> {
         let mut inventory = Self::from_project(project)?;
+        inventory.validate_git_pins(&project.local_library)?;
         let mut library = "kicad-import".to_owned();
         let mut suffix = 0;
         while inventory.entries.keys().any(|key| key.library == library) {
