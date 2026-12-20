@@ -276,7 +276,7 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> 
         if !trace.has_components() {
             return Err("the ray-traced scene has no component bodies".into());
         }
-        if !snapshot.image.rgba().chunks_exact(4).any(|pixel| pixel != BACKGROUND.as_slice()) {
+        if !snapshot.image.rgba().as_chunks::<4>().0.iter().any(|pixel| pixel != &BACKGROUND) {
             return Err("the isometric snapshot drew no board pixels".into());
         }
         if section_thickness.nm() != stock.thickness_nm() || cuts.first().is_none_or(|substrate| substrate.segments_nm.is_empty()) {
