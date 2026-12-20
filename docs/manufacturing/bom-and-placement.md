@@ -48,7 +48,7 @@ board in one ZIP. The desktop asks where to save it and suggests
 `<project>-assembly.zip` (`<project>-<variant>-assembly.zip` for a variant); the
 browser requests one download. Agents call `pcb.export_assembly`, which returns the
 same files. The ZIP also holds `manifest.json`, with the size, SHA-256 of each file, and the
-canonical `origin_record` (`kind` and `at`) used for the placement coordinates, as the
+canonical `origin_record` (`kind`, `at`, `units`, `axes` and the profile’s `bottom_side`) used for the placement coordinates, as the
 fabrication ZIP does. Viewing or exporting changes nothing in the
 project, its revision or its undo history.
 

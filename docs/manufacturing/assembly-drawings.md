@@ -5,7 +5,8 @@ vector PDF without editing the project. `execute` returns `file` with the sugges
 `name` (`<project>-Assembly_Drawing.pdf`), `encoding` (`base64`) and `contents`,
 `sides`, the board sides drawn in page order (`front`, `back`), and `origin`, the
 coordinate origin the drawing is made from and prints (`kind` and `at`, the point in
-board nanometres). By default it is the board's placement origin, as for the
+board nanometres, plus `units: "mm"`, `axes: "x_right_y_up"` and
+`bottom_side: "viewed_from_bottom"`). By default it is the board's placement origin, as for the
 placement file: `placement_origin` at that point, or `board_origin` at `(0, 0)` when
 the board has none saved. Pass `origin: "board_origin"` to draw from board zero
 instead. The caller writes the file. The command also runs in a `--read-only` session.

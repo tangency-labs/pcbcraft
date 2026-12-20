@@ -309,7 +309,7 @@ fn parts_the_build_does_not_fit_are_crossed_out() {
         let objects = objects(&drawing.bytes);
         kids(&objects).into_iter().map(|page| path_counts(&objects, page).0).collect::<Vec<_>>()
     };
-    assert_eq!((strokes(&base), strokes(&lite)), (vec![2, 2], vec![4, 2]), "two lines over R1, on top");
+    assert_eq!((strokes(&base), strokes(&lite)), (vec![3, 3], vec![5, 3]), "two lines over R1, on top");
     let objects = objects(&lite.bytes);
     let heading = |page: usize| {
         text_runs(&objects, kids(&objects)[page]).into_iter().map(|(text, _)| text).find(|text| text.contains("Variant: Lite.")).unwrap()

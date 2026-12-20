@@ -230,10 +230,7 @@ Manufacturing flattens circular strokes into display chords against its shared
 1,000,000-mark review budget, so a bare-board ZIP without assembly layers can
 still be refused on open if its total review marks exceed that budget.
 Inspect `views[].manufacturing` for the pending read, verified layer and drill-tool
-details, preflight findings, or an error. `views[].manufacturing.package.origin_record`
-is the coordinate origin recorded in the package's `manifest.json` (`kind` and `at`),
-or null for a package made before origins were recorded; the details panel shows it
-as **Origin: …** or **Origin not recorded**. The review displays native circular
+details, preflight findings, or an error. The review displays native circular
 Gerber strokes with short segments. A failed read preserves the previous package.
 Use `app.set_fabrication_layer` with the exact member filename to set visibility
 in that pane, and `view.fit` to frame the package.
@@ -353,17 +350,42 @@ is true while that pane's check runs.
 
 ## Check output origins
 
-Every manufacturing output records its canonical coordinate origin (`kind` — `board_origin`,
-`placement_origin`, `drill_origin` or `absolute` — and exact board point `at` in nanometres):
-fabrication, assembly and saved-recipe ZIPs carry `origin_record` in `manifest.json` (and in
-`manifest` of `pcb.export_fabrication` / `pcb.export_assembly`). The assembly drawing PDF prints
-its origin as a datum cross and legend, and `pcb.export_assembly_drawing` reports it as `origin`.
-`pcb.export_ipc2581` reports `ipc2581.origin`, the frame its XML coordinates are written in; the
-XML itself does not name it.
+Fabrication, assembly and saved-recipe ZIPs carry a shared `origin_record` in
+`manifest.json` (also in the `manifest` returned by `pcb.export_fabrication` and
+`pcb.export_assembly`). The two BOM tables have no coordinates. The placement CSV
+uses the assembly record. `pcb.export_assembly_drawing` returns `origin` and prints
+the datum on the PDF; `pcb.export_ipc2581` returns `ipc2581.origin` alongside the XML.
 
-`pcb.check_output_origins` is a read-only check that compares recorded origins across any
-combination of a manufacturing ZIP `package` (base64, with optional `package_name`), a saved
-output `recipe` UUID on the board, and separately exported `outputs` (`{name, origin}`). It
-returns `origin_check.outputs` and `origin_check.findings`, emitting one `mixed_origins` finding
-for every pair of outputs made from different origins, naming both outputs and both origins, and
-no findings when all outputs share one origin.
+Pass these records to `pcb.check_output_origins` on the open project. For example:
+
+```json
+{"outputs":[
+  {"name":"top.gbr","origin":{"kind":"board_origin","at":{"x_nm":0,"y_nm":0},"units":"mm","axes":"x_right_y_up","bottom_side":"viewed_from_top"}},
+  {"name":"pick.csv","origin":{"kind":"placement_origin","at":{"x_nm":1000000,"y_nm":0},"units":"in","axes":"x_right_y_up","bottom_side":"viewed_from_bottom"}}
+]}
+```
+
+Supply 1–64 independent `outputs`, a base64 manufacturing ZIP `package` (optional
+`package_name`, 8 MiB decoded, up to 80 coordinate members), a saved `recipe` UUID
+resolved on the addressed board, or a combination. For a historical run use the ZIP,
+not a recipe that may since have changed. The command reads metadata, not geometry
+or source identity. It does not edit the project or generate new files.
+
+`kind` is `board_origin`, `placement_origin`, `drill_origin` or `absolute`. As for
+`.SameCoordinates`, the resolved point matters, not the selection name. `at` is
+**always** in integer board nanometres, X right, Y down. No rounding or rescaling
+of that point is necessary: `units` (`mm` or `in`) describes file distances, not
+`at`. Normalize distances to nm (1 mm = 1,000,000 nm; 1 in = 25,400,000 nm).
+`x_right_y_up` is the top view; `x_right_y_down` reverses local Y. `viewed_from_top`
+leaves bottom positions unchanged; `viewed_from_bottom` reverses local X and
+rotation about the printed datum. On a PDF this is relative to the datum cross,
+not the paper edge. These changes of basis leave the physical datum fixed.
+
+`origin_check.outputs` lists the inputs. `status` is `aligned`, `warning`, or
+`unverified` (missing record, point, kind, units, axes or bottom convention; see
+`unverified` for the names). Known differences still appear in `findings`.
+One `mixed_origins` warning per displaced group names the reference files first
+(`reference_count`), then the displaced files, with parallel `origins`. The largest
+aligned group is the reference, ties broken by increasing board X then Y. `offset`
+is the signed displacement of the same feature in the second group after normalization
+(X right, Y up, `units: "nm"`): X −1,000,000 nm and Y 0 in this example.
