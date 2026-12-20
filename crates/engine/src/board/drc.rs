@@ -426,7 +426,11 @@ impl Findings {
     /// item tie-breaker from that component before streaming the rest of the board.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
         // A via count finding lists every via of its net; its digest keeps the cursor bounded.
-        let items = if matches!(violation.kind, Kind::ViaCount | Kind::ViaCountUnavailable) { Cursor::bridge_tag(&violation) } else { violation.items.clone() };
+        let items = if matches!(violation.kind, Kind::ViaCount | Kind::ViaCountUnavailable) {
+            Cursor::bridge_tag(&violation)
+        } else {
+            violation.items.clone()
+        };
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, items, ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
