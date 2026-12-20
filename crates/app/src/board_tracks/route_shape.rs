@@ -166,6 +166,8 @@ impl State {
             segment_widths: None,
             narrowed_steps: Vec::new(),
             pending_contact: None,
+            pending_preserve: false,
+            preserved_segments: Vec::new(),
             contacts: Vec::new(),
             changes: Vec::new(),
             clearance_nm,

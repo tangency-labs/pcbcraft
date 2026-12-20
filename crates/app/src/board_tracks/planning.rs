@@ -210,6 +210,7 @@ impl Planning {
                         self.retryable = false;
                         self.submitted = false;
                     }
+                    self.prepared_generation = None;
                     wanted.clear_finish();
                     wanted.first_section_replan = false;
                 }
@@ -328,12 +329,21 @@ impl Planning {
     pub(super) fn committing(&self) -> bool {
         self.wanted.as_ref().is_some_and(|w| w.action.is_some())
     }
+    /// Only hover samples live keys. A pending click owns both positive and negative intent.
+    pub(super) fn pending_modifier(&self) -> Option<bool> {
+        let wanted = self.wanted.as_ref()?;
+        let action = wanted.action.as_ref()?;
+        Some(wanted.finish_remove_loops_modifier || matches!(action, Action::Vertex { remove_loops_modifier: true, .. }))
+    }
     /// Retain Enter/double-click finishing while an already captured vertex is still pending.
     /// Via actions keep their separate layer-transition intent.
     pub(super) fn finish_pending_vertex(&mut self, remove_loops_modifier: bool) {
         if let Some(wanted) = &mut self.wanted
             && matches!(wanted.action, Some(Action::Vertex { .. } | Action::NextSection { .. }))
         {
+            if remove_loops_modifier && !wanted.finish_remove_loops_modifier {
+                self.prepared_generation = None;
+            }
             wanted.finish_requested = true;
             wanted.finish_remove_loops_modifier |= remove_loops_modifier;
         }
@@ -756,6 +766,8 @@ mod tests {
             segment_widths: None,
             narrowed_steps: Vec::new(),
             pending_contact: None,
+            pending_preserve: false,
+            preserved_segments: Vec::new(),
             contacts: Vec::new(),
             changes: Vec::new(),
             clearance_nm: 200_000,
@@ -892,13 +904,13 @@ mod tests {
         stage(&mut draft, a);
         draft.adopt_path(vec![start, bend, goal], 250_000, None);
         assert_eq!(draft.route_net.net_id, Some(a));
-        assert!(draft.contacts[0].1);
+        assert_eq!(draft.preserved_segments, [1]);
         draft.back_vertex();
         assert!(!draft.route_net.identified());
         stage(&mut draft, b);
         draft.adopt_path(vec![start, bend, goal], 250_000, None);
         assert_eq!(draft.route_net.net_id, Some(b));
-        assert!(!draft.contacts[0].1);
+        assert!(draft.preserved_segments.is_empty());
     }
 
     #[test]
@@ -906,7 +918,8 @@ mod tests {
         let (s, view, mut draft) = fixture();
         let sizes = (250_000, 600_000, 300_000);
         draft.points.push(Point { x_nm: 2_000_000, y_nm: 0 });
-        draft.contacts.push((1, true, RouteNet::default()));
+        draft.contacts.push((1, RouteNet::default()));
+        draft.preserved_segments.push(0);
         let goal = Point { x_nm: 2_000_000, y_nm: 5_000_000 };
         draft.pending_contact = Some((goal, true, RouteNet::default()));
         let mut p = Planning::default();
@@ -918,7 +931,9 @@ mod tests {
             sizes,
             Some(Action::Vertex { finish: false, remove_loops_modifier: false }),
         );
+        assert_eq!(p.pending_modifier(), Some(false));
         p.finish_pending_vertex(true);
+        assert_eq!(p.pending_modifier(), Some(true));
         let adopted = (0..100)
             .find_map(|_| {
                 p.mark_preparation_requested();
@@ -928,7 +943,7 @@ mod tests {
             .unwrap();
         let Action::Vertex { finish: true, remove_loops_modifier } = adopted.action else { panic!("expected finish") };
         draft.adopt_path(adopted.points, sizes.0, adopted.narrowed);
-        assert_eq!(draft.contacts.iter().map(|&(i, keep, _)| (i, keep)).collect::<Vec<_>>(), [(1, true), (2, true)]);
+        assert_eq!(draft.preserved_segments, [0, 1]);
         let command = draft.route_command(json!({}), remove_loops_modifier);
         assert_eq!(command.preserved_segments, [0]);
     }

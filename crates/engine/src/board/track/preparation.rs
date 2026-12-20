@@ -1341,13 +1341,11 @@ impl CopperEditJob {
         // `replacements: []` also requests compound clearance, without displacing any IDs.
         let displaced = self.displacements.as_ref().map(|_| self.displaced.clone());
         let source = self.context.source.snapshot.clone();
-        let mut preserved = BTreeSet::new();
+        let mut preserved = BTreeMap::new();
         if !self.preserved_segments.is_empty() {
             for (&id, &(kind, index)) in &self.route {
                 let segment = if kind == "vertex" { index.saturating_sub(1) } else { index };
-                if self.preserved_segments.contains(&segment) {
-                    preserved.insert(id);
-                }
+                preserved.insert(id, (segment, self.preserved_segments.contains(&segment)));
             }
         }
         self.loop_planner = Some(loops::Planner::with_preserved(

@@ -482,7 +482,14 @@ fn shift_d_toggles_automatic_loop_removal_live_and_preserves_closed_loops() {
 /// Re-enabling cleanup must not reinterpret earlier contact clicks in the same draft.
 #[test]
 fn continued_off_contact_survives_reenable_and_later_cleanup() {
-    for (alt, later, back) in [(false, false, false), (true, true, false), (false, false, true)] {
+    for (alt, later, back, crossing) in [
+        (false, false, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+        (true, true, false, true),
+        (false, false, true, true),
+    ] {
         let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
@@ -498,13 +505,21 @@ fn continued_off_contact_survives_reenable_and_later_cleanup() {
         h.run();
         click_route(&mut h, p(a.x_nm, -8_890_000));
         click_route(&mut h, p(b.x_nm, -8_890_000));
-        click_route_with_modifiers(&mut h, b, if alt { Modifiers::ALT } else { Modifiers::NONE });
+        if crossing {
+            // No snapped endpoint: the first loop closes inside this leg, which
+            // also forms the first part of the independent B-C replacement.
+            click_route(&mut h, p(b.x_nm, -2_540_000));
+        } else {
+            click_route_with_modifiers(&mut h, b, if alt { Modifiers::ALT } else { Modifiers::NONE });
+        }
         assert!(h.state().views.active.board.tracks.routing());
         h.key_press_modifiers(Modifiers::SHIFT, Key::D);
         h.run();
         assert!(h.state().preferences.routing.auto_remove_loops);
         if later {
-            click_route(&mut h, p(b.x_nm, -2_540_000));
+            if !crossing {
+                click_route(&mut h, p(b.x_nm, -2_540_000));
+            }
             click_route(&mut h, p(c.x_nm, -2_540_000));
             h.hover_at(at(&h, c));
             wait_for_loop_preview(&mut h);
@@ -531,6 +546,55 @@ fn continued_off_contact_survives_reenable_and_later_cleanup() {
         assert_eq!(covers(10_160_000), !later, "{after:?}");
         h.state_mut().run("edit.undo", &json!({}));
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+#[test]
+fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
+    for held in [true, false] {
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        let original = tracks(&h);
+        let revision = h.state().session.revision();
+        let routing = &mut h.state_mut().preferences.routing;
+        routing.auto_remove_loops = false;
+        routing.modifier_loop_removal = true;
+        routing.remove_loops_modifier = RouteClickModifier::AltShift;
+        h.key_press(Key::X);
+        h.run();
+        let a = p(2_540_000, -5_080_000);
+        let b = p(12_700_000, a.y_nm);
+        click_route(&mut h, a);
+        click_route(&mut h, p(a.x_nm, -8_890_000));
+        click_route(&mut h, p(b.x_nm, -8_890_000));
+        // Deliver the final target and click together, without preparing a hover first.
+        let pos = at(&h, b);
+        let chord = Modifiers::ALT | Modifiers::SHIFT;
+        let modifiers = if held { chord } else { Modifiers::NONE };
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers });
+        }
+        h.step();
+        let mut shown = false;
+        for _ in 0..300 {
+            if h.state().session.revision() != revision {
+                break;
+            }
+            if let Some(preview) = h.state().views.active.board.tracks.loop_removal_preview_for_test() {
+                shown |= !preview.removed_segments.is_empty();
+            }
+            h.input_mut().modifiers = if held { Modifiers::NONE } else { chord };
+            h.step();
+        }
+        assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+        assert_eq!(shown, held);
+        let after = tracks(&h);
+        if held {
+            assert_trunk_replaced(&original, &after, a, b);
+        } else {
+            assert!(original.iter().all(|old| after.iter().any(|t| t.id == old.id)));
+        }
     }
 }
 

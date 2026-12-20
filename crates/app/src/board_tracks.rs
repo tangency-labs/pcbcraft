@@ -192,8 +192,12 @@ struct Draft {
     narrowed_steps: Vec<usize>,
     /// Click-time policy, adopted only if planning actually reaches this contact.
     pending_contact: Option<(Point, bool, RouteNet)>,
-    /// Fixed contact vertices, whether to keep their incoming loops and identity before landing.
-    contacts: Vec<(usize, bool, RouteNet)>,
+    /// Policy for an unsnapped landing, including a plan that stops short of its target.
+    pending_preserve: bool,
+    /// Accepted legs placed with cleanup off. The engine determines which actually closed cycles.
+    preserved_segments: Vec<usize>,
+    /// Fixed contact vertices and identity before landing.
+    contacts: Vec<(usize, RouteNet)>,
     /// Vias at vertex indices, in increasing order, each switching to the given layer.
     changes: Vec<(usize, String)>,
     /// Captured class spacing for the preview, invalidated with the originating revision.
@@ -268,6 +272,8 @@ impl Draft {
 
     /// Stage a contact without binding a free draft to a target the planner may not reach.
     fn stage_contact(&mut self, at: Point, net: Option<RouteNet>, board: BoardTarget, appearance: &Appearance, routing: RoutingPreferences) {
+        let policy = self.route_net.net_id.map_or(NetLoopOverride::Default, |id| appearance.net_loop_override(board, id));
+        self.pending_preserve = !effective_loop_removal(routing, policy, false).0;
         self.pending_contact = net.map(|net| {
             let id = self.route_net.net_id.or(net.net_id);
             let policy = id.map_or(NetLoopOverride::Default, |id| appearance.net_loop_override(board, id));
@@ -281,28 +287,29 @@ impl Draft {
         if narrowed.is_some() {
             self.narrowed_steps.push(points.len() - 1);
         }
-        if let Some((at, preserve, net)) = self.pending_contact.take()
+        let mut preserve = std::mem::take(&mut self.pending_preserve);
+        if let Some((at, contact_policy, net)) = self.pending_contact.take()
             && points.len() > self.points.len()
             && points.last() == Some(&at)
         {
-            self.contacts.push((points.len() - 1, preserve, self.route_net.clone()));
+            preserve = contact_policy;
+            self.contacts.push((points.len() - 1, self.route_net.clone()));
             if self.route_net.net_id.is_none() && (net.identified() || (!self.route_net.identified() && net.island.is_some())) {
                 self.route_net = net;
             }
+        }
+        if preserve && points.len() > self.points.len() {
+            self.preserved_segments.extend(self.points.len() - 1..points.len() - 1);
         }
         self.points = points;
     }
 
     fn route_command(&self, params: serde_json::Value, explicit_finish: bool) -> Command {
         let mut edit = Command::new(self.source, pcbcraft_engine::ADD_TRACKS, params);
-        let mut start = 0;
-        for &(end, preserve, _) in &self.contacts {
-            // An explicit modifier finish can revise the final contact's choice, not
-            // an earlier closure. Simply switching Automatic back on revises neither.
-            if preserve && !(explicit_finish && end + 1 == self.points.len()) {
-                edit.preserved_segments.extend(start..end);
-            }
-            start = end;
+        edit.preserved_segments.clone_from(&self.preserved_segments);
+        // A modifier finish at a fixed contact can revise that landing, not an earlier crossing.
+        if explicit_finish && self.contacts.last().is_some_and(|(end, _)| *end + 1 == self.points.len()) {
+            edit.preserved_segments.retain(|i| *i + 2 < self.points.len());
         }
         edit
     }
@@ -316,8 +323,10 @@ impl Draft {
             self.points.pop();
         }
         self.pending_contact = None;
+        self.pending_preserve = false;
+        self.preserved_segments.retain(|i| *i + 1 < self.points.len());
         while self.contacts.last().is_some_and(|(end, ..)| *end >= self.points.len()) {
-            if let Some((_, _, prior)) = self.contacts.pop() {
+            if let Some((_, prior)) = self.contacts.pop() {
                 self.route_net = prior;
             }
         }
@@ -2446,10 +2455,8 @@ pub(super) fn interact(
                 let last_preview = state.last_preview.map(|(at, contacted)| (at, contacted && routing.auto_finish_on_contact));
                 if state.planning.request_next_section_on_current(draft, sizes, state.bend(), last_preview) {
                     if let Some(draft) = &mut state.draft {
-                        draft.pending_contact = None;
-                        if let Some((at, true)) = state.last_preview {
-                            draft.stage_contact(at, Some(state.last_preview_net.clone()), view.target, appearance, routing);
-                        }
+                        let (at, contacted) = state.last_preview.unwrap_or((draft.points[0], false));
+                        draft.stage_contact(at, contacted.then(|| state.last_preview_net.clone()), view.target, appearance, routing);
                     }
                     if finish {
                         state.planning.finish_pending_vertex(finish_loops);
@@ -3769,7 +3776,10 @@ pub(super) fn prepare_preview(
             if let Some(radius_nm) = state.corner_radius.requested() {
                 params["corner_radius_nm"] = json!(radius_nm);
             }
-            let remove_loops_modifier = routing.modifier_loop_removal && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers));
+            let remove_loops_modifier = state
+                .planning
+                .pending_modifier()
+                .unwrap_or_else(|| routing.modifier_loop_removal && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers)));
             // A captured click can outlive the hover, or the planner can stop short of it.
             let destination = if state.planning.committing() {
                 draft.pending_contact.as_ref().filter(|(at, ..)| Some(at) == path.last()).and_then(|(_, _, net)| net.net_id)

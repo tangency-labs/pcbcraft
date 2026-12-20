@@ -131,6 +131,9 @@ pub(super) struct Planner {
     completed: usize,
 }
 
+/// Route item -> (incoming leg index, cleanup disabled at placement).
+type PlacementHistory = BTreeMap<Uuid, (usize, bool)>;
+
 impl Planner {
     /// Test fixtures without interactive placement history.
     #[cfg(test)]
@@ -143,7 +146,7 @@ impl Planner {
         displaced: Option<BTreeSet<Uuid>>,
         remove_vias: bool,
     ) -> Self {
-        Self::with_preserved(source, candidate, lands, members, added, displaced, remove_vias, BTreeSet::new(), false)
+        Self::with_preserved(source, candidate, lands, members, added, displaced, remove_vias, PlacementHistory::new(), false)
     }
 
     /// Keep the pre-edit snapshot for split-tail rule checks. The first planning unit runs when polled.
@@ -157,7 +160,7 @@ impl Planner {
         added: BTreeSet<Uuid>,
         displaced: Option<BTreeSet<Uuid>>,
         remove_vias: bool,
-        preserved: BTreeSet<Uuid>,
+        preserved: PlacementHistory,
         reshaping: bool,
     ) -> Self {
         Self {
@@ -204,7 +207,7 @@ async fn remove_redundant_loops_async(
     added: BTreeSet<Uuid>,
     displaced: Option<BTreeSet<Uuid>>,
     remove_vias: bool,
-    preserved: BTreeSet<Uuid>,
+    preserved: PlacementHistory,
     reshaping: bool,
 ) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
     let compound = displaced.is_some();
@@ -329,7 +332,7 @@ async fn remove_redundant_loops_async(
             island_vias: &(0..source.board.vias.len()).collect::<Vec<_>>(),
             added_tracks: &empty,
             added_vias: &empty,
-            preserved: &empty,
+            preserved: &PlacementHistory::new(),
             displaced_tracks: &empty,
             displaced_vias: &empty,
             pour_items: &empty,
@@ -1274,7 +1277,7 @@ struct IslandContext<'a> {
     /// New route tracks only, excluding displaced legs.
     added_tracks: &'a BTreeSet<Uuid>,
     added_vias: &'a BTreeSet<Uuid>,
-    preserved: &'a BTreeSet<Uuid>,
+    preserved: &'a PlacementHistory,
     displaced_tracks: &'a BTreeSet<Uuid>,
     displaced_vias: &'a BTreeSet<Uuid>,
     /// Old island tracks and vias that touch an authored copper pour which may carry this
@@ -1574,6 +1577,7 @@ impl IslandContext<'_> {
 
         // Build edges (splitting a track along its centerline wherever interior contacts exist).
         let mut edges: Vec<Edge> = Vec::new();
+        let mut placement_order = BTreeMap::<(usize, bool), Vec<usize>>::new();
         let mut sub_edge_count: Vec<usize> = vec![0; n_tracks];
         let mut splittable: Vec<bool> = vec![false; n_tracks];
         let mut track_sub_edges: Vec<Vec<(Point, Point)>> = vec![Vec::new(); n_tracks];
@@ -1639,6 +1643,9 @@ impl IslandContext<'_> {
                         Strand::Circular(..) if emitted == 0 => track.length_nm(),
                         Strand::Circular(..) => 0,
                     };
+                    if is_added && let Some(&step) = self.preserved.get(&track.id()) {
+                        placement_order.entry(step).or_default().push(edges.len());
+                    }
                     edges.push(Edge { u, v, track_local: local_ti, sub_index: emitted, length_nm, is_added, is_displaced });
                     sub_pts.push((start_pt, end_pt));
                     emitted += 1;
@@ -1674,6 +1681,11 @@ impl IslandContext<'_> {
                 vert.has_added = true;
             }
             if u != v && seen_via_edges.insert((u.min(v), u.max(v))) {
+                if let Some(via) = island_vias.get(p_va - n_pads).and_then(|&i| vias.get(i))
+                    && let Some(&step) = self.preserved.get(&via.id)
+                {
+                    placement_order.entry(step).or_default().push(edges.len());
+                }
                 edges.push(Edge { u, v, track_local: usize::MAX, sub_index: 0, length_nm: 0, is_added: true, is_displaced: false });
             }
         }
@@ -1701,6 +1713,36 @@ impl IslandContext<'_> {
         }
         let blocks = biconnected_blocks_async(verts.len(), &adj).await;
 
+        // Replay only connectivity, not geometry. Even an interior crossing creates a
+        // graph vertex. A disabled approach is harmless until it actually closes a
+        // cycle; the rest of that same leg may start a later, independent replacement.
+        let mut closed_off = BTreeSet::new();
+        if !placement_order.is_empty() {
+            let mut prefix = UnionFind::new_async(verts.len()).await;
+            for (i, edge) in edges.iter().enumerate() {
+                if i.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if !edge.is_added {
+                    prefix.union(edge.u, edge.v);
+                }
+            }
+            let mut steps = 0usize;
+            for ((_, disabled), indices) in placement_order {
+                for ei in indices {
+                    steps += 1;
+                    if steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    let edge = &edges[ei];
+                    if disabled && prefix.find(edge.u) == prefix.find(edge.v) {
+                        closed_off.insert(ei);
+                    }
+                    prefix.union(edge.u, edge.v);
+                }
+            }
+        }
+
         let mut block_scan_steps = 0usize;
         for block in blocks {
             block_scan_steps = block_scan_steps.saturating_add(1);
@@ -1713,17 +1755,13 @@ impl IslandContext<'_> {
                 if block_scan_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if let Some(edge) = edges.get(ei).filter(|e| e.is_added) {
-                    // A continued route may close several independent loops on one old
-                    // track. Preserve the block closed with cleanup off, not the whole
-                    // island or trunk. Its new legs still stay out of the old bridge graph.
-                    if island_tracks.get(edge.track_local).and_then(|&ti| tracks.get(ti)).is_some_and(|strand| self.preserved.contains(&strand.id()))
-                    {
+                if edges.get(ei).is_some_and(|e| e.is_added) {
+                    if closed_off.contains(&ei) {
                         has_added = false;
                         break;
                     }
                     has_added = true;
-                    if self.preserved.is_empty() {
+                    if closed_off.is_empty() {
                         break;
                     }
                 }

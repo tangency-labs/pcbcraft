@@ -514,6 +514,8 @@ impl PcbApp {
                     Ok(planning::Adoption { points, narrowed, replacements, via_moves, action }) => {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
                             let original = matches!(action, planning::Action::CircleEntry).then(|| draft.clone());
+                            let fixed_finish = points.len() == draft.points.len();
+                            let preserved = draft.preserved_segments.len();
                             draft.adopt_path(points, sizes.0, narrowed);
                             draft.replacements = replacements;
                             draft.via_moves = via_moves;
@@ -534,7 +536,10 @@ impl PcbApp {
                                             .map_or(NetLoopOverride::Default, |(board, net)| self.board_appearance.net_loop_override(board, net));
                                         let (remove_loops, remove_vias) =
                                             effective_loop_removal(self.preferences.routing, net_override, remove_loops_modifier);
-                                        add(tracks, draft, remove_loops, remove_vias, remove_loops_modifier)
+                                        // Only the already fixed prefix can contain earlier off-state
+                                        // closures. This finishing step uses the validated click policy.
+                                        draft.preserved_segments.truncate(preserved);
+                                        add(tracks, draft, remove_loops, remove_vias, remove_loops_modifier && fixed_finish)
                                     };
                                     if let Some(mut edit) = edit {
                                         if let Some(target) = target {
@@ -575,6 +580,7 @@ impl PcbApp {
                     Err(error) => {
                         if let Some(draft) = &mut tracks.draft {
                             draft.pending_contact = None;
+                            draft.pending_preserve = false;
                         }
                         self.message = Some(error);
                     }
