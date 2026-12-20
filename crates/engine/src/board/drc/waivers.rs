@@ -54,7 +54,7 @@ pub struct Measure {
 
 impl Measure {
     /// Round a measured length; contact and overlap may be negative.
-    pub(in crate::board) fn new(value_nm: f64, limit_nm: i64) -> Self {
+    pub(crate) fn new(value_nm: f64, limit_nm: i64) -> Self {
         Self { value: value_nm.round() as i64, limit: limit_nm, gap_limit: None, layer: None, crosses: false }
     }
 
