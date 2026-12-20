@@ -145,7 +145,11 @@ such a hole, as on a card-edge connector, still stops the import.
 
 A filled solder-mask, paste or adhesive polygon in a footprint imports with up to
 256 corners. Beyond 64 corners it becomes several native drawings that cover the
-same area.
+same area. A footprint holds up to 512 of these, shared with its other mask,
+paste, adhesive, user-layer and copper drawings. Those are placed first, wherever
+they stand in the file, and a polygon whose pieces no longer fit is left out and
+reported. Ordinary silkscreen, fabrication and courtyard drawings are stored
+separately and take no room from them.
 
 Copper drawn across the pads of a declared net tie imports with the tie. When
 the copper also reaches pads the tie doesn't list, the copper is kept, the tie

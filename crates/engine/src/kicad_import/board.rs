@@ -730,10 +730,12 @@ fn convert(
             reference_images::convert(footprint, &mut definition, bottom, &mut asset_payloads, &mut imported.report);
             let mut omitted_artwork = 0;
             let mut copper_artwork = Vec::new();
+            // Split drawings, each with the index in `layer_artwork` that its pieces belong at.
+            let mut detailed_artwork = Vec::new();
             let mut frame = board::Footprint::new(next, 0, 0, local(footprint.at.position, false));
             frame.rotation = rotation;
             frame.bottom = bottom;
-            for (index, artwork) in footprint.artwork.iter().enumerate() {
+            for artwork in &footprint.artwork {
                 // Only board-only footprints: in a standalone import every footprint lacks an owner,
                 // and moving a part's filled silk to the board would detach it from the part.
                 if footprint.board_only
@@ -770,15 +772,8 @@ fn convert(
                         imported.report.note("footprint dimension presentation converted to native reference style");
                     }
                     definition.layer_artwork.push(item);
-                } else if let Some(items) = convert_detailed_artwork(artwork, footprint.at.position, rotation, bottom)
-                    // Leave room within the native limit for the drawings still to come and for the
-                    // copper that is added after them.
-                    .filter(|items| {
-                        let waiting = footprint.artwork.len() - index - 1 + copper_artwork.len();
-                        definition.layer_artwork.len() + items.len() + waiting <= 512
-                    })
-                {
-                    definition.layer_artwork.extend(items);
+                } else if let Some(items) = convert_detailed_artwork(artwork, footprint.at.position, rotation, bottom) {
+                    detailed_artwork.push((definition.layer_artwork.len(), items));
                 } else {
                     omitted_artwork += 1;
                 }
@@ -791,6 +786,7 @@ fn convert(
                 ));
                 definition.net_ties = ties;
             }
+            omitted_artwork += place_detailed_artwork(&mut definition.layer_artwork, detailed_artwork, copper_artwork.len());
             definition.layer_artwork.extend(copper_artwork);
             if omitted_copper != 0 {
                 imported.report.add(
@@ -1589,6 +1585,34 @@ fn convert_detailed_artwork(
         convert_technical_artwork(&piece, origin, rotation, bottom)
     };
     pieces.into_iter().map(convert).collect()
+}
+
+/// Insert the pieces of each split drawing at its index in `artwork`, which keeps the file order.
+/// Every drawing that takes one entry must already be in `artwork`, and `copper` is the number of
+/// copper drawings to be added afterwards, so the pieces only use entries nothing else needs.
+/// `detailed` is in file order. A drawing whose pieces don't all fit is left out whole, and the
+/// number of those is returned.
+fn place_detailed_artwork(
+    artwork: &mut Vec<board::user_artwork::Artwork>,
+    detailed: Vec<(usize, Vec<board::user_artwork::Artwork>)>,
+    copper: usize,
+) -> usize {
+    let mut free = board::user_artwork::MAX_ARTWORK.saturating_sub(artwork.len() + copper);
+    let mut omitted = 0;
+    let mut single = std::mem::take(artwork).into_iter();
+    let mut taken = 0;
+    for (index, pieces) in detailed {
+        artwork.extend(single.by_ref().take(index - taken));
+        taken = index;
+        if pieces.len() <= free {
+            free -= pieces.len();
+            artwork.extend(pieces);
+        } else {
+            omitted += 1;
+        }
+    }
+    artwork.extend(single);
+    omitted
 }
 
 /// Give legacy and current names of the same KiCad user layer one stable identity.
@@ -6060,6 +6084,60 @@ mod tests {
         let first = count(format!("{opening}{lines}"));
         assert!(first > 256);
         assert_eq!(count(format!("{lines}{opening}")), first);
+    }
+
+    /// 64 openings that split into eight pieces each fill the native limit. Only a drawing that
+    /// takes one of those entries may push an opening out, wherever it stands in the file.
+    #[test]
+    fn split_drawings_only_give_way_to_drawings_in_the_same_collection() {
+        let points = |corners: i32| {
+            let corner = |step| {
+                let angle = std::f64::consts::TAU * f64::from(step) / f64::from(corners);
+                format!("(xy {:.6} {:.6}) ", angle.cos(), angle.sin())
+            };
+            (0..corners).map(corner).collect::<String>()
+        };
+        let opening = format!(r#"(fp_poly (pts {}) (stroke (width 0) (type solid)) (fill yes) (layer "F.Mask"))"#, points(256));
+        let openings = opening.repeat(64);
+        let line = |layer: &str| format!(r#"(fp_line (start -3 0) (end 3 0) (stroke (width 0.1) (type solid)) (layer "{layer}"))"#);
+        let convert = |drawings: String| {
+            let source = format!(
+                r#"(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+              (footprint "Original:Openings" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1") {drawings}
+                (pad "1" smd circle (at 0 0) (size 2 2) (layers "F.Cu"))))"#
+            );
+            let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Openings").unwrap(), &source).unwrap();
+            let left_out =
+                imported.report.notes().filter(|(text, _)| text.contains("artwork on an unsupported layer")).map(|(_, count)| count).sum::<usize>();
+            let definition = imported.project.board.definitions.values().next().unwrap();
+            (definition.artwork.clone(), definition.layer_artwork.clone(), left_out)
+        };
+        let (_, pieces, left_out) = convert(openings.clone());
+        assert_eq!((pieces.len(), left_out), (512, 0));
+
+        // Silkscreen is stored apart from the openings, so it costs them nothing.
+        let silk = line("F.SilkS");
+        let after = convert(format!("{openings}{silk}"));
+        assert_eq!((after.0.len(), after.1.len(), after.2), (1, 512, 0));
+        assert!(after.1 == pieces);
+        assert!(convert(format!("{silk}{openings}")) == after);
+
+        // A mask line and copper on the pad each need an entry, so one opening gives way.
+        let copper =
+            r#"(fp_poly (pts (xy -0.5 -0.5) (xy 1.5 -0.5) (xy 1.5 0.5) (xy -0.5 0.5)) (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu"))"#;
+        for drawing in [line("F.Mask").as_str(), copper] {
+            for drawings in [format!("{openings}{drawing}"), format!("{drawing}{openings}")] {
+                let (_, artwork, left_out) = convert(drawings);
+                assert_eq!((artwork.len(), left_out), (505, 1), "{drawing}");
+            }
+        }
+
+        // Copper that is left out itself needs none.
+        let stray = copper.replace("1.5", "8").replace("-0.5 ", "7 ");
+        for drawings in [format!("{openings}{stray}"), format!("{stray}{openings}")] {
+            assert!(convert(drawings).1 == pieces);
+        }
     }
 
     /// KiCad names the net of every pad of an unconnected pin separately. The pads stay one
