@@ -38,6 +38,29 @@ fn reviewed(session: &mut Session, target: &Value) -> Value {
     params
 }
 
+#[test]
+fn git_adoption_replaces_footprint_and_owning_part_pins_before_offline_reopen() {
+    use super::super::tests::{assert_git_revision, install_git};
+    for owned in [false, true] {
+        let initial = |session: &mut Session, docs: &Documents| {
+            let mut first = docs.clone();
+            first.retain(|_, text| serde_json::from_str::<Value>(text).unwrap()["revision"] != 2);
+            install_git(session, "test", &first, "a");
+        };
+        let (mut session, docs, target) = build_package_fixture(|_| {}, |_| {}, owned, true, initial);
+        assert_git_revision(&session, "footprint", 1, "a");
+        install_git(&mut session, "test", &docs, "b");
+        let mut params = reviewed(&mut session, &target);
+        params["mapping"] = json!({"1":"1","2":["2","9"]});
+        session.apply(APPLY_FOOTPRINT_REVISION, &params).unwrap();
+        assert_git_revision(&session, "footprint", 2, "b");
+        assert_git_revision(&session, "symbol", 1, "a");
+        if owned {
+            assert_git_revision(&session, "part", 2, "b");
+        }
+    }
+}
+
 /// Pad 9 must be explicitly resolved. Copper, placement pose and accepted topology stay in
 /// place; one edit updates all package records and can be undone/redone or opened offline.
 #[test]
@@ -663,6 +686,130 @@ fn footprint_revision_of_native_part_refuses_terminal_rating_changes() {
     );
 }
 
+/// Check the structured relation refusal: its reason, its message for a command that cannot be
+/// previewed for consent, and exactly the one disclosed row of the named relation.
+fn assert_relation_refusal(error: &crate::CommandError, reason: &str, relation: &Value) {
+    use super::super::adoption::{REMAP_REQUIRED, WOULD_LOSE};
+    assert_eq!(error.code(), ErrorCode::Unavailable, "{error}");
+    let details = error.details();
+    assert_eq!(details["reason"], reason, "{error}");
+    let rows = details["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    match reason {
+        "would_lose" => {
+            assert_eq!(error.to_string(), WOULD_LOSE);
+            assert_eq!(&rows[0]["id"], relation);
+        }
+        _ => {
+            assert_eq!(error.to_string(), REMAP_REQUIRED);
+            assert_eq!(&rows[0]["relation"], relation);
+        }
+    }
+}
+
+/// Relate the board datum to one offered feature of a placed footprint.
+fn relate_to_board_origin(session: &mut Session, index: usize, tag: &str, pad: Option<&str>) -> Value {
+    use crate::board::relations::tests::{add, origin, pick};
+    let reference = pick(session, index, tag, pad);
+    add(session, "aligned", origin(), reference)
+}
+
+/// A footprint revision changes the definition every relation pick on that placement pins.
+/// An offered correspondence (the origin) needs a remap and a changed land (pad 2) is lost;
+/// the reviewed acceptance authorizes neither. Both `execute` and the deferred job refuse
+/// before encoding, with a structured disclosure, and leave bytes, revision, history and edit
+/// notifications unchanged. Deleting the relation, as the refusal says, lets the revision apply.
+#[test]
+fn footprint_revision_refuses_relation_remap_or_loss_without_editing() {
+    let remap: fn(&mut RectPad) = |pad| pad.center.x_nm += 200_000;
+    let reshape: fn(&mut RectPad) = |pad| pad.width_nm += 100_000;
+    for (edit_pad, tag, pad, reason) in [(remap, "fp.origin", None, "remap_required"), (reshape, "pad.center", Some("2"), "would_lose")] {
+        let (mut session, _, target) = package_fixture(edit_pad, false, true);
+        let id = session.project().unwrap().boards().next().unwrap().footprint_ids().next().unwrap();
+        // Keep the aligned span nonzero: the board datum is at board zero.
+        edit(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":id,"rotation":0,"x_nm":5_000_000,"y_nm":3_000_000}));
+        let relation = relate_to_board_origin(&mut session, 0, tag, pad);
+        let mut params = reviewed(&mut session, &target);
+        params["mapping"] = json!({"1":"1","2":["2","9"]});
+        let log = Arc::new(EditLog::default());
+        session.observe_edits(Some(log.clone()));
+        let before = session.snapshot().unwrap();
+        let before_history = history(&session);
+        let bytes = encode_documents(before.clone()).unwrap();
+
+        let error = session.execute(APPLY_FOOTPRINT_REVISION, &params).unwrap_err();
+        assert_relation_refusal(&error, reason, &relation);
+        assert_history_unchanged(&session, &before, before_history);
+
+        let mut job = session.prepare_footprint_revision(&params).unwrap();
+        assert!(job.step(32), "the relation refusal must precede the batched encoder");
+        let error = job.take_result().err().expect("the deferred job must refuse the relation change");
+        assert_relation_refusal(&error, reason, &relation);
+        assert_history_unchanged(&session, &before, before_history);
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+        assert!(log.0.lock().unwrap().is_empty());
+        session.observe_edits(None);
+
+        edit(&mut session, crate::board::relations::commands::DELETE, json!({"ids":[relation]}));
+        let mut params = reviewed(&mut session, &target);
+        params["mapping"] = json!({"1":"1","2":["2","9"]});
+        session.execute(APPLY_FOOTPRINT_REVISION, &params).unwrap();
+        let adopted = session.snapshot().unwrap();
+        assert_eq!(adopted.board.footprints()[0].definition_revision, 2);
+        assert!(adopted.board.relations.is_none());
+    }
+}
+
+/// Place a second, unrelated instance of the original package beside the reviewed one.
+fn place_unrelated_footprint(session: &mut Session) {
+    let project = session.snapshot().unwrap();
+    let symbol = project.all_symbols().next().unwrap();
+    edit(
+        session,
+        PLACE_SYMBOL,
+        json!({"library":symbol.definition.library,"definition":symbol.definition.id,"definition_revision":1,
+        "definition_digest":symbol_digest(&symbol.definition).unwrap(),"x_nm":0,"y_nm":10_160_000}),
+    );
+    let part = session.project().unwrap().components().last().unwrap().id();
+    let package = project.package_assignments().values().next().unwrap();
+    edit(
+        session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":part,"library":package.library,"definition":package.definition,
+        "definition_revision":package.definition_revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    edit(session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":part,"x_nm":8_000_000,"y_nm":0}));
+}
+
+/// Positive control: a relation on another placement still resolves on its unchanged pinned
+/// definition, so the revision publishes once, keeps that relation as it was, and undoes in one step.
+#[test]
+fn footprint_revision_beside_unrelated_relation_publishes_once() {
+    let (mut session, _, target) = package_fixture(|_| {}, false, true);
+    place_unrelated_footprint(&mut session);
+    relate_to_board_origin(&mut session, 1, "fp.origin", None);
+    let mut params = reviewed(&mut session, &target);
+    params["mapping"] = json!({"1":"1","2":["2","9"]});
+    let log = Arc::new(EditLog::default());
+    session.observe_edits(Some(log.clone()));
+    let before = session.snapshot().unwrap();
+    let (revision, undo, _) = history(&session);
+    let bytes = encode_documents(before.clone()).unwrap();
+    session.execute(APPLY_FOOTPRINT_REVISION, &params).unwrap();
+    assert_eq!(log.0.lock().unwrap().len(), 1);
+    session.observe_edits(None);
+    let (adopted_revision, adopted_undo, adopted_redo) = history(&session);
+    assert!(adopted_revision > revision);
+    assert_eq!((adopted_undo, adopted_redo), (undo + 1, 0));
+    let adopted = session.snapshot().unwrap();
+    assert_eq!(adopted.board.footprints()[0].definition_revision, 2);
+    assert_eq!(adopted.board.footprints()[1].definition_revision, 1);
+    assert!(adopted.board.relations.is_some());
+    assert_eq!(adopted.board.relations, before.board.relations);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+}
+
 /// Board replacement guards reject mismatched keys, conflicting pinned content and invalid footprints.
 #[test]
 fn replace_reviewed_footprint_refuses_key_content_and_bounds_errors() {
@@ -698,4 +845,68 @@ fn replace_reviewed_footprint_refuses_key_content_and_bounds_errors() {
     let mut attempt = board.clone();
     assert_eq!(attempt.replace_reviewed_footprint(oversized_map, Arc::new(rev2)).unwrap_err(), "Replacement footprint is outside supported bounds.");
     assert_eq!(attempt, board);
+}
+
+/// A native revision whose package now pins a 3D model embeds that model's bytes when Embed is
+/// the project default, in the same edit, from the catalog the job captured.
+#[test]
+fn footprint_revision_of_native_part_embeds_a_newly_pinned_model() {
+    use crate::library::{parts::ModelRecord, sources::NativeSource};
+    use sha2::{Digest, Sha256};
+    const BODY: &[u8] = b"ISO-10303-21;\n/* body */\nEND-ISO-10303-21;\n";
+    let (mut session, mut documents, target) = package_fixture(|_| {}, true, true);
+    let sha256 = format!("{:x}", Sha256::digest(BODY));
+    let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"preview-test","id":"body","revision":1,
+        "name":"body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+        "redistribution":"allowed","geometry":{"kind":"step","sha256":sha256,"size_bytes":BODY.len()}}))
+    .unwrap();
+    documents.insert("models/body.json".into(), record.encode().unwrap());
+    let mut part: Value = serde_json::from_str(&documents["parts/part-r2.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["same-package"]["model"] = json!({"kind":"library","definition":{"library":"preview-test","id":"body","revision":1}});
+    documents.insert("parts/part-r2.json".into(), part.to_string());
+    session.execute(REMOVE, &json!({"source":"test"})).unwrap();
+    let source = NativeSource::load(&documents).unwrap().with_model_reader(|_: &ModelRecord| Ok(BODY.to_vec()));
+    session.install_library_source("test", Arc::new(source)).unwrap();
+    session.apply("project.set_model_storage", &json!({"expected_revision":session.revision(),"default":"embed"})).unwrap();
+
+    let mut params = reviewed(&mut session, &target);
+    params["mapping"] = json!({"1":"1","2":["2","9"]});
+    session.apply(APPLY_FOOTPRINT_REVISION, &params).unwrap();
+    let after = session.snapshot().unwrap();
+    assert_eq!(after.components.values().next().unwrap().part.as_ref().unwrap().resolved.definition.revision, 2);
+    assert_eq!(after.asset_payload(&format!("assets/{sha256}.step")), Some(BODY), "the newly pinned model was not embedded");
+    assert_eq!(session.inspect()["project"]["model_storage"], json!({"default":"embed"}));
+}
+
+/// A footprint revision that pins a model it cannot embed keeps Embed, and its warning gives the
+/// reason the embedding refused, not a guess from the record.
+#[test]
+fn footprint_revision_reports_why_a_newly_pinned_model_was_not_embedded() {
+    use crate::library::{parts::ModelRecord, sources::NativeSource};
+    use sha2::{Digest, Sha256};
+    const BODY: &[u8] = b"ISO-10303-21;\n/* body */\nEND-ISO-10303-21;\n";
+    let (mut session, mut documents, target) = package_fixture(|_| {}, true, true);
+    let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"preview-test","id":"body","revision":1,
+        "name":"body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+        "redistribution":"allowed","geometry":{"kind":"step","sha256":format!("{:x}", Sha256::digest(BODY)),"size_bytes":BODY.len()}}))
+    .unwrap();
+    documents.insert("models/body.json".into(), record.encode().unwrap());
+    let mut part: Value = serde_json::from_str(&documents["parts/part-r2.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["same-package"]["model"] = json!({"kind":"library","definition":{"library":"preview-test","id":"body","revision":1}});
+    documents.insert("parts/part-r2.json".into(), part.to_string());
+    session.execute(REMOVE, &json!({"source":"test"})).unwrap();
+    let source = NativeSource::load(&documents).unwrap().with_model_reader(|_: &ModelRecord| Err("the library folder is offline".into()));
+    session.install_library_source("test", Arc::new(source)).unwrap();
+    session.apply("project.set_model_storage", &json!({"expected_revision":session.revision(),"default":"embed"})).unwrap();
+
+    let mut params = reviewed(&mut session, &target);
+    params["mapping"] = json!({"1":"1","2":["2","9"]});
+    session.apply(APPLY_FOOTPRINT_REVISION, &params).unwrap();
+    assert_eq!(session.inspect()["project"]["model_storage"], json!({"default":"embed"}));
+    let notices = session.model_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let reason = notices[0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("bytes are unavailable: ") && reason.contains("the library folder is offline"), "{reason}");
 }

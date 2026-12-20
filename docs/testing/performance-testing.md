@@ -338,6 +338,76 @@ CPU cost or a machine latency baseline. Outputs are exclusively created, never
 replaced; a failed write may leave a partial new artifact or report. Live MCP transport, UI frames and rendering remain
 explicitly unmeasured by this runner.
 
+## Schematic wire commit phase diagnostic
+
+`wire_commit_perf` in `pcbcraft-engine` breaks down one successful, unobstructed
+`schematic.connect_pins` commit on a large single sheet ([#646](https://github.com/tangency-labs/pcbcraft/issues/646)).
+Build it with the opt-in `command-phase-timing` feature to record nested engine
+phases; without the feature the same runner reports only whole-command totals,
+and ordinary builds compile the phase timers to plain calls. Generate the
+artifact once and reuse its exact bytes:
+
+```sh
+cargo build --locked --release -p pcbcraft-engine --features command-phase-timing --example wire_commit_perf
+target/release/examples/wire_commit_perf generate large-sheet-v1 /tmp/large-sheet-v1.pc
+target/release/examples/wire_commit_perf run /tmp/large-sheet-v1.pc 30 /tmp/wire-commit.json
+```
+
+`large-sheet-v1` holds 64 chains of 63 vertical resistors on one sheet: 4,032
+symbols, 8,064 pins and 4,000 straight wires, every net with two pins. The
+generator places and chains one column, copies it once, pastes the other columns
+and then joins top pins in column pairs, all through shared commands and the
+production `.pc` encoder. `smoke-v1` is a 4 × 4 grid for correctness tests.
+
+`run` measures two cases, each under three conditions, in a single process:
+
+| Case | Connection |
+| --- | --- |
+| `new_net` | Two bare bottom pins of the last row in columns 0 and 1: a new two-pin net |
+| `merge` | Two wired top pins of the last row in columns 0 and 1: two nets merge |
+
+| Condition | Starting snapshot |
+| --- | --- |
+| `warm` | Sheet connectivity and project graph built first; eight warmup calls, each sample undone |
+| `after_edit` | The snapshot published by an untimed similar commit in columns 2 and 3; eight warmup calls |
+| `first_edit` | A freshly decoded project in a new session, as the first edit after opening |
+
+The timed boundary is `Session::apply`. Outside it, each sample checks a newer
+revision, exactly one more straight wire between the requested pins and that Undo
+restores the source's content, apart from the highest ID ever used, which Undo
+keeps; the warm conditions then build connectivity again. The first sample of each condition also checks
+that both pins share one net. The report keeps raw total samples and, per phase
+path such as `command/adopt/core/reconcile/registry/graph_after`, raw
+inclusive samples, nearest-rank p50/p95/p99/max and calls per command. A
+`<parent>/~other` entry is the parent's time outside its direct children; the
+top-level `~other` is time outside every recorded phase. Phases on other threads
+are not recorded. Each phase adds one clock pair and a path string; compare a
+build without the feature if that overhead matters. The run also prints each
+phase's p50 and its share of the total p50. Live MCP transport, the recovery
+journal observer, UI frames and rendering are not measured.
+
+## Oversized schematic connectivity diagnostic
+
+To measure one synchronous connectivity-changing edit above the schematic wire
+and label caps, run this focused Engine test on the revision under review:
+
+```sh
+cargo test --locked --release -p pcbcraft-engine --lib \
+  schematic::capacity_tests::connectivity_timing::delete_wire_rebuilds_connectivity_on_an_oversized_sheet -- --exact --nocapture
+```
+
+The test creates a synthetic, in-memory sheet and times one ordinary
+`schematic.delete_wire` transaction per fresh session using the same starting
+snapshot. It verifies that the branch pin disconnects and the trunk stays
+connected. The starting fixture deliberately skips count admission; it cannot
+be opened from disk at the current caps. The deletion brings the wire count
+back to the cap, and the edit path and shipping limits are unchanged. The timer
+excludes fixture construction, session opening, and the post-edit checks. Keep
+the reported counts, five raw release samples and median, CPU model and core
+count, compiler/profile, and exact revision. This is command service time, not
+file-open, MCP transport, or rendered latency. CI checks correctness without a
+wall-clock cutoff.
+
 ## Record browser evidence
 
 The browser diagnostic is a separate opt-in WebAssembly example, without changing
@@ -530,7 +600,7 @@ The following original command-generated recipes extend the existing artifacts:
 | `hierarchy-v1` | The current 64-sheet limit, 63 explicit child links, shared global labels and one symbol per sheet |
 | `schematic-limits-v1` | The current 4,096-symbol / 64-sheet limits; eight physical footprints and explicit board exclusions for the other schematic parts |
 | `bga-v1` | The `reference-v1` board plus one 32 x 32 ball grid array at the 1,024-pad, 256-artwork and 1,024-terminal limits, loaded as a native library and placed with all eight symbol units and the full terminal map. After all fixed-artifact samples, a separate pass times library load, part, unit and footprint placement, baseline capture, packed encode and decode, and the design check of a fresh project holding only the array (`bga.*` metrics). The fresh BGA-only subcase has no routing; the retained reference-plus-BGA artifact has the reference tracks and standard replay |
-| `envelope-v1` | Board at the current 65,536-track, 16,384-via and 1,024-pad BGA limits built through shared commands: 65,536 tracks, 16,384 vias, 512 footprints (chosen to match `board-limits-v1`, not a limit: 511 discrete resistors plus one 32 x 32 ball grid array at the 1,024-pad, 256-artwork and 1,024-terminal limits) and a closed board outline, staying within the 16 MiB document and 64 MiB packed archive limits; uses `route-reverse-capacity-cancel-edit-v1`, seeded geometry and counts, generated on demand rather than checked in |
+| `envelope-v1` | Board at the current 65,536-track, 16,384-via and 1,024-pad BGA limits built through shared commands: 65,536 tracks, 16,384 vias, 512 footprints (chosen to match `board-limits-v1`, not a limit: 511 discrete resistors plus one 32 x 32 ball grid array at the 1,024-pad, 256-artwork and 1,024-terminal limits) and a closed board outline, staying within the engine limits of 18 MiB per split document and 512 MiB per packed archive; these are caps, not measured fixture sizes. Uses `route-reverse-capacity-cancel-edit-v1`, seeded geometry and counts, generated on demand rather than checked in |
 
 Generate with `board_perf generate RECIPE REVISION ARTIFACT`, retain the exact
 artifact, then reuse it across runs. The `bga.*` diagnostics are generated from
@@ -701,9 +771,110 @@ once and retain the resulting native project bytes for later comparisons.
 The [#248 evidence](../../tools/performance/baselines/issue248/README.md) includes
 both saved inputs, raw reports, build hashes and the geometry and history checks.
 
+For routing over filled copper (#612), `board_perf shove_pour_fixture JOINT_FIXTURE GENERATOR_REV OUTPUT`
+derives a `shove-pour-v1` board from the joint fixture. It closes a Board Outline
+around all copper and adds a front-layer zone of the first registered net over the
+via route. On a board with a second registered net, the via takes that net and a
+second zone of it sits beside the route; the one-net channels board keeps its via
+without a net inside the first pour, as a foreign via.
+`board_perf shove` pours each via session before planning, outside the timings, and
+expects the same via move as the joint case. Its first iteration also runs the design
+check at the moved via. Builds before #612 do not recognize the recipe, so compare the
+saved #248 fixtures across revisions and this fixture with the joint fixture
+within one build.
+
 `board_perf held_drag_fixture JOINT_FIXTURE OUTPUT` reuses the #248 joint board
 with the versioned `held-track-drag-preview-cancel-commit-v1` trace. Run it with
 `board_perf_window` or the browser's rendered replay. The trace holds a segment,
 waits for the displayed validated shove, cancels once, then releases and verifies
 one edit. The final check compares the moved joint and displaced rail against the
 source, checks clearance, and exercises exact Undo/Redo and native reopen.
+
+## Electrical rule checking diagnostics
+
+`board_perf erc ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures read-only
+whole-project electrical rule checking (`pcbcraft_engine::erc::run`) twice per
+freshly decoded performance artifact, emitting a
+`pcbcraft-erc-performance/1` report with raw samples (`erc.decode_cold`,
+`erc.run_cold`, `erc.run_warm`), nearest-rank p50/p95/p99/max quantiles,
+schematic geometry (`sheets`, `symbols`, `components`, `nets`, `max_net_pins`),
+and per-rule ERC summary totals. Outside the timers, the harness compares ERC
+JSON byte for byte across first and repeat runs. It checks overall totals against
+per-rule sums and no-connect totals and truncation flags against retained details.
+These consistency checks do not compare totals with independently expected
+counts. The harness sets no machine-dependent timing threshold.
+
+For project-capacity ERC measurement within the shipping limits
+(`MAX_SHEETS = 64`, `MAX_SYMBOLS = 4096`), decompress the checked-in
+`schematic-limits-v1` artifact (64 sheets, 4,096 symbols, 4,096 components, one
+4,096-pin global net `PERF_SHARED`) and run the ERC leg against identical
+artifact bytes:
+
+```sh
+cargo build --locked --release -p pcbcraft-app --features performance-harness --example board_perf
+gzip -dc tools/performance/fixtures/schematic-limits-v1.json.gz > schematic-limits-v1.json
+target/release/examples/board_perf erc schematic-limits-v1.json native-env.json 20 erc-schematic-limits.json
+```
+
+`erc.run_cold` times the first `erc::run` after `decode_packed`, and
+`erc.run_warm` times the second on that same snapshot. The names describe
+run order, not connectivity cache state. On `schematic-limits-v1`, validating
+the saved nonempty net registry builds the named connectivity graph during
+`erc.decode_cold`. Both ERC runs therefore use cached connectivity.
+
+### Recorded `schematic-limits-v1` samples
+
+Release measurements (`rustc +stable`, `--release`, `debug_assertions: false`,
+Linux native CPU replay, power not measured, 20 iterations) on decompressed
+`tools/performance/fixtures/schematic-limits-v1.json.gz` bytes:
+
+- `artifact_sha256`: `8f527890cdf073cb877a6d950b60bd98703348c5e33c27ea14af8d9d0729d8cc`
+- `project_sha256`: `6d92f758f7bf5c5144abc1ae1cf1b6092e63061694c685cb0a5aa3431d006d39`
+- `geometry`: `sheets = 64`, `symbols = 4096`, `components = 4096`, `nets = 1`, `max_net_pins = 4096`
+- Both revisions reported 4,096 findings and zero errors. All findings came from `no_connect` (256 details retained, truncated, no markers); `bus` and `hierarchy_pairing` reported none.
+
+**Before** (`cb92a6d3f3d92229957c4e2548dd100a3ababe43`) includes the harness
+but still clones symbol placements. **After** (`7497fad4cde1685441b7f41aca8dbbbbb5ef2282`)
+borrows them, combines placement and connectivity checks for unmarked pins,
+skips target allocation past the detail cap and skips sheets without junctions
+when checking wire ends. Only the no-connect code and documentation differ.
+
+The same harness and saved input ran on separate Linux runners. The timings
+compare whole-project ERC, not the no-connect rule in isolation. Differences
+can also reflect the runners, so these samples do not establish a speedup on
+one machine.
+
+| Metric (ms) | p50 before | p50 after | p95 before | p95 after | p99 / max before | p99 / max after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `erc.decode_cold` | 66.055 | 65.916 | 69.145 | 66.933 | 69.630 | 69.877 |
+| `erc.run_cold` | 5.812 | 3.623 | 6.466 | 3.652 | 6.608 | 3.665 |
+| `erc.run_warm` | 5.648 | 3.470 | 5.756 | 3.490 | 6.074 | 3.525 |
+
+Samples in milliseconds, aligned by iteration within each run and rounded to
+three decimals. First and repeat refer to ERC calls on the same decoded snapshot.
+
+| Iteration | Decode before | Decode after | First before | First after | Repeat before | Repeat after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 69.630 | 69.877 | 5.852 | 3.665 | 5.627 | 3.525 |
+| 2 | 67.103 | 66.933 | 5.810 | 3.621 | 5.646 | 3.462 |
+| 3 | 66.225 | 66.021 | 5.782 | 3.622 | 5.644 | 3.475 |
+| 4 | 67.095 | 65.847 | 5.903 | 3.645 | 5.756 | 3.477 |
+| 5 | 66.567 | 66.001 | 6.608 | 3.628 | 5.648 | 3.483 |
+| 6 | 65.955 | 65.817 | 5.785 | 3.641 | 5.610 | 3.447 |
+| 7 | 65.928 | 65.873 | 5.770 | 3.636 | 5.652 | 3.459 |
+| 8 | 65.888 | 65.916 | 5.787 | 3.629 | 5.657 | 3.449 |
+| 9 | 65.753 | 65.754 | 5.765 | 3.582 | 5.635 | 3.473 |
+| 10 | 66.048 | 66.060 | 5.812 | 3.618 | 5.641 | 3.444 |
+| 11 | 66.058 | 65.808 | 5.813 | 3.599 | 5.637 | 3.468 |
+| 12 | 65.925 | 65.963 | 5.830 | 3.617 | 5.667 | 3.473 |
+| 13 | 66.055 | 65.890 | 5.763 | 3.613 | 5.613 | 3.449 |
+| 14 | 65.966 | 66.143 | 5.779 | 3.639 | 5.629 | 3.462 |
+| 15 | 65.867 | 65.894 | 5.797 | 3.644 | 5.657 | 3.479 |
+| 16 | 65.904 | 66.014 | 5.858 | 3.626 | 5.677 | 3.488 |
+| 17 | 66.813 | 66.026 | 5.835 | 3.604 | 5.720 | 3.470 |
+| 18 | 67.590 | 65.834 | 5.900 | 3.652 | 5.706 | 3.490 |
+| 19 | 66.578 | 65.549 | 5.847 | 3.623 | 5.664 | 3.479 |
+| 20 | 69.145 | 65.970 | 6.466 | 3.607 | 6.074 | 3.462 |
+
+Interactive ERC navigator rendering, compositor presentation and per-operation
+allocator counts remain unmeasured by this CPU diagnostic.

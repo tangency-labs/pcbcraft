@@ -99,7 +99,7 @@ impl Review {
             return;
         }
         ui.heading("Available library revisions");
-        ui.label("Choose instances to review their non-geometric updates.");
+        ui.label("Choose instances to review their updates. Connections always stay the same.");
         let mut count = 0;
         for entry in self.list["instances"].as_array().into_iter().flatten() {
             let supported = entry["items"]
@@ -166,7 +166,7 @@ impl Review {
 }
 
 /// Render exact pin changes and readable before/after fields from the command result.
-fn show_changes(ui: &mut egui::Ui, report: &Value) {
+pub(super) fn show_changes(ui: &mut egui::Ui, report: &Value) {
     for row in report["changes"].as_array().into_iter().flatten() {
         let text = |key: &str| row[key].as_str().unwrap_or_default();
         let pin = &row["to"];
@@ -180,7 +180,15 @@ fn show_changes(ui: &mut egui::Ui, report: &Value) {
         ));
         for field in row["fields"].as_array().into_iter().flatten() {
             let text = |key: &str| field[key].as_str().unwrap_or_default();
-            ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));
+            // A part can have several packages, each with its own 3D model.
+            let name = match (text("field"), field["package"].as_str()) {
+                ("model", Some(package)) => format!("3D model, package {package}"),
+                (name, _) => name.to_owned(),
+            };
+            ui.label(format!("{name}: {} → {}", text("before"), text("after")));
+        }
+        if row["drawing_changed"] == true {
+            ui.label("Drawing changed; pins and connection points stay the same.");
         }
     }
 }

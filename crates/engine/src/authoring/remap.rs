@@ -125,22 +125,39 @@ fn changes(item: &Item, pins: &[PinRemap]) -> Result<Vec<Change>, String> {
     Ok(changes)
 }
 
-/// Apply the already explicit map to every appearance and power-role terminal on a private candidate.
+/// Remap appearances, power roles, simulation bindings and swap-group terminal IDs together.
 /// Session validation and history publication remain the sole authored transaction authority.
 pub(super) fn apply(item: &mut Item, pins: &[PinRemap]) -> Result<(), String> {
     let changes = changes(item, pins)?;
     let map: BTreeMap<_, _> = changes.iter().map(|change| (change.before.clone(), change.after.clone())).collect();
+    let remap_terminal = |terminal: &mut String| {
+        if let Some(next) = map.get(terminal.as_str()) {
+            terminal.clone_from(next);
+        }
+    };
     for primitive in item.objects.values_mut().chain(item.other_units.values_mut().flat_map(|objects| objects.values_mut())) {
-        if let Primitive::Pin { number, .. } = primitive
-            && let Some(next) = map.get(&*number)
-        {
-            *number = next.clone();
+        if let Primitive::Pin { number, .. } = primitive {
+            remap_terminal(number);
         }
     }
-    if let Some(Behavior::Power { terminal }) = &mut item.behavior
-        && let Some(next) = map.get(&*terminal)
-    {
-        *terminal = next.clone();
+    if let Some(Behavior::Power { terminal }) = &mut item.behavior {
+        remap_terminal(terminal);
+    }
+    // Keep each member in its original role slot, looking up its old ID once even in a cycle.
+    for terminal in item.swap_groups.pins.iter_mut().flatten() {
+        remap_terminal(terminal);
+    }
+    for member in item.swap_groups.gates.iter_mut().flatten() {
+        for terminal in &mut member.terminals {
+            remap_terminal(terminal);
+        }
+    }
+    if let Some(binding) = &mut item.simulation {
+        for terminal in &mut binding.terminals {
+            if let Some(next) = map.get(terminal) {
+                *terminal = next.clone();
+            }
+        }
     }
     Ok(())
 }

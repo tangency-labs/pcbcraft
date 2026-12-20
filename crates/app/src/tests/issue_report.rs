@@ -248,8 +248,10 @@ fn a_held_project_action_waits_for_the_report_draft() {
     let Dialog::Report(draft) = &h.state().dialog else { panic!("the held Open replaced the report draft") };
     assert_eq!(draft.description, "Wire ends jump");
     click(&mut h, "Close");
-    h.run();
-    assert!(matches!(h.state().dialog, Dialog::OpenLocation), "the held Open runs once the form is closed");
+    super::recent_projects::finish_file(&mut h);
+    let last = &h.state().files.inspect(h.state().session())["last"];
+    assert_eq!(last["operation"], "open", "the held Open runs once the form is closed");
+    assert_eq!(last["status"], "cancelled");
 }
 
 /// The Screen line names the workspace on screen, not the schematic or board behind it.

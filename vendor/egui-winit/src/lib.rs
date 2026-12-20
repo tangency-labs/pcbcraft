@@ -24,6 +24,8 @@ pub use winit;
 #[cfg(target_os = "macos")]
 mod macos_scroll_momentum;
 
+mod canvas_shortcut;
+use canvas_shortcut::canvas_shift_x;
 pub mod clipboard;
 #[cfg(not(target_arch = "wasm32"))]
 mod dropped_file;
@@ -99,6 +101,9 @@ pub struct State {
     /// We keep a copy so we can stamp
     /// it onto per-event `modifiers` fields and emit [`egui::Event::ModifiersChanged`].
     modifiers: egui::Modifiers,
+    alt_graph: bool,
+    // Match key-up to the logical key sent on key-down, even across layout changes.
+    dispatched_keys: std::collections::HashMap<winit::keyboard::PhysicalKey, egui::Key>,
 
     pointer_pos_in_points: Option<egui::Pos2>,
     any_pointer_button_down: bool,
@@ -178,6 +183,8 @@ impl State {
             egui_ctx,
             egui_input,
             modifiers: egui::Modifiers::default(),
+            alt_graph: false,
+            dispatched_keys: Default::default(),
             pointer_pos_in_points: None,
             any_pointer_button_down: false,
             current_cursor_icon: None,
@@ -459,6 +466,8 @@ impl State {
                 self.egui_input.focused = focused;
                 if !focused {
                     // Avoid sticky modifiers when focus is lost (egui clears its own copy too).
+                    self.alt_graph = false;
+                    self.dispatched_keys.clear();
                     self.modifiers = egui::Modifiers::default();
                 }
                 self.egui_input.events.push(egui::Event::WindowFocused(focused));
@@ -932,6 +941,31 @@ impl State {
     ) {
         let physical_key = if let winit::keyboard::PhysicalKey::Code(keycode) = *winit_physical_key { key_from_key_code(keycode) } else { None };
 
+        // Do not turn layout text (e.g. Polish ź on physical X) into Cut or a
+        // shortcut. Windows may report Right Alt without an AltGraph name.
+        if physical_key == Some(egui::Key::AltRight) || matches!(winit_logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph))
+        {
+            self.alt_graph = pressed
+                && (cfg!(target_os = "windows") || matches!(winit_logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph)));
+        }
+        // AltGraph may have changed since key-down. A text-only press has no
+        // matching key to release; a previously dispatched key always does.
+        if !pressed {
+            if let Some(key) = self.dispatched_keys.remove(winit_physical_key) {
+                self.egui_input.events.push(egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers: self.modifiers });
+            }
+            return;
+        }
+        if self.alt_graph && matches!(winit_logical_key, winit::keyboard::Key::Character(_) | winit::keyboard::Key::Dead(_)) {
+            if let Some(text) = event_text.or_else(|| winit_logical_key.to_text())
+                && !text.is_empty()
+                && text.chars().all(is_printable_char)
+            {
+                self.egui_input.events.push(egui::Event::Text(text.to_owned()));
+            }
+            return;
+        }
+
         let logical_key = key_from_winit_key(winit_logical_key);
 
         // Helpful logging to enable when adding new key support
@@ -942,8 +976,12 @@ impl State {
         // are mapped to the physical keys that normally contain C, X, V, etc.
         // See also: https://github.com/emilk/egui/issues/3653
         if let Some(active_key) = logical_key.or(physical_key) {
-            if pressed && self.clipboard_shortcuts {
-                if is_cut_command(self.modifiers, active_key) {
+            if self.clipboard_shortcuts {
+                // Let canvas Via use the normal tracked key path. Its release
+                // need not have the same modifiers or keyboard focus.
+                if is_cut_command(self.modifiers, active_key)
+                    && !canvas_shift_x(winit_logical_key, winit_physical_key, self.modifiers, self.egui_ctx.egui_wants_keyboard_input())
+                {
                     self.egui_input.events.push(egui::Event::Cut);
                     return;
                 } else if is_copy_command(self.modifiers, active_key) {
@@ -977,6 +1015,20 @@ impl State {
                 }
             }
 
+            // Repeats use the key reported for this event. If a Shift or layout change altered
+            // the logical key while held, release the previous key so egui does not leave it
+            // stuck in `keys_down`, and store the new key for release pairing.
+            if let Some(previous) = self.dispatched_keys.insert(*winit_physical_key, active_key)
+                && previous != active_key
+            {
+                self.egui_input.events.push(egui::Event::Key {
+                    key: previous,
+                    physical_key,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: self.modifiers,
+                });
+            }
             self.egui_input.events.push(egui::Event::Key {
                 key: active_key,
                 physical_key,
@@ -992,10 +1044,8 @@ impl State {
             if !text.is_empty() && text.chars().all(is_printable_char) {
                 // On some platforms we get here when the user presses Cmd-C (copy), ctrl-W, etc.
                 // We need to ignore these characters that are side-effects of commands.
-                // Also make sure the key is pressed (not released). On Linux, text might
-                // contain some data even when the key is released.
                 let is_cmd = self.modifiers.ctrl || self.modifiers.command || self.modifiers.mac_cmd;
-                if pressed && !is_cmd {
+                if !is_cmd {
                     self.egui_input.events.push(egui::Event::Text(text.to_owned()));
                 }
             }
@@ -1712,6 +1762,9 @@ pub fn process_viewport_commands(
     }
 }
 
+/// Apply one viewport command to the native window, update viewport information,
+/// or queue an action for the integration to handle. `TitlebarButtonsHidden`
+/// changes the titlebar buttons on macOS and has no effect on other platforms.
 fn process_viewport_command(
     egui_ctx: &egui::Context,
     window: &Window,
@@ -1835,6 +1888,15 @@ fn process_viewport_command(
                 // don't request the undecorated-window drop shadow in fullscreen (#8399)
                 window.set_undecorated_shadow(!v && window.fullscreen().is_none());
             }
+        }
+        ViewportCommand::TitlebarButtonsHidden(hidden) => {
+            #[cfg(target_os = "macos")]
+            {
+                use winit::platform::macos::WindowExtMacOS as _;
+                window.set_titlebar_buttons_hidden(hidden);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = hidden;
         }
         ViewportCommand::WindowLevel(l) => window.set_window_level(match l {
             egui::viewport::WindowLevel::AlwaysOnBottom => WindowLevel::AlwaysOnBottom,

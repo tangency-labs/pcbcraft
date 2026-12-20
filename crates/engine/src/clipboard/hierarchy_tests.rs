@@ -21,8 +21,13 @@ fn connect(s: &mut Session, sheet: SheetTarget, from: WireEndpoint, to: WireEndp
 /// Root → Power → Sense has two explicit inter-sheet nets and pinned package intent; Other is
 /// an unrelated root with a part that must never enter the selection's portable subtree.
 fn fixture() -> Session {
+    hierarchy_fixture(false)
+}
+
+/// Optionally include a board for board-scoped project metadata.
+fn hierarchy_fixture(create_board: bool) -> Session {
     let mut s = Session::default();
-    s.apply("project.new", &json!({"name":"Hierarchy clipboard"})).unwrap();
+    s.apply("project.new", &json!({"name":"Hierarchy clipboard","create_board":create_board})).unwrap();
     let root = s.project().unwrap().sheet_target();
     apply(&mut s, model::CREATE_CHILD, json!({"sheet":root.id(),"name":"Power","x_nm":0,"y_nm":0}));
     let child = s.project().unwrap().sheets().find(|p| p.name == "Power").unwrap().target;
@@ -67,7 +72,8 @@ fn paste(s: &Session, text: &str, sheet: SheetTarget) -> Value {
 #[test]
 fn hierarchy_copy_and_cut_keep_part_groups_project_owned() {
     for command in [COPY, CUT] {
-        let mut s = fixture();
+        let mut s = hierarchy_fixture(true);
+        crate::design_rules::tests::add_scoped_rules(&mut s);
         apply(&mut s, crate::part_groups::CREATE, json!({"name":"Source group"}));
         let group = s.project().unwrap().part_groups().groups[0].id;
         let grouped: Vec<_> = s
@@ -84,6 +90,7 @@ fn hierarchy_copy_and_cut_keep_part_groups_project_owned() {
         let text = s.execute(command, &selection(&s, false)).unwrap()["clipboard"].as_str().unwrap().to_owned();
         let fragment = Fragment::from_text(&text).unwrap();
         assert!(fragment.has_hierarchy());
+        assert!(fragment.project.design_rules().is_empty());
         assert!(fragment.project.part_groups().groups.is_empty());
         assert!(fragment.project.part_group_memberships().is_empty());
         let after_copy_or_cut = s.snapshot().unwrap();
@@ -190,6 +197,57 @@ fn complete_subtree_copy_preserves_interfaces_and_excludes_siblings() {
     assert_eq!(bytes, encode_documents(decode_documents(&bytes).unwrap()).unwrap());
     s.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&before, &s.snapshot().unwrap());
+}
+
+/// A decoupling tie between a root part and a part on a copied child sheet is pasted between
+/// their copies, although each sheet is placed on its own.
+#[test]
+fn subtree_copy_keeps_ties_across_sheets() {
+    let mut s = fixture();
+    let (root, capacitor, part) = {
+        let p = s.project().unwrap();
+        let power = p.sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+        (p.sheet_target(), p.symbols()[0].component, p.for_sheet(power).unwrap().symbols()[0].component)
+    };
+    let tie = json!({"capacitor":format!("component-{capacitor}"),"part":format!("component-{part}"),"pins":["1"]});
+    apply(&mut s, crate::decoupling::EDIT, json!({"ties":[tie]}));
+    let high = s.project().unwrap().allocation_high_water();
+    let text = s.execute(COPY, &selection(&s, true)).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    s.apply(PASTE, &paste(&s, &text, root)).unwrap();
+    let ties = &s.project().unwrap().decoupling().ties;
+    assert_eq!(ties.len(), 2, "{ties:?}");
+    assert!(ties[1].capacitor > high && ties[1].part > high, "{ties:?}");
+}
+
+/// Relocating a Cut keeps the current ties of the kept child parts: one removed after Cut stays
+/// removed, and one to the cut root part follows that part's copy. The cut root capacitor's tie
+/// goes with its copy.
+#[test]
+fn cut_relocation_keeps_current_ties_of_kept_parts() {
+    let mut s = fixture();
+    let (other, root_part, power_part, sense_part) = {
+        let p = s.project().unwrap();
+        let sheet = |name| p.sheets().find(|sheet| sheet.name == name).unwrap().target;
+        let part = |name| p.for_sheet(sheet(name)).unwrap().symbols()[0].component;
+        (sheet("Other"), p.symbols()[0].component, part("Power"), part("Sense"))
+    };
+    let id = |component: u64| format!("component-{component}");
+    let tie = |capacitor, part| json!({"capacitor":id(capacitor),"part":id(part),"pins":["1"]});
+    let ties = json!([tie(root_part, power_part), tie(power_part, sense_part), tie(sense_part, root_part)]);
+    apply(&mut s, crate::decoupling::EDIT, json!({"ties":ties}));
+    let text = s.execute(CUT, &selection(&s, true)).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    apply(&mut s, crate::decoupling::EDIT, json!({"remove":[id(power_part)]}));
+    let high = s.project().unwrap().allocation_high_water();
+    let mut args = paste(&s, &text, other);
+    args["reuse_sheets"] = json!(true);
+    s.apply(PASTE, &args).unwrap();
+    let ties = &s.project().unwrap().decoupling().ties;
+    assert!(ties.iter().all(|tie| tie.capacitor != power_part), "a tie removed after Cut stays removed: {ties:?}");
+    let sense = ties.iter().find(|tie| tie.capacitor == sense_part).unwrap();
+    assert!(sense.part > high, "the kept tie follows the copied root part: {ties:?}");
+    let copied = ties.iter().find(|tie| tie.capacitor > high).unwrap();
+    assert_eq!((copied.capacitor, copied.part), (sense.part, power_part), "{ties:?}");
+    assert_eq!(ties.len(), 2, "{ties:?}");
 }
 
 /// A hierarchy Cut retains child content and the exact unselected parent route at its old
@@ -394,4 +452,131 @@ fn explicit_root_identity_is_independent_of_native_sheet_order() {
     assert!(Fragment::from_text(&data.to_string()).is_err());
     data["root_sheet"] = json!(uuid::Uuid::nil());
     assert!(Fragment::from_text(&data.to_string()).is_err());
+}
+
+/// Hierarchical subtree paste checks the net-label limit per destination sheet rather than
+/// summing labels across unrelated sheets, and refuses an over-limit root sheet atomically
+/// without leaking duplicated child sheets or mutating revision and undo history.
+#[test]
+fn subtree_paste_enforces_net_label_limit_per_sheet() {
+    const MAX_LABELS: usize = crate::net_labels::MAX_LABELS;
+    const COLUMN: usize = 64;
+    let mut source = fixture();
+    let root = source.project().unwrap().sheet_target();
+    let child = source.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    apply(
+        &mut source,
+        crate::net_labels::ADD,
+        json!({"sheet":root.id(),"name":"ROOT_SIG","style":"local","x_nm":0,"y_nm":20*crate::schematic::GRID_NM}),
+    );
+    apply(
+        &mut source,
+        crate::net_labels::ADD,
+        json!({"sheet":child.id(),"name":"CHILD_SIG","style":"local","x_nm":0,"y_nm":20*crate::schematic::GRID_NM}),
+    );
+    let p = source.project().unwrap();
+    let copy_params = json!({
+        "items": {
+            "symbols": p.symbols().iter().map(|sym| sym.id()).collect::<Vec<_>>(),
+            "wires": p.wires().iter().map(|wire| wire.id()).collect::<Vec<_>>(),
+            "net_labels": p.net_labels().iter().map(|label| label.object_id()).collect::<Vec<_>>(),
+        },
+        "objects": [format!("sheet-symbol-{}", p.subsheets[0].id)],
+        "sheet": root.id(),
+        "expected_revision": source.revision(),
+    });
+    let subtree = source.execute(COPY, &copy_params).unwrap()["clipboard"].as_str().unwrap().to_owned();
+
+    let mut target = Session::default();
+    target.apply("project.new", &json!({"name":"Hierarchy label cap"})).unwrap();
+    let dest_main = target.project().unwrap().sheet_target();
+    apply(&mut target, crate::sheets::CREATE_SHEET, json!({"name":"Filler"}));
+    let filler = target.project().unwrap().sheets().find(|sheet| sheet.name == "Filler").unwrap().target;
+    for index in 0..COLUMN {
+        apply(
+            &mut target,
+            crate::net_labels::ADD,
+            json!({
+                "sheet": filler.id(),
+                "name": format!("F{index}"),
+                "style": "local",
+                "x_nm": 0,
+                "y_nm": index as i64 * 2 * crate::schematic::GRID_NM,
+            }),
+        );
+    }
+    let filler_labels: Vec<_> = target.project().unwrap().for_sheet(filler).unwrap().net_labels().iter().map(|label| label.object_id()).collect();
+    let sel_64 = Selection { net_labels: filler_labels.iter().cloned().collect(), ..Selection::default() };
+    let sel_63 = Selection { net_labels: filler_labels[..COLUMN - 1].iter().cloned().collect(), ..Selection::default() };
+    let col_64 = target.execute(COPY, &json!({"sheet":filler.id(),"items":sel_64,"expected_revision":target.revision()})).unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let col_63 = target.execute(COPY, &json!({"sheet":filler.id(),"items":sel_63,"expected_revision":target.revision()})).unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for column in 1..MAX_LABELS / COLUMN {
+        apply(
+            &mut target,
+            PASTE,
+            json!({
+                "sheet": filler.id(),
+                "text": col_64,
+                "x_nm": column as i64 * 5 * crate::schematic::GRID_NM,
+                "y_nm": 0,
+                "net_name_suffix": format!("_{column}"),
+            }),
+        );
+    }
+    for column in 0..(MAX_LABELS / COLUMN - 1) {
+        apply(
+            &mut target,
+            PASTE,
+            json!({
+                "sheet": dest_main.id(),
+                "text": col_64,
+                "x_nm": column as i64 * 5 * crate::schematic::GRID_NM,
+                "y_nm": 0,
+                "net_name_suffix": format!("_m{column}"),
+            }),
+        );
+    }
+    apply(
+        &mut target,
+        PASTE,
+        json!({
+            "sheet": dest_main.id(),
+            "text": col_63,
+            "x_nm": 15 * crate::schematic::GRID_NM,
+            "y_nm": 0,
+            "net_name_suffix": "_m3",
+        }),
+    );
+    assert_eq!(target.project().unwrap().for_sheet(filler).unwrap().net_labels().len(), MAX_LABELS);
+    assert_eq!(target.project().unwrap().for_sheet(dest_main).unwrap().net_labels().len(), MAX_LABELS - 1);
+
+    // Subtree adds 1 root label (reaching 256 on Main) and 1 child label on duplicated Power.
+    let subtree_params = paste(&target, &subtree, dest_main);
+    apply(&mut target, PASTE, subtree_params);
+    let after = target.snapshot().unwrap();
+    assert_eq!(after.for_sheet(dest_main).unwrap().net_labels().len(), MAX_LABELS);
+    assert_eq!(after.for_sheet(filler).unwrap().net_labels().len(), MAX_LABELS);
+    assert_eq!(after.sheets.len(), 4);
+    let duplicated_power = after.sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    assert_eq!(after.for_sheet(duplicated_power).unwrap().net_labels().len(), 1);
+    let docs = encode_documents(after.clone()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+
+    // A second subtree paste onto the now-full root sheet fails atomically without adding sheets.
+    let revision_before = target.revision();
+    let history_before = (target.undo.len(), target.redo.len());
+    let err = target.apply(PASTE, &paste(&target, &subtree, dest_main)).unwrap_err();
+    assert!(
+        matches!(err, crate::CommandError::CapExceeded(ref reason) if reason == &format!("paste exceeds the limit of {MAX_LABELS} named labels per sheet: the sheet has {MAX_LABELS} and the paste adds 1")),
+        "{err}"
+    );
+    assert!(Arc::ptr_eq(&after, &target.snapshot().unwrap()));
+    assert_eq!(target.revision(), revision_before);
+    assert_eq!((target.undo.len(), target.redo.len()), history_before);
 }
