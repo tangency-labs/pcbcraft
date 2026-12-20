@@ -483,6 +483,7 @@ mod tests {
         run(pcbcraft_engine::ADD_DRAWING, serde_json::json!({"layer":outline,"points":corners,"closed":true}));
         let project = run("pcb.add_via", serde_json::json!({"at":{"x_nm":1_000_000,"y_nm":0},"span":{"start":stack[0],"end":stack[1]}}));
         let via = project.boards().next().unwrap().vias()[0].id;
+        let board = project.board_target().unwrap().board;
         let covered = |project: &pcbcraft_engine::Project| {
             let view = project.boards().next().unwrap();
             assert_eq!(super::super::snapshot::drill_centres(view), [[1_000_000, 0, 0]]);
@@ -505,7 +506,7 @@ mod tests {
             faces
         };
         assert_eq!(covered(&project), [true, true], "no protection is stated, so the mask covers both faces");
-        let project = run("pcb.set_via_protection", serde_json::json!({"vias":[via],"protection":"open"}));
+        let project = run("pcb.set_via_protection", serde_json::json!({"board":board,"vias":[via],"protection":"open"}));
         assert_eq!(covered(&project), [false, true], "the via does not reach the back");
     }
 
