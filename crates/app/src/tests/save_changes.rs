@@ -563,7 +563,8 @@ fn home_releases_a_stalled_picker_without_closing_or_abandoning_a_save() {
     let mut h = unsaved_project();
     open_home(&mut h);
     let revision = h.state().session().revision();
-    let late = h.state_mut().files.stall_open_picker(revision);
+    let ctx = h.ctx.clone();
+    let late = h.state_mut().files.stall_open_picker(&ctx, revision);
     h.run();
     h.get_by_label("Opening project…");
     click(&mut h, "Stop waiting");

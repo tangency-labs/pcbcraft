@@ -1,10 +1,15 @@
 //! Physical component surfaces shared by the desktop raster and ray-traced views.
+#[cfg(not(target_arch = "wasm32"))]
 mod cache;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::model_preview::geometry;
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) use cache::Cache as MeshCache;
+#[cfg(not(target_arch = "wasm32"))]
+use pcbcraft_engine::Project;
+#[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::library::parts::ModelRecord;
 use pcbcraft_engine::{
-    Project,
     board::model_states::{ModelGroupKey, ModelPlacement, PlacedModel},
     library::sources::Catalog,
 };
@@ -19,6 +24,7 @@ const MAX_TRIANGLES: usize = 1_000_000;
 type Triangle = ([Vec3; 3], Option<[u8; 4]>);
 
 struct Group {
+    #[cfg(not(target_arch = "wasm32"))]
     record: Arc<ModelRecord>,
     local: Arc<Vec<Triangle>>,
     placements: Vec<ModelPlacement>,
@@ -33,6 +39,7 @@ pub(super) struct Bodies {
 }
 
 /// Read linked files even on cache hits. A removed or changed library asset must disappear.
+#[cfg(not(target_arch = "wasm32"))]
 fn local_mesh(
     model: &PlacedModel,
     catalog: &Catalog,
@@ -56,9 +63,13 @@ fn local_mesh(
     Some(Arc::new(local))
 }
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
+
 impl Bodies {
     /// Read each pinned record once on the scene worker. A failed model never leaves
     /// partial geometry behind or prevents the rest of the board from rendering.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn build(
         project: &Project,
         catalog: Option<&Catalog>,
@@ -143,6 +154,28 @@ impl Bodies {
         result
     }
 
+    /// Visit one occurrence at a time in board/1, before viewport recentering.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn visit_meshes<E>(&self, mut visit: impl FnMut(&BoardMesh) -> Result<(), E>) -> Result<(), E> {
+        for group in self.groups.values() {
+            for &placement in &group.placements {
+                let transform = pose(placement, self.thickness, Vec3::new(0., 0., 0.));
+                let mut mesh = BoardMesh { positions_nm: Vec::new(), triangles: Vec::new() };
+                for (triangle, _) in group.local.iter() {
+                    // MAX_TRIANGLES keeps three indices per face within u32.
+                    let first = mesh.positions_nm.len() as u32;
+                    mesh.positions_nm.extend(triangle.map(|v| {
+                        let p = transform(v);
+                        [p.x, p.y, p.z].map(|mm| (mm * 1e6).round() as i64)
+                    }));
+                    mesh.triangles.push([first, first + 1, first + 2]);
+                }
+                visit(&mesh)?;
+            }
+        }
+        Ok(())
+    }
+
     /// All placements preserve handedness, so the transformed winding gives the outward normal.
     pub(super) fn visit(&self, mut emit: impl FnMut([Vec3; 3], Vec3, Option<[u8; 4]>)) {
         let Some(center) = self.center else { return };
@@ -163,7 +196,7 @@ impl Bodies {
 /// The reader has applied the source frame. Apply T · Rz · side · alignment
 /// in board/1 millimetres, then recenter exactly as for the substrate.
 fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
-    let mut alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
+    let mut alignment = crate::model_frame::alignment_transform(p.alignment);
     if p.kicad_rotation {
         // KiCad's Rz(-z) · Ry(-y) · Rx(-x) is the transpose of the native
         // Rx(x) · Ry(y) · Rz(z). The offset stays in the footprint frame.
@@ -181,6 +214,37 @@ fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec
     move |v| origin + x * (v.x * sx) + y * (v.y * sy) + z * (v.z * sz)
 }
 
+/// Native alignment is Rx · Ry · Rz, before the side turn and footprint rotation.
+/// Check the scene-space origin and three unequal edge vectors to within one nanometre.
+#[test]
+fn native_component_axes_follow_both_board_faces() {
+    use pcbcraft_engine::library::parts::{Alignment, PointNm, RotationMdeg};
+    let project = crate::example_projects::find("dual-led").unwrap().decode().unwrap();
+    let mut placement = project.placed_models()[0].placements[0];
+    placement.position.x_nm = 10_000_000;
+    placement.position.y_nm = 8_000_000;
+    placement.kicad_rotation = false;
+    placement.scale_ppm = None;
+    placement.alignment = Some(Alignment {
+        offset: Some(PointNm { x_nm: 1_000_000, y_nm: 2_000_000, z_nm: 3_000_000 }),
+        rotation_mdeg: Some(RotationMdeg { x: 90_000, y: 0, z: 90_000 }),
+    });
+    let center = Vec3::new(25., -15., -0.8);
+    for (bottom, rotation, origin, sign) in [(false, 90, Vec3::new(-17., 8., 3.8), 1.), (true, 270, Vec3::new(-13., 8., -3.8), -1.)] {
+        placement.bottom = bottom;
+        placement.rotation = rotation;
+        let transform = pose(placement, 1_600_000, center);
+        let check = |point: Vec3, expected: Vec3| {
+            let delta: Vec3 = transform(point) - expected;
+            assert!(delta.dot(delta) < 1e-12, "{bottom:?}: {delta:?}");
+        };
+        check(Vec3::ZERO, origin);
+        check(Vec3::X * 4., origin + Vec3::Z * (4. * sign));
+        check(Vec3::Y * 2., origin - Vec3::Y * 2.);
+        check(Vec3::Z, origin + Vec3::X * sign);
+    }
+}
+
 /// Exercise the desktop STEP reader and board placement path after the source disappears.
 #[test]
 fn kicad_import_builds_component_surfaces_offline() {
@@ -196,7 +260,7 @@ fn kicad_import_builds_component_surfaces_offline() {
           (model "body.step" (rotate (xyz -90 0 0)))))"#,
     )
     .unwrap();
-    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directories: Vec::new() })).unwrap().project;
     let linked = import_with_models(&path, None, None, None).unwrap().project;
     source.close().unwrap();
     let mut placement = project.placed_models()[0].placements[0];
@@ -212,6 +276,19 @@ fn kicad_import_builds_component_surfaces_offline() {
     let stock = BoardMesh { positions_nm: vec![[0; 3], [20_000_000, 20_000_000, 1_600_000]], triangles: Vec::new() };
     let bodies = Bodies::build(&project, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});
     assert_eq!(bodies.skipped, 0);
+    let mut cuts = Vec::new();
+    bodies
+        .visit_meshes::<()>(|mesh| {
+            use pcbcraft_board_solid::section::{Axis, Keep, Plane, segments};
+            let min = mesh.positions_nm.iter().map(|p| p[0]).min().unwrap();
+            let max = mesh.positions_nm.iter().map(|p| p[0]).max().unwrap();
+            let plane = Plane::new(Axis::X, min.midpoint(max), 0., Keep::Positive).unwrap();
+            cuts.push(segments(mesh, &plane));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(cuts.len(), 1);
+    assert!(!cuts[0].is_empty());
     let thumbnail = Bodies::build(&project, None, &stock, 1_600_000, None, None, |_| {});
     assert_eq!(thumbnail.groups.len(), 1);
     let external = Bodies::build(&linked, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});
@@ -237,7 +314,7 @@ fn kicad_back_connector_pins_follow_the_drill_row() {
           (model "body.step" (offset (xyz 0.5 0 0)))))"#,
     )
     .unwrap();
-    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directories: Vec::new() })).unwrap().project;
     let placement = project.placed_models()[0].placements[0];
     let transform = pose(placement, 1_600_000, Vec3::new(0., 0., 0.));
     for x in [0., 2.5] {

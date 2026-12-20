@@ -5,7 +5,8 @@ part values and component fields, on one sheet or on all of them. Use it to
 rename a signal family such as `SPI1_` to `FLASH_` without opening every label.
 
 Choose **Find and Replace…** in the Modify menu of the schematic ribbon, or press
-**Ctrl+Alt+F**.
+**Ctrl+Alt+F** (Cmd+Option+F on macOS) in the desktop app. A browser keeps Ctrl+Alt
+with a letter for AltGr text, so use the ribbon there.
 
 1. Enter the text to find and the text to put in its place. An empty
    replacement removes the found text.

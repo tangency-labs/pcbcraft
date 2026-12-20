@@ -91,7 +91,8 @@ impl PcbApp {
 
     /// Consume native Copy/Cut/Paste events for canvas and Browser focus. Text editors and
     /// assistant fields keep their normal clipboard behavior; no app-local fallback masks OS data.
-    /// The board's standalone-via chord takes precedence over the generic Cut shortcut.
+    /// The board's standalone-via chord takes precedence over Cut. Raw command-key fallbacks
+    /// yield to exact bindings in the focused workspace, including modified C/X/V.
     pub(super) fn clipboard_shortcuts(&mut self, ctx: &Context, assistant_keys: bool) -> bool {
         if self.home
             || assistant_keys
@@ -145,20 +146,24 @@ impl PcbApp {
         if handled {
             return true;
         }
-        // Exact configured Paste Options / Duplicate chords win over the fixed C/X/V fallbacks,
-        // which egui matches with extra Shift/Alt (e.g. Duplicate rebound to Ctrl+Shift+C).
+        // Preserve Paste Options / Duplicate precedence; leave other exact chords for the
+        // workspace's normal dispatch instead of turning e.g. Draw wire into Cut.
+        let scope = match self.views.active.workspace {
+            Workspace::Schematic => crate::keymap::Scope::Schematic,
+            Workspace::Board => crate::keymap::Scope::Board,
+        };
         let action = ctx.input_mut(|i| {
             if self.keymap.consume_exact_in_input(i, crate::keymap::EDIT_PASTE_OPTIONS) {
                 Some(3)
             } else if self.keymap.consume_exact_in_input(i, crate::keymap::EDIT_DUPLICATE) {
                 Some(4)
-            } else if i.consume_key(Modifiers::COMMAND, Key::C) {
+            } else if self.keymap.consume_clipboard_key(i, Key::C, scope) {
                 Some(0)
-            } else if i.consume_key(Modifiers::COMMAND, Key::X) {
+            } else if self.keymap.consume_clipboard_key(i, Key::X, scope) {
                 Some(1)
             } else if self.keymap.consume_in_input(i, crate::keymap::EDIT_PASTE_OPTIONS) {
                 Some(3)
-            } else if i.consume_key(Modifiers::COMMAND, Key::V) {
+            } else if self.keymap.consume_clipboard_key(i, Key::V, scope) {
                 Some(2)
             } else if self.keymap.consume_in_input(i, crate::keymap::EDIT_DUPLICATE) {
                 Some(4)
@@ -502,9 +507,26 @@ impl PcbApp {
             *state = State::default();
             return false;
         };
-        let (candidate, selection, block, error) = match preview.at(at, turns) {
-            Ok(p) => (p, preview.selection().clone(), preview.sheet_symbol(), None),
-            Err(error) => (std::sync::Arc::new(project.clone()), Default::default(), None, Some(error.to_string())),
+        let (candidate, selection, block, preview_hierarchy, error) = match preview.at(at, turns) {
+            Ok(p) => {
+                let mut pasted = std::collections::BTreeSet::new();
+                if self.preferences.hatch_unconfirmed_previews {
+                    let existing_labels: std::collections::BTreeSet<u64> = project.hierarchical_labels().iter().map(|l| l.id).collect();
+                    let existing_sheets: std::collections::BTreeSet<u64> = project.sheet_symbols().iter().map(|s| s.id).collect();
+                    for label in p.hierarchical_labels() {
+                        if !existing_labels.contains(&label.id) {
+                            pasted.insert((crate::hierarchy::Kind::Label, label.id));
+                        }
+                    }
+                    for sheet in p.sheet_symbols() {
+                        if !existing_sheets.contains(&sheet.id) {
+                            pasted.insert((crate::hierarchy::Kind::Sheet, sheet.id));
+                        }
+                    }
+                }
+                (p, preview.selection().clone(), preview.sheet_symbol(), pasted, None)
+            }
+            Err(error) => (std::sync::Arc::new(project.clone()), Default::default(), None, Default::default(), Some(error.to_string())),
         };
         let sources = self.views.active.source_labels(&candidate);
         crate::schematic_canvas::show(
@@ -540,6 +562,8 @@ impl PcbApp {
             (false, false),
             &self.keymap,
             None,
+            true,
+            &preview_hierarchy,
         );
         if input_enabled && pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);

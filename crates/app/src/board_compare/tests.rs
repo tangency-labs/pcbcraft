@@ -99,6 +99,68 @@ fn the_card_follows_the_board_as_it_is_edited() {
     assert_eq!(std::fs::read(&copy).unwrap(), saved);
 }
 
+/// The Browser and direct requests must not propose changes from hidden current positions.
+#[test]
+fn board_batch_renumber_waits_for_the_current_board() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    let view = h.state().views.active.id();
+    assert!(h.state_mut().begin_board_renumber(view).is_err());
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    h.get_by_label(&format!("Board {}", board.name())).click_secondary();
+    h.run();
+    let targets = automation::targets(&h.ctx);
+    let item = targets.iter().find(|item| item.name.ends_with(":renumber_references")).unwrap();
+    assert!(!item.enabled);
+}
+
+/// Hold the report back to exercise the replacement interval without racing a worker.
+#[test]
+fn board_batch_renumber_blocks_pending_and_restored_earlier_reports() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, _folder, copy) = board_and_copy();
+    edit(&mut h, SET_FOOTPRINT_TRANSFORM, |board| {
+        let first = board.footprints().min_by_key(|fp| fp.position.x_nm).unwrap();
+        json!({"footprint":first.id,"x_nm":0,"y_nm":4_000_000,"rotation":0,"side":"front"})
+    });
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let view = h.state().views.active.id();
+    let revision = h.state().session.revision();
+    let compare = &mut h.state_mut().views.active.board.compare;
+    compare.shown = Shown::Earlier;
+    let report = compare.report.take().unwrap();
+    assert!(!compare.shows_earlier());
+    assert!(h.state_mut().begin_board_renumber(view).is_err());
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    h.state_mut().views.active.board.compare.shown = Shown::Current;
+    h.state_mut().begin_board_renumber(view).unwrap();
+    h.run();
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    for next in [None, Some(report)] {
+        h.state_mut().views.active.board.compare.report = next;
+        h.run();
+        assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+        assert!(h.query_by_label("Preview again").is_none());
+        assert_eq!(h.state().session.revision(), revision);
+    }
+    edit(&mut h, DELETE_TRACKS, |board| json!({"tracks":[board.tracks()[0].id]}));
+    settle(&mut h);
+    assert!(h.query_by_label("Preview again").is_none());
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+}
+
 /// Choosing a row brings its object into view. While the canvas shows the earlier version,
 /// editing waits; closing the card ends that.
 #[test]
@@ -180,6 +242,39 @@ fn a_tool_works_on_the_current_board() {
     click(&mut h, "board_compare:shown");
     click(&mut h, "board_compare:shown:earlier");
     assert_eq!(shown(&h), Shown::Earlier);
+}
+
+/// The Test Points form shows its points on the current board, so opening it leaves the earlier one.
+#[test]
+fn test_points_open_on_the_current_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    h.state_mut().begin_choose_test_points();
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::TestPoints(_)));
+    assert_eq!(h.state().views.active.board.compare.shown, Shown::Current);
+}
+
+/// A place chosen in a report of the current board returns the canvas to that board, so the
+/// objects can be seen and are selected.
+#[test]
+fn a_reported_place_is_shown_on_the_current_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    let app = h.state_mut();
+    let target = app.views.active.board.target.unwrap();
+    let track = app.session.project().unwrap().board_view(target).unwrap().tracks()[0].clone();
+    app.focus_reported_items(track.start, target, &[track.id.to_string()]);
+    h.run();
+    let board = &h.state().views.active.board;
+    assert_eq!(board.compare.shown, Shown::Current);
+    assert!(board.tracks.selected.contains(&track.id));
 }
 
 /// The Modify tools and their keys act on the selection of the current board, so they wait

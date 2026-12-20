@@ -14,6 +14,9 @@ use uuid::Uuid;
 mod dimension;
 pub use dimension::{Axis, Dimension, Note as DimensionNote, Units as DimensionUnits};
 
+/// The most drawings one footprint definition holds on user, technical and copper layers.
+pub(crate) const MAX_ARTWORK: usize = 512;
+
 /// A stable footprint-local layer and its visibility after placement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +192,8 @@ pub struct Path {
     pub closed: bool,
     pub stroke_nm: i64,
     pub triangles: Vec<[u32; 3]>,
+    /// The exact circle or arc that `points` samples.
+    pub curve: Option<crate::library_graphics::Curve>,
 }
 
 /// Placement pose and board readability policy for resolving live reference designator text.
@@ -296,7 +301,7 @@ impl Text {
         {
             definition::flip_paths_in_place(&mut paths);
         }
-        paths.into_iter().map(move |points| Path { points, stroke_nm, closed: false, triangles: Vec::new() })
+        paths.into_iter().map(move |points| Path { points, stroke_nm, closed: false, triangles: Vec::new(), curve: None })
     }
 
     /// Validate the label with its authored text and require any linked field to exist.
@@ -350,7 +355,7 @@ impl Artwork {
                             points.pop();
                         }
                         let triangles = if filled { fill_triangles(&points).unwrap_or_default() } else { Vec::new() };
-                        Path { points, closed: shape.closed(), stroke_nm: shape.stroke_nm, triangles }
+                        Path { points, closed: shape.closed(), stroke_nm: shape.stroke_nm, triangles, curve: shape.curve() }
                     })
                     .collect()
             }
@@ -463,7 +468,7 @@ fn paths_with_readability<'a>(
 
 /// Check authored names, references and paths before accepting a footprint definition.
 pub(super) fn validate(layers: &[Layer], artwork: &[Artwork], fields: &[Field]) -> Result<(), String> {
-    if layers.len() > 64 || artwork.len() > 512 || fields.len() > 64 {
+    if layers.len() > 64 || artwork.len() > MAX_ARTWORK || fields.len() > 64 {
         return Err("footprint user artwork exceeds its layer or object limit".into());
     }
     let mut ids = BTreeSet::new();

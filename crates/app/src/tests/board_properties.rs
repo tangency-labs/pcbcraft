@@ -28,6 +28,157 @@ fn position(h: &Harness<'_, PcbApp>, id: &str) -> Point {
     h.state().session.project().unwrap().boards().next().unwrap().footprints().find(|f| f.id == id).unwrap().position
 }
 
+/// The radius is an actual mixed-unit field. Drafts cannot submit after cancellation or a peer edit.
+#[test]
+fn polar_radius_in_mm_accepts_mils_and_discards_stale_input() {
+    let mut h = routable();
+    h.state_mut().preferences.units = Unit::Mm;
+    let id = first_footprint(&h);
+    h.state_mut().views.active.board.selection.insert(id.clone());
+    h.run();
+    let original = position(&h, &id);
+    type_into(&mut h, "Polar radius", "-100mil");
+    type_into(&mut h, "Polar angle (°)", "30");
+    assert!(h.get_by_label("Apply polar").accesskit_node().is_disabled());
+    click(&mut h, "Cancel polar");
+    assert_eq!(position(&h, &id), original);
+    assert_eq!(h.get_by_label("Polar radius").value().as_deref().unwrap_or_default(), "");
+    type_into(&mut h, "Polar radius", "100mil");
+    h.state_mut().session.apply("project.rename", &json!({"name":"Peer revision"})).unwrap();
+    h.run();
+    assert_eq!(h.get_by_label("Polar radius").value().as_deref().unwrap_or_default(), "");
+    type_into(&mut h, "Polar radius", "100mil");
+    type_into(&mut h, "Polar angle (°)", "0");
+    click(&mut h, "Apply polar");
+    assert_eq!(position(&h, &id), Point { x_nm: 2_540_000, y_nm: 0 });
+}
+
+/// A mixed selection never grants authority to move the unlocked subset or a single locked part.
+#[test]
+fn polar_move_refuses_mixed_selection_and_locked_part() {
+    let mut h = routable();
+    let id = first_footprint(&h);
+    let track = add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+        footprints: [id].into(),
+        tracks: [track].into(),
+        ..Default::default()
+    });
+    h.run();
+    assert!(h.query_by_label("Polar radius").is_none());
+
+    let mut h = routable();
+    let path = h.state().session.project().unwrap().board_document_path().unwrap();
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
+    board["format"] = json!("pcbcraft-board/34");
+    board["footprints"][0]["locked"] = json!(true);
+    documents.insert(path, serde_json::to_vec(&board).unwrap());
+    h.state_mut().session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&documents).unwrap());
+    h.run();
+    let ids = h.state().session.project().unwrap().boards().next().unwrap().footprint_ids().collect();
+    h.state_mut().views.active.board.selection = ids;
+    h.run();
+    assert!(h.query_by_label("Polar radius").is_none());
+    let id = first_footprint(&h);
+    h.state_mut().views.active.board.selection = [id].into();
+    h.run();
+    type_into(&mut h, "Polar radius", "1 mm");
+    type_into(&mut h, "Polar angle (°)", "45");
+    assert!(h.get_by_label("Apply polar").accesskit_node().is_disabled());
+}
+
+/// A polar move translates a rotated back-side placement without changing its pose or other parts.
+#[test]
+fn polar_move_from_placement_origin_is_one_saved_edit() {
+    let mut h = routable();
+    let id = first_footprint(&h);
+    let session = &mut h.state_mut().session;
+    let board = session.project().unwrap().board_target().unwrap().board;
+    session
+        .apply(
+            pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+            &json!({
+                "board":board,"expected_revision":session.revision(),"footprint":id,"rotation":90,"side":"back","x_nm":0,"y_nm":0
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            pcbcraft_engine::board::origin::SET_PLACEMENT_ORIGIN,
+            &json!({
+                "board":board,"expected_revision":session.revision(),"origin":{"kind":"point","x_nm":1_000_000,"y_nm":-2_000_000}
+            }),
+        )
+        .unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    h.run();
+    h.state_mut().views.active.board.selection.insert(id.clone());
+    h.run();
+    type_into(&mut h, "Polar radius", "10 mm");
+    type_into(&mut h, "Polar angle (°)", "30");
+    click(&mut h, "Apply polar");
+    let session = &mut h.state_mut().session;
+    assert_eq!(session.revision(), revision + 1);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = pcbcraft_engine::persistence::decode_documents(&saved).unwrap();
+    let part = reopened.boards().next().unwrap().footprint(&id).unwrap();
+    assert_eq!(part.position, Point { x_nm: 9_660_254, y_nm: 3_000_000 });
+    assert_eq!((part.rotation, part.bottom), (90, true));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Properties text entry and window commands share selection and framing, never document edits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn go_to_part_or_pin_is_read_only() {
+    use pcbcraft_engine::board::{
+        Pad,
+        correspondence::{PadTarget, Source},
+    };
+    let mut h = routable();
+    let view = h.state().views.active.id();
+    h.state_mut().browser.open = false;
+    h.state_mut().set_selection_filters(view, &json!({"pads":true})).unwrap();
+    h.run();
+    let project = h.state().session.snapshot().unwrap();
+    let before = encode_documents(project.clone()).unwrap();
+    let revision = h.state().session.revision();
+    let board = project.boards().next().unwrap();
+    let part = board.footprints().find(|part| part.reference == "R2").unwrap();
+    let pad = part.pads.iter().find(|pad| pad.number == "2").unwrap();
+    enter(&mut h, "Go to part or pin", "R2-999");
+    assert_eq!(h.state().message.as_deref(), Some("No matching part or pin on this board"));
+    h.get_by_label("Go to part or pin").click();
+    h.run();
+    clear_name(&mut h);
+    enter(&mut h, "Go to part or pin", "R2");
+    assert!(h.state().message.is_none());
+    assert_eq!(h.state().views.active.board.selection, [part.id.clone()].into());
+    let centered = |center: Point, target: Point| {
+        assert!(center.x_nm.abs_diff(target.x_nm) < 100 && center.y_nm.abs_diff(target.y_nm) < 100, "{center:?} vs {target:?}");
+    };
+    centered(h.state().views.active.camera.center(), part.position);
+    let ctx = h.ctx.clone();
+    for query in [String::new(), format!("{:>81}", "R2")] {
+        let params = json!({"view":view.0,"query":query});
+        let error = h.state_mut().run_window_command(&ctx, "view.go_to_part_or_pin", &params).unwrap_err();
+        assert!(error.contains("must be 1 to 80 characters"), "{error}");
+    }
+    let params = json!({"view":view.0,"query":format!("{:>80}", "R2-2")});
+    h.state_mut().run_window_command(&ctx, "view.go_to_part_or_pin", &params).unwrap();
+    h.run();
+    let address = Pad::parse(&part.id, "2").unwrap().on_board(board.target.board);
+    assert_eq!(h.state().views.active.inspection, [Source::Pad(PadTarget { board: board.target, pad: address })]);
+    assert!(h.state().views.active.board.selection.is_empty());
+    centered(h.state().views.active.camera.center(), pad.center);
+    assert!(h.state_mut().go_to_part_or_pin(view, "R2-999").is_err());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Review probe: an unfinished draft typed before a peer's edit is dropped, so Enter cannot turn
 /// it into a command against the new revision.
 #[test]

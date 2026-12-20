@@ -1,10 +1,16 @@
 //! Folder selection and settings lookup live only as long as this import dialog.
 use pcbcraft_chrome::controls;
+use pcbcraft_storage::kicad::MAX_DIRECTORIES;
 use std::{path::PathBuf, sync::mpsc};
 
 #[derive(Debug, Default)]
 pub(crate) struct Folders {
-    picker: Option<mpsc::Receiver<Option<PathBuf>>>,
+    /// The identity of each row, in the order shown. The last one given out is never used again, so
+    /// a row keeps its automation targets when another row is removed.
+    rows: Vec<usize>,
+    last_row: usize,
+    /// The identity of the row being filled, and the chooser that fills it.
+    picker: Option<(usize, mpsc::Receiver<Option<PathBuf>>)>,
     discovery: Option<mpsc::Receiver<(String, String)>>,
     configured: Option<(String, String)>,
     error: Option<&'static str>,
@@ -38,16 +44,36 @@ fn configured() -> (String, String) {
     (label, detail)
 }
 
+/// The automation target of one control in a row. The original first row keeps the targets it had
+/// when there was only one.
+fn handle(name: &str, id: usize) -> String {
+    if id == 1 { format!("file:import:kicad:{name}") } else { format!("file:import:kicad:{name}:{id}") }
+}
+
 impl Folders {
+    /// Give every row up to `count` an identity.
+    fn identify_rows(&mut self, count: usize) {
+        self.rows.truncate(count);
+        while self.rows.len() < count {
+            self.last_row += 1;
+            self.rows.push(self.last_row);
+        }
+    }
+
     pub(super) fn picking(&self) -> bool {
         self.picker.is_some()
     }
 
-    pub(super) fn poll(&mut self, directory: &mut String) {
-        let Some(picker) = &self.picker else { return };
+    /// Put a picked folder into the row that asked for it. Canceling keeps the row's text.
+    pub(super) fn poll(&mut self, directories: &mut [String]) {
+        let Some((row, picker)) = &self.picker else { return };
         match picker.try_recv() {
             Ok(Some(path)) => match path.to_str().filter(|s| s.trim() == *s) {
-                Some(path) => *directory = path.to_owned(),
+                Some(path) => {
+                    if let Some(directory) = self.rows.iter().position(|id| id == row).and_then(|row| directories.get_mut(row)) {
+                        *directory = path.to_owned();
+                    }
+                }
                 None => self.error = Some("This folder path cannot be represented exactly."),
             },
             Ok(None) => (),
@@ -57,32 +83,68 @@ impl Folders {
         self.picker = None;
     }
 
-    pub(super) fn field(&mut self, ui: &mut egui::Ui, directory: &mut String) -> bool {
+    /// Edit the model folders in search order, one per row. A blank row is ignored, and a
+    /// single blank row means automatic discovery. Returns whether every path can be used.
+    pub(super) fn fields(&mut self, ui: &mut egui::Ui, directories: &mut Vec<String>) -> bool {
         let t = pcbcraft_chrome::Tokens::get();
-        let label = ui.label("KiCad 3D model folder path (optional)");
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), t.control_height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if controls::named_button(ui, true, "Browse…", "file:import:kicad:browse").clicked() {
-                self.error = None;
-                self.picker = start(ui.ctx(), || rfd::FileDialog::new().set_title("Choose KiCad 3D model folder").pick_folder());
-                if self.picker.is_none() {
-                    self.error = Some("Could not open the folder picker.");
-                }
-            }
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                if controls::text_with_hint(ui, directory, "Leave blank to find models automatically").labelled_by(label.id).changed() {
-                    self.error = None;
-                }
+        if directories.is_empty() {
+            directories.push(String::new());
+        }
+        let label = ui
+            .horizontal(|ui| {
+                let label = ui.label("KiCad 3D model folders (optional)");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let room = directories.len() < MAX_DIRECTORIES && directories.iter().all(|path| !path.trim().is_empty());
+                    if controls::named_button(ui, room, "Add folder", "file:import:kicad:folder:add").clicked() {
+                        directories.push(String::new());
+                    }
+                });
+                label
+            })
+            .inner;
+        let mut remove = None;
+        let rows = directories.len();
+        self.identify_rows(rows);
+        for (row, directory) in directories.iter_mut().enumerate() {
+            let id = self.rows[row];
+            let handle = |name: &str| handle(name, id);
+            ui.push_id(("kicad-folder", id), |ui| {
+                let size = egui::vec2(ui.available_width(), t.control_height);
+                ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if rows > 1 && controls::named_button(ui, true, "Remove", handle("remove")).clicked() {
+                        remove = Some(row);
+                    }
+                    if controls::named_button(ui, true, "Browse…", handle("browse")).clicked() {
+                        self.browse(ui.ctx(), id);
+                    }
+                    let size = egui::vec2(ui.available_width(), t.control_height);
+                    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let hint = if rows == 1 { "Leave blank to find models automatically" } else { "Full folder path" };
+                        let field = controls::text_with_hint(ui, directory, hint).labelled_by(label.id);
+                        pcbcraft_chrome::automation::publish(ui, &field, handle("folder"));
+                        if field.changed() {
+                            self.error = None;
+                        }
+                    });
+                });
             });
-        });
-        let valid = directory.trim().is_empty() || std::path::Path::new(directory.trim()).is_absolute();
+        }
+        if let Some(row) = remove {
+            directories.remove(row);
+            self.rows.remove(row);
+            self.error = None;
+        }
+        let valid = directories.iter().map(|path| path.trim()).all(|path| path.is_empty() || std::path::Path::new(path).is_absolute());
         let error = self.error;
-        let mut message = " ";
-        let mut detail = "";
-        if directory.trim().is_empty() {
-            (message, detail) = self.automatic(ui.ctx());
+        // Stock models missing from the chosen folders still use KiCad's own settings. Finding
+        // none there only matters when nothing was chosen.
+        let chosen = directories.iter().any(|path| !path.trim().is_empty());
+        let (mut message, detail) = self.automatic(ui.ctx());
+        if chosen && detail.is_empty() {
+            message = " ";
         }
         let line = if !valid {
-            crate::shell::error("Enter a full folder path or leave it blank.")
+            crate::shell::error("Enter full folder paths or leave them blank.")
         } else if let Some(error) = error {
             crate::shell::error(error)
         } else {
@@ -93,6 +155,20 @@ impl Folders {
             response.on_hover_text(detail);
         }
         valid
+    }
+
+    /// Open the system folder chooser for the row with identity `row`.
+    fn browse(&mut self, ctx: &egui::Context, row: usize) {
+        self.error = None;
+        let picker = crate::native_picker::NativePicker::start(ctx);
+        let receiver = start(ctx, move || {
+            let _picker = picker;
+            rfd::FileDialog::new().set_title("Choose KiCad 3D model folder").pick_folder()
+        });
+        if receiver.is_none() {
+            self.error = Some("Could not open the folder picker.");
+        }
+        self.picker = receiver.map(|receiver| (row, receiver));
     }
 
     fn automatic(&mut self, ctx: &egui::Context) -> (&str, &str) {
@@ -119,15 +195,32 @@ mod tests {
     #[test]
     fn cancel_preserves_override_and_selection_replaces_it() {
         let mut folders = Folders::default();
-        let mut directory = String::from("original");
+        let mut directories = ["first".to_owned(), "original".to_owned()];
+        // The picker names the row itself, wherever it stands in the list.
+        folders.rows = vec![1, 3];
         for choice in [None, Some(PathBuf::from("new folder"))] {
             let (tx, rx) = mpsc::channel();
-            folders.picker = Some(rx);
+            folders.picker = Some((3, rx));
             assert!(folders.picking());
             tx.send(choice.clone()).unwrap();
-            folders.poll(&mut directory);
+            folders.poll(&mut directories);
             assert!(!folders.picking());
-            assert_eq!(directory, if choice.is_some() { "new folder" } else { "original" });
+            assert_eq!(directories, ["first", if choice.is_some() { "new folder" } else { "original" }]);
         }
+    }
+
+    /// Removing a row leaves the targets of the others alone, and a new row gets unused ones.
+    #[test]
+    fn rows_keep_their_automation_targets() {
+        let mut folders = Folders::default();
+        let targets = |folders: &Folders| folders.rows.iter().map(|&id| handle("folder", id)).collect::<Vec<_>>();
+        folders.identify_rows(3);
+        assert_eq!(targets(&folders), ["file:import:kicad:folder", "file:import:kicad:folder:2", "file:import:kicad:folder:3"]);
+        folders.rows.remove(0);
+        folders.identify_rows(2);
+        assert_eq!(targets(&folders), ["file:import:kicad:folder:2", "file:import:kicad:folder:3"]);
+        folders.rows.remove(1);
+        folders.identify_rows(2);
+        assert_eq!(targets(&folders), ["file:import:kicad:folder:2", "file:import:kicad:folder:4"]);
     }
 }

@@ -1824,8 +1824,8 @@ fn card(ctx: &egui::Context, inset: f32) -> Frame {
 
 /// Draw a workspace's icon, `size` points square, in the theme's icon colour roles. Planned
 /// workspaces (`available` false) keep their colours at about a third of their strength, as
-/// PCBcraft Next fades them. Geometry follows the 64-unit artwork: SolidCraft's schematic
-/// sheet and render sphere, and PCBcraft Next's original board and simulation glyphs.
+/// PCBcraft Next fades them. Layout and Library use registered toolkit masters. The other
+/// workspace glyphs use the same 64-unit coordinate system.
 pub(crate) fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, center: Pos2, size: f32, t: Tokens, available: bool) {
     let fade = |color: Color32| if available { color } else { color.gamma_multiply(0.35) };
     let [ink, face_1, face_2, face_3, active_1, active_2, active_3] =
@@ -1836,8 +1836,9 @@ pub(crate) fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, cent
     let stroke = |width: f32, color| Stroke::new(width * scale, color);
     let line = |points: &[(f32, f32)], stroke: Stroke| p.add(Shape::line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
     match icon {
-        WorkspaceIcon::Library => {
-            solidcraft_ui_kit::icons::paint_icon(p, Rect::from_center_size(center, vec2(size, size)), "library", if available { 1.0 } else { 0.35 });
+        WorkspaceIcon::Library | WorkspaceIcon::Layout => {
+            let name = if matches!(icon, WorkspaceIcon::Layout) { "ws_electronics" } else { "library" };
+            solidcraft_ui_kit::icons::paint_icon(p, Rect::from_center_size(center, vec2(size, size)), name, if available { 1.0 } else { 0.35 });
         }
         WorkspaceIcon::Schematic => {
             let outline = stroke(2.55, ink);
@@ -1849,16 +1850,6 @@ pub(crate) fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, cent
             line(&[(17.0, 35.0), (17.0, 41.0)], accent);
             line(&[(36.0, 35.0), (36.0, 41.0)], accent);
             line(&[(44.0, 14.0), (44.0, 30.0)], accent);
-        }
-        WorkspaceIcon::Layout => {
-            p.rect(rect(8.0, 9.0, 56.0, 55.0), 3, active_3, stroke(2.5, ink), egui::StrokeKind::Middle);
-            let trace = stroke(2.5, active_1);
-            line(&[(16.0, 23.0), (27.0, 23.0), (27.0, 39.0), (48.0, 39.0)], trace);
-            line(&[(16.0, 44.0), (23.0, 44.0), (23.0, 17.0), (48.0, 17.0)], trace);
-            p.rect(rect(31.0, 24.0, 44.0, 37.0), 1, ink, stroke(2.0, face_3), egui::StrokeKind::Middle);
-            for (x, y) in [(16.0, 23.0), (48.0, 39.0), (16.0, 44.0), (48.0, 17.0)] {
-                p.circle(at(x, y), 3.0 * scale, face_1, stroke(1.5, ink));
-            }
         }
         WorkspaceIcon::Factory => paint_factory(p, center, size, ink, active_2),
         WorkspaceIcon::Render => {
@@ -1976,8 +1967,10 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         | ToolIcon::Annotate
         | ToolIcon::Bom
         | ToolIcon::Sync => {}
-        // Generic commands draw their shared master above.
+        // The toolkit paints these registered masters above.
         ToolIcon::Shared(_)
+        | ToolIcon::Track
+        | ToolIcon::Via
         | ToolIcon::Select
         | ToolIcon::Line
         | ToolIcon::Rectangle
@@ -2029,15 +2022,6 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
                 line(&[(offset, 8.0), (offset, 16.0)], stroke(3.5, accent));
                 line(&[(offset, 48.0), (offset, 56.0)], stroke(3.5, accent));
             }
-        }
-        ToolIcon::Track => {
-            line(&[(8.0, 48.0), (26.0, 48.0), (46.0, 28.0), (56.0, 28.0)], stroke(6.0, ink));
-            p.circle_filled(at(8.0, 48.0), 5.0 * size / 64.0, accent);
-            p.circle_filled(at(56.0, 28.0), 5.0 * size / 64.0, accent);
-        }
-        ToolIcon::Via => {
-            p.circle_filled(at(32.0, 32.0), 20.0 * size / 64.0, accent);
-            p.circle(at(32.0, 32.0), 9.0 * size / 64.0, t.panel, stroke(3.0, ink));
         }
         ToolIcon::Zone => {
             line(&[(10.0, 14.0), (44.0, 14.0), (54.0, 26.0), (54.0, 52.0), (10.0, 52.0), (10.0, 14.0)], stroke(4.0, ink));

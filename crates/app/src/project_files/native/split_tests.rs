@@ -1003,7 +1003,7 @@ fn zone_hole_board_format_retains_exact_native_bytes() {
     apply(
         &mut session,
         ADD_ZONE,
-        json!({"layer":layer,"net":registry["nets"][0]["id"],"points":ring(0,8_000_000),"holes":[ring(2_000_000,4_000_000)]}),
+        json!({"layer":layer,"net":registry["nets"][0]["id"],"points":ring(0,8_000_000),"holes":[ring(2_000_000,4_000_000)],"options":pcbcraft_engine::board::zones::Options::default()}),
     );
 
     let snapshot = session.snapshot().unwrap();
