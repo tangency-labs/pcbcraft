@@ -76,7 +76,7 @@ pub struct Waiver {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<Measure>,
     /// Digest of the accepted jumper memberships. Older unbound records stay readable but stale.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub jumper_conflict: Option<[u8; 32]>,
     /// Where the finding was when it was accepted.
     pub at: Point,

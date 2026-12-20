@@ -81,6 +81,7 @@ fn a_waived_finding_leaves_the_count_and_survives_reopen() {
     assert_eq!(encode_documents(reopened).unwrap(), saved);
     for (from, to, refused) in [
         ("pcbcraft-board/97", "pcbcraft-board/88", "waivers require board format pcbcraft-board/97"),
+        ("pcbcraft-board/97", "pcbcraft-board/100", "jumper waivers require board format pcbcraft-board/100"),
         ("Agreed with the fabricator", " ", "a waiver needs a reason"),
         ("\"kind\":\"annular_ring\"", "\"kind\":\"no_outline\"", "this finding cannot be waived"),
     ] {
@@ -88,6 +89,14 @@ fn a_waived_finding_leaves_the_count_and_survives_reopen() {
         let mut edited = saved.clone();
         edited.insert(crate::persistence::test_board_path(&saved), text.replacen(from, to, 1).into_bytes());
         assert!(decode_documents(&edited).unwrap_err().contains(refused), "{to}");
+    }
+    // A digest on an ordinary waiver is not part of the format 97 vocabulary, even as null.
+    for digest in [json!(vec![0; 32]), Value::Null] {
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["waivers"][0]["jumper_conflict"] = digest;
+        let mut edited = saved.clone();
+        edited.insert(crate::persistence::test_board_path(&saved), serde_json::to_vec(&value).unwrap());
+        assert!(decode_documents(&edited).is_err());
     }
     // An empty list is refused under the waiver format and under every other one.
     for format in ["pcbcraft-board/97", "pcbcraft-board/88"] {

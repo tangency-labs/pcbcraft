@@ -60,6 +60,10 @@ fn two_pad_footprint(id: &str, pitch_nm: i64, jumpered: bool) -> Value {
 
 /// Use shared commands to place copies of one two-pad footprint, each with the given pin nets.
 fn fixture(footprint: &Value, names: &[[&str; 2]], setup: bool, accept: bool) -> Session {
+    fixture_with_layers(footprint, names, setup.then_some(2), accept)
+}
+
+fn fixture_with_layers(footprint: &Value, names: &[[&str; 2]], layers: Option<u8>, accept: bool) -> Session {
     let manifest = json!({
         "format": crate::library::LIBRARY_FORMAT,
         "id": "jumper-fixture",
@@ -71,8 +75,8 @@ fn fixture(footprint: &Value, names: &[[&str; 2]], setup: bool, accept: bool) ->
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board": true})).unwrap();
     s.apply("library.load_source", &json!({"source": "jumper-fixture", "documents": documents})).unwrap();
-    if setup {
-        s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+    if let Some(layers) = layers {
+        s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": layers, "expected_revision": s.revision()})).unwrap();
     }
     let unconnected: Vec<&str> = footprint["pads"]
         .as_array()
@@ -235,6 +239,9 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
     let board = view(&s).target.board;
     let before = s.check_design(&json!({})).unwrap();
     let original = findings(&before)[0];
+    let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&plain);
+    assert_ne!(serde_json::from_slice::<Value>(&plain[&path]).unwrap()["format"], "pcbcraft-board/100");
     let waive = |s: &mut Session, finding: &Value| {
         s.apply(waivers::WAIVE_FINDING, &json!({"board":board,"finding":finding,"reason":"Reviewed","expected_revision":s.revision()}))
     };
@@ -246,6 +253,16 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
     assert_eq!(accepted["waived"][0]["finding"], *original);
     assert!(view(&s).etched_footprint_copper().is_err());
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let record: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(record["format"], "pcbcraft-board/100");
+    assert_eq!(record["waivers"][0]["jumper_conflict"].as_array().unwrap().len(), 32);
+    for version in [97, 98, 99] {
+        let mut earlier = saved.clone();
+        let mut edited = record.clone();
+        edited["format"] = json!(format!("pcbcraft-board/{version}"));
+        earlier.insert(path.clone(), serde_json::to_vec(&edited).unwrap());
+        assert!(decode_documents(&earlier).unwrap_err().contains("jumper waivers require board format pcbcraft-board/100"));
+    }
     let mut reader = Session::default();
     reader.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(reader.check_design(&json!({})).unwrap(), accepted);
@@ -268,6 +285,10 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
         let report = s.check_design(&json!({})).unwrap();
         if name == "GND" {
             assert_eq!(report["stale_waivers"][0]["status"], "resolved", "{report}");
+            let stale = encode_documents(s.snapshot().unwrap()).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&stale[&path]).unwrap()["format"], "pcbcraft-board/100");
+            reader.open_snapshot(decode_documents(&stale).unwrap());
+            assert_eq!(reader.check_design(&json!({})).unwrap(), report);
             continue;
         }
         let changed = findings(&report)[0];
@@ -282,6 +303,35 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
         waive(&mut s, changed).unwrap();
         assert_eq!(s.check_design(&json!({})).unwrap()["waived"][0]["finding"], *changed);
     }
+}
+
+#[test]
+fn jumper_waiver_and_blind_via_share_one_board_format() {
+    let mut s = fixture_with_layers(&two_pad_footprint("jumper-2", 5_000_000, true), &[["GND", "+5V"]], Some(4), true);
+    super::tests::outline(&mut s);
+    let stack = crate::board::track::copper_stack(s.project().unwrap());
+    let span = json!({"start": stack[0], "end": stack[1]});
+    let via = json!({"at":{"x_nm":5_000_000,"y_nm":5_000_000},"span":span,"expected_revision":s.revision()});
+    s.apply(crate::ADD_VIA, &via).unwrap();
+    let board = view(&s).target.board;
+    let report = s.check_design(&json!({})).unwrap();
+    let finding = findings(&report)[0];
+    let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&plain);
+    assert_eq!(serde_json::from_slice::<Value>(&plain[&path]).unwrap()["format"], "pcbcraft-board/99");
+    let waiver = json!({"board":board,"finding":finding,"reason":"Reviewed","expected_revision":s.revision()});
+    s.apply(waivers::WAIVE_FINDING, &waiver).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let record: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(record["format"], "pcbcraft-board/100");
+    assert_eq!(record["vias"][0]["span"], span);
+    s.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    let reopened = s.check_design(&json!({})).unwrap();
+    assert_eq!(reopened["waived"][0]["finding"], *finding);
+    let id = &reopened["waived"][0]["waiver"];
+    s.apply(waivers::REMOVE_WAIVER, &json!({"board":board,"waiver":id,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
 }
 
 /// Move the jumper from remote A to remote B, reusing A's label and accepted slot.
