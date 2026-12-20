@@ -18,7 +18,7 @@ use super::{
     placement_report::{Ranked, airwire_length_nm},
     ratsnest::{DistSq, dist_sq},
     track::{Copper, CopperItems, IslandBuilder, Land, lands},
-    update::{Baseline, NetState, Package},
+    update::{Baseline, NetOrigin, NetState, Package},
     view::BoardView,
 };
 use crate::schematic::{Point, SymbolDefinition};
@@ -73,8 +73,9 @@ pub struct Assignment {
     pub proposed_net: Option<usize>,
 }
 
-/// One proposed exchange. Each `terminal_map` pair names two physical terminals whose nets trade
-/// places; lengths cover `nets` only, after every earlier proposal has been applied.
+/// One proposed exchange. Each `terminal_map` pair names two physical terminals whose schematic
+/// nets trade places; lengths cover `nets` plus any multi-land inter-pad obligations gained or
+/// absorbed when a terminal's wired state changes, after every earlier proposal has been applied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SwapProposal {
     pub footprint: String,
@@ -106,7 +107,8 @@ pub struct SkippedMember {
     pub reason: SkipReason,
 }
 
-/// Connection length of every net any proposal changes, before the first and after the last.
+/// Connection length of every schematic net any proposal changes, plus any multi-land inter-pad
+/// obligations absorbed or exposed, before the first proposal and after the last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SwapTotals {
     pub nets: usize,
@@ -371,6 +373,22 @@ fn mapping_failures(project: &crate::Project, accepted: &Baseline) -> Result<BTr
             failures.insert(key.component, SkipReason::StaleMapping);
         }
     }
+    let current_origins: BTreeMap<_, _> = current.nets.iter().map(|net| (&net.terminals, net.accepted_origin())).collect();
+    for net in &accepted.nets {
+        match (net.accepted_origin(), current_origins.get(&net.terminals).copied().flatten()) {
+            (None, _) => {
+                for key in &net.terminals {
+                    failures.entry(key.component).or_insert(SkipReason::IncompatibleMapping);
+                }
+            }
+            (Some(accepted_origin), Some(current_origin)) if accepted_origin != current_origin => {
+                for key in &net.terminals {
+                    failures.insert(key.component, SkipReason::StaleMapping);
+                }
+            }
+            _ => {}
+        }
+    }
     let mut invalid = failures.clone();
     for net in &accepted.nets {
         if net.terminals.iter().any(|key| failures.contains_key(&key.component)) {
@@ -388,25 +406,54 @@ struct Exhausted;
 /// One net's length before and after an exchange: `(net, before, after)`.
 type NetChange = (usize, i64, i64);
 
-/// Exchanges committed on one part, as candidate indices with the nets each changed.
-type Committed = Vec<(usize, Vec<NetChange>)>;
+/// Measured schematic net changes plus physical multi-land obligations whose wired state flips.
+struct Evaluation {
+    changes: Vec<NetChange>,
+    /// Inter-land lengths absorbed when unwired multi-land terminals receive a schematic net.
+    pad_only_before: i64,
+    /// Inter-land lengths exposed when wired multi-land terminals become logically unwired.
+    pad_only_after: i64,
+}
+
+impl Evaluation {
+    fn length_before_nm(&self) -> i64 {
+        self.changes.iter().map(|&(_, before, _)| before).sum::<i64>() + self.pad_only_before
+    }
+
+    fn length_after_nm(&self) -> i64 {
+        self.changes.iter().map(|&(_, _, after)| after).sum::<i64>() + self.pad_only_after
+    }
+
+    fn saved_nm(&self) -> i64 {
+        self.length_before_nm() - self.length_after_nm()
+    }
+}
+
+/// Exchanges committed on one part, as candidate indices with each exchange's evaluation.
+type Committed = Vec<(usize, Evaluation)>;
 
 /// Exchange state shared by every part searched. Terminals not in `at` or `on` sit on their
-/// own pads; a committed exchange moves logical terminals (as accepted nets name them) onto
-/// other physical terminals of the same part.
+/// own pads; a committed exchange moves logical terminals (as accepted schematic nets name them)
+/// onto other physical terminals of the same part, while physical multi-land obligations stay
+/// bound to their physical terminals whenever those terminals are unwired.
 struct Search<'a> {
     view: BoardView<'a>,
     nets: &'a [NetState],
-    /// Per searched component: the accepted net of each logical terminal.
+    /// Per searched component: the accepted schematic-origin net of each logical terminal.
     net_of: BTreeMap<u64, BTreeMap<&'a str, usize>>,
     /// Per component: logical terminal -> the physical terminal it now uses.
     at: BTreeMap<u64, BTreeMap<String, String>>,
     /// Per component: physical terminal -> the logical terminal now on it.
     on: BTreeMap<u64, BTreeMap<String, String>>,
-    /// Length of each measured net in the committed state.
+    /// Length of each measured schematic net in the committed state.
     lengths: BTreeMap<usize, i64>,
-    /// Length of each changed net before the first proposal that changed it.
+    /// Length of each changed schematic net before the first proposal that changed it.
     initial: BTreeMap<usize, i64>,
+    /// Cached inter-land spanning length of each multi-land physical terminal.
+    pad_only_lengths: BTreeMap<u64, BTreeMap<String, i64>>,
+    /// Cumulative absorbed and exposed physical multi-land obligations across committed swaps.
+    pad_only_before: i64,
+    pad_only_after: i64,
     work: u64,
     budget: u64,
 }
@@ -415,6 +462,12 @@ impl Search<'_> {
     /// The logical terminal on a physical terminal of `component`.
     fn logical_on(&self, component: u64, physical: &str) -> String {
         self.on.get(&component).and_then(|on| on.get(physical)).cloned().unwrap_or_else(|| physical.to_owned())
+    }
+
+    /// The transferable schematic net currently assigned to `physical`, or `None` when unwired.
+    fn schematic_net_on(&self, component: u64, physical: &str) -> Option<usize> {
+        let logical = self.logical_on(component, physical);
+        self.net_of.get(&component)?.get(logical.as_str()).copied()
     }
 
     /// Put `logical` on `physical`, forgetting entries that return a terminal to its own pad.
@@ -440,13 +493,35 @@ impl Search<'_> {
         }
     }
 
-    /// Accepted nets an exchange of `pairs` would move, in index order.
+    /// Accepted schematic nets an exchange of `pairs` would move, in index order.
     fn affected(&self, component: u64, pairs: &[(String, String)]) -> BTreeSet<usize> {
-        pairs
-            .iter()
-            .flat_map(|(p, q)| [p, q])
-            .filter_map(|physical| self.net_of.get(&component)?.get(self.logical_on(component, physical).as_str()).copied())
-            .collect()
+        pairs.iter().flat_map(|(p, q)| [p, q]).filter_map(|physical| self.schematic_net_on(component, physical)).collect()
+    }
+
+    /// Inter-land spanning length required on one physical terminal when it is unwired.
+    /// Single-land terminals need no inter-land copper; multi-land results are cached and charged.
+    fn inter_land_length(&mut self, component: u64, physical: &str) -> Result<i64, Exhausted> {
+        if let Some(&length) = self.pad_only_lengths.get(&component).and_then(|map| map.get(physical)) {
+            return Ok(length);
+        }
+        let board: &Board = &self.view.project().board;
+        let Some(footprint) = board.by_component.get(&component).and_then(|&index| board.footprints.get(index)) else {
+            return Ok(0);
+        };
+        let numbers = footprint.pads_for(physical);
+        if numbers.len() <= 1 {
+            return Ok(0);
+        }
+        let resolved: Option<Vec<Point>> = numbers.into_iter().map(|number| footprint.pad_position(number, board)).collect();
+        let points = resolved.unwrap_or_default();
+        let count = points.len() as u64;
+        self.work = self.work.saturating_add(count.saturating_mul(count).max(1));
+        if self.work > self.budget {
+            return Err(Exhausted);
+        }
+        let length = spanning_length_nm(&points);
+        self.pad_only_lengths.entry(component).or_default().insert(physical.to_owned(), length);
+        Ok(length)
     }
 
     /// Measure one net in the current state, charging its work.
@@ -478,12 +553,28 @@ impl Search<'_> {
         Ok(length)
     }
 
-    /// Length of each net the exchange moves, before and after it, leaving the state unchanged.
-    /// Charge even an unwired exchange and include moved nets with unchanged lengths.
-    fn evaluate(&mut self, component: u64, pairs: &[(String, String)]) -> Result<Vec<NetChange>, Exhausted> {
-        self.work += 1 + pairs.len() as u64;
+    /// Length of each net the exchange moves (plus any multi-land inter-pad obligations gained or
+    /// absorbed), before and after it, leaving the state unchanged. Charge even an unwired
+    /// exchange and include moved nets with unchanged lengths.
+    fn evaluate(&mut self, component: u64, pairs: &[(String, String)]) -> Result<Evaluation, Exhausted> {
+        self.work = self.work.saturating_add(1 + pairs.len() as u64);
         if self.work > self.budget {
             return Err(Exhausted);
+        }
+        let mut pad_only_before = 0_i64;
+        let mut pad_only_after = 0_i64;
+        for (p, q) in pairs {
+            match (self.schematic_net_on(component, p).is_some(), self.schematic_net_on(component, q).is_some()) {
+                (true, false) => {
+                    pad_only_before += self.inter_land_length(component, q)?;
+                    pad_only_after += self.inter_land_length(component, p)?;
+                }
+                (false, true) => {
+                    pad_only_before += self.inter_land_length(component, p)?;
+                    pad_only_after += self.inter_land_length(component, q)?;
+                }
+                _ => {}
+            }
         }
         let nets = self.affected(component, pairs);
         let mut before = Vec::with_capacity(nets.len());
@@ -493,16 +584,19 @@ impl Search<'_> {
         self.exchange(component, pairs);
         let after: Result<Vec<i64>, Exhausted> = nets.iter().map(|&net| self.measure(net)).collect();
         self.exchange(component, pairs);
-        Ok(nets.into_iter().zip(before).zip(after?).map(|((net, before), after)| (net, before, after)).collect())
+        let changes = nets.into_iter().zip(before).zip(after?).map(|((net, before), after)| (net, before, after)).collect();
+        Ok(Evaluation { changes, pad_only_before, pad_only_after })
     }
 
     /// Apply an evaluated exchange to the committed state.
-    fn commit(&mut self, component: u64, pairs: &[(String, String)], changes: &[NetChange]) {
+    fn commit(&mut self, component: u64, pairs: &[(String, String)], evaluation: &Evaluation) {
         self.exchange(component, pairs);
-        for &(net, before, after) in changes {
+        for &(net, before, after) in &evaluation.changes {
             self.initial.entry(net).or_insert(before);
             self.lengths.insert(net, after);
         }
+        self.pad_only_before += evaluation.pad_only_before;
+        self.pad_only_after += evaluation.pad_only_after;
     }
 
     /// Greedily commit the exchange that saves the most length on one part until none saves
@@ -513,28 +607,28 @@ impl Search<'_> {
         let mut committed = Vec::new();
         let mut used = BTreeSet::new();
         loop {
-            let mut best: Option<(i64, usize, Vec<NetChange>)> = None;
+            let mut best: Option<(i64, usize, Evaluation)> = None;
             for (index, candidate) in candidates.iter().enumerate() {
                 if candidate.pairs.iter().any(|(a, b)| used.contains(a) || used.contains(b)) {
                     continue;
                 }
-                let changes = match self.evaluate(component, &candidate.pairs) {
-                    Ok(changes) => changes,
+                let evaluation = match self.evaluate(component, &candidate.pairs) {
+                    Ok(evaluation) => evaluation,
                     Err(exhausted) => return Err((committed, exhausted)),
                 };
-                let saved: i64 = changes.iter().map(|&(_, before, after)| before - after).sum();
+                let saved = evaluation.saved_nm();
                 if saved > 0 && best.as_ref().is_none_or(|(most, ..)| saved > *most) {
-                    best = Some((saved, index, changes));
+                    best = Some((saved, index, evaluation));
                 }
             }
-            let Some((_, index, changes)) = best else { return Ok(committed) };
+            let Some((_, index, evaluation)) = best else { return Ok(committed) };
             let Some(candidate) = candidates.get(index) else { return Ok(committed) };
             for (a, b) in &candidate.pairs {
                 used.insert(a.clone());
                 used.insert(b.clone());
             }
-            self.commit(component, &candidate.pairs, &changes);
-            committed.push((index, changes));
+            self.commit(component, &candidate.pairs, &evaluation);
+            committed.push((index, evaluation));
         }
     }
 }
@@ -637,6 +731,11 @@ impl BoardView<'_> {
         let searched: BTreeSet<u64> = parts.iter().map(|(footprint, _)| footprint.component).collect();
         let mut net_of = BTreeMap::<u64, BTreeMap<&str, usize>>::new();
         for (net, state) in baseline.nets.iter().enumerate() {
+            // Only schematic-origin nets are transferable logical assignments; pad-only
+            // singletons stay tied to their physical multi-land terminals.
+            if state.accepted_origin() != Some(NetOrigin::Schematic) {
+                continue;
+            }
             for key in state.terminals.iter().filter(|key| searched.contains(&key.component)) {
                 net_of.entry(key.component).or_default().insert(key.terminal.as_str(), net);
             }
@@ -649,6 +748,9 @@ impl BoardView<'_> {
             on: BTreeMap::new(),
             lengths: BTreeMap::new(),
             initial: BTreeMap::new(),
+            pad_only_lengths: BTreeMap::new(),
+            pad_only_before: 0,
+            pad_only_after: 0,
             work: 0,
             budget,
         };
@@ -659,7 +761,7 @@ impl BoardView<'_> {
                 Ok(committed) => (committed, false),
                 Err((committed, Exhausted)) => (committed, true),
             };
-            for (index, changes) in committed {
+            for (index, evaluation) in committed {
                 let Some(candidate) = candidates.get(index) else { continue };
                 let nets = search.net_of.get(&footprint.component);
                 // Committed exchanges are disjoint, so each old assignment is still the accepted one.
@@ -669,8 +771,8 @@ impl BoardView<'_> {
                     old_net: nets.and_then(|map| map.get(a.as_str()).copied()),
                     proposed_net: nets.and_then(|map| map.get(b.as_str()).copied()),
                 };
-                let length_before_nm: i64 = changes.iter().map(|&(_, before, _)| before).sum();
-                let length_after_nm: i64 = changes.iter().map(|&(_, _, after)| after).sum();
+                let length_before_nm = evaluation.length_before_nm();
+                let length_after_nm = evaluation.length_after_nm();
                 proposals.push(SwapProposal {
                     footprint: format!("footprint-{}", footprint.id),
                     reference: reference(footprint),
@@ -680,8 +782,8 @@ impl BoardView<'_> {
                     from: candidate.from.clone(),
                     to: candidate.to.clone(),
                     terminal_map: candidate.pairs.iter().map(|(p, q)| [p.clone(), q.clone()]).collect(),
-                    net_indices: changes.iter().map(|&(net, ..)| net).collect(),
-                    nets: changes.iter().map(|&(net, ..)| net_name(net)).collect(),
+                    net_indices: evaluation.changes.iter().map(|&(net, ..)| net).collect(),
+                    nets: evaluation.changes.iter().map(|&(net, ..)| net_name(net)).collect(),
                     routed: candidate.routed,
                     length_before_nm,
                     length_after_nm,
@@ -693,8 +795,8 @@ impl BoardView<'_> {
                 break;
             }
         }
-        let length_before_nm: i64 = search.initial.values().sum();
-        let length_after_nm: i64 = search.initial.keys().filter_map(|net| search.lengths.get(net)).sum();
+        let length_before_nm: i64 = search.initial.values().sum::<i64>() + search.pad_only_before;
+        let length_after_nm: i64 = search.initial.keys().filter_map(|net| search.lengths.get(net)).sum::<i64>() + search.pad_only_after;
         let totals = SwapTotals { nets: search.initial.len(), length_before_nm, length_after_nm, drop_nm: length_before_nm - length_after_nm };
         Ok(SwapProposals {
             parts: parts.len(),

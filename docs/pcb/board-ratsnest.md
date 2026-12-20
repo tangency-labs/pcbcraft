@@ -241,6 +241,13 @@ tree over the net's placed pads, each edge rounded to the nearest nanometre befo
 summing: the airwires the ratsnest would draw if the board had no copper. Copper never
 counts as joining pads, so a routed net is measured the same way as an unrouted one, and
 clearance or routability is not considered. This is not a prediction of routed length.
+Only schematic-origin accepted nets transfer between swapped terminals; pad-only ties
+joining an unwired multi-land terminal's own pads stay bound to that physical terminal
+(reported as `null` in `assignments`). When a swap makes a multi-land terminal unwired or
+wires an unwired one, its inter-land spanning length is preserved in the before/after
+lengths and totals so unwired multi-land pins cannot fabricate savings. Legacy baselines
+with an unnamed singleton net of unknown origin skip affected parts as
+`incompatible_mapping`.
 
 For each placed part with swap groups, the search tries every exchange the groups allow,
 gate groups first and members in declared order, measures the nets the exchange would

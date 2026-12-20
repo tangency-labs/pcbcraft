@@ -655,3 +655,163 @@ fn intentional_direct_pad_tie_stays_separate_without_ready_fill() {
     assert!(untied.proposals.rows.is_empty());
     assert_eq!(untied.skipped.rows[0].reason, SkipReason::Routed);
 }
+
+/// Place the quad amplifier on a package where terminal 2 has two lands 2 mm apart at
+/// `(0, 1 mm)` and `(0, 3 mm)`, while equivalent terminal 3 has one land at `(0, 6 mm)`.
+fn multiland_fixture(links: &[(&str, &str, Point)]) -> Fixture {
+    let mut pads: Vec<_> = (1..=14)
+        .map(|n| {
+            let center = if n == 3 { at(0, 6 * MM) } else { pad_center(n) };
+            json!({"number":n.to_string(),"center":{"x_nm":center.x_nm,"y_nm":center.y_nm},"width_nm":500_000,"height_nm":500_000,
+            "rotation":0,"shape":"rectangle","copper":"component_side"})
+        })
+        .collect();
+    pads.push(json!({"number":"2b","center":{"x_nm":0,"y_nm":3 * MM},"width_nm":500_000,"height_nm":500_000,
+        "rotation":0,"shape":"rectangle","copper":"component_side"}));
+    let footprint = json!({"format":"pcbcraft-footprint/1","library":SOURCE,"id":"quad-multiland","revision":1,"name":"Synthetic multi-land package",
+        "license":"MIT OR Apache-2.0","source":{"kind":"original","reference":"Synthetic swap proposal test","locator":"quad-multiland"},
+        "pads":pads,"graphics":[]});
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session
+        .execute(
+            "library.load_source",
+            &json!({"source":SOURCE,"documents":{
+                "library.json":MANIFEST,"symbols/quad.json":quad_symbol().to_string(),"footprints/quad.json":footprint.to_string(),
+            }}),
+        )
+        .unwrap();
+    place_quad_symbol(&mut session, 0);
+    let quad = session.project().unwrap().symbols()[0].component;
+    for (i, unit) in ["b", "c", "d", "power"].into_iter().enumerate() {
+        session
+            .apply(
+                PLACE_UNIT,
+                &json!({"component":format!("component-{quad}"),"unit":unit,"x_nm":(i + 1) as i64 * 10 * GRID_NM,"y_nm":0,
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let mut mapping: serde_json::Map<String, Value> = (1..=14).map(|n| (n.to_string(), json!(n.to_string()))).collect();
+    mapping.insert("2".into(), json!(["2", "2b"]));
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":format!("component-{quad}"),"library":SOURCE,"definition":"quad-multiland","definition_revision":1,
+            "mapping":mapping,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":format!("component-{quad}"),"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+        .unwrap();
+    for (index, &link_to) in links.iter().enumerate() {
+        link(&mut session, quad, index as i64, link_to);
+    }
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let id = project.board.footprints().iter().find(|footprint| footprint.component == quad).unwrap().id;
+    Fixture { session, quad, footprint: format!("footprint-{id}") }
+}
+
+/// Two unwired equivalent pins cannot fabricate a saving from one pin's pad-only singleton,
+/// and trading a connected multi-land pin for an unwired single-land pin preserves the
+/// residual inter-land length on the newly unwired terminal.
+#[test]
+fn unwired_multiland_obligations_do_not_fabricate_savings() {
+    // Both equivalent inputs 2 (two lands 2 mm apart) and 3 (one land) are logically unwired.
+    let mut unwired = multiland_fixture(&[]);
+    let baseline = unwired.session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert!(baseline.nets.iter().any(|net| net.accepted_origin() == Some(NetOrigin::PadOnly)));
+    let report = unwired.propose(json!({}));
+    assert_eq!(report["proposals"], json!({"rows":[],"omitted":0}));
+    assert_eq!(report["totals"], json!({"nets":0,"length_before_nm":0,"length_after_nm":0,"drop_nm":0}));
+
+    // Connected multi-land pin 2 traded for unwired single-land pin 3: external pad at
+    // (-3 mm, 3 mm) gives 5 mm before (2 mm inter-land + 3 mm leg); moving to pin 3 at (0, 6 mm)
+    // yields 4.24 mm for the net PLUS 2 mm residual inter-land on pin 2 = 6.24 mm > 5 mm.
+    let mut no_gain = multiland_fixture(&[("a", "2", at(-3 * MM, 3 * MM))]);
+    let report = no_gain.propose(json!({}));
+    assert_eq!(report["proposals"], json!({"rows":[],"omitted":0}));
+    assert_eq!(report["totals"], json!({"nets":0,"length_before_nm":0,"length_after_nm":0,"drop_nm":0}));
+
+    // External pad at (-4 mm, 6 mm): before MST is 2 mm + 5 mm = 7 mm; after moving the net to
+    // pin 3 at (0, 6 mm), the net is 4 mm PLUS 2 mm residual inter-land on pin 2 = 6 mm (1 mm drop).
+    let mut gain = multiland_fixture(&[("a", "2", at(-4 * MM, 6 * MM))]);
+    let report = gain.propose(json!({}));
+    let rows = report["proposals"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    let swap = &rows[0];
+    assert_eq!((swap["kind"].as_str(), swap["from"].as_str(), swap["to"].as_str()), (Some("pin"), Some("2"), Some("3")));
+    assert_eq!(
+        (swap["length_before_nm"].as_i64(), swap["length_after_nm"].as_i64(), swap["drop_nm"].as_i64()),
+        (Some(7 * MM), Some(6 * MM), Some(MM))
+    );
+    assert_eq!(report["totals"], json!({"nets":1,"length_before_nm":7 * MM,"length_after_nm":6 * MM,"drop_nm":MM}));
+    let assignments = swap["assignments"].as_array().unwrap();
+    assert_eq!(assignments[0]["terminal"], "2");
+    assert_eq!(assignments[0]["pads"], json!(["2", "2b"]));
+    assert!(assignments[0]["old_net"].is_number());
+    assert_eq!(assignments[0]["proposed_net"], Value::Null);
+    assert_eq!(assignments[1]["terminal"], "3");
+    assert_eq!(assignments[1]["old_net"], Value::Null);
+    assert_eq!(assignments[1]["proposed_net"], assignments[0]["old_net"]);
+
+    // Reverse direction: unwired multi-land pin 2 absorbs its 2 mm pad-only obligation when
+    // receiving the schematic net from pin 3. External pad at (-4 mm, 3 mm) gives 5 mm + 2 mm =
+    // 7 mm before (matching placement_report) and 4 mm + 2 mm = 6 mm after (1 mm drop).
+    let mut reverse = multiland_fixture(&[("a", "3", at(-4 * MM, 3 * MM))]);
+    let placement = reverse.session.execute(super::super::placement_report::PLACEMENT_REPORT, &json!({})).unwrap();
+    let report = reverse.propose(json!({}));
+    let rows = report["proposals"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    let swap = &rows[0];
+    assert_eq!(placement["placement_report"]["length_nm"], json!(7 * MM));
+    assert_eq!(
+        (swap["length_before_nm"].as_i64(), swap["length_after_nm"].as_i64(), swap["drop_nm"].as_i64()),
+        (Some(7 * MM), Some(6 * MM), Some(MM))
+    );
+    assert_eq!(report["totals"], json!({"nets":1,"length_before_nm":7 * MM,"length_after_nm":6 * MM,"drop_nm":MM}));
+    let assignments = swap["assignments"].as_array().unwrap();
+    assert_eq!(assignments[0]["terminal"], "2");
+    assert_eq!(assignments[0]["old_net"], Value::Null, "pad-only singleton must not appear as a logical net");
+    assert!(assignments[0]["proposed_net"].is_number());
+    assert_eq!(assignments[1]["terminal"], "3");
+    assert_eq!(assignments[1]["old_net"], assignments[0]["proposed_net"]);
+    assert_eq!(assignments[1]["proposed_net"], Value::Null);
+
+    // Crosswise gate swap on the same multi-land package: unwired multi-land pin 2 and
+    // single-land pin 5 both stay null in assignments and leave the 20 mm gate saving exact.
+    let mut gate = multiland_fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0))]);
+    let report = gate.propose(json!({}));
+    let rows = report["proposals"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!((rows[0]["kind"].as_str(), rows[0]["drop_nm"].as_i64()), (Some("gate"), Some(20 * MM)));
+    let pin2 = rows[0]["assignments"].as_array().unwrap().iter().find(|row| row["terminal"] == "2").unwrap();
+    assert_eq!((&pin2["old_net"], &pin2["proposed_net"]), (&Value::Null, &Value::Null));
+}
+
+/// A legacy baseline with an unnamed singleton net of unknown origin skips the affected part
+/// conservatively rather than guessing whether the singleton is transferable.
+#[test]
+fn ambiguous_legacy_singleton_origin_skips_part() {
+    let fixture = multiland_fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0))]);
+    let mut project = fixture.session.project().unwrap().clone();
+    let target = project.board_target().unwrap();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let mut legacy = (**board.baseline.as_ref().unwrap()).clone();
+    legacy.format = super::super::update::DISPLAY_FORMAT.into();
+    for net in &mut legacy.nets {
+        net.origin = None;
+    }
+    legacy.validate().unwrap();
+    board.baseline = Some(std::sync::Arc::new(legacy));
+
+    let report = project.board_view(target).unwrap().propose_swaps(None, false, DEFAULT_LIMIT).unwrap();
+    assert!(report.proposals.rows.is_empty());
+    assert_eq!(report.skipped.rows.len(), 1);
+    assert_eq!(report.skipped.rows[0].reason, SkipReason::IncompatibleMapping);
+}

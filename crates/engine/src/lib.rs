@@ -6599,7 +6599,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::swap_proposal::PROPOSE_SWAPS,
         title: "Propose Swaps",
-        summary: "Propose the gate and pin swaps, within each placed part's declared swap groups, that most shorten its accepted connections, without editing. Lists each swap in the order it applies with its terminal pairs, the nets it moves and the length saved, plus totals and the parts, units or pins left out. Routed pins stay unless included.",
+        summary: "Propose length-saving pin and gate swaps without editing. Within each placed part's declared swap groups, lists each swap in the order it applies with its terminal pairs, the nets it moves and the length saved, plus totals and the parts, units or pins left out. Routed pins stay unless included.",
         params: &[
             BOARD,
             Param {
