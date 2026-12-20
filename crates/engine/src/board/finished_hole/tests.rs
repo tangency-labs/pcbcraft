@@ -57,7 +57,44 @@ fn requirements_read_beside_a_hole_size() {
     assert_eq!(PRESS_FIT.describe(), "press-fit");
 }
 
-/// Only format 25 holds a tolerance or press-fit, and it needs one on a pad or a hole. A
+/// Adding and removing a castellation keeps the hole requirements and selects the lowest compatible tags.
+#[test]
+fn castellated_and_finished_hole_round_trip() {
+    use crate::authoring::Item;
+
+    let mut definition = header();
+    let requirements = FinishedHole { press_fit: true, ..limits(90_000, 60_000) };
+    definition.pads[0].finished_hole = Some(requirements);
+    let unmarked = saved(&mut definition).unwrap();
+    assert_eq!(definition.format, "pcbcraft-footprint/25");
+    let original = Item::edit_footprint(&definition).unwrap();
+    assert_eq!(original.format(), "pcbcraft-library-item/18");
+
+    definition.pads[0].castellated = true;
+    let native = saved(&mut definition).unwrap();
+    let mut reopened = (*read_saved(&native).unwrap()).clone();
+    assert_eq!(reopened.format, "pcbcraft-footprint/26");
+    assert_eq!(write_saved(&reopened).unwrap(), native);
+    let draft = Item::edit_footprint(&reopened).unwrap().encode().unwrap();
+    let item = Item::decode(&draft).unwrap();
+    assert_eq!(item.format(), "pcbcraft-library-item/19");
+    assert_eq!(item.encode().unwrap(), draft);
+    let exported = item.export_native().unwrap();
+    assert_eq!(exported["format"], "pcbcraft-footprint/26");
+    assert_eq!(exported["pads"][0]["castellated"], true);
+    assert_eq!(exported["pads"][0]["finished_hole"], serde_json::to_value(requirements).unwrap());
+
+    let mut downgraded: serde_json::Value = serde_json::from_slice(&draft).unwrap();
+    downgraded["format"] = "pcbcraft-library-item/18".into();
+    assert!(Item::decode(&serde_json::to_vec(&downgraded).unwrap()).is_err());
+    reopened.format = FINISHED_HOLE_FORMAT.into();
+    assert!(write_saved(&reopened).unwrap_err().contains("castellated"));
+    reopened.pads[0].castellated = false;
+    assert_eq!(saved(&mut reopened).unwrap(), unmarked);
+    assert_eq!(Item::edit_footprint(&reopened).unwrap().encode().unwrap(), original.encode().unwrap());
+}
+
+/// Without castellations, format 25 holds a tolerance or press-fit and needs one on a pad or a hole. A
 /// footprint without any keeps format 22.
 #[test]
 fn requirements_need_and_keep_format_25() {

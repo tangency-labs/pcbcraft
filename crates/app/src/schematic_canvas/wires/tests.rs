@@ -1207,3 +1207,36 @@ fn wire_click_takes_precedence_over_a_symbol_body_box() {
     assert!(h.state().views.active.schematic.selection.single_symbol().is_some());
     assert_eq!(h.state().session.inspect()["project"], before);
 }
+
+#[test]
+fn hatched_routes_keep_contrast_on_uniform_canvas_and_custom_paper() {
+    use pcbcraft_chrome::paper::Appearance;
+    let ctx = egui::Context::default();
+    pcbcraft_chrome::install(&ctx);
+    let dark = pcbcraft_chrome::Tokens::dark().canvas;
+    let custom = egui::Color32::from_rgb(38, 42, 50);
+    for (color, paper) in [(dark, None), (custom, Some(custom))] {
+        let surface = Appearance { canvas: dark, surround: egui::Color32::WHITE, paper };
+        for width in [1.5, 4.5] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::hatched_route(ui.painter(), &[egui::pos2(40., 40.), egui::pos2(220., 40.)], egui::Stroke::new(width, color), surface);
+            });
+            output.textures_delta.clear();
+            let contrast = output.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Path(path) => path.stroke.width > width && matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c != color),
+                _ => false,
+            });
+            let hatches = output
+                .shapes
+                .iter()
+                .filter(|s| match &s.shape {
+                    egui::Shape::LineSegment { stroke, .. } => {
+                        stroke.color == color && (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01
+                    }
+                    _ => false,
+                })
+                .count();
+            assert!(contrast && hatches > 1, "{color:?} width {width}: contrast={contrast}, hatches={hatches}");
+        }
+    }
+}

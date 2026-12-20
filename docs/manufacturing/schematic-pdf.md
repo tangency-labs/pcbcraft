@@ -5,7 +5,8 @@ one sheet from a multi-sheet project, open it in the Schematic workspace
 first, then select its name under **Sheets** in the export dialog. From
 PCB Layout, the dialog omits **Sheets** and exports every sheet.
 
-**Print in** selects black and white or colour. The save dialog opens in
+**Print in** selects black and white or colour. In a project with assembly
+variants, **Build** chooses which one to print. The save dialog opens in
 the project folder. The browser downloads the PDF directly.
 
 ## Command
@@ -16,11 +17,13 @@ the project folder. The browser downloads the PDF directly.
 | --- | --- |
 | `sheet` | Only this sheet UUID. Absent exports every sheet. |
 | `style` | `monochrome`, the default, or `color`. |
+| `variant` | The assembly variant UUID to print. Absent or `null` prints Base. |
 
 `execute` returns `file` with the suggested `name` (`<project>-Schematic.pdf`,
-or `<project>-<sheet>.pdf` for one sheet), `encoding` (`base64`) and `contents`,
+or `<project>-<sheet>.pdf` for one sheet, with the variant's name at the end), `encoding` (`base64`) and `contents`,
 and the number of `pages`. The caller writes the file. The command also runs in
-a `--read-only` session. It is refused when a sheet has no paper.
+a `--read-only` session. It is refused when a sheet has no paper, and when the
+variant has entries that no longer fit the project.
 
 Live MCP replies are limited to 16 MiB, including base64 encoding and the
 reply envelope. If the command returns `cap_exceeded`, export one sheet at
@@ -79,15 +82,30 @@ reader needs no installed font for this text. Pages with the same glyph-code
 assignment reuse a subset. Characters the face cannot draw appear as `?` while
 retaining their original search text.
 
+## Fitted parts and variants
+
+A part that the printed build does not fit is crossed out, and a note in the
+lower left corner of its sheet says what the cross means. In Base these are the
+parts with **Do not populate**. A variant prints the values and fields it
+overrides or takes from a substituted part, and its name stands on every page.
+References to a part, such as `${VALUE}` or `${R1:VALUE}`, show the printed
+build's values too: in fields, text notes and the frame. Label and sheet pin
+names and power symbol fields are net names, so they print as the authored
+project resolves them in every build. A variant override on a power symbol
+itself does not change the net name it prints. The variant name in the note
+prints as typed, not as formatted text.
+
 ## Print styles
 
 `export` and `export_project` default to monochrome. Use `export_with_style`
-or `export_project_with_style` for an explicit `PrintStyle`. Monochrome is
+or `export_project_with_style` for an explicit `PrintStyle`, or a `Print` with a
+style and a variant. They refuse a variant that is not one of the project's
+usable variants. Monochrome is
 black on white; colour keeps frames black and uses fixed dark green for wires,
 dark blue for symbols and their fields, and plum for labels, sheet interfaces,
 text notes and sheet drawings.
 Paper knockouts remain white in both modes. Ink selection does not change the
 layout, stroke widths, text or links, and does not read the editor theme.
 
-Styled faces, archival profiles, part-property links, net bookmarks and
-variants are not available.
+Styled faces, archival profiles, part-property links and net bookmarks are not
+available.
