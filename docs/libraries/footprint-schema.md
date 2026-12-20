@@ -523,7 +523,11 @@ other fields or project state.
   dimension, a circular land has equal dimensions, and a plated drill is smaller
   than both land dimensions. A plated slot must have copper around its entire
   outline, including both ends; the board annular-ring rule checks the minimum
-  remaining margin.
+  remaining margin. Loading accepts any positive ring around a circular drill;
+  `library.check` warns about plated drill or slot rings below 0.050 mm, rings
+  around non-plated holes below 0.150 mm and resolved paste apertures with an
+  area ratio of 0.66 or less. Through-hole pads have no default paste aperture;
+  explicit paste shapes or windowed paste openings on either side are measured.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.

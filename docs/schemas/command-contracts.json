@@ -953,6 +953,14 @@
                 ],
                 "type": "string"
               },
+              "hole.annular_ring.non_plated": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
               "package.pad.not_in_footprint": {
                 "enum": [
                   "error",
@@ -981,10 +989,26 @@
                 ],
                 "type": "string"
               },
+              "pad.annular_ring.plated": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
               "pad.number.repeated": {
                 "enum": [
                   "error",
                   "warning"
+                ],
+                "type": "string"
+              },
+              "pad.paste.area_ratio": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
                 ],
                 "type": "string"
               },
