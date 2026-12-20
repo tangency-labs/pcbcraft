@@ -1351,7 +1351,8 @@ impl FootprintDefinition {
     /// fabrication layer artwork does not bound the body or suppress the fallbacks. An empty draft
     /// has no body. Pads are bounded by the copper contour they have on the mounting face (a
     /// mounting-face override when they have one, the base land otherwise, nothing when that
-    /// copper is omitted), so rounded ends and corners of rotated pads are taken into account.
+    /// copper is omitted), plus mounting-side copper artwork owned by pads. Rounded ends and
+    /// corners of rotated pads are taken into account.
     pub fn body(&self) -> Option<(BodySource, [Point; 2])> {
         self.body_with_fabrication_layer(true, self.pads.iter())
     }
@@ -1364,7 +1365,7 @@ impl FootprintDefinition {
         has_fabrication_layer: bool,
         pads: impl Iterator<Item = &'a RectPad>,
     ) -> Option<(BodySource, [Point; 2])> {
-        use super::user_artwork::{Artwork as LayerArtwork, LayerRef, LocalSide, TechnicalPurpose};
+        use super::user_artwork::{Artwork as LayerArtwork, CopperOwner, LayerRef, LocalSide, TechnicalPurpose, copper_outline};
         let corners = |center: Point, width: i64, height: i64, rotation: u16| {
             let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
             [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(rx, ry)| {
@@ -1416,6 +1417,17 @@ impl FootprintDefinition {
                     let [left, top, right, bottom] = land.contour().bounds().map(|bound| bound.round() as i64);
                     [Point { x_nm: left, y_nm: top }, Point { x_nm: right, y_nm: bottom }]
                 })
+                .chain(
+                    self.layer_artwork
+                        .iter()
+                        .filter_map(|artwork| match artwork {
+                            LayerArtwork::Shape { layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { .. } }, shape } => {
+                                copper_outline(shape)
+                            }
+                            _ => None,
+                        })
+                        .flatten(),
+                )
                 .chain(self.non_plated_holes.iter().flat_map(|hole| corners(hole.center, hole.diameter_nm, hole.diameter_nm, 0)))
                 .chain(self.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)).flat_map(|slot| {
                     let radius = (slot.width_nm() + 1) / 2;

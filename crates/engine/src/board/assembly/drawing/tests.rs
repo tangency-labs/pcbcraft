@@ -1112,6 +1112,37 @@ fn a_bottom_part_without_fabrication_or_courtyard_prints_its_mirrored_bounds() {
     assert_eq!(path_counts(&objects, kids(&objects)[1]), (2, 2), "the Board Outline and the box");
 }
 
+#[test]
+fn bounds_fallback_mirrors_mounting_pad_artwork_and_centres_the_label() {
+    use crate::{
+        board::user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        library_graphics::{Geometry, Graphic},
+    };
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let copper = |side, end| Artwork::Shape {
+        layer: LayerRef::Copper { side, owner: CopperOwner::Pad { number: "2".into() } },
+        shape: Graphic { geometry: Geometry::Rectangle { min: point(500_000, -100_000), max: point(end, 100_000) }, stroke_nm: 0, fill: Fill::Solid },
+    };
+    let (mut s, _) = bare_board();
+    outline(&mut s);
+    let origin = point(10_000_000, 10_000_000);
+    add_resistor(&mut s, 10_000_000, origin, "back");
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.format = crate::board::definition::CURRENT_FORMAT.into();
+        definition.graphics.clear();
+        definition.artwork.clear();
+        definition.layer_artwork = vec![copper(LocalSide::Mounting, 2_025_000), copper(LocalSide::Opposite, 4_000_000)];
+    });
+    let parts = view(&s).assembly_parts(None);
+    let [(rectangle, true)] = parts[0].outlines.as_slice() else { panic!("expected one closed outline") };
+    // Local X spans the left land at -0.825 mm to the mounting artwork at +2.025 mm.
+    for (got, want) in extent(rectangle).into_iter().zip([7_975_000, 9_700_000, 10_825_000, 10_300_000]) {
+        assert!((got - want).abs() <= 1_000, "mirrored pad and artwork bounds: {rectangle:?}");
+    }
+    let at = parts[0].label.as_ref().unwrap().at;
+    assert!((at.x_nm - 9_400_000).abs() <= 1_000 && (at.y_nm - 10_000_000).abs() <= 1_000, "{at:?}");
+}
+
 /// Opposite-side fabrication layer artwork does not print on the part's side, does not suppress
 /// the courtyard or pad-bounds fallbacks, and does not pull an unset assembly label away from
 /// the mounting-side body; non-body text on the mounting Fabrication layer and authored assembly

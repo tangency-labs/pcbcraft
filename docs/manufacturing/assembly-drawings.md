@@ -27,8 +27,9 @@ without parts has no page. Each page has a bookmark and carries:
   artwork on that side's Fabrication layer (opposite-side fabrication artwork is not
   drawn for that part and does not suppress the fallbacks below);
 - for a part whose footprint has no mounting-side fabrication outline, its courtyard;
-  for a part with neither, one rectangle around its pads, holes and non-plated slots,
-  which turns and mirrors with the part. The same mounting-side source places a
+  for a part with neither, one rectangle around its effective pads (including
+  mounting-side copper artwork owned by pads), holes and non-plated slots.
+  The rectangle turns and mirrors with the part. The same mounting-side source places a
   designator whose assembly label has no position, at its centre. A placement without
   a pinned footprint definition has no outline;
 - each part's reference designator as searchable PDF text, centred on the
