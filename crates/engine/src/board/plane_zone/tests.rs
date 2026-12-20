@@ -78,6 +78,16 @@ fn an_explicit_net_previews_and_applies_without_a_saved_default() {
     assert_eq!(applied["created"], true);
 }
 
+/// A plane asked for without settings is planned with the settings of any new zone.
+#[test]
+fn a_plane_without_settings_gets_the_new_zone_settings() {
+    let (mut s, layer, _, _) = fixture();
+    drawing(&mut s, &STOCK, true);
+    let mut args = params(&s, layer, Options::default());
+    args.as_object_mut().unwrap().remove("options");
+    assert_eq!(preview(&mut s, &args).plan.options, Options::new_zone());
+}
+
 #[test]
 fn reviewed_replay_uses_ordinary_fill_history_and_native_reopen() {
     let (mut s, layer, net, _) = fixture();

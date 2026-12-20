@@ -86,6 +86,8 @@ pub const PREPARE_MODEL_IMPORT: &str = "library.prepare_model_import";
 pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
 /// Parse and validate a CSV/TSV pin table without creating pins or changing any document.
 pub const PREVIEW_PIN_TABLE: &str = "library.preview_pin_table";
+/// Lay out a validated CSV/TSV pin table as symbol units and return the draft without writing it.
+pub const GENERATE_SYMBOL_FROM_PIN_TABLE: &str = "library.generate_symbol_from_pin_table";
 /// Compare a footprint's surface pads against IPC-7351 lands computed from package dimensions.
 pub const CHECK_LAND_PATTERN_DEVIATION: &str = "library.check_land_pattern_deviation";
 /// Generate a new footprint draft from IPC-7351 lands computed from package dimensions.
@@ -122,7 +124,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 25] = [
+pub(crate) const COMMANDS: [Command; 26] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -427,6 +429,37 @@ pub(crate) const COMMANDS: [Command; 25] = [
         id: PREVIEW_PIN_TABLE,
         title: "Preview symbol pin table",
         summary: "Parse and validate a CSV or TSV pin table and report per-row findings and unit layout estimates. Creates no pins and changes no document.",
+        params: &[
+            Param {
+                name: "text",
+                summary: "CSV or TSV pin table text, at most 262,144 UTF-8 bytes (256 KiB)",
+                required: true,
+                kind: ParamKind::PinTableText,
+            },
+            Param {
+                name: "delimiter",
+                summary: "Field delimiter: auto, comma, tab or semicolon",
+                required: false,
+                kind: ParamKind::PinTableDelimiter,
+            },
+            Param {
+                name: "has_header",
+                summary: "Whether the first non-empty row contains column headers (default true)",
+                required: false,
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "mapping",
+                summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number (single index or list of 1-8 indices with optional number_separator), name, electrical_type, unit and side; omitted or out-of-range fields stay unmapped, and the reply echoes mapping and guessed_columns",
+                required: false,
+                kind: ParamKind::PinTableMapping,
+            },
+        ],
+    },
+    Command {
+        id: GENERATE_SYMBOL_FROM_PIN_TABLE,
+        title: "Generate symbol from pin table",
+        summary: "Generate an unsaved symbol item from a pin table. Takes the same input and runs the same validation as library.preview_pin_table, then the Symbol Editor's Generate symbol action. Returns the authoring item in item and the unit layout in draft, with each body and its pins on their stated sides. A table with findings returns them with null item and draft; a side with more pins than a unit can place is refused with the unit and side named. Creates no document and writes no file.",
         params: &[
             Param {
                 name: "text",
@@ -1800,6 +1833,7 @@ impl Session {
         crate::check_params(command, params)?;
         match id {
             PREVIEW_PIN_TABLE => crate::authoring::pin_table::preview_from_params(params).map_err(CommandError::InvalidParams),
+            GENERATE_SYMBOL_FROM_PIN_TABLE => crate::authoring::pin_table::generate_from_params(params).map_err(CommandError::InvalidParams),
             CHECK_LAND_PATTERN_DEVIATION => {
                 crate::board::land_pattern::deviation::check_from_params(params, &self.libraries).map_err(CommandError::InvalidParams)
             }

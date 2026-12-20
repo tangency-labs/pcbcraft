@@ -257,6 +257,14 @@ removal is not performed by calling initialization again. Ordinary explicit PCB
 footprint deletion remains available
 and undoable; accepted history and its package assets remain until reconciled.
 
+## Swap eligibility
+
+A pinned [symbol definition](../libraries/symbol-schema.md#pin-and-gate-swap-groups)
+can declare interchangeable logical pins and gate units. Eligibility checks
+refuse exchanges outside the declared groups. They do not change board nets,
+accepted state or the Update PCB dialog. Applying and back-annotating the swap
+remain separate work.
+
 ## Reveal parts from the review
 
 Use **Reveal affected parts** on a selectable change row, or activate the
