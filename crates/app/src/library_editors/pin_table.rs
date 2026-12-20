@@ -2,8 +2,10 @@
 //!
 //! Staging a valid preview stores an immutable [`ImportPlan`] (with its source text and base
 //! revision) on the active symbol document without creating pins or altering document/project
-//! history; the plan stays in memory and is not saved. "Generate symbol" stages the plan and then
-//! replaces the symbol's units with the units laid out from it, as one undoable edit.
+//! history; the plan stays in memory and is not saved. When the table is valid, the dialog also
+//! previews the pin-level re-import difference against the open symbol. "Generate symbol" stages
+//! the plan and then replaces the symbol's units with the units laid out from it, as one undoable
+//! edit.
 
 use super::*;
 use pcbcraft_chrome::{
@@ -12,14 +14,20 @@ use pcbcraft_chrome::{
     shell,
 };
 use pcbcraft_engine::authoring::pin_table::{
-    self, ColumnMapping, ColumnRole, Delimiter, ImportPlan, MAX_BYTES, NumberMapping, PinSide, Preview, PreviewRow,
+    self, ColumnMapping, ColumnRole, Delimiter, ImportPlan, MAX_BYTES, NumberMapping, PinChange, PinChangeKind, PinFieldChange, PinSide, PinState,
+    Preview, PreviewRow, SymbolDiff,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{
+    Arc,
+    mpsc::{Receiver, TryRecvError},
+};
 
 /// Number of preview rows displayed per table page to keep large 256+ pin tables responsive.
 const ROWS_PER_PAGE: usize = 25;
+/// Maximum re-import diff rows displayed inline in the dialog before summarizing remaining changes.
+const DIFF_PREVIEW_LIMIT: usize = 12;
 /// Dialog width in logical points, giving all seven preview columns room without horizontal cramping.
 const DIALOG_WIDTH: f32 = 880.0;
 /// Height of the example table shown while the source field is empty.
@@ -70,6 +78,7 @@ struct LoadBase {
 pub(crate) struct Draft {
     pub(super) document: u64,
     revision: u64,
+    symbol: Arc<Item>,
     raw_text: String,
     source_name: Option<String>,
     delimiter: Delimiter,
@@ -80,6 +89,8 @@ pub(crate) struct Draft {
     /// Why the valid preview cannot become symbol units (a side over its capacity), computed with
     /// the preview rather than every frame.
     generation_error: Option<String>,
+    /// Re-import difference against `symbol`, computed with the preview rather than every frame.
+    diff: Option<SymbolDiff>,
     findings_only: bool,
     page: usize,
     file_job: Option<Receiver<Result<Option<LoadedFile>, String>>>,
@@ -104,7 +115,7 @@ impl Draft {
 
     /// Start a pin-table preview draft bound to one open symbol document revision, restoring any
     /// previously staged source text and mapping so staging stays visible and editable.
-    pub(super) fn new(document: u64, revision: u64, staged: Option<&StagedPinTable>) -> Self {
+    pub(super) fn new(document: u64, revision: u64, symbol: Arc<Item>, staged: Option<&StagedPinTable>) -> Self {
         let (raw_text, delimiter, has_header, manual_mapping, mapping_override) = match staged {
             Some(prev) => {
                 (prev.raw_text.clone(), prev.delimiter, prev.has_header, prev.manual_mapping, prev.manual_mapping.then(|| prev.mapping.clone()))
@@ -114,9 +125,11 @@ impl Draft {
         let preview = pin_table::preview(&raw_text, delimiter, has_header, mapping_override);
         let mapping = preview.mapping.clone();
         let generation_error = preview.generation_error();
+        let diff = preview.diff_against(&symbol).ok().flatten();
         Self {
             document,
             revision,
+            symbol,
             raw_text,
             source_name: None,
             delimiter,
@@ -125,6 +138,7 @@ impl Draft {
             manual_mapping,
             preview,
             generation_error,
+            diff,
             findings_only: false,
             page: 0,
             file_job: None,
@@ -158,6 +172,7 @@ impl Draft {
         self.preview = pin_table::preview(&self.raw_text, self.delimiter, self.has_header, override_map);
         self.mapping = self.preview.mapping.clone();
         self.generation_error = self.preview.generation_error();
+        self.diff = self.preview.diff_against(&self.symbol).ok().flatten();
         if self.preview.rows_with_findings_count() == 0 {
             self.findings_only = false;
         }
@@ -384,6 +399,78 @@ fn row_to_table_entry(preview: &Preview, row: &PreviewRow) -> TableEntry {
     }
 }
 
+/// Collect ordered distinct existing unit names from `change.existing_objects`, falling back to
+/// `fallback` when no primitive references are attached.
+fn existing_units_label(change: &PinChange, fallback: &str) -> String {
+    let mut units: Vec<&str> = Vec::new();
+    for reference in &change.existing_objects {
+        if !units.contains(&reference.unit.as_str()) {
+            units.push(reference.unit.as_str());
+        }
+    }
+    if units.is_empty() { fallback.to_owned() } else { units.join(", ") }
+}
+
+/// Format one pin state as a concise summary for added or removed diff rows.
+fn format_pin_state(state: &PinState, unit_label: &str) -> String {
+    let name = state.name.as_deref().unwrap_or("—");
+    let etype = pin_table::electrical_type_label(state.electrical_type);
+    let side = state.side.map_or("unspecified", PinSide::label);
+    format!("{name} ({etype}, {unit_label}, {side})")
+}
+
+/// Format a human-readable before-and-after description of one re-import pin change.
+fn format_pin_change_details(change: &PinChange) -> String {
+    match change.kind {
+        PinChangeKind::Added => change.after.as_ref().map_or_else(String::new, |after| format_pin_state(after, &after.unit)),
+        PinChangeKind::Removed => change.before.as_ref().map_or_else(String::new, |before| {
+            let units = existing_units_label(change, &before.unit);
+            format_pin_state(before, &units)
+        }),
+        PinChangeKind::Modified => {
+            let Some((before, after)) = change.before.as_ref().zip(change.after.as_ref()) else {
+                return String::new();
+            };
+            change
+                .changed_fields
+                .iter()
+                .map(|field| match field {
+                    PinFieldChange::Name => {
+                        format!("name: {} → {}", before.name.as_deref().unwrap_or("—"), after.name.as_deref().unwrap_or("—"))
+                    }
+                    PinFieldChange::ElectricalType => format!(
+                        "type: {} → {}",
+                        pin_table::electrical_type_label(before.electrical_type),
+                        pin_table::electrical_type_label(after.electrical_type),
+                    ),
+                    PinFieldChange::Alternates => "alternate functions removed".to_owned(),
+                    PinFieldChange::Unit => format!("unit: {} → {}", existing_units_label(change, &before.unit), after.unit),
+                    PinFieldChange::Side => {
+                        format!("side: {} → {}", before.side.map_or("unspecified", PinSide::label), after.side.map_or("unspecified", PinSide::label))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+    }
+}
+
+/// Build the bounded diff table entries shown in the dialog. Details occupies column 0 (the widest
+/// flex column) so before-and-after field changes stay readable without tooltips.
+fn diff_table_entries(diff: &SymbolDiff) -> Vec<TableEntry> {
+    diff.changes
+        .iter()
+        .take(DIFF_PREVIEW_LIMIT)
+        .map(|change| TableEntry {
+            key: format!("diff-{}-{}", change.kind.label(), change.number),
+            selected: false,
+            branch: None,
+            nested: false,
+            cells: vec![format_pin_change_details(change), change.number.clone(), change.kind.label().to_owned()],
+        })
+        .collect()
+}
+
 impl PcbApp {
     /// Open the pin-table preview dialog for an open symbol document without changing its revision.
     pub(super) fn begin_library_pin_table(&mut self, document: u64) -> Result<(), String> {
@@ -392,8 +479,9 @@ impl PcbApp {
             return Err("Pin-table preview applies only to symbol definitions.".into());
         }
         let revision = doc.session.revision();
+        let snapshot = doc.session.snapshot();
         let staged = doc.staged_pin_table.as_ref();
-        self.dialog = Dialog::LibraryPinTable(Box::new(Draft::new(document, revision, staged)));
+        self.dialog = Dialog::LibraryPinTable(Box::new(Draft::new(document, revision, snapshot, staged)));
         Ok(())
     }
 
@@ -765,6 +853,79 @@ impl PcbApp {
                         }
                     }
                 }
+
+                if let Some(diff) = &draft.diff {
+                    ui.add_space(tokens.space_12);
+                    library_workspace::heading(ui, "Changes against current symbol");
+                    if diff.is_empty() {
+                        ui.label(shell::dim(format!("No pin changes against the current symbol ({} unchanged).", diff.unchanged_count)));
+                    } else {
+                        let total_changes = diff.changes.len();
+                        if total_changes == 0 {
+                            ui.label(format!("Unit changes only · {} unchanged pins", diff.unchanged_count));
+                        } else {
+                            ui.label(format!(
+                                "{total_changes} {} against the current symbol · {} modified · {} added · {} removed · {} unchanged",
+                                plural(total_changes, "change", "changes"),
+                                diff.modified_count,
+                                diff.added_count,
+                                diff.removed_count,
+                                diff.unchanged_count,
+                            ));
+                        }
+                        if let Some(change) = &diff.active_unit_change {
+                            ui.label(format!("Active unit: {} → {}", change.before, change.after));
+                        }
+                        if let Some(change) = &diff.default_unit_change {
+                            ui.label(format!("Default unit: {} → {}", change.before, change.after));
+                        }
+                        if let Some(change) = &diff.unit_order_change {
+                            ui.label(format!("Unit order: {} → {}", change.before.join(", "), change.after.join(", ")));
+                        }
+                        if !diff.added_units.is_empty() || !diff.removed_units.is_empty() {
+                            let mut unit_parts = Vec::new();
+                            if !diff.added_units.is_empty() {
+                                unit_parts.push(format!("Added units: {}", diff.added_units.join(", ")));
+                            }
+                            if !diff.removed_units.is_empty() {
+                                unit_parts.push(format!("Removed units: {}", diff.removed_units.join(", ")));
+                            }
+                            ui.label(shell::dim(unit_parts.join(" · ")));
+                        }
+                        // Losses can fall outside the limited table, including pins removed outright.
+                        let losing_alternates: Vec<_> = diff
+                            .changes
+                            .iter()
+                            .filter(|change| change.before.as_ref().is_some_and(|pin| !pin.alternates.is_empty()))
+                            .map(|change| change.number.as_str())
+                            .collect();
+                        if !losing_alternates.is_empty() {
+                            let warning = format!("Generate symbol will remove alternate functions from pins: {}", losing_alternates.join(", "));
+                            ui.colored_label(ui.visuals().warn_fg_color, warning);
+                        }
+                        if diff.has_terminal_number_changes {
+                            ui.label(shell::dim(
+                                "Terminal numbers changed (added or removed). Use Remap pins if renumbering existing terminals for placed copies.",
+                            ));
+                        }
+                        if !diff.changes.is_empty() {
+                            let diff_rows = diff_table_entries(diff);
+                            let table_height = ((diff_rows.len() as f32) * 38.0 + 56.0).min(212.0);
+                            ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
+                                ui.push_id("pin_table_diff_rows", |ui| {
+                                    library_workspace::table(ui, &["Details", "Pin", "Change"], &diff_rows, |_| {});
+                                });
+                            });
+                            if diff.changes.len() > DIFF_PREVIEW_LIMIT {
+                                let remaining = diff.changes.len() - DIFF_PREVIEW_LIMIT;
+                                ui.label(shell::dim(format!(
+                                    "+{remaining} more {} not shown in this preview.",
+                                    plural(remaining, "change", "changes"),
+                                )));
+                            }
+                        }
+                    }
+                }
             });
 
             let footer_response = ui.scope(|ui| {
@@ -884,6 +1045,8 @@ impl PcbApp {
         }
         if refresh_revision && let Some(doc) = self.library_editors.documents.get(&draft.document) {
             draft.revision = doc.session.revision();
+            draft.symbol = doc.session.snapshot();
+            draft.diff = draft.preview.diff_against(&draft.symbol).ok().flatten();
             draft.confirm_error = None;
             draft.revision_stale = false;
         }
@@ -2084,6 +2247,352 @@ mod tests {
         assert_eq!(h.ctx.memory(|mem| mem.focused()), Some(source_id));
         assert!(h.ctx.egui_wants_keyboard_input());
         assert!(matches!(h.state().dialog, Dialog::LibraryPinTable(_)));
+    }
+
+    /// Re-importing a modified CSV against a generated symbol previews exactly the 3 changed pin
+    /// names without altering history, then applies them in one undo step that restores the prior names.
+    #[test]
+    fn dialog_reimport_previews_three_name_changes_and_applies_with_undo() {
+        let base_csv = "Number,Name,Type,Unit,Side\n\
+                        1,VCC,power_in,power,top\n\
+                        2,GND,power_in,power,bottom\n\
+                        3,SDA/GPIO2,I/O,io,left\n\
+                        4,SCL/GPIO3,I/O,io,left\n\
+                        5,TXD,output,io,right\n\
+                        6,RXD,input,io,right\n";
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = base_csv.into();
+            draft.recompute();
+        }
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        click(&mut h, "Generate symbol");
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None));
+
+        // Re-open on the generated symbol: unchanged table reports 0 changes and 6 unchanged pins.
+        h.state_mut().begin_library_pin_table(doc_id).unwrap();
+        h.run();
+        h.get_by_label("Changes against current symbol").scroll_to_me();
+        h.run();
+        h.get_by_label("No pin changes against the current symbol (6 unchanged).");
+
+        // Change 3 pin names and recompute: history stays untouched and exactly 3 changes preview.
+        let before_reimport = history_fingerprint(&h, doc_id);
+        let updated_csv = "Number,Name,Type,Unit,Side\n\
+                           1,VDD_3V3,power_in,power,top\n\
+                           2,GND,power_in,power,bottom\n\
+                           3,I2C_SDA,I/O,io,left\n\
+                           4,SCL/GPIO3,I/O,io,left\n\
+                           5,TXD,output,io,right\n\
+                           6,UART_RX,input,io,right\n";
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = updated_csv.into();
+            draft.recompute();
+            let diff = draft.diff.as_ref().unwrap();
+            assert_eq!(diff.changes.len(), 3);
+            assert_eq!(diff.modified_count, 3);
+            assert_eq!(diff.added_count, 0);
+            assert_eq!(diff.removed_count, 0);
+            assert_eq!(diff.unchanged_count, 3);
+            assert!(!diff.has_terminal_number_changes);
+        }
+        h.run();
+        assert_history_unchanged(&h, doc_id, &before_reimport);
+        h.get_by_label("3 changes against the current symbol · 3 modified · 0 added · 0 removed · 3 unchanged").scroll_to_me();
+        h.run();
+        h.get_by_label("name: VCC → VDD_3V3");
+        h.get_by_label("name: SDA/GPIO2 → I2C_SDA");
+        h.get_by_label("name: RXD → UART_RX");
+
+        // Apply through Generate symbol and verify one Undo restores the previous pin names.
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        click(&mut h, "Generate symbol");
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None));
+
+        let pin_names = |app: &PcbApp| -> std::collections::BTreeMap<String, Option<String>> {
+            let item = app.library_editors.documents.get(&doc_id).unwrap().session.snapshot();
+            item.objects
+                .values()
+                .chain(item.other_units.values().flat_map(|unit| unit.values()))
+                .filter_map(|primitive| match primitive {
+                    pcbcraft_engine::authoring::Primitive::Pin { number, name, .. } => Some((number.clone(), name.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let after_apply = pin_names(h.state());
+        assert_eq!(after_apply.get("1").and_then(Option::as_deref), Some("VDD_3V3"));
+        assert_eq!(after_apply.get("3").and_then(Option::as_deref), Some("I2C_SDA"));
+        assert_eq!(after_apply.get("6").and_then(Option::as_deref), Some("UART_RX"));
+
+        let rev = h.state().library_editors.documents.get(&doc_id).unwrap().session.revision();
+        h.state_mut().library_editors.edit(doc_id, rev, Action::Undo).unwrap();
+        let after_undo = pin_names(h.state());
+        assert_eq!(after_undo.get("1").and_then(Option::as_deref), Some("VCC"));
+        assert_eq!(after_undo.get("3").and_then(Option::as_deref), Some("SDA/GPIO2"));
+        assert_eq!(after_undo.get("6").and_then(Option::as_deref), Some("RXD"));
+    }
+
+    #[test]
+    fn reimport_warns_about_alternates_beyond_the_visible_diff_rows() {
+        use pcbcraft_engine::schematic::{AlternatePinFunction, ElectricalType};
+
+        let (mut h, _) = symbol_harness(egui::vec2(1024.0, 820.0));
+        let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+            panic!("expected pin table dialog");
+        };
+        // Added pins fill the inline table before the removed pin is listed.
+        draft.raw_text = "Number,Name,Type,Unit,Side\n".into();
+        for i in 1..=DIFF_PREVIEW_LIMIT {
+            draft.raw_text.push_str(&format!("B{i},IN{i},input,main,left\n"));
+        }
+        let item = Arc::make_mut(&mut draft.symbol);
+        let Some(pcbcraft_engine::authoring::Primitive::Pin { alternates, .. }) = item.objects.get_mut(&1) else {
+            panic!("expected default pin 1");
+        };
+        alternates.push(AlternatePinFunction { name: "UART_TX".into(), electrical_type: ElectricalType::Output });
+        draft.recompute();
+        h.run();
+        h.get_by_label("Changes against current symbol").scroll_to_me();
+        h.run();
+        h.get_by_label("Generate symbol will remove alternate functions from pins: 1");
+    }
+
+    /// Snapshot state: dialog reopened on a generated symbol with the unchanged staged table,
+    /// showing zero pin changes against the current symbol.
+    #[test]
+    fn shot_reimport_diff_no_changes() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = TWO_UNIT_TABLE.into();
+            draft.recompute();
+        }
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        click(&mut h, "Generate symbol");
+        h.run();
+
+        h.state_mut().begin_library_pin_table(doc_id).unwrap();
+        h.run();
+        h.get_by_label("No pin changes against the current symbol (4 unchanged).").scroll_to_me();
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::LibraryPinTable(_)));
+    }
+
+    /// Snapshot state: dialog reopened on a generated symbol after editing 3 pin names, showing
+    /// the 3 modified rows in the Changes against current symbol table.
+    #[test]
+    fn shot_reimport_diff_changes() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = TWO_UNIT_TABLE.into();
+            draft.recompute();
+        }
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        click(&mut h, "Generate symbol");
+        h.run();
+
+        h.state_mut().begin_library_pin_table(doc_id).unwrap();
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = "Number,Name,Type,Unit,Side\n\
+                              1,VDD,power_in,power,top\n\
+                              2,GND,power_in,power,bottom\n\
+                              3,I2C_SDA,I/O,io,left\n\
+                              4,UART_TX,output,io,right\n"
+                .into();
+            draft.recompute();
+        }
+        h.run();
+        h.get_by_label("3 changes against the current symbol · 3 modified · 0 added · 0 removed · 1 unchanged").scroll_to_me();
+        h.run();
+        h.get_by_label("name: VCC → VDD");
+        h.get_by_label("name: SDA/GPIO2 → I2C_SDA");
+        h.get_by_label("name: TXD → UART_TX");
+        assert!(matches!(h.state().dialog, Dialog::LibraryPinTable(_)));
+    }
+
+    /// Snapshot state: dialog showing added and removed terminal numbers with the pin-remap note.
+    #[test]
+    fn shot_reimport_diff_terminal_numbers() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = TWO_UNIT_TABLE.into();
+            draft.recompute();
+        }
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        click(&mut h, "Generate symbol");
+        h.run();
+
+        h.state_mut().begin_library_pin_table(doc_id).unwrap();
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = "Number,Name,Type,Unit,Side\n\
+                              1,VCC,power_in,power,top\n\
+                              20,GND,power_in,power,bottom\n\
+                              3,SDA/GPIO2,I/O,io,left\n\
+                              4,TXD,output,io,right\n"
+                .into();
+            draft.recompute();
+        }
+        h.run();
+        h.get_by_label("2 changes against the current symbol · 0 modified · 1 added · 1 removed · 3 unchanged").scroll_to_me();
+        h.run();
+        h.get_by_label("Terminal numbers changed (added or removed). Use Remap pins if renumbering existing terminals for placed copies.");
+        assert!(matches!(h.state().dialog, Dialog::LibraryPinTable(_)));
+    }
+
+    #[test]
+    fn reimport_shows_new_default_and_order_with_unchanged_pins() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+            panic!("expected pin table dialog");
+        };
+        draft.raw_text = TWO_UNIT_TABLE.into();
+        draft.recompute();
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        click(&mut h, "Generate symbol");
+        h.run();
+        let rev = h.state().library_editors.documents.get(&doc_id).unwrap().session.revision();
+        h.state_mut().library_editors.edit(doc_id, rev, Action::SelectUnit { unit: "io".into() }).unwrap();
+        h.state_mut().begin_library_pin_table(doc_id).unwrap();
+        h.run();
+        h.get_by_label("Unit changes only · 4 unchanged pins").scroll_to_me();
+        h.run();
+        h.get_by_label("Active unit: io → power");
+        assert!(h.query_by_label_contains("Default unit:").is_none());
+
+        let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+            panic!("expected pin table dialog");
+        };
+        let mut rows: Vec<_> = TWO_UNIT_TABLE.lines().collect();
+        rows[1..].rotate_left(2);
+        draft.raw_text = rows.join("\n");
+        draft.recompute();
+        h.run();
+        h.get_by_label("Unit changes only · 4 unchanged pins").scroll_to_me();
+        h.run();
+        assert!(h.query_by_label_contains("Active unit:").is_none());
+        h.get_by_label("Default unit: power → io");
+        h.get_by_label("Unit order: power, io → io, power");
+    }
+
+    /// Re-opening on a draft symbol with an extra zero-pin unit shows the removed unit without
+    /// claiming no changes and without rendering an empty diff table.
+    #[test]
+    fn dialog_reimport_reports_removed_zero_pin_unit_without_empty_table() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        {
+            let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+                panic!("expected pin table dialog");
+            };
+            draft.raw_text = TWO_UNIT_TABLE.into();
+            draft.recompute();
+        }
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        click(&mut h, "Generate symbol");
+        h.run();
+
+        let rev = h.state().library_editors.documents.get(&doc_id).unwrap().session.revision();
+        h.state_mut().library_editors.edit(doc_id, rev, Action::AddUnit { unit: "aux".into() }).unwrap();
+
+        h.state_mut().begin_library_pin_table(doc_id).unwrap();
+        {
+            let Dialog::LibraryPinTable(draft) = &h.state().dialog else {
+                panic!("expected pin table dialog");
+            };
+            let diff = draft.diff.as_ref().unwrap();
+            assert!(diff.changes.is_empty());
+            assert_eq!(diff.removed_units, vec!["aux"]);
+            assert!(!diff.is_empty());
+        }
+        h.run();
+        h.get_by_label("Removed units: aux").scroll_to_me();
+        h.run();
+        h.get_by_label("Unit changes only · 4 unchanged pins");
+        assert!(h.query_by_label_contains("No pin changes against the current symbol").is_none());
+        assert!(h.query_by_label("No matching items").is_none());
+    }
+
+    /// Consolidating or removing a shared multi-unit pin lists all existing units from
+    /// `existing_objects` instead of repeating `before.unit`.
+    #[test]
+    fn format_pin_change_details_lists_all_units_for_shared_multi_unit_pins() {
+        let before = PinState {
+            number: "1".into(),
+            name: Some("VCC".into()),
+            electrical_type: pcbcraft_engine::schematic::ElectricalType::PowerIn,
+            alternates: Vec::new(),
+            unit: "main".into(),
+            side: Some(PinSide::Left),
+        };
+        let after = PinState { unit: "main".into(), ..before.clone() };
+        let objects = vec![
+            pin_table::ExistingPinRef { unit: "main".into(), object: "10".into() },
+            pin_table::ExistingPinRef { unit: "aux".into(), object: "20".into() },
+        ];
+        let consolidated = PinChange {
+            number: "1".into(),
+            kind: PinChangeKind::Modified,
+            changed_fields: vec![PinFieldChange::Unit],
+            before: Some(before.clone()),
+            after: Some(after),
+            existing_objects: objects.clone(),
+        };
+        assert_eq!(format_pin_change_details(&consolidated), "unit: main, aux → main");
+
+        let removed = PinChange {
+            number: "1".into(),
+            kind: PinChangeKind::Removed,
+            changed_fields: Vec::new(),
+            before: Some(before.clone()),
+            after: None,
+            existing_objects: objects,
+        };
+        assert_eq!(format_pin_change_details(&removed), "VCC (Power in, main, aux, Left)");
+
+        let fallback = PinChange {
+            number: "1".into(),
+            kind: PinChangeKind::Removed,
+            changed_fields: Vec::new(),
+            before: Some(before),
+            after: None,
+            existing_objects: Vec::new(),
+        };
+        assert_eq!(format_pin_change_details(&fallback), "VCC (Power in, main, Left)");
     }
 
     /// Staging an over-capacity table keeps staging available and explains the capacity limit in

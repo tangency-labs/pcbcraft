@@ -69,6 +69,7 @@ mod clipboard;
 mod command_search;
 mod comments;
 mod component_table;
+mod decoupling_ties;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
@@ -490,6 +491,7 @@ enum Dialog {
     },
     /// Places around a circle for the selected footprints, before they are applied.
     ArrangeCircle(Box<arrange_circle::Edit>),
+    Decoupling(Box<decoupling_ties::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -612,6 +614,8 @@ pub struct PcbApp {
     remote_pair: live_control::RemotePair,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_netlist_comparison: live_control::RemoteNetlistComparison,
     #[cfg(not(target_arch = "wasm32"))]
     remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
@@ -1708,6 +1712,7 @@ impl PcbApp {
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::OutlinePreview { view, .. } => self.views.owner(*view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
+            Dialog::Decoupling(edit) => self.views.owner(edit.view()),
             Dialog::Waive(draft) => self.views.owner(draft.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
@@ -2011,10 +2016,16 @@ impl PcbApp {
     /// so the ribbon reserves room for each: the layer, then the track width and via size, plus the
     /// corner radius while the track tool is armed and the via net while the via tool is. While
     /// Route › Pair or Track group is armed it is the layer and that tool's width, gap and corner
-    /// radius.
+    /// radius, plus a group's gap within pairs and its wide gap while it has such nets.
     fn pinned_board_fields(&self) -> usize {
         let tracks = &self.views.active.board.tracks;
-        if tracks.pair.tool || tracks.bundle.tool { 4 } else { 3 + usize::from(tracks.tool) + usize::from(tracks.via_tool) }
+        if tracks.bundle.tool {
+            4 + usize::from(tracks.bundle.has_pairs()) + usize::from(tracks.bundle.has_wide())
+        } else if tracks.pair.tool {
+            4
+        } else {
+            3 + usize::from(tracks.tool) + usize::from(tracks.via_tool)
+        }
     }
 
     /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
@@ -2640,8 +2651,14 @@ impl PcbApp {
                     let count = self.views.active.schematic.selection.len();
                     ui.label(dim(format!("{count} no-connect marker{} selected · Del delete", if count == 1 { "" } else { "s" })));
                 } else if self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1 {
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                     ui.label(dim(format!("{} items selected · Drag to move · Del delete", self.views.active.schematic.selection.len())));
                 } else if let (None, Some(reference)) = (&self.views.active.schematic.tool, self.selected_reference()) {
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                     ui.label(dim(format!("{reference} selected · R rotate · E edit fields · Del delete")));
                 } else if let Some(status) = self.bus_status() {
                     ui.label(dim(status));
@@ -3376,12 +3393,17 @@ impl PcbApp {
         self.select(selected);
     }
 
-    /// Read the armed pair or bundle tool's keys into its requests: the sideways step, corner
+    /// Read the armed pair or bundle tool's keys into its requests: a group's track gap, the sideways step, corner
     /// radius and corner shortcuts, then Enter or End to finish, as KiCad's pair router does,
     /// Backspace and `/`. V requests a via pair or explains the single-layer limit for a group.
     /// A pair in progress or a group with a picked pad gets these keys before board shortcuts.
     fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
         let group = self.views.active.board.tracks.bundle.tool;
+        if group {
+            let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_GAP_UP, true));
+            let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_GAP_DOWN, true));
+            self.views.active.board.tracks.bundle.gap.steps += i32::from(larger) - i32::from(smaller);
+        }
         if ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_ROUTE_OFFSET, true)) {
             let tracks = &mut self.views.active.board.tracks;
             if group { tracks.bundle.toggle_offset(ctx) } else { tracks.pair.toggle_offset(ctx) }
@@ -4029,6 +4051,7 @@ impl PcbApp {
                 }
             }
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
+            Dialog::Decoupling(edit) => self.decoupling_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::Dxf(draft) => self.dxf_dialog(ctx, draft),
@@ -4401,6 +4424,10 @@ impl PcbApp {
             self.start_remote_package_completion(ctx, request, false);
             return;
         }
+        if self.defer_netlist_comparison(request.body()) {
+            self.start_remote_netlist_comparison(ctx, request, false);
+            return;
+        }
         let revision = self.session.revision();
         let result = request.dispatch(self, ctx);
         if let Some(live) = &self.live_control {
@@ -4520,6 +4547,7 @@ impl PcbApp {
         self.poll_remote_copper(ctx);
         self.poll_remote_pair(ctx);
         self.poll_remote_package_completion(ctx);
+        self.poll_remote_netlist_comparison(ctx);
         self.poll_remote_screenshots(ctx);
         // Finish library and zone fill workers a hidden window started, before the next request.
         self.poll_library_sources(ctx);
@@ -4592,6 +4620,7 @@ impl PcbApp {
             self.poll_remote_copper(&ctx);
             self.poll_remote_pair(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_netlist_comparison(&ctx);
             self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
         }

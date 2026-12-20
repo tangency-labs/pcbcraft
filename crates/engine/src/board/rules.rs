@@ -163,6 +163,32 @@ impl Field {
         )
     }
 
+    /// Replace the corresponding board default, without checking it.
+    pub(crate) fn set_value(self, values: &mut Values, value_nm: i64) {
+        let field = match self {
+            Self::ClearanceNm => &mut values.clearance_nm,
+            Self::MinTrackWidthNm => &mut values.min_track_width_nm,
+            Self::EdgeClearanceNm => &mut values.edge_clearance_nm,
+            Self::MinAnnularRingNm => &mut values.min_annular_ring_nm,
+            Self::MinViaDiameterNm => &mut values.min_via_diameter_nm,
+            Self::MaxViaDiameterNm => &mut values.max_via_diameter_nm,
+            Self::MinViaDrillNm => &mut values.min_via_drill_nm,
+            Self::MaxViaDrillNm => &mut values.max_via_drill_nm,
+            Self::MinPlatedDrillNm => &mut values.min_plated_drill_nm,
+            Self::MaxPlatedDrillNm => &mut values.max_plated_drill_nm,
+            Self::MinPlatedSlotWidthNm => &mut values.min_plated_slot_width_nm,
+            Self::MaxPlatedSlotWidthNm => &mut values.max_plated_slot_width_nm,
+            Self::MinNonPlatedDrillNm => &mut values.min_non_plated_drill_nm,
+            Self::MaxNonPlatedDrillNm => &mut values.max_non_plated_drill_nm,
+            Self::MinNonPlatedSlotWidthNm => &mut values.min_non_plated_slot_width_nm,
+            Self::MaxNonPlatedSlotWidthNm => &mut values.max_non_plated_slot_width_nm,
+            Self::PreferredTrackWidthNm => &mut values.preferred_track_width_nm,
+            Self::PreferredViaDiameterNm => &mut values.preferred_via_diameter_nm,
+            Self::PreferredViaDrillNm => &mut values.preferred_via_drill_nm,
+        };
+        *field = value_nm;
+    }
+
     /// Read the corresponding dimension from a resolved or authored `Values` record.
     pub fn value(self, values: &Values) -> i64 {
         match self {
@@ -500,7 +526,7 @@ pub struct ParallelRun {
 impl ParallelRun {
     /// Whether two limits check the same thing: they are equal, or name their classes in the
     /// opposite order.
-    fn repeats(&self, other: &Self) -> bool {
+    pub(crate) fn repeats(&self, other: &Self) -> bool {
         let [first, second] = other.classes;
         self == other || *self == Self { classes: [second, first], ..*other }
     }

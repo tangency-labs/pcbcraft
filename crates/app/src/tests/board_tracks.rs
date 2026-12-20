@@ -228,7 +228,7 @@ fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
 
 /// Two 0402 resistors on the routable board with two accepted nets: terminal 1 to terminal 1
 /// and terminal 2 to terminal 2, so copper can be refused for joining them.
-fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
+pub(super) fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
     routable_connected("resistor-0402", 10_160_000, &["1", "2"], 2)
 }
 
@@ -1022,6 +1022,38 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
     h.run();
     assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
     assert!(tracks(&h).is_empty());
+}
+
+/// Near the horizontal line through the pad it can end on, a route's free point moves onto that line,
+/// so the last run enters the pad straight. Ctrl, Snap to grid off and points away from the line leave it alone.
+#[test]
+fn a_track_lines_up_with_its_end_pad() {
+    let mut h = routable();
+    let line = airwires(&h)[0].clone();
+    let (start, end) = (line.from.position, line.to.position);
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
+    let middle = at(&h, Point { x_nm: (start.x_nm + end.x_nm) / 2, y_nm: end.y_nm });
+    let hover = |h: &mut Harness<'_, PcbApp>, dy: f32| {
+        h.hover_at(middle + egui::vec2(0., dy));
+        h.run();
+        h.state().views.active.board.tracks.lined_up_for_test()
+    };
+    let (target, lined_up) = hover(&mut h, 5.);
+    assert_eq!((target.map(|at| at.y_nm), lined_up), (Some(end.y_nm), Some(end)));
+    let (target, lined_up) = hover(&mut h, 60.);
+    assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none());
+    h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
+    let (target, lined_up) = hover(&mut h, 5.);
+    assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none());
+    assert!(preview_ends_at(&h, copper, middle + egui::vec2(0., 5.)));
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    assert_eq!(hover(&mut h, 4.).1, Some(end));
+    h.state_mut().views.active.camera.set_snap_enabled(false);
+    let (target, lined_up) = hover(&mut h, 5.);
+    assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none(), "with Snap to grid off a free point is exact");
 }
 
 /// Held Ctrl updates the preview without pointer movement, places free vertices and vias off-grid,

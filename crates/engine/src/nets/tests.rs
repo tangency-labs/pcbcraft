@@ -15,6 +15,7 @@ mod pair_proposal;
 mod pairs;
 mod properties;
 mod reconciliation;
+mod removal_late;
 mod selection;
 
 /// All circuit authoring uses the same revision-checked command path as GUI and MCP.
@@ -35,6 +36,21 @@ fn circuit(count: usize, board: bool) -> (Session, Vec<Value>) {
         pins.push(json!({"symbol":session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
     }
     (session, pins)
+}
+
+/// Expected ownership comes from the fixture's registered physical board or project UUID,
+/// independently of the production electrical-owner accessor used by the collector.
+fn fixture_scope(project: &crate::Project, board: bool) -> Scope {
+    let expected = if board {
+        let physical = project.board_target().expect("fixture must register a physical board");
+        assert_ne!(physical.board, project.id());
+        Scope { kind: ScopeKind::Board, id: physical.board }
+    } else {
+        assert!(project.board_target().is_none());
+        Scope { kind: ScopeKind::Schematic, id: project.id() }
+    };
+    assert_eq!(project.net_scope(), expected);
+    expected
 }
 
 /// Connect two exact terminal appearances, returning the new authored wire ID.

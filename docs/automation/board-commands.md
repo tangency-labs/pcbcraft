@@ -518,7 +518,28 @@ applying reviewed choices with `part_instances.set_groups`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
-for target shapes and protected removal/rebind. `pcb.route_rules` inspects effective
+for target shapes and protected removal/rebind. Removal commands for net classes
+and [part groups](../formats/part-groups.md) accept `dry_run: true` to return references
+without editing, including with `inspect: false`; the current `expected_revision`
+is still required, and a supplied `rebind` must name a different existing destination.
+A preview without rebind succeeds. Real class/group removal with authored references
+and no rebind is an MCP tool error with readable text and
+`structuredContent.error = {code: "invalid_params", message, details: {references}}`;
+the code is unchanged from earlier builds and `details.references` is the added key.
+Net references are `net_assignment` records with `{project, scope, net}` addresses;
+group references are `part_membership` records with `part_instance` addresses.
+The preview and `details.references` list only authored net assignments and
+part memberships. Board parallel run limits also block net class removal unless
+`rebind` updates them. A `clearance_to` entry in another class that names the
+source blocks removal even with `rebind`.
+Preview success/refusal preserves the snapshot and both history stacks;
+it queries references rather than simulating final edit validation. Both live and
+headless calls use the same coded failure contract. Only the engine's typed
+refusal supplies references; diagnostic text is never parsed as error data.
+These are command-response records, not saved project formats. Live calls additionally obey the
+editor's refusal policy; loopback transport coverage does not establish OS-window
+or rendered-platform behavior.
+`pcb.route_rules` inspects effective
 sizes, clearance and conflicts at an addressed copper contact without mutation,
 including with `inspect: false`. Omitted routing sizes use that contact's class
 preferences; explicit changed copper must satisfy applicable hard dimensions.

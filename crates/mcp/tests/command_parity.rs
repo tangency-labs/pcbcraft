@@ -752,6 +752,42 @@ fn design_rule_cases(coverage: &mut Coverage) {
     );
 }
 
+/// Export a rule set, preview a changed copy of it and import that copy through both adapters.
+/// The fixture has saved board rules, a class and a scoped rule, so the import allocates no ID.
+fn rule_set_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let state = seed(&mut s, "net_classes.create", json!({"name":"Power","rules":{"clearance_nm":300_000}}));
+    let class = state["project"]["net_classes"]["definitions"][0]["id"].clone();
+    let definition = json!({
+        "name":"Power width", "kind":"min_track_width_nm", "scope":{"net_classes":[class]}, "priority":0,
+        "value_nm":400_000, "enabled":{"live":true,"full":true}
+    });
+    seed(&mut s, "rules.create", json!({"definition":definition}));
+    let values = s.inspect()["project"]["boards"][0]["rules"]["effective"]["values"].clone();
+    seed(&mut s, "pcb.set_rules", json!({"board":board,"rules":values}));
+    let mut document = s.execute("rules.export_set", &json!({"board":board})).unwrap()["rule_set"].clone();
+    document["board"]["values"]["clearance_nm"] = json!(values["clearance_nm"].as_i64().unwrap() + 50_000);
+    document["net_classes"][0]["name"] = json!("Main power");
+    let request = json!({"board":board,"document":document});
+    // The acceptance code belongs to one opening of the snapshot; every pair opens it the same way.
+    let mut reviewer = Session::default();
+    reviewer.open_snapshot(s.snapshot().unwrap());
+    let review = reviewer.execute("rules.preview_set_import", &request).unwrap();
+    let mut import = request.clone();
+    import["acceptance"] = review["acceptance"].clone();
+    import["expected_revision"] = Value::Null;
+    coverage.run(
+        &s,
+        &[
+            ("rules.export_set", Payload("rule_set"), json!({"board":board})),
+            ("rules.preview_set_import", Payload("rows"), request),
+            ("rules.import_set", Edit, import),
+        ],
+    );
+}
+
 /// Draw a T-junction so both adapters inspect and detach the same branch; the fresh free end
 /// takes the next sequential object ID in each opening of the shared snapshot.
 fn junction_cases(coverage: &mut Coverage) {
@@ -1230,6 +1266,7 @@ fn assembly_cases(coverage: &mut Coverage) {
             ),
             ("project.delete_variant", VariantEdit, json!({"variant":variant,"expected_revision":null})),
             ("project.inspect_variants", Payload("variants"), json!({})),
+            ("project.export_variant_matrix", Payload("file"), json!({})),
             ("project.set_model_storage", Revision, json!({"default":"embed","expected_revision":null})),
             ("project.bom", Payload("rows"), json!({"variant":variant})),
             ("project.export_bom", Payload("file"), json!({"variant":variant,"format":"csv"})),
@@ -1603,6 +1640,7 @@ fn command_parity_catalog_and_successful_cases() {
     assert!(uncovered.iter().all(|id| !is_window_command(id)), "window command in the project catalog");
     let mut coverage = Coverage::default();
     design_rule_cases(&mut coverage);
+    rule_set_cases(&mut coverage);
     schematic_cases(&mut coverage);
     junction_cases(&mut coverage);
     project_library_case(&mut coverage);

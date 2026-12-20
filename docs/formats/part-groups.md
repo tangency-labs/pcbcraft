@@ -40,7 +40,7 @@ project format with a reader for the old one.
 | --- | --- |
 | `part_groups.create` | `expected_revision`, `name`; allocates one stable ID at revision 1 |
 | `part_groups.update` | `expected_revision`, `group`, `name`; retains ID and membership, increments the revision on an actual change |
-| `part_groups.remove` | `expected_revision`, `group`; refuses a group that any part instance belongs to and lists those part instances |
+| `part_groups.remove` | `expected_revision`, `group`, optional `rebind` and `dry_run`; `dry_run: true` returns `references` and unchanged `revision` without requiring a rebind; real removal refuses a used group with its referencing part instances, or moves every membership to a different existing group in one undo step |
 | `part_groups.inspect` | No parameters; returns `part_groups` and the unchanged session `revision` |
 | `part_instances.set_groups` | `expected_revision`, `part_instance`, complete `groups` UUID set; replaces that part instance's memberships in one undo step, and an empty set removes them |
 | `part_instances.inspect_groups` | Optional `part_instance` (omit it rather than passing null); returns `part_instance_memberships` for that part instance, or for every grouped part instance, and the unchanged `revision` |
@@ -64,6 +64,20 @@ For example, after inspecting the current revision:
 
 Use fresh inspected revisions for later edits rather than reusing the example's
 numbers.
+
+Real removal of a used group without `rebind` is refused with `part_membership`
+references naming each referencing `part_instance` once.
+MCP keeps the readable message and returns the same references under
+`structuredContent.error.details.references` with the existing `code: "invalid_params"` and `isError: true`.
+An explicit `rebind` keeps every other group membership and collapses duplicate
+memberships in the destination. Undo restores the exact catalog and membership sets.
+`dry_run: true` returns `references` and the unchanged `revision`, including with
+`inspect: false`. It requires the current `expected_revision` and validates the
+group and any replacement without changing the snapshot, saved bytes or either
+history stack, on success or refusal. This is a reference
+query, not a simulation of the real edit's final validation. There is no cascade
+deletion or new saved field or format version. Saves use the current project and
+instance formats.
 
 ## Field candidates
 
@@ -117,9 +131,10 @@ them by UUID, as for net classes:
 
 Memberships live in the project's instance home beside the sheet occurrences and
 any net registry: `schematic_instances` in `project.json` when there is no board,
-or the board folder's [instances.json](native-project-storage.md#board-instance-records).
-Both representations use instances/9 in board projects. Expanded records sort by part instance and
-then group, unique, and one per line:
+or the board folder's `instances.json`. In board projects the writer uses the
+[current instance format](native-project-storage.md#board-instance-records)
+for both representations. Expanded records sort by part instance and then group,
+unique and one per line:
 
 ```json
 "part_group_memberships": [
@@ -138,6 +153,48 @@ diagnostic single-file encoding refuses part groups.
 Inspection leaves the source untouched. The first group edit adopts folder and
 occurrence metadata in the same undo step if needed. Removing the last
 membership omits its field and keeps the current project and instance headers.
+
+### Rebind copies and history
+
+In the desktop live endpoint, an explicit rebind captures the open snapshot and
+prepares its replacement on a background worker. Reconstruction checks for
+cancellation between part instances. The editor rechecks the source and request
+authority before publishing the prepared edit as a single Undo step. A dry run
+lists references without building a replacement. In the desktop Assistant's
+**Ask every time** mode, a remembered **Always allow** grant for plain
+`part_groups.remove` does not cover an explicit `rebind`: bulk rebind uses its
+own remembered approval scope (`part_groups.remove#rebind`), while **Allow**
+covers only that held request.
+
+A rebind copies the membership index and only the per-part sets that actually
+change; untouched sets stay shared across Undo snapshots. A current maximum of
+4,096 instances times 256 groups has 1,048,576 UUID memberships, or **16 MiB of
+UUID payload alone** (not total heap/RSS), and one rebind can allocate all of it
+again.
+
+Undo therefore keeps a byte budget for memberships as well as its 1,000-step
+limit. Each Undo step records the membership bytes it keeps that the next
+snapshot toward the current state does not share: its copied index (24 bytes
+per allocated index entry) and the UUID payload of each set allocation the next
+snapshot does not reuse. A set held by several steps counts once, in the step
+nearest the current state. When a new edit takes this sum above **256 MiB**,
+the oldest Undo steps are dropped until it fits, so a workflow of dense rebinds
+keeps fewer than 1,000 steps. The newest step always stays, so the edit just
+made can be undone; one step holds at most about 16.2 MiB (an index of at most
+192 KiB after vector growth, plus 16 MiB of sets). A single-part membership
+edit keeps at most about 196 KiB (its index plus one 4 KiB set), so 1,000 of
+them stay within the budget. Undo and Redo move existing snapshots and allocate
+no memberships.
+
+After each new edit, the membership allocations held by Undo, Redo and the
+current state together stay below about 273 MiB (256 MiB of history plus one
+full current index and set space), instead of the earlier conditional sum of
+16,016 MiB for 1,001 full-size set generations. Allocator and reference-count
+headers, the group catalog, net registries, other project data and temporary
+candidate, validation and encoding allocations are not counted. These are
+arithmetic bounds, not measurements. The shared per-part-set representation
+predates this removal extension; it avoids copying every untouched dense set on
+each single-part membership edit.
 
 ### Dense membership
 
@@ -185,7 +242,6 @@ than silently transferring or dropping project-owned intent.
 
 Membership is explicit only; a part-field filter only previews
 [candidates](#field-candidates). Pattern membership by sheet,
-removal with rebinding of members to another group, bulk assignment and rule
-scopes that consume part groups are later work on the same catalog and
-commands. The shared parameter checks for UUID and UUID-set parameters still
+bulk assignment and rule scopes that consume part groups are later work on the
+same catalog and commands. The shared checks for UUID and UUID-set parameters still
 word their refusals with "class"; wording them per catalog is a later change.

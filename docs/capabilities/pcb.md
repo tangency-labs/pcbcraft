@@ -12,6 +12,8 @@
 - Project-owned scoped [design rules](../pcb/design-rules.md), each with a stable id, a kind, a
   project, board or net-class scope, a value, a priority and separate live/full enabling, created,
   updated, removed and inspected through shared commands with undo and save/reopen.
+- [Rule sets](../formats/rule-sets.md): export a board's limits, the net classes and the scoped rules
+  as one file through shared commands/MCP, then preview and import it into another project.
 
 - Project-level [class definitions and dimensional resolution](../formats/net-classes.md), plus [persistent
   assignments](../formats/net-class-assignments.md), are available through shared commands/MCP.
@@ -311,9 +313,12 @@
   [Interactive pair routing](../pcb/route-planning.md#interactive-pair-routing).
 - `pcb.route_bundle` routes 2 to 32 nets side by side along a 45° centerline at a constant gap,
   from pads, vias or track ends and optionally out to matching ends, in one undo step. Orders
-  that would cross, too-tight bends and copper within clearance are refused. Bends can be
+  that would cross, too-tight bends and copper within clearance are refused. Saved differential
+  pairs in the bundle can keep a gap of their own, chosen nets can get a wider one on both sides, and the
+  tracks can keep the spacing of their starts until they close up for their ends. Bends can be
   arcs about one centre, and a segment can step sideways. **Route › Track group** (Shift+X) drives it
-  from the canvas: pick the pads, click centerline vertices and finish on the far pads. No layer
+  from the canvas: pick the pads, click centerline vertices and finish on the far pads; its canvas menu keeps the
+  spacing of the pads or widens the gap around a net. No layer
   changes yet. See [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 - `pcb.resolve_bus_connections` resolves a schematic bus label by name (or sheet and label ID) to
   its board-side member airwires (`{footprint, pad, at}`) and pads (`{footprint, pad}`) in written
@@ -620,7 +625,10 @@ ID through shared headless/live MCP commands, with a project-wide catalog,
 explicit membership, protected removal, undo and save/reopen. Dense membership
 uses compact native storage without reducing the supported set of 4,096 part
 instances in 256 groups. Copy/Cut leave groups project-owned; pasted independent
-parts start ungrouped. Rules that consume groups are later work.
+parts start ungrouped. Rules that consume groups are later work. Net-class and
+part-group removal commands expose referencing record identities, support
+read-only `dry_run` previews, and can explicitly rebind references in one undo
+step without cascade deletion.
 
 The boardless PCB workspace explains setup, footprint updates and routing, with
 explicit Create board and Open schematic actions. Create board opens a disposable

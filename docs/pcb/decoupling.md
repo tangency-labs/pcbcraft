@@ -14,6 +14,43 @@ A tie names:
 
 Each capacitor has at most one tie. Nothing is tied automatically.
 
+## In the PCB editor
+
+1. Select the capacitors and, if you like, the part they serve.
+2. Choose **Layout › Modify › Decoupling…**.
+3. Choose the **Part**. It must share a net with every selected capacitor. With one capacitor,
+   **Pins** shows the pins that share a net with it, other than ground pins. The supply pins are
+   chosen already. With several capacitors, each one gets the supply pins on its own net. When none
+   of the part's pins on those nets is a power input, every pin off the ground net is chosen,
+   signal pins included, so check the choice. Ground is every net named as one, such as `GND`,
+   `AGND` or `VSS`, or the net with the most pins when no net has such a name. A capacitor between
+   two named grounds is offered no part. A stored pin that the part no longer offers is listed as
+   unavailable so that you can remove it.
+4. Enter a **Max distance**, or leave it blank to use the **Default distance**, which applies to
+   every tie in the project without its own.
+   **Mixed** means that the capacitors have different distances. They keep them unless you enter a
+   new one.
+
+The list shows how far each capacitor is now. **OK** stores the ties in one undo step. Part
+**None** removes them.
+
+While a tied capacitor or its part is selected or moved, a dashed line joins it to the nearest of
+its pins and shows the distance. The line is red when the capacitor is too far away.
+
+### In Properties
+
+Select one capacitor and look under **Placement constraints** in Properties. **Decouples** names the
+part and pin it serves, or **Not set**, and **Distance** shows how far it is once both parts are
+placed. **Pin** lists the pins of the parts it shares a net with, other than ground pins; choosing
+one ties the capacitor to that pin and keeps its own limit. **Limit** sets the tie's own
+limit; blank uses the project default. **Clear tie** removes the tie. Each change is one undo step,
+through the same `decoupling.edit` command as the form above. A tie with several pins shows as it
+is stored until you choose one pin. Use **Layout › Modify › Decoupling…** for several capacitors
+at once, for several pins, or for the default distance.
+
+Select the part instead, and **Placement constraints** lists the capacitors tied to its pins with
+their distances.
+
 ## How the distance is measured
 
 From pad edge to pad edge, in a straight line, between a pad of the capacitor and a pad of the pin
@@ -52,8 +89,6 @@ anything. If one entry is wrong, nothing changes and the error names the entry.
 `decoupling.inspect` lists every tie with its limit and a `state`: `measured` with `distance_nm`,
 `capacitor_pad` and `pin_pad`, `no_shared_net`, `unmeasured`, `not_placed` or `part_missing`. `missing_pins` lists
 pins that the part does not have. `decoupling.edit` answers with the same list.
-
-There are no controls for ties in the editor yet.
 
 ## What happens to a tie
 
