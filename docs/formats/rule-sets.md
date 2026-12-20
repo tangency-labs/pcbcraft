@@ -100,6 +100,12 @@ out `hole_spacing`, for example, means the board has no such limit.
 Lengths are whole nanometres. The values are checked as the commands above check them. A file over
 1 MiB, repeated keys, unknown fields, unknown scope terms and other format versions are refused.
 
+The [JSON Schema](../schemas/rule-set.schema.json) describes the file for other programs. The reader
+also checks what a schema cannot: IDs that repeat, limits that contradict each other, the size, and
+that numbers are written without a decimal point (`150000`, not `150000.0`).
+It covers both formats. Readers that only support `pcbcraft-rule-set/1` refuse `/2` files. IDs are
+lowercase with hyphens in the schema, as the program writes them.
+
 The file does not have:
 
 - which nets are in a class, differential pairs, matching groups, zones, keepouts, decoupling and
