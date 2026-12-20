@@ -435,6 +435,11 @@ impl PcbApp {
     /// project data, history or revision; MCP's `schematic.erc_report` then returns the same report.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
+        self.run_erc_from(source);
+    }
+
+    /// Run ERC and show its report as [`Self::run_erc`] does, for a given sheet view.
+    pub(super) fn run_erc_from(&mut self, source: ViewInput) {
         self.run(erc::RUN, &json!({}));
         if self.message.is_none() {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
@@ -518,7 +523,7 @@ impl PcbApp {
                 &[]
             }
         };
-        let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
+        let (mut navigate, mut remove, mut close, mut rerun, mut ratings_form) = (None::<Navigation>, None::<Attachment>, false, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match (&ran, current_report) {
                 (Some((ran, _)), Some(_)) => {
@@ -601,12 +606,19 @@ impl PcbApp {
             });
             ui.horizontal(|ui| {
                 rerun = ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Run again")).inner.clicked();
+                ratings_form =
+                    controls::named_button(ui, input.is_some(), "Voltage ratings…", crate::dialog_target!("no_connect_check", "voltage_ratings"))
+                        .clicked();
                 close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
         });
         if rerun && input.is_some() {
             self.run(erc::RUN, &json!({}));
             self.dialog = Dialog::NoConnects(inspection);
+            return;
+        }
+        if ratings_form && let Some(source) = input {
+            self.begin_rating_rules(source);
             return;
         }
         if current && let (Some(source), Some(target)) = (input, remove) {

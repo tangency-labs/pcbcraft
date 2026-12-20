@@ -236,8 +236,7 @@ against the [default conflict table](../schematic/erc-pin-conflict-table.md), re
 one warning or error per conflicting net. Use **Show** to navigate to a receiver
 or a conflicting driver. The `pin_conflict` rule also reports each conflicting type
 pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
-[part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages; its rating
-rules are set by command. Independent parent sheet-pin mismatch checks, missing power drivers,
+[part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. Independent parent sheet-pin mismatch checks, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).
 
