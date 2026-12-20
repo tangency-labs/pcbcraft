@@ -117,6 +117,33 @@ fn inline_enter_edits_only_one_cell_and_undo_restores_it() {
 }
 
 #[test]
+fn rejected_inline_reference_can_be_corrected_without_reopening_the_cell() {
+    let mut h = editor();
+    let before = bytes(&h);
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("R2".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    h.get_by_label_contains("another component is already R2");
+    assert_eq!(bytes(&h), before);
+
+    // Append to the rejected text rather than replacing it or starting a new edit.
+    h.key_press(Key::End);
+    h.run();
+    h.event(egui::Event::Text("9".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(field_of(&h, "R29", "datasheet").as_deref(), Some("https://example.com/r.pdf"));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(bytes(&h), before);
+}
+
+#[test]
 fn inline_draft_survives_window_focus_loss_and_scrolling_off_screen() {
     let mut h = editor();
     for i in 4..34 {
@@ -180,6 +207,13 @@ fn inline_double_click_cancels_on_escape_and_refuses_a_stale_draft() {
     h.run();
     h.state_mut().run("project.rename", &json!({"name":"Renamed"}));
     let renamed = bytes(&h);
+    h.key_press(Key::Enter);
+    h.run();
+    h.get_by_label_contains("project changed");
+    assert_eq!(bytes(&h), renamed);
+    // A retry must not silently adopt the revision that rejected the first attempt.
+    h.event(egui::Event::Text("R89".into()));
+    h.run();
     h.key_press(Key::Enter);
     h.run();
     h.get_by_label_contains("project changed");
