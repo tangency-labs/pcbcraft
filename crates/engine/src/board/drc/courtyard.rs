@@ -178,6 +178,7 @@ impl Courtyard {
                         },
                         at: Point { x_nm: (self.bounds[0] + self.bounds[2]) / 2, y_nm: (self.bounds[1] + self.bounds[3]) / 2 },
                         items: vec![owner.into(), self.id.clone()],
+                        clearance: None,
                         nets: Vec::new(),
                     }),
                     Err(message) => BoardView::rule_area_error(message, found),
@@ -230,7 +231,14 @@ impl Courtyard {
         } else {
             format!("{message} in height: {} and {}", heights.0.describe(), heights.1.describe())
         };
-        Some(Violation { kind: Kind::CourtyardOverlap, message, at, items: vec![self.id.clone(), other.id.clone()], nets: Vec::new() })
+        Some(Violation {
+            kind: Kind::CourtyardOverlap,
+            message,
+            at,
+            items: vec![self.id.clone(), other.id.clone()],
+            clearance: None,
+            nets: Vec::new(),
+        })
     }
 }
 

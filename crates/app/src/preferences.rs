@@ -199,6 +199,9 @@ pub struct Preferences {
     /// The unit lengths and coordinates are shown in, and that numbers typed without a unit are
     /// read in. It changes only what is shown, never stored geometry or the project.
     pub units: Unit,
+    /// The name shown with the person's review comments, remembered from the last one written.
+    /// It is never filled in from the computer's account.
+    pub comment_author: String,
     /// How the workspace shell is framed: Floating keeps the ribbon, workspace tile and
     /// edge-anchored cards as separate cards with gaps and shadows, while Compact joins them to
     /// the window edge and each other. Cards placed over the canvas always float, and each view
@@ -222,6 +225,10 @@ pub struct Preferences {
     pub show_frame_rate: bool,
     /// Expand the frame-time graph, histogram and renderer info above the frame-rate readout.
     pub frame_rate_details: bool,
+    /// Open or focus the Manufacturing workspace with the saved ZIP once a fabrication output run
+    /// finishes saving on desktop. On by default; saved with personal preferences, never in
+    /// projects, output recipes or exported packages.
+    pub open_manufacturing_after_export: bool,
 }
 
 impl Default for Preferences {
@@ -254,6 +261,7 @@ impl Default for Preferences {
             keep_wires_on_delete: true,
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
+            comment_author: String::new(),
             panel_style: PanelStyle::default(),
             panel_placement: PanelPlacement::default(),
             autosave_minutes: DEFAULT_SNAPSHOT_MINUTES,
@@ -262,6 +270,7 @@ impl Default for Preferences {
             check_updates_automatically: true,
             show_frame_rate: false,
             frame_rate_details: false,
+            open_manufacturing_after_export: true,
         }
     }
 }
@@ -1866,6 +1875,7 @@ mod tests {
             keep_wires_on_delete: true,
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
+            comment_author: "Ada".into(),
             panel_style: PanelStyle::Compact,
             panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
@@ -1874,6 +1884,7 @@ mod tests {
             check_updates_automatically: false,
             show_frame_rate: true,
             frame_rate_details: true,
+            open_manufacturing_after_export: false,
         };
         for style in [grid::Style::Off, grid::Style::Dots, grid::Style::Lines] {
             let preferences = Preferences { board_grid_style: style, ..preferences.clone() };
@@ -2282,6 +2293,7 @@ mod tests {
             keep_wires_on_delete: true,
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
+            comment_author: "Ada".into(),
             panel_style: PanelStyle::Compact,
             panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
@@ -2290,6 +2302,7 @@ mod tests {
             check_updates_automatically: false,
             show_frame_rate: true,
             frame_rate_details: true,
+            open_manufacturing_after_export: false,
         };
         #[cfg(not(target_arch = "wasm32"))]
         let (expected_autosave, expected_save_to_project) = {
@@ -2320,10 +2333,13 @@ mod tests {
             Preferences {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
+                // The name on comments is typed beside them, not on a page.
+                comment_author: "Ada".into(),
                 auto_heal_wires: false,
                 keep_wires_on_delete: true,
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
+                open_manufacturing_after_export: false,
                 ..Preferences::default()
             }
         );
@@ -2333,8 +2349,10 @@ mod tests {
             Preferences {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
+                comment_author: "Ada".into(),
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
+                open_manufacturing_after_export: false,
                 ..Preferences::default()
             }
         );
@@ -2586,5 +2604,23 @@ mod tests {
         restore_page_defaults(&mut reset, APPEARANCE);
         assert!(!reset.show_frame_rate && !reset.frame_rate_details);
         assert!(!reset.auto_heal_wires);
+    }
+
+    /// Opening Manufacturing after an output run defaults on for fresh and legacy settings,
+    /// preserves a saved off choice across round trips, and is untouched by Preferences page resets.
+    #[test]
+    fn open_manufacturing_after_export_defaults_on_and_round_trips() {
+        assert!(Preferences::default().open_manufacturing_after_export);
+        assert!(Preferences::parse(r#"{"theme":"Light"}"#).open_manufacturing_after_export);
+
+        let disabled = Preferences { open_manufacturing_after_export: false, ..Preferences::default() };
+        let restored = Preferences::parse(&disabled.to_text());
+        assert!(!restored.open_manufacturing_after_export);
+
+        let mut reset = disabled;
+        for page in [APPEARANCE, NAVIGATION, VIEWS, SCHEMATIC] {
+            restore_page_defaults(&mut reset, page);
+            assert!(!reset.open_manufacturing_after_export);
+        }
     }
 }

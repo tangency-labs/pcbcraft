@@ -167,6 +167,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             netlist::EXPORT_BOARD_NETLIST
             | CHECK_ASSEMBLY
             | board::fill::INSPECT_FILL
+            | board::dxf::EXPORT_DXF
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581 => {
                 json!({"board":board})
@@ -219,13 +220,15 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | crate::schematic::sheet_inspect::INSPECT_SHEET
             | crate::BOM
             | crate::CHECK_BOM
-            | crate::COMPARE_BOM => json!({}),
+            | crate::COMPARE_BOM
+            | crate::decoupling::INSPECT => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
             clipboard::COPY => json!({"items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
             clipboard::blocks::CAPTURE => json!({"name":"Single part","items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
             board::clipboard::COPY => json!({"items":{"drawings":[drawing]},"expected_revision":revision}),
+            crate::review_comments::LIST => json!({}),
             parameters::LIST => json!({"scope":"project"}),
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
             annotation::PREVIEW => json!({"expected_revision":revision}),
@@ -274,6 +277,24 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            board::bus_selection::RESOLVE_BUS => {
+                // A read: this fixture has no accepted board baseline yet, so both hosts give the
+                // same unavailable refusal rather than a scope refusal. Successful runs are in
+                // board::bus_selection::tests.
+                let params = json!({"board":board,"bus":{"name":"REVIEW[0..1]"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::Unavailable, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::back_annotation::PREVIEW_REFERENCE_RENUMBER => {
+                let params = json!({"board":board,"expected_revision":revision});
+                let expected = control.execute(id, &params);
+                assert_eq!(reader.execute(id, &params).map_err(|e| e.to_string()), expected.map_err(|e| e.to_string()));
+                continue;
+            }
             board::back_annotation::PREVIEW_REFERENCE_RENAME => {
                 // A read: this fixture has no placed footprint, so both hosts must give the same
                 // lookup failure, never a scope refusal. The successful read-only preview is in
@@ -304,9 +325,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
             }
+            board::fabrication::drawing::EXPORT_FABRICATION_DRAWING => json!({"board":board}),
             board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
                 // A read refused the same way on both hosts: the fixture board has no placed
-                // part. The successful runs are in board::assembly::drawing::tests.
+                // part and no outline. The successful runs are in the tests of each drawing.
                 let params = json!({"board":board});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");

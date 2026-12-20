@@ -3,13 +3,17 @@
 use super::choice_label;
 use crate::board_drc::jobs::Work;
 use pcbcraft_engine::{Project, board::drc::CheckProgress, nets::PairChooserInterfaceIndex};
-use std::{collections::BTreeMap, ops::Bound, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+    sync::Arc,
+};
 use uuid::Uuid;
 
 /// One rendered choice; result pages share the label with the immutable index.
-pub(super) type Entry = (Uuid, Arc<str>);
+pub(crate) type Entry = (Uuid, Arc<str>);
 /// The renderer shows at most this many entries of a page.
-pub(super) const VISIBLE: usize = 50;
+pub(crate) const VISIBLE: usize = 50;
 /// The renderer needs at most [`VISIBLE`] entries and one witness that results were truncated.
 const PAGE_WINDOW: usize = VISIBLE + 1;
 
@@ -33,32 +37,44 @@ type OrderedRows = BTreeMap<Arc<str>, Row>;
 
 /// Built once per captured snapshot. Filtering does not recreate membership or fold labels.
 #[derive(Debug, Default)]
-pub(super) struct Index {
+pub(crate) struct Index {
     pairs: OrderedRows,
     nets: OrderedRows,
     members: BTreeMap<Uuid, (bool, Arc<str>)>,
-    pub(super) active_unpaired: usize,
+    /// The registry's display name of each indexed net, without the UUID the chooser label adds.
+    names: BTreeMap<Uuid, Arc<str>>,
+    pub(crate) active_unpaired: usize,
 }
 
 impl Index {
-    pub(super) fn label(&self, id: Uuid) -> Option<&str> {
+    /// The chooser label of an indexed net, [`choice_label`]'s name and UUID, or `None` when the
+    /// UUID was not indexed: a net neither active nor claimed by a pair, or an unknown UUID.
+    pub(crate) fn label(&self, id: Uuid) -> Option<&str> {
         self.members.get(&id).map(|(_, label)| label.as_ref())
     }
 
-    pub(super) fn active(&self, id: Uuid) -> bool {
+    /// The net registry's display name of an indexed net, such as `CLK_P`, without the UUID
+    /// [`Index::label`] adds; `None` for a UUID that was not indexed.
+    pub(crate) fn name(&self, id: Uuid) -> Option<&str> {
+        self.names.get(&id).map(AsRef::as_ref)
+    }
+
+    /// Whether an indexed net is active. `false` both for an indexed inactive net and for a
+    /// UUID that was not indexed; use [`Index::label`] to tell the two apart.
+    pub(crate) fn active(&self, id: Uuid) -> bool {
         self.members.get(&id).is_some_and(|(active, _)| *active)
     }
 }
 
 /// One page per chooser, for a single query and selected relationship.
 #[derive(Debug, Default)]
-pub(super) struct Pages {
-    pub(super) pairs: Vec<Entry>,
-    pub(super) positive: Vec<Entry>,
-    pub(super) negative: Vec<Entry>,
+pub(crate) struct Pages {
+    pub(crate) pairs: Vec<Entry>,
+    pub(crate) positive: Vec<Entry>,
+    pub(crate) negative: Vec<Entry>,
 }
 
-pub(super) enum Output {
+pub(crate) enum Output {
     Index(Arc<Index>),
     Pages(Pages),
 }
@@ -76,6 +92,9 @@ enum Phase {
         query: String,
         selected: Option<Uuid>,
         retained: [Option<Uuid>; 2],
+        /// Pairs and nets left out of every page before it is limited, such as those already
+        /// chosen elsewhere in the form.
+        excluded: BTreeSet<Uuid>,
         /// Per net chooser: its saved endpoint matches the query and is not on the page yet, so
         /// one visible slot stays reserved for it.
         reserved: [bool; 2],
@@ -90,7 +109,7 @@ enum Phase {
 
 /// The native queue runs these phases off the editor thread. The browser runs bounded slices;
 /// neither phase calls a graph builder or serializes project data.
-pub(super) struct Job {
+pub(crate) struct Job {
     phase: Option<Phase>,
     output: Option<Output>,
     visited: usize,
@@ -98,7 +117,7 @@ pub(super) struct Job {
 
 impl Job {
     /// Capture pairs and net identities incrementally without running a graph builder.
-    pub(super) fn capture(project: Arc<Project>) -> Self {
+    pub(crate) fn capture(project: Arc<Project>) -> Self {
         Self {
             phase: Some(Phase::Capture { project, index: Box::default(), claims: BTreeMap::new(), interfaces: None, row: 0 }),
             output: None,
@@ -109,7 +128,7 @@ impl Job {
     /// Canonicalize the search once. Unchanged key and selection reuse the completed pages.
     /// A saved endpoint that matches the query always lands among the visible entries of its
     /// chooser, however many alternatives sort before it.
-    pub(super) fn filter(index: Arc<Index>, query: &str, selected: Option<Uuid>, retained: [Option<Uuid>; 2]) -> Self {
+    pub(crate) fn filter(index: Arc<Index>, query: &str, selected: Option<Uuid>, retained: [Option<Uuid>; 2]) -> Self {
         let query = query.trim().to_lowercase();
         let reserved =
             retained.map(|id| id.and_then(|id| index.members.get(&id)).is_some_and(|(_, label)| label.to_lowercase().contains(query.as_str())));
@@ -118,6 +137,7 @@ impl Job {
             query,
             selected,
             retained,
+            excluded: BTreeSet::new(),
             reserved,
             overflow: [None, None],
             cursor: None,
@@ -125,6 +145,16 @@ impl Job {
             pages: Pages::default(),
         };
         Self { phase: Some(phase), output: None, visited: 0 }
+    }
+
+    /// Leave these pair and net UUIDs out of a filter's pages before they are limited, so the
+    /// visible entries and the truncation witness count only the choices still offered. A
+    /// capture job is unchanged.
+    pub(crate) fn excluding(mut self, ids: BTreeSet<Uuid>) -> Self {
+        if let Some(Phase::Filter { excluded, .. }) = self.phase.as_mut() {
+            *excluded = ids;
+        }
+        self
     }
 }
 
@@ -191,6 +221,7 @@ impl Work for Job {
                                 let entry = Row::new(id, &label, active, owner);
                                 index.active_unpaired += usize::from(active && owner.is_none());
                                 index.members.insert(id, (active, entry.entry.1.clone()));
+                                index.names.insert(id, Arc::from(label.as_str()));
                                 index.nets.insert(entry.entry.1.clone(), entry);
                             }
                             *row += 1;
@@ -200,7 +231,7 @@ impl Work for Job {
                         }
                     }
                 }
-                Phase::Filter { index, query, selected, retained, reserved, overflow, cursor, in_nets, pages } => {
+                Phase::Filter { index, query, selected, retained, excluded, reserved, overflow, cursor, in_nets, pages } => {
                     self.visited += 1;
                     remaining -= 1;
                     let window_full = if *in_nets {
@@ -211,7 +242,7 @@ impl Work for Job {
                     let rows = if *in_nets { &index.nets } else { &index.pairs };
                     if let Some((key, row)) = (!window_full).then(|| next(rows, cursor.as_deref())).flatten() {
                         *cursor = Some(key.clone());
-                        if row.folded.contains(query.as_str()) {
+                        if row.folded.contains(query.as_str()) && !excluded.contains(&row.entry.0) {
                             if *in_nets {
                                 let free = row.active && (row.owner.is_none() || row.owner == *selected);
                                 for (side, page) in [&mut pages.positive, &mut pages.negative].into_iter().enumerate() {
@@ -313,6 +344,28 @@ mod tests {
                 assert_eq!(page.len() > VISIBLE, alternatives + 2 > VISIBLE as u128, "{alternatives} alternatives, side {side}");
             }
         }
+    }
+
+    /// Excluded nets are left out before the page is limited: with one more match than the
+    /// visible slots and the first excluded, every remaining match is visible and nothing is
+    /// marked truncated; without the exclusion the page is truncated.
+    #[test]
+    fn excluded_choices_do_not_count_toward_the_limit() {
+        let (index, _) = index(VISIBLE as u128 + 1, Uuid::from_u128(u128::MAX));
+        let first = Uuid::from_u128(1);
+        let run = |excluded: BTreeSet<Uuid>| {
+            let mut job = Job::filter(index.clone(), "alt", None, [None, None]).excluding(excluded);
+            while !job.step(Job::BROWSER_BATCH) {}
+            match job.take_output() {
+                Ok(Some(Output::Pages(pages))) => pages,
+                _ => panic!("filter yields pages"),
+            }
+        };
+        let all = run(BTreeSet::new());
+        assert_eq!(all.positive.len(), PAGE_WINDOW, "{} matches", VISIBLE + 1);
+        let pages = run(BTreeSet::from([first]));
+        assert_eq!(pages.positive.len(), VISIBLE, "nothing is hidden: {:?}", pages.positive);
+        assert!(!pages.positive.iter().any(|(id, _)| *id == first));
     }
 
     /// Without a saved endpoint, or when the query filters it out, the page is the first

@@ -743,7 +743,9 @@ pub(crate) fn call_editor_with_commit_limit(
             }
             Ok(Value::Array(commands))
         }
-        "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => call_session(editor.session(), method, params),
+        "project.inspect" | "project.inspect_page" | "project.cross_probe" | "project.resolve_counterparts" => {
+            call_session(editor.session(), method, params)
+        }
         "editor.inspect" => Ok(editor.inspect()),
         "engine.execute" => {
             let id = command_id(params)?;
@@ -842,6 +844,7 @@ pub(crate) fn call_editor_with_commit_limit(
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => specctra_dsn_reply(result),
                     pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => ipc2581_reply(result),
                     pcbcraft_engine::netlist::COMPARE_NETLIST => comparison_netlist_reply(result),
+                    pcbcraft_engine::board::dxf::EXPORT_DXF => dxf_reply(result),
                     _ => Ok(result),
                 };
             }
@@ -892,7 +895,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
             }
             Ok(Value::Array(commands))
         }
-        "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => {
+        "project.inspect" | "project.inspect_page" | "project.cross_probe" | "project.resolve_counterparts" => {
             timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
             call_session_timed(editor.session(), method, params, timing)
         }
@@ -1103,6 +1106,12 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                         timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                         checked
                     }
+                    pcbcraft_engine::board::dxf::EXPORT_DXF => {
+                        let size_start = Instant::now();
+                        let checked = dxf_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => {
                         let size_start = Instant::now();
                         let checked = specctra_dsn_reply(result);
@@ -1157,6 +1166,15 @@ fn board_netlist_reply(result: Value) -> Result<Value, Failure> {
         result,
         MAX_REPLY_BYTES,
         "Board netlist reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_netlist in a headless session for the full export, or use dry_run for findings only.",
+    )
+}
+
+/// Cap the live DXF reply using the same budget as a board export.
+fn dxf_reply(result: Value) -> Result<Value, Failure> {
+    bounded_netlist_reply_with_limit(
+        result,
+        MAX_REPLY_BYTES,
+        "DXF export reply exceeds the live editor's 16 MiB limit. Choose fewer layers, or save the project and run pcb.export_dxf in a headless session.",
     )
 }
 
@@ -1290,6 +1308,20 @@ mod tests {
         assert!(refused.message().contains("16 MiB") && refused.message().contains("headless"), "{refused}");
         let dry = json!({"revision":7,"netlist":{"files":[{"name":"netlist.json"}],"findings":[]}});
         assert_eq!(board_netlist_reply(dry.clone()).unwrap(), dry);
+    }
+
+    /// DXF text expands on the wire; keep the export guidance when the escaped frame is too large.
+    #[test]
+    fn live_dxf_reply_counts_escaping_and_envelope() {
+        let report = |text: String| json!({"revision":7,"dxf":{"files":[{"name":"board.dxf","contents":text}]}});
+        let overhead = serde_json::to_vec(&json!({"result":report(String::new())})).unwrap().len();
+        let length = MAX_REPLY_BYTES - overhead;
+        let text = "\n".repeat(length / 2) + &"x".repeat(length % 2);
+        let fits = report(text.clone());
+        assert_eq!(dxf_reply(fits.clone()).unwrap(), fits);
+        let error = dxf_reply(report(text + "x")).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unavailable.as_str());
+        assert!(error.message().contains("fewer layers") && error.message().contains("pcb.export_dxf"));
     }
 
     /// Compare replies use the same escaped frame budget but have their own diagnostic.

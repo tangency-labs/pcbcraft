@@ -57,6 +57,27 @@ vertices (at least three when closed), without a repeated closing vertex. Only
 Board Outline layers accept these graphics in this slice. Open paths are allowed,
 without a manufacturing or clearance claim.
 
+`pcb.set_outline_from_drawings` turns drawn graphics into the board outline. It
+takes `board`, `expected_revision` and `drawings`, a list of unique drawing UUIDs on
+non-copper layers other than Board Outline, such as a mechanical layer. Open
+graphics join end to end where their end points are exactly equal, with no
+snapping; closed graphics are loops already. Straight and circular-arc edges
+are preserved. The loops must form one simple exterior and zero or more
+non-overlapping cut-outs strictly inside it, without touching or nesting.
+The command replaces every Board Outline graphic in one undo step. By default
+it keeps the layer of the existing closed contours, or uses the first Board
+Outline layer if there are none. If closed contours span multiple layers,
+specify the destination `layer` UUID. Check saved Gerber recipes before moving
+an outline: they select layers by UUID. The sources stay where they are;
+the new outline keeps the first source's stroke width. An open chain reports
+its unjoined ends and a branch reports its junction. The new outline is also
+checked together with the footprint-owned Board Outline cut-outs and paths that
+fabrication outputs add to it: a cut-out left outside the board, or footprint
+paths beside a curved outline, is refused with the footprint path's location.
+Refusals leave the existing outline and undo history untouched. `dry_run: true` performs the same
+validation and returns the ordered `loops` of points, parallel `arcs` arrays
+(`edge`, `center` and `direction`), and the graphics they would replace.
+
 `pcb.add_tracks` and `pcb.delete_tracks` use the same transactions as the PCB
 route tool. Each takes `board` and `expected_revision`. Routing also takes a copper
 `layer` UUID from `project.boards[].layers`, optional `width_nm` (10,000 to 10,000,000) and
@@ -92,6 +113,12 @@ report without changing copper, revision or undo. A stale revision returns `stal
 `details`; a missing copper endpoint returns `not_found`. See
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
+
+`pcb.escape_pads` takes `board`, `expected_revision` and an ordered list of
+`pads`. It returns `escape.escaped` with `exit_layer`, `endpoint` and track
+geometry, and `escape.refused` with reasons, even with inspection disabled.
+[Preview and apply signal escapes](../pcb/fanout.md#escape-picked-signal-pads)
+without targeting a plane.
 
 `pcb.fanout_pads` takes `board`, `expected_revision`, and either `pads` (pad
 addresses) or `footprint` with optional `nets`. It adds a stub and a through via
@@ -140,8 +167,9 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
 `zone_fabrication`, `silkscreen_clearance`, `solder_mask_bridge`, `mask_sliver` (only when the optional
-[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set) and `parallel_run`
-(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)). A
+[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set), `parallel_run`
+(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)), and `decoupling_distance` and
+`decoupling_unavailable` (only with [decoupling ties](../pcb/decoupling.md)). A
 `silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints
@@ -629,6 +657,42 @@ failures, such as a missing parent folder elsewhere, return `unavailable`. The
 opened project is never written, and `file.save` keeps writing to the opened
 project, not to the copy.
 
+#### Restore a version from Git
+
+When the project `P` is in a Git repository, an editable headless session started with
+`--project P` can list the commits that changed it and return to one of them:
+
+```json
+{"command":"file.versions","params":{"limit":20}}
+{"command":"file.restore_version","params":{"commit":"<commit>","expected_revision":7}}
+```
+
+`file.versions` lists the checked-out branch, newest first, with the full `commit` ID,
+`date`, `author`, `message` (its first line) and `tags` of each commit. `limit` is 50 unless
+given and at most 1000; `truncated` says that older commits were left out. Commits that only
+changed other files are not listed, including files of your own in the project's folders, such
+as a `variants/README.md`. Commits of merged branches are listed even when the merge kept the
+other side's project; a merge is listed when it changed the project against its first parent.
+Listing needs Git 2.31 or later.
+
+`file.restore_version` replaces the session's project, edits that are not saved included,
+with its content in that commit. This is one edit, which `edit.undo` takes back, and no file
+changes until `file.save`. Where the project is stored does not change, and later objects get
+new numbers even if the version had fewer. The reply has the `commit`, the `revision` and
+`changed`, which is false when the content was already the same.
+
+Both commands use the installed `git` to read the local repository. They create no commit, change
+no branch or index, and use no network. Git that is not installed, a project outside a
+repository, a branch or commit that cannot be read, an ID that is not a commit of the
+checked-out branch's history and a commit without the project return `unavailable`. A new
+branch without commits lists none. A Git command that runs longer than 60 seconds, for example
+on a disk that stopped answering, is killed and returns `unavailable`. A Git process caught in
+a disk read that the system cannot interrupt ends only when that read returns, so the session
+can wait longer in that case. A commit that holds a different
+project in the same place returns `invalid_params`.
+
+#### Compare with an earlier copy
+
 To see what changed on the board since an earlier version, compare it with
 another saved copy of the project:
 
@@ -643,9 +707,9 @@ default, and `counts` is complete either way. A copy that cannot be opened retur
 `unavailable`; a project without this board returns `invalid_params`.
 
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
-`describe_command` and `describe_commands` list `file.save`, `file.save_as` and
-`file.compare_board` with the session's scope; a `--read-only` session refuses all
-three with `out_of_scope`.
+`describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
+`file.restore_version` and `file.compare_board` with the session's scope; a `--read-only`
+session refuses them with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -674,8 +738,8 @@ Queries, data exports and transient previews remain available, including
 session, `pcb.export_fabrication` pours a missing zone fill in memory, as
 `pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
 ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
-Undo/Redo, Cut, library-source changes, `file.save`, `file.save_as` and
-`file.compare_board` return `out_of_scope` without changing the snapshot or writing a file. Startup does
+Undo/Redo, Cut, library-source changes and the `file.` commands of an editable session return
+`out_of_scope` without changing the snapshot or writing a file. Startup does
 not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only

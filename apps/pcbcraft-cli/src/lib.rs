@@ -28,11 +28,11 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use pcbcraft_mcp::{
-    Backend, Failure, Headless, ReadCopy, Save, SaveAs, SavedProject, Server,
+    Backend, Failure, Headless, ProjectVersions, ReadCopy, Save, SaveAs, SavedProject, Server,
     live::{Remote, TOKEN_ENV, check_reply_size},
     timing::{TimingSink, format_summary, summarize_file},
 };
-use pcbcraft_storage::in_place::Baseline;
+use pcbcraft_storage::{in_place::Baseline, versions::History};
 use serde_json::{Value, json};
 
 const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
@@ -41,6 +41,7 @@ const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
 
 mod checks;
 mod inspection;
+mod merge;
 mod new_output;
 mod recovery;
 
@@ -52,8 +53,10 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli mcp --connection-file FILE [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
                         An editable headless session can write a new project copy with file.save_as,
-                        save back to its --project with file.save, and compare its board with
-                        another saved copy of the project with file.compare_board.
+                        save back to its --project with file.save, list and restore the
+                        project's Git versions with file.versions and file.restore_version,
+                        and compare its board with another saved copy of the project with
+                        file.compare_board.
                         --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
@@ -92,6 +95,13 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli export PROJECT RECIPE OUTPUT.zip
                         Write the files of a saved output recipe, named by its name or ID, to a new
                         ZIP. Copper zones are poured in memory first. The project is never changed.
+       pcbcraft-cli merge BASE OURS THEIRS OUTPUT [--ours|--theirs]
+                        Merge two edited copies of a project from the version both started with, and
+                        write the result to OUTPUT, a new folder or .pc package. The inputs are
+                        folders or packages and are never changed, except that OUTPUT may name the
+                        package OURS to replace it. When both copies changed the same thing, the
+                        conflicts are listed, nothing is written and the exit status is 3; --ours or
+                        --theirs takes that side's version instead.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]
@@ -146,6 +156,15 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             }
         }
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
+        [command, base, ours, theirs, output, options @ ..] if command == "merge" => {
+            let Some(prefer) = merge::preference(options) else {
+                return usage_error();
+            };
+            match merge::merge([base, ours, theirs].map(Path::new), Path::new(output), prefer) {
+                Ok(outcome) => return ExitCode::from(merge_exit(&outcome, &mut io::stderr())),
+                Err(error) => Err(error),
+            }
+        }
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
@@ -200,6 +219,35 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The exit status of a finished merge: 0 when the project was written, 3 when conflicts stopped
+/// it. The renumbering notes and conflict list go to `report` on a best-effort basis; a failed
+/// write can't change the status, because the outcome on disk is already settled.
+fn merge_exit(outcome: &merge::Outcome, report: &mut impl Write) -> u8 {
+    match outcome {
+        merge::Outcome::Merged(notes) => {
+            let _ = report_merge(report, "", notes);
+            0
+        }
+        merge::Outcome::Conflicts(conflicts) => {
+            let heading = "Both copies changed the same things, so nothing was written. Add --ours or --theirs to take that side's version.\n";
+            let _ = report_merge(report, heading, conflicts);
+            checks::FINDINGS_EXIT
+        }
+    }
+}
+
+/// Write what a merge reports, a heading and indented lines, in one write. On stderr Git shows
+/// it beside its own messages.
+fn report_merge(report: &mut impl Write, heading: &str, lines: &[String]) -> io::Result<()> {
+    let mut text = heading.to_owned();
+    for line in lines {
+        text.push_str("  ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    report.write_all(text.as_bytes())
 }
 
 /// Show the usage for arguments that were not understood and give exit status 2. A failed write
@@ -811,21 +859,42 @@ fn print_comparison(report: Result<Value, String>, success: &str) -> ExitCode {
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
-/// whose `file.save` writes back to the opened project through [`save_in_place`].
-/// `file.compare_board` reads other copies through [`read_copy`]. Read-only sessions keep all
-/// three only so that they refuse the commands as out of scope.
+/// whose `file.save` writes back to the opened project through [`save_in_place`]. `file.versions`
+/// and `file.restore_version` read the repository of the opened project, and `file.compare_board`
+/// reads other copies through [`read_copy`]. Read-only sessions keep all of these only so that they
+/// refuse the commands as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved) = match opened {
         Some(Opened { project, saved }) => (Some(project), saved),
         None => (None, None),
     };
+    let source = source.and_then(|source| std::path::absolute(source).ok());
     Headless::with_scope(scope, project)
         .with_save(Save::new(move |project| save_in_place(&mut saved, project)))
         .with_save_as(SaveAs::new(move |project, destination, encoding| {
             save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
         }))
+        .with_versions(project_versions(source))
         .with_read_copy(ReadCopy::new(read_copy))
+}
+
+/// Read the Git versions of the project opened from `source` for `file.versions` and
+/// `file.restore_version`. Every failure is `unavailable`, as is a session without a project file.
+fn project_versions(source: Option<PathBuf>) -> ProjectVersions {
+    let unavailable = |message: String| Failure::new(ErrorCode::Unavailable, message);
+    let reader = source.clone();
+    let open = move |source: &Option<PathBuf>| match source {
+        Some(path) => History::open(path).map_err(unavailable),
+        None => Err(unavailable("This session was started without a project file, so it has no versions.".into())),
+    };
+    ProjectVersions::new(
+        move |limit| {
+            let listed = open(&source)?.versions(limit).map_err(unavailable)?;
+            serde_json::to_value(listed).map_err(|error| unavailable(error.to_string()))
+        },
+        move |commit| open(&reader)?.read(commit).map_err(unavailable),
+    )
 }
 
 /// Read another saved copy of a project for `file.compare_board`, without taking its writer lock,
@@ -1102,6 +1171,33 @@ mod tests {
         assert_eq!(headless_options(&options(&["--connection-file", "editor.json"])), None);
     }
 
+    /// A stderr that refuses writes.
+    struct ClosedStderr;
+
+    impl Write for ClosedStderr {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    /// A merge already published, or stopped by conflicts, keeps its status when its report
+    /// can't be written: 0 for a written project and 3 for conflicts.
+    #[test]
+    fn merge_status_survives_a_failed_report() {
+        let notes = vec!["R2 renumbered to R3".to_owned()];
+        assert_eq!(merge_exit(&merge::Outcome::Merged(notes.clone()), &mut ClosedStderr), 0);
+        assert_eq!(merge_exit(&merge::Outcome::Conflicts(notes.clone()), &mut ClosedStderr), checks::FINDINGS_EXIT);
+        let mut written = Vec::new();
+        assert_eq!(merge_exit(&merge::Outcome::Conflicts(notes), &mut written), checks::FINDINGS_EXIT);
+        let text = String::from_utf8_lossy(&written);
+        assert!(text.starts_with("Both copies changed the same things"), "{text}");
+        assert!(text.ends_with("  R2 renumbered to R3\n"), "{text}");
+    }
+
     /// A snapshot takes a named view and an optional size, and refuses anything else.
     #[test]
     fn snapshot_takes_a_named_view_and_an_optional_size() {
@@ -1262,6 +1358,77 @@ mod tests {
         std::fs::create_dir(&legacy).unwrap();
         std::fs::write(legacy.join("project.pc"), "{}").unwrap();
         assert_eq!(project_folder(&legacy.join("project.pc")), Some(legacy));
+    }
+
+    /// Commits of the opened project are listed and restored as an undoable edit, and neither
+    /// the repository nor the saved files change. Wrong parameters, a commit that does not exist
+    /// and a session that may only read are refused with their codes.
+    #[test]
+    fn versions_are_listed_and_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let open = |scope| headless(scope, Some(entry.as_path()), Some(load_project(&entry, scope).unwrap()));
+        let run = |session: &mut Headless, command: &str, params: serde_json::Value| {
+            pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": command, "params": params}), None)
+        };
+        let read =
+            |result: &serde_json::Value| -> serde_json::Value { serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap() };
+        let git = |arguments: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            // A repository named by the environment, as in a Git hook, is never touched.
+            for name in pcbcraft_storage::versions::REDIRECTING_ENVIRONMENT {
+                command.env_remove(name);
+            }
+            let status = command
+                .current_dir(&root)
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+                .args(["-c", "core.autocrlf=false"])
+                // Keep post-commit maintenance locks out of the byte-for-byte repository snapshots.
+                .args(["-c", "maintenance.auto=false"])
+                .args(arguments)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{arguments:?}");
+        };
+        let mut session = open(SessionScope::Edit);
+        assert_eq!(error_code(&run(&mut session, "file.versions", serde_json::json!({}))), "unavailable");
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "First"]);
+        let before = files(&root);
+
+        let listed = read(&run(&mut session, "file.versions", serde_json::json!({"limit": 5})));
+        assert_eq!((&listed["versions"][0]["message"], &listed["truncated"]), (&serde_json::json!("First"), &serde_json::json!(false)));
+        let commit = &listed["versions"][0]["commit"];
+        let revision = session.revision();
+        let same = read(&run(&mut session, "file.restore_version", serde_json::json!({"commit": commit, "expected_revision": revision})));
+        assert_eq!((&same["changed"], &same["revision"]), (&serde_json::json!(false), &serde_json::json!(revision)));
+
+        let renamed = run(&mut session, "project.rename", serde_json::json!({"name": "Later"}));
+        assert_ne!(renamed["isError"], true, "{renamed}");
+        let stale = serde_json::json!({"commit": commit, "expected_revision": revision});
+        assert_eq!(error_code(&run(&mut session, "file.restore_version", stale)), "stale_revision");
+        let revision = session.revision();
+        let restored = read(&run(&mut session, "file.restore_version", serde_json::json!({"commit": commit, "expected_revision": revision})));
+        assert_eq!(restored["changed"], true);
+        assert_ne!(session.project().unwrap().name, "Later");
+        assert_ne!(run(&mut session, "edit.undo", serde_json::json!({}))["isError"], true);
+        assert_eq!(session.project().unwrap().name, "Later");
+        assert_eq!(files(&root), before);
+
+        let revision = session.revision();
+        for params in [
+            serde_json::json!({"commit": "HEAD", "expected_revision": revision}),
+            serde_json::json!({"commit": commit}),
+            serde_json::json!({"commit": commit, "expected_revision": revision, "x": 1}),
+        ] {
+            assert_eq!(error_code(&run(&mut session, "file.restore_version", params.clone())), "invalid_params", "{params}");
+        }
+        assert_eq!(error_code(&run(&mut session, "file.versions", serde_json::json!({"limit": 0}))), "invalid_params");
+        let missing = serde_json::json!({"commit": "0".repeat(40), "expected_revision": revision});
+        assert_eq!(error_code(&run(&mut session, "file.restore_version", missing)), "unavailable");
+        assert_eq!(error_code(&run(&mut open(SessionScope::ReadOnly), "file.versions", serde_json::json!({}))), "out_of_scope");
     }
 
     /// Run `file.compare_board` through the MCP `execute` tool.
