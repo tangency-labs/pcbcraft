@@ -6488,7 +6488,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::power::VOLTAGE_DROP,
         title: "Analyze Voltage Drop",
-        summary: "Report DC voltage drop from a source pad to load pads. Uses the net's routed tree with true straight and arc track lengths and via barrels bounded by the published plating range. Edits nothing. Unknown inputs, parallel copper and zone crossings are explicit statuses with reasons.",
+        summary: "Report DC voltage drop from a source pad to load pads and a via current table for layer transitions. Solves trees and parallel via arrays with true straight and arc track lengths and via barrels bounded by the published plating range, flagging vias over their barrel current limit. Edits nothing. Unknown inputs, copper loops without via barrels and zone crossings are explicit statuses with reasons.",
         params: &[
             BOARD,
             Param {
