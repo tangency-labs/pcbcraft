@@ -476,6 +476,7 @@ fn through_hole_omitted_inner_lands_keep_plated_barrels_for_contacts_and_obstacl
             opposite_copper: None,
             pad_stack: Some(Box::new(omit_inner.clone())),
             process: None,
+            castellated: false,
             finished_hole: None,
         });
     }
