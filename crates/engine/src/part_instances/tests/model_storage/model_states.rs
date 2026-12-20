@@ -289,8 +289,8 @@ fn assigned_models_come_before_footprint_defaults() {
             crate::board::footprint_assets::default_step::replace(&mut fp.assets, &mut fp.imported_body_models, Some((&default, None))).unwrap();
         }
         let placed = |component: &str| {
-            let owner =
-                project.components.values().find(|c| c.part.as_ref().is_some_and(|part| part.resolved.definition.id == component)).unwrap().id();
+            let (&owner, _) =
+                project.components.iter().find(|(_, c)| c.part.as_ref().is_some_and(|part| part.resolved.definition.id == component)).unwrap();
             let footprint = project.board.footprints().iter().find(|footprint| footprint.schematic_owner() == Some(owner)).unwrap();
             (footprint.x_nm, footprint.y_nm)
         };
