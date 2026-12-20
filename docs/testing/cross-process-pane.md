@@ -109,8 +109,8 @@ both-theme captures and the ordinary-editor replay with its baseline mapping.
 
 The [SolidCraft preview](https://github.com/travle1/solidcraft/tree/travle1/pcbcraft-dock-preview)
 adds Electronics alongside Model and keeps Simulation available for FieldCraft.
-Use host commit `cdfa21aa91123050ac7c10c681177e59360653d0`. It builds on
-the desktop `craft-dock` runner at `58a50ee4a26e9792dfcb1810ebbee3724d8daba1`.
+Use host commit `deab64b67ad0518819d02b0777b48cda2cbafeb2`. It builds on
+the desktop `craft-dock` runner at `6d77184d8be74d18c41d3d90f426e9c4c559778f`.
 PCBcraft runs in a separate process and owns the editing session. Its isolated
 guest build also produces the visual exporter used by the CraftX relay.
 

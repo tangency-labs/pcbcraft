@@ -8,6 +8,7 @@ mod sheet;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 mod tool_menu;
+pub(super) mod variant_preview;
 pub(crate) use tool_menu::Action as ToolAction;
 mod thumbnail;
 pub(crate) use thumbnail::Thumbnail;

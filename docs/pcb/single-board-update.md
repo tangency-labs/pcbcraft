@@ -26,19 +26,20 @@ edit. Existing footprints without an accepted baseline require **Use current
 state**, which records today's logical/package inputs; it cannot reconstruct an
 earlier accepted state. Cancelling a later preview does not undo either action.
 
-The dialog has an Options section above one scrollable **Changes to Be Applied**
-report. Errors, warnings, actions and infos have independent Show filters;
-unfiltered totals remain visible even when errors are hidden. Legacy net renames and origin updates start checked like other changes. Uncheck a change
+The dialog groups the report into **Errors**, **Warnings**, **Changes** and
+**Details**. Each heading shows a count. Collapsing a group leaves its selection
+intact. Use **Place new footprints after updating** to start placement on Apply.
+Legacy net renames and origin updates start checked like other changes. Uncheck a change
 to leave it for the next review. Rows that would leave invalid connections or
 mappings if separated share a checkbox choice. Missing packages and pad-override
 conflicts skip the affected changes without blocking independent checked changes;
 **Update PCB** stays enabled while at least one unblocked change remains checked.
 A checked removal of a locked footprint refuses the whole update and names the
 footprint; uncheck it to apply the rest. A package replacement keeps the footprint's lock.
-Missing-package errors provide **Assign footprint**. To highlight affected parts
+Missing-package errors show **Assign footprint** without a checkbox. To highlight affected parts
 without changing the plan, use **Reveal affected parts** on a selectable row or
 activate the message on other rows. **Copy report** copies the complete report,
-including hidden categories. Closing the dialog cancels the preview without
+including collapsed groups. Closing the dialog cancels the preview without
 authoring changes.
 
 Assigning a package returns to the review. If you had unchecked any changes,
@@ -94,6 +95,13 @@ Ordinary project inspection includes a smaller cached-preview summary.
 `changes.added_nets`, then `changes.promoted_nets` (when present). Each entry has a positive `id` valid only within this plan;
 rows with the same ID are one choice. A `blocked_by` component ID links to a
 blocker in the report, such as a missing package or pad-override conflict.
+
+For UI automation, report handles ending in `:row:<index>:choice` identify
+visible checkboxes. A missing footprint has an assignment action without a
+checkbox, so a list with no disabled choices can still have blockers. Read
+`changes.blockers` from the preview for the complete list. The status line
+counts each selected or applied choice ID once, even when it spans several rows.
+
 When `exclude_changes` is passed to `pcb.preview_update` with unique choice IDs,
 the preview still reports the full `changes` and `change_choices`. A checked
 candidate can include `candidate_digest` and `intent_digest` for the selected
@@ -249,18 +257,28 @@ removal is not performed by calling initialization again. Ordinary explicit PCB
 footprint deletion remains available
 and undoable; accepted history and its package assets remain until reconciled.
 
+## Swap eligibility
+
+A pinned [symbol definition](../libraries/symbol-schema.md#pin-and-gate-swap-groups)
+can declare interchangeable logical pins and gate units. Eligibility checks
+refuse exchanges outside the declared groups. They do not change board nets,
+accepted state or the Update PCB dialog. Applying and back-annotating the swap
+remain separate work.
+
 ## Reveal parts from the review
 
 Use **Reveal affected parts** on a selectable change row, or activate the
-message on non-selectable rows, to highlight the affected symbols and existing
-footprints in open editors without selecting them for editing; clicking a
+message on non-selectable rows. The dialog shows each affected symbol’s sheet
+and coordinates, along with its PCB position or **Not placed on PCB**.
+The same action highlights the affected symbols and existing
+footprints in open editors without selecting them for editing. Clicking a
 selectable change row's text toggles its checkbox instead. Connection
 messages reveal the parts at their ends, not the net itself. A proposed
 addition has no board geometry before it is placed. Another schematic pane
 can reveal the owning sheet; the pane that opened the review stays on its
 original document. The frozen plan remains open and **Assign footprint**
 is still a separate action. If the design changes while the applied report
-is open, its rows can still be read, filtered and copied. Choose **Review
+is open, its rows can still be read, collapsed and copied. Choose **Review
 again** before navigating from a report on the changed design.
 
 ## Physical membership and exclusion
@@ -331,6 +349,37 @@ UUID distinguishes byte-identical sources captured from different allocation
 histories. The source address does not promise that a full historical schematic
 snapshot remains available; the retained baseline supplies the information needed
 to inspect the accepted physical state.
+
+## Renumber by board position
+
+Open **Layout → Board → Renumber by position…** from the PCB workspace, or
+**Renumber by position…** from the board's Project Browser context menu. A
+separate **Renumber by Position** preview lists one row per change in aligned
+**Before** and **After** columns, with internal component, footprint, sheet and
+symbol IDs collapsed under **Details**. **Cancel** discards the preview without
+changing the design. **Apply** updates shared references in one undo step.
+Editing a single placed reference in Properties (including **Rename…**) remains
+separate. Moving printed text or overriding it does not change a part reference.
+
+Numbering starts at 1 for each symbol definition's reference prefix and continues
+across both sides. Top precedes bottom. On each side, sort footprint origins by
+increasing board Y, then increasing X within an exact Y row, then numeric footprint
+ID. Neither position nor printed text identifies a part: the addressed board's
+placements must map to live component IDs and compatible terminals and pads.
+
+This whole-board operation refuses missing counterparts (including board-only
+placements), pending removals, duplicate references, incompatible mappings,
+changes to locked designators and outstanding forward updates. Resolve those
+first. Swaps are allowed when the final references are unique. An existing
+accepted baseline follows reference and derived net display changes only; no
+package, connectivity, placement, routing or artwork edits are accepted here.
+
+For automation, call `pcb.preview_reference_renumber` with the explicit `board`
+UUID and `expected_revision`. Review `back_annotation_preview.changes` and pass
+its sibling `token`, the same `board` and the same `expected_revision` to
+`pcb.apply_reference_rename`. The token covers the saved input and ordered
+review, not just the revision number. After an edit, preview again. Discarding
+the token cancels the proposal. An empty batch adds no history or saved changes.
 
 ## Preview a reference rename from the board
 

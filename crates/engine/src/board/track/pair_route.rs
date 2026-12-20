@@ -21,7 +21,7 @@ pub(super) use sideways::{centre_radius, expand};
 
 pub(super) mod geometry;
 mod sideways;
-pub use sideways::{SidewaysStep, pair_centerline, run_direction, step_ahead};
+pub use sideways::{SidewaysStep, pair_centerline, run_direction, step_ahead, step_ahead_exact};
 pub(crate) use sideways::{schema as sideways_steps_schema, validate as validate_sideways_steps};
 
 /// Route both tracks of a saved differential pair along one centerline, with fan-in from
@@ -102,6 +102,47 @@ pub fn pair_for_membership(view: BoardView<'_>, membership: usize) -> Result<Opt
         return Ok(Some((found, role)));
     }
     Ok(None)
+}
+
+/// A saved differential pair on one board, and why it awaits review, if it does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedPair {
+    /// The pair with its nets as this board resolves them.
+    pub pair: BoardPair,
+    /// The reason for the review, without which the routing commands refuse the pair.
+    pub review: Option<String>,
+}
+
+/// Every saved pair with a member on one of the board nets `memberships`, in the order they are
+/// saved, for a tool that routes many nets at once. Members resolve as for [`pair_for_membership`],
+/// but all pairs share one lookup. Pairs whose members do not both resolve on this board, or
+/// resolve to the same net, are left out, and so is a pair that shares a net with an earlier one.
+pub fn saved_pairs(view: BoardView<'_>, memberships: &[usize]) -> Vec<SavedPair> {
+    let project = view.project();
+    if project.differential_pairs().is_empty() {
+        return Vec::new();
+    }
+    let counterparts = view.net_counterparts();
+    let resolve = |net: Uuid| {
+        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+        let found = crate::board::power::resolve_net_membership_using(project, &target, |index| counterparts.schematic_to_board(index));
+        found.ok().map(|(membership, _)| membership)
+    };
+    let mut found: Vec<SavedPair> = Vec::new();
+    for pair in project.differential_pairs() {
+        let (Some(positive), Some(negative)) = (resolve(pair.positive), resolve(pair.negative)) else { continue };
+        let asked = memberships.contains(&positive) || memberships.contains(&negative);
+        let taken = found.iter().any(|other| other.pair.role(positive).is_some() || other.pair.role(negative).is_some());
+        if !asked || taken || positive == negative {
+            continue;
+        }
+        let review = match &pair.state {
+            PairState::NeedsReview { reason } => Some(reason.clone()),
+            PairState::Active {} => None,
+        };
+        found.push(SavedPair { pair: BoardPair { id: pair.id, name: pair.name.clone(), positive, negative }, review });
+    }
+    found
 }
 
 /// One member of the pair as this route resolves it.

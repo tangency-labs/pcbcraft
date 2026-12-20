@@ -108,6 +108,25 @@ impl Presentation {
     fn pending(&self) -> bool {
         self.draft.as_ref().is_some_and(form::Draft::dirty)
     }
+    /// History can remove only part of a group. Keep surviving IDs without selecting inserts
+    /// from another pane. Navigation, panels and unapplied fields stay with this presentation.
+    fn reconcile_selection(&mut self, next: &Item, replaced: bool) {
+        if replaced {
+            self.selection.clear();
+        } else {
+            let count = self.selection.len();
+            self.selection.retain(|id| next.objects.contains_key(id));
+            if self.selection.len() == count && self.selected.is_none_or(|id| next.objects.contains_key(&id)) {
+                return;
+            }
+        }
+        self.selected = if self.selection.len() == 1 { self.selection.first().copied() } else { None };
+        self.selected_vertex = None;
+        if !self.pending() {
+            self.draft = None;
+        }
+        self.tool = canvas::Tool::Select;
+    }
 }
 impl Document {
     /// Bind a live pane's retained presentation. New simultaneous views copy navigation only;
@@ -128,6 +147,12 @@ impl Document {
     /// Hidden or closed panes retain unapplied fields until a deliberate document close/discard.
     pub(crate) fn pending_any(&self) -> bool {
         self.pending() || self.presentations.values().any(Presentation::pending)
+    }
+    /// The bound pane is handled by `execute`; include parked and hidden panes here.
+    pub(super) fn reconcile_retained_selections(&mut self, next: &Item, replaced: bool) {
+        for presentation in self.presentations.values_mut() {
+            presentation.reconcile_selection(next, replaced);
+        }
     }
 }
 impl PcbApp {
@@ -232,6 +257,17 @@ impl PcbApp {
                 }
             }
         }
+    }
+    /// Check the presentation of each live pane, not closed panes retained for property fields.
+    pub(crate) fn has_library_gesture(&self) -> bool {
+        self.views.hosts.values().flat_map(|host| host.layout.visible_views()).any(|view| {
+            let Some(doc) = self.views.view(view).and_then(|v| self.library_editors.documents.get(&v.definition?)) else { return false };
+            if doc.bound_view == Some(view) {
+                doc.tool.has_pending_input()
+            } else {
+                doc.presentations.get(&view).is_some_and(|state| state.tool.has_pending_input())
+            }
+        })
     }
     /// Drop pointer previews across focus/layout transitions without discarding property fields.
     pub(crate) fn cancel_library_gestures(&mut self) {

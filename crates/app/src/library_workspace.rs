@@ -73,6 +73,15 @@ impl State {
     pub(crate) fn selected_key(&self) -> Option<&Key> {
         self.selected.as_ref()
     }
+    /// Whether either workspace column sash is currently being dragged.
+    pub(super) fn is_resizing(&self) -> bool {
+        self.browser.is_resizing() || self.preview_width.is_resizing()
+    }
+    /// Restore column widths if focus or host ownership changes during a sash drag.
+    pub(super) fn cancel_resize(&mut self) {
+        self.browser.cancel_resize();
+        self.preview_width.cancel_resize();
+    }
     pub(crate) fn expand_preview(&mut self) {
         self.preview_collapsed = false;
     }
