@@ -394,7 +394,9 @@ impl ProjectBrowser {
     pub(crate) fn show(
         &mut self,
         ui: &Ui,
+        panel: &mut workspace::panels::Panel,
         canvas: Rect,
+        dock: Rect,
         session: &Session,
         view: ViewId,
         active: DocumentTarget,
@@ -412,11 +414,12 @@ impl ProjectBrowser {
         }
         let snapshot = session.snapshot()?;
         let mut action = None;
-        let (card, toggle) =
-            workspace::browser_card(ui, egui::Id::unique("project_browser"), canvas, self.collapsed, &format!("browser:{}:collapse", view.0), |ui| {
-                action =
-                    self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project, block_actions, true);
-            });
+        let (card, toggle, close) = panel.show_browser(ui, egui::Id::unique("project_browser"), view.0, canvas, dock, self.collapsed, |ui| {
+            action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project, block_actions, true);
+        });
+        if close {
+            self.open = false;
+        }
         if toggle {
             self.collapsed = !self.collapsed;
         }

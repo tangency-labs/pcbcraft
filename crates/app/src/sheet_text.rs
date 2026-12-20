@@ -498,7 +498,7 @@ impl PcbApp {
         let enabled = matches!(self.dialog, Dialog::None);
         let collapsed = self.views.active.schematic.properties.collapsed;
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
-        let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
             ui,
             egui::Id::unique(("selection_properties", self.views.host)),
             "Properties",
@@ -532,6 +532,9 @@ impl PcbApp {
                 more = response.clicked();
             },
         );
+        if close {
+            self.properties_open = false;
+        }
         if collapse {
             self.views.active.schematic.properties.collapsed = !collapsed;
         }

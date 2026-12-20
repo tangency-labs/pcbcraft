@@ -5,8 +5,9 @@ replies and an open or resolved state.
 
 ## In the editor
 
-**View → Panels → Comments** opens the Comments card in the place of Properties, on sheets
-and in PCB Layout. The Net Inspector uses the same place, so opening one closes the other.
+**View → Panels → Comments** opens the Comments panel on sheets and in PCB Layout. It has its
+own place below Properties and the Net Inspector, so all three can be open together. Like the
+other side panels it can dock left or right, or float, and you can drag its edge to resize it.
 
 - The list shows open, resolved or all comments. Click one to center its object and read the
   thread. A comment on another sheet or on the board opens that document.
