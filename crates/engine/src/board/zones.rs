@@ -165,11 +165,10 @@ impl Options {
     }
 
     /// Non-blocking advice about valid settings that probably do not do what the user wants.
-    /// A thermal zone whose minimum width exceeds its default spoke width can lose the spokes
-    /// that use that default to the width opening, leaving those thermal pads unconnected. Pad
-    /// and footprint spoke-width overrides are not consulted, and an island the opening retries
-    /// at a smaller radius can keep a spoke up to 6 µm narrower than the width. Valid settings
-    /// are still accepted and filled as authored; an empty list means nothing to report.
+    /// A thermal zone whose minimum width exceeds its own spoke width draws its spokes at the
+    /// minimum width instead, so the fill differs from the authored spoke width. Pad and
+    /// footprint spoke-width overrides are not consulted; the fill raises a narrower override
+    /// the same way. Valid settings are still accepted; an empty list means nothing to report.
     pub fn warnings(&self) -> Vec<SettingWarning> {
         let mut found = Vec::new();
         if self.connection == Connection::Thermal && self.min_width_nm > self.spoke_width_nm {
@@ -183,8 +182,8 @@ impl Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingWarning {
-    /// The minimum width is larger than the zone's default thermal spoke width, so the fill can
-    /// remove the spokes that use it; a wider pad or footprint override keeps its spokes.
+    /// The minimum width is larger than the zone's own thermal spoke width, so the fill draws
+    /// those spokes at the minimum width; a wider pad or footprint override keeps its width.
     MinWidthExceedsSpokeWidth,
 }
 
@@ -193,7 +192,7 @@ impl SettingWarning {
     pub fn message(self) -> &'static str {
         match self {
             Self::MinWidthExceedsSpokeWidth => {
-                "Minimum copper width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
+                "Minimum copper width is larger than the zone's spoke width, so thermal spokes are drawn at the minimum width."
             }
         }
     }

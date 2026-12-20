@@ -26,6 +26,7 @@
 //! zone fill is a dark region on its copper layer, with its zone's net; see [`pours`] for the
 //! contour form and its error bound. Export refuses a board whose pours were removed, are
 //! still being poured or failed, rather than writing stale or missing copper.
+pub mod drawing;
 mod drill_chart;
 mod file_attributes;
 pub mod ipc2581;

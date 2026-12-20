@@ -484,6 +484,65 @@ mod tests {
         assert_eq!(open(&root).unwrap().review_comments().len(), 1);
     }
 
+    /// Save a project whose entry point has `record` as its `field` and so needs `format`, beside a
+    /// `comments` folder of the user's own. That folder stays theirs until the first comment, and
+    /// is the project's from then on, also after the last comment is deleted.
+    fn check_comments_folder_ownership(format: &str, field: &str, record: serde_json::Value) {
+        use pcbcraft_engine::{
+            PLACE_SYMBOL,
+            review_comments::{ADD, DELETE},
+        };
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("board");
+        let header = |documents: &pcbcraft_engine::persistence::Documents| serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap();
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Board"})).unwrap();
+        let mut authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut entry = header(&authored);
+        entry["format"] = json!(format);
+        entry[field] = record;
+        authored.insert(ENTRY_POINT.to_owned(), serde_json::to_vec(&entry).unwrap());
+        session.open_snapshot(decode_documents(&authored).unwrap());
+        let saved = |session: &Session| encode_documents(session.snapshot().unwrap()).unwrap();
+        let first = saved(&session);
+        assert_eq!((&header(&first)["format"], header(&first).get("comments")), (&json!(format), None));
+        save(&root, None, &first, &mut |_| Ok(())).unwrap();
+
+        let comments = root.join("comments");
+        let theirs = comments.join("00000000-0000-0000-0000-000000000084.json");
+        fs::create_dir(&comments).unwrap();
+        fs::write(comments.join("README.md"), "notes").unwrap();
+        fs::write(&theirs, "mine").unwrap();
+        let place = json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+        session.apply(PLACE_SYMBOL, &place).unwrap();
+        let unowned = saved(&session);
+        save(&root, Some(&first), &unowned, &mut |_| Ok(())).unwrap();
+        assert!(open(&root).unwrap().review_comments().is_empty());
+        assert_eq!(fs::read(&theirs).unwrap(), b"mine");
+        fs::remove_file(&theirs).unwrap();
+
+        let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check this","author":"Ada","expected_revision":session.revision()});
+        let id = session.execute(ADD, &params).unwrap()["comment"].as_str().unwrap().to_owned();
+        let commented = saved(&session);
+        assert_eq!((&header(&commented)["format"], &header(&commented)["comments"]), (&json!(format), &json!(true)));
+        save(&root, Some(&unowned), &commented, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), commented);
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+
+        session.open_snapshot(open(&root).unwrap());
+        session.execute(DELETE, &json!({"comment":id,"expected_revision":session.revision()})).unwrap();
+        let emptied = saved(&session);
+        assert_eq!(header(&emptied)["comments"], json!(true));
+        save(&root, Some(&commented), &emptied, &mut |_| Ok(())).unwrap();
+        let file = comments.join(format!("{id}.json"));
+        assert!(!file.exists());
+        assert_eq!(fs::read(comments.join("README.md")).unwrap(), b"notes");
+        assert_eq!(load(&root).unwrap(), emptied);
+        fs::write(&file, &commented[&format!("comments/{id}.json")]).unwrap();
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+    }
+
     /// Older entry points keep the variants namespace unowned. A first variant save may
     /// claim it only if the folder and its document paths are available.
     #[test]
@@ -522,6 +581,12 @@ mod tests {
         save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
         assert_eq!(load(&root).unwrap(), authored);
         assert_eq!(fs::read(variants.join("README.md")).unwrap(), notes);
+    }
+
+    /// A project with decoupling settings owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_decoupling_project_owns_comments_from_the_first_one() {
+        check_comments_folder_ownership("pcbcraft-project/80", "decoupling", serde_json::json!({"max_distance_nm":3_000_000}));
     }
 
     /// An older project whose layout root is named `variants` keeps unrelated files in it and

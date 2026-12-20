@@ -1355,11 +1355,20 @@ mod chat_tests {
         params: Value,
         answer: Option<&str>,
     ) -> Result<Value, pcbcraft_mcp::Failure> {
+        bridge_call(harness, endpoint, "engine.execute", json!({"command": command, "params": params, "inspect": false}), answer)
+    }
+
+    fn bridge_call(
+        harness: &mut Harness<'_, PcbApp>,
+        endpoint: &(u16, std::path::PathBuf),
+        method: &str,
+        params: Value,
+        answer: Option<&str>,
+    ) -> Result<Value, pcbcraft_mcp::Failure> {
         thread::scope(|scope| {
-            let request = json!({"command": command, "params": params, "inspect": false});
             let worker = scope.spawn(move || {
                 let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(30);
-                remote.call("engine.execute", request)
+                remote.call(method, params)
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut answered = answer.is_none();
@@ -1374,7 +1383,7 @@ mod chat_tests {
                 }
                 thread::sleep(Duration::from_millis(2));
             }
-            assert!(worker.is_finished(), "the chat endpoint did not answer {command}");
+            assert!(worker.is_finished(), "the chat endpoint did not answer {method}");
             // Draw what the answer changed, such as the edit's note.
             harness.run_steps(2);
             worker.join().unwrap_or_else(|_| Err("worker panicked".into()))
@@ -1551,6 +1560,41 @@ mod chat_tests {
         assert_eq!(reset.code(), "cancelled");
         assert!(reset.message().contains("did not run"), "{reset}");
         assert_eq!(harness.state().session.revision(), revision);
+        Ok(())
+    }
+
+    /// Ending the reply releases even an uncollected design check. A later reply may start its
+    /// own check, but cannot collect the previous reply's report.
+    #[test]
+    fn design_check_tickets_retire_when_the_assistant_turn_ends() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut harness, script, endpoint) = harness_with_agent()?;
+        let session = &mut harness.state_mut().session;
+        session.apply("pcb.create_board", &json!({"expected_revision":session.revision()}))?;
+        let revision = session.revision();
+        let snapshot = session.snapshot().ok_or("missing project")?;
+        let inspected = session.inspect();
+        let method = pcbcraft_mcp::design_check::METHOD;
+        open_turn(&mut harness);
+        for reason in ["cancelled", "end_turn"] {
+            let started = bridge_call(&mut harness, &endpoint, method, json!({"action":"start"}), None)?;
+            assert_eq!(started["state"], "running");
+            let poll = json!({"action":"poll","job":started["job"].as_str().ok_or("missing ticket")?});
+            if reason == "cancelled" {
+                harness.state_mut().assistant.chat.stop();
+                harness.run_steps(4);
+                assert!(harness.state().remote_check.idle());
+            }
+            push(&script, Event::TurnEnded { reason: reason.to_owned() });
+            harness.run_steps(4);
+            assert!(harness.state().remote_check.idle());
+            assert_eq!(bridge_call(&mut harness, &endpoint, method, poll.clone(), None).unwrap_err().code(), "cancelled");
+            open_turn(&mut harness);
+            assert_eq!(bridge_call(&mut harness, &endpoint, method, poll, None).unwrap_err().code(), "not_found");
+        }
+        let session = &harness.state().session;
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().ok_or("missing project after check")?));
+        assert_eq!(session.inspect(), inspected);
         Ok(())
     }
 

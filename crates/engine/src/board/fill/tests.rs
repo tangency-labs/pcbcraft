@@ -1192,6 +1192,82 @@ fn a_foreign_assigned_via_gets_the_effective_clearance_from_the_fill() {
     }
 }
 
+/// Each stub and its assigned via reach a pad only through the zone. Completing a pending
+/// slot and removing the pour both change the projection without an authored edit.
+#[test]
+fn inspection_pages_follow_fill_completion_and_removal() {
+    let mut s = fixture(Connection::Solid, 0);
+    let v = view(&s);
+    let layer = v.zones()[0].layers[0];
+    let pad = v.ratsnest().unwrap().lines[0].from.clone();
+    let target = v.net_class_target_for_copper(&format!("{}:{}", pad.footprint, pad.pad.number.as_str())).unwrap().unwrap();
+    for x_nm in [12_000_000, 18_000_000] {
+        let at = Point { x_nm, y_nm: 20_000_000 };
+        let end = Point { x_nm, y_nm: 21_000_000 };
+        s.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":s.revision()})).unwrap();
+        s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[at,end],"expected_revision":s.revision()})).unwrap();
+    }
+    // Force a real summary continuation without adding thousands of copper objects.
+    Arc::make_mut(s.project.as_mut().unwrap()).name = "x".repeat(262_144);
+    let revision = s.revision();
+    let mut job = s.prepare_zone_refill(&json!({})).unwrap();
+    let pages = |connected: bool| {
+        assert_eq!(s.revision(), revision);
+        let mut page = s.inspect_page(&json!({"kind":"summary"})).unwrap();
+        let summary = page["next_cursor"].clone();
+        assert!(summary.is_object());
+        let mut bytes = Vec::new();
+        loop {
+            let hex = page["chunk_hex"].as_str().unwrap();
+            let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+            assert!(remainder.is_empty());
+            bytes.extend(pairs.iter().map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()));
+            if page["next_cursor"].is_null() {
+                break;
+            }
+            page = s.inspect_page(&json!({"kind":"summary","cursor":page["next_cursor"]})).unwrap();
+        }
+        let inspection = s.inspect();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), inspection);
+        // Assert the existing whole-project contract independently of the paged encoder.
+        let board = &inspection["project"]["boards"][0];
+        assert_eq!(board["vias"], json!(view(&s).inspect_vias()));
+        for kind in ["tracks", "vias"] {
+            let rows = board[kind].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row["connected_to_pad"] == connected));
+        }
+        let routed = |kind: &str| {
+            let first = s.inspect_page(&json!({"kind":kind,"page_size":1})).unwrap();
+            let cursor = &first["next_cursor"];
+            assert!(cursor.is_object());
+            let second = s.inspect_page(&json!({"kind":kind,"cursor":cursor})).unwrap();
+            assert_eq!(first["items"][0]["connected_to_pad"], connected);
+            assert_eq!(second["items"][0]["connected_to_pad"], connected);
+            cursor.clone()
+        };
+        [("summary", summary), ("track", routed("track")), ("via", routed("via"))]
+    };
+    let terminal = s.inspect_page(&json!({"kind":"terminal","page_size":1})).unwrap();
+    assert!(terminal["next_cursor"].is_object());
+    let mut previous = pages(false);
+    for ready in [true, false] {
+        if ready {
+            assert!(job.step(1));
+            assert!(job.take_result().unwrap().is_some());
+        } else {
+            s.unfill_zones(&json!({})).unwrap();
+        }
+        for (kind, cursor) in previous {
+            assert!(
+                matches!(s.inspect_page(&json!({"kind":kind,"cursor":cursor})), Err(CommandError::InvalidParams(message)) if message.contains("restart"))
+            );
+        }
+        s.inspect_page(&json!({"kind":"terminal","cursor":terminal["next_cursor"]})).unwrap();
+        previous = pages(ready);
+    }
+}
+
 /// The shared route command replaces tracks atomically. Refill uses the resulting copper
 /// and keeps an explicitly assigned plane via connected throughout the authored history.
 #[test]
@@ -2202,11 +2278,11 @@ fn minimum_width_of_zero_changes_nothing() {
     assert_eq!(islands, material.islands().collect::<Vec<_>>());
 }
 
-/// A thermal zone whose minimum width exceeds its spoke width loses every spoke, so its pads
-/// stay unconnected exactly as with no connection; the setting is still accepted, and fill
+/// A thermal zone whose minimum width exceeds its spoke width draws its spokes at the minimum
+/// width, so its pads stay connected (#1602); the setting is still accepted, and fill
 /// inspection warns with a stable reason code. Spokes as wide as the width give no warning.
 #[test]
-fn minimum_width_above_the_spoke_width_warns_that_spokes_are_removed() {
+fn minimum_width_above_the_spoke_width_draws_spokes_at_the_minimum_width_and_warns() {
     use crate::board::zones::{SET_ZONE, SettingWarning};
     let narrow = Options { min_width_nm: 400_000, spoke_width_nm: 300_000, ..Options::default() };
     assert_eq!(narrow.warnings(), [SettingWarning::MinWidthExceedsSpokeWidth]);
@@ -2222,11 +2298,71 @@ fn minimum_width_above_the_spoke_width_warns_that_spokes_are_removed() {
     s.apply(SET_ZONE, &json!({"zone":zone.id,"options":narrow,"expected_revision":s.revision()})).unwrap();
     let v = view(&s);
     let filled = compute(v).unwrap();
-    assert_eq!(v.ratsnest_with_copper(&filled.copper).unwrap().lines.len(), v.ratsnest().unwrap().lines.len());
+    assert!(v.ratsnest_with_copper(&filled.copper).unwrap().lines.len() < v.ratsnest().unwrap().lines.len(), "the widened spokes join the pads");
     let report = s.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
     let warning = &report["zone_fill"]["result"]["zones"][0]["warnings"][0];
     assert_eq!(warning["reason"], "min_width_exceeds_spoke_width");
     assert_eq!(warning["message"], SettingWarning::MinWidthExceedsSpokeWidth.message());
+}
+
+/// A pad whose spoke-width override is narrower than the zone's minimum copper width keeps its
+/// thermal connection (#1602): its spokes are drawn at the minimum width, which the trim keeps.
+/// Without a minimum width the same override draws spokes too narrow to span 0.24 mm.
+#[test]
+fn a_spoke_override_below_the_minimum_width_is_drawn_at_the_minimum_width() {
+    use super::super::definition::USER_ARTWORK_FORMAT;
+    use crate::board::zones::SET_ZONE;
+    // Fill with every pad overriding its spoke width to 0.15 mm, then report the resolved spoke
+    // width, whether the pour joins any pads, and how many of the probed pad's spokes span 0.12
+    // and 0.24 mm midway across the thermal gap.
+    let fill = |min_width_nm: i64| {
+        let mut s = fixture(Connection::Thermal, 0);
+        let zone = view(&s).zones()[0].clone();
+        let options = Options { min_width_nm, ..zone.options.clone() };
+        s.apply(SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+        let mut snapshot = s.snapshot().unwrap().as_ref().clone();
+        let board = Arc::make_mut(&mut snapshot.board);
+        for definition in board.definitions.values_mut() {
+            let definition = Arc::make_mut(definition);
+            definition.format = USER_ARTWORK_FORMAT.into();
+            definition.process = Some(Process { thermal_spoke_width_nm: Some(150_000), ..Process::default() });
+        }
+        let v = snapshot.boards().next().unwrap();
+        let zone = &v.zones()[0];
+        let pad = obstacles(v, &BoardGeometry::new(v))
+            .unwrap()
+            .into_iter()
+            .find(|o| o.pad && o.net == Some(zone.net) && o.object.layers.contains(&zone.layers[0]))
+            .unwrap();
+        let (_, gap, spoke) = pad.process.resolve(&zone.options, pad.through_hole);
+        let filled = compute(v).unwrap();
+        let joined = v.ratsnest_with_copper(&filled.copper).unwrap().lines.len() < v.ratsnest().unwrap().lines.len();
+        let [x0, y0, x1, y1] = pad.object.contour.bounds();
+        let (cx, cy, mid) = ((x0 + x1) / 2., (y0 + y1) / 2., gap as f64 / 2.);
+        let covered = |x: f64, y: f64| {
+            filled.zones[0].islands.iter().any(|island| island.region.contains([x.round() as i64, y.round() as i64]).unwrap() == Some(true))
+        };
+        let spanning = |half: f64| {
+            [
+                covered(x1 + mid, cy - half) && covered(x1 + mid, cy + half),
+                covered(x0 - mid, cy - half) && covered(x0 - mid, cy + half),
+                covered(cx - half, y1 + mid) && covered(cx + half, y1 + mid),
+                covered(cx - half, y0 - mid) && covered(cx + half, y0 - mid),
+            ]
+            .into_iter()
+            .filter(|spans| *spans)
+            .count()
+        };
+        (spoke, joined, spanning(60_000.), spanning(120_000.))
+    };
+    let (spoke, joined, narrow, wide) = fill(0);
+    assert_eq!(spoke, 150_000);
+    assert!(joined && narrow > 0, "the 0.15 mm spokes join the pad");
+    assert_eq!(wide, 0, "a 0.15 mm spoke does not span 0.24 mm");
+    let (spoke, joined, narrow, wide) = fill(250_000);
+    assert_eq!(spoke, 250_000, "the override is raised to the minimum width");
+    assert!(joined, "the minimum-width trim keeps the widened spokes");
+    assert!(wide > 0 && wide == narrow, "every retained spoke is at least 0.24 mm wide: {wide} of {narrow}");
 }
 
 /// A minimum width is stored only when set, in board format 69; a board without one keeps
