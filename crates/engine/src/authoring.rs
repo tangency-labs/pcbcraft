@@ -1487,7 +1487,7 @@ impl Item {
         if self.allocation == other.allocation {
             return self == other;
         }
-        Self { allocation: other.allocation.clone(), ..self.clone() } == *other
+        Self { allocation: other.allocation, ..self.clone() } == *other
     }
 
     /// Encode deterministic bytes with stable object IDs and recorded provenance.
