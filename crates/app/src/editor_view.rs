@@ -1836,6 +1836,11 @@ impl EditorView {
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
         self.nav_toggle.clear();
+        self.cancel_edit_gesture();
+    }
+
+    /// Drop editing previews without undoing a navigation command run from Command Search.
+    pub(super) fn cancel_edit_gesture(&mut self) {
         if self.board.drc.cancel() {
             self.cancel_board_pending_frame();
         }

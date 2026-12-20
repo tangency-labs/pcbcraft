@@ -192,14 +192,17 @@ fn nav_mode_toggle_repeat_suppression_switch_and_escape_priority() -> TestResult
     h.event(Event::Key { key: Key::F6, physical_key: Some(Key::F6), pressed: true, repeat: true, modifiers: Modifiers::NONE });
     h.step();
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
-    h.event(Event::Key { key: Key::F6, physical_key: Some(Key::F6), pressed: false, repeat: false, modifiers: Modifiers::NONE });
-    h.step();
-    assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
 
-    // Switch directly to Zoom Mode at a new pointer position.
+    // A repeat must not swallow a fresh Zoom press in the same frame.
     let shifted = start + Vec2::new(60.0, -30.0);
     move_pointer(&mut h, shifted);
-    press_key(&mut h, Key::F8);
+    h.event(Event::Key { key: Key::F6, physical_key: Some(Key::F6), pressed: true, repeat: true, modifiers: Modifiers::NONE });
+    h.event(Event::Key { key: Key::F8, physical_key: Some(Key::F8), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert_eq!(h.state().active_nav_mode(), Some(NavMode::Zoom));
+    h.event(Event::Key { key: Key::F6, physical_key: Some(Key::F6), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.event(Event::Key { key: Key::F8, physical_key: Some(Key::F8), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Zoom));
 
     // Pressing the same key again exits.
@@ -609,6 +612,31 @@ fn nav_mode_three_d_render_pan_orbit_and_zoom() -> TestResult {
 
     press_key(&mut h, Key::F8);
     assert_eq!(h.state().active_nav_mode(), None);
+    Ok(())
+}
+
+#[test]
+fn nav_mode_survives_shift_enter_and_closing_command_search() -> TestResult {
+    for board in [false, true] {
+        let mut h = new_harness(app_with_nav_keys()?);
+        if board {
+            enter_new_board(&mut h);
+        } else {
+            enter_new_schematic(&mut h);
+        }
+        h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+        h.run();
+        h.event(Event::Text("Pan Mode".to_owned()));
+        h.run();
+        h.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+        h.run();
+        assert!(h.ctx.text_edit_focused(), "Command Search should stay open");
+        assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(!h.ctx.text_edit_focused());
+        assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
+    }
     Ok(())
 }
 

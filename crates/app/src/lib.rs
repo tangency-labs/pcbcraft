@@ -4924,27 +4924,13 @@ impl PcbApp {
             return;
         }
         let ids = [keymap::VIEW_PAN_MODE, keymap::VIEW_ORBIT_MODE, keymap::VIEW_ZOOM_MODE];
-        if let Some((index, repeat)) = ctx.input_mut(|input| self.keymap.consume_any_with_repeat(input, &ids)) {
+        while let Some((index, repeat)) = ctx.input_mut(|input| self.keymap.consume_any_with_repeat(input, &ids)) {
             if repeat {
-                return;
-            }
-            let mode = nav_mode::TOGGLE_MODES[index].1;
-            let active_mode = self.views.active.nav_toggle.active;
-            if active_mode == Some(mode) {
-                self.views.active.nav_toggle.clear();
-                self.repaint_editors(ctx);
-                return;
+                continue;
             }
             let pointer = ctx.input(|input| input.pointer.hover_pos());
-            if active_mode.is_some() {
-                self.views.active.nav_toggle.apply_command(mode, Some(true), pointer);
-                self.repaint_editors(ctx);
-                return;
-            }
-            if let Some(pos) = pointer
-                && self.pointer_can_start_nav_mode(ctx, pos)
-            {
-                self.views.active.nav_toggle.apply_command(mode, Some(true), Some(pos));
+            if self.views.active.nav_toggle.active.is_some() || pointer.is_some_and(|pos| self.pointer_can_start_nav_mode(ctx, pos)) {
+                self.views.active.nav_toggle.apply_command(nav_mode::TOGGLE_MODES[index].1, None, pointer);
                 self.repaint_editors(ctx);
             }
         }

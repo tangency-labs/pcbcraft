@@ -1561,9 +1561,13 @@ impl EditorViews {
 
     /// Cancel every local preview when a modal or Home takes input ownership.
     pub(super) fn cancel_gestures(&mut self) {
+        self.cancel_gestures_with(EditorView::cancel_gesture);
+    }
+
+    pub(super) fn cancel_gestures_with(&mut self, cancel: fn(&mut EditorView)) {
         self.pending_reveal.clear();
         for view in self.all_mut() {
-            view.cancel_gesture();
+            cancel(view);
         }
     }
 
