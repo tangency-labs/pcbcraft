@@ -285,6 +285,10 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     }
     let ordinary = authored.export_fabrication(&json!({})).unwrap();
     assert!(ordinary.iter().all(|file| !file.contents.contains("%TF.CreationDate,") && !file.contents.contains("%TF.ProjectId,")));
+    let board = reopened.project().unwrap().board_target().unwrap().board;
+    let comment = json!({"board":board,"at":{"x_nm":0,"y_nm":0},"text":"Check","author":"Ada","expected_revision":reopened.revision()});
+    reopened.execute(crate::review_comments::ADD, &comment).unwrap();
+    assert_eq!(capture(&reopened, 2).source_revision(), second.source_revision(), "a review comment is no part of the outputs");
     content["file_stem"] = json!("new-stem");
     set_recipe(&mut reopened, &content);
     let changed = capture(&reopened, 2);

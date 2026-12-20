@@ -54,7 +54,7 @@ impl Page {
     }
 
     /// Set both stroking and nonstroking ink so strokes, fills and text share the print colour.
-    pub(super) fn set_ink(&mut self, rgb: [u8; 3]) {
+    pub(crate) fn set_ink(&mut self, rgb: [u8; 3]) {
         let [r, g, b] = rgb.map(|channel| f64::from(channel) / 255.);
         let _ = writeln!(self.ink, "{r:.5} {g:.5} {b:.5} RG\n{r:.5} {g:.5} {b:.5} rg");
     }
