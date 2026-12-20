@@ -246,6 +246,8 @@ fn foreign_endpoint_does_not_override_same_net_body() {
     let board = h.state().views.active.board.target.unwrap();
     h.state_mut().board_appearance.set_net_loop_override(board, net_a, NetLoopOverride::RemoveLoops);
     h.state_mut().board_appearance.set_net_loop_override(board, net_b, NetLoopOverride::AllowLoops);
+    // Highlight accepts the actual first contact; Walkaround stops a free head short.
+    assert!(h.state_mut().views.active.board.tracks.select_mode(Mode::Highlight));
     h.state_mut().preferences.routing.auto_finish_on_contact = false;
     h.key_press(Key::X);
     h.run();
@@ -262,6 +264,7 @@ fn foreign_endpoint_does_not_override_same_net_body() {
     h.key_press(Key::Escape);
     h.run();
     h.state_mut().preferences.routing.auto_finish_on_contact = true;
+    assert!(h.state_mut().views.active.board.tracks.select_mode(Mode::Walkaround));
     h.key_press(Key::X);
     h.run();
     click_route(&mut h, p(2_540_000, end.y_nm));
@@ -1450,7 +1453,8 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     let top = layer_named(&h, "Top");
     let upper_y = a1.y_nm + 5_080_000;
     let lower_y = a1.y_nm - 3_810_000;
-    let drag_x = a2.x_nm - 2_540_000;
+    // Approach from the right so Stop does not hit R2's other pad during the sweep.
+    let drag_x = a2.x_nm + 2_540_000;
     // Upper detour between a1 and a2.
     let rev = h.state().session.revision();
     h.state_mut().run(
@@ -1467,7 +1471,7 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     let upper_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
     assert_eq!(upper_ids.len(), 3);
 
-    // Lower stub attached at a1, ending in a vertical leg 2.54 mm left of a2.
+    // Lower stub attached at a1, ending in a vertical leg 2.54 mm right of a2.
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::ADD_TRACKS,
@@ -1486,6 +1490,9 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let rev0 = h.state().session.revision();
 
+    // Stop slides without grid snapping. Use an integral screen delta for the 100 mil move.
+    h.state_mut().views.active.camera.set_zoom(2.);
+    h.run();
     // Start D-drag on the vertical leg and move it onto a2's X to close the loop.
     h.hover_at(at(&h, drag_mid));
     h.run();
@@ -1532,9 +1539,6 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     // The release itself first enables cleanup. Even a promoted candidate must be visible
     // before it can publish, and Escape after that first paint must still revoke it.
     use crate::board_tracks::DragPolicy;
-    // Stop slides without grid snapping. Use an integral screen delta for the 100 mil move.
-    h.state_mut().views.active.camera.set_zoom(2.);
-    h.run();
     for policy in [DragPolicy::Route(Mode::Highlight), DragPolicy::Route(Mode::Shove), DragPolicy::Stop] {
         h.state_mut().views.active.board.tracks.drag_policy = policy;
         h.state_mut().preferences.routing.auto_remove_loops = false;
