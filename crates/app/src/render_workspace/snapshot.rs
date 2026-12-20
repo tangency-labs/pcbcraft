@@ -22,7 +22,8 @@ use super::{
 /// Exact top-face drill centres, sorted in board/1 order for indexed measurements. They include
 /// blind vias from the top, whose holes the board solid leaves out.
 pub fn drill_centres(board: BoardView<'_>) -> Vec<[i64; 3]> {
-    let blind = board.vias().iter().filter(|via| via.span.is_some() && board.via_on_face(via, false)).map(|via| board1_xy(via.at));
+    let blind =
+        board.vias().iter().filter(|via| via.span.is_some() && board.via_on_face(via, false)).map(|via| pcbcraft_board_solid::board1_xy(via.at));
     let mut points: Vec<_> =
         pcbcraft_board_solid::round_drills(board).into_iter().map(|hole| hole.center.0).chain(blind).map(|[x, y]| [x, y, 0]).collect();
     points.sort_unstable();
