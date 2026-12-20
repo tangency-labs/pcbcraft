@@ -192,6 +192,13 @@ impl Property {
 /// Sparse authored intent. Omission means no opinion; zero is an explicit supported value.
 pub type Rules = BTreeMap<Property, i64>;
 
+/// Even an explicit zero minimum needs a reader that recognizes the property.
+pub(crate) fn has_hole_limits(rules: &Rules) -> bool {
+    rules.keys().any(|property| {
+        matches!(property, Property::MinPlatedDrillNm | Property::MaxPlatedDrillNm | Property::MinPlatedSlotWidthNm | Property::MaxPlatedSlotWidthNm)
+    })
+}
+
 /// Catalog format written when no class carries thermal settings or class-to-class clearances.
 pub const FORMAT: &str = "pcbcraft-net-classes/1";
 /// Catalog format for thermal settings without class-to-class clearances. It is
@@ -374,14 +381,7 @@ impl Catalog {
     }
 
     pub(crate) fn has_hole_limits(&self) -> bool {
-        self.definitions.iter().any(|class| {
-            class.rules.keys().any(|property| {
-                matches!(
-                    property,
-                    Property::MinPlatedDrillNm | Property::MaxPlatedDrillNm | Property::MinPlatedSlotWidthNm | Property::MaxPlatedSlotWidthNm
-                )
-            })
-        })
+        self.definitions.iter().any(|class| has_hole_limits(&class.rules))
     }
 
     /// Select the oldest format supporting all saved properties, including mixed catalogs.

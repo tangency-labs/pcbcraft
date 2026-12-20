@@ -586,7 +586,7 @@ impl Values {
 
 // Check presence before serde defaults erase the difference between an absent key and
 // an explicit default. Even a default-valued extension would break a format-1 reader.
-fn saved_values<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Values, D::Error> {
+pub(crate) fn saved_values<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Values, D::Error> {
     let fields: BTreeMap<String, i64> = crate::library::parts::unique_map(deserializer)?;
     let extended = HOLE_DRILL_LIMIT_FIELDS.iter().any(|name| fields.contains_key(*name));
     let values = Values::deserialize(serde::de::value::MapDeserializer::<_, D::Error>::new(fields.into_iter()))?;

@@ -33865,6 +33865,15 @@
             "type": "string"
           },
           "document": {
+            "properties": {
+              "format": {
+                "enum": [
+                  "pcbcraft-rule-set/1",
+                  "pcbcraft-rule-set/2"
+                ],
+                "type": "string"
+              }
+            },
             "required": [
               "format",
               "name",
@@ -33916,6 +33925,15 @@
             "type": "string"
           },
           "document": {
+            "properties": {
+              "format": {
+                "enum": [
+                  "pcbcraft-rule-set/1",
+                  "pcbcraft-rule-set/2"
+                ],
+                "type": "string"
+              }
+            },
             "required": [
               "format",
               "name",

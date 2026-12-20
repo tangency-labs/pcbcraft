@@ -2957,7 +2957,12 @@ fn junction_revision(value: &Value) -> Option<u64> {
 
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
-const RULE_SET: Param = Param { required: true, name: "document", summary: "A complete pcbcraft-rule-set/1 document", kind: ParamKind::RuleSet };
+const RULE_SET: Param = Param {
+    required: true,
+    name: "document",
+    summary: "A complete pcbcraft-rule-set/1 document, or pcbcraft-rule-set/2 with drill or slot limits",
+    kind: ParamKind::RuleSet,
+};
 const RULE_SET_REMOVE_MISSING: Param = Param {
     required: false,
     name: "remove_missing",
@@ -6548,7 +6553,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: rule_set::EXPORT,
         title: "Export Rule Set",
-        summary: "Return a board's limits, the net classes and the scoped rules as one pcbcraft-rule-set/1 document to reuse on another project. Leaves out which nets are in a class. Edits nothing.",
+        summary: "Return a board's limits, the net classes and the scoped rules as one pcbcraft-rule-set/1 document (/2 with drill or slot limits) to reuse on another project. Leaves out which nets are in a class. Edits nothing.",
         params: &[
             BOARD,
             Param { name: "name", required: false, summary: "Name of the rule set; the project's name when omitted", kind: ParamKind::Text },

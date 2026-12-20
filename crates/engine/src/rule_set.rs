@@ -33,8 +33,10 @@ mod tests;
 pub use merge::{Change, Row, Section};
 pub use plan::{MappedBy, Mapping, MappingEntry, Options, Unresolved};
 
-/// Current rule set format identifier.
+/// Rule sets without drill or slot extensions.
 pub const FORMAT: &str = "pcbcraft-rule-set/1";
+/// Rule sets with board or class drill or slot limits.
+pub const HOLE_FORMAT: &str = "pcbcraft-rule-set/2";
 /// Largest document in bytes, for input before parsing and for the canonical text.
 pub const MAX_BYTES: usize = 1_048_576;
 /// Return the rule set of one board without changing history.
@@ -53,7 +55,7 @@ const UNSAVED_RULE_ID: Uuid = Uuid::from_u128(1);
 #[serde(deny_unknown_fields)]
 pub struct BoardRules {
     /// Every board default, as `pcb.set_rules` takes them.
-    #[serde(deserialize_with = "keyed")]
+    #[serde(deserialize_with = "crate::board::rules::saved_values")]
     pub values: Values,
     /// Optional drill-spacing minimums; omitted when neither is set.
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
@@ -233,10 +235,18 @@ impl RuleSet {
         self.write_bounded(std::io::sink()).map(|_| ())
     }
 
+    /// Match the tag to the keys emitted by the board and class serializers.
+    fn required_format(&self) -> &'static str {
+        let board = self.board.as_ref().is_some_and(|board| board.values.has_hole_limits());
+        let classes = self.net_classes.iter().flatten().any(|class| net_classes::has_hole_limits(&class.rules));
+        if board || classes { HOLE_FORMAT } else { FORMAT }
+    }
+
     /// Check the header and each record on its own with the validators of the saved records.
     fn validate_fields(&self) -> Result<(), String> {
-        if self.format != FORMAT {
-            return Err(format!("Unsupported rule set format \"{}\"; this version reads {FORMAT}.", self.format));
+        let required = self.required_format();
+        if self.format != required {
+            return Err(format!("Rule set format \"{}\" does not match the rules; expected {required}.", self.format));
         }
         if self.source_board.is_nil() {
             return Err("A rule set needs the ID of the board it came from.".into());
@@ -303,14 +313,15 @@ impl BoardView<'_> {
         classes.sort_by_key(|class| class.id);
         let mut rules: Vec<_> = project.design_rules().iter().map(|rule| ScopedRule::of(rule)).collect();
         rules.sort_by_key(|rule| rule.id);
-        let set = RuleSet {
-            format: FORMAT.into(),
+        let mut set = RuleSet {
+            format: String::new(),
             name: name.into(),
             source_board: self.target.board,
             board: self.authored_rules().map(BoardRules::of),
             net_classes: Some(classes),
             scoped_rules: Some(rules),
         };
+        set.format = set.required_format().into();
         set.validate()?;
         Ok(set)
     }
@@ -318,5 +329,9 @@ impl BoardView<'_> {
 
 /// Describe the document for command clients; the decoder checks the rest of it.
 pub(crate) fn document_schema() -> Value {
-    json!({"type":"object","required":["format","name","source_board"],"description":format!("A complete {FORMAT} document")})
+    json!({
+        "type":"object", "required":["format","name","source_board"],
+        "properties":{"format":{"type":"string","enum":[FORMAT, HOLE_FORMAT]}},
+        "description":format!("A complete {FORMAT} document, or {HOLE_FORMAT} with drill or slot limits")
+    })
 }
