@@ -541,6 +541,8 @@ impl AirwireNets {
 /// Schematic interaction state is separate from board selection and input handling.
 #[derive(Debug, Default)]
 pub(super) struct SchematicState {
+    /// Empty is Base. This is neither a project property nor an output choice.
+    pub(super) variant_preview: String,
     /// Derived drawing warnings follow this view's lifetime, outside project files and history.
     pub(super) overlap_cache: crate::schematic_canvas::OverlapCache,
     /// Last drag preview, preserved across sync while a drag tool stays active.
@@ -950,6 +952,15 @@ pub(super) struct BoardState {
     /// Each airwire's persistent net for the per-net ratsnest filter, reused between frames.
     pub(super) airwire_nets: AirwireNets,
     pub(super) selection: std::collections::BTreeSet<String>,
+    /// True on disposable clipboard-paste and mixed-move canvases where selected items are
+    /// unconfirmed previews rather than already-placed geometry.
+    pub(super) preview_selection: bool,
+    /// Additional footprints that move with a preview (such as dimension followers) and commit on
+    /// release without being part of the explicit selection.
+    pub(super) preview_footprints: std::collections::BTreeSet<String>,
+    /// Additional straight tracks that move or reshape with a preview (such as carried pad ends or
+    /// contact-preserving reshaped legs) and commit on release without being explicitly selected.
+    pub(super) preview_tracks: std::collections::BTreeSet<uuid::Uuid>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     /// The view preset last applied here, for the menu's check mark. Not saved with the view.
     pub(super) view_preset: Option<crate::board_view_presets::Applied>,
@@ -1715,7 +1726,6 @@ impl EditorView {
 
     /// Capture a board appearance target and revision, including a read-only 3D view.
     pub(super) fn layer_color_input(&self, session: &Session) -> Option<(ViewInput, BoardTarget)> {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(render) = &self.render {
             let target = render.target()?;
             session.project()?.board_view(target)?;

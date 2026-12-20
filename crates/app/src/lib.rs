@@ -105,6 +105,7 @@ mod live_control;
 mod live_editor;
 mod manufacturing;
 mod matching_group_editor;
+mod model_frame;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
 #[cfg(not(target_arch = "wasm32"))]
@@ -113,7 +114,6 @@ mod native_part_properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_picker;
 mod native_sources;
-#[cfg(not(target_arch = "wasm32"))]
 mod native_viewport;
 mod net_appearance;
 mod net_class_editor;
@@ -451,7 +451,6 @@ enum Dialog {
     /// Reviews the engine's annotation proposal and applies only that reviewed token.
     Annotate(Box<annotation_review::Edit>),
     BoardColor(board_appearance::Edit),
-    #[cfg(not(target_arch = "wasm32"))]
     BrowseRenderBoard(render_workspace::Browse),
     Zone(Box<board_zones::Edit>),
     CopperPour(board_fills::PourDialog),
@@ -588,7 +587,6 @@ pub struct PcbApp {
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
     manufacturing_checks: manufacturing::Checks,
-    #[cfg(not(target_arch = "wasm32"))]
     render_worker: render_workspace::Worker,
     #[cfg(not(target_arch = "wasm32"))]
     model_preview_worker: model_preview::Worker,
@@ -802,7 +800,7 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
             multiple_views: true,
             title: "3D render",
             description: "Inspect the PCB outline, thickness and drill holes",
-            tabs: if IN_BROWSER { None } else { Some("View") },
+            tabs: Some("View"),
             icon: workspace::WorkspaceIcon::Render,
             current: false,
         },
@@ -882,7 +880,6 @@ impl PcbApp {
             ),
             views,
             renderer_label,
-            #[cfg(not(target_arch = "wasm32"))]
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             model_preview_worker: model_preview::Worker::new(cc.wgpu_render_state.clone()),
@@ -1744,7 +1741,6 @@ impl PcbApp {
             .or_else(|| self.paste_options_host())
             .or_else(|| self.board_paste_options_host())
             .or_else(|| self.external_paste_options_host());
-        #[cfg(not(target_arch = "wasm32"))]
         let owned = owned.or_else(|| self.render_browse_host());
         owned.or_else(|| self.window_dialog_host()).unwrap_or(self.views.main)
     }
@@ -2016,10 +2012,16 @@ impl PcbApp {
     /// so the ribbon reserves room for each: the layer, then the track width and via size, plus the
     /// corner radius while the track tool is armed and the via net while the via tool is. While
     /// Route › Pair or Track group is armed it is the layer and that tool's width, gap and corner
-    /// radius.
+    /// radius, plus a group's gap within pairs and its wide gap while it has such nets.
     fn pinned_board_fields(&self) -> usize {
         let tracks = &self.views.active.board.tracks;
-        if tracks.pair.tool || tracks.bundle.tool { 4 } else { 3 + usize::from(tracks.tool) + usize::from(tracks.via_tool) }
+        if tracks.bundle.tool {
+            4 + usize::from(tracks.bundle.has_pairs()) + usize::from(tracks.bundle.has_wide())
+        } else if tracks.pair.tool {
+            4
+        } else {
+            3 + usize::from(tracks.tool) + usize::from(tracks.via_tool)
+        }
     }
 
     /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
@@ -2645,8 +2647,14 @@ impl PcbApp {
                     let count = self.views.active.schematic.selection.len();
                     ui.label(dim(format!("{count} no-connect marker{} selected · Del delete", if count == 1 { "" } else { "s" })));
                 } else if self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1 {
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                     ui.label(dim(format!("{} items selected · Drag to move · Del delete", self.views.active.schematic.selection.len())));
                 } else if let (None, Some(reference)) = (&self.views.active.schematic.tool, self.selected_reference()) {
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                     ui.label(dim(format!("{reference} selected · R rotate · E edit fields · Del delete")));
                 } else if let Some(status) = self.bus_status() {
                     ui.label(dim(status));
@@ -3005,6 +3013,8 @@ impl PcbApp {
                             edited.as_ref(),
                             &self.keymap,
                             Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
+                            false,
+                            &Default::default(),
                         );
                         #[cfg(not(target_arch = "wasm32"))]
                         if let Some(flow) = &self.views.active.simulation {
@@ -3381,12 +3391,17 @@ impl PcbApp {
         self.select(selected);
     }
 
-    /// Read the armed pair or bundle tool's keys into its requests: the sideways step, corner
+    /// Read the armed pair or bundle tool's keys into its requests: a group's track gap, the sideways step, corner
     /// radius and corner shortcuts, then Enter or End to finish, as KiCad's pair router does,
     /// Backspace and `/`. V requests a via pair or explains the single-layer limit for a group.
     /// A pair in progress or a group with a picked pad gets these keys before board shortcuts.
     fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
         let group = self.views.active.board.tracks.bundle.tool;
+        if group {
+            let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_GAP_UP, true));
+            let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_GAP_DOWN, true));
+            self.views.active.board.tracks.bundle.gap.steps += i32::from(larger) - i32::from(smaller);
+        }
         if ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_ROUTE_OFFSET, true)) {
             let tracks = &mut self.views.active.board.tracks;
             if group { tracks.bundle.toggle_offset(ctx) } else { tracks.pair.toggle_offset(ctx) }
@@ -3996,7 +4011,6 @@ impl PcbApp {
             Dialog::BoardRenumber(edit) => self.board_renumber_dialog(ctx, edit),
             Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::Waive(draft) => self.waive_dialog(ctx, draft),
@@ -4437,7 +4451,6 @@ impl PcbApp {
     /// a logic-only native pass. Repaint hosts when adoption or finishing a job changes them.
     fn project_file_tick(&mut self, ctx: &egui::Context) {
         self.handle_close_request(ctx);
-        #[cfg(not(target_arch = "wasm32"))]
         self.poll_render(ctx);
         // The desktop command line's open starts once, before this frame's poll can report it.
         #[cfg(not(target_arch = "wasm32"))]
@@ -4789,7 +4802,6 @@ impl PcbApp {
         {
             self.open_command_search(&ctx);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.render.is_some() && !(main && self.home) {
             return self.render_frame(ui, integrated_titlebar);
         }

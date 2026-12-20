@@ -44,6 +44,7 @@ mod inspection;
 mod merge;
 mod new_output;
 mod recovery;
+mod rules;
 
 use new_output::NewOutput;
 
@@ -78,6 +79,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
+       pcbcraft-cli import-altium SCHEMATIC DESTINATION
+                        Import one self-contained Altium ASCII .SchDoc into a new .pc package or folder.
        pcbcraft-cli import-kicad SOURCE DESTINATION
                         Import a KiCad project, root schematic or standalone board as a new project at
                         DESTINATION, a .pc package or a new folder, and list what was left out.
@@ -105,6 +108,18 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         package OURS to replace it. When both copies changed the same thing, the
                         conflicts are listed, nothing is written and the exit status is 3; --ours or
                         --theirs takes that side's version instead.
+       pcbcraft-cli rules export PROJECT OUTPUT.json
+                        Write the board rules, net classes and design rules of a project to a new
+                        file. The project is never changed.
+       pcbcraft-cli rules preview PROJECT RULES.json [--remove-missing] [--looser]
+                        List what importing the rules would change. Exits with 3 when the import
+                        would be refused, after listing why. The project is never changed.
+       pcbcraft-cli rules import PROJECT RULES.json OUTPUT [--remove-missing] [--looser]
+                        Write a copy of the project with the rules to OUTPUT, a new folder or .pc
+                        package, and list what changed. A refused import writes nothing and exits
+                        with 3. --remove-missing also removes net classes and design rules the file
+                        does not have. --looser applies limits looser than the project's, which are
+                        kept otherwise.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]
@@ -143,6 +158,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 println!("Converted project written to {}", destination.display());
             })
         }
+        [command, source, destination] if command == "import-altium" => import_altium(Path::new(source), Path::new(destination)),
         [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), None, Path::new(destination)),
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
@@ -171,6 +187,12 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 Err(error) => Err(error),
             }
         }
+        [command, rest @ ..] if command == "rules" => match rules::run(rest) {
+            Some(Ok(true)) => Ok(()),
+            Some(Ok(false)) => return ExitCode::from(checks::FINDINGS_EXIT),
+            Some(Err(error)) => Err(error),
+            None => return usage_error(),
+        },
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
@@ -636,6 +658,32 @@ impl Backend for CliHeadless {
     fn take_timing(&mut self) -> Option<pcbcraft_mcp::timing::PhaseDetails> {
         self.inner.take_timing()
     }
+}
+
+/// Validate the one-file conversion before asking native storage to create a new destination.
+fn import_altium(source: &Path, destination: &Path) -> Result<(), String> {
+    use pcbcraft_engine::altium_import::{MAX_TEXT_BYTES, import};
+    use std::io::Read;
+
+    if !source.is_file() {
+        return Err("the source must be a regular ASCII schematic file".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(source)
+        .and_then(|file| file.take(MAX_TEXT_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err("An Altium schematic may be at most 8 MiB.".into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "the Altium schematic is not UTF-8 text")?;
+    let name = source.file_stem().and_then(|stem| stem.to_str()).filter(|name| !name.is_empty()).unwrap_or("Imported");
+    let imported = import(text, name).map_err(|error| error.to_string())?;
+    pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
+    println!("Imported project written to {}", destination.display());
+    for (note, count) in imported.report.notes() {
+        println!("  left out or changed: {note} ({count}×)");
+    }
+    Ok(())
 }
 
 /// Import a KiCad schematic file through the shared engine command and write the result as a

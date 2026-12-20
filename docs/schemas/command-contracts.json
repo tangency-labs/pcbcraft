@@ -2322,6 +2322,9 @@
           "has_header": {
             "type": "boolean"
           },
+          "item": {
+            "type": "object"
+          },
           "mapping": {
             "additionalProperties": false,
             "properties": {
@@ -15065,6 +15068,148 @@
                       }
                     ]
                   },
+                  "placement_columns": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "field": {
+                          "enum": [
+                            "reference",
+                            "value",
+                            "footprint",
+                            "x_mm",
+                            "y_mm",
+                            "rotation_deg",
+                            "side",
+                            "component_id"
+                          ],
+                          "type": "string"
+                        },
+                        "title": {
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "field"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "not": {
+                      "anyOf": [
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "reference"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "value"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "footprint"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "x_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "y_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "rotation_deg"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "side"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "component_id"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        }
+                      ]
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
                   "test_netlist": {
                     "type": "boolean"
                   },
@@ -15087,6 +15232,158 @@
                 "type": "object"
               }
             ]
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "placement_columns": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "enum": [
+                    "reference",
+                    "value",
+                    "footprint",
+                    "x_mm",
+                    "y_mm",
+                    "rotation_deg",
+                    "side",
+                    "component_id"
+                  ],
+                  "type": "string"
+                },
+                "title": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "field"
+              ],
+              "type": "object"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "not": {
+              "anyOf": [
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "reference"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "value"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "footprint"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "x_mm"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "y_mm"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "rotation_deg"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "side"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "component_id"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                }
+              ]
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "recipe": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
           },
           "variant": {
             "oneOf": [
@@ -15413,6 +15710,148 @@
                         "type": "object"
                       }
                     ]
+                  },
+                  "placement_columns": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "field": {
+                          "enum": [
+                            "reference",
+                            "value",
+                            "footprint",
+                            "x_mm",
+                            "y_mm",
+                            "rotation_deg",
+                            "side",
+                            "component_id"
+                          ],
+                          "type": "string"
+                        },
+                        "title": {
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "field"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "not": {
+                      "anyOf": [
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "reference"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "value"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "footprint"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "x_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "y_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "rotation_deg"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "side"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "component_id"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        }
+                      ]
+                    },
+                    "type": "array",
+                    "uniqueItems": true
                   },
                   "test_netlist": {
                     "type": "boolean"
@@ -23198,9 +23637,17 @@
             "minimum": 1,
             "type": "integer"
           },
+          "keep_start_spacing": {
+            "type": "boolean"
+          },
           "layer": {
             "format": "uuid",
             "type": "string"
+          },
+          "pair_gap_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
           },
           "sideways_steps": {
             "items": {
@@ -23287,6 +23734,22 @@
             },
             "maxItems": 32,
             "minItems": 2,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "wide_gap_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "wide_starts": {
+            "items": {
+              "maximum": 31,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 32,
+            "minItems": 1,
             "type": "array",
             "uniqueItems": true
           },
@@ -29550,6 +30013,148 @@
                       }
                     ]
                   },
+                  "placement_columns": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "field": {
+                          "enum": [
+                            "reference",
+                            "value",
+                            "footprint",
+                            "x_mm",
+                            "y_mm",
+                            "rotation_deg",
+                            "side",
+                            "component_id"
+                          ],
+                          "type": "string"
+                        },
+                        "title": {
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "field"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "not": {
+                      "anyOf": [
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "reference"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "value"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "footprint"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "x_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "y_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "rotation_deg"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "side"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "component_id"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        }
+                      ]
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
                   "test_netlist": {
                     "type": "boolean"
                   },
@@ -32432,6 +33037,32 @@
         "type": "object"
       }
     },
+    "project.export_variant_matrix": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "project.import_altium_schematic": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 8388608,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
     "project.import_kicad_schematic": {
       "params": {
         "additionalProperties": false,
@@ -33171,6 +33802,61 @@
         "type": "object"
       }
     },
+    "rules.export_set": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "rules.import_set": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "apply_looser_limits": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "document": {
+            "required": [
+              "format",
+              "name",
+              "source_board"
+            ],
+            "type": "object"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remove_missing": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "document",
+          "acceptance"
+        ],
+        "type": "object"
+      }
+    },
     "rules.inspect": {
       "params": {
         "additionalProperties": false,
@@ -33184,6 +33870,35 @@
         "additionalProperties": false,
         "properties": {},
         "required": [],
+        "type": "object"
+      }
+    },
+    "rules.preview_set_import": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "apply_looser_limits": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "document": {
+            "required": [
+              "format",
+              "name",
+              "source_board"
+            ],
+            "type": "object"
+          },
+          "remove_missing": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "document"
+        ],
         "type": "object"
       }
     },

@@ -2051,6 +2051,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Composed pin-number column list and optional separator (#916).
             crate::library::sources::PREVIEW_PIN_TABLE => {
+                // Optional captured symbol for the pin-table re-import difference preview.
+                assert_eq!(props.remove("item"), Some(json!({"type": "object"})), "{name}");
                 let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
                 assert_eq!(mapping.remove("number_separator"), Some(json!({"type": "string", "maxLength": 8})));
                 let col = json!({"type": "integer", "minimum": 0, "maximum": 63});
@@ -2126,6 +2128,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("recipe").is_some());
                 // The optional bare-board test netlist (#1425) adds one switch to the export settings.
                 let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(configuration.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
                 assert_eq!(configuration.remove("test_netlist"), Some(json!({"type": "boolean"})));
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
@@ -2134,6 +2137,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             // The saved export settings take the same optional test netlist switch (#1425).
             crate::SET_OUTPUT_RECIPE => {
                 let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(content.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
                 assert_eq!(content.remove("test_netlist"), Some(json!({"type": "boolean"})));
             }
             // Optional solder mask entries added to the shared stackup schema (#907) and optional

@@ -127,7 +127,7 @@ the project, its unsaved marker and Undo stay as they are.
 
 The app bar shows the project name and an unsaved marker beside **Undo**, **Redo**, and **Save** (**Download** in the
 browser). The gear (or **Ctrl+,**) opens **Preferences**, with
-pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, units), Navigation (whether the wheel
+pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, hatched unconfirmed previews, units), Navigation (whether the wheel
 zooms or pans, zoom direction, speed and anchor, and how middle- and right-button drag behave), Views (selection following),
 a list of Shortcuts and, on the desktop, the AI page for the Assistant. The
 [schematic keyboard shortcuts](schematic/keyboard-shortcuts.md) page inventories the
@@ -254,6 +254,28 @@ color** changes the schematic editing surface. Both colours follow the active
 theme until overridden, with separate light/dark choices. **Use theme** clears
 an override. These preferences do not change page geometry, snapping, project
 files or Undo.
+
+Under **Appearance → Canvas**, **Hatch previews** is off by default so existing
+preview styling stays unchanged. Hover over the checkbox for a routing example. Turn it on to
+distinguish geometry across three states in PCB Layout, the Schematic Editor,
+and the Footprint and Symbol Editors:
+
+- **Solid (unchanged):** already-placed geometry, including already-fixed
+  segments and vertices of an in-progress track route, multi-vertex drawing,
+  wire or bus polyline.
+- **Hatched:** unconfirmed preview geometry that will be placed on the next
+  click (active track route sections, numeric-radius and circular-guide arcs
+  with their tangent leads, previewed vias, unconfirmed board
+  drawings/outlines/zones (including moved or pasted circles),
+  footprint placement/move/paste/drag and shove
+  previews, schematic wire/bus/bus entry/label/sheet/symbol/clipboard and
+  move previews, and footprint/symbol editor drawing and placement previews).
+- **Dimmed:** unhatched low-opacity preview for trailing geometry excluded from
+  the immediate click (such as sections 2+ and trailing vias while holding
+  **Shift** or hovering **Place next section** during track routing).
+
+The setting is saved with your personal preferences and never changes project
+files or placed colors.
 
 In PCB layout, wheel and pinch zoom go up to 64× for close inspection of copper
 and clearances. **Fit board** returns to the whole board.
@@ -739,7 +761,9 @@ value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
 inch suffixes; bare numbers use the current display unit. Changing display units
 reformats valid drafts without applying or rounding away their stored coordinates.
 **Apply changes** commits all fields in one undo
-step. **More properties**, **E** over the body or away from text with one symbol selected,
+step. For a capacitor, or a part that capacitors are tied to, **Placement constraints**
+shows its [decoupling ties](pcb/decoupling.md#in-properties).
+**More properties**, **E** over the body or away from text with one symbol selected,
 or a double-click on the body opens the expanded form. **General** combines
 reference, value, field visibility, datasheet, description, manufacturer,
 manufacturer part number and named custom fields;
@@ -859,7 +883,7 @@ the circuit into view and **Nets** to open the Net Inspector.
 
 ### Component table
 
-**Analyze → Reports → Fields** opens a table of every physical component, one row
+In the schematic, **Capture → Modify → Edit Component Fields** opens a table of every physical component, one row
 each: a multi-unit part is one row. Columns show the reference, value, footprint,
 manufacturer, part number and datasheet, then the description and custom fields used in
 the project, grouped by name. A custom field named like a standard column, such as a custom
@@ -867,11 +891,19 @@ the project, grouped by name. A custom field named like a standard column, such 
 and the preview. The filter keeps rows whose cells contain every typed word;
 clicking a header sorts by that column, A to Z, Z to A, then back to project order. Filter
 and sort change only the display, never the saved project. Click a row to select it,
-**Shift**-click to select a range and **Ctrl**-click to add or remove one. To edit, choose
-a **Field**, type the **New value** or pick a footprint. An empty value removes an
+**Shift**-click to select a range and **Ctrl**-click to add or remove one.
+
+Double-click a text cell or press **Enter** on it to edit just that cell. **Enter** commits
+and **Escape** cancels. To copy a value, click the source cell, **Shift**-click the last row,
+then right-click a selected cell in that column and choose **Fill down**. Or choose **Set
+value for selection**, type in the cell and press **Enter** to preview the group edit.
+You can also choose a **Field** below the table and type the **New value** or pick a footprint. An empty value removes an
 optional field and its saved appearance on every unit. Reference and Value require
-nonempty text. **Preview** lists every change, old and new, on the selected rows the filter shows;
-hidden rows are never edited, and changing the filter, selection, field or value drops the
+nonempty text. **Preview** lists the old and new values for the selected rows the filter shows.
+
+Expand **Find and Replace** to replace literal, case-sensitive text in the chosen field
+across **all shown rows**, regardless of selection. Choose **Preview replacements in shown rows**
+to review each change. Hidden rows are never edited, and changing the filter, selection, field or value drops the
 preview. **Apply** commits the previewed edit as one undo step and
 **Cancel** discards it. A duplicate reference, a footprint whose pins and pads do not match,
 or an edit made elsewhere since the preview is refused with the reason, and nothing changes.
@@ -1322,6 +1354,11 @@ sections that follow, also within a route; at 90°, **/** flips whether the vert
 first. The routing menu has the same switch as **90° corners**, and **Router Settings** as **Track
 corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
+
+Near the horizontal or vertical line through the centre of the nearest visible pad the route can end
+on, the pointer moves onto that line and the line is shown dashed, so the last run enters the pad straight.
+This works for a route started on a pad. Hold **Ctrl**, or turn **Snap to grid**
+off, to place a point freely.
 
 **Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
 **.** and **,** make it larger and smaller, and so does the wheel over the canvas with
