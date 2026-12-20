@@ -211,6 +211,8 @@ pub(super) struct Overlays<'a> {
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
+    /// The test points that the open form would mark.
+    pub(super) test_points: Option<&'a crate::board_test_points::Edit>,
     /// The new routes of an open Straighten Tracks review.
     pub(super) straighten: Option<&'a crate::board_straighten::Edit>,
     /// Changes since an earlier version of the board.
@@ -923,7 +925,15 @@ pub(super) fn show(
     // Copper off the active layer is painted first: inactive fills, tracks and single-layer lands,
     // then the active fill, active tracks and the remaining pads.
     let dim_inactive = state.dim_inactive_layers();
-    let fill_pass = |on_active| crate::board_fills::Pass { active: active_copper, on_active, dim_inactive };
+    let pour_highlight = state.pour_inspector.active_highlight().filter(|hl| {
+        project.zones().iter().any(|zone| zone.id == hl.zone && zone.on_layer(hl.layer)) && project.layers().iter().any(|layer| layer.id == hl.layer)
+    });
+    let fill_pass = |on_active| crate::board_fills::Pass {
+        active: active_copper,
+        on_active,
+        dim_inactive,
+        highlighted: pour_highlight.map(|key| (key.zone, key.layer)),
+    };
     crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false));
     // A transform committed in this frame is painted at its new pose. The engine applies it after
     // this pass, so painting the stored pose here would make the footprint spring back for a frame.
@@ -1016,6 +1026,18 @@ pub(super) fn show(
         appearance,
         None,
     );
+    if let Some(hl) = pour_highlight
+        && let Some(zone) = project.zones().iter().find(|zone| zone.id == hl.zone && zone.on_layer(hl.layer))
+        && let Some(layer) = project.layers().into_iter().find(|layer| layer.id == hl.layer)
+    {
+        let base = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(project, &layer));
+        let outer: Vec<_> = zone.points.iter().map(|pt| camera.screen(*pt, rect)).collect();
+        board::pour_highlight_outline(&p, outer, base);
+        for hole in &zone.holes {
+            let ring: Vec<_> = hole.iter().map(|pt| camera.screen(*pt, rect)).collect();
+            board::pour_highlight_outline(&p, ring, base);
+        }
+    }
     if let Some(preview) = outline_preview {
         crate::board_outline_corners::paint_canvas_preview(&p, rect, camera, preview);
     }
@@ -1276,6 +1298,9 @@ pub(super) fn show(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
+    }
+    if let Some(edit) = overlays.test_points {
+        edit.paint_canvas(&p, rect, camera);
     }
     if let Some(review) = overlays.straighten {
         review.paint_canvas(&p, rect, camera, &state.hidden_layers);

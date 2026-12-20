@@ -260,6 +260,49 @@ fn tight_copies_report_their_findings() {
     assert_eq!(find(0), (count, Vec::new()));
 }
 
+/// A part that only shared rails connect is suggested by where it is drawn: at the same offset
+/// from the copy as from the source block. The suggestion can be used as a pair, and one drawn
+/// elsewhere gets none.
+#[test]
+fn parts_on_shared_rails_are_suggested_by_their_place_in_the_schematic() {
+    let mut session = fixture(3, false, false);
+    let first = session.project().unwrap().symbols.len();
+    // Beside channels 1 and 2 alike, and out of place beside channel 3.
+    for (x_nm, y_nm) in [(5 * MM, 20 * MM), (35 * MM, 20 * MM), (65 * MM, 25 * MM)] {
+        run(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":y_nm})).unwrap();
+    }
+    let added: Vec<_> = session.project().unwrap().symbols[first..].iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    for (index, (symbol, component)) in (0_i64..).zip(&added) {
+        let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+        let fields = json!({"symbol":symbol,"reference":format!("R{}", 10 + index),"value":"47"});
+        run(&mut session, crate::SET_SYMBOL_FIELDS, fields).unwrap();
+        let component = format!("component-{component}");
+        let assign = json!({"component":component,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}});
+        run(&mut session, crate::ASSIGN_FOOTPRINT, assign).unwrap();
+        run(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":index * 8 * MM,"y_nm":40 * MM})).unwrap();
+        for (terminal, net) in [(0, "VCC"), (1, "GND")] {
+            let project = session.project().unwrap();
+            let placed = project.symbols.iter().find(|placed| placed.id() == *symbol).unwrap();
+            let at = project.terminal_position(placed.terminals()[terminal]).unwrap();
+            run(&mut session, crate::net_labels::ADD, json!({"name":net,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm})).unwrap();
+        }
+    }
+    run(&mut session, crate::INITIALIZE_UPDATE_BASELINE, json!({})).unwrap();
+    let ids = footprints(&session);
+    let source = [&ids[0], &ids[1], &ids[2], &ids[9]];
+    let found = session.execute(super::super::MATCH_BLOCK_TARGETS, &json!({"footprints":source})).unwrap()["block"]["targets"].clone();
+    assert_eq!(found.as_array().unwrap().len(), 2, "{found:#}");
+    assert_eq!(found[0]["undecided"], json!([{"source":ids[9],"reference":"R10","suggested":ids[10],"suggested_reference":"R11"}]));
+    assert_eq!(found[1]["undecided"], json!([{"source":ids[9],"reference":"R10"}]));
+
+    let mut parts =
+        found[0]["parts"].as_array().unwrap().iter().map(|pair| json!({"source":pair["source"],"target":pair["target"]})).collect::<Vec<_>>();
+    parts.push(json!({"source":ids[9],"target":ids[10]}));
+    let copy = json!({"items":{"footprints":source},"targets":[{"parts":parts}]});
+    assert_eq!(run(&mut session, COPY_BLOCK_LAYOUT, copy).unwrap()["block_layout"]["targets"][0]["unpaired"], json!([]));
+}
+
 /// A new track beside other copper is named after its source and target, so a dry run reports the
 /// same findings as the copy itself. New IDs are random, so several copies are compared.
 #[test]
