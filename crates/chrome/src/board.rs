@@ -527,7 +527,8 @@ pub fn drawing_target(p: &Painter, point: Pos2) {
     p.circle_stroke(point, 5., Stroke::new(1., canvas_scheme::active().selection));
 }
 
-/// Indicate the reference for a snapped outline axis using the canvas selection accent.
+/// Draw the dashed line that a snapped point shares with its reference `points[0]`, which gets a ring,
+/// in the canvas selection accent. Outline points and free points of a route use it.
 pub fn drawing_alignment(p: &Painter, points: [Pos2; 2]) {
     let extension = (points[1] - points[0]).normalized() * 16.;
     let stroke = Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.7));

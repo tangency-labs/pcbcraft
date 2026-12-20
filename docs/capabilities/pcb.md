@@ -311,9 +311,12 @@
   [Interactive pair routing](../pcb/route-planning.md#interactive-pair-routing).
 - `pcb.route_bundle` routes 2 to 32 nets side by side along a 45° centerline at a constant gap,
   from pads, vias or track ends and optionally out to matching ends, in one undo step. Orders
-  that would cross, too-tight bends and copper within clearance are refused. Bends can be
+  that would cross, too-tight bends and copper within clearance are refused. Saved differential
+  pairs in the bundle can keep a gap of their own, chosen nets can get a wider one on both sides, and the
+  tracks can keep the spacing of their starts until they close up for their ends. Bends can be
   arcs about one centre, and a segment can step sideways. **Route › Track group** (Shift+X) drives it
-  from the canvas: pick the pads, click centerline vertices and finish on the far pads. No layer
+  from the canvas: pick the pads, click centerline vertices and finish on the far pads; its canvas menu keeps the
+  spacing of the pads or widens the gap around a net. No layer
   changes yet. See [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 - `pcb.resolve_bus_connections` resolves a schematic bus label by name (or sheet and label ID) to
   its board-side member airwires (`{footprint, pad, at}`) and pads (`{footprint, pad}`) in written

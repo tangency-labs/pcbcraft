@@ -70,6 +70,7 @@ pub use board::assembly::bom::{
     check::{CHECK_BOM, Report as BomReport},
     compare::{COMPARE_BOM, Comparison as BomComparison},
 };
+pub use board::assembly::matrix::EXPORT_VARIANT_MATRIX;
 pub use board::assembly::variants::{
     CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, SET_VARIANT_SUBSTITUTION,
 };
@@ -501,6 +502,8 @@ enum ParamKind {
     TrackPath,
     /// The pads, vias or track ends a bundle route starts from or ends at, one per net.
     BundleJoints,
+    /// Indices of entries in a bundle route's `starts`.
+    BundleStartIndices,
     PreviousRoute,
     TrackWidth,
     TrackSegmentWidths,
@@ -1003,6 +1006,7 @@ impl ParamKind {
             Self::TrackId => non_nil_uuid_schema(),
             Self::TrackPath => board::track::path_schema(),
             Self::BundleJoints => board::track::bundle_route::joints_schema(),
+            Self::BundleStartIndices => board::track::bundle_route::start_indices_schema(),
             Self::ArcTracks => board::arc::schema(),
             Self::ArcIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
@@ -1755,6 +1759,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::BundleJoints if board::track::bundle_route::valid_joints(value) => Ok(()),
+            Self::BundleStartIndices if board::track::bundle_route::valid_start_indices(value) => Ok(()),
             Self::PreviousRoute
                 if value
                     .as_array()
@@ -2265,6 +2270,7 @@ impl ParamKind {
             Self::ViaArrayRadius => Err("must be a positive whole number of nanometers within the board coordinate range"),
             Self::TrackPath => Err("must contain 2–256 bounded vertices"),
             Self::BundleJoints => Err("must list 2 to 32 different pads, vias or track ends"),
+            Self::BundleStartIndices => Err("must list 1 to 32 different indices of entries in starts, counted from 0"),
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackSegmentWidths => Err("must contain 1–255 track widths from 10000 to 10000000 nanometers"),
@@ -6132,6 +6138,30 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::CopperGap,
             },
             Param {
+                name: "pair_gap_nm",
+                required: false,
+                summary: "Edge-to-edge gap between the two nets of each saved differential pair in the bundle, in integer nanometers; gap_nm then separates the pairs and single tracks. Both nets must lie in neighbouring lanes. Omit to use gap_nm between all neighbours",
+                kind: ParamKind::CopperGap,
+            },
+            Param {
+                name: "wide_starts",
+                required: false,
+                summary: "Nets to lay wide_gap_nm from their neighbours on both sides, such as a clock or strobe: their indices in starts, counted from 0. With pair_gap_nm, either net of a saved differential pair stands for the pair, whose own gap stays pair_gap_nm",
+                kind: ParamKind::BundleStartIndices,
+            },
+            Param {
+                name: "wide_gap_nm",
+                required: false,
+                summary: "Edge-to-edge gap on both sides of each net in wide_starts, in integer nanometers, in place of gap_nm; needs wide_starts",
+                kind: ParamKind::CopperGap,
+            },
+            Param {
+                name: "keep_start_spacing",
+                required: false,
+                summary: "Keep neighbouring tracks as far apart as their starts, measured across the first segment, until they close up for their ends. Starts closer together than the gap asked for spread to that gap, and a pair with pair_gap_nm closes up to it. Omit to close up to the gaps right after the starts",
+                kind: ParamKind::Flag,
+            },
+            Param {
                 name: "width_nm",
                 required: false,
                 summary: "Width of every track in integer nanometers; omit to use each net's preferred width",
@@ -7387,6 +7417,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     },
     board::assembly::bom::BOM_COMMAND,
     board::assembly::bom::EXPORT_COMMAND,
+    Command {
+        id: EXPORT_VARIANT_MATRIX,
+        title: "Export Assembly Variant Matrix",
+        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
+        params: &[],
+    },
     board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
@@ -9476,6 +9512,7 @@ impl Session {
             | part_instances::model_storage::SET_MODEL_STORAGE
             | BOM
             | EXPORT_BOM
+            | EXPORT_VARIANT_MATRIX
             | CHECK_BOM
             | COMPARE_BOM
             | PREVIEW_ASSEMBLY_PROFILE
@@ -10007,6 +10044,10 @@ impl Session {
         if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
             self.validate_project_command(id, params)?;
             return self.preview_variant(id, params);
+        }
+        if id == EXPORT_VARIANT_MATRIX {
+            self.validate_project_command(id, params)?;
+            return self.export_variant_matrix();
         }
         if id == BOM || id == EXPORT_BOM {
             self.validate_project_command(id, params)?;
@@ -11668,6 +11709,9 @@ impl Session {
             part_instances::model_storage::SET_MODEL_STORAGE => self.set_model_storage(params)?,
             INSPECT_VARIANTS => {
                 self.inspect_variants()?;
+            }
+            EXPORT_VARIANT_MATRIX => {
+                self.export_variant_matrix()?;
             }
             BOM | EXPORT_BOM => {
                 self.bom_report(id, params)?;

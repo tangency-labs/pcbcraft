@@ -739,7 +739,7 @@ fn converges_at_pads(track: &[Point]) -> bool {
 /// The gap a pair starts with where no choice was made: the copper clearance, or
 /// [`FALLBACK_GAP_NM`] where the rules allow zero, a gap `pcb.route_pair` refuses. The clearance
 /// itself, zero included, still sets the halo and the checks.
-fn default_gap(clearance_nm: i64) -> i64 {
+pub(super) fn default_gap(clearance_nm: i64) -> i64 {
     if clearance_nm > 0 { clearance_nm } else { FALLBACK_GAP_NM }
 }
 
@@ -944,12 +944,12 @@ fn target_at(
 /// The pointer's free centerline point: the grid point (see [`grid_from`]) moved onto the middle of
 /// a pair of end pads, or onto the horizontal or vertical line through one or through the middle of
 /// the start pads, when the pointer is within [`SNAP_PX`] of it on screen, so the pair leaves its
-/// start pads and runs into its end pads straight. With `snap_to_grid` false (Ctrl held) the exact
+/// start pads and runs into its end pads straight. With `snap_to_grid` false (Ctrl held) or snapping off in the pane the exact
 /// pointer position is used.
 fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> (Point, (bool, bool)) {
     let start = draft.start.midpoint();
     let at = grid_from(pointer, camera, rect, start, snap_to_grid);
-    if !snap_to_grid {
+    if !snap_to_grid || !camera.snap_enabled() {
         return (at, (false, false));
     }
     let (aligned, axes) = to_middles(pointer, camera, rect, at, (&draft.middles, &[start]));
@@ -961,7 +961,7 @@ fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to
 /// keeping its other coordinate; unchanged when none is that near. A point of `lines` is never
 /// snapped onto, only lined up with. Distances are measured on screen from the pointer, so a
 /// rotated or mirrored view aligns the same way.
-fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> (Point, (bool, bool)) {
+pub(super) fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> (Point, (bool, bool)) {
     let near = |point: Point| camera.screen(point, rect).distance(pointer);
     if let Some(middle) = middles.iter().copied().filter(|middle| near(*middle) <= SNAP_PX).min_by(|a, b| near(*a).total_cmp(&near(*b))) {
         return (middle, (true, true));
@@ -1555,8 +1555,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             for middle in draft.middles.iter().chain([&start]).filter(|middle| {
                 *middle != aim && ((middle.x_nm == at.x_nm && aim.x_nm == at.x_nm) || (middle.y_nm == at.y_nm && aim.y_nm == at.y_nm))
             }) {
-                pcbcraft_chrome::board::airwire(painter, camera.screen(*aim, rect), camera.screen(*middle, rect));
-                pcbcraft_chrome::board::drawing_target(painter, camera.screen(*middle, rect));
+                pcbcraft_chrome::board::drawing_alignment(painter, [camera.screen(*middle, rect), camera.screen(*aim, rect)]);
             }
         }
         for pad in [&draft.start.positive, &draft.start.negative].into_iter().chain(end.into_iter().flat_map(|end| [&end.positive, &end.negative])) {

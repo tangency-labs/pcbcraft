@@ -221,6 +221,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | crate::schematic::sheet_inspect::INSPECT_SHEET
             | crate::BOM
             | crate::CHECK_BOM
+            | crate::EXPORT_VARIANT_MATRIX
             | crate::COMPARE_BOM
             | crate::decoupling::INSPECT
             | crate::erc::voltage_rating::INSPECT => json!({}),
