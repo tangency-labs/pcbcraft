@@ -376,6 +376,7 @@ fn package_publish_busy_slot_refuses_second_publish_and_reports_outcomes() {
 
 #[cfg(target_os = "linux")]
 #[test]
+/// Reject the working folder, its descendants and aliases; allow a sibling or an unset root.
 fn package_destinations_exclude_the_working_folder_and_aliases() {
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("working");

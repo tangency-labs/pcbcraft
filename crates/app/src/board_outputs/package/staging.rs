@@ -145,20 +145,25 @@ pub(super) struct DirMount {
 }
 
 impl DirMount {
+    /// Capture the open directory's mount ID and fallback device; propagate lookup errors.
     pub(super) fn from_fd(dir_fd: &File, dir_stat: &Stat) -> io::Result<Self> {
         Ok(Self { mnt_id: mount_id_of_fd(dir_fd)?, dev: dir_stat.st_dev })
     }
 
     #[cfg(test)]
+    /// Supply a mount ID or device-only fallback for tests.
     pub(super) fn from_raw(mnt_id: Option<u64>, dev: u64) -> Self {
         Self { mnt_id, dev }
     }
 
     #[cfg(test)]
+    /// Return the optional captured mount ID for test assertions.
     pub(super) fn mnt_id(self) -> Option<u64> {
         self.mnt_id
     }
 
+    /// Compare a named child without following links. Use its device only if the parent lacks
+    /// a mount ID; propagate lookup errors and reject a missing child ID otherwise.
     pub(super) fn matches_entry(&self, dir_fd: &File, name: &OsStr, entry_dev: u64) -> io::Result<bool> {
         match self.mnt_id {
             Some(expected) => Ok(mount_id_at(dir_fd, name)? == Some(expected)),
@@ -166,6 +171,7 @@ impl DirMount {
         }
     }
 
+    /// Compare an open member by mount ID, propagating errors, or by device for a device-only parent.
     pub(super) fn matches_fd(&self, fd: &File, fd_dev: u64) -> io::Result<bool> {
         match self.mnt_id {
             Some(expected) => Ok(mount_id_of_fd(fd)? == Some(expected)),
@@ -174,6 +180,7 @@ impl DirMount {
     }
 }
 
+/// Read the open file's mount ID. Missing support or EPERM yields None; other errors propagate.
 fn mount_id_of_fd(fd: &File) -> io::Result<Option<u64>> {
     match statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
         Ok(stx) if stx.stx_mask & StatxFlags::MNT_ID.bits() != 0 => Ok(Some(stx.stx_mnt_id)),
@@ -182,6 +189,8 @@ fn mount_id_of_fd(fd: &File) -> io::Result<Option<u64>> {
     }
 }
 
+/// Query a directory entry without following links. Missing support or EPERM yields None;
+/// other errors, including disappearance of the entry, propagate.
 fn mount_id_at(dir_fd: &File, name: &OsStr) -> io::Result<Option<u64>> {
     match statx(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID) {
         Ok(stx) if stx.stx_mask & StatxFlags::MNT_ID.bits() != 0 => Ok(Some(stx.stx_mnt_id)),
@@ -427,6 +436,7 @@ fn stat_at(parent_fd: &File, name: &str) -> io::Result<Option<Stat>> {
     stat_at_os(parent_fd, OsStr::new(name))
 }
 
+/// Stat a native name relative to the parent without following links. Only ENOENT yields None.
 fn stat_at_os(parent_fd: &File, name: &OsStr) -> io::Result<Option<Stat>> {
     match statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => Ok(Some(stat)),

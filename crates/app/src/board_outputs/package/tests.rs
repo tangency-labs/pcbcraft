@@ -42,11 +42,29 @@ const COLLABORATIVE_UMASK_PROBE: &str = "PCBCRAFT_FAB_TEST_COLLABORATIVE_UMASK";
 fn private_parent() -> io::Result<tempfile::TempDir> {
     let dir = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir()?;
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    isolate_test_parent(dir.path())?;
     Ok(dir)
 }
 
+#[cfg(target_os = "linux")]
+/// Remove inherited ACL state from a temporary parent; tolerate unsupported attributes and
+/// propagate unexpected filesystem errors.
+pub(crate) fn isolate_test_parent(path: &Path) -> io::Result<()> {
+    match lremovexattr(path, ACL) {
+        Ok(()) | Err(Errno::NODATA) => {}
+        Err(Errno::NOTSUP) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let mut names = vec![0_u8; llistxattr_query(path)?];
+    if !names.is_empty() {
+        let used = llistxattr(path, names.as_mut_slice())?;
+        assert!(!names[..used].split(|byte| *byte == 0).any(|name| name == ACL.as_bytes()));
+    }
+    Ok(())
+}
+
 /// Build the package fixture's board through shared commands and return its recipe content.
-fn fixture() -> (Session, Value) {
+fn fixture(drill: bool) -> (Session, Value) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
@@ -64,7 +82,7 @@ fn fixture() -> (Session, Value) {
         )
         .unwrap();
     let content = json!({"board":target.board,"name":"Package fixture","units":"mm","file_stem":"proto",
-        "gerber_layers":[outline,copper],"drill":true,"origin":{"kind":"point","x_nm":0,"y_nm":0}});
+        "gerber_layers":[outline,copper],"drill":drill,"origin":{"kind":"point","x_nm":0,"y_nm":0}});
     (session, content)
 }
 
@@ -75,7 +93,11 @@ fn set_recipe(session: &mut Session, content: &Value) {
 
 /// Generate two distinct packages for replacement tests, with an edit between captures.
 fn runs() -> (GeneratedRun, GeneratedRun) {
-    let (mut session, mut content) = fixture();
+    runs_with_drills(true)
+}
+
+fn runs_with_drills(drill: bool) -> (GeneratedRun, GeneratedRun) {
+    let (mut session, mut content) = fixture(drill);
     let mut capture = |stem| {
         content["file_stem"] = json!(stem);
         set_recipe(&mut session, &content);
@@ -116,7 +138,7 @@ fn captured_recipe_publishes_byte_identical_packages_and_manifests() {
         persistence::{decode_documents, encode_documents},
     };
 
-    let (mut authored, content) = fixture();
+    let (mut authored, content) = fixture(true);
     authored
         .apply(ADD_VIA, &json!({"board":content["board"],"at":{"x_nm":2_000_000,"y_nm":3_000_000},"expected_revision":authored.revision()}))
         .unwrap();
@@ -278,15 +300,6 @@ fn publish_accepts_user_attributes_on_staged_and_prior_packages() -> io::Result<
 #[cfg(target_os = "linux")]
 #[test]
 fn publish_refuses_posix_acl_on_staged_or_prior_package() -> io::Result<()> {
-    // Linux POSIX ACL xattr v2, little-endian. An owner-only default ACL is
-    // enough: even without additional grants, it is an inheritance policy.
-    const ACL: &str = "system.posix_acl_default";
-    const OWNER_ONLY_DEFAULT: [u8; 28] = [
-        2, 0, 0, 0, // version
-        1, 0, 7, 0, 255, 255, 255, 255, // owner: rwx, no qualifier
-        4, 0, 0, 0, 255, 255, 255, 255, // group: ---
-        32, 0, 0, 0, 255, 255, 255, 255, // other: ---
-    ];
     let (old, new) = runs();
     let dir = private_parent()?;
     let destination = dir.path().join("fab");
@@ -714,6 +727,46 @@ fn corrupt_prior_provenance_refuses_replacement() {
     }
 }
 
+/// Exercise both engine generations: older records omitted the census even for drill jobs.
+#[cfg(target_os = "linux")]
+#[test]
+fn drill_census_is_optional_but_strict_when_present() {
+    let census = json!({
+        "matched": true, "board_plated_total": 1, "file_plated_total": 1,
+        "board_non_plated_total": 0, "file_non_plated_total": 0,
+        "entries": [{"plating": "plated", "tool": 1, "diameter_nm": 350000, "diameter_mm": "0.350", "board_count": 1, "file_count": 1}],
+        "mismatches": []
+    });
+    for drill in [false, true] {
+        let (old, new) = runs_with_drills(drill);
+        let dir = private_parent().unwrap();
+        let destination = dir.path().join("fab");
+        publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
+        publish_package_folder(&destination, &new, PackageMode::Replace).unwrap();
+        let mut record = serde_json::to_value(new.record()).unwrap();
+        let mut bad_entry = census.clone();
+        bad_entry["entries"][0]["plating"] = json!("unknown");
+        let mut extra = census.clone();
+        extra["unexpected"] = json!(true);
+        for bad in [json!([]), json!({}), bad_entry, extra] {
+            record["drill_census"] = bad;
+            fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+            let before = read_package(&destination);
+            let error = publish_package_folder(&destination, &old, PackageMode::Replace).unwrap_err();
+            assert!(error.contains("Incomplete or invalid fabrication provenance"), "{error}");
+            assert_eq!(read_package(&destination), before);
+        }
+        record["drill_census"] = if drill { census.clone() } else { json!(null) };
+        fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+        publish_package_folder(&destination, &old, PackageMode::Replace).unwrap();
+        let mut legacy = serde_json::to_value(old.record()).unwrap();
+        legacy.as_object_mut().unwrap().remove("drill_census");
+        fs::write(destination.join(MANIFEST), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        publish_package_folder(&destination, &new, PackageMode::Replace).unwrap();
+        assert_eq!(read_package(&destination), expected(&new));
+    }
+}
+
 /// A prior package exported for an assembly variant records its build in the manifest. Replace
 /// still recognizes it as the same project, board and recipe; a malformed build ID is refused.
 #[cfg(target_os = "linux")]
@@ -839,12 +892,29 @@ fn exchange_never_widens_the_prior_posix_modes() {
     fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+const ACL: &str = "system.posix_acl_default";
+// Linux POSIX ACL xattr v2: owner rwx, group and other denied.
+#[cfg(target_os = "linux")]
+const OWNER_ONLY_DEFAULT: [u8; 28] = [
+    2, 0, 0, 0, // version
+    1, 0, 7, 0, 255, 255, 255, 255, // owner
+    4, 0, 0, 0, 255, 255, 255, 255, // group
+    32, 0, 0, 0, 255, 255, 255, 255, // other
+];
+
 /// Exercise positive fixtures and the shared-parent guard under a collaborative `0002` umask
 /// in an isolated child process, never changing the parallel test runner's process umask.
 #[cfg(target_os = "linux")]
 #[test]
 fn package_tests_hold_under_collaborative_umask() {
+    let scratch = private_parent().unwrap();
+    match lsetxattr(scratch.path(), ACL, &OWNER_ONLY_DEFAULT, XattrFlags::CREATE) {
+        Ok(()) | Err(Errno::NOTSUP) => {}
+        Err(error) => panic!("Could not attach default ACL: {error}"),
+    }
     let mut child = Command::new("sh")
+        .env("TMPDIR", scratch.path())
         .args(["-c", "umask 0002; exec \"$@\"", "package-umask"])
         .arg(env::current_exe().unwrap())
         .args(["--ignored", "--exact", "board_outputs::package::tests::collaborative_umask_probe", "--nocapture"])
@@ -880,6 +950,19 @@ fn create_non_collision_rename_error_does_not_classify_as_destination_exists() {
     let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
     assert_eq!(publish_package_folder(&destination, &old, PackageMode::Create).unwrap(), PackagePublication::Published);
+
+    let staging_error = publish_with(
+        &destination,
+        &new,
+        PackageMode::Create,
+        None,
+        None,
+        |_, _| Err(io::ErrorKind::AlreadyExists.into()),
+        |_, _, _, _| panic!("staging failed before rename"),
+        File::sync_all,
+    )
+    .unwrap_err();
+    assert!(matches!(staging_error, PublishError::Failed(_)));
 
     let non_collision = publish_with(
         &destination,
@@ -1044,21 +1127,7 @@ fn collaborative_umask_probe() {
         return;
     }
     // Isolate the umask probe from any owner-only default POSIX ACL inherited from TMPDIR.
-    let acl_free = tempfile::tempdir().unwrap();
-    match lremovexattr(acl_free.path(), "system.posix_acl_default") {
-        Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
-        Err(error) => panic!("Could not remove default POSIX ACL from scratch parent: {error}"),
-    }
-    if let Ok(len) = llistxattr_query(acl_free.path())
-        && len != 0
-    {
-        let mut names = vec![0_u8; len];
-        let used = llistxattr(acl_free.path(), names.as_mut_slice()).unwrap();
-        assert!(
-            !names[..used].split(|byte| *byte == 0).any(|name| name == b"system.posix_acl_default"),
-            "scratch parent unexpectedly retained a default POSIX ACL"
-        );
-    }
+    let acl_free = private_parent().unwrap();
     let default_dir = tempfile::tempdir_in(acl_free.path()).unwrap();
     let default_mode = fs::metadata(default_dir.path()).unwrap().permissions().mode() & 0o777;
     assert_ne!(default_mode & 0o022, 0, "expected collaborative umask to leave group/other write bits on default tempdir, got {default_mode:#o}");

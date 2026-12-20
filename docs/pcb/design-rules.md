@@ -95,6 +95,11 @@ takes `expected_revision` and is one undo step. A refused edit changes nothing.
 
 To turn off live checking only, update the rule with `"enabled":{"live":false,"full":true}`.
 
+### Reusing rules on another project
+
+`rules.export_set` returns the design rules with the board rules and net classes as one file, and
+`rules.import_set` applies such a file to another project. See [Rule sets](../formats/rule-sets.md).
+
 ### Removing a class that a rule names
 
 `net_classes.remove` refuses a class that any rule scope names, even with

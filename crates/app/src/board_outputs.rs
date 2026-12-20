@@ -1,6 +1,6 @@
 //! Output export: one ZIP of fabrication files, or of the BOM and placement files, with their
-//! manifest, one BOM file (CSV, TSV, XLSX or HTML), which needs no board, or one assembly
-//! drawing PDF.
+//! manifest, one BOM file (CSV, TSV, XLSX or HTML), which needs no board, one assembly
+//! drawing PDF, or the board's layers as DXF.
 //!
 //! The UI thread captures the complete file bytes. A native worker selects and writes the
 //! destination; browser builds request one download instead. The editor allows one active
@@ -67,8 +67,12 @@ pub(super) enum Kind {
     Assembly,
     /// One BOM file from the BOM table.
     Bom,
+    /// Whole-project variant comparison, independent of BOM build choice.
+    Matrix,
     /// One assembly drawing PDF from Output Setup.
     Drawing,
+    /// One DXF drawing, or a ZIP of one drawing per layer.
+    Dxf,
     /// One fabrication drawing PDF from Output Setup.
     FabricationDrawing,
     /// One board statistics file from the statistics window.
@@ -86,7 +90,9 @@ impl Kind {
             Self::FabricationPackage => "fabrication package folder",
             Self::Assembly => "BOM and placement ZIP",
             Self::Bom => "BOM file",
+            Self::Matrix => "variant matrix CSV",
             Self::Drawing => "assembly drawing",
+            Self::Dxf => "DXF",
             Self::FabricationDrawing => "fabrication drawing",
             Self::Statistics => "board statistics",
             Self::Schematic => "schematic PDF",
@@ -101,7 +107,9 @@ impl Kind {
             Self::FabricationPackage => "fabrication export",
             Self::Assembly => "BOM and placement export",
             Self::Bom => "BOM export",
+            Self::Matrix => "variant matrix export",
             Self::Drawing => "assembly drawing export",
+            Self::Dxf => "DXF export",
             Self::FabricationDrawing => "fabrication drawing export",
             Self::Statistics => "board statistics export",
             Self::Schematic => "schematic PDF export",
@@ -119,6 +127,7 @@ pub(super) fn media_type(name: &str) -> &'static str {
         Some("html") => "text/html",
         Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         Some("pdf") => "application/pdf",
+        Some("dxf") => "image/vnd.dxf",
         _ => "application/zip",
     }
 }
@@ -179,6 +188,9 @@ pub(super) struct AutoReview {
 #[derive(Debug, Default)]
 pub(crate) struct Exports {
     pending: Option<Pending>,
+    /// A Create collision can offer Replace only while its original view and board remain current.
+    #[cfg(not(target_arch = "wasm32"))]
+    replacement_source: Option<(crate::editor_view::ViewId, Source)>,
     latest: Option<SavedFabrication>,
     /// Live working project folder coordinated between `ProjectFiles` adoption on the editor
     /// thread (`try_write`) and the folder worker's stage-through-commit window (`read`).
@@ -213,6 +225,14 @@ impl Exports {
         self.pending.as_ref().is_some_and(|pending| pending.kind == Kind::FabricationPackage)
     }
 
+    /// Revoke a possible collision prompt without cancelling the worker or losing its save result.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn retain_package_replacement(&mut self, current: impl FnOnce(crate::editor_view::ViewId, Source) -> bool) {
+        if self.replacement_source.is_some_and(|(view, source)| !current(view, source)) {
+            self.replacement_source = None;
+        }
+    }
+
     /// Try to acquire exclusive access to the coordinated working-folder boundary so the editor
     /// thread can adopt a completed project save without racing an in-progress folder commit.
     /// Returns `None` while the folder worker is inside its stage-through-commit section.
@@ -221,7 +241,13 @@ impl Exports {
         self.working_folder.try_write().ok()
     }
 
-    /// Publish the latest open working folder into the shared boundary if no folder commit holds it.
+    #[cfg(all(test, target_os = "linux"))]
+    /// Share the worker's project exclusion lock with synchronization tests.
+    pub(super) fn package_test_boundary(&self) -> std::sync::Arc<std::sync::RwLock<Option<PathBuf>>> {
+        self.working_folder.clone()
+    }
+
+    /// Publish the saved folder exclusion into the shared boundary if no folder commit holds it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn sync_working_folder(&self, root: Option<&Path>) {
         if let Ok(mut guard) = self.working_folder.try_write() {
@@ -240,6 +266,10 @@ impl Exports {
             Err(TryRecvError::Disconnected) => Err(SaveError::from(format!("The {} stopped before reporting its result.", pending.kind.export()))),
         };
         let Pending { kind, source, review, .. } = self.pending.take()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.replacement_source.take().is_none() && matches!(result, Ok(Outcome::PackageExists { .. })) {
+            return None;
+        }
         let result = result.map_err(|error| {
             if let Some(path) = error.replaced {
                 self.invalidate_destination(&path);
@@ -318,7 +348,7 @@ impl Exports {
         self.spawn(ctx, source.kind, Some(source), open_in_viewer && source.kind == Kind::Fabrication, name, archive.bytes().to_vec(), directory)
     }
 
-    /// Save one BOM file or assembly drawing (`kind`) under its suggested `name`, or request its
+    /// Save one BOM file, assembly drawing or DXF export (`kind`) under its suggested `name`, or request its
     /// browser download. Refuses while the export slot is busy; it never feeds the review.
     pub(super) fn start_file(
         &mut self,
@@ -351,6 +381,7 @@ impl Exports {
         self.idle()?;
         self.sync_working_folder(project_root.as_deref());
         let working_folder = std::sync::Arc::clone(&self.working_folder);
+        let source = Source { board: run.record().target, opening, kind: Kind::FabricationPackage };
         let (send, receive) = mpsc::sync_channel(1);
         #[cfg(test)]
         if let Some(chosen) = self.next_package_parent.take() {
@@ -384,6 +415,7 @@ impl Exports {
                 })
                 .map_err(|e| e.to_string())?;
         }
+        self.replacement_source = Some((view, source));
         self.pending = Some(Pending { kind: Kind::FabricationPackage, source: None, review: None, result: receive });
         Ok(())
     }
@@ -520,7 +552,9 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::FabricationPackage => return Err("Fabrication package folders publish through the folder worker.".to_owned().into()),
         Kind::Assembly => ("Save BOM and placement files", "Zip archive"),
         Kind::Bom => ("Save BOM", "BOM file"),
+        Kind::Matrix => ("Save variant matrix", "CSV file"),
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
+        Kind::Dxf => ("Save DXF", if extension == "dxf" { "DXF drawing" } else { "Zip archive" }),
         Kind::FabricationDrawing => ("Save fabrication drawing", "PDF document"),
         Kind::Statistics => ("Save board statistics", "Report file"),
         Kind::Schematic => ("Save schematic PDF", "PDF document"),

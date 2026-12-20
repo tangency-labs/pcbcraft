@@ -345,7 +345,7 @@ impl PcbApp {
             let properties = &mut self.views.active.schematic.properties;
             let bulk = properties.wire_appearance.as_ref().is_some_and(crate::net_appearance::Inspector::is_bulk);
             let mut parameter_change = None;
-            let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+            let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
                 ui,
                 egui::Id::unique(("selection_properties", self.views.host)),
                 "Properties",
@@ -378,6 +378,9 @@ impl PcbApp {
                     }
                 },
             );
+            if close {
+                self.properties_open = false;
+            }
             if collapse {
                 self.views.active.schematic.properties.collapsed = !self.views.active.schematic.properties.collapsed;
             }
@@ -416,6 +419,10 @@ impl PcbApp {
         let enabled = matches!(self.dialog, Dialog::None);
         let units = self.preferences.units;
         let footprint = self.package_label(&current.component);
+        let project = self.session.snapshot();
+        let view = self.views.active.id();
+        let ties_enabled = enabled && !self.files.busy() && !self.project_action_pending();
+        let mut constraints = crate::decoupling_ties::Outcome::default();
         let native_part = self
             .session
             .project()
@@ -451,7 +458,7 @@ impl PcbApp {
         let mut choose = false;
         let can_choose = !edit.changed();
         edit.set_units(units);
-        let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
             ui,
             egui::Id::unique(("selection_properties", self.views.host)),
             "Properties",
@@ -512,9 +519,18 @@ impl PcbApp {
                         place_unit = Some(unit.clone());
                     }
                 }
+                // Like the footprint, a tie waits until the draft above is applied or reset.
+                if let Some(project) = project.as_deref() {
+                    let source = (units, view, edit.source.revision);
+                    let enabled = ties_enabled && !edit.changed();
+                    constraints = crate::decoupling_ties::placement_constraints(ui, project, &edit.component, None, source, enabled);
+                }
                 more = pcbcraft_chrome::controls::named_button(ui, true, "More properties ↗", format!("{scope}:more")).clicked();
             },
         );
+        if close {
+            self.properties_open = false;
+        }
         if collapse {
             self.views.active.schematic.properties.collapsed = !self.views.active.schematic.properties.collapsed;
         }
@@ -527,6 +543,20 @@ impl PcbApp {
                 }
                 Err(error) => edit.error = Some(error),
             }
+        }
+        if constraints.editing {
+            self.views.active.schematic.properties.changed_inspector = Some((edit.source, self.views.active.schematic.selection.clone()));
+        }
+        // Placement constraints edit through the Decoupling form's command, one undo step each.
+        if let Some(mut params) = constraints.edit {
+            params["expected_revision"] = json!(edit.source.revision);
+            self.run(pcbcraft_engine::decoupling::EDIT, &params);
+            if self.message.is_none()
+                && let Some(current) = self.read_property_edit()
+            {
+                edit = current;
+            }
+            self.repaint_editors(ui.ctx());
         }
         if more {
             self.dialog = Dialog::EditFields(Box::new(edit.clone()));

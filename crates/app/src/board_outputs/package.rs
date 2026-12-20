@@ -35,6 +35,7 @@ pub(crate) struct PackageGeneration {
 
 impl PackageGeneration {
     #[cfg(test)]
+    /// Construct a placeholder observation for tests that do not exchange a real package.
     pub(crate) fn dummy_for_test() -> Self {
         Self {
             #[cfg(target_os = "linux")]
@@ -57,6 +58,7 @@ pub(crate) enum PublishError {
 }
 
 impl PublishError {
+    /// Drop collision metadata when the caller only needs the diagnostic.
     pub(crate) fn into_message(self) -> String {
         match self {
             Self::DestinationExists { message, .. } | Self::Failed(message) => message,
@@ -115,6 +117,7 @@ pub(crate) fn publish_package_folder_checked(
     )
 }
 
+/// Refuse both publication modes on unsupported platforms without accessing the destination.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn publish_package_folder_checked(
     _destination: &Path,
@@ -215,6 +218,53 @@ mod native {
         Vec::<Keyed<T>>::deserialize(deserializer).map(|items| items.into_iter().map(|Keyed(item)| item).collect())
     }
 
+    // Validate the read-back record's wire shape, not whether the board passed the check.
+    // Nullable counts are still required keys when a drill file could not be parsed.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DrillCensus {
+        #[serde(rename = "matched")]
+        _matched: bool,
+        #[serde(rename = "board_plated_total")]
+        _board_plated_total: usize,
+        #[serde(rename = "file_plated_total", deserialize_with = "Option::deserialize")]
+        _file_plated_total: Option<usize>,
+        #[serde(rename = "board_non_plated_total")]
+        _board_non_plated_total: usize,
+        #[serde(rename = "file_non_plated_total", deserialize_with = "Option::deserialize")]
+        _file_non_plated_total: Option<usize>,
+        #[serde(rename = "entries")]
+        _entries: Vec<Keyed<DrillEntry>>,
+        #[serde(rename = "mismatches")]
+        _mismatches: Vec<Keyed<DrillEntry>>,
+        #[serde(default, rename = "parse_errors")]
+        _parse_errors: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DrillEntry {
+        #[serde(rename = "plating")]
+        _plating: Plating,
+        #[serde(rename = "tool")]
+        _tool: usize,
+        #[serde(rename = "diameter_nm")]
+        _diameter_nm: i64,
+        #[serde(rename = "diameter_mm")]
+        _diameter_mm: String,
+        #[serde(rename = "board_count")]
+        _board_count: usize,
+        #[serde(rename = "file_count", deserialize_with = "Option::deserialize")]
+        _file_count: Option<usize>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Plating {
+        Plated,
+        NonPlated,
+    }
+
     /// The complete folder-record wire shape emitted by `RunRecord`. Keep its reader at
     /// the destination boundary; this is not a new engine or project-storage type.
     #[derive(Deserialize)]
@@ -240,6 +290,9 @@ mod native {
         /// rejected as malformed provenance.
         #[serde(default)]
         variant: Option<uuid::Uuid>,
+        // Older records omit this field; runs without drill output serialize null.
+        #[serde(default, rename = "drill_census")]
+        _drill_census: Option<Keyed<DrillCensus>>,
         #[serde(deserialize_with = "keyed_vec")]
         files: Vec<Member>,
     }
@@ -322,6 +375,7 @@ mod native {
         let stage = Stage::begin_with_excluded_root(parent, &destination, excluded_root)
             .map_err(|err| PublishError::Failed(format!("Could not prepare fabrication staging: {err}")))?;
         let display_stage = stage.package_display_path();
+        let mut collision = None;
         let published = (|| {
             let mode_ceiling = match mode {
                 PackageMode::Create => 0o600,
@@ -338,14 +392,13 @@ mod native {
             };
             populate(stage.slot_fd(), &display_stage, run, mode_ceiling, after_write)?;
             stage.verify_outside_project(name, excluded_root)?;
-            rename(stage.slot_fd(), stage.parent_fd(), name, mode)
+            rename(stage.slot_fd(), stage.parent_fd(), name, mode).inspect_err(|err| {
+                if mode == PackageMode::Create && err.kind() == io::ErrorKind::AlreadyExists {
+                    collision = observe_existing_package_at(stage.parent_fd(), name);
+                }
+            })
         })();
         if let Err(err) = published {
-            let collision = if mode == PackageMode::Create && err.kind() == io::ErrorKind::AlreadyExists {
-                observe_existing_package_at(stage.parent_fd(), name)
-            } else {
-                None
-            };
             let (cleanup, _parent_fd) = stage.clean();
             let error = format!("Fabrication package not published: {err}");
             let message = match cleanup {
@@ -646,6 +699,7 @@ mod native {
         (name.starts_with(b"system.") || name.starts_with(b"security.")) && !matches!(name, b"security.selinux" | b"security.ima" | b"security.evm")
     }
 
+    /// Return permission bits or reject a different owner or missing required permissions.
     fn check_owner_and_mode(stat: &Stat, required: u32) -> io::Result<u32> {
         let mode = stat.st_mode & 0o777;
         if stat.st_uid != geteuid().as_raw() || mode & required != required {
@@ -670,6 +724,7 @@ mod native {
         Ok(mode)
     }
 
+    /// Check the digest spelling (64 hex digits), not the member content.
     fn sha256_hex(value: &str) -> bool {
         value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
     }
@@ -693,5 +748,7 @@ mod native {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::isolate_test_parent;
 #[cfg(test)]
 mod tests;

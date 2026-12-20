@@ -672,6 +672,7 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     // would target the project itself, so choose a separate sibling export directory.
     let exports = parent.path().join("exports");
     std::fs::create_dir(&exports).unwrap();
+    crate::board_outputs::package::isolate_test_parent(&exports).unwrap();
     std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(0o700)).unwrap();
     let destination = exports.join(&stem);
 
@@ -788,7 +789,7 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
 
     // Cancelling Replace clears the copied Create error from the status bar without clearing an
     // unrelated newer status message.
-    for keep_unrelated in [false, true] {
+    for (keep_unrelated, hidden_failure) in [(false, false), (true, false), (false, true)] {
         click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
         h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
         h.run();
@@ -805,15 +806,26 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
             error: "Package already exists".into(),
         };
         app.fabrication_exports.complete_captured(Ok(collision)).unwrap();
+        if hidden_failure {
+            app.native_project_tick(&egui::Context::default(), std::time::Duration::ZERO);
+            assert!(app.pending_package.is_some());
+            assert!(matches!(app.dialog, Dialog::None));
+            // Inject the timed save failure delivered by project_file_tick before paint.
+            app.message = Some("Timed save failed".into());
+        }
         h.run();
         assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)));
-        assert_eq!(h.state().message.as_deref(), Some("Package already exists"));
+        let expected = if hidden_failure { "Timed save failed" } else { "Package already exists" };
+        assert_eq!(h.state().message.as_deref(), Some(expected));
         if keep_unrelated {
             h.state_mut().message = Some("Newer unrelated error".into());
         }
         click(&mut h, "Cancel");
         assert!(matches!(h.state().dialog, Dialog::None));
-        if keep_unrelated {
+        if hidden_failure {
+            assert_eq!(h.state().message.as_deref(), Some("Timed save failed"));
+            h.state_mut().message = None;
+        } else if keep_unrelated {
             assert_eq!(h.state().message.as_deref(), Some("Newer unrelated error"));
             h.state_mut().message = None;
         } else {
@@ -879,10 +891,34 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     assert!(h.state().fabrication_exports.busy());
     let warning = "Fabrication package published, but syncing the destination directory failed: io".to_owned();
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::SavedWithWarning(warning.clone()))).unwrap();
+    // A hidden window can start and finish a live save before it paints the warning.
+    let ctx = egui::Context::default();
+    assert!(h.state().files.dirty(&h.state().session));
+    h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+    assert!(!h.state().fabrication_exports.busy());
+    h.state_mut().run_window_command(&ctx, "file.save", &json!({})).unwrap();
+    assert!(h.state().files.busy());
+    for _ in 0..200 {
+        h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+        if !h.state().files.busy() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!h.state().files.busy());
+    assert!(!h.state().files.dirty(&h.state().session), "{:?}", h.state().message);
     h.run();
     assert_eq!(h.state().message, None);
     let notice = h.state().file_notice.as_deref().expect("warning notice");
     assert!(notice.contains("Saved fabrication package folder") && notice.contains(&warning), "{notice}");
+
+    // A hidden archive cleanup failure arrives as Update::Message, not an editor error.
+    let archive = "Archive saved. Original folder kept. Permission denied";
+    h.state_mut().package_status = Some(Ok(format!("Saved fabrication package folder. {warning}")));
+    h.state_mut().file_notice = Some(archive.into());
+    h.run();
+    let notice = h.state().file_notice.as_deref().unwrap();
+    assert!(notice.contains(archive) && notice.contains(&warning), "{notice}");
 
     click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
     h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
@@ -890,8 +926,11 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     click(&mut h, "Fabrication");
     click(&mut h, "Publish as folder…");
     h.state_mut().fabrication_exports.complete_captured(Err("Fabrication package not published: permission denied".into())).unwrap();
+    h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+    h.state_mut().message = Some("Project save failed".into());
     h.run();
-    assert_eq!(h.state().message.as_deref(), Some("Fabrication package not published: permission denied"));
+    assert_eq!(h.state().message.as_deref(), Some("Project save failed"));
+    assert_eq!(h.state().file_notice.as_deref(), Some("Fabrication package not published: permission denied"));
 }
 
 /// Undoable project replacement (`project.new`) keeps `history_root_revision` and the active
@@ -1037,15 +1076,27 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     //    `project.new` and `edit.undo` through `run_live_request` with no frame between them must
     //    discard the deferred prompt so the next painted frame never revives it.
     let (mut h, view, opening, run) = setup_captured();
+    let collision = || crate::board_outputs::Outcome::PackageExists {
+        view,
+        opening,
+        destination: destination.clone(),
+        generation: generation.clone(),
+        run: Box::new(run.clone()),
+        error: error.into(),
+    };
+    h.state_mut().fabrication_exports.complete_captured(Ok(collision())).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+    assert!(!h.state().fabrication_exports.package_busy());
+    assert!(matches!(h.state().dialog, Dialog::None));
     h.state_mut().dialog = Dialog::About;
-    let collision = crate::board_outputs::Outcome::PackageExists { view, opening, destination, generation, run: Box::new(run), error: error.into() };
-    h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::About));
     assert!(h.state().pending_package.is_some());
     // Save the project so live `project.new` is permitted rather than refused for unsaved edits.
     let saved_parent = tempfile::tempdir().unwrap();
     let saved_root = saved_parent.path().join("clean-project");
+    let worker_parent = saved_root.join("test-exports");
     {
         let app = h.state_mut();
         app.files.save_to(&app.session, SaveFormat::Folder, saved_root, &egui::Context::default()).unwrap();
@@ -1057,12 +1108,12 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(!h.state().files.dirty(&h.state().session));
+    assert!(!h.state().files.busy(), "project save did not finish");
+    assert!(!h.state().files.dirty(&h.state().session), "{:?}", h.state().message);
     assert!(matches!(h.state().dialog, Dialog::About));
     assert!(h.state().pending_package.is_some());
     // Close About without painting a frame, then dispatch `project.new` and `edit.undo` live.
     h.state_mut().dialog = Dialog::None;
-    let ctx = h.ctx.clone();
     let (new_reply, _drop_new) = h.state_mut().begin_test_live_request(
         &ctx,
         json!({
@@ -1078,6 +1129,12 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     let new_value = new_reply.recv().unwrap();
     assert!(new_value.get("error").is_none(), "{new_value}");
     assert!(h.state().pending_package.is_none(), "logic-only project.new must discard deferred replacement prompt");
+    // Pause at the worker's post-picker read lock while undo restores the saved project.
+    h.state_mut().project_file_tick(&ctx);
+    assert!(h.state().files.archive_source(&h.state().session).is_none());
+    std::fs::create_dir(&worker_parent).unwrap();
+    let boundary = h.state().fabrication_exports.package_test_boundary();
+    let exclusion = boundary.read().unwrap();
     let (undo_reply, _drop_undo) = h.state_mut().begin_test_live_request(
         &ctx,
         json!({
@@ -1092,10 +1149,46 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     );
     let undo_value = undo_reply.recv().unwrap();
     assert!(undo_value.get("error").is_none(), "{undo_value}");
+    assert!(h.state().files.archive_source(&h.state().session).is_some());
+    use crate::board_outputs::package::{PackageMode, PublishError, publish_package_folder_checked};
+    let result = publish_package_folder_checked(&worker_parent.join("fab"), &run, PackageMode::Create, None, exclusion.as_deref());
+    assert!(matches!(result, Err(PublishError::Failed(error)) if error.contains("outside the open project")));
+    assert_eq!(std::fs::read_dir(worker_parent).unwrap().count(), 0);
+    drop(exclusion);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None), "next painted frame must not revive a prompt discarded before undo");
     assert!(h.state().pending_package.is_none());
     assert_eq!(h.state().message, None);
+
+    // Repeat the live switch with the collision still in the channel or still owned by the worker.
+    for queued in [true, false] {
+        let app = h.state_mut();
+        let root = app.files.archive_source(&app.session).map(std::path::Path::to_owned);
+        app.fabrication_exports.start_package(&ctx, view, opening, "fab".into(), run.clone(), root).unwrap();
+        if queued {
+            app.fabrication_exports.complete_captured(Ok(collision())).unwrap();
+        }
+        for (command, params) in [("project.new", json!({"name": "Replacement", "create_board": true})), ("edit.undo", json!({}))] {
+            let (reply, _guard) = app.begin_test_live_request(
+                &ctx,
+                json!({"method": "engine.execute", "params": {
+                    "command": command, "params": params, "inspect": false, "version": pcbcraft_engine::command_api::COMMAND_API_VERSION
+                }}),
+            );
+            let value = reply.recv().unwrap();
+            assert!(value.get("error").is_none(), "{value}");
+        }
+        assert!(app.files.archive_source(&app.session).is_some());
+        assert!(app.fabrication_exports.package_busy());
+        if !queued {
+            app.fabrication_exports.complete_captured(Ok(collision())).unwrap();
+        }
+        h.run();
+        assert!(!h.state().fabrication_exports.busy());
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(h.state().pending_package.is_none());
+        assert_eq!(h.state().message, None);
+    }
 }
 
 /// On non-Linux native targets, Output Setup keeps "Publish as folder…" visible but disabled

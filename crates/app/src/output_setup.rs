@@ -3,29 +3,21 @@ use crate::{
     Dialog, PcbApp, board_outputs,
     editor_layout::HostId,
     editor_view::{ViewId, Workspace},
+    output_fields::{OriginField, layer_choices},
 };
 use egui::{Context, Ui};
 use pcbcraft_chrome::{
-    controls, properties, settings, shell, units,
+    controls, properties, settings, shell,
     workspace::{RibbonTool, ToolIcon},
 };
 use pcbcraft_engine::board::{
     fabrication::{archive_name, supports_gerber_layer},
-    origin::Anchor,
     output_recipe::{self, Content, Recipe, Units},
     setup::{Layer, LayerPurpose, Side},
     view::BoardTarget,
 };
 use serde_json::json;
 use uuid::Uuid;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Origin {
-    Board,
-    Zero,
-    LowerLeft,
-    Point,
-}
 
 /// A disposable form bound to the physical board, project opening and originating pane.
 #[derive(Debug)]
@@ -41,14 +33,16 @@ pub(super) struct Draft {
     recipe: Option<Uuid>,
     content: Content,
     output_name: String,
-    origin: Origin,
-    x: String,
-    y: String,
+    origin: OriginField,
     feedback: Option<Result<(), String>>,
     /// The board's User layers, offered as the assembly drawing's notes layer.
     user_layers: Vec<Layer>,
     /// The chosen notes layer; never saved in a recipe.
     notes: Option<Uuid>,
+    /// The project's assembly variants by name, offered as the assembly drawing's build.
+    variants: Vec<(Uuid, String)>,
+    /// The build to draw, `None` for Base; never saved in a recipe.
+    build: Option<Uuid>,
     /// Whether to open the Manufacturing workspace once the ZIP finishes saving; saved per user,
     /// never in a recipe or project.
     open_in_viewer: bool,
@@ -73,15 +67,7 @@ impl Draft {
             .and_then(|id| self.recipes.iter().find(|entry| entry.id == id))
             .map_or_else(|| self.defaults.clone(), |entry| entry.content.clone());
         self.output_name.clone_from(&self.content.file_stem);
-        let (origin, x, y) = match self.content.origin {
-            None => (Origin::Board, 0, 0),
-            Some(Anchor::BoardZero) => (Origin::Zero, 0, 0),
-            Some(Anchor::OutlineLowerLeft) => (Origin::LowerLeft, 0, 0),
-            Some(Anchor::Point { x_nm, y_nm }) => (Origin::Point, x_nm, y_nm),
-        };
-        self.origin = origin;
-        self.x = units::edit_label(x, units::Unit::Mm);
-        self.y = units::edit_label(y, units::Unit::Mm);
+        self.origin = OriginField::new(self.content.origin);
         self.feedback = None;
     }
 
@@ -108,16 +94,7 @@ impl Draft {
         }
         let mut content = self.content.clone();
         content.file_stem = self.resolved_file_stem()?;
-        content.origin = match self.origin {
-            Origin::Board => None,
-            Origin::Zero => Some(Anchor::BoardZero),
-            Origin::LowerLeft => Some(Anchor::OutlineLowerLeft),
-            Origin::Point => {
-                let x_nm = units::parse_length(&self.x, units::Unit::Mm).map_err(|error| format!("Origin X: {error}"))?;
-                let y_nm = units::parse_length(&self.y, units::Unit::Mm).map_err(|error| format!("Origin Y: {error}"))?;
-                Some(Anchor::Point { x_nm, y_nm })
-            }
-        };
+        content.origin = self.origin.anchor()?;
         content.validate()?;
         Ok(content)
     }
@@ -166,22 +143,7 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
     if let Ok(stem) = draft.resolved_file_stem() {
         properties::field(ui, "ZIP filename", |ui| ui.add(egui::Label::new(shell::dim(archive_name(&stem))).wrap()));
     }
-    changed |= settings::named_choice(
-        ui,
-        "Origin",
-        &mut draft.origin,
-        &[
-            (Origin::Board, "board", "Board placement origin"),
-            (Origin::Zero, "zero", "Board zero"),
-            (Origin::LowerLeft, "lower_left", "Outline lower left"),
-            (Origin::Point, "point", "Fixed point"),
-        ],
-        &format!("{scope}:origin"),
-    );
-    if draft.origin == Origin::Point {
-        changed |= properties::named_text(ui, "Origin X (mm)", &mut draft.x, format!("{scope}:origin:x")).changed();
-        changed |= properties::named_text(ui, "Origin Y (mm, down)", &mut draft.y, format!("{scope}:origin:y")).changed();
-    }
+    changed |= draft.origin.show(ui, &scope);
     if draft.content.units == Units::In {
         ui.horizontal_wrapped(|ui| {
             ui.label("This recipe uses inches.");
@@ -200,9 +162,18 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
             }
         });
     }
+    if draft.content.placement_columns.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("This recipe defines a custom placement column layout.");
+            if controls::named_button(ui, true, "Reset placement columns", format!("{scope}:reset_placement_columns")).clicked() {
+                draft.content.placement_columns = None;
+                draft.feedback = None;
+            }
+        });
+    }
 
     ui.separator();
-    changed |= layer_choices(ui, &draft.layers, &mut draft.content.gerber_layers, &scope);
+    changed |= layer_choices(ui, "Gerber layers", "Surface layers", &draft.layers, &mut draft.content.gerber_layers, &scope);
     draft.content.gerber_layers.retain(|id| {
         if draft.layers.iter().any(|layer| layer.id == *id) {
             return true;
@@ -247,6 +218,13 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
     let notes: Vec<_> = std::iter::once((None, "none", "None"))
         .chain(draft.user_layers.iter().zip(&keys).map(|(layer, key)| (Some(layer.id), key.as_str(), layer.name.as_str())))
         .collect();
+    if !draft.variants.is_empty() {
+        let keys: Vec<_> = draft.variants.iter().map(|(id, _)| id.to_string()).collect();
+        let builds: Vec<_> = std::iter::once((None, "base", "Base"))
+            .chain(draft.variants.iter().zip(&keys).map(|((id, name), key)| (Some(*id), key.as_str(), name.as_str())))
+            .collect();
+        settings::named_choice(ui, "Build", &mut draft.build, &builds, &format!("{scope}:build"));
+    }
     settings::named_choice(ui, "Notes layer", &mut draft.notes, &notes, &format!("{scope}:notes_layer"));
     let generate = ui.horizontal_wrapped(|ui| {
         let clicked = controls::named_button(ui, idle, "Generate assembly drawing", format!("{scope}:assembly_drawing")).clicked();
@@ -256,54 +234,9 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
     if fabrication.inner { Some(Printed::Fabrication) } else { generate.inner.then_some(Printed::Assembly) }
 }
 
-/// Group the physical board and surface films, keeping both groups reachable in narrow windows.
-fn layer_choices(ui: &mut Ui, layers: &[Layer], selected: &mut Vec<Uuid>, scope: &str) -> bool {
-    let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Gerber layers").strong());
-        let all = controls::small_button(ui, "Select all");
-        pcbcraft_chrome::automation::publish(ui, &all, format!("{scope}:layers:all"));
-        if all.clicked() {
-            *selected = layers.iter().map(|layer| layer.id).collect();
-            changed = true;
-        }
-        let clear = controls::small_button(ui, "Clear layers");
-        pcbcraft_chrome::automation::publish(ui, &clear, format!("{scope}:layers:clear"));
-        if clear.clicked() {
-            selected.clear();
-            changed = true;
-        }
-    });
-    let mut group = |ui: &mut Ui, title: &str, board: bool| {
-        ui.label(shell::dim(title));
-        for layer in layers.iter().filter(|layer| matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Outline) == board) {
-            let mut enabled = selected.contains(&layer.id);
-            let label = crate::board_panels::layer_name(layer, layers);
-            if ui.push_id(layer.id, |ui| controls::named_checkbox(ui, &mut enabled, label, format!("{scope}:layer:{}", layer.id))).inner.changed() {
-                if enabled {
-                    selected.push(layer.id);
-                } else {
-                    selected.retain(|id| *id != layer.id);
-                }
-                changed = true;
-            }
-        }
-    };
-    if ui.available_width() >= 400.0 {
-        ui.columns(2, |columns| {
-            group(&mut columns[0], "Copper and outline", true);
-            group(&mut columns[1], "Surface layers", false);
-        });
-    } else {
-        group(ui, "Copper and outline", true);
-        group(ui, "Surface layers", false);
-    }
-    changed
-}
-
 impl PcbApp {
     /// Resolve Layout's explicit board target or the Manufacturing workspace's current project board.
-    fn output_board(&self) -> Option<BoardTarget> {
+    pub(super) fn output_board(&self) -> Option<BoardTarget> {
         let active = &self.views.active;
         if active.manufacturing.is_some() {
             self.session.project()?.board_target()
@@ -327,12 +260,13 @@ impl PcbApp {
         }
     }
 
-    /// Keep the form in the window that opened it.
+    /// Keep an output form in the window that opened it.
     pub(super) fn output_setup_host(&self) -> Option<HostId> {
         match &self.dialog {
             Dialog::OutputSetup(draft) => self.views.owner(draft.view),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::ReplacePackage(replace) => self.views.owner(replace.view),
+            Dialog::Dxf(draft) => self.views.owner(draft.view()),
             _ => None,
         }
     }
@@ -371,6 +305,7 @@ impl PcbApp {
             test_netlist: false,
             origin: None,
             assembly_profile: None,
+            placement_columns: None,
         };
         self.dialog = Dialog::OutputSetup(Box::new(Draft {
             view: self.views.active.id(),
@@ -384,12 +319,12 @@ impl PcbApp {
             defaults,
             recipes: project.output_recipes().iter().filter(|recipe| recipe.content.board == target.board).cloned().collect(),
             recipe: None,
-            origin: Origin::Board,
-            x: "0".into(),
-            y: "0".into(),
+            origin: OriginField::new(None),
             feedback: None,
             user_layers,
             notes: None,
+            variants: project.assembly_variants().iter().map(|variant| (variant.id, variant.name.clone())).collect(),
+            build: None,
             open_in_viewer: self.preferences.open_manufacturing_after_export,
         }));
     }
@@ -520,10 +455,11 @@ impl PcbApp {
             && self.session.project().is_some_and(|project| project.board_view(replace.run.record().target).is_some())
     }
 
-    /// Discard a deferred replacement prompt once its view, project opening or target board is
+    /// Discard a pending or in-flight replacement once its view, project opening or target board is
     /// no longer current, without presenting the modal. Safe to call during logic-only passes.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn discard_stale_package_replacement(&mut self) {
+        self.fabrication_exports.retain_package_replacement(|view, source| self.views.owner(view).is_some() && source.current(&self.session));
         if self.pending_package.as_ref().is_some_and(|replace| !self.package_replacement_current(replace)) {
             self.pending_package = None;
         }
@@ -538,7 +474,7 @@ impl PcbApp {
             return;
         }
         if let Some(replace) = self.pending_package.take() {
-            self.message = Some(replace.error.clone());
+            self.message.get_or_insert_with(|| replace.error.clone());
             self.dialog = Dialog::ReplacePackage(replace);
         }
     }
@@ -585,9 +521,9 @@ impl PcbApp {
                 self.message = Some("Finish the current project file operation first.".into());
                 return;
             }
-            self.file_notice = None;
-            let root = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
-            match self.fabrication_exports.start_package_replace(
+            self.message.take_if(|message| message == &replace.error);
+            let root = self.files.package_excluded_folder().map(std::path::Path::to_owned);
+            if let Err(error) = self.fabrication_exports.start_package_replace(
                 ctx,
                 replace.view,
                 replace.opening,
@@ -596,8 +532,8 @@ impl PcbApp {
                 replace.run,
                 root,
             ) {
-                Ok(()) => self.message = None,
-                Err(error) => self.message = Some(error),
+                self.package_status = Some(Err(error));
+                self.present_package_status();
             }
             return;
         }
@@ -664,20 +600,24 @@ impl PcbApp {
         self.file_notice = None;
         let params = json!({"board": draft.board.board, "recipe": recipe});
         let run = self.session.export_fabrication_recipe(&params).map_err(|error| error.to_string())?;
-        let root = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
+        let root = self.files.package_excluded_folder().map(std::path::Path::to_owned);
         self.fabrication_exports.start_package(ctx, draft.view, draft.opening, content.file_stem.clone(), run, root)?;
         self.message = None;
         Ok(())
     }
 
     /// Draw the form's board with the functions behind `pcb.export_fabrication_drawing` and
-    /// `pcb.export_assembly_drawing`, the latter with the chosen notes layer, then hand the PDF
-    /// to the export slot. A refusal returns the engine's reason; nothing is saved or edited.
+    /// `pcb.export_assembly_drawing`, the latter with the chosen notes layer and build, then hand
+    /// the PDF to the export slot. A refusal returns the engine's reason; nothing is saved or edited.
     fn generate_drawing(&mut self, ctx: &Context, draft: &Draft, printed: Printed) -> Result<(), String> {
-        let board = self.session.project().and_then(|project| project.board_view(draft.board)).ok_or("The board is no longer available.")?;
+        let project = self.session.project().ok_or("No project is open.")?;
+        let board = project.board_view(draft.board).ok_or("The board is no longer available.")?;
         let (kind, name, bytes) = match printed {
             Printed::Fabrication => board.fabrication_drawing().map(|drawing| (board_outputs::Kind::FabricationDrawing, drawing.name, drawing.bytes)),
-            Printed::Assembly => board.assembly_drawing(draft.notes).map(|drawing| (board_outputs::Kind::Drawing, drawing.name, drawing.bytes)),
+            Printed::Assembly => {
+                let variant = draft.build.map(|id| project.usable_variant(id)).transpose().map_err(|error| error.to_string())?;
+                board.assembly_drawing(draft.notes, variant).map(|drawing| (board_outputs::Kind::Drawing, drawing.name, drawing.bytes))
+            }
         }
         .map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
@@ -723,6 +663,7 @@ pub(super) struct ReplacePackage {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ReplacePackage {
+    /// Keep the captured run and observed destination bound to the originating view and opening.
     pub(super) fn new(
         view: ViewId,
         opening: u64,
