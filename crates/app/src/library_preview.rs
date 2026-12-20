@@ -462,6 +462,29 @@ mod tests {
         assert!(with_reference.iter().skip(1).all(|(path, reference)| *reference && !path.points.is_empty()));
     }
 
+    #[test]
+    fn paint_footprint_fits_the_offset_reference_stroke() {
+        use pcbcraft_engine::authoring::{Item, Kind};
+
+        let mut definition = Item::new(Kind::Footprint).unwrap().footprint().unwrap();
+        definition.reference = Some("pcbcraft-technical-1".into());
+        definition.reference_offset = Some(Point { x_nm: 9_000_000, y_nm: 0 });
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.));
+        let strokes = reference_strokes(&ctx, &definition);
+        let rightmost = *strokes.iter().flatten().max_by_key(|point| point.x_nm).expect("REF has strokes");
+        let radius = pcbcraft_engine::board::silkscreen::Settings::default().stroke_width_nm as f32 / 2.;
+        let edge = |projection: FootprintProjection| projection.at(rightmost).x + radius * projection.scale;
+        let bare = footprint_projection(rect, &definition, &[], 1., egui::Vec2::ZERO);
+        assert!(edge(bare) > rect.right(), "REF must extend beyond the pad fit");
+
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let painted = paint_footprint(ui.painter(), rect, &definition, 1., egui::Vec2::ZERO);
+            assert!((edge(painted) - rect.right()).abs() < 0.01, "Fit must include the outer edge of REF");
+        });
+        output.textures_delta.clear();
+    }
+
     /// Repaints reuse the designator layout; a different definition under the same item and
     /// revision, such as a conflicting copy, is laid out again (#1751).
     #[test]
