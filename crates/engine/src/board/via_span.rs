@@ -136,7 +136,11 @@ pub(super) fn resolve(stack: &[Uuid], vias: &mut [Via]) -> Result<(), String> {
         .map(|via| via.id)
         .collect();
     if !lost.is_empty() {
-        return Err(format!("{} a copper layer that is not on the board; change or remove {} first", named(&lost), if lost.len() == 1 { "it" } else { "them" }));
+        return Err(format!(
+            "{} a copper layer that is not on the board; change or remove {} first",
+            named(&lost),
+            if lost.len() == 1 { "it" } else { "them" }
+        ));
     }
     for via in vias {
         if let Some(span) = &via.span {

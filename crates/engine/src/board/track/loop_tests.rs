@@ -2025,7 +2025,8 @@ fn protected_via_comb_peels_without_restarts_and_reports_kept_locked() {
             diameter_nm: 600_000,
             drill_nm: 300_000,
             test_points: crate::board::test_points::Flags::default(),
-            protection: None, span: None,
+            protection: None,
+            span: None,
         });
         locked_via_ids.push(vid);
     }
@@ -2375,7 +2376,8 @@ fn general_peeling_matches_reference_greedy_removal_order() {
                     diameter_nm: 600_000,
                     drill_nm: 300_000,
                     test_points: crate::board::test_points::Flags::default(),
-                    protection: None, span: None,
+                    protection: None,
+                    span: None,
                 });
             }
         }
@@ -3891,7 +3893,8 @@ fn shadowed_via_local_net_does_not_count_as_surviving_assignment() {
             net_assignment: explicit.then_some(address),
             locked: false,
             stitch_group: None,
-            protection: None, span: None,
+            protection: None,
+            span: None,
             at: a,
             diameter_nm: DEFAULT_VIA_DIAMETER_NM,
             drill_nm: DEFAULT_VIA_DRILL_NM,

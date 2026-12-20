@@ -328,7 +328,7 @@ fn copper_layer_ids(project: &Project) -> BTreeSet<Uuid> {
 
 /// The board's copper layers from the top; empty on an unconfigured board.
 pub(crate) fn copper_stack(project: &Project) -> Vec<Uuid> {
-    project.board.setup.iter().flat_map(|setup| setup.copper_stack()).map(|layer| layer.id).collect()
+    project.board.setup.iter().flat_map(|setup| setup.copper_stack()).map(|copper| copper.layer).collect()
 }
 
 /// Validate every segment and via of a candidate board, then sort each by ID for diff-stable
@@ -2421,7 +2421,8 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                     net_assignment: None,
                     locked: false,
                     stitch_group: None,
-                    protection: None, span: None,
+                    protection: None,
+                    span: None,
                     at: pair[0],
                     diameter_nm,
                     drill_nm,
@@ -2445,7 +2446,8 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 net_assignment: None,
                 locked: false,
                 stitch_group: None,
-                protection: None, span: None,
+                protection: None,
+                span: None,
                 at: points[change.at],
                 diameter_nm,
                 drill_nm,
@@ -2467,7 +2469,8 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             net_assignment: promoted.as_ref().map(|(_, a)| *a),
             locked: false,
             stitch_group: None,
-            protection: None, span: super::via_span::param(project, params)?,
+            protection: None,
+            span: super::via_span::param(project, params)?,
             at,
             diameter_nm,
             drill_nm,

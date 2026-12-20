@@ -53,17 +53,21 @@ pub(super) fn footprint_holes<'a>(footprint: &'a FootprintView<'_>) -> impl Iter
         contour: Contour::capsule(hole.center, hole.center, hole.diameter_nm as f64 / 2.),
         layers: None,
     });
-    let slots = footprint
-        .mechanical_slots
-        .iter()
-        .enumerate()
-        .map(move |(index, slot)| Hole { name: format!("{id}:np_slot:{}", index + 1), contour: slot.contour(), layers: None });
+    let slots = footprint.mechanical_slots.iter().enumerate().map(move |(index, slot)| Hole {
+        name: format!("{id}:np_slot:{}", index + 1),
+        contour: slot.contour(),
+        layers: None,
+    });
     pads.chain(npth).chain(slots)
 }
 
 /// Every via drill of the board, in authored via order.
 fn via_holes(view: BoardView<'_>) -> impl Iterator<Item = Hole> + '_ {
-    view.vias().iter().map(|via| Hole { name: via.id.to_string(), contour: Contour::capsule(via.at, via.at, via.drill_nm as f64 / 2.), layers: via.span_layers() })
+    view.vias().iter().map(|via| Hole {
+        name: via.id.to_string(),
+        contour: Contour::capsule(via.at, via.at, via.drill_nm as f64 / 2.),
+        layers: via.span_layers(),
+    })
 }
 
 /// Every drilled opening on the board, footprint drills and via drills, as `(name, contour)`
@@ -197,7 +201,9 @@ impl HoleCheck {
         let bounds = self.holes[index].contour.bounds();
         let candidates = match (copper, self.hole_to_hole, self.hole_to_copper) {
             (false, Some(limit), _) => self.tree.candidates(bounds, limit as f64),
-            (true, _, Some(limit)) => geometry.candidates_near(bounds, limit as f64, self.holes[index].layers.as_deref().unwrap_or(&self.copper_layers)),
+            (true, _, Some(limit)) => {
+                geometry.candidates_near(bounds, limit as f64, self.holes[index].layers.as_deref().unwrap_or(&self.copper_layers))
+            }
             _ => Vec::new(),
         };
         Cursor { copper, candidates, offset: 0, nearest: BTreeMap::new(), report: None, reported: 0 }

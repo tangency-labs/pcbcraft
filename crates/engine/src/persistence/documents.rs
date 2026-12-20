@@ -2163,7 +2163,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             relations: None,
             dimension_follow: None,
             local_nets: None,
-            via_protection: None, span: None,
+            via_protection: None,
             zones: None,
             pour_keepouts: None,
             rules: None,
