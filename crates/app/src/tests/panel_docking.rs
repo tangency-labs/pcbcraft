@@ -140,6 +140,7 @@ fn contextual_card_menus_and_live_docking_preserve_document_state() {
         [true, true, true, false, false, false, false],
         false,
         0.,
+        None,
     );
     assert!(slots[LAYERS].bottom() <= slots[PROPERTIES].top());
     assert!(slots[PROPERTIES].bottom() <= slots[FILTERS].top());
@@ -632,6 +633,7 @@ fn automatic_review_waits_for_a_panel_drag_and_resize() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// Closing one panel leaves the other panels and project contents intact.
 #[test]
 fn panel_close_is_independent_of_collapse_and_document_edits() {
     for board in [false, true] {
@@ -670,6 +672,7 @@ fn panel_close_is_independent_of_collapse_and_document_edits() {
     }
 }
 
+/// Browser keeps its floating height across dock resizing and moves without editing the document.
 #[test]
 fn browser_drags_free_and_docks_above_the_opposite_column() {
     use crate::workspace_panels::BROWSER;
@@ -707,6 +710,7 @@ fn browser_drags_free_and_docks_above_the_opposite_column() {
     }
 }
 
+/// Moving floating panels must leave the board count and canvas zoom controls at the same coordinates.
 #[test]
 fn floating_panels_do_not_reposition_board_labels_or_navigation() {
     use crate::workspace_panels::BROWSER;
@@ -736,6 +740,7 @@ fn floating_panels_do_not_reposition_board_labels_or_navigation() {
     }
 }
 
+/// In both panel styles DRC stays below each right-docked card when Properties is hidden.
 #[test]
 fn board_verification_follows_each_right_docked_card() {
     use crate::workspace_panels::{BROWSER, POURS};
@@ -759,6 +764,8 @@ fn board_verification_follows_each_right_docked_card() {
     }
 }
 
+/// Saving and recovering arrangements must leave the legacy copy and rejected settings intact.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn saving_new_panel_layouts_preserves_the_legacy_arrangement_store() {
     use eframe::{App, Storage};
@@ -775,5 +782,57 @@ fn saving_new_panel_layouts_preserves_the_legacy_arrangement_store() {
     assert!(crate::arrangements::load(&storage).storage_text().unwrap().contains("legacy"));
     storage.set_string(crate::arrangements::STORAGE_KEY, "bad".into());
     storage.set_string(legacy, original.into());
-    assert!(crate::arrangements::load(&storage).storage_text().is_none());
+    let recovered = crate::arrangements::load(&storage);
+    assert!(recovered.storage_text().is_none());
+    assert!(recovered.notice.as_deref().unwrap().contains("Earlier layouts"));
+    app.arrangements = recovered;
+    app.save(&mut storage);
+    assert_eq!(storage.get_string(crate::arrangements::STORAGE_KEY).as_deref(), Some("bad"));
+    assert_eq!(storage.get_string(legacy).as_deref(), Some(original));
+}
+
+/// The docked catalog and Net Inspector share the column without obscuring each other or editing the sheet.
+#[test]
+fn compact_catalog_shares_the_browser_column_with_net_inspector() {
+    use crate::workspace_panels::NETS;
+    let mut h = fixture(false);
+    let before = document(&h);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.preferences.panel_style = PanelStyle::Compact;
+    app.parts.set_compact(&ctx, true);
+    app.net_inspector.open = true;
+    app.views.active.panels[NETS].set_position(Position::Left, None);
+    h.run();
+    let catalog = card_rect(&h, "Move Parts Catalog");
+    assert!(catalog.top() >= card_rect(&h, "Move Browser").bottom() - 1.);
+    assert!(card_rect(&h, "Move Net Inspector").top() >= catalog.bottom() - 1.);
+    let app = h.state_mut();
+    app.browser.open = false;
+    app.properties_open = false;
+    app.views.active.filters_open = false;
+    app.net_inspector.open = false;
+    h.run();
+    let docked = h.get_by_label("Zoom in (Schematic canvas)").rect().center();
+    click(&mut h, "Parts Catalog position");
+    click(&mut h, "Float");
+    let floating = h.get_by_label("Zoom in (Schematic canvas)").rect().center();
+    assert!(docked.x > floating.x + 100., "{docked:?} {floating:?}");
+    click(&mut h, "Close Parts Catalog");
+    assert_eq!(floating, h.get_by_label("Zoom in (Schematic canvas)").rect().center());
+    assert_eq!(document(&h), before);
+}
+
+/// A nearly full floating panel must not confine verification controls to an unusable strip.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn verification_uses_the_dock_when_the_clear_strip_is_too_short() {
+    use crate::workspace_panels::verification_area;
+    use egui::{Rect, pos2};
+    let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1400., 400.));
+    let dock = Rect::from_min_max(pos2(0., 160.), canvas.max);
+    let covered = [canvas.shrink(12.)];
+    assert_eq!(verification_area(canvas, dock, &covered), dock);
+    assert_eq!(verification_area(canvas, Rect::NOTHING, &covered), canvas);
+    assert_eq!(verification_area(canvas, dock, &[]), canvas);
 }

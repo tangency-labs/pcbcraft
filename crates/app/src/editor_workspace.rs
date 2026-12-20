@@ -1860,6 +1860,7 @@ impl PcbApp {
         let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
         // Every side card has its own dock slot. The board's were laid out by `board_panels`.
         let slot_panels = self.views.active.panels.clone();
+        let catalog = if project_focus && !board { self.parts.dock_side().map(|side| (side, self.parts.rect())) } else { None };
         let slots = board_panel.as_ref().map_or_else(
             || {
                 crate::workspace_panels::areas(
@@ -1869,6 +1870,7 @@ impl PcbApp {
                     [false, self.properties_open, self.views.active.filters_open, false, self.net_inspector.open, self.comments.open, false],
                     true,
                     0.,
+                    catalog,
                 )
             },
             |drawn| drawn.slots,
@@ -2002,10 +2004,8 @@ impl PcbApp {
             }
             covered.push(self.views.active.board.drc.rect);
             #[cfg(not(target_arch = "wasm32"))]
-            let verification_area = if area.width() >= crate::workspace_panels::WIDE_VERIFICATION
-                && (self.views.active.board.reference_check.open || self.views.active.board.compare.open)
-            {
-                workspace::catalog::uncovered(area, &covered)
+            let verification_area = if self.views.active.board.reference_check.open || self.views.active.board.compare.open {
+                crate::workspace_panels::verification_area(area, drc_area, &covered)
             } else {
                 drc_area
             };
@@ -2055,7 +2055,10 @@ impl PcbApp {
             covered.push(self.simulation_controls(ui, simulation_area));
         }
         // Floating cards still block canvas input and Fit, but never anchor canvas controls.
-        let docked = crate::workspace_panels::docked_cards(&slot_panels, &cards);
+        let mut docked = crate::workspace_panels::docked_cards(&slot_panels, &cards).to_vec();
+        if let Some((_, rect)) = catalog {
+            docked.push(rect);
+        }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
             previous_render_cards = host.render_window_cards.take();
@@ -2333,7 +2336,7 @@ impl PcbApp {
                     && !empty_board
                     && let Some(path) = self.views.active.sheet_path(&self.session)
                 {
-                    let [left, right] = crate::workspace_panels::heading_edges(&slot_panels, &cards);
+                    let [left, right] = crate::workspace_panels::heading_edges(&slot_panels, &cards, catalog);
                     let count = if self.views.active.workspace == Workspace::Board {
                         format!(
                             "{} footprints",
@@ -2392,13 +2395,15 @@ impl PcbApp {
     /// with its originating view address so centering can use that pane's actual uncovered canvas.
     fn editor_panels(&mut self, ui: &mut Ui, area: Rect) -> Option<(crate::ViewInput, crate::project_browser::Action)> {
         let source = self.views.active.input(&self.session)?;
-        let browser_area = self.parts.browser_area(area).intersect(area);
+        use pcbcraft_chrome::workspace::panels::Position;
+        let side = self.views.active.panels[crate::workspace_panels::BROWSER].position();
+        let browser_area = if self.parts.dock_side() == Some(side) { self.parts.browser_area(area).intersect(area) } else { area };
         let mut browser_area =
             if self.properties_open && !self.parts.open { pcbcraft_chrome::properties::browser_area(browser_area) } else { browser_area };
         let can_close_project = self.can_close_document();
         let target = self.views.active.target()?;
         use crate::workspace_panels::{BROWSER, COMMENTS, FILTERS, NETS, PROPERTIES};
-        let side = self.views.active.panels[BROWSER].position();
+
         let adjacent = [
             (PROPERTIES, self.properties_open),
             (COMMENTS, self.comments.open),
@@ -2427,7 +2432,18 @@ impl PcbApp {
         );
         // Panels belong to individual hosts; apply personal criteria to each bound chooser.
         self.parts.set_filter(self.library_preferences.filter.clone());
-        let catalog_pick = self.parts.show(ui, area, self.browser.rect(), source, self.session.libraries(), self.session.project());
+        // Leave half the space below Browser for the inspectors sharing each dock.
+        let docks = [Position::Left, Position::Right].map(|edge| {
+            let mut slot = area;
+            if side == edge && self.browser.rect().is_positive() {
+                slot.min.y = self.browser.rect().bottom();
+            }
+            if adjacent.iter().any(|&(i, open)| open && self.views.active.panels[i].position() == edge) {
+                slot.max.y = slot.center().y;
+            }
+            slot
+        });
+        let catalog_pick = self.parts.show(ui, area, docks, source, self.session.libraries(), self.session.project());
         if let Some(filter) = self.parts.take_filter_edit() {
             self.library_preferences.filter = filter;
         }

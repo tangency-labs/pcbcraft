@@ -138,6 +138,7 @@ impl PcbApp {
             ],
             false,
             reserve,
+            None,
         );
         let mut cards = [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT];
         let compact = self.preferences.panel_style == workspace::PanelStyle::Compact;

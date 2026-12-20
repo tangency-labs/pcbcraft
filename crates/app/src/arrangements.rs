@@ -18,7 +18,21 @@ const LEGACY_STORAGE_KEY: &str = "pcbcraft.project_arrangements";
 
 /// Older editors reject unknown panel fields. Import their layouts without overwriting them.
 pub(super) fn load(storage: &dyn eframe::Storage) -> Arrangements {
-    Arrangements::from_storage(storage.get_string(STORAGE_KEY).or_else(|| storage.get_string(LEGACY_STORAGE_KEY)))
+    let Some(current) = storage.get_string(STORAGE_KEY) else {
+        return Arrangements::from_storage(storage.get_string(LEGACY_STORAGE_KEY));
+    };
+    let mut layouts = Arrangements::from_storage(Some(current));
+    if layouts.frozen
+        && let Some(legacy) = storage.get_string(LEGACY_STORAGE_KEY)
+    {
+        let fallback = Arrangements::from_storage(Some(legacy));
+        if !fallback.frozen {
+            // Keep writes disabled so neither copy can be overwritten during recovery.
+            layouts.store = fallback.store;
+            layouts.notice = Some("Saved arrangements could not be read. Earlier layouts are available for this session only.".into());
+        }
+    }
+    layouts
 }
 
 const MAX_STORAGE: usize = 8 * 1024 * 1024;

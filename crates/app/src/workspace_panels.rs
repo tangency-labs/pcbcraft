@@ -120,6 +120,20 @@ pub(super) fn above(panels: &[Panel; PANEL_COUNT], index: usize, drawn: &[Rect; 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const WIDE_VERIFICATION: f32 = 1200.;
 
+/// A large floating panel can leave an uncovered strip too small for verification controls.
+/// Prefer clear space, then the right dock, and finally overlay the canvas if both are exhausted.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn verification_area(canvas: Rect, dock: Rect, covered: &[Rect]) -> Rect {
+    let fits = |rect: Rect| rect.width() >= 320. && rect.height() >= 180.;
+    if canvas.width() >= WIDE_VERIFICATION {
+        let clear = pcbcraft_chrome::workspace::catalog::uncovered(canvas, covered);
+        if fits(clear) {
+            return clear;
+        }
+    }
+    if fits(dock) { dock } else { canvas }
+}
+
 /// Split edge slots between visible cards, keeping filters at the bottom and Browser above
 /// cards docked on its edge. Floating cards consume no dock slot and clamp against the full host instead.
 pub(super) fn areas(
@@ -129,6 +143,7 @@ pub(super) fn areas(
     visible: [bool; PANEL_COUNT - 1],
     schematic: bool,
     reserve_right: f32,
+    catalog: Option<(Position, Rect)>,
 ) -> [Rect; PANEL_COUNT] {
     let mut result = [canvas; PANEL_COUNT];
     for side in [Position::Left, Position::Right] {
@@ -144,6 +159,7 @@ pub(super) fn areas(
         } else {
             canvas.top()
         };
+        let top = catalog.filter(|(edge, rect)| *edge == side && rect.is_positive()).map_or(top, |(_, rect)| top.max(rect.bottom()));
         let bottom = if side == Position::Right { canvas.bottom() - reserve_right } else { canvas.bottom() };
         let height = (bottom - top).max(0.0);
         let filters = members.contains(&FILTERS);
@@ -228,13 +244,14 @@ pub(super) fn docked_cards(panels: &[Panel; PANEL_COUNT], cards: &[Rect; PANEL_C
 }
 
 /// The top card on each edge bounds the breadcrumb and count, regardless of its identity.
-pub(super) fn heading_edges(panels: &[Panel; PANEL_COUNT], cards: &[Rect; PANEL_COUNT]) -> [Rect; 2] {
+pub(super) fn heading_edges(panels: &[Panel; PANEL_COUNT], cards: &[Rect; PANEL_COUNT], catalog: Option<(Position, Rect)>) -> [Rect; 2] {
     [Position::Left, Position::Right].map(|side| {
         panels
             .iter()
             .zip(cards)
             .filter(|(p, r)| p.position() == side && r.is_positive())
             .map(|(_, r)| *r)
+            .chain(catalog.filter(|(edge, rect)| *edge == side && rect.is_positive()).map(|(_, rect)| rect))
             .min_by(|a, b| a.top().total_cmp(&b.top()))
             .unwrap_or(Rect::NOTHING)
     })
@@ -343,13 +360,13 @@ mod tests {
     #[test]
     fn filters_leave_room_for_inspector_bodies_in_a_crowded_column() {
         let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1280., 600.));
-        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, true, true, false, true, true, true], false, 0.);
+        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, true, true, false, true, true, true], false, 0., None);
         for id in [PROPERTIES, NETS, COMMENTS, POURS, FILTERS] {
             assert_eq!(slots[id].height(), 120.);
         }
         assert_eq!(slots[POURS].bottom(), slots[FILTERS].top());
         assert_eq!(slots[FILTERS].bottom(), canvas.bottom());
-        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, false, true, false, false, false, false], false, 0.);
+        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, false, true, false, false, false, false], false, 0., None);
         assert_eq!(slots[FILTERS].height(), pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT);
     }
 

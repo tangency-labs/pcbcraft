@@ -417,6 +417,9 @@ impl State {
         (rect, center)
     }
 
+    /// The shared panel owns floating size and docked width. The dock supplies the remaining height.
+    /// An enabled, expanded list handles plain Up/Down when no popup or other editor owns the keys.
+    /// Either close button clears the inspector and discards pending centering for this frame.
     #[allow(clippy::too_many_arguments)]
     fn show_card(
         &mut self,
@@ -622,7 +625,7 @@ fn consume_vertical_steps(input: &mut egui::InputState) -> Vec<bool> {
 }
 
 impl crate::PcbApp {
-    /// Render the active board view's floating Pour Inspector card.
+    /// Draw the active board's Pour Inspector in its dock or floating within the canvas.
     pub(crate) fn pour_inspector_panel(&mut self, ui: &mut Ui, canvas: Rect, dock: Rect) -> Rect {
         let enabled = ui.is_enabled()
             && matches!(self.dialog, crate::Dialog::None)

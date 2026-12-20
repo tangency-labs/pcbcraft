@@ -61,6 +61,11 @@ impl Panel {
         Self { position, ..Self::default() }
     }
 
+    /// Current edge or floating placement for workspace layout.
+    pub fn position(&self) -> Position {
+        self.position
+    }
+
     /// Capture presentation without preserving an in-progress drag.
     pub fn saved_state(&self) -> PanelState {
         PanelState { position: self.position, at: self.at.map(|at| [at.x, at.y]), collapsed: self.collapsed }
@@ -86,10 +91,10 @@ impl Panel {
         super::floating_card_min_height() - 2.0 * FLOATING_GAP - super::FLOATING_HEADER + HEADER_HEIGHT
     }
 
-    /// Limit the Browser's height when this panel is anchored beneath it, leaving room for a
+    /// Limit Browser height when this panel shares its edge, leaving room for a
     /// compact catalog. The full canvas rectangle remains unchanged.
     pub fn browser_area(&self, canvas: Rect) -> Rect {
-        if self.position == Position::Left {
+        if self.position != Position::Floating {
             let height = if self.collapsed { Self::collapsed_height() } else { MIN_DOCK_HEIGHT };
             Rect::from_min_max(canvas.min, pos2(canvas.right(), (canvas.bottom() - height - FLOATING_GAP).max(canvas.top() + 80.0)))
         } else {
@@ -110,17 +115,17 @@ impl Panel {
     /// Calculate the card inside the current canvas. Edge anchors follow window resizing;
     /// a floating position is clamped to keep its header and controls reachable. A compact
     /// docked card meets the canvas edge instead of keeping the floating gap.
-    fn rect(&self, canvas: Rect, browser: Rect, position: Position, compact: bool) -> Rect {
+    fn rect(&self, canvas: Rect, docks: [Rect; 2], position: Position, compact: bool) -> Rect {
         let gap = if compact { 0.0 } else { FLOATING_GAP };
-        let bounds = canvas.shrink(gap);
+        let bounds = match position {
+            Position::Left => docks[0],
+            Position::Right => docks[1],
+            Position::Floating => canvas,
+        }
+        .shrink(gap);
         let width = WIDTH.min(bounds.width().max(1.0));
+        let top = bounds.top();
         let bottom = bounds.bottom();
-        let top = if position == Position::Left && browser.is_positive() {
-            let minimum = if self.collapsed { Self::collapsed_height() } else { 120.0 };
-            (browser.bottom() + gap).min((bottom - minimum).max(bounds.top()))
-        } else {
-            bounds.top()
-        };
         let height = if self.collapsed {
             Self::collapsed_height().min(bottom - top)
         } else if position == Position::Floating {
@@ -184,18 +189,19 @@ impl Panel {
         }
     }
 
-    /// Draw a floating card with drag, collapse, position and close controls. A collapsed card
+    /// Use the left and right dock slots for placement and drag previews. Floating cards use the full canvas.
+    /// A collapsed card
     /// occupies only its header and does not call `add`; otherwise `add` receives whether the
     /// compact list is needed. Inherits the host's enabled state so a project dialog can also
     /// disable cards in another window. Returns its actual rectangle and header actions.
-    pub fn show(&mut self, ui: &Ui, canvas: Rect, browser: Rect, add: impl FnOnce(&mut Ui, bool)) -> (Rect, PanelAction) {
+    pub fn show(&mut self, ui: &Ui, canvas: Rect, docks: [Rect; 2], add: impl FnOnce(&mut Ui, bool)) -> (Rect, PanelAction) {
         let cancel = !ui.is_enabled() || ui.ctx().input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
         if cancel && self.cancel_drag() {
             ui.ctx().request_repaint();
         }
         let floating = self.position == Position::Floating;
         let compact = !floating && PanelStyle::compact(ui.ctx());
-        let rect = self.rect(canvas, browser, self.position, compact);
+        let rect = self.rect(canvas, docks, self.position, compact);
         let frame = panel_frame(ui.ctx(), floating);
         let margins = frame.total_margin().sum();
         let t = Tokens::get();
@@ -290,7 +296,7 @@ impl Panel {
             let position = Self::snap(canvas, pointer);
             if position != Position::Floating {
                 // Preview the docked frame the release will produce, not the dragged card's own.
-                let target = self.rect(canvas, browser, position, PanelStyle::compact(ui.ctx()));
+                let target = self.rect(canvas, docks, position, PanelStyle::compact(ui.ctx()));
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("parts_snap_preview")));
                 painter.rect_filled(target, super::FLOATING_RADIUS, t.accent_soft.gamma_multiply(0.7));
                 painter.rect_stroke(target, super::FLOATING_RADIUS, Stroke::new(2.0, t.accent), StrokeKind::Inside);
