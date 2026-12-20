@@ -498,7 +498,7 @@ impl PcbApp {
                 return;
             }
             self.file_notice = None;
-            let root = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
+            let root = self.files.package_excluded_folder().map(std::path::Path::to_owned);
             match self.fabrication_exports.start_package_replace(
                 ctx,
                 replace.view,
@@ -576,7 +576,7 @@ impl PcbApp {
         self.file_notice = None;
         let params = json!({"board": draft.board.board, "recipe": recipe});
         let run = self.session.export_fabrication_recipe(&params).map_err(|error| error.to_string())?;
-        let root = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
+        let root = self.files.package_excluded_folder().map(std::path::Path::to_owned);
         self.fabrication_exports.start_package(ctx, draft.view, draft.opening, content.file_stem.clone(), run, root)?;
         self.message = None;
         Ok(())

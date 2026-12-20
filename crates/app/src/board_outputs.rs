@@ -226,7 +226,12 @@ impl Exports {
         self.working_folder.try_write().ok()
     }
 
-    /// Publish the latest open working folder into the shared boundary if no folder commit holds it.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn package_test_boundary(&self) -> std::sync::Arc<std::sync::RwLock<Option<PathBuf>>> {
+        self.working_folder.clone()
+    }
+
+    /// Publish the saved folder exclusion into the shared boundary if no folder commit holds it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn sync_working_folder(&self, root: Option<&Path>) {
         if let Ok(mut guard) = self.working_folder.try_write() {

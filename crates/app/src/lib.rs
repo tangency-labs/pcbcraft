@@ -4373,7 +4373,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let update = if let Some(mut working_folder) = self.fabrication_exports.working_folder_guard() {
             let update = self.files.poll(&mut self.session, ctx);
-            *working_folder = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
+            *working_folder = self.files.package_excluded_folder().map(std::path::Path::to_owned);
             update
         } else {
             // Defer adopting a completed save/open while a package folder worker is inside its

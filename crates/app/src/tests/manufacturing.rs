@@ -672,6 +672,7 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     // would target the project itself, so choose a separate sibling export directory.
     let exports = parent.path().join("exports");
     std::fs::create_dir(&exports).unwrap();
+    crate::board_outputs::package::isolate_test_parent(&exports).unwrap();
     std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(0o700)).unwrap();
     let destination = exports.join(&stem);
 
@@ -1038,6 +1039,7 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     //    discard the deferred prompt so the next painted frame never revives it.
     let (mut h, view, opening, run) = setup_captured();
     h.state_mut().dialog = Dialog::About;
+    let worker_run = run.clone();
     let collision = crate::board_outputs::Outcome::PackageExists { view, opening, destination, generation, run: Box::new(run), error: error.into() };
     h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
     h.run();
@@ -1046,6 +1048,7 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     // Save the project so live `project.new` is permitted rather than refused for unsaved edits.
     let saved_parent = tempfile::tempdir().unwrap();
     let saved_root = saved_parent.path().join("clean-project");
+    let worker_parent = saved_root.join("test-exports");
     {
         let app = h.state_mut();
         app.files.save_to(&app.session, SaveFormat::Folder, saved_root, &egui::Context::default()).unwrap();
@@ -1078,6 +1081,12 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     let new_value = new_reply.recv().unwrap();
     assert!(new_value.get("error").is_none(), "{new_value}");
     assert!(h.state().pending_package.is_none(), "logic-only project.new must discard deferred replacement prompt");
+    // Pause at the worker's post-picker read lock while undo restores the saved project.
+    h.state_mut().project_file_tick(&ctx);
+    assert!(h.state().files.archive_source(&h.state().session).is_none());
+    std::fs::create_dir(&worker_parent).unwrap();
+    let boundary = h.state().fabrication_exports.package_test_boundary();
+    let exclusion = boundary.read().unwrap();
     let (undo_reply, _drop_undo) = h.state_mut().begin_test_live_request(
         &ctx,
         json!({
@@ -1092,6 +1101,12 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     );
     let undo_value = undo_reply.recv().unwrap();
     assert!(undo_value.get("error").is_none(), "{undo_value}");
+    assert!(h.state().files.archive_source(&h.state().session).is_some());
+    use crate::board_outputs::package::{PackageMode, PublishError, publish_package_folder_checked};
+    let result = publish_package_folder_checked(&worker_parent.join("fab"), &worker_run, PackageMode::Create, None, exclusion.as_deref());
+    assert!(matches!(result, Err(PublishError::Failed(error)) if error.contains("outside the open project")));
+    assert_eq!(std::fs::read_dir(worker_parent).unwrap().count(), 0);
+    drop(exclusion);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None), "next painted frame must not revive a prompt discarded before undo");
     assert!(h.state().pending_package.is_none());
