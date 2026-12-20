@@ -751,9 +751,9 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::CLASS_HOLE_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::MATCHING_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::HOLE_LIMIT_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::VIA_SPAN_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SWAP_GROUP_FORMAT,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -763,7 +763,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let (mut actual, mut expected, mut kinds) = (Vec::new(), Vec::new(), BTreeSet::new());
     for path in saved.keys() {
         let current = newest(path);
-        let found = format!("{}/99", current.split_once('/').unwrap().0);
+        let found = format!("{}/100", current.split_once('/').unwrap().0);
         let mut raised = saved.clone();
         edit(&mut raised, path, |value| value["format"] = json!(found));
         actual.push(decode_documents(&raised).unwrap_err());
@@ -785,10 +785,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let board = board_path(&saved);
     let mut extended = saved.clone();
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/99");
+        value["format"] = json!("pcbcraft-board/100");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::HOLE_LIMIT_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/100", super::documents::VIA_SPAN_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -1374,7 +1374,7 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
         for i in 0..(16 * scale) as i64 {
             let x = (i % 16) * 10_160_000;
             let y = (i / 16) * 10_160_000;
-            apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y}));
+            apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y,"connect_pins":false}));
             let symbol = s.project().unwrap().symbols().last().unwrap().id();
             symbol_ids.push(symbol.clone());
             apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}));

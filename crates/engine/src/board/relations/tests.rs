@@ -583,7 +583,7 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
         assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 96 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/99"));
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/100"));
             assert!(decode(&raised).unwrap_err().contains("newer"));
         }
         // The waiver format keeps reference dimensions, and is written ahead of format 96.
@@ -2060,6 +2060,11 @@ fn a_eco_compat_exact_base_command_contracts() {
             assert!(params.remove("then").is_some());
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
+        // Optional choices for pins that land on other pins or on another net (#967).
+        if let Some(connect_pins) = props.remove("connect_pins") {
+            assert_eq!(connect_pins, json!({"type": "boolean", "default": true}), "{name}");
+            assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
+        }
         match name.as_str() {
             // Final pose is optional for single assigned placement (#841).
             crate::PLACE_ASSIGNED_FOOTPRINT => {
@@ -2323,6 +2328,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 } else {
                     assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
                 }
+            }
+            // Optional copper layers of a blind or buried via (#254); omission keeps a through via.
+            crate::ADD_VIA | crate::ADD_VIA_ARRAY => {
+                assert_eq!(props.remove("span"), Some(board::via_span::schema(false)), "{name}");
             }
             // Optional recorded pointer samples for trace-mode routing; shares the `previous`
             // path schema, and omission keeps ordinary walkaround/shove planning.
