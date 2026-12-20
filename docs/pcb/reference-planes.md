@@ -16,7 +16,7 @@ In **Board setup → Reference planes → Create zone**, pick a copper layer and
 
 While tied, an accepted Board Outline edit regenerates the plane with the same pullback in the same undo step. If the plane cannot follow, the entire edit is refused. Examples include removing the outline alone, leaving paths open, adding arcs, touching or crossing contours, creating a second exterior, exceeding the outline limits (128 paths, 4,096 vertices or 64 contours), or causing the inset to collapse, split or exceed 256 vertices. To make such an edit, first break the tie in zone **Properties** (or with `pcb.set_zone` passing `outline_tie: null`).
 
-Review normal zone settings before creating it; changing an option, pullback, or tie setting requires another preview. Normal fill clips the zone to stock, cutouts, edge clearances, keepouts and other copper.
+Review normal zone settings before creating it. The preview lists the minimum copper width (0.15 mm in a new zone). Changing an option, pullback, or tie setting requires another preview. Normal fill clips the zone to stock, cutouts, edge clearances, keepouts and other copper.
 
 Generation refuses to create on a layer with existing zones. When the same outline, net, tie state and options already exist, it can confirm without editing. Boards with circular tracks are supported. Any unresolved zone net on the selected layer blocks even this confirmation until reviewed in Properties. For mixed or split planes, use ordinary zones with the intended boundaries and holes. Generation neither rewrites existing zones nor creates priority exceptions.
 

@@ -91,6 +91,8 @@ struct BoardChoices {
     nets: Result<Choices, String>,
     saved_defaults: Choices,
     needs_review: BTreeMap<ReferenceBinding, (ReferenceTarget, ReferenceBindingState)>,
+    /// The board's minimum track width, the narrowest hatch line a generated zone may start with.
+    min_track_width_nm: i64,
 }
 
 impl BoardChoices {
@@ -98,6 +100,7 @@ impl BoardChoices {
     fn capture(board: BoardView<'_>) -> Self {
         let intent = board.reference_intent();
         Self {
+            min_track_width_nm: board.effective_rules().values.min_track_width_nm,
             nets: board.inspect_zone_nets().map(|rows| {
                 crate::board_net_choice::net_choices(&rows)
                     .into_iter()
@@ -521,7 +524,7 @@ impl Generation {
                 self.review = None;
                 self.notice = None;
                 self.net = None;
-                self.options = Options::default();
+                self.options = Options::new_zone();
                 self.pullback_nm = 0;
                 self.tie_to_outline = false;
                 self.option_input_pending = false;
@@ -542,7 +545,7 @@ impl Generation {
             if self.net != net_before && net_before.is_some() {
                 self.review = None;
                 self.notice = None;
-                self.options = Options::default();
+                self.options = Options::new_zone();
                 self.pullback_nm = 0;
                 self.tie_to_outline = false;
                 self.option_input_pending = false;
@@ -565,7 +568,8 @@ impl Generation {
                             crate::board_zones::discard_options_input(ui, &key);
                             crate::board_panels::properties::discard_zone_length(ui, ("Outline pullback", &pullback_handle));
                         }
-                        self.option_input_pending = crate::board_zones::edit_options(ui, &mut self.options, &key, unit, (revision, true));
+                        self.option_input_pending =
+                            crate::board_zones::edit_options(ui, &mut self.options, &key, unit, (revision, true), choices.min_track_width_nm);
                         let tie_toggle = controls::checkbox(ui, &mut self.tie_to_outline, "Tie to Board Outline");
                         automation::publish(ui, &tie_toggle, format!("{HANDLE}:generate:tie_to_outline"));
                         ui.label("Outline pullback");
@@ -651,6 +655,12 @@ fn show_review(ui: &mut Ui, review: &PlaneZoneReview, unit: units::Unit) {
     ui.label(format!("Priority {} · {connection} connection · Clearance: {clearance}", settings.priority));
     ui.label(format!("Thermal gap: {} · Spoke width: {}", exact(settings.thermal_gap_nm), exact(settings.spoke_width_nm)));
     ui.label(if settings.remove_unconnected_islands { "Unconnected islands: Remove" } else { "Unconnected islands: Keep" });
+    // The pour removes copper narrower than this, so Create never commits a width the operator was not shown.
+    ui.label(if settings.min_width_nm > 0 {
+        format!("Minimum copper width: {}", exact(settings.min_width_nm))
+    } else {
+        "Minimum copper width: Off".to_owned()
+    });
     if settings.min_island_area_nm2 > 0 {
         ui.label(format!("Minimum island area: {} nm²", settings.min_island_area_nm2));
     }

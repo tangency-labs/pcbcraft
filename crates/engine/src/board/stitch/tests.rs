@@ -248,7 +248,7 @@ fn stitch_groups_coexist_with_zone_holes() {
     run(
         &mut s,
         crate::board::zones::ADD_ZONE,
-        json!({"layer": copper, "points": outer, "holes": [hole], "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
+        json!({"layer": copper, "points": outer, "holes": [hole], "options": crate::board::zones::Options::default(), "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
     )
     .unwrap();
     let with_zone_hole = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -284,7 +284,7 @@ fn add_multi_layer_zone(s: &mut Session) -> Uuid {
     run(
         s,
         crate::board::zones::ADD_ZONE,
-        json!({"layers": copper, "points": outer, "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
+        json!({"layers": copper, "points": outer, "options": crate::board::zones::Options::default(), "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
     )
     .unwrap();
     s.project().unwrap().board.zones.iter().find(|zone| !before.contains(&zone.id)).unwrap().id
@@ -498,13 +498,17 @@ fn stitch_groups_coexist_with_driving_relations() {
     assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
     assert!(refuses_stitch_groups(relabel(&grouped, "pcbcraft-board/80")));
 
-    // Removing the group leaves a reference dimension and a multi-layer zone: format 70.
+    // Removing the group leaves a reference dimension and a multi-layer zone: format 96.
+    // Removing the reference dimension too returns the board to format 70.
     run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
     let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
     let (_, board) = board_document(&after_remove);
-    assert_eq!(board["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
+    assert_eq!(board["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
     assert!(!stores_driving(&after_remove) && !stores_stitch_group(&board));
     assert_eq!(encode_documents(decode_documents(&after_remove).unwrap()).unwrap(), after_remove);
+    relations::run(&mut s, crate::board::relations::commands::DELETE, json!({"ids": [dimension]})).unwrap();
+    let without_relation = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&without_relation).1["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
 }
 
 /// A zone's unconnected-island area limit needs format 73 (81 with a multi-layer zone, 82 with a
@@ -720,7 +724,7 @@ fn stitch_groups_coexist_with_curved_drawings() {
 /// the via member. Every earlier header refuses the member (including the reference-intent
 /// headers 83 and 84; the curved-drawing header 85 is checked with a drawing arc in
 /// `stitch_groups_coexist_with_curved_drawings`), format 86 refuses a board without a group,
-/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 94
+/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 97
 /// is reported as newer.
 #[test]
 fn grouped_boards_use_a_header_above_format_85() {
@@ -753,8 +757,8 @@ fn grouped_boards_use_a_header_above_format_85() {
         Err(error) if error.contains("relation witnesses on slanted edges require pcbcraft-board/87")
     ));
     assert!(matches!(
-        relabel(&grouped, "pcbcraft-board/96"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/96; this version reads formats up to pcbcraft-board/95")
+        relabel(&grouped, "pcbcraft-board/99"),
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/99; this version reads formats up to pcbcraft-board/98")
     ));
 }
 
