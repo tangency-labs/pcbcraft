@@ -87,6 +87,7 @@ pub fn is_read_command(id: &str) -> bool {
             | clipboard::blocks::CAPTURE
             | board::clipboard::COPY
             | sheets::page::LIST_TEMPLATES
+            | crate::decoupling::INSPECT
             | crate::review_comments::LIST
             | parameters::LIST
             | parameters::RESOLVE
@@ -113,6 +114,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
             | board::matching_objects::FIND_MATCHING
+            | board::bus_selection::RESOLVE_BUS
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP

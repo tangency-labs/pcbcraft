@@ -721,7 +721,7 @@ impl<'a> BoardView<'a> {
 
     /// [`Self::footprints_for_copper`] for some of this board's placements. They share one
     /// accepted-net index, which is not built when there are none.
-    pub(super) fn copper_of<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
+    pub(crate) fn copper_of<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
     where
         'a: 's,
     {
@@ -801,7 +801,7 @@ impl<'a> BoardView<'a> {
     }
 
     /// Find a canonical placement without resolving geometry or accepted-net membership.
-    pub(super) fn placement(self, id: &str) -> Option<&'a super::Footprint> {
+    pub(crate) fn placement(self, id: &str) -> Option<&'a super::Footprint> {
         let ordinal = crate::schematic::wiring::parse_id(id, "footprint-")?;
         if id != format!("footprint-{ordinal}") {
             return None;

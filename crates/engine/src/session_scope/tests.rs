@@ -220,7 +220,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | crate::schematic::sheet_inspect::INSPECT_SHEET
             | crate::BOM
             | crate::CHECK_BOM
-            | crate::COMPARE_BOM => json!({}),
+            | crate::COMPARE_BOM
+            | crate::decoupling::INSPECT => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
@@ -271,6 +272,18 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 let params = json!({"board":board,"object":"footprint-999","properties":["side"]});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::bus_selection::RESOLVE_BUS => {
+                // A read: this fixture has no accepted board baseline yet, so both hosts give the
+                // same unavailable refusal rather than a scope refusal. Successful runs are in
+                // board::bus_selection::tests.
+                let params = json!({"board":board,"bus":{"name":"REVIEW[0..1]"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::Unavailable, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
                     assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
                 }
