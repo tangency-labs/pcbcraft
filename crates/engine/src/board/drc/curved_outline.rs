@@ -161,12 +161,25 @@ fn contour_material(points: &[Point]) -> Result<Regions, String> {
 /// # Errors
 /// Refuses a contour that needs more points than remain in `budget`.
 fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Result<Vec<Point>, String> {
+    // If the authored vertices all lie on one line, the arcs alone give the contour
+    // area. Keep an interior sample even when a straight return has extra vertices.
+    let collinear = match contour.edges.as_slice() {
+        [first, second, rest @ ..] => {
+            let (a, b) = (first.start(), second.start());
+            let dx = i128::from(b.x_nm - a.x_nm);
+            let dy = i128::from(b.y_nm - a.y_nm);
+            rest.iter().all(|edge| {
+                let p = edge.start();
+                dx * i128::from(p.y_nm - a.y_nm) == dy * i128::from(p.x_nm - a.x_nm)
+            })
+        }
+        _ => true,
+    };
+    let minimum = if collinear { 2 } else { 1 };
     let mut points = Vec::new();
     for &edge in &contour.edges {
         points.push(edge.start());
         if let ContourEdge::Arc(arc) = edge {
-            // An arc and its straight return must not both become the same single chord.
-            let minimum = if contour.edges.len() == 2 { 2 } else { 1 };
             points.extend(arc_chords(arc, tolerance, minimum)?);
         }
         if points.len() > *budget {

@@ -125,9 +125,15 @@ fn circular_cutout_is_a_void_with_edge_clearance() {
 /// A shallow circular segment and its straight return still enclose a real cut-out.
 #[test]
 fn shallow_two_vertex_cutout_keeps_its_clearance() {
+    let [a, b] = [Point { x_nm: 9_900_000, y_nm: 15_000_000 }, Point { x_nm: 10_100_000, y_nm: 15_000_000 }];
+    assert_shallow_cutout_clearance(&[a, b]);
+    assert_shallow_cutout_clearance(&[a, b, Point { x_nm: 10_000_000, y_nm: 15_000_000 }]);
+}
+
+/// Splitting the straight return must not change the exclusion or prevent a pour.
+fn assert_shallow_cutout_clearance(points: &[Point]) {
     let mut s = fixture(Connection::Solid, 0);
     let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    let points = [Point { x_nm: 9_900_000, y_nm: 15_000_000 }, Point { x_nm: 10_100_000, y_nm: 15_000_000 }];
     let center = Point { x_nm: 10_000_000, y_nm: 25_000_000 };
     let arcs = [DrawingArc { edge: 0, center, direction: Direction::Clockwise }];
     s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
