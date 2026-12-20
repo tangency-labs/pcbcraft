@@ -407,6 +407,12 @@ New arcs are protected and included in `loop_removal.added_tracks`.
 
 `pcb.reshape_tracks` also accepts `remove_loops` and `remove_vias` for cleanup
 in the same edit. Shaping an existing ring preserves the opposite branch.
+With `remove_loops: true`, the revision and cleanup report replace the requested
+project inspection in both live and headless replies. To read the resulting board,
+inspect it separately and match the returned revision. A free Highlight drag with
+`allow_copper_collisions: true` can change connectivity: the reshape still applies,
+but the report includes `"cleanup_skipped": "allow_copper_collisions"` instead of
+running cleanup.
 The editor's last-route shortcut is not a standalone automation command.
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new

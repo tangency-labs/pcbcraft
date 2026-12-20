@@ -25,6 +25,7 @@ pub(super) enum Action {
 }
 
 impl Action {
+    /// Modifier captured by the placement itself, before a possible later Finish.
     pub(super) fn cleanup_held(&self) -> bool {
         match self {
             Self::Vertex { remove_loops_modifier, .. } | Self::CircleEntry { remove_loops_modifier } => *remove_loops_modifier,
@@ -72,6 +73,8 @@ impl Wanted {
         self.finish = None;
     }
 
+    /// Use a later explicit policy only for continuing placements, including automatic
+    /// contact attempts adjusted short of their target.
     fn deferred_finish(&self, adjusted: bool) -> Option<FinishPolicy> {
         let ExplicitFinish::Later(policy) = self.finish? else { return None };
         match self.action.as_ref()? {
@@ -364,6 +367,7 @@ impl Planning {
         let adjusted = self.ready.as_ref().is_some_and(|r| r.key == wanted.key && r.plan.adjusted_target.is_some());
         wanted.deferred_finish(adjusted)
     }
+    /// Bind Finish to this placement so later key changes cannot replace its policy.
     pub(super) fn mark_finishing_click(&mut self) {
         if let Some(wanted) = &mut self.wanted {
             wanted.finish = Some(ExplicitFinish::Placement);
@@ -896,14 +900,15 @@ mod tests {
         assert!(draft.segment_widths.is_none());
     }
 
+    /// A missed contact cannot bind an override, and backing up restores the prior net.
     #[test]
     fn destination_policy_follows_accepted_contacts_only() {
         let (session, view, mut draft) = fixture();
         let board = view.board.target.unwrap();
         let mut appearance = Appearance::default();
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        appearance.set_net_loop_override(board, a, NetLoopOverride::AllowLoops);
-        appearance.set_net_loop_override(board, b, NetLoopOverride::RemoveLoops);
+        appearance.set_net_loop_override(board, a, NetLoopOverride::AllowLoops).unwrap();
+        appearance.set_net_loop_override(board, b, NetLoopOverride::RemoveLoops).unwrap();
         let goal = Point { x_nm: 5_000_000, y_nm: 2_000_000 };
         let stage = |draft: &mut Draft, id| {
             let net = RouteNet { net_id: Some(id), ..Default::default() };
@@ -943,6 +948,7 @@ mod tests {
         assert!(draft.preserved_segments.is_empty());
     }
 
+    /// Guide and body targets both recheck the latch before choosing a net policy.
     #[test]
     fn deferred_contact_rechecks_the_magnetic_latch_for_guide_and_body_hits() {
         let (session, view, mut draft) = fixture();
@@ -950,8 +956,8 @@ mod tests {
         let board = session.project().unwrap().board_view(target).unwrap();
         let mut appearance = Appearance::default();
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        appearance.set_net_loop_override(target, a, NetLoopOverride::AllowLoops);
-        appearance.set_net_loop_override(target, b, NetLoopOverride::RemoveLoops);
+        appearance.set_net_loop_override(target, a, NetLoopOverride::AllowLoops).unwrap();
+        appearance.set_net_loop_override(target, b, NetLoopOverride::RemoveLoops).unwrap();
         let layer = draft.layer.clone();
         let start = draft.points[0];
         let goal = Point { x_nm: 5_000_000, y_nm: 0 };
@@ -984,6 +990,7 @@ mod tests {
         assert!(state.snap.is_none());
     }
 
+    /// A later modifier finish releases the pending landing, not earlier closures.
     #[test]
     fn modifier_finish_while_contact_is_pending_releases_only_its_incoming_span() {
         let (s, view, mut draft) = fixture();
@@ -1251,6 +1258,7 @@ mod tests {
         assert!(p.current_path().is_none());
     }
 
+    /// Probe only displacements on the first leg, even with vias on later legs.
     #[test]
     fn first_section_probe_distinguishes_vias_on_each_leg() {
         use pcbcraft_chrome::board::PreviewState;

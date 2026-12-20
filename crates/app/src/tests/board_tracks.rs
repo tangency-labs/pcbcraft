@@ -1980,6 +1980,8 @@ fn via_track_board<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid, Point, Point) {
 /// Run frames until the released copper edit publishes or is refused, and return whether the
 /// release handed a new edit to copper preparation. A small board's job can start and finish
 /// within one frame, so the view's request count is compared rather than its busy state.
+/// Step until publication or refusal, panicking after 30 seconds. Return whether the
+/// release started another copper request while settling.
 pub(super) fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
     let requests = h.state().views.active.board.tracks.copper_requests();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

@@ -1223,8 +1223,10 @@ impl PcbApp {
                 return;
             }
             if let Some((board, net, mode)) = actions.net_loop_override.take() {
-                self.board_appearance.set_net_loop_override(board, net, mode);
-                self.views.active.board.tracks.invalidate_preview_preparation();
+                edit.error = self.board_appearance.set_net_loop_override(board, net, mode).err();
+                if edit.error.is_none() {
+                    self.views.active.board.tracks.invalidate_preview_preparation();
+                }
                 self.repaint_editors(ctx);
             }
             self.apply_rule_actions(ctx, &mut edit, actions, action.primary);

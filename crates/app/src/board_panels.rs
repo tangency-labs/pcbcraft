@@ -743,8 +743,10 @@ impl PcbApp {
             self.repaint_editors(ui.ctx());
         }
         if let Some((net, mode)) = net_loop_change {
-            self.board_appearance.set_net_loop_override(target.target, net, mode);
-            self.views.active.board.tracks.invalidate_preview_preparation();
+            self.message = self.board_appearance.set_net_loop_override(target.target, net, mode).err();
+            if self.message.is_none() {
+                self.views.active.board.tracks.invalidate_preview_preparation();
+            }
             self.repaint_editors(ui.ctx());
         }
         if net_rules {

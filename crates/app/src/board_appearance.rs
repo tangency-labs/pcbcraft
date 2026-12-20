@@ -398,6 +398,7 @@ impl Appearance {
         self
     }
 
+    /// Serialize routing overrides separately so a full color store still fits.
     pub(super) fn loop_storage_text(&self) -> Option<String> {
         serde_json::to_string(&self.net_loops).ok()
     }
@@ -456,13 +457,17 @@ impl Appearance {
     }
 
     /// Set or clear a per-net loop-removal override for this board and persistent net identity.
-    pub(super) fn set_net_loop_override(&mut self, board: BoardTarget, net: Uuid, mode: NetLoopOverride) {
+    /// Refuse only new entries at capacity, before dirtying either representation.
+    pub(super) fn set_net_loop_override(&mut self, board: BoardTarget, net: Uuid, mode: NetLoopOverride) -> Result<(), String> {
         if board.project.is_nil() || board.board.is_nil() || net.is_nil() {
-            return;
+            return Ok(());
         }
         let current = self.net_loop_override(board, net);
         if current == mode {
-            return;
+            return Ok(());
+        }
+        if current == NetLoopOverride::Default && self.net_loops.len() >= MAX_COLORS {
+            return Err(format!("Loop rule not saved. Reset another net to Follow global to free one of {MAX_COLORS} slots."));
         }
         if let Some(index) = self.net_loops.iter().position(|item| item.board == board && item.net == net) {
             self.net_loops.remove(index);
@@ -471,12 +476,13 @@ impl Appearance {
             if let Some(map) = self.net_loop_lookup.get_mut(&board) {
                 map.remove(&net);
             }
-        } else if self.net_loops.len() < MAX_COLORS {
+        } else {
             self.net_loops.push(NetLoopRule { board, net, mode });
             self.net_loops.sort_by_key(|item| (item.board, item.net));
             self.net_loop_lookup.entry(board).or_default().insert(net, mode);
         }
         self.dirty = true;
+        Ok(())
     }
 
     /// Replace or reset a local net override without changing electrical intent or history.
@@ -1079,6 +1085,7 @@ mod tests {
         assert_eq!(appearance.storage_text(), before);
     }
 
+    /// Both full stores reopen intact; only insertion needs a free slot.
     #[test]
     fn full_color_and_loop_stores_round_trip_independently() {
         let board = BoardTarget { project: Uuid::from_u128(1), board: Uuid::from_u128(2) };
@@ -1090,12 +1097,21 @@ mod tests {
         }
         let colors = data.storage_text().unwrap();
         assert!(!colors.contains("net_loops"));
-        let restored = Appearance::from_storage(Some(colors)).with_loop_storage(data.loop_storage_text());
+        let mut restored = Appearance::from_storage(Some(colors)).with_loop_storage(data.loop_storage_text());
         assert_eq!(restored.net_lookup[&board].len(), MAX_COLORS);
         assert_eq!(restored.net_loop_lookup[&board].len(), MAX_COLORS);
         for rule in data.net_loops {
             assert_eq!(restored.net_loop_override(board, rule.net), NetLoopOverride::AllowLoops);
             assert_eq!(restored.net_lookup[&board][&rule.net], egui::Color32::WHITE);
         }
+        let extra = Uuid::from_u128(MAX_COLORS as u128 + 1);
+        assert!(restored.set_net_loop_override(board, extra, NetLoopOverride::AllowLoops).is_err());
+        assert!(!restored.dirty);
+        assert_eq!(restored.net_loop_override(board, extra), NetLoopOverride::Default);
+        let first = Uuid::from_u128(1);
+        restored.set_net_loop_override(board, first, NetLoopOverride::RemoveLoops).unwrap();
+        restored.set_net_loop_override(board, first, NetLoopOverride::Default).unwrap();
+        restored.set_net_loop_override(board, extra, NetLoopOverride::AllowLoops).unwrap();
+        assert_eq!(restored.net_loop_override(board, extra), NetLoopOverride::AllowLoops);
     }
 }

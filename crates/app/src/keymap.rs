@@ -3540,6 +3540,7 @@ mod tests {
         assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
     }
 
+    /// A newly introduced default must yield to saved bindings in overlapping scopes.
     #[test]
     fn loop_toggle_preserves_saved_shortcuts_in_overlapping_scopes() {
         for id in [BOARD_FLIP, FILE_PREFERENCES] {

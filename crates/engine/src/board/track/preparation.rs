@@ -1345,7 +1345,12 @@ impl CopperEditJob {
         let (added_tracks, added_vias) = self.collect_added_copper(candidate);
         let mut loop_removal = self.loop_removal.take().or_else(|| {
             if remove_loops || dry_run {
-                Some(LoopRemovalReport { added_tracks: added_tracks.clone(), added_vias: added_vias.clone(), ..LoopRemovalReport::default() })
+                Some(LoopRemovalReport {
+                    skipped_copper_collisions: remove_loops && self.allows_copper_collisions(),
+                    added_tracks: added_tracks.clone(),
+                    added_vias: added_vias.clone(),
+                    ..LoopRemovalReport::default()
+                })
             } else {
                 None
             }

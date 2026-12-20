@@ -571,6 +571,8 @@ fn removal_dashes_expand_only_visible_periods() {
     assert!(dashes(-100.).is_empty());
 }
 
+/// Clip before expanding dashes, backing up to a period boundary to preserve phase
+/// relative to `a`. Callers supply finite positive dash and gap lengths.
 fn clipped_dashes(a: Pos2, b: Pos2, clip: Rect, stroke: Stroke, [dash, gap]: [f32; 2]) -> Vec<Shape> {
     let length = a.distance(b);
     let Some((start, end)) = clip_span(a, b, clip.expand(dash)).filter(|_| length > 0.) else { return Vec::new() };

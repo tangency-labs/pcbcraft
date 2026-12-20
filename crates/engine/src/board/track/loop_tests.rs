@@ -5063,6 +5063,46 @@ fn split_tail_external_copper_pair_cap_cancels_removal_without_cap_exceeded() {
     }
 }
 
+/// Two unrelated 520-spoke islands exceed the contact cap together. Neither should
+/// consume the source-ring budget for a reshape of an isolated third track.
+#[test]
+fn unrelated_dense_islands_do_not_block_reshape_capture() {
+    let s = tests::routed_fixture();
+    let layer = tests::copper_layers(&s)[0];
+    let mut project = s.project().unwrap().clone();
+    let data = std::sync::Arc::make_mut(&mut project.board);
+    let edited = Uuid::from_u128(1);
+    data.tracks = vec![Track { id: edited, layer, width_nm: 100_000, start: at(0, 0), end: at(MM, 0), locked: false }];
+    for x in [-50 * MM, 50 * MM] {
+        let hub = at(x, 10 * MM);
+        for i in 0..520 {
+            let id = Uuid::from_u128(data.tracks.len() as u128 + 1);
+            let end = at(x + (i - 260) * 100_000, 14 * MM);
+            data.tracks.push(Track { id, layer, width_nm: 100_000, start: hub, end, locked: false });
+        }
+    }
+    let source = std::sync::Arc::new(project.clone());
+    std::sync::Arc::make_mut(&mut project.board).tracks[0].end = at(2 * MM, 0);
+    let mut planner = loops::Planner::with_preserved(
+        source,
+        std::sync::Arc::new(project),
+        std::sync::Arc::new(Vec::new()),
+        vec![vec![0], (1..521).collect(), (521..1041).collect()],
+        BTreeSet::from([edited]),
+        None,
+        true,
+        Default::default(),
+        true,
+    );
+    loop {
+        if let Some(result) = planner.step(64) {
+            assert!(!result.unwrap().1.changed());
+            break;
+        }
+    }
+}
+
+/// Preparation preserves both branches without publishing; Undo restores the exact ring.
 #[test]
 fn reshaping_one_side_of_a_closed_pad_ring_preserves_both_branches() {
     let mut s = tests::routed_fixture();
@@ -5086,6 +5126,13 @@ fn reshaping_one_side_of_a_closed_pad_ring_preserves_both_branches() {
         })
         .collect();
     let params = json!({"board": board(&s), "mode":"walkaround", "tracks":tracks, "remove_loops":true, "expected_revision":s.revision()});
+    let mut free = params.clone();
+    free["mode"] = json!("highlight");
+    free["allow_copper_collisions"] = json!(true);
+    let mut job = s.prepare_copper_edit(RESHAPE_TRACKS, &free).unwrap();
+    while !job.step(64) {}
+    let free_edit = job.take_result().unwrap().unwrap();
+    assert_eq!(free_edit.loop_removal().unwrap().report(board(&s), false)["cleanup_skipped"], "allow_copper_collisions");
     let mut job = s.prepare_copper_edit(RESHAPE_TRACKS, &params).unwrap();
     while !job.step(64) {}
     let edit = job.take_result().unwrap().unwrap();

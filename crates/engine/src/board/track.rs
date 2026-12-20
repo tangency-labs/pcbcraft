@@ -2324,8 +2324,9 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
 
 /// Return an unpublished candidate and its fragment-to-source mapping. A reshape row with
 /// bends leaves the original segment in place until `changes` supplies its replacement path.
-/// Mark replacement legs and moved vias as both `added` for validation and `displaced` so
-/// loop removal protects them and excludes them from the new route. Retarget a teardrop
+/// Mark replacement legs and moved vias as `added` for validation. Only neighboring
+/// fragments and moved vias are `displaced` and protected from cleanup; fragments of
+/// directly reshaped sources belong to the replacement path. Retarget a teardrop
 /// when its via stays on a replacement leg that received a new ID.
 /// Refuse inevitable count overflow before resolving source-contact defaults (which may
 /// build connectivity) or allocating identities.

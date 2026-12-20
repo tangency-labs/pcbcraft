@@ -3466,13 +3466,8 @@ impl PcbApp {
         tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
     }
 
-    /// Route shortcuts only from the addressed view, outside text fields and dialogs. A different
-    /// view leaves the keys unconsumed. Assistant focus suppresses canvas tools.
-    /// On Home, Escape returns to the workspace and the canvas keys do nothing. In the workspace,
-    /// Escape closes the expanded catalog or releases compact search focus before cancelling
-    /// a canvas tool, after popups have priority.
-    // This preference lives outside the editable keymap. Dispatch its exact chord before
-    // modifier-tolerant fallbacks (e.g. Alt+B as Pour copper), but yield to exact bindings.
+    /// Dispatch the last-route chord before modifier-tolerant fallbacks, but yield to exact
+    /// keymap bindings and unfinished edits. Merely arming a route tool is safe.
     fn post_placement_shortcut(&mut self, ctx: &egui::Context) {
         let routing = self.preferences.routing;
         let shortcut = routing.post_placement_shortcut;
@@ -3489,8 +3484,7 @@ impl PcbApp {
             && !self.views.active.schematic.clipboard.active()
             && !self.views.active.board.clipboard.active()
             && !self.views.active.board.editing_footprint()
-            && !self.views.active.board.tracks.routing()
-            && !self.views.active.board.tracks.committing()
+            && !self.views.active.board.tracks.has_pending_edit()
             && shortcut.conflict_warning(&self.keymap).is_none()
             && ctx.input_mut(|input| shortcut.consume_exact(input))
         {
@@ -3498,6 +3492,11 @@ impl PcbApp {
         }
     }
 
+    /// Route shortcuts only from the addressed view, outside text fields and dialogs. A different
+    /// view leaves the keys unconsumed. Assistant focus suppresses canvas tools.
+    /// On Home, Escape returns to the workspace and the canvas keys do nothing. In the workspace,
+    /// Escape closes the expanded catalog or releases compact search focus before cancelling
+    /// a canvas tool, after popups have priority.
     fn shortcuts(&mut self, ctx: &egui::Context, assistant_keys: bool, view: ViewId) {
         if view != self.views.active.id() || !ctx.input(|input| input.focused) || self.project_action_pending() {
             return;

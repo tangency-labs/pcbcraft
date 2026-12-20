@@ -79,6 +79,7 @@ struct RouteNet {
 }
 
 impl RouteNet {
+    /// Resolve pad metadata or copper connectivity, leaving an absent contact unbound.
     fn from_contact(contact: Option<&RouteContact>, connectivity: Option<&Connectivity>) -> Self {
         let Some(contact) = contact else {
             return Self::default();
@@ -112,10 +113,12 @@ impl RouteNet {
         }
     }
 
+    /// A physical island alone does not establish a named or assigned net.
     fn identified(&self) -> bool {
         self.net_id.is_some() || self.membership.is_some() || self.name.is_some()
     }
 
+    /// Allow unidentified endpoints but reject conflicts between known identities.
     fn accepts_contact(&self, contact: &RouteContact, connectivity: Option<&Connectivity>) -> bool {
         if !self.identified() {
             return true;
@@ -124,6 +127,7 @@ impl RouteNet {
         !other.identified() || self.matches_net(other.net_id, other.membership, other.name.as_ref(), other.island)
     }
 
+    /// A body snap needs connectivity evidence, unlike an unidentified endpoint.
     fn matches_track(&self, track_id: Uuid, connectivity: Option<&Connectivity>) -> bool {
         let Some(conn) = connectivity else {
             return false;
@@ -135,6 +139,8 @@ impl RouteNet {
         self.matches_net(track_net_id, track_membership, track_name, track_island)
     }
 
+    /// Compare shared membership first, then persistent ID, then name. Only two
+    /// unassigned items may fall back to the same physical island.
     fn matches_net(
         &self,
         track_net_id: Option<Uuid>,
@@ -291,6 +297,7 @@ impl Draft {
         Some(widths)
     }
 
+    /// Capture live automatic and via settings for this placement and clear stale targets.
     fn stage_policy(&mut self, board: BoardTarget, appearance: &Appearance, routing: RoutingPreferences) {
         let policy = self.route_net.net_id.map_or(NetLoopOverride::Default, |id| appearance.net_loop_override(board, id));
         self.pending_preserve = !effective_loop_removal(routing, policy, false).0;
@@ -308,6 +315,7 @@ impl Draft {
         });
     }
 
+    /// Snapshot both possible net policies and the enabled modifier at explicit Finish.
     fn finish_policy(&self, board: BoardTarget, appearance: &Appearance, routing: RoutingPreferences, held: bool) -> FinishPolicy {
         let automatic = |id: Option<Uuid>| {
             let policy = id.map_or(NetLoopOverride::Default, |id| appearance.net_loop_override(board, id));
@@ -333,7 +341,8 @@ impl Draft {
         (!preserve || modifier, self.pending_remove_vias)
     }
 
-    /// Adopt only the resolved planner geometry, retaining widths across later gestures.
+    /// Adopt resolved geometry and widths, returning whether to preserve this placement.
+    /// Only an accepted landing saves the previous identity for Backspace.
     fn adopt_path(&mut self, points: Vec<Point>, width: i64, narrowed: Option<NarrowedLeg>) -> bool {
         self.segment_widths = self.widths(points.len(), width, narrowed);
         if narrowed.is_some() {
@@ -357,6 +366,7 @@ impl Draft {
         preserve
     }
 
+    /// Attach placement history; explicit Finish can reconsider only the last landing.
     fn route_command(&self, params: serde_json::Value, explicit_finish: bool) -> Command {
         let mut edit = Command::new(self.source, pcbcraft_engine::ADD_TRACKS, params);
         edit.history.preserved_segments.clone_from(&self.preserved_segments);
@@ -886,12 +896,14 @@ impl State {
             && !self.planning.committing()
             && self.draft.as_ref().is_none_or(|draft| draft.points.len() <= 1)
     }
+    /// Prefer the pending gesture to live first-section key and menu previews.
     fn first_only(&self) -> bool {
         self.planning.pending_first_only().unwrap_or_else(|| {
             !self.preparation.committing() && (self.preview_next_section || self.next_section_hovered || self.next_section_menu_hovered)
         })
     }
 
+    /// Refresh the keyboard preview and request repaint when a first-leg probe starts.
     pub(super) fn prepare_first_shove(&mut self, ctx: &egui::Context, routing: RoutingPreferences, hatch: bool) {
         self.preview_next_section = ctx.input(|input| places_next_section(input.modifiers, routing));
         if hatch && self.first_only() && self.draft.is_some() && self.planning.probe_first() {
@@ -1229,6 +1241,7 @@ impl State {
             .flatten()
     }
 
+    /// Whether a prepared removal overlay was actually painted in the test frame.
     #[cfg(test)]
     pub(crate) fn painted_loop_preview(&self) -> bool {
         self.preparation.painted_preview()
@@ -1444,6 +1457,7 @@ impl State {
         route_target(pointer, camera, rect, view, layer, snap_to_grid, false, Some(&draft.route_net), connectivity).contact.is_some()
     }
 
+    /// Retain compatible nearby point contacts on this layer; body targets slide freely.
     fn snap_route_target(
         &mut self,
         candidate: SnapResult,
@@ -1961,6 +1975,7 @@ fn width_px(camera: &Camera, rect: Rect, width_nm: i64) -> f32 {
     (camera.screen(Point { x_nm: width_nm, y_nm: 0 }, rect) - camera.screen(Point { x_nm: 0, y_nm: 0 }, rect)).length()
 }
 
+/// Prefer modifiers on the latest primary release to the frame's final key state.
 fn primary_release_modifiers(ui: &Ui) -> egui::Modifiers {
     ui.input(|input| {
         input
@@ -2076,6 +2091,7 @@ fn route_params(draft: &Draft, sizes: (i64, i64, i64), corner_radius_nm: Option<
 }
 
 /// Present the route's existing commands. Escape cancels the same step as the canvas shortcut.
+/// Show the live routing options and return the requested placement action, if any.
 fn route_menu(ui: &mut Ui, state: &mut State, via: bool, routing: RoutingPreferences) -> Option<RouteAction> {
     let draft = state.draft.as_ref();
     let (mode, merge_same_net) = (state.mode, state.merge_same_net);
@@ -4291,7 +4307,7 @@ mod tests {
         ));
     }
 
-    /// The target stays latched in the release band and changes only beyond it or on a new layer.
+    /// Point targets hold through the release band; layer changes release the latch.
     #[test]
     fn magnetic_route_target_has_pickup_and_release_hysteresis() {
         let camera = Camera::default();

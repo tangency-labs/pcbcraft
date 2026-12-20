@@ -169,6 +169,7 @@ impl RouteClickModifier {
         }
     }
 
+    /// Name the gesture modifiers using the platform's Option/Alt convention.
     pub fn label(self, mac: bool) -> &'static str {
         match (self, mac) {
             (Self::Alt, true) => "Option",
@@ -183,6 +184,7 @@ impl RouteClickModifier {
         }
     }
 
+    /// Include the mouse button in the platform-specific routing hint.
     pub fn click_label(self, mac: bool) -> String {
         format!("{} + Left Click", self.label(mac))
     }
@@ -250,6 +252,7 @@ impl ShortcutKey {
         Self::Z,
     ];
 
+    /// Translate the stored letter into its logical egui key.
     pub fn egui_key(self) -> egui::Key {
         match self {
             Self::A => egui::Key::A,
@@ -281,6 +284,7 @@ impl ShortcutKey {
         }
     }
 
+    /// Uppercase letter displayed in the shortcut picker.
     pub fn name(self) -> &'static str {
         match self {
             Self::A => "A",
@@ -330,6 +334,7 @@ impl Default for CustomShortcut {
 }
 
 impl CustomShortcut {
+    /// Build logical modifiers, mapping Ctrl/Cmd to the platform command key.
     pub fn modifiers(self) -> egui::Modifiers {
         let mut m = egui::Modifiers::NONE;
         if self.ctrl_or_cmd {
@@ -344,14 +349,18 @@ impl CustomShortcut {
         m
     }
 
+    /// Combine the configured logical key and modifiers for egui.
     pub fn egui_shortcut(self) -> egui::KeyboardShortcut {
         egui::KeyboardShortcut::new(self.modifiers(), self.key.egui_key())
     }
 
+    /// Render the shortcut using the current platform's key names.
     pub fn format(self, ctx: &egui::Context) -> String {
         ctx.format_shortcut(&self.egui_shortcut())
     }
 
+    /// Remove matching presses and report whether any were consumed, preserving other
+    /// chords, releases and AltGr text events for subsequent handlers.
     pub(super) fn consume_exact(self, input: &mut egui::InputState) -> bool {
         // Keep AltGr text and other chords on the same letter for their own handlers.
         let mut chords = crate::keymap::chord_keys(input).into_iter();
@@ -382,6 +391,9 @@ impl CustomShortcut {
             || (cfg!(target_arch = "wasm32") && eframe::web_shortcuts::reserved(self.key.egui_key(), self.modifiers()))
         {
             return Some(format!("{chord} is reserved."));
+        }
+        if cfg!(target_arch = "wasm32") && !eframe::web_shortcuts::delivered(self.key.egui_key(), self.modifiers()) {
+            return Some(format!("{chord} is unavailable in browser."));
         }
         if let Some(id) =
             keymap.commands_for(&chord).into_iter().find(|id| crate::keymap::scopes_clash(crate::keymap::scope(id), crate::keymap::Scope::Board))
@@ -461,6 +473,7 @@ impl RoutingPreferences {
         true
     }
 
+    /// Repair a saved collision without changing the continue-past-contact binding.
     fn sanitize(&mut self) {
         if self.remove_loops_modifier == self.continue_past_contact_modifier {
             self.remove_loops_modifier = if self.continue_past_contact_modifier == RouteClickModifier::AltShift {
@@ -3074,6 +3087,7 @@ mod tests {
         assert_eq!(Preferences::parse(r#"{"theme":"Light","language":123}"#), Preferences::default());
     }
 
+    /// Check legacy defaults and persistence, including repair of conflicting gestures.
     #[test]
     fn routing_preferences_round_trip_and_sanitize_modifier_collisions() {
         let defaults = Preferences::default();
@@ -3123,6 +3137,7 @@ mod tests {
         states
     }
 
+    /// Match platform-reachable modifier states while retaining synced Mac-only choices.
     #[test]
     fn route_click_modifier_pickers_offer_only_reachable_modifiers_per_platform() {
         for mac in [false, true] {
@@ -3152,6 +3167,7 @@ mod tests {
         assert_eq!(options, RouteClickModifier::ALL.map(|o| (o, o != RouteClickModifier::Command)));
     }
 
+    /// Automatic does not disable manual triggers; only their combined state gates vias.
     #[test]
     fn pcb_editor_loop_checkboxes_stay_editable_and_gate_remove_vias() {
         use egui_kittest::{

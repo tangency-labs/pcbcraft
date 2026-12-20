@@ -588,8 +588,9 @@ pub(super) fn show(
         || state.tracks.drag_segment_requested
         || !state.tracks.selected.is_empty()
         || primary_drag)
-        .then(|| state.copper_connectivity(project, source, true).ok())
-        .flatten();
+        .then(|| state.copper_connectivity(project, source, true));
+    let route_connectivity = route_connectivity.as_ref();
+    let route_copper = route_connectivity.and_then(|result| result.as_ref().ok()).map(AsRef::as_ref);
     // An actual pad can claim its click. The footprint envelope never masks exposed copper.
     let route_eligible = state.draft.is_none()
         && state.box_drag.is_none()
@@ -615,7 +616,7 @@ pub(super) fn show(
         copper_kinds,
         routing,
         appearance,
-        route_connectivity.as_deref(),
+        route_copper,
     );
     let zone = crate::board_drawing::interact(
         ui,
@@ -929,7 +930,9 @@ pub(super) fn show(
         || live_moving
         || highlighted_net.is_some()
         || state.tracks.route_contact().is_some())
-    .then(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires))
+    // Routing always requests IDs, a superset of either render request. Keep errors too:
+    // transient clipboard and move previews have no revision-keyed cache.
+    .then(|| route_connectivity.cloned().unwrap_or_else(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires)))
     .transpose();
     let connectivity = match connectivity {
         Ok(value) => value,
@@ -943,7 +946,7 @@ pub(super) fn show(
             net_under(pointer, camera, rect, project, footprints, (&state.hidden_layers, &colors), state.active_layer.as_deref(), connectivity)
         }));
     }
-    let active_route_connectivity = route_connectivity.as_deref().or(connectivity.as_deref());
+    let active_route_connectivity = route_copper.or(connectivity.as_deref());
     state.tracks.find_end_pads(project);
     if route.consumed {
         crate::board_tracks::prepare_preview(

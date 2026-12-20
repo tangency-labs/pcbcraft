@@ -69,6 +69,8 @@ thread_local! {
 /// Result of loop removal for one `pcb.add_tracks` edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoopRemovalReport {
+    /// Free Highlight drags can change connectivity, so no cleanup search ran.
+    pub skipped_copper_collisions: bool,
     /// Track segments added by this route, in UUID order.
     pub added_tracks: Vec<Uuid>,
     /// Vias added by this route, in UUID order.
@@ -102,7 +104,7 @@ impl LoopRemovalReport {
 
     /// JSON diff returned to command and MCP callers.
     pub fn report(&self, board: Uuid, dry_run: bool) -> Value {
-        json!({
+        let mut result = json!({
             "board": board,
             "added_tracks": self.added_tracks,
             "added_vias": self.added_vias,
@@ -116,7 +118,11 @@ impl LoopRemovalReport {
             "kept_vias": self.kept_vias,
             "changed": self.changed(),
             "dry_run": dry_run,
-        })
+        });
+        if self.skipped_copper_collisions {
+            result["cleanup_skipped"] = json!("allow_copper_collisions");
+        }
+        result
     }
 }
 
@@ -319,29 +325,69 @@ async fn remove_redundant_loops_async(
     let mut source_rings = BTreeSet::new();
     if reshaping {
         let original = Strand::all_async(&source).await?;
+        let items = CopperItems { lands: &lands, tracks: &source.board.tracks, vias: &source.board.vias, arcs: &source.board.arcs };
+        let mut builder = IslandBuilder::try_with_arcs(items).map_err(CommandError::InvalidParams)?;
+        while !builder.step(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        builder.begin_pad_contacts();
+        builder.install_direct_pad_ties(&lands, &direct_pad_ties);
+        while !builder.step_pads(lands.len(), WORK_CHUNK) {
+            yield_unit().await;
+        }
         let empty = BTreeSet::new();
-        let ctx = IslandContext {
-            lands: &lands,
-            tracks: &original,
-            vias: &source.board.vias,
-            local_nets: &source.board.local_nets,
-            safe_local_nets: &BTreeSet::new(),
-            direct_pad_ties: &direct_pad_ties,
-            island_lands: &(0..lands.len()).collect::<Vec<_>>(),
-            island_tracks: &(0..original.len()).collect::<Vec<_>>(),
-            island_vias: &(0..source.board.vias.len()).collect::<Vec<_>>(),
-            added_tracks: &empty,
-            added_vias: &empty,
-            preserved: &PlacementHistory::new(),
-            displaced_tracks: &empty,
-            displaced_vias: &empty,
-            pour_items: &empty,
-            prior_split_tails: &[],
-            compound: false,
-            new_width_nm,
-            remove_vias,
-        };
-        ctx.solve_async(Topology::Capture(&mut source_rings)).await?;
+        let mut steps = 0usize;
+        // Each replacement retains its source ID on one leg. Only source groups
+        // containing changed copper can lose a ring edge during this reshape.
+        for group in builder.finish_members() {
+            let (mut pads, mut tracks, mut vias) = (Vec::new(), Vec::new(), Vec::new());
+            let mut affected = false;
+            for node in group {
+                steps += 1;
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let Some(index) = node.checked_sub(lands.len()) else {
+                    pads.push(node);
+                    continue;
+                };
+                // Contact nodes are tracks, vias, arcs. Strands omit the via block.
+                if (items.tracks.len()..items.tracks.len() + items.vias.len()).contains(&index) {
+                    let via = index - items.tracks.len();
+                    affected |= added.contains(&items.vias[via].id);
+                    vias.push(via);
+                } else {
+                    let strand = if index < items.tracks.len() { index } else { index - items.vias.len() };
+                    affected |= added.contains(&original[strand].id());
+                    tracks.push(strand);
+                }
+            }
+            if !affected {
+                continue;
+            }
+            let ctx = IslandContext {
+                lands: &lands,
+                tracks: &original,
+                vias: &source.board.vias,
+                local_nets: &source.board.local_nets,
+                safe_local_nets: &BTreeSet::new(),
+                direct_pad_ties: &direct_pad_ties,
+                island_lands: &pads,
+                island_tracks: &tracks,
+                island_vias: &vias,
+                added_tracks: &empty,
+                added_vias: &empty,
+                preserved: &PlacementHistory::new(),
+                displaced_tracks: &empty,
+                displaced_vias: &empty,
+                pour_items: &empty,
+                prior_split_tails: &[],
+                compound: false,
+                new_width_nm,
+                remove_vias,
+            };
+            ctx.solve_async(Topology::Capture(&mut source_rings)).await?;
+        }
     }
 
     let n_lands = lands.len();

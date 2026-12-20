@@ -61,6 +61,7 @@ fn cold_click(h: &mut Harness<'_, PcbApp>, point: Point, modifiers: Modifiers) {
     h.step();
 }
 
+/// Warm the hover preview, then send matching press and release modifiers before settling.
 fn click_route_with_modifiers(h: &mut Harness<'_, PcbApp>, point: Point, modifiers: Modifiers) {
     let pos = at(h, point);
     h.hover_at(pos);
@@ -72,6 +73,7 @@ fn click_route_with_modifiers(h: &mut Harness<'_, PcbApp>, point: Point, modifie
     h.run_steps(40);
 }
 
+/// Open routing options with separate secondary press and release frames.
 fn right_click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
     let pos = at(h, point);
     h.hover_at(pos);
@@ -96,6 +98,7 @@ fn drop_shaped_track(h: &mut Harness<'_, PcbApp>, point: Point) {
     super::board_tracks::settle_copper_release(h, revision);
 }
 
+/// Wait up to 300 frames for the overlay, leaving timeout assertions to the caller.
 fn wait_for_loop_preview(h: &mut Harness<'_, PcbApp>) {
     for _ in 0..300 {
         h.step();
@@ -225,6 +228,7 @@ fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
     assert!(preview_other.is_some_and(|(_, contacted)| !contacted), "other-net track body must NOT snap mid-route, got {preview_other:?}");
 }
 
+/// Beyond the center magnet, a zoomed via still accepts its net but not a foreign one.
 #[test]
 fn zoomed_via_land_is_a_net_filtered_contact_beyond_the_center_magnet() {
     for (foreign, finish, alt) in [(false, true, false), (false, false, false), (false, true, true), (true, true, false)] {
@@ -361,6 +365,7 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
     }
 }
 
+/// Exercise contact continuation with a visible guide under both finish policies.
 fn alt_contact_with_eligible_circle(auto_finish: bool, shift_cleanup: Option<bool>) {
     let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
@@ -443,6 +448,7 @@ fn add_circle_guide(h: &mut Harness<'_, PcbApp>) {
     assert_eq!(pcbcraft_engine::board::circular_guide::circles(view).len(), 1, "distant circle must be an eligible guide");
 }
 
+/// Compare full placement with Shift-bearing gestures against the previewed approach.
 fn check_alt_contact(mut h: Harness<'_, PcbApp>, a1: Point, a2: Point, shift_cleanup: Option<bool>) {
     let rev2 = h.state().session.revision();
     // Start mid-segment on a1's vertical leg and head straight across y=-2.54mm through the locked via
@@ -657,6 +663,7 @@ fn continued_off_contact_survives_reenable_and_later_cleanup() {
     }
 }
 
+/// Finishing at a fixed head must not reopen an earlier off-state crossing.
 #[test]
 fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
     for pending in [false, true] {
@@ -673,6 +680,8 @@ fn enter_then_change_modifiers(h: &mut Harness<'_, PcbApp>, modifiers: Modifiers
     h.step();
 }
 
+/// Send Finish before or after adoption, then change keys; only the captured modifier
+/// may affect the terminal landing, not the earlier interior closure.
 fn check_interior_closure(pending: bool, held: bool) {
     let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     let a = p(2_540_000, -5_080_000);
@@ -736,6 +745,7 @@ fn check_interior_closure(pending: bool, held: bool) {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A via without a new leg captures its own policy, including after backing up.
 #[test]
 fn stationary_via_uses_its_own_toggle_and_backspace_history() {
     for (disabled, back) in [(true, false), (false, false), (true, true)] {
@@ -795,6 +805,7 @@ fn stationary_via_uses_its_own_toggle_and_backspace_history() {
     }
 }
 
+/// Compare guided cleanup with its overlay for automatic, manual and canceled placements.
 #[test]
 fn circle_approach_publishes_the_previewed_loop_cleanup() {
     for (manual, held, cancel, closed_off) in
@@ -804,6 +815,7 @@ fn circle_approach_publishes_the_previewed_loop_cleanup() {
     }
 }
 
+/// Vary the held modifier, prior off-state closure and cancellation on the same guide.
 fn check_circle_approach(manual: bool, held: bool, cancel: bool, closed_off: bool) {
     let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     let a = p(2_540_000, -5_080_000);
@@ -902,6 +914,7 @@ fn check_circle_approach(manual: bool, held: bool, cancel: bool, closed_off: boo
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Changing keys after release cannot revise a pending preview or its commit.
 #[test]
 fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
     for (held, automatic, toggle) in [(true, false, false), (false, false, false), (false, false, true), (false, true, true)] {
@@ -960,6 +973,7 @@ fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
     }
 }
 
+/// A plan adjusted away from contact continues until a later explicit finish.
 #[test]
 fn adjusted_auto_contact_uses_the_subsequent_finish_policy() {
     for settled in [false, true] {
@@ -969,6 +983,8 @@ fn adjusted_auto_contact_uses_the_subsequent_finish_policy() {
     }
 }
 
+/// Change policy between a missed automatic landing and Finish, with the plan either
+/// pending or settled. The second event owns the modifier and via decision.
 fn check_adjusted_contact(settled: bool, toggle: bool, held: bool, via_change: Option<bool>) {
     let TwoNetBoard { mut h, a: (a, b), .. } = two_net_board();
     add_via_detour(&mut h, a, b);
@@ -1069,6 +1085,8 @@ fn explicit_finish_matches_settled_contact_after_policy_changes() {
     }
 }
 
+/// Compare Enter and double-click after a policy change, before or after the continuing
+/// placement settles. Finish should capture the same automatic and via settings.
 fn check_explicit_finish(settled: bool, double: bool, automatic: bool, via_policy: Option<bool>) {
     let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     let (a, b, y) = if via_policy.is_some() {
@@ -1153,6 +1171,7 @@ fn check_explicit_finish(settled: bool, double: bool, automatic: bool, via_polic
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Rounded copper survives cleanup and a single undo restores the original path.
 #[test]
 fn rounded_replacement_previews_and_commits_in_one_undo() {
     for automatic in [true, false] {
@@ -1187,6 +1206,7 @@ fn rounded_replacement_previews_and_commits_in_one_undo() {
     }
 }
 
+/// At a fixed contact, manual cleanup releases only the final span.
 #[test]
 fn modifier_finish_at_fixed_contact_only_cleans_the_terminal_span() {
     for (menu, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -1272,7 +1292,7 @@ fn modifier_during_placement_removes_loop_only_when_held() {
             OffReason::Global => h.state_mut().preferences.routing.auto_remove_loops = false,
             OffReason::ShiftD => {}
             OffReason::PerNetOverride => {
-                h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::AllowLoops);
+                h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::AllowLoops).unwrap();
             }
         }
 
@@ -1512,7 +1532,7 @@ fn per_net_override_controls_loop_removal_and_persists() {
     let board_target = h.state().views.active.board.target.unwrap();
 
     // Persistence round-trip.
-    h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::AllowLoops);
+    h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::AllowLoops).unwrap();
     let saved = h.state().board_appearance.storage_text();
     let restored = crate::board_appearance::Appearance::from_storage(saved).with_loop_storage(h.state().board_appearance.loop_storage_text());
     assert_eq!(restored.net_loop_override(board_target, net_a), NetLoopOverride::AllowLoops);
@@ -1555,7 +1575,7 @@ fn per_net_override_controls_loop_removal_and_persists() {
 
     // 2. Automatic OFF + RemoveLoops override -> loop removed.
     h.state_mut().preferences.routing.auto_remove_loops = false;
-    h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::RemoveLoops);
+    h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::RemoveLoops).unwrap();
     click_route(&mut h, pt_a);
     click_route(&mut h, p(pt_a.x_nm, -8_890_000));
     click_route(&mut h, p(pt_b.x_nm, -8_890_000));
@@ -2058,7 +2078,7 @@ fn resumed_route_from_connected_curve_keeps_net_identity_and_override() {
         );
         assert_eq!(h.state().message, None);
         h.state_mut().preferences.routing.auto_remove_loops = auto_remove_loops;
-        h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, net_override);
+        h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, net_override).unwrap();
         h.query_all_by_label("Fit board").next().unwrap().click();
         h.run();
 

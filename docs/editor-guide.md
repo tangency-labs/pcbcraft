@@ -1769,7 +1769,9 @@ three modes is enabled):
   removal overlay includes affected copper on hidden layers without turning those layers on.
   The edit and cleanup commit together in one undo step across Walkaround, Highlight, Shove,
   Shove-through-vias, and Stop modes. Canceling (**Esc** or **Cancel**) leaves the board
-  unchanged. Press **Shift+D** while routing or shaping (listed in **Preferences → Shortcuts**
+  unchanged. A free Highlight drag that allows copper collisions skips cleanup and
+  shows a notice because the drag can change connectivity.
+  Press **Shift+D** while routing or shaping (listed in **Preferences → Shortcuts**
   as **Toggle automatic loop removal while routing**) — or use the **Auto-clean up tracks**
   and **Remove loops with vias** toggles in **Router Settings** or in the right-click menu
   while routing or shaping a track — to change it without leaving the edit; loops closed while

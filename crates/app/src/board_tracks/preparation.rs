@@ -458,6 +458,9 @@ impl Preparation {
 /// Format a brief non-blocking status notice when loop removal preserves an old loop because the
 /// new route is narrower or existing copper is protected.
 fn loop_preservation_notice(report: &pcbcraft_engine::board::track::LoopRemovalReport) -> Option<String> {
+    if report.skipped_copper_collisions {
+        return Some("Loop cleanup skipped: free Highlight drag allows copper collisions".into());
+    }
     let narrower = report.kept_narrower.len();
     match (narrower > 0, !report.kept_locked.is_empty()) {
         (true, true) => Some("Loop kept: narrower new route and locked or protected copper".into()),
