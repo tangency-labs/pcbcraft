@@ -603,6 +603,52 @@ fn print_set_envelope_is_required_and_checked() {
     assert_eq!(serde_json::from_slice::<Value>(&saved_again[ENTRY_POINT]).unwrap()["format"], FORMAT);
 }
 
+#[test]
+fn merging_disjoint_print_set_removals_restores_class_hole_format() {
+    let (mut s, layers) = fixture();
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":400_000}}));
+    let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&original[ENTRY_POINT]).unwrap()["format"], "pcbcraft-project/84");
+    let first = two_pages(&s, &layers);
+    let second_id = Uuid::from_u128(0x52);
+    let mut second = first.clone();
+    second["name"] = json!("Another set");
+    second["pages"][0]["id"] = json!(Uuid::from_u128(0xb1));
+    second["pages"][1]["id"] = json!(Uuid::from_u128(0xb2));
+    set(&mut s, ID, &first).unwrap();
+    let ours = encode_documents(s.snapshot().unwrap()).unwrap();
+    set(&mut s, second_id, &second).unwrap();
+    let base = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&base[ENTRY_POINT]).unwrap()["format"], FORMAT);
+    assert_eq!(encode_documents(decode_documents(&base).unwrap()).unwrap(), base);
+    set(&mut s, ID, &Value::Null).unwrap();
+    let theirs = encode_documents(s.snapshot().unwrap()).unwrap();
+    for (left, right) in [(&ours, &theirs), (&theirs, &ours)] {
+        let merged = crate::project_merge::merge(&base, left, right, None).unwrap();
+        assert_eq!(merged.documents, original);
+    }
+}
+
+#[test]
+fn bindings_require_objects_and_board_ids_cannot_be_nil() {
+    let (mut s, layers) = fixture();
+    let content = two_pages(&s, &layers);
+    set(&mut s, ID, &content).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut invalid = content.clone();
+    invalid["pages"][0]["board"] = json!(Uuid::nil());
+    assert!(!valid_content(&invalid));
+    for key in ["title", "revision", "notes"] {
+        let mut invalid = content.clone();
+        invalid["pages"][0]["title_block"][key] = json!(["Name"]);
+        assert!(!valid_content(&invalid));
+        assert!(set(&mut s, ID, &invalid).is_err());
+        let malformed = replace_entry(&saved, |entry| entry["print_sets"][0]["content"] = invalid);
+        assert!(decode_documents(&malformed).is_err());
+    }
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
 /// One change to a valid print set.
 type Edit = Box<dyn Fn(&mut Value)>;
 

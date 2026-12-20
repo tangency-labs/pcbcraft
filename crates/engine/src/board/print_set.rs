@@ -189,11 +189,31 @@ impl From<Scale> for String {
 }
 
 /// A literal never undergoes substitution. A property reads the current project snapshot.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
 pub enum Field {
     Literal(String),
     Binding { property: String },
+}
+
+impl<'de> Deserialize<'de> for Field {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Binding {
+            property: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            Literal(String),
+            Property(Keyed<Binding>),
+        }
+        Ok(match Input::deserialize(deserializer)? {
+            Input::Literal(text) => Self::Literal(text),
+            Input::Property(Keyed(binding)) => Self::Binding { property: binding.property },
+        })
+    }
 }
 
 impl Field {
@@ -311,6 +331,9 @@ impl Content {
             let number = index + 1;
             if page.id.is_nil() || !ids.insert(page.id) {
                 return Err(format!("Print set page {number} has a nil or duplicate page ID {}.", page.id));
+            }
+            if page.board.is_nil() {
+                return Err(format!("Print set page {number} has a nil board ID."));
             }
             if page.mirrored != (page.side == PageSide::Bottom) {
                 return Err(format!("Print set page {number}: only bottom views must be mirrored."));

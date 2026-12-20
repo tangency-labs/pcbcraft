@@ -27,6 +27,7 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "buses",
     "bus_entries",
     "assembly_variants",
+    "print_sets",
     "part_group_memberships",
     TIES,
 ];
