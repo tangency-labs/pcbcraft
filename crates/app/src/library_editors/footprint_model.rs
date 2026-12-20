@@ -72,6 +72,24 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Sets or clears (`binding: None`) the footprint's default 3D model, as chosen in the model chooser.
+    ///
+    /// Refuses with "Footprint changed. Reopen the model chooser." when the document has pending field
+    /// edits or its session revision is no longer `revision`, the one the chooser opened at. It also
+    /// refuses when the document is closed or the chosen model can't be resolved. A project-local
+    /// footprint resolves the model in the project library inventory and must still pass the project
+    /// binding check; any other footprint resolves it in the open library sources.
+    ///
+    /// For a project-local footprint the binding is stored as an imported body rather than a linked
+    /// default: it replaces the footprint's last imported body and its asset, and points the asset at
+    /// the packaged copy, or else at the linked STEP source. Imported bodies store the inverse rotation
+    /// of the linked default (`Rz(-z)·Ry(-y)·Rx(-x)` instead of `Rx(x)·Ry(y)·Rz(z)`), so the alignment's
+    /// `rotation_mdeg` is converted with [`RotationMdeg::inverse`](pcbcraft_engine::library::parts::RotationMdeg::inverse)
+    /// and a compound turn keeps the orientation the chooser previewed.
+    ///
+    /// Nothing is written until every check passes. Then the edit commits as one `SetFootprintAssets`
+    /// action (one footprint history entry) through the shared document edit path at `revision`.
+    /// A refusal leaves the document unchanged.
     pub(super) fn assign_footprint_model(
         &mut self,
         document: u64,
