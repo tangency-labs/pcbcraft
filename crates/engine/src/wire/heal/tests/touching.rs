@@ -465,7 +465,8 @@ fn a_pasted_wired_pin_on_a_labelled_pin_asks_first() {
     }
 }
 
-/// A run between two pins stays when a part on it is left apart, also where other wires cross at those pins.
+/// Where other wires cross at the pins that a run joins, a part on the run can't be left apart: the edit is
+/// refused, so the run keeps its pins.
 #[test]
 fn crossing_wires_do_not_cost_a_run_its_pins() {
     let mut s = session();
@@ -479,8 +480,8 @@ fn crossing_wires_do_not_cost_a_run_its_pins() {
         run(&mut s, crate::MOVE_WIRE_SEGMENT, json!({"wire":wire,"at":p(from,3),"to":p(to,3)}));
     }
     assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
-    resistor(&mut s, p(8, 0), json!({"connect_pins":false})).unwrap();
-    assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
+    let error = refused(&mut s, |s| resistor(s, p(8, 0), json!({"connect_pins":false})));
+    assert!(error.to_string().contains("coincident"), "{error}");
 }
 
 /// Accepting joined nets covers the pins that land, not a wire of another pin that follows across the same
