@@ -70,6 +70,22 @@ fn arc_chords_stay_on_the_arc_and_within_the_stated_error() {
     }
 }
 
+/// A bent return crosses both the initial chord and the first refinement. Only the
+/// final simple contour is charged, and an insufficient budget is left untouched.
+#[test]
+fn crossing_chords_are_refined_within_the_remaining_budget() {
+    let (a, b, c, d) = (p(-100_000, 0), p(100_000, 0), p(30_000, 100), p(-50_000, -350));
+    let arc = ArcEdge { center: p(0, 10_000_000), start: a, end: b, direction: Direction::Clockwise };
+    let cutout = contour(vec![ContourEdge::Arc(arc), ContourEdge::Line(b, c), ContourEdge::Line(c, d), ContourEdge::Line(d, a)]);
+    let mut budget = 6;
+    assert!(flatten(&cutout, &mut budget, OUTLINE_CHORD_ERROR_NM).is_err());
+    assert_eq!(budget, 6);
+    budget = 7;
+    let points = flatten(&cutout, &mut budget, OUTLINE_CHORD_ERROR_NM).unwrap();
+    assert_eq!(points.len(), 7);
+    assert_eq!(budget, 0);
+}
+
 /// A contour that needs more points than remain in the budget is refused and spends nothing;
 /// otherwise its points are taken from the budget.
 #[test]

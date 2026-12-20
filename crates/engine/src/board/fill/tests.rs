@@ -124,13 +124,15 @@ fn circular_cutout_is_a_void_with_edge_clearance() {
 
 /// A shallow circular segment and its straight return still enclose a real cut-out.
 #[test]
-fn shallow_two_vertex_cutout_keeps_its_clearance() {
+fn shallow_cutout_keeps_its_clearance() {
     let [a, b] = [Point { x_nm: 9_900_000, y_nm: 15_000_000 }, Point { x_nm: 10_100_000, y_nm: 15_000_000 }];
     assert_shallow_cutout_clearance(&[a, b]);
     assert_shallow_cutout_clearance(&[a, b, Point { x_nm: 10_000_000, y_nm: 15_000_000 }]);
+    // The return crosses the single chord allowed by the error tolerance, but not the arc.
+    assert_shallow_cutout_clearance(&[a, b, Point { x_nm: 10_030_000, y_nm: 15_000_100 }, Point { x_nm: 9_970_000, y_nm: 14_999_900 }]);
 }
 
-/// Splitting the straight return must not change the exclusion or prevent a pour.
+/// A subdivided or bent return must not lose the exclusion or prevent a pour.
 fn assert_shallow_cutout_clearance(points: &[Point]) {
     let mut s = fixture(Connection::Solid, 0);
     let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
@@ -141,7 +143,7 @@ fn assert_shallow_cutout_clearance(points: &[Point]) {
     let edge = view(&s).effective_rules().values.edge_clearance_nm;
     // sqrt(10_000_000² + 100_000²) - 10_000_000 < 500 nm. The entire exact
     // segment lies in this box, so its clearance lies in the expanded box.
-    let bounds = [[9_900_000, 14_999_500], [10_100_000, 14_999_500], [10_100_000, 15_000_000], [9_900_000, 15_000_000]];
+    let bounds = [[9_900_000, 14_999_500], [10_100_000, 14_999_500], [10_100_000, 15_000_100], [9_900_000, 15_000_100]];
     let forbidden = Regions::polygon(&bounds).unwrap().offset(edge).unwrap();
     for island in &islands {
         assert!(clip(&island.region, &forbidden, Operation::Intersection).unwrap().is_empty());

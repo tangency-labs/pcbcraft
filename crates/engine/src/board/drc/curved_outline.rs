@@ -161,37 +161,73 @@ fn contour_material(points: &[Point]) -> Result<Regions, String> {
 /// # Errors
 /// Refuses a contour that needs more points than remain in `budget`.
 fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Result<Vec<Point>, String> {
-    // If the authored vertices all lie on one line, the arcs alone give the contour
-    // area. Keep an interior sample even when a straight return has extra vertices.
-    let collinear = match contour.edges.as_slice() {
-        [first, second, rest @ ..] => {
-            let (a, b) = (first.start(), second.start());
-            let dx = i128::from(b.x_nm - a.x_nm);
-            let dy = i128::from(b.y_nm - a.y_nm);
-            rest.iter().all(|edge| {
-                let p = edge.start();
-                dx * i128::from(p.y_nm - a.y_nm) == dy * i128::from(p.x_nm - a.x_nm)
-            })
+    // Even an accurate chord can cross a shallow cut-out's return. Keep the source
+    // edge of each segment so only the arcs involved need a finer subdivision.
+    let mut counts = vec![1; contour.edges.len()];
+    loop {
+        let mut segments = Vec::new();
+        let mut spent = 0;
+        for (index, &edge) in contour.edges.iter().enumerate() {
+            let mut start = edge.start();
+            let (inside, end) = match edge {
+                ContourEdge::Line(_, end) => (Vec::new(), end),
+                ContourEdge::Arc(arc) => (arc_chords(arc, tolerance, counts[index])?, arc.end),
+            };
+            counts[index] = inside.len() + 1;
+            spent += counts[index];
+            if spent > *budget {
+                return Err(too_many_points());
+            }
+            for point in inside.into_iter().chain([end]) {
+                if start != point {
+                    segments.push((ContourEdge::Line(start, point), index));
+                    start = point;
+                }
+            }
         }
-        _ => true,
-    };
-    let minimum = if collinear { 2 } else { 1 };
-    let mut points = Vec::new();
-    for &edge in &contour.edges {
-        points.push(edge.start());
-        if let ContourEdge::Arc(arc) = edge {
-            points.extend(arc_chords(arc, tolerance, minimum)?);
-        }
-        if points.len() > *budget {
-            return Err(too_many_points());
+        if !contour.curved || !refine_crossings(&segments, contour, &mut counts)? {
+            *budget -= spent;
+            return Ok(segments.iter().map(|(edge, _)| edge.start()).collect());
         }
     }
-    points.dedup();
-    if points.len() > 1 && points.first() == points.last() {
-        points.pop();
+}
+
+/// Double the chord counts of arcs whose chords meet away from a shared corner.
+/// Each retry increases the total subdivision count, capped by the outline budget.
+///
+/// # Errors
+/// A crossing between two straight edges cannot be repaired by refining arcs.
+fn refine_crossings(segments: &[(ContourEdge, usize)], contour: &OutlineContour, counts: &mut [usize]) -> Result<bool, String> {
+    let mut refine = vec![false; counts.len()];
+    for (i, &(first, a)) in segments.iter().enumerate() {
+        for (j, &(second, b)) in segments.iter().enumerate().skip(i + 1) {
+            let conflict = if j == i + 1 {
+                super::neighbours_cross(first, second, &[second.start()])
+            } else if i == 0 && j + 1 == segments.len() {
+                super::neighbours_cross(second, first, &[first.start()])
+            } else {
+                super::contour_edges_meet(first, second)
+            };
+            if conflict {
+                let mut repairable = false;
+                for index in [a, b] {
+                    if matches!(contour.edges[index], ContourEdge::Arc(_)) {
+                        refine[index] = true;
+                        repairable = true;
+                    }
+                }
+                if !repairable {
+                    return Err("Straight edges of the Board Outline overlap or cross.".to_string());
+                }
+            }
+        }
     }
-    *budget -= points.len();
-    Ok(points)
+    for (count, &split) in counts.iter_mut().zip(&refine) {
+        if split {
+            *count *= 2;
+        }
+    }
+    Ok(refine.contains(&true))
 }
 
 /// The chord ends strictly inside one arc's sweep, in sweep order, on the circle through the
@@ -200,18 +236,18 @@ fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Resu
 /// arc; none spans more than [`MAX_CHORD_ANGLE`]. An arc spanning one chord has no interior end.
 ///
 /// # Errors
-/// Refuses an arc that needs more than [`MAX_OUTLINE_POINTS`] chords.
+/// Refuses an invalid arc or one that needs more than [`MAX_OUTLINE_POINTS`] chords.
 fn arc_chords(arc: ArcEdge, tolerance: i64, minimum: usize) -> Result<Vec<Point>, String> {
     let (start, sweep, sign) = arc_angles(arc);
     let radius = arc_radius(arc);
     if !sweep.is_finite() || !radius.is_finite() || sweep <= 0. || radius <= 0. {
-        return Ok(Vec::new());
+        return Err("The curved Board Outline has an invalid arc.".to_string());
     }
     // A chord spanning angle θ is at most r·(1 − cos(θ/2)) from its arc.
     let sagitta = tolerance as f64 - ROUNDING_NM;
     let widest = if sagitta < radius { (2. * (1. - sagitta / radius).acos()).min(MAX_CHORD_ANGLE) } else { MAX_CHORD_ANGLE };
     let chords = (sweep / widest).ceil();
-    if chords.is_nan() || chords > MAX_OUTLINE_POINTS as f64 {
+    if chords.is_nan() || chords > MAX_OUTLINE_POINTS as f64 || minimum > MAX_OUTLINE_POINTS {
         return Err(too_many_points());
     }
     let chords = (chords as usize).max(minimum);
