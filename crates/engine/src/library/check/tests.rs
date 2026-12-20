@@ -3057,6 +3057,69 @@ fn silkscreen_pad_clearance_is_exact_at_the_boundary() {
 }
 
 #[test]
+fn odd_rectangle_edges_distinguish_courtyard_and_silk_contact_from_one_nm_overlap() {
+    use crate::board::padstack::PadStack;
+
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.objects.clear();
+    let mut pad = land("1", 0, (1_000_001, 800_000), PadShape::Rectangle, None);
+    item.objects.insert(1, Primitive::Pad { pad: pad.clone() });
+    let courtyard = |left, right| {
+        let geometry = Geometry::Rectangle { min: Point { x_nm: left, y_nm: -600_000 }, max: Point { x_nm: right, y_nm: 600_000 } };
+        let graphic = Graphic { geometry, stroke_nm: 10_000, fill: Fill::None };
+        Primitive::Artwork { artwork: Artwork { height_min_nm: None, height_max_nm: None, purpose: GraphicPurpose::Courtyard, graphic } }
+    };
+    let report = |item: &Item| check(&Capture::from_item(item).unwrap());
+    for (fit, tight) in [((-500_000, 600_000), (-499_999, 600_000)), ((-600_000, 500_001), (-600_000, 500_000))] {
+        item.objects.insert(2, courtyard(fit.0, fit.1));
+        assert!(report(&item).is_clean());
+        item.objects.insert(2, courtyard(tight.0, tight.1));
+        let result = report(&item);
+        assert_eq!(rules(&result), [RuleId::FootprintCourtyardEnclosure]);
+        assert_eq!(result.findings()[0].measured, Quantity { value: -1, unit: Unit::Nm });
+        assert_eq!(result.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    }
+
+    item.objects.insert(2, courtyard(-600_000, 600_000));
+    let opening = OffsetLand {
+        offset: Point { x_nm: 0, y_nm: 0 },
+        geometry: LandGeometry { width_nm: 1_400_000, height_nm: 1_200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+    };
+    for mask in [None, Some(LayerFeature::Shape { land: opening })] {
+        pad.pad_stack = mask.map(|feature| Box::new(PadStack { mounting_mask: Some(feature), ..PadStack::default() }));
+        item.objects.insert(1, Primitive::Pad { pad: pad.clone() });
+        let mut at = |x_nm| {
+            let path = SilkPath { points: vec![Point { x_nm, y_nm: -100_000 }, Point { x_nm, y_nm: 100_000 }], closed: false };
+            item.objects.insert(3, Primitive::Silkscreen { path });
+            report(&item)
+        };
+        for (contact, overlap) in [(-575_000, -574_999), (575_001, 575_000)] {
+            assert!(at(contact).is_clean());
+            let result = at(overlap);
+            assert_eq!(rules(&result), [RuleId::PadSilkscreenOverlap]);
+            assert_eq!(measured(&result, RuleId::PadSilkscreenOverlap), [("1".into(), -1)]);
+        }
+    }
+}
+
+#[test]
+fn offset_rectangles_follow_native_odd_height_and_projected_corners() {
+    let pad = land("1", 123_456, (800_000, 600_000), PadShape::Rectangle, None);
+    for (height_nm, rotation) in [(600_001, 0), (600_001, 90), (600_000, 37)] {
+        let mut raw = pad.mounting_land().unwrap();
+        raw.offset = Point { x_nm: 41_000, y_nm: -23_456 };
+        raw.geometry.height_nm = height_nm;
+        raw.geometry.rotation = rotation;
+        let contour = raw.geometry.footprint_contour(Point { x_nm: 164_456, y_nm: -23_456 }).unwrap();
+        let expected: Vec<_> = contour.vertices().iter().map(|p| (p.x_nm as f64, p.y_nm as f64)).collect();
+        let measured = MeasuredLand::from_offset(&pad, raw, &mut Budget::work(MAX_WORK)).unwrap().unwrap();
+        let MeasuredLand::Polygon { vertices, radius_nm } = measured else { panic!("expected native rectangle corners") };
+        assert_eq!(vertices, expected);
+        assert_eq!(radius_nm, 0.);
+    }
+}
+
+#[test]
 fn silkscreen_checks_only_copper_exposed_by_the_mounting_mask() {
     use crate::board::padstack::PadStack;
 

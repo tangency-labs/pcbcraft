@@ -1702,18 +1702,20 @@ impl MeasuredLand {
         if geometry.width_nm <= 0 || geometry.height_nm <= 0 {
             return Ok(None);
         }
+        let rounded = || Self::RoundedRect {
+            center,
+            width_nm: geometry.width_nm,
+            height_nm: geometry.height_nm,
+            rotation: geometry.rotation,
+            radius_nm: land_corner_radius_nm(&geometry),
+        };
+        // Odd spans put the extra nanometre on the positive local edge. Non-cardinal
+        // rotations also project each native corner onto the integer grid separately.
+        let symmetric = geometry.width_nm % 2 == 0 && geometry.height_nm % 2 == 0 && geometry.rotation.is_multiple_of(90);
         match &geometry.shape {
-            PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Circle | PadShape::Oval => {
-                let radius_nm = land_corner_radius_nm(&geometry);
-                Ok(Some(Self::RoundedRect {
-                    center,
-                    width_nm: geometry.width_nm,
-                    height_nm: geometry.height_nm,
-                    rotation: geometry.rotation,
-                    radius_nm,
-                }))
-            }
-            PadShape::Polygon { .. } => {
+            PadShape::Rectangle if symmetric => Ok(Some(rounded())),
+            PadShape::RoundedRectangle | PadShape::Circle | PadShape::Oval => Ok(Some(rounded())),
+            PadShape::Rectangle | PadShape::Polygon { .. } => {
                 work.charge(land_build_work(&geometry.shape))?;
                 let Some(contour) = geometry.footprint_contour(center) else {
                     return Ok(None);
