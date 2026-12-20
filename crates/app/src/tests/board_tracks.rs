@@ -10402,6 +10402,7 @@ fn opposite_silk_precedes_active_track() {
     assert!(silk < order(path[0], path[1]));
 }
 
+/// Check cross-probing and follow preferences across editors and a four-layer render without edits.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn render_workspace_cross_probes_four_layer_net_without_editing() {

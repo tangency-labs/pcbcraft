@@ -129,6 +129,8 @@ fn net_ids_follow_the_naming_membership_with_local_nets_and_via_assignments() {
         assert_eq!(resolution(&rows[id]), (routed_name.clone(), routed_id.clone(), json!("resolved"), json!(true)));
     }
     assert_eq!(resolution(&rows[&local]), (json!("LOCAL"), Value::Null, json!("resolved"), json!(false)));
+    let member = view(&s).copper_presentation_with_fill(true, None).unwrap().routed_members[&local];
+    assert_eq!(view(&s).net_intent_names().get(&member).map(String::as_str), Some("LOCAL"));
     let via = &view(&s).inspect_routed().vias[0];
     assert_eq!((&via["net_id"], &via["net_status"]), (&json!(assigned), &json!("resolved")), "{via}");
     // No row's ID may point at a net whose registry name differs from the row's own name.

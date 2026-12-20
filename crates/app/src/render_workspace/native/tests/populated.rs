@@ -115,6 +115,26 @@ fn bodies_pick_from_their_own_side_of_the_board() {
     assert_eq!(bodies.unwrap().footprints(), BTreeSet::from([front, back]));
 }
 
+/// A zero-opacity request immediately retires readiness and drops body hit targets on completion.
+#[test]
+fn invisible_components_leave_no_pickable_bodies() {
+    let mut h = harness();
+    h.state_mut().start_new_project_in(crate::editor_view::Workspace::Board);
+    populate(&mut h.state_mut().session);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+    wait_for_preview(&mut h);
+    let app = h.state_mut();
+    let id = app.views.active.id();
+    assert!(app.views.active.render.as_ref().unwrap().bodies.is_some());
+    app.run_window_command(&ctx, "view.set_render_opacity", &json!({"view":id.0,"filter":"components","percent":0})).unwrap();
+    assert!(app.views.active.render.as_ref().unwrap().request.is_none());
+    wait_for_preview(&mut h);
+    let state = h.state().views.active.render.as_ref().unwrap();
+    assert!(state.visibility.components);
+    assert!(state.bodies.is_none());
+}
+
 /// A published frame must be interactive before the importer finishes the remaining parts.
 #[test]
 fn progressive_preview_picks_and_frames_visible_bodies() {

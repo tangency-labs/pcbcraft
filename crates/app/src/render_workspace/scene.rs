@@ -59,6 +59,7 @@ impl Material {
 pub(super) struct Colors(pub(super) BTreeMap<Uuid, [u8; 4]>, pub(super) Inspection);
 
 impl Colors {
+    /// Build the preview palette from the layer catalog and optional layout copper swatches.
     pub(super) fn from_layout(layers: &[Layer], swatches: &[(Uuid, &str, egui::Color32)], use_layout_copper: bool) -> Self {
         Self(
             layers
@@ -141,6 +142,7 @@ pub(super) fn visit_with_detail(
     })
 }
 
+/// Visit visible geometry with layer and object identity so cached faces can be recolored.
 pub(super) fn visit_tagged(
     mesh: &BoardMesh,
     board: BoardView<'_>,

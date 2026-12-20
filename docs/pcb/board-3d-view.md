@@ -96,7 +96,8 @@ appear temporarily unless you explicitly set their visibility. Choose
 **Clear** in the 3D Browser to restore the normal view.
 
 In **Layers** and **Visibility filters**, click the half-filled circle to open
-the opacity slider or type a percentage. Modified rows show their percentage.
+the opacity slider or type a percentage. Click the percentage to reopen the
+control. If the row is hidden, show it before editing its opacity.
 Use **Reset** for one row or **Reset all opacity** in either panel menu.
 Each pane keeps its own values. A track at 50% on a layer at 40% has 20%
 opacity before any inspection fading. The eye and checkbox controls hide

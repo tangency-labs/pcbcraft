@@ -26,6 +26,7 @@ pub(super) enum Tag {
 }
 
 impl Tag {
+    /// Preserve the hole class and snapshot membership for a pad face.
     pub fn pad(pad: &PadView) -> Self {
         Self::Pad(pad.through_hole, pad.net_membership)
     }
@@ -39,8 +40,9 @@ pub(super) struct Membership {
 }
 
 impl Membership {
-    pub fn collect(board: BoardView<'_>) -> Result<Self, String> {
-        let copper = board.copper_presentation(true)?;
+    /// Resolve physical copper against the frame's captured fill, propagating connectivity errors.
+    pub fn collect(board: BoardView<'_>, fill: Option<&pcbcraft_engine::board::fill::Fill>) -> Result<Self, String> {
+        let copper = board.copper_presentation_with_fill(true, fill)?;
         let mut pours: BTreeMap<_, _> = copper.pad_nets.values().copied().collect();
         let routed: BTreeMap<_, _> = board
             .tracks()
@@ -60,6 +62,7 @@ impl Membership {
         Ok(Self { routed, pours, barrels })
     }
 
+    /// Look up the electrical group for a drawable face, if any.
     fn member(&self, tag: Tag) -> Option<usize> {
         match tag {
             Tag::Track(id) | Tag::Via(id) => self.routed.get(&id).copied(),
@@ -72,10 +75,12 @@ impl Membership {
 }
 
 impl Inspection {
+    /// Whether cached geometry needs an inspection palette.
     pub fn active(&self) -> bool {
         self.net.is_some() || self.opacity != Opacity::default() || !self.layers.is_empty()
     }
 
+    /// Combine layer and category opacity with the current net emphasis.
     pub fn color(&self, tag: Tag, layer: Option<Uuid>, mut rgba: [u8; 4], members: Option<&Membership>) -> [u8; 4] {
         let o = &self.opacity;
         let filter = match tag {
@@ -118,6 +123,7 @@ pub(super) struct Picker {
 }
 
 impl Picker {
+    /// Cache names per revision and return a selection or explicit clear only on user input.
     pub fn show(&mut self, ui: &mut egui::Ui, board: BoardView<'_>, revision: u64, probe: Option<&(usize, String)>) -> Option<Option<usize>> {
         use pcbcraft_chrome::controls;
         ui.separator();
@@ -137,8 +143,15 @@ impl Picker {
             return choice;
         }
         if self.revision != Some(revision) {
-            let members: std::collections::BTreeSet<_> = board.footprints().flat_map(|fp| fp.pads).filter_map(|pad| pad.net_membership).collect();
-            self.nets = members.into_iter().filter_map(|id| Some((board.net_membership_name(id)?, id))).collect();
+            let mut names = board.net_intent_names();
+            for id in board.footprints().flat_map(|fp| fp.pads).filter_map(|pad| pad.net_membership) {
+                if let std::collections::btree_map::Entry::Vacant(entry) = names.entry(id)
+                    && let Some(name) = board.net_membership_name(id)
+                {
+                    entry.insert(name);
+                }
+            }
+            self.nets = names.into_iter().map(|(id, name)| (name, id)).collect();
             self.nets.sort();
             self.revision = Some(revision);
         }

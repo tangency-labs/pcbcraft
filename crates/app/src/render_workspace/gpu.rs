@@ -219,7 +219,7 @@ impl PreviewCache {
                 continue;
             }
             let (face_copper, layer) = exterior.get(index).copied().unwrap_or_default();
-            let face_fill = fill.filter(|fill| fill.zones.iter().any(|zone| Some(zone.layer) == layer));
+            let face_fill = fill.filter(|_| request.visibility.pours).filter(|fill| fill.zones.iter().any(|zone| Some(zone.layer) == layer));
             let key = ArtworkKey {
                 layers: bits | face_copper,
                 tracks: face_copper != 0 && visibility.tracks,
@@ -240,7 +240,7 @@ impl PreviewCache {
                 merged.tris.extend_from_slice(tris);
             }
         }
-        if let (Some(generation), Some(fill)) = (request.fill_generation, fill) {
+        if let (Some(generation), Some(fill)) = (request.fill_generation, fill.filter(|_| request.visibility.pours)) {
             if self.pours.as_ref().is_none_or(|cached| cached.generation != generation) {
                 self.pours = Some(PackedPours { generation, layers: BTreeMap::new() });
             }
@@ -263,7 +263,7 @@ impl PreviewCache {
             }
         }
         if colors.1.net.is_some() && self.members.as_ref().is_none_or(|(generation, _)| *generation != request.fill_generation) {
-            self.members = Some((request.fill_generation, Membership::collect(board)?));
+            self.members = Some((request.fill_generation, Membership::collect(board, fill)?));
         }
         let members = self.members.as_ref().map(|(_, members)| members);
         let mut entries = Material::ALL.map(Material::rgba).to_vec();

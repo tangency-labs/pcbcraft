@@ -43,6 +43,8 @@ fn error(e: JsValue) -> String {
     format!("Board preview failed: {}", js_sys::JsString::from(e))
 }
 
+/// Send the current snapshot or reuse the worker copy. Forward partial frames and report
+/// serialization, worker and frame decoding failures to the pane.
 pub(super) async fn build(
     input: SceneInput,
     request: Request,
@@ -84,6 +86,7 @@ pub(super) async fn build(
     Ok((mesh, pipeline.get_or_init(|| render.as_ref().map(gpu::pipeline)).clone()))
 }
 
+/// Decode metadata, opaque vertices, palette and translucent vertices. Reject invalid array types or metadata.
 fn unpack(result: JsValue) -> Result<Mesh, String> {
     let result = result.dyn_into::<Array>().map_err(error)?;
     let info = result.get(0).dyn_into::<Float64Array>().map_err(error)?.to_vec();
@@ -97,6 +100,8 @@ fn unpack(result: JsValue) -> Result<Mesh, String> {
     Ok(Mesh { bounds, thickness, scene, skipped: skipped != 0. })
 }
 
+/// Transfer bounds, thickness and skipped-model status in the first array, followed by
+/// opaque vertex bytes, palette bytes and translucent vertex bytes.
 fn pack(mesh: &Mesh) -> Array {
     let Bounds { min, max } = mesh.bounds;
     let nm = match mesh.thickness {
@@ -109,6 +114,8 @@ fn pack(mesh: &Mesh) -> Array {
     Array::of4(&info, &triangles, &colors, &Uint8Array::from(mesh.scene.trans.as_slice()))
 }
 
+/// Build four-array frames from a new or cached worker snapshot. Return decoding, fill,
+/// geometry or callback failures to JavaScript and retain the snapshot after success.
 #[wasm_bindgen]
 pub async fn pcbcraft_board_preview(bytes: Vec<u8>, options: String, publish: Function, load: Function) -> Result<Array, JsValue> {
     let (request, colors): (Request, Colors) = serde_json::from_str(&options).map_err(|e| e.to_string())?;

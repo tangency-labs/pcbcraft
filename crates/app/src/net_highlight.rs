@@ -62,6 +62,7 @@ impl Probe {
     }
 }
 
+/// Prefer the render pane’s board, reject other auxiliary panes and otherwise use the editor target.
 pub(super) fn probe_target(view: &EditorView) -> Option<DocumentTarget> {
     if let Some(render) = &view.render {
         render.target().map(DocumentTarget::Board)

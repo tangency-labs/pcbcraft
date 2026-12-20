@@ -845,8 +845,8 @@ impl EditorViews {
         }
     }
 
-    /// Queue a single reveal for each eligible visible pane. Net probes only follow across
-    /// workspaces, while ordinary selection also follows between views of the same workspace.
+    /// Queue one reveal per eligible visible pane. Editor net probes cross workspaces.
+    /// Render probes and ordinary selections can also reach editors in the same workspace.
     fn schedule_follow(&mut self, source: ViewInput, session: &Session, policy: SelectionFollow, event: FollowEvent) {
         let net = event == FollowEvent::Net;
         let from_primary = self.in_primary_pane(source.view());

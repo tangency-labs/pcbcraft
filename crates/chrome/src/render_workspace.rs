@@ -32,6 +32,7 @@ pub struct OpacityMenu {
     pub reset: bool,
 }
 impl OpacityMenu {
+    /// Request a reset across both cards without changing visibility.
     fn show(&mut self, ui: &mut Ui) {
         ui.set_width(crate::Tokens::get().control_height * 7.0);
         if crate::MenuItem::new("Reset all opacity").enabled(self.modified).show(ui) {
@@ -41,6 +42,7 @@ impl OpacityMenu {
     }
 }
 
+/// Edit or reset a visible row’s percentage. Hidden rows keep their value.
 fn opacity_field(ui: &mut Ui, name: &str, visible: bool, value: &mut u8) {
     let t = crate::Tokens::get();
     let label = format!("{name} opacity");
@@ -93,6 +95,7 @@ pub enum LayerAction<K> {
     EditColor(K),
 }
 
+/// Borrow this pane’s visibility and opacity settings for the layer card.
 pub struct LayerSettings<'a, K> {
     pub menu: &'a mut OpacityMenu,
     pub visible: &'a BTreeSet<K>,
@@ -103,6 +106,7 @@ pub struct LayerSettings<'a, K> {
 
 /// Show independent substrate and layer visibility in a right-anchored workspace card.
 /// Returns the bounds, collapse toggle, and action selected on a row.
+/// Row edits update opacity in place. The menu can request a reset across both cards.
 pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     ui: &Ui,
     id: Id,
@@ -191,6 +195,7 @@ impl Default for Visibility {
     }
 }
 
+/// Edit category opacity in place and forward reset requests to the pane.
 /// Render the view's category toggles in the same collapsible card as the workspace layers.
 #[allow(clippy::too_many_arguments)]
 pub fn visibility_card(
@@ -232,6 +237,7 @@ pub fn visibility_card(
 }
 
 /// Show a left-anchored Browser whenever a project has a board.
+/// Invoke the inspector callback inside the expanded card for the active board.
 pub fn boards_card<K: Copy + Eq + Hash + Debug>(
     ui: &Ui,
     id: Id,

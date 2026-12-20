@@ -50,9 +50,7 @@ impl Request {
         self.revision == session.revision()
             && self.library_generation == session.libraries().generation()
             && self.fill_generation
-                == (self
-                    .visibility
-                    .pours
+                == ((self.visibility.pours || self.fill_generation.is_some())
                     .then(|| session.project()?.board_view(self.target)?.completed_zone_fill().map(|(generation, _)| generation))
                     .flatten())
     }
@@ -267,7 +265,6 @@ impl State {
         let previous = self.target.replace(target);
         if previous != Some(target) {
             self.layers = None;
-            self.inspection = Default::default();
             self.inspector = Default::default();
             self.explicit_layers.clear();
             self.surface_layers.clear();
@@ -284,6 +281,7 @@ impl State {
             self.partial_fit = None;
             self.error = None;
             if previous.is_some() {
+                self.inspection = Default::default();
                 self.visibility = Visibility::default();
                 self.camera = Camera::default();
             }
@@ -310,6 +308,7 @@ impl State {
         self.set_layer(layer, !visible);
     }
 
+    /// Refresh surface IDs and reveal inner copper during probing unless the user set its visibility.
     fn sync_layers(&mut self, catalog: &[pcbcraft_engine::board::setup::Layer]) {
         use pcbcraft_engine::board::setup::LayerPurpose;
         self.surface_layers = catalog.iter().filter(|layer| layer.purpose != LayerPurpose::Copper).map(|layer| layer.id).collect();
@@ -690,6 +689,7 @@ fn build_progressive(
 }
 
 /// Append component geometry in the same order for intermediate and complete frames.
+/// Exclude fully transparent bodies from both bounds and picking so hits match the displayed mesh.
 fn pack_scene(
     #[cfg(not(target_arch = "wasm32"))] source: FrameSource,
     mut bounds: Bounds,
@@ -699,9 +699,10 @@ fn pack_scene(
     #[cfg(not(target_arch = "wasm32"))] bodies: Option<Arc<Bodies>>,
     #[cfg(target_arch = "wasm32")] bodies: Option<&Bodies>,
 ) -> Mesh {
+    let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
+    let alpha = scene.palette.get(slot).map_or(255, |rgba| rgba[3]);
+    let bodies = bodies.filter(|_| alpha != 0);
     if let Some(bodies) = &bodies {
-        let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
-        let alpha = scene.palette.get(slot).map_or(255, |rgba| rgba[3]);
         bodies.visit(|points, normal, color| {
             let slot = color.map_or(slot, |mut rgba| {
                 rgba[3] = alpha;
@@ -710,7 +711,6 @@ fn pack_scene(
             for p in points {
                 bounds.add(p);
                 match alpha {
-                    0 => {}
                     255 => scene.tri(gpu::vector(p), gpu::vector(normal), slot),
                     _ => scene.trans_tri(gpu::vector(p), gpu::vector(normal), slot),
                 }
@@ -803,6 +803,8 @@ impl PcbApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    /// Validate a live view command and invalidate changed preview settings. Busy editors,
+    /// unknown views and invalid presentation values return an error.
     pub(crate) fn set_render_presentation(&mut self, ctx: &Context, view: ViewId, command: &str, params: &serde_json::Value) -> Result<(), String> {
         if self.navigation_blocked() || self.files.busy() {
             return Err("Finish the current editor operation before changing the 3D presentation.".into());
@@ -818,6 +820,7 @@ impl PcbApp {
             }
             "view.set_render_opacity" => {
                 let value = params["percent"].as_u64().filter(|n| *n <= 100).ok_or("Choose an opacity from 0 to 100.")? as u8;
+                let previous = state.inspection.clone();
                 match (params["layer"].as_str(), params["filter"].as_str()) {
                     (Some(layer), None) => {
                         let id = Uuid::parse_str(layer).map_err(|_| "Choose a renderable layer.")?;
@@ -847,6 +850,7 @@ impl PcbApp {
                     }
                     _ => return Err("Choose exactly one layer or filter.".into()),
                 }
+                state.invalidate_scene_if(previous != state.inspection);
             }
             "view.set_render_visibility" => {
                 state.set_visibility(params["filter"].as_str().unwrap_or_default(), params["visible"].as_bool() == Some(true))?;
@@ -1300,10 +1304,11 @@ impl PcbApp {
         let visible_layers = layers.iter().enumerate().fold(0, |visible, (index, (id, _, _))| {
             if state.layers.as_ref().is_some_and(|layers| layers.contains(id)) { visible | super::scene::layer_bit(index) } else { visible }
         });
-        let completed_fill = board.filter(|_| state.visibility.pours).and_then(|board| board.completed_zone_fill());
+        let completed_fill = board.filter(|_| state.visibility.pours || state.inspection.net.is_some()).and_then(|board| board.completed_zone_fill());
         let mut colors = super::scene::Colors::from_layout(&catalog, &layers, state.use_layout_copper);
         colors.1 = state.inspection.clone();
         if *state.colors != colors {
+            state.invalidate_scene();
             state.colors = Arc::new(colors);
             state.color_generation = state.color_generation.wrapping_add(1);
         }
@@ -1571,7 +1576,7 @@ impl PcbApp {
             {
                 self.message = Some(error);
             }
-            ui.ctx().request_repaint();
+            self.repaint_editors(ui.ctx());
         }
         if let Some(layer) = color_layer {
             self.begin_layer_color(id, layer.to_string());
@@ -2619,6 +2624,7 @@ mod tests {
             app.place_render(&ctx, Placement::Here).unwrap();
             let view = app.views.active.id();
             assert!(app.views.active.render.as_ref().unwrap().target.is_none());
+            app.run_window_command(&ctx, "view.set_render_opacity", &json!({"view":view.0,"filter":"tracks","percent":35})).unwrap();
             app.run_window_command(&ctx, "view.set_render_orientation", &json!({"view":view.0,"orientation":"top"})).unwrap();
             app.run_window_command(&ctx, "view.set_render_visibility", &json!({"view":view.0,"filter":"tracks","visible":false})).unwrap();
             app.run_window_command(&ctx, "view.set_render_card", &json!({"view":view.0,"card":"browser","collapsed":true})).unwrap();
@@ -2638,6 +2644,7 @@ mod tests {
             assert_eq!(state.target, Some(target));
             assert_eq!(state.orientation(), Some("top"));
             assert!(!state.visibility.tracks);
+            assert_eq!(state.inspection.opacity.tracks, 35);
             assert!(state.browser_collapsed);
             if let Some(layer) = changed_layer {
                 assert!(!state.layers.as_ref().unwrap().contains(&layer));

@@ -24,7 +24,15 @@ struct Mesh {
     vertices: Option<Buffer>,
     count: u32,
     bindings: BindGroup,
-    translucent: Option<(Buffer, u32, BindGroup)>,
+    translucent: Option<Translucent>,
+}
+
+struct Translucent {
+    vertices: Buffer,
+    count: u32,
+    bindings: BindGroup,
+    order: super::transparency::FaceOrder,
+    indices: Buffer,
 }
 
 struct Target {
@@ -36,6 +44,7 @@ struct Target {
     camera: Vec<u8>,
 }
 
+/// Build a depth-tested board or model pipeline. Transparent faces blend without writing depth.
 fn pipeline(device: &Device, format: TextureFormat, module: &ShaderModule, entry: &str, board: bool, translucent: bool) -> RenderPipeline {
     const ATTRIBUTES: [VertexAttribute; 3] = vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Uint32];
     let buffers = [Some(VertexBufferLayout { array_stride: TRI_SIZE as u64, step_mode: VertexStepMode::Vertex, attributes: &ATTRIBUTES })];
@@ -81,6 +90,7 @@ fn texture(device: &Device, size: Extent3d, format: TextureFormat, usage: Textur
 }
 
 impl Renderer {
+    /// Create pipelines and camera resources for one pane and its output format.
     pub(super) fn new(device: &Device, format: TextureFormat) -> Self {
         let board = device.create_shader_module(include_wgsl!("board.wgsl"));
         let resolve = device.create_shader_module(include_wgsl!("resolve.wgsl"));
@@ -106,6 +116,7 @@ impl Renderer {
         }
     }
 
+    /// Upload the frame geometry and palette, returning None if GPU buffers cannot be created.
     fn upload(&self, device: &Device, queue: &Queue, frame: &Frame) -> Option<Mesh> {
         let scene = frame.slot.lock().ok()?.take()?;
         let count = u32::try_from(scene.tris.len() / TRI_SIZE).ok()?;
@@ -141,11 +152,19 @@ impl Renderer {
         let translucent = if scene.trans.is_empty() {
             None
         } else {
-            Some((
-                solidcraft_viewport_gpu::buffer_init(device, "Translucent board triangles", &scene.trans, BufferUsages::VERTEX).ok()?,
-                u32::try_from(scene.trans.len() / TRI_SIZE).ok()?,
-                bind(&self.translucent),
-            ))
+            let count = u32::try_from(scene.trans.len() / TRI_SIZE).ok()?;
+            Some(Translucent {
+                vertices: solidcraft_viewport_gpu::buffer_init(device, "Translucent board triangles", &scene.trans, BufferUsages::VERTEX).ok()?,
+                count,
+                bindings: bind(&self.translucent),
+                order: super::transparency::FaceOrder::new(&scene.trans),
+                indices: device.create_buffer(&BufferDescriptor {
+                    label: Some("Translucent face order"),
+                    size: u64::from(count) * 4,
+                    usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            })
         };
         Some(Mesh { key: frame.key, vertices, count, bindings: bind(&self.triangles), translucent })
     }
@@ -166,12 +185,13 @@ impl Renderer {
         Target { size, color, depth, resolve, scaled, camera: Vec::new() }
     }
 
+    /// Reuse this pane’s mesh and offscreen image until geometry, camera or target size changes.
     pub(super) fn prepare(&mut self, device: &Device, queue: &Queue, encoder: &mut CommandEncoder, frame: &Frame) {
         let changed = self.mesh.as_ref().is_none_or(|m| m.key != frame.key);
         if changed {
             self.mesh = self.upload(device, queue, frame);
         }
-        let Some(mesh) = &self.mesh else {
+        if self.mesh.is_none() {
             self.target = None;
             return;
         };
@@ -197,6 +217,12 @@ impl Renderer {
         if !changed && target.camera == camera {
             return;
         }
+        let Some(mesh) = &mut self.mesh else { return };
+        if let Some(batch) = &mut mesh.translucent
+            && let Some(bytes) = batch.order.update(frame.back)
+        {
+            queue.write_buffer(&batch.indices, 0, bytes);
+        }
         queue.write_buffer(&self.uniform, 0, &camera);
         target.camera = camera;
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -220,11 +246,12 @@ impl Renderer {
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.draw(0..mesh.count, 0..1);
         }
-        if let Some((vertices, count, bindings)) = &mesh.translucent {
+        if let Some(batch) = &mesh.translucent {
             pass.set_pipeline(&self.translucent);
-            pass.set_bind_group(0, bindings, &[]);
-            pass.set_vertex_buffer(0, vertices.slice(..));
-            pass.draw(0..*count, 0..1);
+            pass.set_bind_group(0, &batch.bindings, &[]);
+            pass.set_vertex_buffer(0, batch.vertices.slice(..));
+            pass.set_index_buffer(batch.indices.slice(..), IndexFormat::Uint32);
+            pass.draw_indexed(0..batch.count, 0, 0..1);
         }
     }
 
