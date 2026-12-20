@@ -234,11 +234,11 @@ impl Draft {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (send, receive) = mpsc::sync_channel(1);
-            let ctx = ctx.clone();
+            let picker = crate::native_picker::NativePicker::start(ctx);
             match std::thread::Builder::new().name("pin-table-file".into()).spawn(move || {
                 let outcome = pick_pin_table_file();
                 let _ = send.send(outcome);
-                ctx.request_repaint();
+                drop(picker);
             }) {
                 Ok(_) => self.begin_file_job(receive),
                 Err(error) => self.io_error = Some(format!("Could not start file loader: {error}")),
@@ -2131,7 +2131,9 @@ mod tests {
         assert!(matches!(h.state().dialog, Dialog::None));
         assert_eq!(
             h.state().library_editors.notice(),
-            Some("Pin table staged (4 pins across 2 units); no pins were created. Reopen the pin table dialog and click Generate symbol to create them.")
+            Some(
+                "Pin table staged (4 pins across 2 units); no pins were created. Reopen the pin table dialog and click Generate symbol to create them."
+            )
         );
     }
 
@@ -2198,6 +2200,28 @@ mod tests {
             .iter()
             .find_map(|(&id, primitive)| matches!(primitive, pcbcraft_engine::authoring::Primitive::Pin { .. }).then_some(id))
             .expect("generated pin primitive");
+        // Undo removes the generated pin; redo removes the original primitive restored by undo.
+        for (action, removed) in [(Action::Undo, new_pin), (Action::Redo, existing_pin)] {
+            let doc = h.state_mut().library_editors.documents.get_mut(&doc_id).unwrap();
+            assert!(doc.session.snapshot().objects.contains_key(&removed));
+            doc.selection = [removed].into_iter().collect();
+            doc.selected = Some(removed);
+            doc.selected_vertex = Some(0);
+            assert_eq!(h.state_mut().bind_library_view(pane_b), Some(doc_id));
+            assert_eq!(h.state().inspect_library_view(pane_a).unwrap()["selected"], removed);
+            let revision = h.state().library_editors.documents[&doc_id].session.revision();
+            h.state_mut().library_editors.edit(doc_id, revision, action).unwrap();
+            let inspected = h.state().inspect_library_view(pane_a).unwrap();
+            assert_eq!(inspected["selected"], serde_json::Value::Null);
+            assert_eq!(inspected["selection"], serde_json::json!([]));
+            assert_eq!(inspected["zoom_percent"].as_f64(), Some(200.0));
+            assert_eq!(h.state_mut().bind_library_view(pane_a), Some(doc_id));
+            let doc = &h.state().library_editors.documents[&doc_id];
+            assert!(!doc.session.snapshot().objects.contains_key(&removed));
+            assert_eq!(doc.selected, None);
+            assert!(doc.selection.is_empty());
+            assert_eq!(doc.selected_vertex, None);
+        }
         h.state_mut()
             .run_window_command(&ctx, "app.library_view", &serde_json::json!({"document": doc_id, "view": pane_b.0, "properties": false}))
             .unwrap();
@@ -2212,7 +2236,7 @@ mod tests {
         h.get_by_label("Name").click();
         h.run();
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-        h.text("Unapplied");
+        h.get_by_label("Name").type_text("Unapplied");
         h.run();
         assert_eq!(h.state_mut().bind_library_view(pane_a), Some(doc_id));
         assert!(h.state().library_editors.documents[&doc_id].pending());
@@ -2234,5 +2258,12 @@ mod tests {
         assert!(doc.selection.is_empty());
         assert_eq!(doc.selected_vertex, None);
         assert!(doc.pending());
+
+        assert_eq!(h.state_mut().bind_library_view(pane_b), Some(doc_id));
+        for action in [Action::Undo, Action::Redo] {
+            let revision = h.state().library_editors.documents[&doc_id].session.revision();
+            h.state_mut().library_editors.edit(doc_id, revision, action).unwrap();
+            assert_eq!(h.state().inspect_library_view(pane_a).unwrap()["pending_fields"], true);
+        }
     }
 }

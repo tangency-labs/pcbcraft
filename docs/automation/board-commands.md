@@ -18,6 +18,13 @@ on it and an ID read before initializing still addresses the same layer. A
 complete `setup` supplied by the caller is adopted as given: keep those layer IDs
 in it to preserve them. Only the board document changes.
 
+## Board reference renumbering
+
+[`pcb.preview_reference_renumber`](../pcb/single-board-update.md#renumber-by-board-position)
+returns `back_annotation_preview` with the project and board IDs, ordered changes
+and a review token. Call `pcb.apply_reference_rename` with that `token` and the
+same explicit `board` and `expected_revision` to apply the entire batch or none.
+
 ## Board reference rename preview
 
 [`pcb.preview_reference_rename`](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
@@ -281,6 +288,11 @@ The rules, in this order, are:
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
+- `pin_conflict`: `result.pin_conflict_check` evaluates pin-type and
+  hierarchical-interface conflicts from connection-kind counts against the
+  [pin-type conflict table](../schematic/erc-pin-conflict-table.md), with exact
+  totals and bounded participating-endpoint lists. A conflicting driver pair can
+  appear here as a cell and in `multiply_driven` as part of the net summary.
 
 Two runs on one revision return identical bytes.
 

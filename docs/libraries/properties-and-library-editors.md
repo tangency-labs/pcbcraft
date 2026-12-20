@@ -265,7 +265,8 @@ The editable JSON envelope has its own versions. Plain single-unit and multi-uni
 symbol drafts start at `pcbcraft-library-item/1` and `pcbcraft-library-item/2`,
 respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
-keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
+keeps that version. Symbols with [swap groups](symbol-schema.md#pin-and-gate-swap-groups) use
+`pcbcraft-library-item/20` and export `pcbcraft-symbol/12`. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, `pcbcraft-library-item/4` with
 plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
 `pcbcraft-library-item/10` with format-14 extended footprint records, and
@@ -274,7 +275,8 @@ footprint draft with a courtyard height or the courtyard requirement uses
 `pcbcraft-library-item/13` until both are removed, and one with filled silkscreen
 artwork uses `pcbcraft-library-item/16` while the fill remains. One with a rule area that
 [allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-library-item/17`,
-and one with a [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-library-item/18`. The envelope records definition identity,
+and one with a [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-library-item/18`.
+A castellated pad selects `pcbcraft-library-item/19` instead. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record and
 a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
 `pcbcraft-library-item/12`)
@@ -323,7 +325,8 @@ Workshop, not to J1 in this project*. The Publish dialog adds that projects load
 library can use the new revision while the part keeps the revision it pins. Placed
 footprints take a new revision after you review **Libraries → Updates**; placed symbols take
 only a new drawing, name or default value that way, and their pins must keep their connection
-points and names. Any other change is refused, and so is a redrawn symbol of a generic part; see
+points and names. Any other change is refused. A generic part follows the same rule for a redrawn
+revision of its own symbol; see
 [adopt compatible revisions](native-library-sources.md#adopt-compatible-revisions).
 Both cues disappear once the document is published as a copy under a new identity, and
 live clients read them from `opened_from` (reference, library, item ID and the revision
@@ -343,7 +346,8 @@ the wider format the draft has moved to or was opened in, and
 optional records are removed, or [`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork)
 for a footprint with filled silkscreen artwork, or
 [`pcbcraft-footprint/24`](footprint-schema-v14.md#allow-the-nets-of-some-pads) with a rule area that allows pad nets, or
-[`pcbcraft-footprint/25`](footprint-schema-v14.md#hole-tolerance-and-press-fit) with a hole tolerance or press-fit. Older published and project-pinned revisions
+[`pcbcraft-footprint/25`](footprint-schema-v14.md#hole-tolerance-and-press-fit) with a hole tolerance or press-fit.
+A castellated pad selects [`pcbcraft-footprint/26`](footprint-schema.md#castellated-pads) instead. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through
@@ -368,6 +372,14 @@ navigation. `app.set_workspace` accepts source pane and placement; ordinary
 that library revision and use the same engine authoring transactions as the GUI.
 Headless project sessions do not yet host these editor documents. Bulk tables, arbitrary pad shapes, mask/paste, 3D, browser/remote publishing
 and reviewed updates to placed components remain follow-up scope under #78/#79.
+
+### Mark a castellated hole
+
+In the footprint editor, select a circular through-hole pad and check **Castellated**.
+Apply the edit to record the intent. Switching to a surface pad or plated slot
+clears the mark. Placed castellated pads are read-only in Pad Properties; edit
+the library definition instead. This mark does not authorize edge clearance
+exceptions or change fabrication files.
 
 ## Pin type labels
 

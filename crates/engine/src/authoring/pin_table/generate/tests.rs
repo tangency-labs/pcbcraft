@@ -487,7 +487,7 @@ fn composed_pin_numbers_round_trip_across_units_in_table_order() {
 /// neighbours along the pitch axis, and top/bottom names sit inside the body.
 #[test]
 fn long_pin_names_never_overlap_their_neighbours_in_any_layout() {
-    use crate::library::{Geometry, TextAlign};
+    use crate::{library_graphics::Geometry, schematic::TextAlign};
 
     let long_name = "W".repeat(MAX_PIN_NAME_CHARS);
     let make_pins = |counts: [(PinSide, usize); 4]| -> Vec<PlannedPin> {
@@ -508,18 +508,51 @@ fn long_pin_names_never_overlap_their_neighbours_in_any_layout() {
         pins
     };
 
-    let cases: &[(&str, [(PinSide, usize); 4], i64, i64)] = &[
-        ("roomy 2.54mm pitch", [(PinSide::Left, 8), (PinSide::Right, 8), (PinSide::Top, 8), (PinSide::Bottom, 8)], 2 * GRID_NM, 2 * GRID_NM),
-        ("dense 1.27mm pitch, 2.54mm leads", [(PinSide::Left, 15), (PinSide::Right, 15), (PinSide::Top, 15), (PinSide::Bottom, 15)], GRID_NM, 2 * GRID_NM),
-        ("densest 1.27mm pitch, 1.27mm leads", [(PinSide::Left, 17), (PinSide::Right, 17), (PinSide::Top, 17), (PinSide::Bottom, 17)], GRID_NM, GRID_NM),
-        ("lone 21-pin top/bottom sides", [(PinSide::Left, 0), (PinSide::Right, 0), (PinSide::Top, 21), (PinSide::Bottom, 21)], GRID_NM, 2 * GRID_NM),
-        ("lone 21-pin left/right sides", [(PinSide::Left, 21), (PinSide::Right, 21), (PinSide::Top, 0), (PinSide::Bottom, 0)], GRID_NM, 2 * GRID_NM),
+    struct LayoutCase {
+        label: &'static str,
+        counts: [(PinSide, usize); 4],
+        pitch: i64,
+        lead: i64,
+    }
+
+    let cases = [
+        LayoutCase {
+            label: "roomy 2.54mm pitch",
+            counts: [(PinSide::Left, 8), (PinSide::Right, 8), (PinSide::Top, 8), (PinSide::Bottom, 8)],
+            pitch: 2 * GRID_NM,
+            lead: 2 * GRID_NM,
+        },
+        LayoutCase {
+            label: "dense 1.27mm pitch, 2.54mm leads",
+            counts: [(PinSide::Left, 15), (PinSide::Right, 15), (PinSide::Top, 15), (PinSide::Bottom, 15)],
+            pitch: GRID_NM,
+            lead: 2 * GRID_NM,
+        },
+        LayoutCase {
+            label: "densest 1.27mm pitch, 1.27mm leads",
+            counts: [(PinSide::Left, 17), (PinSide::Right, 17), (PinSide::Top, 17), (PinSide::Bottom, 17)],
+            pitch: GRID_NM,
+            lead: GRID_NM,
+        },
+        LayoutCase {
+            label: "lone 21-pin top/bottom sides",
+            counts: [(PinSide::Left, 0), (PinSide::Right, 0), (PinSide::Top, 21), (PinSide::Bottom, 21)],
+            pitch: GRID_NM,
+            lead: 2 * GRID_NM,
+        },
+        LayoutCase {
+            label: "lone 21-pin left/right sides",
+            counts: [(PinSide::Left, 21), (PinSide::Right, 21), (PinSide::Top, 0), (PinSide::Bottom, 0)],
+            pitch: GRID_NM,
+            lead: 2 * GRID_NM,
+        },
     ];
 
-    for &(label, counts, expected_pitch, expected_lead) in cases {
-        let units = layout_units(&make_pins(counts)).unwrap();
+    for case in cases {
+        let label = case.label;
+        let units = layout_units(&make_pins(case.counts)).unwrap();
         let unit = &units[0];
-        assert_eq!((unit.pin_pitch_nm, unit.lead_length_nm), (expected_pitch, expected_lead), "{label}");
+        assert_eq!((unit.pin_pitch_nm, unit.lead_length_nm), (case.pitch, case.lead), "{label}");
 
         for side in [PinSide::Left, PinSide::Right, PinSide::Top, PinSide::Bottom] {
             let side_pins: Vec<&GeneratedPin> = unit.pins.iter().filter(|p| p.side == side).collect();
@@ -537,21 +570,17 @@ fn long_pin_names_never_overlap_their_neighbours_in_any_layout() {
                     let Geometry::Text { at, text, height_nm, rotation, align } = &stroke.geometry else {
                         continue;
                     };
-                    let half = height_nm / 2 + stroke.width_nm / 2;
+                    let half = height_nm / 2 + stroke.stroke_nm / 2;
                     if text == &long_name {
                         found_name = true;
                         if vertical_side {
                             assert_eq!(*rotation, 270, "{label} {side:?}: top/bottom names must rotate along the lead");
-                            match side {
-                                PinSide::Top => {
-                                    assert!(at.y_nm > unit.body_min.y_nm, "{label}: top name must sit inside the body");
-                                    assert_eq!(*align, TextAlign::End);
-                                }
-                                PinSide::Bottom => {
-                                    assert!(at.y_nm < unit.body_max.y_nm, "{label}: bottom name must sit inside the body");
-                                    assert_eq!(*align, TextAlign::Start);
-                                }
-                                _ => unreachable!(),
+                            if side == PinSide::Top {
+                                assert!(at.y_nm > unit.body_min.y_nm, "{label}: top name must sit inside the body");
+                                assert_eq!(*align, TextAlign::End);
+                            } else {
+                                assert!(at.y_nm < unit.body_max.y_nm, "{label}: bottom name must sit inside the body");
+                                assert_eq!(*align, TextAlign::Start);
                             }
                             name_spans.push((at.x_nm - half, at.x_nm + half));
                         } else {

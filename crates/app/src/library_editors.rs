@@ -369,6 +369,12 @@ impl Editors {
     pub(super) fn busy(&self) -> bool {
         self.files.busy() || self.publisher.busy()
     }
+    /// Hold the library file slot until the test dismisses the picker.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn hold_picker(&mut self) -> impl FnOnce() + use<> {
+        let send = self.files.stand_in();
+        move || assert!(send.send(Ok(io::Outcome::Cancelled)).is_ok())
+    }
     /// Inspection identifies each document and its own revision, never the project revision.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn inspect(&self) -> Value {
@@ -611,6 +617,7 @@ impl Document {
         if self.pending() {
             return Err("Apply or reset the property fields before editing the document.".into());
         }
+        let history = matches!(&action, Action::Undo | Action::Redo);
         let replaces_every_object = matches!(&action, Action::GenerateFromPinTable { .. });
         let clears_selection = replaces_every_object || matches!(&action, Action::SelectUnit { .. } | Action::AddUnit { .. });
         let remapping = matches!(&action, Action::RemapPins { .. });
@@ -643,8 +650,8 @@ impl Document {
             self.selected_vertex = None;
         }
         self.remap_selected_vertex_after(&old, transforming);
-        if replaces_every_object {
-            self.clear_retained_selections();
+        if replaces_every_object || history {
+            self.reconcile_retained_selections(&next, replaces_every_object);
         }
         self.error = None;
         Ok(())

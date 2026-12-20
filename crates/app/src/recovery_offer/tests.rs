@@ -401,7 +401,7 @@ fn startup_auto_offer_stays_pending_while_home_is_blocked() {
 
     // Case 2: File picker open (`files.busy()`) while initial scan completes, then cancelled.
     let mut app = PcbApp { home: true, ..PcbApp::default() };
-    let cancel_picker = app.files.stall_open_picker(app.session.revision());
+    let cancel_picker = app.files.stall_open_picker(&ctx, app.session.revision());
     assert!(app.files.busy());
     app.recovery = Startup::start(Some(store.path().to_owned()), &ctx);
     app.recovery.wait_for_job();

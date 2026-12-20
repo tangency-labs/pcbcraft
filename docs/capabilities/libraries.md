@@ -164,11 +164,13 @@ The reply includes the unsaved authoring `item` with a fresh ID (`saved: false`)
 and a `draft` showing the unit order, bodies, pin sides, positions, pitch and lead lengths.
 Generation validates the pin table and authoring symbol, but does not run `library.check`:
 `library.check`'s `item` parameter accepts footprint drafts only, so to run library checks on
-the generated symbol, prepare its native document with `library.prepare_publication` (against
-destination `documents` containing a `library.json` matching the symbol's license) and pass
-the resulting `documents` to `library.check`. No open symbol is edited and no file
-is written. Preview findings return both `item` and `draft` as null. If a side is too
-full, the command names the unit and side just as the editor does.
+the generated symbol, prepare its native symbol document with `library.prepare_publication`
+(against destination `documents` containing a `library.json` for a non-reserved library
+matching the symbol's license) and pass that `library.json` together with the prepared symbol
+document in `library.check`'s `documents` parameter (in headless MCP; `library.check` is not
+offered through live editor MCP). No open symbol is edited and no file is written. Preview
+findings return both `item` and `draft` as null. If a side is too full, the command names the
+unit and side just as the editor does.
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only
 `library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from
@@ -208,7 +210,7 @@ sources explicitly, and makes no compatibility or adoption decision; see
 Reviewed [adoption](../libraries/native-library-sources.md#adopt-compatible-revisions)
 moves chosen instances to a newer revision as one undoable edit: a plain symbol may
 change its drawing, name and default value while every connection stays the same, and a
-generic part may change its name. Use `library.preview_adoption` and
+generic part may change its name and redraw its own symbol under the same rule. Use `library.preview_adoption` and
 `library.apply_adoption` or the Parts Library review.
 [Preview footprint pad changes](../libraries/native-library-sources.md#preview-footprint-pad-changes)
 reports altered pads and lost contact for straight and circular track ends and

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod generate;
-pub use generate::{GeneratedPin, GeneratedUnit, MAX_PINS_PER_LONE_SIDE, MAX_PINS_PER_SIDE, generate_from_params, layout_units};
+pub use generate::{GeneratedPin, GeneratedUnit, MAX_PINS, MAX_PINS_PER_LONE_SIDE, MAX_PINS_PER_SIDE, generate_from_params, layout_units};
 
 /// Maximum UTF-8 byte length accepted for a pasted or loaded pin table.
 pub const MAX_BYTES: usize = 256 * 1024;

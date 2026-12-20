@@ -1448,6 +1448,38 @@ fn cross_int(a: (i128, i128), b: (i128, i128)) -> i128 {
     a.0 * b.1 - a.1 * b.0
 }
 
+/// Inclusive sweep membership of one real intersection of a line with an arc's start circle,
+/// decided without rounding the root. The line is `offset + t * ray` relative to the arc center,
+/// `line_cross = cross(ray, offset)`, `disc = |ray|² r² - line_cross²`, and `side` selects the
+/// root `t = (side * sqrt(disc) - dot(offset, ray)) / |ray|²`.
+fn root_in_sweep(arc: ArcEdge, ray: (i128, i128), line_cross: i128, disc: u128, side: i128) -> bool {
+    let (mut s, mut e) = (relative(arc.start, arc.center), relative(arc.end, arc.center));
+    if arc.direction == Direction::Counterclockwise {
+        std::mem::swap(&mut s, &mut e);
+    }
+    // Multiply cross(v, root) by the positive ray length squared. The result is
+    // line_cross * dot(v, ray) + side * cross(v, ray) * sqrt(discriminant).
+    let cross_at_root = |v| {
+        let along = dot_int(v, ray);
+        let across = side * cross_int(v, ray);
+        let lhs_sign = if disc == 0 { 0 } else { across.signum() };
+        let rhs_sign = -line_cross.signum() * along.signum();
+        if lhs_sign == rhs_sign && lhs_sign != 0 {
+            let order = compare_fractions(disc, line_cross.unsigned_abs().pow(2), along.unsigned_abs().pow(2), across.unsigned_abs().pow(2));
+            if lhs_sign < 0 { order.reverse() } else { order }
+        } else {
+            lhs_sign.cmp(&rhs_sign)
+        }
+    };
+    let after_start = !cross_at_root(s).is_lt();
+    let before_end = !cross_at_root(e).is_gt();
+    match cross_int(s, e).cmp(&0) {
+        Ordering::Greater => after_start && before_end,
+        Ordering::Less => after_start || before_end,
+        Ordering::Equal => after_start,
+    }
+}
+
 fn dot_int(a: (i128, i128), b: (i128, i128)) -> i128 {
     a.0 * b.0 + a.1 * b.1
 }
@@ -1497,35 +1529,6 @@ impl RadialJoin {
             if a < 0 { absolute.reverse() } else { absolute }
         } else {
             sign
-        }
-    }
-
-    /// Sweep membership at a real intersection of the radial line and another arc's circle.
-    fn root_ray_in_sweep(self, arc: ArcEdge, line_cross: i128, disc: u128, side: i128) -> bool {
-        let (mut s, mut e) = (relative(arc.start, arc.center), relative(arc.end, arc.center));
-        if arc.direction == Direction::Counterclockwise {
-            std::mem::swap(&mut s, &mut e);
-        }
-        // Multiply cross(v, root) by the positive ray length squared. The result is
-        // line_cross * dot(v, ray) + side * cross(v, ray) * sqrt(discriminant).
-        let cross_at_root = |v| {
-            let along = dot_int(v, self.ray);
-            let across = side * cross_int(v, self.ray);
-            let lhs_sign = if disc == 0 { 0 } else { across.signum() };
-            let rhs_sign = -line_cross.signum() * along.signum();
-            if lhs_sign == rhs_sign && lhs_sign != 0 {
-                let order = compare_fractions(disc, line_cross.unsigned_abs().pow(2), along.unsigned_abs().pow(2), across.unsigned_abs().pow(2));
-                if lhs_sign < 0 { order.reverse() } else { order }
-            } else {
-                lhs_sign.cmp(&rhs_sign)
-            }
-        };
-        let after_start = !cross_at_root(s).is_lt();
-        let before_end = !cross_at_root(e).is_gt();
-        match cross_int(s, e).cmp(&0) {
-            Ordering::Greater => after_start && before_end,
-            Ordering::Less => after_start || before_end,
-            Ordering::Equal => after_start,
         }
     }
 
@@ -1592,12 +1595,19 @@ impl RadialJoin {
 
     /// Check exact contact with the circular part of an arc, not its own radial join.
     fn meets_sweep(self, arc: ArcEdge) -> bool {
-        if self.contains(arc.start) || on_sweep_circle(self.end, arc) {
+        self.meets_sweep_except(arc, &[])
+    }
+
+    /// Test radial-join contact, excluding shared authored vertices of consecutive edges.
+    fn meets_sweep_except(self, arc: ArcEdge, shared: &[Point]) -> bool {
+        if (!shared.contains(&arc.start) && self.contains(arc.start)) || (!shared.contains(&self.end) && on_sweep_circle(self.end, arc)) {
             return true;
         }
         if self.center == arc.center {
             let r = squared_distance(arc.center, arc.start) as u128;
-            return (self.radius_sq.min(self.end_sq)..=self.radius_sq.max(self.end_sq)).contains(&r) && integer_ray_in_arc(arc, self.ray);
+            return (r != self.end_sq || !shared.contains(&self.end))
+                && (self.radius_sq.min(self.end_sq)..=self.radius_sq.max(self.end_sq)).contains(&r)
+                && integer_ray_in_arc(arc, self.ray);
         }
         let offset = relative(self.center, arc.center);
         let a = self.end_sq as i128;
@@ -1638,7 +1648,7 @@ impl RadialJoin {
             from_authored.is_ne()
                 && from_projected.is_ne()
                 && from_authored != from_projected
-                && self.root_ray_in_sweep(arc, cross, disc as u128, side)
+                && root_in_sweep(arc, self.ray, cross, disc as u128, side)
         })
     }
 }
@@ -1698,11 +1708,24 @@ pub(crate) fn point_on_segment(p: Point, a: Point, b: Point) -> bool {
 
 /// Segment contact with the sweep or its radial join, not with a padded arc.
 pub(crate) fn segment_meets_arc(a: Point, b: Point, arc: ArcEdge) -> bool {
-    if on_sweep_circle(a, arc)
-        || on_sweep_circle(b, arc)
-        || point_on_segment(arc.start, a, b)
-        || point_on_segment(arc.end, a, b)
-        || RadialJoin::of(arc).is_some_and(|join| join.meets_segment(a, b))
+    segment_meets_arc_except(a, b, arc, &[])
+}
+
+/// Whether a line and an arc meet somewhere other than the listed shared end vertices.
+pub(super) fn segment_meets_arc_except(a: Point, b: Point, arc: ArcEdge, shared: &[Point]) -> bool {
+    if [a, b].iter().any(|&p| !shared.contains(&p) && on_sweep_circle(p, arc))
+        || [arc.start, arc.end].iter().any(|&p| !shared.contains(&p) && point_on_segment(p, a, b))
+        || RadialJoin::of(arc).is_some_and(|join| {
+            if shared.contains(&arc.end) {
+                // Noncollinear lines can meet only at their shared vertex. Collinear lines
+                // overlap if they both leave that vertex along the same ray.
+                let other = if a == arc.end { b } else { a };
+                let dir = relative(other, arc.end);
+                cross_int(dir, join.ray) == 0 && dot_int(dir, join.ray).signum() == (join.radius_sq as i128 - join.end_sq as i128).signum()
+            } else {
+                join.meets_segment(a, b)
+            }
+        })
     {
         return true;
     }
@@ -1717,14 +1740,16 @@ pub(crate) fn segment_meets_arc(a: Point, b: Point, arc: ArcEdge) -> bool {
     if disc < 0 {
         return false;
     }
-    let root = (disc as f64).sqrt();
     let along = fx * dx + fy * dy;
     [-1, 1].into_iter().any(|side| {
-        if cmp_radicals(side, disc as u128, along, 1).is_lt() || cmp_radicals(side, disc as u128, along + len_sq, 1).is_gt() {
+        let from_a = cmp_radicals(side, disc as u128, along, 1);
+        let from_b = cmp_radicals(side, disc as u128, along + len_sq, 1);
+        if from_a.is_lt() || from_b.is_gt() || (from_a.is_eq() && shared.contains(&a)) || (from_b.is_eq() && shared.contains(&b)) {
             return false;
         }
-        let t = (side as f64 * root - along as f64) / len_sq as f64;
-        ray_in_arc(arc, fx as f64 + t * dx as f64, fy as f64 + t * dy as f64)
+        // Decide the sweep from exact signs: a root beside a permitted shared vertex may round
+        // onto that vertex, which the inclusive floating-point sweep would count as contact.
+        root_in_sweep(arc, (dx, dy), cross, disc as u128, side)
     })
 }
 
@@ -1760,6 +1785,77 @@ pub(crate) fn arcs_meet(a: ArcEdge, b: ArcEdge) -> bool {
         .any(|t| ray_in_arc(a, along_a * dx - t * dy, along_a * dy + t * dx) && ray_in_arc(b, along_b * dx - t * dy, along_b * dy + t * dx))
 }
 
+/// Whether two arc edges meet away from their common authored vertices. Unlike the DRC
+/// predicate (which counts any contact), this permits the intended closure of a simple ring.
+pub(super) fn arcs_meet_except(a: ArcEdge, b: ArcEdge, shared: &[Point]) -> bool {
+    let (join_a, join_b) = (RadialJoin::of(a), RadialJoin::of(b));
+    if [(a, b), (b, a)]
+        .into_iter()
+        .any(|(edge, other)| [edge.start, edge.end].into_iter().any(|point| !shared.contains(&point) && point_on_arc(point, other)))
+        || join_a.is_some_and(|join| join.meets_sweep_except(b, shared))
+        || join_b.is_some_and(|join| join.meets_sweep_except(a, shared))
+        || join_a.zip(join_b).is_some_and(|(p, q)| {
+            if p.end == q.end && shared.contains(&p.end) {
+                cross_int(p.ray, q.ray) == 0
+                    && dot_int(p.ray, q.ray).signum() * (p.radius_sq as i128 - p.end_sq as i128).signum()
+                        == (q.radius_sq as i128 - q.end_sq as i128).signum()
+            } else {
+                p.meets_join(q)
+            }
+        })
+    {
+        return true;
+    }
+    let (r1, r2, centers) = (squared_distance(a.center, a.start), squared_distance(b.center, b.start), squared_distance(a.center, b.center));
+    if centers == 0 {
+        if r1 != r2 {
+            return false;
+        }
+        let same_ray = |u, v| cross_int(u, v) == 0 && dot_int(u, v) > 0;
+        let clockwise_rays = |edge: ArcEdge| {
+            let start = relative(edge.start, edge.center);
+            let end = relative(edge.end, edge.center);
+            if edge.direction == Direction::Clockwise { (start, end) } else { (end, start) }
+        };
+        let (s1, e1) = clockwise_rays(a);
+        let (s2, e2) = clockwise_rays(b);
+        if same_ray(s1, s2) && same_ray(e1, e2) {
+            return true;
+        }
+        return [(s1, b), (e1, b), (s2, a), (e2, a)].into_iter().any(|(ray, edge)| {
+            if !integer_ray_in_arc(edge, ray) {
+                return false;
+            }
+            let permitted = shared.iter().any(|&point| squared_distance(a.center, point) == r1 && same_ray(relative(point, a.center), ray));
+            let start = relative(edge.start, a.center);
+            let end = relative(edge.end, a.center);
+            (!same_ray(ray, start) && !same_ray(ray, end)) || !permitted
+        });
+    }
+    let Some(discriminant) = (4 * r1 as u128 * r2 as u128).checked_sub((centers - r1 - r2).unsigned_abs().pow(2)) else { return false };
+    let center_line = relative(b.center, a.center);
+    let mut permitted_sides = [false; 3];
+    for &point in shared {
+        if squared_distance(a.center, point) == r1 && squared_distance(b.center, point) == r2 {
+            let side = cross_int(center_line, relative(point, a.center)).signum();
+            permitted_sides[(side + 1) as usize] = true;
+        }
+    }
+    let (dx, dy) = delta(a.center, b.center);
+    let denom = 2.0 * centers as f64;
+    let along_a = (centers + r1 - r2) as f64 / denom;
+    let along_b = (r1 - r2 - centers) as f64 / denom;
+    let across = (discriminant as f64).sqrt() / denom;
+    [-1_i128, 1].into_iter().any(|side| {
+        let side = if discriminant == 0 { 0 } else { side };
+        if permitted_sides[(side + 1) as usize] {
+            return false;
+        }
+        let t = side as f64 * across;
+        ray_in_arc(a, along_a * dx - t * dy, along_a * dy + t * dx) && ray_in_arc(b, along_b * dx - t * dy, along_b * dy + t * dx)
+    })
+}
+
 /// An exact tangent through the authored end must not miss after floating-point root rounding.
 #[cfg(test)]
 #[test]
@@ -1770,6 +1866,34 @@ fn tangent_segment_meets_exact_radius_arc_end() {
     assert!(RadialJoin::of(arc).is_none());
     assert!(segment_meets_arc(a, b, arc));
     assert!(segment_meets_arc(b, a, arc));
+}
+
+/// A line leaving a permitted shared vertex has its other circle root just outside the sweep.
+/// That root rounds onto the vertex in f64, where the inclusive float sweep test counts it, so
+/// the surviving root is decided exactly. Without the permission the vertex itself still meets.
+#[cfg(test)]
+#[test]
+fn surviving_root_beside_a_shared_vertex_is_decided_exactly() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let center = p(-400_000_000, -400_000_000);
+    let (shared, far, end) = (p(99_999_999, 99_999_998), p(599_999_996, -400_000_000), p(-899_999_998, 99_999_999));
+    super::arc::validate_arc_geometry(center, shared, end).unwrap();
+    let arc = ArcEdge { center, start: shared, end, direction: Direction::Clockwise };
+    assert!(RadialJoin::of(arc).is_none());
+    // The other root is shared + t * (far - shared) with t = 2 / |far - shared|², about 4e-18.
+    let (dx, dy) = ((far.x_nm - shared.x_nm) as f64, (far.y_nm - shared.y_nm) as f64);
+    let t = 2.0 / (dx * dx + dy * dy);
+    let (fx, fy) = ((shared.x_nm - center.x_nm) as f64, (shared.y_nm - center.y_nm) as f64);
+    assert_eq!((fx + t * dx, fy + t * dy), (fx, fy), "the root rounds onto the shared vertex");
+    assert!(ray_in_arc(arc, fx + t * dx, fy + t * dy), "so the float sweep test would report contact");
+    let reversed = ArcEdge { start: end, end: shared, direction: Direction::Counterclockwise, ..arc };
+    for arc in [arc, reversed] {
+        for (a, b) in [(shared, far), (far, shared)] {
+            assert!(!segment_meets_arc_except(a, b, arc, &[shared]), "{a:?}->{b:?}");
+            assert!(segment_meets_arc_except(a, b, arc, &[]));
+            assert!(segment_meets_arc(a, b, arc));
+        }
+    }
 }
 
 /// A shared authored end must meet even when rounded circle intersections miss both sweeps.
