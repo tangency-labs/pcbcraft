@@ -293,7 +293,8 @@ fn pull_at(points: &[WeightedPoint], u: Dd, v: Dd) -> (Dd, Dd, u64) {
     (Dd::from_i128(u_int).add(u_corr), Dd::from_i128(v_int).add(v_corr), here)
 }
 
-/// Rigorous enclosure `(lo, hi, margin)` of horizontal pull `pu(u, v)` over `v ∈ [bottom, top]`.
+/// Estimate bounds on horizontal pull over `v ∈ [bottom, top]` with a rounding margin.
+/// Each term has fixed sign and decreases in magnitude with vertical distance from its anchor.
 /// Returns `None` if an anchor lies directly on the vertical segment `{u} × [bottom, top]`.
 fn horizontal_pull_bounds(points: &[WeightedPoint], u: Dd, bottom: Dd, top: Dd) -> Option<(Dd, Dd, f64)> {
     let mut u_int = 0_i128;
@@ -362,7 +363,7 @@ fn optimal_offset(anchors: &BTreeMap<(i128, i128), u32>) -> (f64, f64) {
     let raw: Vec<((i128, i128), u32)> = anchors.iter().map(|(&pos, &w)| (pos, w)).collect();
     match raw.as_slice() {
         [] => return (0., 0.),
-        [(&(x, y), _)] => return (x as f64, y as f64),
+        [((x, y), _)] => return (*x as f64, *y as f64),
         _ => {}
     }
 
