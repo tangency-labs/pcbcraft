@@ -88,6 +88,56 @@ fn chosen_layers_replace_the_default_ones() {
     assert!(render_layout(view(&session), &unknown, [400, 300]).unwrap_err().contains("not on this board"));
 }
 
+/// Only the silk line should show by default among three layers missing from the current board.
+#[test]
+fn comparison_picture_respects_old_layers_and_clips_the_hollow_rim() {
+    use serde_json::json;
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let current = session.snapshot().unwrap();
+    let target = current.board_target().unwrap();
+    let outline = layer(view(&session), LayerPurpose::Outline, None);
+    let setup = json!({"copper_layers": 2, "resolve_existing_footprints": true, "expected_revision": session.revision()});
+    session.execute(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &setup).unwrap();
+    for (purpose, x) in [(LayerPurpose::Silkscreen, 0), (LayerPurpose::Courtyard, -16 * MM), (LayerPurpose::Fabrication, 16 * MM)] {
+        let id = layer(view(&session), purpose, Some(Side::Front));
+        assert!(!current.board_view(target).unwrap().layers().iter().any(|layer| layer.id == id));
+        let line = json!({"layer": id, "closed": false, "stroke_nm": 100_000, "expected_revision": session.revision(),
+            "points": [{"x_nm": x, "y_nm": -100_000}, {"x_nm": x, "y_nm": 100_000}]});
+        session.execute(pcbcraft_engine::ADD_DRAWING, &line).unwrap();
+    }
+    let earlier = session.snapshot().unwrap();
+    let marked = |left: i64, layers, x| {
+        let region = [Point { x_nm: left * MM, y_nm: -32 * MM }, Point { x_nm: (left + 64) * MM, y_nm: 32 * MM }];
+        let choice = LayoutView { region: Some(region), layers, ..Default::default() };
+        let plain = render_layout(current.board_view(target).unwrap(), &choice, [64, 64]).unwrap();
+        let picture = render_comparison(&earlier, &current, target, &choice, [64, 64]).unwrap();
+        picture.image.pixel(x, 32) != plain.image.pixel(x, 32)
+    };
+    assert!(marked(-32, None, 34));
+    assert!(!marked(-32, None, 18), "earlier courtyard");
+    assert!(!marked(-32, None, 50), "earlier fabrication");
+    assert!(!marked(-32, Some(vec![outline]), 34));
+    // At one pixel per millimetre the centre is two pixels left of the picture.
+    assert!(marked(2, None, 0));
+
+    // Select just the earlier courtyard. Its rim should appear without any current layers.
+    let courtyard = layer(view(&session), LayerPurpose::Courtyard, Some(Side::Front));
+    let region = [Point { x_nm: -32 * MM, y_nm: -32 * MM }, Point { x_nm: 32 * MM, y_nm: 32 * MM }];
+    let mut choice = LayoutView { region: Some(region), layers: Some(vec![courtyard]), ..Default::default() };
+    let picture = render_comparison(&earlier, &current, target, &choice, [64, 64]).unwrap();
+    assert!(picture.layers.is_empty());
+    assert_eq!(picture.active, None);
+    assert!(render_layout(current.board_view(target).unwrap(), &choice, [64, 64]).is_err());
+    choice.layers = Some(vec![]);
+    let plain = render_layout(current.board_view(target).unwrap(), &choice, [64, 64]).unwrap();
+    assert_ne!(picture.image.pixel(18, 32), plain.image.pixel(18, 32));
+    assert_eq!(picture.image.pixel(34, 32), plain.image.pixel(34, 32));
+    choice.layers = Some(vec![outline, courtyard, Uuid::nil()]);
+    let error = render_comparison(&earlier, &current, target, &choice, [64, 64]).unwrap_err();
+    assert!(error.contains(&Uuid::nil().to_string()));
+}
+
 /// From below X is reversed, the reported area stays in board coordinates and the bottom copper
 /// is active. A region is fitted exactly when the proportions match.
 #[test]
@@ -129,10 +179,10 @@ fn a_picture_paints_what_the_editor_paints() {
         ctx.begin_pass(egui::RawInput { screen_rect: Some(canvas), ..Default::default() });
         let layer = egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(canvas);
         let mut ui = Ui::new(ctx.clone(), egui::Id::unique("canvas"), layer);
-        let (mut camera, mut state) = (Camera::board(), state(view(&session), &LayoutView::default()).unwrap());
+        let (mut camera, mut state) = (Camera::board(), state(view(&session), &LayoutView::default(), None).unwrap());
         camera.request_fit();
         if source.is_some() {
-            assert_eq!(paint(&mut ui, view(&session), &mut camera, &mut state), None);
+            assert_eq!(paint(&mut ui, view(&session), &mut camera, &mut state, Overlays::default()), None);
         } else {
             let _ = show(
                 &mut ui,
@@ -156,6 +206,7 @@ fn a_picture_paints_what_the_editor_paints() {
                 &Default::default(),
                 None,
                 None,
+                false,
             );
         }
         let mut output = ctx.end_pass();
@@ -228,16 +279,22 @@ fn zones_are_filled_without_changing_the_project() {
     let find = |purpose, side| layers.iter().find(|layer| layer.purpose == purpose && layer.side == side).unwrap().id;
     let square =
         |half: i64| json!([[-half, -half], [half, -half], [half, half], [-half, half]].map(|[x, y]| json!({"x_nm": x * MM, "y_nm": y * MM})));
-    run(pcbcraft_engine::ADD_DRAWING, json!({"layer": find(LayerPurpose::Outline, None), "points": square(10), "closed": true}));
+    let earlier = run(pcbcraft_engine::ADD_DRAWING, json!({"layer": find(LayerPurpose::Outline, None), "points": square(10), "closed": true}));
     let registry = project.inspect_net_registry().unwrap();
     let net = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == "GND").unwrap();
     let target = json!({"kind": "derived", "anchor": net["anchor"]});
-    run("pcb.add_zone", json!({"layer": find(LayerPurpose::Copper, Some(Side::Front)), "target": target, "points": square(8)}));
+    let current = run(
+        "pcb.add_zone",
+        json!({"layer": find(LayerPurpose::Copper, Some(Side::Front)), "target": target, "points": square(8), "holes": [square(2)]}),
+    );
 
     let documents = |session: &Session| pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
     let before = (session.revision(), documents(&session));
     let shown = render_layout(view(&session), &LayoutView::default(), [400, 300]).unwrap();
     assert_eq!(shown.pours, Pours::Filled);
+    let marked = render_comparison(&earlier, &current, current.board_target().unwrap(), &LayoutView::default(), [400, 300]).unwrap();
+    assert_ne!(at(&shown, false, 2.0, 1.0), at(&marked, false, 2.0, 1.0), "the cutout edge is marked");
+    assert_eq!(at(&shown, false, 1.0, 1.0), at(&marked, false, 1.0, 1.0), "the cutout stays open");
     assert_ne!(at(&shown, false, 4.0, 5.0), at(&shown, false, 9.0, 5.0), "the fill ends inside the board");
     // Without the zone's layer the fill is there but not in the picture.
     let outline = LayoutView { layers: Some([find(LayerPurpose::Outline, None)].into()), ..Default::default() };

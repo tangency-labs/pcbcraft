@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     Session,
     authoring::{Action, publishing},
-    board::definition::{CURRENT_FORMAT, CircularNpth},
+    board::definition::{CURRENT_FORMAT, CircularNpth, CopperBinding, PadShape},
     library::{
         parts::{CURRENT_PART_FORMAT, LEGACY_PART_FORMAT, MAX_DESCRIPTION_CHARS, METADATA_PART_FORMAT, PART_FORMAT, RATED_PART_FORMAT},
         sources::{LOAD, NativeSource, PREPARE_PUBLICATION},
@@ -1175,6 +1175,9 @@ fn aggregate_report_lists_a_prefix_and_counts_the_rest() -> Result<(), Box<dyn s
             "package.pad.unaccounted": 2,
             "package.pad.not_in_footprint": 0,
             "package.pad.repeated": 0,
+            "pad.annular_ring.plated": 0,
+            "hole.annular_ring.non_plated": 0,
+            "pad.paste.area_ratio": 0,
             "symbol.contact.mixed": 0,
             "footprint.courtyard.missing": 0
         })
@@ -1490,8 +1493,8 @@ fn check_stage_and_severity_require_strings() {
 }
 
 /// A required rule can be lowered to a warning (last good value) but not to info (first bad
-/// value); an optional rule can. The built-in rules are required exactly when they are errors,
-/// so the optional mixed-contact warning accepts info.
+/// value); optional geometry rules accept info, warning and error, and raising one to error
+/// makes its findings block publication.
 #[test]
 fn check_override_required_floor() {
     let mut fixture = fixture();
@@ -1506,6 +1509,22 @@ fn check_override_required_floor() {
         check_with(&capture, &options(Severity::Info), RULES).unwrap_err(),
         CheckError::BelowFloor { rule: "pad.number.repeated".into(), floor: Severity::Warning }
     );
+    for rule in ["pad.annular_ring.plated", "hole.annular_ring.non_plated", "pad.paste.area_ratio"] {
+        for severity in [Severity::Info, Severity::Warning, Severity::Error] {
+            let opt = Options { severity: BTreeMap::from([(rule.to_owned(), severity)]), ..Options::default() };
+            assert!(check_with(&capture, &opt, RULES).is_ok(), "{rule} -> {severity:?}");
+        }
+    }
+    let small = drawn(&[land("4", 5_000_000, (250_000, 250_000), PadShape::Rectangle, None)], &[]).snapshot();
+    let small_capture = Capture::from_item(&small).unwrap();
+    let raised = check_with(
+        &small_capture,
+        &Options { stage: Stage::Publish, severity: BTreeMap::from([("pad.paste.area_ratio".to_owned(), Severity::Error)]) },
+        RULES,
+    )
+    .unwrap();
+    assert!(raised.blocks_publish());
+    assert_eq!(raised.counts(), Counts { error: 1, warning: 0, info: 0 });
     let courtyard_info = Options { severity: BTreeMap::from([("footprint.courtyard.missing".to_owned(), Severity::Info)]), ..Options::default() };
     assert!(check_with(&capture, &courtyard_info, RULES).is_ok());
     let optional = [Rule { required: false, ..RULES[0] }];
@@ -1547,12 +1566,16 @@ fn command_severity_schema_matches_runtime_without_edits() {
     let manifest = publishing::new_library(LIBRARY, "Check workshop", "MIT OR Apache-2.0").unwrap();
     let documents = json!({"library.json":manifest});
     let rule = "pad.number.repeated";
+    let optional_rule = "pad.paste.area_ratio";
     for (id, value, accepted) in [
         ("not-a-rule", json!("warning"), false),
         (rule, json!("info"), false),
         (rule, json!("warning"), true),
         (rule, json!("error"), true),
         (rule, json!({"warning":null}), false),
+        (optional_rule, json!("info"), true),
+        (optional_rule, json!("warning"), true),
+        (optional_rule, json!("error"), true),
         ("symbol.contact.mixed", json!("info"), true),
     ] {
         // In this closed object an override is accepted only by its named string enum.
@@ -2213,6 +2236,554 @@ fn native_limit_long_identities_are_charged_once_per_part() {
 fn measure_native_limit_long_identity_packages() {
     let (documents, session) = long_identity_library();
     measure_native_library("long_identity_packages", &documents, session.libraries(), true);
+}
+
+/// The slot is 0.600 mm wide but 1.200 mm long: the ends, not the width, limit the ring.
+#[test]
+fn plated_slot_ring_measures_the_ends_in_both_formats() {
+    let fixture = fixture();
+    for format in [SLOT_FORMAT, CURRENT_FORMAT] {
+        for (diameter, expected) in [(1_280_000, vec![(String::from("3"), 40_000)]), (1_300_000, vec![]), (1_320_000, vec![])] {
+            let documents = edited(&fixture, |text| {
+                let mut value: Value = serde_json::from_str(&slotted(text, 2, format)).unwrap();
+                value["pads"][2]["width_nm"] = json!(diameter);
+                value["pads"][2]["height_nm"] = json!(diameter);
+                serde_json::to_string(&value).unwrap()
+            });
+            assert!(NativeSource::load(&documents).unwrap().problems().is_empty(), "{format}, diameter {diameter}");
+            let report = check(&Capture::from_documents(&documents, &Catalog::default()).unwrap());
+            assert_eq!(measured(&report, RuleId::PadAnnularRingPlated), expected, "{format}, diameter {diameter}");
+        }
+    }
+}
+
+/// A land at `x_nm` on the footprint axis, numbered `number`.
+fn land(number: &str, x_nm: i64, (width_nm, height_nm): (i64, i64), shape: PadShape, drill_nm: Option<i64>) -> RectPad {
+    RectPad {
+        number: number.into(),
+        center: Point { x_nm, y_nm: 0 },
+        width_nm,
+        height_nm,
+        rotation: 0,
+        shape,
+        copper: if drill_nm.is_some() { CopperBinding::AllCopper } else { CopperBinding::ComponentSide },
+        corner_radius_nm: 0,
+        drill_nm,
+        plated_slot: None,
+        machining: Vec::new(),
+        opposite_copper: None,
+        pad_stack: None,
+        process: None,
+        finished_hole: None,
+        castellated: false,
+    }
+}
+
+/// A simple circular non-plated hole with no post-machining operations.
+fn npth(center: Point, diameter_nm: i64) -> CircularNpth {
+    CircularNpth { center, diameter_nm, machining: Vec::new(), finished_hole: None }
+}
+
+/// The fixture footprint editor with more lands and non-plated holes inserted by ordinary
+/// editor transactions, which validate each as the native format does.
+fn drawn(pads: &[RectPad], holes: &[CircularNpth]) -> crate::authoring::Session {
+    let mut editor = footprint_editor();
+    for pad in pads {
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad: pad.clone() } }).unwrap();
+    }
+    for hole in holes {
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole: hole.clone() } }).unwrap();
+    }
+    editor
+}
+
+/// Measured value of every finding with `rule`, by subject pad number or hole index.
+fn measured(report: &Report, rule: RuleId) -> Vec<(String, i64)> {
+    report
+        .findings()
+        .iter()
+        .filter(|finding| finding.rule == rule)
+        .map(|finding| match &finding.subject {
+            Subject::Pad { number, .. } => (number.clone(), finding.measured.value),
+            Subject::Hole { hole, .. } => (hole.to_string(), finding.measured.value),
+            other => panic!("unexpected subject {other:?}"),
+        })
+        .collect()
+}
+
+/// Done test: a plated land 1.08 mm across with a 1.00 mm drill leaves a 0.04 mm ring, and a
+/// 0.25 mm square surface land on the 0.125 mm foil has an area ratio of 0.5. Both are drawn in
+/// the footprint editor and published through the shared preparation command; the read-only
+/// command flags each with its measured value, the limit and the standard clause, and the draft
+/// gives the same values.
+#[test]
+fn ring_of_forty_microns_and_area_ratio_of_one_half_are_flagged_with_values() {
+    let mut fixture = fixture();
+    let plated = land("4", 3_000_000, (1_080_000, 1_080_000), PadShape::Circle, Some(1_000_000));
+    let small = land("5", 5_000_000, (250_000, 250_000), PadShape::Rectangle, None);
+    let editor = drawn(&[plated, small], &[]);
+    let item = editor.snapshot();
+    let manifest = fixture.documents["library.json"].clone();
+    let (footprint, path, text) = publish(&mut fixture.session, &item, &manifest, None);
+    let documents = Documents::from([("library.json".into(), manifest), (path.clone(), text)]);
+    let revision = fixture.session.revision();
+
+    let report = fixture.session.execute(CHECK, &json!({"documents":documents})).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{report}");
+    let source = json!({"kind":"document","path":path});
+    assert_eq!(findings[0]["rule"], "pad.annular_ring.plated");
+    assert_eq!((&findings[0]["severity"], &findings[1]["severity"]), (&json!("warning"), &json!("warning")));
+    assert_eq!((&report["counts"], &report["blocks_publish"]), (&json!({"error":0,"warning":2,"info":0}), &json!(false)));
+    assert_eq!(findings[0]["subject"], json!({"kind":"pad","footprint":footprint,"number":"4","source":source}));
+    assert_eq!(findings[0]["measured"], json!({"value":40_000,"unit":"nm"}));
+    assert_eq!(findings[0]["limit"], json!({"value":50_000,"unit":"nm","comparator":"min"}));
+    assert_eq!(
+        findings[0]["basis"],
+        json!({"kind":"standard","doc":"IPC-2221A","edition":"2003","clause":"9.1.2","table":"9-2",
+               "condition":"external layer, supported (plated) hole"})
+    );
+    assert_eq!(findings[1]["rule"], "pad.paste.area_ratio");
+    assert_eq!(findings[1]["subject"]["number"], "5");
+    assert_eq!(findings[1]["measured"], json!({"value":500,"unit":"per_mille"}));
+    assert_eq!(findings[1]["limit"], json!({"value":660,"unit":"per_mille","comparator":"exclusive_min"}));
+    assert_eq!(findings[1]["basis"]["doc"], "IPC-7525");
+    assert_eq!(findings[1]["basis"]["clause"], "3.2.1.1");
+    assert_eq!(fixture.session.revision(), revision, "the check records no step");
+
+    let draft = check(&Capture::from_item(&item).unwrap());
+    assert_eq!(measured(&draft, RuleId::PadAnnularRingPlated), [("4".into(), 40_000)]);
+    assert_eq!(measured(&draft, RuleId::PadPasteAreaRatio), [("5".into(), 500)]);
+    assert!(draft.findings().iter().all(|finding| matches!(&finding.subject, Subject::Pad { source: CaptureSource::Draft, .. })));
+}
+
+/// Last good and first bad values of each geometry rule, as one case table: a 0.050 mm plated
+/// ring is clean and half a nanometre less is measured 49 999 nm; an oval ring is measured
+/// across its shorter side. Paste equality fails for a square and a circle; one nanometre
+/// larger passes even though the reported ratio would still floor to 660. Rounding the corners
+/// of a just-below square makes it pass because it loses less wall than area. Through-hole
+/// pads have no default paste aperture; an explicit format-9 paste shape on either side is measured.
+#[test]
+fn geometry_limits_are_exact_at_the_boundary() {
+    let rounded = |pad: RectPad| RectPad { corner_radius_nm: 75_000, ..pad };
+    let cases: [(RectPad, Option<(RuleId, i64)>); 10] = [
+        (land("4", 3_000_000, (1_100_000, 1_100_000), PadShape::Circle, Some(1_000_000)), None),
+        (land("5", 5_000_000, (1_099_999, 1_099_999), PadShape::Circle, Some(1_000_000)), Some((RuleId::PadAnnularRingPlated, 49_999))),
+        (land("6", 7_000_000, (1_500_000, 1_099_999), PadShape::Oval, Some(1_000_000)), Some((RuleId::PadAnnularRingPlated, 49_999))),
+        (land("7", 9_000_000, (330_000, 330_000), PadShape::Rectangle, None), Some((RuleId::PadPasteAreaRatio, 660))),
+        (land("8", 10_000_000, (329_999, 329_999), PadShape::Rectangle, None), Some((RuleId::PadPasteAreaRatio, 659))),
+        (rounded(land("9", 11_000_000, (329_999, 329_999), PadShape::RoundedRectangle, None)), None),
+        (land("10", 12_000_000, (250_000, 2_000_000), PadShape::Oval, None), None),
+        (land("11", 13_000_000, (330_001, 330_001), PadShape::Rectangle, None), None),
+        (land("12", 14_000_000, (330_000, 330_000), PadShape::Circle, None), Some((RuleId::PadPasteAreaRatio, 660))),
+        (land("13", 15_000_000, (330_001, 330_001), PadShape::Circle, None), None),
+    ];
+    let pads: Vec<RectPad> = cases.iter().map(|(pad, _)| pad.clone()).collect();
+    let report = check(&Capture::from_item(&drawn(&pads, &[]).snapshot()).unwrap());
+    let mut expected: Vec<(RuleId, String, i64)> =
+        cases.iter().filter_map(|(pad, finding)| finding.map(|(rule, value)| (rule, pad.number.clone(), value))).collect();
+    expected.sort();
+    let flagged: Vec<(RuleId, String, i64)> = report
+        .findings()
+        .iter()
+        .map(|finding| match &finding.subject {
+            Subject::Pad { number, .. } => (finding.rule, number.clone(), finding.measured.value),
+            other => panic!("unexpected subject {other:?}"),
+        })
+        .collect();
+    assert_eq!(flagged, expected);
+}
+
+#[test]
+fn analytic_ring_limits_are_independent_of_translation() {
+    let shape = PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 0, chamfered: [false; 4], offset_nm: 0 };
+    for x_nm in [0, 4_000_000] {
+        for extra in [0, 1] {
+            let plated = land("4", x_nm, (1_100_000, 2_000_000), shape.clone(), Some(1_000_000 + extra));
+            let surface = land("5", x_nm + 4_000_000, (1_100_000, 2_000_000), shape.clone(), None);
+            let hole = npth(surface.center, 800_000 + extra);
+            let item = drawn(&[plated, surface], &[hole]).snapshot();
+            let report = check(&Capture::from_item(&item).unwrap());
+            let rings: Vec<_> = report.findings().iter().map(|finding| (finding.rule, finding.measured.value)).collect();
+            let expected = match extra {
+                0 => vec![],
+                _ => vec![(RuleId::PadAnnularRingPlated, 49_999), (RuleId::HoleAnnularRingNonPlated, 149_999)],
+            };
+            assert_eq!(rings, expected, "translation {x_nm} nm, extra diameter {extra} nm");
+        }
+    }
+}
+
+/// A surface land 1.2 mm across centred on a 1.0 mm non-plated hole leaves a 0.10 mm ring,
+/// below the 0.15 mm unsupported-hole minimum. Off centre in a 2.0 x 1.4 mm land, the ring is
+/// 0.20 mm and clean, but turning that land by 90 degrees brings its short side across the
+/// offset and the ring falls to 0.10 mm. A hole outside every land has no ring.
+#[test]
+fn ring_around_a_non_plated_hole_follows_land_rotation() {
+    let hole = |x_nm| npth(Point { x_nm, y_nm: 0 }, 1_000_000);
+    let centred = land("4", 4_000_000, (1_200_000, 1_200_000), PadShape::Circle, None);
+    let offset = land("5", 8_000_000, (2_000_000, 1_400_000), PadShape::Rectangle, None);
+    let turned = RectPad { rotation: 90, ..land("6", 12_000_000, (2_000_000, 1_400_000), PadShape::Rectangle, None) };
+    let holes = [hole(4_000_000), hole(8_100_000), hole(12_100_000), hole(20_000_000)];
+    let item = drawn(&[centred, offset, turned], &holes).snapshot();
+    let ids: Vec<u64> =
+        item.objects.iter().filter(|(_, primitive)| matches!(primitive, Primitive::NonPlatedHole { .. })).map(|(id, _)| *id).collect();
+    let &[first, _, third, _] = ids.as_slice() else { panic!("four holes: {ids:?}") };
+    let report = check(&Capture::from_item(&item).unwrap());
+    assert_eq!(measured(&report, RuleId::HoleAnnularRingNonPlated), [(first.to_string(), 100_000), (third.to_string(), 100_000)]);
+    let finding = report.findings().iter().find(|finding| finding.rule == RuleId::HoleAnnularRingNonPlated).unwrap();
+    assert_eq!(finding.limit, Limit { value: 150_000, unit: Unit::Nm, comparator: Comparator::Min });
+    assert!(matches!(&finding.subject, Subject::Hole { number, .. } if number == "4"));
+    assert_eq!(finding.occurrences.len(), 1, "the finding names the land around the hole");
+    assert!(matches!(finding.basis, Basis::Standard { doc: "IPC-2221A", clause: "9.1.2", table: Some("9-2"), .. }));
+    assert_eq!(report.findings().len(), 2, "no other rule fires: {:?}", report.findings());
+}
+
+/// A native odd-width rectangle has an integer-projected short side at -floor(width/2),
+/// not at -width/2. An odd-diameter opening can thus be half a nanometre below the minimum.
+#[test]
+fn circular_openings_use_native_odd_rectangle_edges() {
+    let plated = |diameter| land("4", 4_000_000, (1_100_001, 2_000_000), PadShape::Rectangle, Some(diameter));
+    let surface = land("5", 8_000_000, (1_300_001, 2_000_000), PadShape::Rectangle, None);
+    for (diameter, expected) in [(1_000_000, None), (1_000_001, Some((49_999, 149_999)))] {
+        let hole = npth(surface.center, diameter);
+        let item = drawn(&[plated(diameter), surface.clone()], &[hole]).snapshot();
+        let report = check(&Capture::from_item(&item).unwrap());
+        let results: Vec<_> = report.findings().iter().map(|finding| (finding.rule, finding.measured.value)).collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .flat_map(|(plated, npth)| [(RuleId::PadAnnularRingPlated, plated), (RuleId::HoleAnnularRingNonPlated, npth)])
+            .collect();
+        assert_eq!(results, expected, "opening diameter {diameter}");
+    }
+}
+
+/// A tangential one-nanometre move reduces the ring by less than a millionth of a nanometre.
+/// Equality passes; the genuinely smaller ring still reports 149,999 nm.
+#[test]
+fn circular_non_plated_ring_detects_a_tangential_one_nanometre_move() {
+    let pad = RectPad { rotation: 137, ..land("4", 4_000_000, (2_600_000, 2_600_000), PadShape::Circle, None) };
+    for (y_nm, expected) in [(0, vec![]), (1, vec![149_999])] {
+        let hole = npth(Point { x_nm: 4_650_000, y_nm }, 1_000_000);
+        let item = drawn(std::slice::from_ref(&pad), &[hole]).snapshot();
+        let report = check(&Capture::from_item(&item).unwrap());
+        let rings: Vec<_> = measured(&report, RuleId::HoleAnnularRingNonPlated).into_iter().map(|(_, value)| value).collect();
+        assert_eq!(rings, expected, "tangential offset {y_nm} nm");
+    }
+}
+
+/// The ring stays inclusive both for an exact half turn and for a curved outline at an
+/// oblique angle. Moving the hole just one nanometre towards the outline must still flag it.
+#[test]
+fn rotated_non_plated_ring_passes_at_the_minimum_but_not_below() {
+    let rectangle = RectPad { rotation: 180, ..land("4", 4_000_000, (4_000_000, 1_400_000), PadShape::Rectangle, None) };
+    let circle = RectPad { rotation: 137, ..land("5", 12_000_000, (2_300_000, 2_300_000), PadShape::Circle, None) };
+    for (pad, exact, below) in [
+        (rectangle, Point { x_nm: 4_900_000, y_nm: -50_000 }, Point { x_nm: 4_900_000, y_nm: -50_001 }),
+        (circle, Point { x_nm: 12_300_000, y_nm: 400_000 }, Point { x_nm: 12_300_001, y_nm: 400_000 }),
+    ] {
+        for (center, expected) in [(exact, vec![]), (below, vec![149_999])] {
+            let hole = npth(center, 1_000_000);
+            let item = drawn(std::slice::from_ref(&pad), &[hole]).snapshot();
+            let report = check(&Capture::from_item(&item).unwrap());
+            let rings: Vec<_> = measured(&report, RuleId::HoleAnnularRingNonPlated).into_iter().map(|(_, value)| value).collect();
+            assert_eq!(rings, expected, "rotation {} at {center:?}", pad.rotation);
+        }
+    }
+}
+
+/// Format 8 opposite-face copper overrides and format 9 per-layer copper and paste overrides
+/// are checked on both external faces and resolved paste apertures.
+#[test]
+fn format_eight_and_nine_overrides_are_measured_by_geometry_rules() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, PADSTACK_FORMAT};
+
+    let fixture = fixture();
+    // Format 8: mounting face has 0.100 mm ring (passes), opposite face has 0.040 mm ring (fails).
+    let mut v8: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v8["format"] = json!(PADSTACK_FORMAT);
+    let pad = v8["pads"][0].as_object_mut().ok_or("pad 0")?;
+    pad.remove("corner_radius_nm");
+    pad.insert("shape".into(), json!("circle"));
+    pad.insert("width_nm".into(), json!(1_200_000));
+    pad.insert("height_nm".into(), json!(1_200_000));
+    pad.insert("copper".into(), json!("all_copper"));
+    pad.insert("drill_nm".into(), json!(1_000_000));
+    pad.insert("opposite_copper".into(), json!({"shape":"circle","width_nm":1_080_000,"height_nm":1_080_000,"rotation":0,"corner_radius_nm":0}));
+    let v8_report = check(&Capture::from_documents(&edited(&fixture, |_| v8.to_string()), &Catalog::default())?);
+    assert_eq!(measured(&v8_report, RuleId::PadAnnularRingPlated), [("1".into(), 40_000)]);
+
+    // Format 9: offset mounting land shrinks one side of a 1.20 mm land around a 1.00 mm drill to
+    // 0.040 mm; omitted mounting paste suppresses the paste rule on a 0.25 mm surface pad; explicit
+    // small mounting_paste or opposite_paste triggers pad.paste.area_ratio.
+    let mut v9: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v9["format"] = json!(LAYER_PADSTACK_FORMAT);
+    let pads = v9["pads"].as_array_mut().ok_or("pads")?;
+    // Pad 1: through-hole with offset mounting copper (0.040 mm on -x side).
+    let p0 = pads[0].as_object_mut().ok_or("pad 0")?;
+    p0.remove("corner_radius_nm");
+    p0.insert("shape".into(), json!("circle"));
+    p0.insert("width_nm".into(), json!(1_200_000));
+    p0.insert("height_nm".into(), json!(1_200_000));
+    p0.insert("copper".into(), json!("all_copper"));
+    p0.insert("drill_nm".into(), json!(1_000_000));
+    p0.insert(
+        "pad_stack".into(),
+        json!({
+            "copper": [{
+                "layer": {"side": "mounting"},
+                "feature": {"kind": "shape", "land": {
+                    "geometry": {"width_nm": 1_200_000, "height_nm": 1_200_000, "rotation": 0, "shape": "circle"},
+                    "offset": {"x_nm": 60_000, "y_nm": 0}
+                }}
+            }]
+        }),
+    );
+    // Pad 2: 0.25 mm surface land with mounting_paste omitted -> no paste finding.
+    let p1 = pads[1].as_object_mut().ok_or("pad 1")?;
+    p1.insert("width_nm".into(), json!(250_000));
+    p1.insert("height_nm".into(), json!(250_000));
+    p1.insert("pad_stack".into(), json!({"mounting_paste": {"kind": "omitted"}}));
+    // Pad 3: large surface land with small 0.25 mm opposite_paste override -> flagged at 500.
+    let p2 = pads[2].as_object_mut().ok_or("pad 2")?;
+    p2.insert(
+        "pad_stack".into(),
+        json!({
+            "opposite_paste": {"kind": "shape", "land": {
+                "geometry": {"width_nm": 250_000, "height_nm": 250_000, "rotation": 0, "shape": "rectangle"},
+                "offset": {"x_nm": 0, "y_nm": 0}
+            }}
+        }),
+    );
+    let v9_report = check(&Capture::from_documents(&edited(&fixture, |_| v9.to_string()), &Catalog::default())?);
+    assert_eq!(measured(&v9_report, RuleId::PadAnnularRingPlated), [("1".into(), 40_000)]);
+    assert_eq!(measured(&v9_report, RuleId::PadPasteAreaRatio), [("3".into(), 500)]);
+
+    // Format 9: omitted mounting copper on a through-hole pad still checks the inherited opposite face.
+    let mut v9_omitted: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v9_omitted["format"] = json!(LAYER_PADSTACK_FORMAT);
+    let p0 = v9_omitted["pads"][0].as_object_mut().ok_or("pad 0")?;
+    p0.remove("corner_radius_nm");
+    p0.insert("shape".into(), json!("circle"));
+    p0.insert("width_nm".into(), json!(1_080_000));
+    p0.insert("height_nm".into(), json!(1_080_000));
+    p0.insert("copper".into(), json!("all_copper"));
+    p0.insert("drill_nm".into(), json!(1_000_000));
+    p0.insert("pad_stack".into(), json!({"copper": [{"layer": {"side": "mounting"}, "feature": {"kind": "omitted"}}]}));
+    let omitted_report = check(&Capture::from_documents(&edited(&fixture, |_| v9_omitted.to_string()), &Catalog::default())?);
+    assert_eq!(measured(&omitted_report, RuleId::PadAnnularRingPlated), [("1".into(), 40_000)]);
+    Ok(())
+}
+
+/// A malformed land must not overflow during paste expansion or hide a different pad's warning.
+#[test]
+fn transported_invalid_paste_source_skips_only_that_land() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = fixture();
+    let mut rounded = land("1", 0, (400_000, 400_000), PadShape::RoundedRectangle, None);
+    rounded.corner_radius_nm = i64::MAX;
+    let polygon = land(
+        "1",
+        0,
+        (400_000, 400_000),
+        PadShape::Polygon {
+            points: vec![
+                Point { x_nm: -200_000, y_nm: -200_000 },
+                Point { x_nm: 200_000, y_nm: -200_000 },
+                Point { x_nm: 200_000, y_nm: 200_000 },
+                Point { x_nm: -200_000, y_nm: 200_000 },
+            ]
+            .into(),
+            stroke_nm: i64::MAX,
+        },
+        None,
+    );
+    for invalid in [rounded, polygon] {
+        let mut def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+        def["format"] = json!(crate::board::definition::USER_ARTWORK_FORMAT);
+        def["pads"][0] = json!(invalid);
+        def["pads"][0]["process"] = json!({"paste_margin_nm": 1});
+        def["pads"][1] = json!(land("2", 1_000_000, (250_000, 250_000), PadShape::Rectangle, None));
+        let docs = edited(&fixture, |_| def.to_string());
+        let report = check(&Capture::from_documents(&docs, &Catalog::default())?);
+        assert_eq!(measured(&report, RuleId::PadPasteAreaRatio), [("2".into(), 500)]);
+    }
+    Ok(())
+}
+
+/// Process paste margins/ratios (pad-level and footprint-inherited), windowed paste openings
+/// (formats 15/21), and polygon/analytic lands are resolved and measured consistently.
+#[test]
+fn process_overrides_windowed_paste_and_extended_shapes_are_measured() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{USER_ARTWORK_FORMAT, WINDOWED_PASTE_FORMAT};
+
+    let fixture = fixture();
+    // Format 14/21 process paste margin & ratio: negative margin shrinks 0.40 mm to 0.25 mm (500),
+    // closing margin suppresses paste, positive margin restores 0.25 mm to 0.40 mm (clean), and
+    // footprint-level process is inherited by pads without per-pad overrides (changing digest).
+    let mut digests = BTreeSet::new();
+    let process_cases = [
+        (None, json!({"paste_margin_nm": -75_000}), 400_000, vec![("1".to_owned(), 500)]),
+        (None, json!({"paste_margin_nm": -125_000}), 250_000, vec![]),
+        (None, json!({"paste_margin_nm": 75_000}), 250_000, vec![]),
+        (Some(json!({"paste_margin_nm": -75_000})), json!(null), 400_000, vec![("1".to_owned(), 500)]),
+    ];
+    for (fp_proc, pad_proc, size_nm, expected) in process_cases {
+        let mut def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+        def["format"] = json!(USER_ARTWORK_FORMAT);
+        if let Some(proc) = fp_proc {
+            def["process"] = proc;
+        }
+        let p0 = def["pads"][0].as_object_mut().ok_or("pad 0")?;
+        p0.remove("corner_radius_nm");
+        p0.insert("shape".into(), json!("rectangle"));
+        p0.insert("width_nm".into(), json!(size_nm));
+        p0.insert("height_nm".into(), json!(size_nm));
+        if !pad_proc.is_null() {
+            p0.insert("process".into(), pad_proc);
+        }
+        let docs = edited(&fixture, |_| def.to_string());
+        assert!(NativeSource::load(&docs).unwrap().problems().is_empty(), "{def}");
+        let capture = Capture::from_documents(&docs, &Catalog::default())?;
+        digests.insert(capture.digest().to_owned());
+        let report = check(&capture);
+        assert_eq!(measured(&report, RuleId::PadPasteAreaRatio), expected, "{def}");
+    }
+    assert_eq!(digests.len(), 4, "process paste settings change capture_digest");
+
+    // Format 15/21 windowed paste openings: two separate windows on a 1.00 mm land, one 0.40 mm
+    // (passes) and one 0.25 mm (area ratio 500); process paste margin does not resize windows.
+    for format in [WINDOWED_PASTE_FORMAT, CURRENT_FORMAT] {
+        let mut def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+        def["format"] = json!(format);
+        def["process"] = json!({"paste_margin_nm": 100_000});
+        let p0 = def["pads"][0].as_object_mut().ok_or("pad 0")?;
+        p0.insert("width_nm".into(), json!(1_200_000));
+        p0.insert("height_nm".into(), json!(1_200_000));
+        p0.insert(
+            "pad_stack".into(),
+            json!({
+                "mounting_paste_openings": [
+                    {
+                        "geometry": {"width_nm": 400_000, "height_nm": 400_000, "rotation": 0, "shape": "rectangle"},
+                        "offset": {"x_nm": -300_000, "y_nm": 0}
+                    },
+                    {
+                        "geometry": {"width_nm": 250_000, "height_nm": 250_000, "rotation": 0, "shape": "rectangle"},
+                        "offset": {"x_nm": 300_000, "y_nm": 0}
+                    }
+                ]
+            }),
+        );
+        let docs = edited(&fixture, |_| def.to_string());
+        assert!(NativeSource::load(&docs).unwrap().problems().is_empty(), "{format}");
+        let report = check(&Capture::from_documents(&docs, &Catalog::default())?);
+        assert_eq!(measured(&report, RuleId::PadPasteAreaRatio), [("1".into(), 500)], "{format}");
+    }
+
+    // Polygon (0.25 mm square polygon -> 500) and chamfered rectangle analytic pad (small vs large).
+    let poly_pad = land(
+        "4",
+        4_000_000,
+        (250_000, 250_000),
+        PadShape::Polygon {
+            points: vec![
+                Point { x_nm: -125_000, y_nm: -125_000 },
+                Point { x_nm: 125_000, y_nm: -125_000 },
+                Point { x_nm: 125_000, y_nm: 125_000 },
+                Point { x_nm: -125_000, y_nm: 125_000 },
+            ]
+            .into(),
+            stroke_nm: 0,
+        },
+        None,
+    );
+    let chamfer_small = land(
+        "5",
+        6_000_000,
+        (250_000, 250_000),
+        PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 0, chamfered: [false; 4], offset_nm: 0 },
+        None,
+    );
+    let chamfer_large = land(
+        "6",
+        8_000_000,
+        (400_000, 400_000),
+        PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true, false, false, false], offset_nm: 0 },
+        None,
+    );
+    let item = drawn(&[poly_pad, chamfer_small, chamfer_large], &[]).snapshot();
+    let shape_report = check(&Capture::from_item(&item)?);
+    assert_eq!(measured(&shape_report, RuleId::PadPasteAreaRatio), [("4".into(), 500), ("5".into(), 500)]);
+    Ok(())
+}
+
+/// Non-plated hole capture stops at MAX_HOLES (128) in both transported documents and drafts.
+#[test]
+fn non_plated_hole_capture_enforces_max_holes() {
+    let fixture = fixture();
+    let with_holes = |count: usize| {
+        edited(&fixture, |text| {
+            let mut value: Value = serde_json::from_str(text).unwrap();
+            value["format"] = json!(NPTH_FORMAT);
+            value["non_plated_holes"] = Value::Array(
+                (0..count).map(|i| json!({"center":{"x_nm": (i as i64) * 500_000,"y_nm": 5_000_000},"diameter_nm": 1_000_000})).collect(),
+            );
+            value.to_string()
+        })
+    };
+    assert!(Capture::from_documents(&with_holes(MAX_HOLES), &Catalog::default()).is_ok());
+    let transported_err = Capture::from_documents(&with_holes(MAX_HOLES + 1), &Catalog::default()).unwrap_err();
+    assert!(matches!(transported_err, CheckError::Malformed { .. }), "got {transported_err:?}");
+
+    let mut draft = (*footprint_editor().snapshot()).clone();
+    for i in 0..=(MAX_HOLES as u64) {
+        draft.objects.insert(10_000 + i, Primitive::NonPlatedHole { hole: npth(Point { x_nm: (i as i64) * 500_000, y_nm: 5_000_000 }, 1_000_000) });
+    }
+    let draft_err = Capture::from_item(&draft).unwrap_err();
+    assert!(matches!(draft_err, CheckError::TooLarge { limit: MAX_HOLES, .. }), "got {draft_err:?}");
+}
+
+/// Geometry findings respect the report byte budget, list the report-order prefix, count the
+/// rest in `omitted` and `totals`, and keep the serialized JSON within `MAX_REPORT_BYTES`.
+#[test]
+fn geometry_findings_truncate_cleanly_within_report_budget() {
+    let manifest = publishing::new_library(LIBRARY, "Budget", "MIT OR Apache-2.0").unwrap();
+    let mut documents = Documents::from([("library.json".into(), manifest)]);
+    let pads: Vec<Value> = (0..100i64)
+        .map(|i| {
+            json!({
+                "number": format!("{i:03}"),
+                "center": {"x_nm": i * 500_000, "y_nm": 0},
+                "width_nm": 250_000,
+                "height_nm": 250_000,
+                "rotation": 0,
+                "shape": "rectangle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let footprint = json!({
+        "format": CURRENT_FORMAT,
+        "library": LIBRARY,
+        "id": "small-pads",
+        "revision": 1,
+        "name": "Small pads",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "small-pads", "locator": "small-pads"},
+        "pads": pads,
+        "graphics": []
+    });
+    documents.insert("footprints/small-pads.json".into(), footprint.to_string());
+    let mut work = Budget::work(MAX_WORK);
+    let mut output = Budget::report(16 * 1024);
+    let capture = Capture::new_bounded(&documents, None, None, &Catalog::default(), &mut work, &mut output).unwrap();
+    let report = check(&capture);
+    assert!(report.truncated());
+    assert_eq!(report.findings().len() + report.omitted(), 100);
+    assert_eq!(report.totals()[&RuleId::PadPasteAreaRatio], 100);
+    assert_eq!(report.counts().warning, 100);
+    assert!(!report.blocks_publish());
+    assert!(serde_json::to_vec(&report).unwrap().len() <= 16 * 1024);
 }
 
 /// A format-1 footprint with an explicit null height key is rejected by `library.check`,

@@ -690,3 +690,34 @@ fn prepared_package_completion_rejects_stale_and_cancelled_runs_without_mutating
     session.apply("edit.undo", &Value::Null).unwrap();
     assert!(Arc::ptr_eq(&after_rename, &session.snapshot().unwrap()));
 }
+
+/// A review comment on a pin that completion renumbers follows the pin to its new terminal in the
+/// same undo step, instead of losing its object.
+#[test]
+fn package_completion_moves_comments_with_their_pins() {
+    let mut session = quad();
+    place_loose(&mut session, 1, None);
+    let symbols = session.project().unwrap().symbols().to_vec();
+    place_quad_footprints(&mut session, &symbols);
+    apply(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let pin = json!({"symbol":symbols[1].id(),"terminal":"5"});
+    let added = session
+        .execute(crate::review_comments::ADD, &json!({"object":{"pin":pin},"text":"Check","author":"Ada","expected_revision":session.revision()}))
+        .unwrap();
+    let id = added["comment"].clone();
+    let listed = |session: &mut Session| {
+        let list = session.execute(crate::review_comments::LIST, &json!({})).unwrap();
+        list["comments"].as_array().unwrap().iter().find(|comment| comment["id"] == id).unwrap().clone()
+    };
+    let written = listed(&mut session);
+
+    let result = complete(&mut session, Some("project"), false).unwrap();
+    let to = result["changes"][0]["remapped_terminals"]["5"].clone();
+    assert!(to.is_string() && to != json!("5"), "{result:#}");
+    let moved = listed(&mut session);
+    assert_eq!(moved["object"], json!({"pin":{"symbol":symbols[1].id(),"terminal":to}}), "{moved:#}");
+    assert_eq!(moved["exists"], true, "{moved:#}");
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(listed(&mut session), written);
+}

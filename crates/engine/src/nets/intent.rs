@@ -1,6 +1,7 @@
 //! One authored working-voltage requirement per net or net class. Ownership and transaction
 //! policy stay separate from future rule resolution; neither class membership nor connectivity
-//! derives values here, and no checker verifies them yet.
+//! derives values here, and no checker verifies them. The ERC compares part ratings with them
+//! through [`Project::declared_voltage`].
 
 use super::{NetAddress, Record, Retirement, Scope, State, graph::Graph};
 use crate::{CommandError, Project, Session};
@@ -53,6 +54,75 @@ struct WorkingVoltage {
     /// Split branches of the reference net known when the declaration was last saved.
     #[serde(default, skip_serializing_if = "is_zero")]
     reference_splits_seen: u32,
+}
+
+impl WorkingVoltage {
+    /// Why the declaration may no longer describe the nets it was made for: one reason for the
+    /// owning net, unless a class owns it, and one for the reference net. Empty while it is current.
+    fn review_reasons(&self, project: &Project, owner: Option<Uuid>) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
+            Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
+            Some(State::Active {}) => {}
+            Some(State::Ambiguous { .. }) => reasons.push(format!("{role}_ambiguous")),
+            Some(State::Retired { reason: Retirement::Merged, .. }) => reasons.push(format!("{role}_merged")),
+            Some(State::Retired { reason: Retirement::Resolution, .. }) => reasons.push(format!("{role}_resolved")),
+            Some(State::Retired { reason: Retirement::Removed, .. }) | None => reasons.push(format!("{role}_retired")),
+        };
+        if let Some(net) = owner {
+            check(net, self.net_splits_seen, "net");
+        }
+        if let Reference::Net { net } = self.reference {
+            check(net, self.reference_splits_seen, "reference");
+        }
+        reasons
+    }
+}
+
+/// The working voltage that applies to a net, for checks that compare it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Declared {
+    /// Neither the net nor one of its classes declares a voltage.
+    Missing,
+    /// The declaration needs review, or the net's classes declare different voltages.
+    Unclear,
+    /// Canonical decimal volts against a net, or against Earth without one. `peak` values go both ways.
+    Voltage { volts: String, peak: bool, reference: Option<Uuid> },
+}
+
+impl Project {
+    /// The voltage declared on an active net itself, else the one its classes agree on. A class
+    /// that measures against this very net says nothing about it.
+    pub(crate) fn declared_voltage(&self, net: Uuid) -> Declared {
+        let Some(record) = self.net_registry.record(net) else { return Declared::Missing };
+        let resolve = |voltage: &WorkingVoltage, owner: Option<Uuid>| {
+            if !voltage.review_reasons(self, owner).is_empty() {
+                return Declared::Unclear;
+            }
+            let reference = match voltage.reference {
+                Reference::Earth {} => None,
+                Reference::Net { net } => Some(net),
+            };
+            Declared::Voltage { volts: voltage.magnitude_volts.0.clone(), peak: voltage.basis == VoltageBasis::PeakAc, reference }
+        };
+        if let Some(voltage) = &record.authored_intent.voltage {
+            return resolve(voltage, Some(net));
+        }
+        let mut agreed = Declared::Missing;
+        for binding in &record.class_bindings {
+            let Some(voltage) = self.net_classes.get(binding.class).and_then(|class| class.authored_intent.voltage.as_ref()) else { continue };
+            if matches!(voltage.reference, Reference::Net { net: reference } if reference == net) {
+                continue;
+            }
+            let declared = resolve(voltage, None);
+            match &agreed {
+                Declared::Missing => agreed = declared,
+                earlier if *earlier != declared => return Declared::Unclear,
+                _ => {}
+            }
+        }
+        agreed
+    }
 }
 
 /// Omit an empty split baseline so declarations on unsplit nets keep their saved shape.
@@ -379,25 +449,11 @@ impl IntentV1 {
     /// keeps the original declaration and reference but flags it for review; nothing is redirected.
     fn requirement(&self, project: &Project, target: Target) -> Value {
         let Some(voltage) = &self.voltage else { return Value::Null };
-        let mut reasons = Vec::new();
-        let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
-            Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
-            Some(State::Active {}) => {}
-            Some(State::Ambiguous { .. }) => reasons.push(format!("{role}_ambiguous")),
-            Some(State::Retired { reason: Retirement::Merged, .. }) => reasons.push(format!("{role}_merged")),
-            Some(State::Retired { reason: Retirement::Resolution, .. }) => reasons.push(format!("{role}_resolved")),
-            Some(State::Retired { reason: Retirement::Removed, .. }) | None => reasons.push(format!("{role}_retired")),
+        let (source, owner) = match target {
+            Target::Net { address } => ("authored_on_net", Some(address.net)),
+            Target::NetClass { .. } => ("authored_on_net_class", None),
         };
-        let source = match target {
-            Target::Net { address } => {
-                check(address.net, voltage.net_splits_seen, "net");
-                "authored_on_net"
-            }
-            Target::NetClass { .. } => "authored_on_net_class",
-        };
-        if let Reference::Net { net } = voltage.reference {
-            check(net, voltage.reference_splits_seen, "reference");
-        }
+        let reasons = voltage.review_reasons(project, owner);
         json!({
             "source": source,
             "verification": "unverified",

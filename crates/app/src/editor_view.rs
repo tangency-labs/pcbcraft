@@ -23,11 +23,13 @@ pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
 const DIMENSIONS_KEY: &str = "dimensions";
 /// Present when this view hides the board's alignment relations.
 const RELATIONS_KEY: &str = "relations";
+/// Present when this view hides the rings round marked test points.
+const TEST_POINTS_KEY: &str = "test_points";
 
 /// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
 /// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
 pub(super) fn view_overlay(id: &str) -> bool {
-    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY)
+    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY | TEST_POINTS_KEY)
 }
 
 /// Most persistent nets one view can list in its ratsnest filter, so a saved arrangement stays bounded.
@@ -413,6 +415,10 @@ pub(super) struct ViewState {
     schematic: Option<SheetTarget>,
     hidden_layers: std::collections::BTreeSet<String>,
     active_layer: Option<String>,
+    #[serde(default)]
+    layers_panel_hidden: bool,
+    #[serde(default)]
+    properties_panel_hidden: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
     properties_collapsed: bool,
@@ -539,6 +545,8 @@ impl AirwireNets {
 /// Schematic interaction state is separate from board selection and input handling.
 #[derive(Debug, Default)]
 pub(super) struct SchematicState {
+    /// Empty is Base. This is neither a project property nor an output choice.
+    pub(super) variant_preview: String,
     /// Derived drawing warnings follow this view's lifetime, outside project files and history.
     pub(super) overlap_cache: crate::schematic_canvas::OverlapCache,
     /// Last drag preview, preserved across sync while a drag tool stays active.
@@ -899,6 +907,8 @@ pub(super) struct BoardState {
     pub(super) drawing: crate::board_drawing::State,
     pub(super) zones: crate::board_drawing::State,
     pub(super) tracks: crate::board_tracks::State,
+    /// A focused Properties field whose changed text expires if the panel is hidden.
+    pub(super) editing_property: bool,
     pub(super) router_settings_open: bool,
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
@@ -911,6 +921,8 @@ pub(super) struct BoardState {
     pub(super) compare: crate::board_compare::State,
     /// A request-local voltage-drop trial and result, tied to this board view.
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
+    /// Read-only Pour Inspector table with Up/Down canvas highlight stepping.
+    pub(super) pour_inspector: crate::board_panels::pour_inspector::State,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
     /// The Dimension tool, its Driving choice and a refused driving add offered as a reference.
@@ -930,6 +942,8 @@ pub(super) struct BoardState {
     pub(super) matching_menu: Option<(ViewInput, String)>,
     /// The net under the last right click, offered by the context menu's ratsnest rows.
     pub(super) ratsnest_menu: Option<(ViewInput, crate::board_canvas::RatsnestTarget)>,
+    /// The pad or via under the last right click, for the context menu's test point rows.
+    pub(super) test_point_menu: Option<(ViewInput, crate::board_test_points::marks::Object)>,
     pub(super) move_requested: bool,
     /// Counterclockwise degrees on screen; the board camera converts this intent to model space.
     pub(super) rotate_requested: u16,
@@ -942,6 +956,15 @@ pub(super) struct BoardState {
     /// Each airwire's persistent net for the per-net ratsnest filter, reused between frames.
     pub(super) airwire_nets: AirwireNets,
     pub(super) selection: std::collections::BTreeSet<String>,
+    /// True on disposable clipboard-paste and mixed-move canvases where selected items are
+    /// unconfirmed previews rather than already-placed geometry.
+    pub(super) preview_selection: bool,
+    /// Additional footprints that move with a preview (such as dimension followers) and commit on
+    /// release without being part of the explicit selection.
+    pub(super) preview_footprints: std::collections::BTreeSet<String>,
+    /// Additional straight tracks that move or reshape with a preview (such as carried pad ends or
+    /// contact-preserving reshaped legs) and commit on release without being explicitly selected.
+    pub(super) preview_tracks: std::collections::BTreeSet<uuid::Uuid>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     /// The view preset last applied here, for the menu's check mark. Not saved with the view.
     pub(super) view_preset: Option<crate::board_view_presets::Applied>,
@@ -961,6 +984,8 @@ pub(super) struct BoardState {
     pub(super) active_layer: Option<String>,
     /// An outline chosen as the only default before copper is available.
     pub(super) default_outline_active: bool,
+    pub(super) layers_panel_hidden: bool,
+    pub(super) properties_panel_hidden: bool,
     pub(super) layers_collapsed: bool,
     pub(super) browser_collapsed: bool,
     pub(super) properties_collapsed: bool,
@@ -1108,6 +1133,20 @@ impl BoardState {
             self.hidden_layers.remove(RELATIONS_KEY);
         } else {
             self.hidden_layers.insert(RELATIONS_KEY.into());
+        }
+    }
+
+    /// Whether this view rings the board's marked test points. On by default.
+    pub(super) fn test_points_visible(&self) -> bool {
+        !self.hidden_layers.contains(TEST_POINTS_KEY)
+    }
+
+    /// Show or hide the test point rings in this view only, saved with its other overlay keys.
+    pub(super) fn set_test_points_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.remove(TEST_POINTS_KEY);
+        } else {
+            self.hidden_layers.insert(TEST_POINTS_KEY.into());
         }
     }
 
@@ -1450,6 +1489,8 @@ impl EditorView {
             ratsnest_nets: self.board.ratsnest_nets.clone(),
             ratsnest_classes: self.board.ratsnest_classes.clone(),
             active_layer: self.board.active_layer.clone(),
+            layers_panel_hidden: self.board.layers_panel_hidden,
+            properties_panel_hidden: self.board.properties_panel_hidden,
             layers_collapsed: self.board.layers_collapsed,
             browser_collapsed: self.board.browser_collapsed,
             properties_collapsed: self.board.properties_collapsed,
@@ -1492,6 +1533,8 @@ impl EditorView {
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
         view.board.default_outline_active = false;
+        view.board.layers_panel_hidden = state.layers_panel_hidden;
+        view.board.properties_panel_hidden = state.properties_panel_hidden;
         view.board.layers_collapsed = state.layers_collapsed;
         view.board.browser_collapsed = state.browser_collapsed;
         view.board.properties_collapsed = state.properties_collapsed;
@@ -1580,6 +1623,8 @@ impl EditorView {
             unavailable: self.unavailable.clone(),
             board: BoardState {
                 target: self.board.target,
+                layers_panel_hidden: self.board.layers_panel_hidden,
+                properties_panel_hidden: self.board.properties_panel_hidden,
                 layers_collapsed: self.board.layers_collapsed,
                 browser_collapsed: self.board.browser_collapsed,
                 properties_collapsed: self.board.properties_collapsed,
@@ -1693,7 +1738,6 @@ impl EditorView {
 
     /// Capture a board appearance target and revision, including a read-only 3D view.
     pub(super) fn layer_color_input(&self, session: &Session) -> Option<(ViewInput, BoardTarget)> {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(render) = &self.render {
             let target = render.target()?;
             session.project()?.board_view(target)?;
@@ -1749,6 +1793,43 @@ impl EditorView {
         }
     }
 
+    /// Input and checks that suspending this view would discard, including completed work
+    /// still waiting to be polled. Merely arming a tool does not hold up review.
+    /// Hidden inspectors may not repaint after suspension; count only drafts still owned by this input.
+    pub(super) fn has_pending_input(&self, session: &Session) -> bool {
+        use crate::schematic_canvas::Tool;
+        let board = &self.board;
+        #[cfg(not(target_arch = "wasm32"))]
+        if board.reference_check.pending() {
+            return true;
+        }
+        board.drc.pending()
+            || board.editing_property
+            || self.input(session).is_some_and(|input| {
+                board.reference.has_pending_edit(input) || self.schematic.properties.has_pending_edit(input, &self.schematic.selection)
+            })
+            || board.draft.is_some()
+            || board.reference_drag.is_some()
+            || board.movement.has_pending_edit()
+            || board.placement.is_some()
+            || board.clipboard.active()
+            || board.drawing.source().is_some()
+            || board.zones.source().is_some()
+            || board.box_drag.is_some()
+            || board.measure.awaiting_end()
+            || board.tracks.has_pending_edit()
+            || board.dimension.first_name().is_some()
+            || self.panels.iter().any(pcbcraft_chrome::workspace::panels::Panel::is_dragging)
+            || self.library.as_ref().is_some_and(crate::library_workspace::State::is_resizing)
+            || self.schematic.clipboard.active()
+            || self.schematic.text_edit.is_some()
+            || match &self.schematic.tool {
+                None | Some(Tool::NoConnect { .. } | Tool::BusEntry { .. } | Tool::Wire { start: None, .. }) => false,
+                Some(Tool::Bus { points, .. } | Tool::Graphic { draft: crate::sheet_graphics::Draft::Draw { points, .. }, .. }) => !points.is_empty(),
+                Some(_) => true,
+            }
+    }
+
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
         if self.board.drc.cancel() {
@@ -1765,6 +1846,7 @@ impl EditorView {
         self.board.tracks.cancel();
         self.board.measure.cancel();
         self.board.dimension.cancel();
+        self.board.editing_property = false;
         self.board.draft = None;
         self.board.reference_drag = None;
         self.board.placement = None;
@@ -1792,6 +1874,9 @@ impl EditorView {
         self.parked_camera.cancel_zoom();
         for panel in &mut self.panels {
             panel.cancel_drag();
+        }
+        if let Some(library) = &mut self.library {
+            library.cancel_resize();
         }
         // A filter, workspace or document change makes the last gesture's hint stale.
         self.schematic.filter_hint = None;
@@ -1831,6 +1916,7 @@ impl EditorView {
             {
                 self.simulation = None;
             }
+            self.board.pour_inspector = Default::default();
             self.sheet = None;
             // Another document's nets never match, and a stale "show only" would hide every airwire.
             self.board.ratsnest_nets = RatsnestNets::default();

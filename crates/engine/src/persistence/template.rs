@@ -77,7 +77,7 @@ fn with_id(project: &Arc<Project>, id: uuid::Uuid) -> Result<Arc<Project>, Strin
 /// and return whether anything changed. The identity positions are:
 ///
 /// - in the entry point (`entry_point`), the project's own `id` and the `id` of each registered
-///   board in `boards`, which is the legacy board ID once a legacy board has been edited;
+///   board in `boards`, and board selectors in project design rules;
 /// - anywhere, a field named in [`IDENTITY_FIELDS`] and the `id` of a net `scope`, which is the
 ///   project's for schematic and system nets and the board's for board nets.
 ///
@@ -87,6 +87,19 @@ fn remap_identities(document: &mut Value, entry_point: bool, swaps: &Swaps) -> b
     let mut changed = false;
     if entry_point && let Value::Object(fields) = &mut *document {
         changed |= fields.get_mut("id").is_some_and(|id| swap(id, swaps));
+        if let Some(Value::Array(rules)) = fields.get_mut("design_rules").and_then(|record| record.get_mut("rules")) {
+            let (old_board, new_board) = &swaps[1];
+            for rule in rules {
+                if let Some(Value::Array(boards)) = rule.pointer_mut("/scope/boards") {
+                    for board in boards {
+                        if board.as_str() == Some(old_board.as_str()) {
+                            *board = Value::String(new_board.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(Value::Array(boards)) = fields.get_mut("boards") {
             for board in boards {
                 changed |= board.get_mut("id").is_some_and(|id| swap(id, swaps));

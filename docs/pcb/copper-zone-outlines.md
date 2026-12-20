@@ -146,7 +146,7 @@ A pad that one spoke reaches still joins the zone, and DRC reports it as
 gets no copper from the zone, and its airwire stays. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
-**Minimum copper width** in zone Properties (`min_width_nm`, 0 by default) removes
+**Minimum copper width** in zone Properties (`min_width_nm`, 0.15 mm in a new zone) removes
 every part of the fill narrower than that width. Each island is shrunk by half
 the width and grown back by the same distance. For complex islands, the
 engine checks the offset curves against the original boundaries and verifies
@@ -154,11 +154,17 @@ that the result stays within the island. If those checks are inconclusive,
 it uses the general offset calculation and clips the result to the island.
 Necks, slivers and spikes narrower than the width disappear, which also removes
 the narrow strips and near-folded corners that fabrication export refuses
-(see below). A removed neck can split an island in two. An island with no
+(see below). A removed neck can split an island in two. Between two rounded
+clearances only slightly closer together than the width, shrinking and growing
+would leave a thinner neck, or two ends that almost touch. The engine cuts such
+a place with a slot 0.1 mm wide, or as wide as the minimum width if that is less,
+so the copper there is either wide enough or clearly separated. An island with no
 part that wide is removed with reason
 `minimum_width`. Convex corners of the fill become arcs of half the width;
-wider copper and inside corners are unchanged. Thermal spokes narrower than the
-minimum width are removed as well, so keep the spoke width at least as large.
+wider copper and inside corners are unchanged. Thermal spokes are never drawn
+narrower than the minimum width: a spoke width from the zone, a net class, or a
+pad or footprint override that is narrower is raised to the minimum width, so
+the trim does not remove a pad's thermal connection.
 Copper exactly as wide as the minimum width is kept; at an odd width in
 nanometres, copper 1 nm narrower is kept too. Where such copper leaves
 the geometry kernel too thin a core to work with, that part of the island is
@@ -169,14 +175,42 @@ be trimmed as long as each part is within the geometry kernel's limits. An
 island that cannot be divided this way is trimmed as a whole, under the same limits.
 A thermal zone whose minimum width exceeds its spoke width is still accepted,
 but Properties shows a warning beside the field and fill inspection lists it
-under the zone's `warnings` with reason `min_width_exceeds_spoke_width`. The
-warning compares the zone's own spoke width; a pad or footprint override wider
-than the minimum width keeps that pad's spokes. It says the fill can remove the
-other spokes rather than that it will: on an island trimmed with a smaller
-radius (above), a spoke up to 6 µm narrower than the width can remain.
+under the zone's `warnings` with reason `min_width_exceeds_spoke_width`, saying
+that its spokes are drawn at the minimum width. The warning compares the zone's
+own spoke width; pad and footprint overrides are raised the same way without a
+warning, and an override wider than the minimum width keeps its own width.
 A zone on several copper layers applies its minimum width to each layer's fill
 separately, so a neck on any of its layers is removed there.
-The default of 0 leaves existing fills unchanged.
+A value of 0, also in zones saved without the setting, keeps every part of the fill.
+
+### Hatched fill
+
+**Fill** in zone Properties is **Solid** by default. **Hatched** fills the zone with a grid of lines,
+as flexible circuits and touch sensors need. Two sets of parallel lines cross at right angles and
+leave square openings:
+
+- **Hatch line width** is the width of each line. It cannot be below the zone's own **Minimum copper width**.
+  A new grid, or a changed one, cannot be below the board's minimum track width either. Lines that
+  are narrower anyway, from an imported zone or a later rule change, stay until the grid is edited,
+  and DRC reports them as a track width finding on the zone.
+- **Hatch gap** is the side of one opening.
+- **Hatch angle** turns the grid counterclockwise, from 0 to under 90 degrees.
+
+A solid border one line wide, or up to 3 µm wider, follows the edge of the zone and every clearance in it, and surrounds the
+zone's own pads and vias, so no line ends free. An opening that a border leaves with less than 15% of
+its area is filled. One that the border leaves with an edge too short for a Gerber file is cut up to
+0.04 mm smaller on each side, or filled. Hatching only removes copper from a finished solid fill and never divides an
+island, so the same pads and vias stay connected. The grid starts at the board's zero point, so
+neighbouring zones with the same settings line up. Other zones treat a hatched zone as its solid
+outline and do not pour into the openings.
+
+DRC, connectivity, the 3D view and the Gerber files use the hatched copper. Minimum island areas count
+the copper left after hatching. One island can have up to 6000 openings. A finer grid leaves the
+board's copper unpoured, with a message that names the limit; DRC reports it on that zone. **Cancel**
+also stops a hatched pour while its grid is being laid out, before any opening is cut. The [reference copper check](reference-copper-check.md) does not
+judge a hatched zone, and the [impedance estimate](impedance.md) gives no value for a track over one. The
+[voltage drop analysis](voltage-drop.md) joins everything on an island without resistance, which is
+less accurate for a grid than for solid copper.
 
 ### Island removal
 
@@ -377,11 +411,13 @@ Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),
 `min_island_area_nm2`, optional `remove_unconnected_islands` and optional
 `min_unconnected_island_area_nm2` (0 to 10^18 nm², 0 meaning off) and optional
-`min_width_nm` (0, or 10000–10000000 nm). The commands refuse a nonzero
+`min_width_nm` (0, or 10000–10000000 nm) and optional `hatch` (`line_width_nm` and `gap_nm`,
+each 10000–10000000 nm, and optional `angle_mdeg`, 0 to 89999). The commands refuse a nonzero
 `min_unconnected_island_area_nm2` together with
 `remove_unconnected_islands: true`. Omitted options on creation use priority 0,
 inherited clearance, 0.3 mm gap/spoke width, thermal connections, zero minimum
-area, no unconnected island removal and no minimum width.
+area, no unconnected island removal and a 0.15 mm minimum width. An options object without
+`min_width_nm` means 0.
 An omitted `clearance_nm` within a replacement options object restores inherited
 clearance. Explicit stored null is not an alternate encoding.
 
@@ -391,12 +427,30 @@ fill. Headless execution completes synchronously; the live editor schedules work
 and returns its pending state. `pcb.inspect_zone_fill` reports pending, ready, unfilled or
 unavailable without starting work; it is a query, so a read-only
 [headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone
-and each of its layers, the `layer`, its
-retained island count, `dropped` count and `removed` islands (`reason`,
+and each of its layers, `id`, `net`, `layer`, `priority`, its
+retained island count (`islands`), `dropped` count, `coverage_percent` (exact filled area
+divided by the on-board outline area, clamped to 0–100), `stitching_vias` (distinct net-filtered
+vias whose copper annulus touches a retained island) and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
 whose settings, with class thermal settings applied, are valid but probably unintended also lists `warnings`, each with
 a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
+
+In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** panel displaying a
+board overview above a table of each copper pour's net, layer, priority, pieces, coverage
+percentage and stitching via count from the same fill summary. The overview shows the board
+outline and pours across all copper layers. It outlines the selected pour in its layer color and
+marks the visible canvas region with a dashed rectangle when zoomed in. Filled copper appears
+when available and within the overview's mesh budget. Large pours that exceed the budget still
+show their outlines. Click a row or use Up or Down to
+highlight a pour on the canvas and in the overview without panning. Click the overview to center
+the canvas on that pour at the current zoom. If its layer is hidden, only the highlighted pour is
+temporarily shown. Stepping to another pour or closing the inspector clears that preview without
+changing layer visibility or the board.
+
+The Pour Inspector has its own panel, so Properties stays visible while it is open. It docks on
+the right above Selection filters by default, and can dock left or float. Drag its edge to
+make it wider, or float it and drag its edges to resize it; the overview grows with the panel.
 
 ### Fill geometry
 

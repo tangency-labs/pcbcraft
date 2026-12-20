@@ -8,7 +8,23 @@ const CAPTURE: &[(&str, usize, &[&str])] = &[
     ("Place", 3, &["Symbol", "Ground", "Text"]),
     ("Connect", 4, &["Wire", "No connect", "Bus", "Net label"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
-    ("Modify", 4, &["Move", "Rotate", "Mirror X", "Mirror Y", "Delete", "Slice", "Heal", "Label Pins…", "Clean Up Wires…", "Auto-heal wires"]),
+    (
+        "Modify",
+        4,
+        &[
+            "Move",
+            "Rotate",
+            "Mirror X",
+            "Mirror Y",
+            "Delete",
+            "Slice",
+            "Heal",
+            "Label Pins…",
+            "Clean Up Wires…",
+            "Find and Replace…",
+            "Auto-heal wires",
+        ],
+    ),
     ("PCB", 1, &["Update PCB"]),
 ];
 
@@ -16,7 +32,7 @@ const CAPTURE: &[(&str, usize, &[&str])] = &[
 const LAYOUT: &[(&str, usize, &[&str])] = &[
     ("Place", 2, &["Footprint", "Zone"]),
     ("Route", 3, &["Track", "Via", "Router Settings", "Follow circle", "Radius track", "Pair", "Track group", "Tune"]),
-    ("Board", 5, &["Update PCB", "Setup", "Pour copper", "Remove pours", "Output Setup"]),
+    ("Board", 5, &["Update PCB", "Setup", "Pour copper", "Remove pours", "Output Setup", "Renumber by position…"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
     ("Modify", 3, &["Move", "Rotate", "Flip", "Delete", "Merge Tracks", "Straighten Tracks…", "Arrange on Circle…"]),
 ];
@@ -145,10 +161,15 @@ fn track_group_fields_and_menu_are_live_targets() {
         let fields = listed(&mut h, &format!("routing_size:{view}:"));
         let names: Vec<_> = fields.visible.iter().map(|(name, _)| name.clone()).collect();
         assert_eq!(names, ["group_width", "group_gap", "group_radius"].map(|kind| format!("routing_size:{view}:{kind}")), "at {width}");
-        command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
-        assert_eq!(finish(&mut h)["state"], "completed");
-        h.run();
-        click_handle(&mut h, &format!("canvas_menu:{view}:route_bundle:Cancel"));
+        for row in ["Keep pad spacing", "Cancel"] {
+            command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+            let rows = listed(&mut h, &format!("canvas_menu:{view}:route_bundle:"));
+            let wider = format!("canvas_menu:{view}:route_bundle:Wider gap around this net");
+            assert!(rows.visible.iter().any(|(name, _)| *name == wider), "shown away from a pad as well");
+            click_handle(&mut h, &format!("canvas_menu:{view}:route_bundle:{row}"));
+        }
         assert!(!h.state().views.active.board.tracks.bundle.tool);
     }
 }
