@@ -3590,6 +3590,43 @@ mod tests {
         assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
     }
 
+    /// An imported zone whose minimum fill thickness exceeds a pad's spoke-width override keeps
+    /// that pad connected (#1602): the native fill draws its spokes at the minimum width, so the
+    /// minimum-width trim keeps all four, each spanning 0.24 mm midway across the thermal gap.
+    #[test]
+    fn imported_spokes_below_the_minimum_fill_thickness_keep_the_pad_connected() {
+        let placed = ROUTED_BOARD.split_once("(arc (start").unwrap().0.replace(
+            r#"(pad "2" smd circle (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net "joined"))"#,
+            r#"(pad "2" smd circle (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net "joined") (thermal_bridge_width 0.15))"#,
+        );
+        let source = format!(
+            r#"{placed}{OUTLINE}
+           (zone (net "joined") (layer "F.Cu") (name "Thermal minimum")
+             (connect_pads (clearance 0.25)) (min_thickness 0.25)
+             (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))
+             (polygon (pts (xy 7 3) (xy 23 3) (xy 23 15) (xy 7 15)))))"#
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Thermal minimum").unwrap(), &source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("pad manufacturing settings left out")));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let board = project.boards().next().unwrap();
+        let [zone] = board.zones() else { panic!("expected one imported zone") };
+        assert_eq!((zone.options.min_width_nm, zone.options.spoke_width_nm), (250_000, 300_000));
+        let fill = board::fill::compute(board).unwrap();
+        let [filled] = &fill.zones[..] else { panic!("expected one zone fill") };
+        let covered = |x: i64, y: i64| filled.islands.iter().any(|island| island.region.contains([x, y]).unwrap() == Some(true));
+        // The pad's edge is 0.4 mm from its centre at (10, 10) mm; the gap runs 0.3 mm beyond it.
+        let (centre, mid, half) = (10_000_000, 550_000, 120_000);
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let along = |lateral: i64| [centre + dx * mid + dy * lateral, centre + dy * mid + dx * lateral];
+            let [[ax, ay], [bx, by]] = [along(-half), along(half)];
+            assert!(covered(ax, ay) && covered(bx, by), "spoke ({dx}, {dy}) narrower than 0.24 mm or missing");
+        }
+        assert!(!covered(centre + 450_000, centre + 450_000), "the thermal gap stays open between spokes");
+        assert!(filled.islands.iter().any(|island| !island.contacts.is_empty()), "the pad joins the zone");
+    }
+
     #[test]
     fn zero_copper_clearance_preserves_legacy_inheritance_and_modern_override() {
         let source = |version, footprint_clearance| {

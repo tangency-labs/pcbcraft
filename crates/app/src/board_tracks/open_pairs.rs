@@ -401,29 +401,11 @@ impl OpenGroup {
 
     /// The fixed centerline vertices and steps extended to the ends; see [`course_into`].
     pub(super) fn course(&self, points: &[Point], steps: &[SidewaysStep], approach: Approach) -> (Vec<Point>, Vec<SidewaysStep>) {
-        // The group has no via anchors. Extend the last straight run to meet a
-        // nearby off-grid row instead of inserting a bend shorter than the span.
+        // The group has no via anchors. Its last vertex may slide along its run to meet a nearby
+        // off-grid row instead of inserting a bend shorter than the span.
         let (to, d) = (self.middle(), self.onward);
-        if let [.., before, last] = points {
-            let (ahead, beside) = along_and_beside(*last, to, d);
-            let delta = (last.x_nm - before.x_nm, last.y_nm - before.y_nm);
-            if ahead > 0
-                && beside.abs() <= approach.near_nm
-                && beside != 0
-                && !steps.iter().any(|s| s.at == points.len() - 2)
-                && let Some(p) = octilinear((delta.0 as f64, delta.1 as f64), 0.)
-            {
-                let cross = p.0 * d.1 - p.1 * d.0;
-                if cross != 0 && beside % cross == 0 {
-                    let t = beside / cross;
-                    let at = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
-                    if along_and_beside(*before, at, p).0 > 0 && along_and_beside(at, to, d).0 > 0 {
-                        let mut line = points[..points.len() - 1].to_vec();
-                        line.extend([at, to]);
-                        return (line, steps.to_vec());
-                    }
-                }
-            }
+        if let Some(line) = extended_onto(points, steps, to, d, approach.near_nm, false) {
+            return (line, steps.to_vec());
         }
         course_into((to, d), points, steps, approach)
     }
@@ -469,10 +451,49 @@ impl OpenPair {
     }
 }
 
+/// The fixed vertices with the last straight run extended until it meets the line of the open
+/// tracks, which arrive along `d` at `to`, and then `to`: for a row that lies at most `near_nm` off
+/// that run's line, so the route turns once onto it instead of bending twice over a few
+/// micrometres, which tracks side by side can not. With `keep_last` the last vertex is a fixed one:
+/// it stays, and the run is only extended forward past it; otherwise it moves along its run either
+/// way. `None` when the last run has a sideways step, runs along `d` already, does not reach the
+/// row line as allowed, would meet it less than twice `near_nm` before `to`, or would turn there
+/// by more than 90°.
+fn extended_onto(points: &[Point], steps: &[SidewaysStep], to: Point, d: (i64, i64), near_nm: i64, keep_last: bool) -> Option<Vec<Point>> {
+    let [.., before, last] = points else { return None };
+    let (ahead, beside) = along_and_beside(*last, to, d);
+    if ahead <= 0 || beside == 0 || beside.abs() > near_nm || steps.iter().any(|step| step.at == points.len() - 2) {
+        return None;
+    }
+    let p = octilinear(((last.x_nm - before.x_nm) as f64, (last.y_nm - before.y_nm) as f64), 0.)?;
+    let cross = p.0 * d.1 - p.1 * d.0;
+    if cross == 0 || beside % cross != 0 {
+        return None;
+    }
+    let t = beside / cross;
+    if keep_last && t <= 0 {
+        return None;
+    }
+    let at = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
+    // The last leg needs room for the outer track to turn onto it: at least the pitch, which
+    // `near_nm` is half of. Shorter legs take the ordinary course, which keeps a lead.
+    if along_and_beside(*before, at, p).0 <= 0 || (along_and_beside(at, to, d).0 as f64) / scale(d) < 2. * near_nm as f64 {
+        return None;
+    }
+    // The turn at `at`, from the run onto the leg to `to`, may not be sharper than 90°.
+    if along_and_beside(at, to, p).0 < 0 {
+        return None;
+    }
+    let mut line = if keep_last { points.to_vec() } else { points[..points.len() - 1].to_vec() };
+    line.extend([at, to]);
+    Some(line)
+}
+
 /// The fixed centerline vertices and steps extended to `to`, arriving in the direction `d` in which
 /// the open tracks go on from there.
 ///
-/// A sideways step absorbs a small offset without moving a fixed vertex:
+/// A sideways step absorbs a small offset without moving a fixed vertex, and a last run across the
+/// tracks' line that ends just short of it is extended onto it (see [`extended_onto`]):
 /// the grid of the new route seldom meets the one of the old. From elsewhere the route runs
 /// straight out of the pads or on from the vertex, turns by 45° and turns again in line with the
 /// tracks. Without room for that, or flipped, it bends once, or a second time `lead_nm` before the
@@ -497,6 +518,9 @@ fn course_into(
             steps.push(SidewaysStep { at, early: true });
         }
         line.push(to);
+        return (line, steps);
+    }
+    if let Some(line) = extended_onto(&line, &steps, to, d, near_nm, true) {
         return (line, steps);
     }
     let out = match at.checked_sub(1) {
@@ -597,6 +621,24 @@ mod tests {
 
     fn p(x_nm: i64, y_nm: i64) -> Point {
         Point { x_nm, y_nm }
+    }
+
+    /// A run that would meet the row's line only by turning back by more than 90° onto the leg
+    /// to the ends is not extended; a 90° turn there is.
+    #[test]
+    fn an_extension_never_turns_back_sharper_than_a_right_angle() {
+        let sharp = extended_onto(&[p(-200_000, 0), p(0, 0)], &[], p(-200_000, 400_000), (-1, 1), 200_000, true);
+        assert_eq!(sharp, None, "meeting the row at (200 µm, 0) would turn by 135°");
+        let square = extended_onto(&[p(-200_000, 0), p(0, 0)], &[], p(100_000, 300_000), (0, 1), 100_000, true);
+        assert_eq!(square, Some(vec![p(-200_000, 0), p(0, 0), p(100_000, 0), p(100_000, 300_000)]));
+    }
+
+    /// A last leg shorter than the pitch, twice `near_nm`, leaves the outer track no room to turn
+    /// onto it, so the run is not extended there.
+    #[test]
+    fn an_extension_leaves_the_pitch_before_the_ends() {
+        let short = extended_onto(&[p(-200_000, 0), p(0, 0)], &[], p(100_000, 150_000), (0, 1), 100_000, true);
+        assert_eq!(short, None);
     }
 
     /// Open ends 300 µm apart that go on downwards from around (10 mm, 5 mm).

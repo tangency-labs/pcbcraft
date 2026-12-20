@@ -9,6 +9,9 @@
 - [New from Template…](../editor-guide.md#new-project-from-a-template) starts an independent project from any
   saved one on desktop.
 - rename, open, save/save-as folders or `.pc`.
+- `pcbcraft-cli merge` combines two edited copies of a project from their common base, by hand or
+  as a Git merge driver for `.pc` packages. It lists conflicts and can settle them for one side. See
+  [Merge two copies of a project](../automation/command-line-merge.md).
 - Desktop `pcbcraft <path>` opens a project folder, `project.json` or `.pc` at startup and a failed
   open keeps Home usable.
 - Home shows populated board previews for Sensor node, Dual LED flasher and STM32 LED Controller.

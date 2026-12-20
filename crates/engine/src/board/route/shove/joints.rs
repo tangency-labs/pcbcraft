@@ -349,10 +349,6 @@ pub(in crate::board::route) async fn drag(
                     }
                 }
             }
-            let clearance = query.authority().clearance_nm() as f64;
-            if !chains::legal_stroke(&points, drag_return_spacing(&points, track.width_nm as f64 + clearance)).await {
-                return Err(CommandError::InvalidParams("A dragged path cannot fold back or cross itself.".into()));
-            }
             requested.push(Replacement { track: row.track, points: points.clone() });
         }
         let motion = if track.start != row.start && track.end != row.end {
@@ -390,6 +386,15 @@ pub(in crate::board::route) async fn drag(
         }
     }
     let (island, nets) = membership.ok_or_else(|| CommandError::InvalidParams("Missing drag source.".into()))?;
+    // A return faces the dragged island itself, not the board's widest class pair.
+    let clearance = query.membership_clearance(&nets, &nets) as f64;
+    for path in &requested {
+        let track = crate::board::track::drag_source(tracks, path.track)?;
+        let spacing = drag_return_spacing(&path.points, track.width_nm as f64 + clearance);
+        if !chains::legal_stroke(&path.points, spacing).await {
+            return Err(CommandError::InvalidParams("A dragged path cannot fold back or cross itself.".into()));
+        }
+    }
     if mode == Mode::Highlight {
         // The compound validator tests the exact requested legs against fixed obstacles.
         return Ok(fixed_drag_plan(requested, 0));

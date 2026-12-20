@@ -169,8 +169,9 @@ An entry must name a different existing class with a clearance in the
 `net_classes.update` replaces it when given and keeps the current entries when it
 is omitted, and `{}` clears them. `net_classes.remove` refuses a class that
 another class's entry names, even with `rebind`, and lists those classes; change
-or clear those entries first. Routing, clearance queries, DRC and fills do not
-apply class-to-class entries yet; they still use each object's own clearance.
+or clear those entries first. Routing, clearance queries, DRC and zone refill apply the same symmetric minimum
+for copper spacing. A stricter board, pad or zone clearance still wins. Refill
+zones after changing or removing an entry to see the updated copper.
 
 ## Shared commands
 

@@ -482,6 +482,12 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
     h.run();
     h.get_by_label(notice);
     assert!(h.query_all_by_label("PCB canvas").next().is_none());
+    // Comments need no copper, so their card still opens.
+    h.state_mut().comments.open = true;
+    h.run();
+    h.get_by_label("Add comment…");
+    h.state_mut().comments.open = false;
+    h.run();
     assert!(
         h.query_all_by_label("Exact arc records are preserved. Board display, picking and edits are unavailable until circular copper is supported.")
             .next()
