@@ -612,7 +612,11 @@ impl PcbApp {
         modifiers: egui::Modifiers,
     ) -> Result<(), String> {
         let state = self.views.view(id).and_then(|view| view.render.as_ref()).ok_or("Choose a 3D render pane.")?;
-        let hit = state.pick_at(canvas, pointer);
+        // Pick at the displayed position, but a placement deleted during a rebuild is now empty space.
+        let hit = state.pick_at(canvas, pointer).filter(|&footprint| {
+            let board = state.target().and_then(|target| self.session.project()?.board_view(target));
+            board.and_then(|board| board.footprint_locked(&pick::footprint_id(footprint))).is_some()
+        });
         let current = self.views.render_highlight(id, &self.session);
         let Some(selection) = pick::clicked_selection(&current, hit, modifiers).filter(|selection| hit.is_some() || *selection != current) else {
             return Ok(());
@@ -1807,6 +1811,22 @@ mod tests {
         app.session.execute("edit.undo", &serde_json::Value::Null).unwrap();
         assert_eq!(app.views.render_highlight(render, &app.session), ids(&[back]));
         assert_eq!(app.session.inspect()["project"], project_before["project"]);
+
+        // Delete the front placement without repainting: the old frame still hits it.
+        let top = aim(app, front, StandardView::Top);
+        let delete = json!({"footprints":[pick::footprint_id(front)],"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::DELETE_FOOTPRINTS, &delete).unwrap();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.pick_at(canvas, top), Some(front));
+        for modifier in [egui::Modifiers::SHIFT, egui::Modifiers::CTRL, egui::Modifiers::COMMAND] {
+            app.click_render(&ctx, render, canvas, top, modifier).unwrap();
+            assert_eq!(selected(app), ids(&[back]));
+        }
+        app.click_render(&ctx, render, canvas, top, egui::Modifiers::NONE).unwrap();
+        assert!(selected(app).is_empty());
+        app.session.execute("edit.undo", &serde_json::Value::Null).unwrap();
+        assert_eq!(app.session.inspect()["project"], project_before["project"]);
+        run(app, "view.select_footprints", json!({"view":render.0,"footprints":[pick::footprint_id(back)]})).unwrap();
 
         // A schematic selection highlights its parts on the pane's board; clicking a highlighted
         // part in 3D still selects it in PCB Layout, and with no PCB Layout of that board open
