@@ -4,6 +4,7 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod local_footprint;
 mod model_assets;
 pub use model_assets::ModelAssetError;
 mod read_symbol;
@@ -60,8 +61,14 @@ const ADOPTION_INSTANCES: Param =
 pub const WHERE_USED: &str = "library.where_used";
 /// Read-only pad geometry and endpoint preview for one placed part instance.
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
+/// Validate a forked footprint variant for one part instance without editing the project.
+pub const PREVIEW_LOCAL_FOOTPRINT: &str = "library.preview_local_footprint";
+/// Apply a validated project-local footprint variant to one part instance in one undo step.
+pub const APPLY_LOCAL_FOOTPRINT: &str = "library.apply_local_footprint";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
+/// Read the terminal map of a specific package on an exact published generic part.
+pub const PART_PIN_MAP: &str = "library.part_pin_map";
 /// Review package terminal-to-pad maps and inspect all pads and terminals in natural order.
 pub const REVIEW_PACKAGE_MAP: &str = "library.review_package_map";
 /// Read one symbol definition's pins, drawings and default fields from a loaded library record
@@ -81,6 +88,8 @@ pub const PREPARE_MODEL_IMPORT: &str = "library.prepare_model_import";
 pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
 /// Parse and validate a CSV/TSV pin table without creating pins or changing any document.
 pub const PREVIEW_PIN_TABLE: &str = "library.preview_pin_table";
+/// Lay out a validated CSV/TSV pin table as symbol units and return the draft without writing it.
+pub const GENERATE_SYMBOL_FROM_PIN_TABLE: &str = "library.generate_symbol_from_pin_table";
 /// Compare a footprint's surface pads against IPC-7351 lands computed from package dimensions.
 pub const CHECK_LAND_PATTERN_DEVIATION: &str = "library.check_land_pattern_deviation";
 /// Generate a new footprint draft from IPC-7351 lands computed from package dimensions.
@@ -117,7 +126,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 23] = [
+pub(crate) const COMMANDS: [Command; 27] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -224,6 +233,17 @@ pub(crate) const COMMANDS: [Command; 23] = [
             Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition", summary: "Exact native part identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition_revision", summary: "Pinned part revision", required: true, kind: ParamKind::DefinitionRevision },
+        ],
+    },
+    Command {
+        id: PART_PIN_MAP,
+        title: "Read Part Pin Map",
+        summary: "Read a published package's pin map. Return names, electrical types and pad IDs in native symbol order, plus unconnected pads.",
+        params: &[
+            Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition", summary: "Exact native part identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition_revision", summary: "Pinned part revision", required: true, kind: ParamKind::DefinitionRevision },
+            Param { name: "package", summary: "Package ID in this part definition", required: true, kind: ParamKind::LibrarySource },
         ],
     },
     Command {
@@ -421,7 +441,44 @@ pub(crate) const COMMANDS: [Command; 23] = [
     Command {
         id: PREVIEW_PIN_TABLE,
         title: "Preview symbol pin table",
-        summary: "Parse and validate a CSV or TSV pin table and report per-row findings and unit layout estimates. Creates no pins and changes no document.",
+        summary: "Preview a CSV or TSV pin table. Report per-row findings, unit layout estimates and an optional re-import diff against an existing symbol. Creates no pins and changes no document.",
+        params: &[
+            Param {
+                name: "text",
+                summary: "CSV or TSV pin table text, at most 262,144 UTF-8 bytes (256 KiB)",
+                required: true,
+                kind: ParamKind::PinTableText,
+            },
+            Param {
+                name: "delimiter",
+                summary: "Field delimiter: auto, comma, tab or semicolon",
+                required: false,
+                kind: ParamKind::PinTableDelimiter,
+            },
+            Param {
+                name: "has_header",
+                summary: "Whether the first non-empty row contains column headers (default true)",
+                required: false,
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "mapping",
+                summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number (single index or list of 1-8 indices with optional number_separator), name, electrical_type, unit and side; omitted or out-of-range fields stay unmapped, and the reply echoes mapping and guessed_columns",
+                required: false,
+                kind: ParamKind::PinTableMapping,
+            },
+            Param {
+                name: "item",
+                summary: "Optional captured native symbol authoring envelope to diff the validated pin table against",
+                required: false,
+                kind: ParamKind::AuthoringItem,
+            },
+        ],
+    },
+    Command {
+        id: GENERATE_SYMBOL_FROM_PIN_TABLE,
+        title: "Generate symbol from pin table",
+        summary: "Generate an unsaved symbol item from a pin table. Takes the same input and runs the same validation as library.preview_pin_table, then the Symbol Editor's Generate symbol action. Returns the authoring item in item and the unit layout in draft, with each body and its pins on their stated sides. A table with findings returns them with null item and draft; a side with more pins than a unit can place is refused with the unit and side named. Creates no document and writes no file.",
         params: &[
             Param {
                 name: "text",
@@ -525,7 +582,7 @@ pub(crate) const COMMANDS: [Command; 23] = [
     Command {
         id: super::check::CHECK,
         title: "Check library items",
-        summary: "Report typed pad-number and package-map findings for transported documents and optional drafts. No files, project edit or history step.",
+        summary: "Report typed pad-number, package-map, annular-ring and paste area-ratio findings for transported documents and optional drafts. No files, project edit or history step.",
         params: &[
             Param {
                 name: "documents",
@@ -542,6 +599,31 @@ pub(crate) const COMMANDS: [Command; 23] = [
                 required: false,
                 kind: ParamKind::CheckSeverities,
             },
+        ],
+    },
+    Command {
+        id: PREVIEW_LOCAL_FOOTPRINT,
+        title: "Preview Project-only footprint variant",
+        summary: "Preview a Project-only footprint variant for one part. Validates a forked footprint draft without editing the project or any external library.",
+        params: &[
+            Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
+            Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            Param {
+                name: "expected_revision",
+                summary: "Optional project revision check before previewing",
+                required: false,
+                kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
+        id: APPLY_LOCAL_FOOTPRINT,
+        title: "Apply Project-only footprint variant",
+        summary: "Apply a Project-only footprint variant to one part. Pins a local footprint (and derived local part when applicable) in one undoable edit.",
+        params: &[
+            Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
+            Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            crate::EXPECTED_REVISION,
         ],
     },
 ];
@@ -1023,6 +1105,12 @@ impl ResolvedPart {
     /// Schematic placement and pinned electrical instances require an explicitly declared symbol.
     pub fn schematic_symbol(&self) -> Result<&Arc<SymbolDefinition>, String> {
         self.symbol.as_ref().ok_or_else(|| "This part has no symbol and cannot be placed in a schematic.".into())
+    }
+    /// Return the validated map of the named package, never substituting another package or revision.
+    pub fn pin_map(&self, id: &str) -> Result<super::parts::PinMap, String> {
+        let package = self.definition.packages.get(id).ok_or_else(|| format!("Unknown package {id}."))?;
+        let footprint = self.footprints.get(id).ok_or_else(|| format!("Unavailable footprint for package {id}."))?;
+        package.pin_map(self.schematic_symbol()?, footprint)
     }
     /// Expose exact native documents for shared GUI/MCP inspection without fetching or changing them.
     fn snapshot(&self) -> Value {
@@ -1761,7 +1849,8 @@ impl Session {
         Arc::make_mut(&mut self.libraries).mark_unavailable(id);
     }
 
-    /// Execute validated library commands. Adoption and local saves can edit the project and history.
+    /// Execute validated library commands. Adoption, local saves and [`APPLY_LOCAL_FOOTPRINT`]
+    /// can edit the project and history; previews do not commit changes.
     /// Revision discovery treats the saved dependency closure as input, so inconsistent pins
     /// are InvalidParams even when the command has no parameter fields.
     pub(crate) fn library_command(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
@@ -1769,6 +1858,7 @@ impl Session {
         crate::check_params(command, params)?;
         match id {
             PREVIEW_PIN_TABLE => crate::authoring::pin_table::preview_from_params(params).map_err(CommandError::InvalidParams),
+            GENERATE_SYMBOL_FROM_PIN_TABLE => crate::authoring::pin_table::generate_from_params(params).map_err(CommandError::InvalidParams),
             CHECK_LAND_PATTERN_DEVIATION => {
                 crate::board::land_pattern::deviation::check_from_params(params, &self.libraries).map_err(CommandError::InvalidParams)
             }
@@ -1898,6 +1988,7 @@ impl Session {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
                 updates::preview_footprint(project, &self.libraries, self.revision(), params)
             }
+            PREVIEW_LOCAL_FOOTPRINT | APPLY_LOCAL_FOOTPRINT => local_footprint::run(self, params, id == APPLY_LOCAL_FOOTPRINT),
             PARSE_QUANTITY => {
                 let quantity: super::parts::Quantity =
                     serde_json::from_value(params["quantity"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
@@ -1907,7 +1998,7 @@ impl Session {
                     .map_err(CommandError::InvalidParams)?;
                 serde_json::to_value(value).map_err(|error| CommandError::InvalidParams(error.to_string()))
             }
-            RESOLVE_PART => {
+            RESOLVE_PART | PART_PIN_MAP => {
                 let reference = Reference {
                     library: params["library"].as_str().unwrap_or_default().into(),
                     id: params["definition"].as_str().unwrap_or_default().into(),
@@ -1916,7 +2007,14 @@ impl Session {
                         .and_then(|revision| u32::try_from(revision).ok())
                         .ok_or_else(|| CommandError::InvalidParams("Invalid part revision.".into()))?,
                 };
-                self.libraries.resolve_part(&reference).map(|part| part.inspect()).map_err(CommandError::InvalidParams)
+                let part = self.libraries.resolve_part(&reference).map_err(CommandError::InvalidParams)?;
+                if id == PART_PIN_MAP {
+                    let package = params.get("package").and_then(Value::as_str).unwrap_or_default();
+                    let map = part.pin_map(package).map_err(CommandError::InvalidParams)?;
+                    serde_json::to_value(map).map_err(|error| CommandError::InvalidParams(error.to_string()))
+                } else {
+                    Ok(part.inspect())
+                }
             }
             REVIEW_PACKAGE_MAP => {
                 let has_record = params.get("record").is_some();

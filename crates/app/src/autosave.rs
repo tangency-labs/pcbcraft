@@ -89,6 +89,12 @@ impl Autosave {
         self.took = self.took.max(took);
     }
 
+    /// The longest edit duration waiting for the next recovery tick.
+    #[cfg(test)]
+    pub(crate) fn pending_command_duration(&self) -> Duration {
+        self.took
+    }
+
     /// Control the timer with a monotonic clock independent of egui's latest painted input.
     pub(crate) fn now(&mut self) -> Duration {
         self.epoch.get_or_insert_with(Instant::now).elapsed()

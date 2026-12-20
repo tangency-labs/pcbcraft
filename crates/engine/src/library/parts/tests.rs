@@ -182,6 +182,525 @@ fn package_mapped_and_unconnected_pads_share_the_footprint_limit() {
     assert_eq!(package.validate(), Err("A package has at most 1024 pads, not 1025.".into()));
 }
 
+/// A remap preserves exact pad IDs, other lands, native row order and explicit NC ownership.
+#[test]
+fn pin_map_moves_and_swaps_without_inferring_pad_identity() {
+    let docs = documents();
+    let mut symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    symbol.pins.reverse();
+    let mut footprint = (*crate::board::definition::read_saved(docs["footprints/resistor-0603.json"].as_bytes()).unwrap()).clone();
+    for number in ["EP", "01"] {
+        let mut pad = footprint.pads[0].clone();
+        pad.number = number.into();
+        footprint.pads.push(pad);
+    }
+    let mut package = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+    package.mapping.get_mut("2").unwrap().push("EP".into());
+    package.unconnected_pads.push("01".into());
+    let initial = package.pin_map(&symbol, &footprint).unwrap();
+    assert_eq!(initial.rows.iter().map(|row| row.terminal.as_str()).collect::<Vec<_>>(), ["2", "1"]);
+    assert_eq!(initial.rows[0].pads, ["2", "EP"]);
+    assert_eq!(initial.unconnected_pads, ["01"]);
+    let edit =
+        PinMapEdit { package: "0603".into(), terminal: "1".into(), old_pad: "1".into(), new_pad: "EP".into(), released: ReleasedPad::Unconnected };
+    let (moved, change) = package.prepare_pin_map(&symbol, &footprint, &edit).unwrap();
+    assert_eq!(moved.mapping["1"], ["EP"]);
+    assert_eq!(moved.mapping["2"], ["2"]);
+    assert_eq!(change.changes[0].terminal, "2");
+    assert_eq!(change.unconnected_before, ["01"]);
+    assert_eq!(change.unconnected_after, ["01", "1"]);
+    let move_again = PinMapEdit { old_pad: "EP".into(), new_pad: "2".into(), ..edit.clone() };
+    assert!(moved.prepare_pin_map(&symbol, &footprint, &move_again).unwrap_err().contains("Terminal 2"));
+    let swap_nc = PinMapEdit { new_pad: "01".into(), released: ReleasedPad::Swap, ..edit.clone() };
+    let (swapped, _) = package.prepare_pin_map(&symbol, &footprint, &swap_nc).unwrap();
+    assert_eq!(swapped.mapping["1"], ["01"]);
+    assert_eq!(swapped.unconnected_pads, ["1"]);
+    for (old, new, reason) in [("01", "EP", "does not own"), ("1", "1", "already owns"), ("1", "004", "No footprint pad")] {
+        let invalid = PinMapEdit { old_pad: old.into(), new_pad: new.into(), ..edit.clone() };
+        assert!(package.prepare_pin_map(&symbol, &footprint, &invalid).unwrap_err().contains(reason));
+    }
+    package.unconnected_pads.clear();
+    assert!(package.pin_map(&symbol, &footprint).unwrap_err().contains("every footprint pad"));
+}
+
+/// Shared 16-bank (14 I/O + 2 supply) 1,024-pin BGA fixture staged through the pin table.
+struct BankedBgaFixture {
+    plan: crate::authoring::pin_table::ImportPlan,
+    symbol: crate::schematic::SymbolDefinition,
+    footprint: crate::board::definition::FootprintDefinition,
+    footprint_text: String,
+    part: PartDefinition,
+    documents: Documents,
+}
+
+fn banked_bga_1024_fixture() -> BankedBgaFixture {
+    use crate::authoring::pin_table::{Delimiter, MAX_BYTES, PIN_PITCH_NM, preview};
+    let (_, footprint, _, footprint_text) = synthetic_bga_1024_fixture(&[]);
+    let mut csv = String::from("Number,Name,Type,Unit,Side\n");
+    let mut mapping = BTreeMap::new();
+    for (index, pad) in footprint.pads.iter().enumerate() {
+        let bank = index / 64;
+        let unit = if bank < 14 { format!("io-{bank}") } else { format!("supply-{bank}") };
+        let (name, kind) = if bank < 14 { ("IO", "bidirectional") } else { ("VDD", "power_in") };
+        csv.push_str(&format!("{},{name},{kind},{unit},left\n", pad.number));
+        mapping.insert(pad.number.clone(), vec![pad.number.clone()]);
+    }
+    assert!(csv.len() <= MAX_BYTES);
+    let plan = preview(&csv, Delimiter::Comma, true, None).into_import_plan(0).unwrap();
+    assert_eq!(plan.units.len(), 16);
+    let mut units = Vec::new();
+    for bank in &plan.units {
+        assert_eq!(bank.left, 64);
+        assert_eq!(bank.estimated_height_nm, 65 * PIN_PITCH_NM);
+        let pins: Vec<_> = plan
+            .pins
+            .iter()
+            .filter(|pin| pin.unit == bank.unit)
+            .enumerate()
+            .map(|(i, pin)| {
+                let y = (i as i64 - 32) * PIN_PITCH_NM;
+                assert!(y.abs() < 85_090_000);
+                json!({"terminal":pin.number,"at_nm":[-12_700_000,y]})
+            })
+            .collect();
+        units.push(
+            json!({"id":bank.unit,"drawing":[{"type":"rect","min_nm":[-10_160_000,-85_090_000],"max_nm":[10_160_000,85_090_000]}],"pins":pins}),
+        );
+    }
+    let terminals: Vec<_> = plan.pins.iter().map(|p| json!({"id":p.number,"name":p.name,"electrical_type":p.electrical_type})).collect();
+    let native = json!({"format":"pcbcraft-symbol/6","id":"banked","revision":1,"name":"Banked BGA","reference_prefix":"U",
+        "default_value":"BGA1024","terminals":terminals,"units":units});
+    let symbol_text = native.to_string();
+    let symbol = crate::library::parse_symbol(&symbol_text).unwrap();
+    let package = Package {
+        name: "Banked BGA".into(),
+        footprint: Reference { library: "bga-review".into(), id: "bga-1024".into(), revision: 1 },
+        mapping,
+        unconnected_pads: Vec::new(),
+        model: None,
+    };
+    let part = PartDefinition {
+        format: PART_FORMAT.into(),
+        library: "bga-review".into(),
+        id: "banked-bga".into(),
+        revision: 1,
+        name: "Banked BGA".into(),
+        license: "MIT OR Apache-2.0".into(),
+        source: crate::board::definition::Source {
+            kind: "original".into(),
+            reference: "Synthetic 16-bank 32x32 BGA fixture".into(),
+            locator: "banked-bga".into(),
+        },
+        symbol: Some(Reference { library: "bga-review".into(), id: "banked".into(), revision: 1 }),
+        category: None,
+        fixed_parameters: BTreeMap::new(),
+        packages: BTreeMap::from([("bga".into(), package)]),
+        terminal_ratings: BTreeMap::new(),
+        description: None,
+        keywords: Vec::new(),
+        links: Vec::new(),
+    };
+    let documents: Documents = [
+        ("library.json", r#"{"format":"pcbcraft-library/1","id":"bga-review","name":"BGA review","license":"MIT OR Apache-2.0"}"#.to_owned()),
+        ("symbols/banked.json", symbol_text),
+        ("footprints/bga-1024.json", footprint_text.clone()),
+        ("parts/banked-bga-r1.json", part.encode().unwrap()),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.into(), text))
+    .collect();
+    BankedBgaFixture { plan, symbol, footprint, footprint_text, part, documents }
+}
+
+/// Stage a full BGA through the pin table, then read one physical map across signal and supply units.
+#[test]
+fn pin_map_covers_sixteen_banks_on_one_bga() {
+    let fixture = banked_bga_1024_fixture();
+    let package = &fixture.part.packages["bga"];
+    let map = package.pin_map(&fixture.symbol, &fixture.footprint).unwrap();
+    assert_eq!(map.rows.len(), 1024);
+    for (row, pin) in map.rows.iter().zip(&fixture.plan.pins) {
+        assert_eq!(row.terminal, pin.number);
+        assert_eq!(row.name, pin.name);
+        assert_eq!(row.electrical_type, pin.electrical_type);
+        assert_eq!(row.pads, [pin.number.as_str()]);
+    }
+}
+
+/// Qualify the 16-bank 1,024-pin BGA through real multi-sheet placement, transforms, connectivity,
+/// supported ERC, cross-probing, board updates, unit removal, definition revisions, clipboard,
+/// undo/redo, and folder/archive round trips.
+#[test]
+fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_trips() {
+    use crate::{
+        APPLY_FOOTPRINT_REVISION, APPLY_UPDATE, CONNECT_PINS, DELETE_SYMBOL, INITIALIZE_BOARD_SETUP, MOVE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT,
+        PLACE_UNIT, PREVIEW_UPDATE, ROTATE_SYMBOL, Session,
+        board::{
+            Pad,
+            correspondence::{PadTarget, Source, Status, TerminalTarget},
+        },
+        library::sources::{APPLY_ADOPTION, LOAD, PART_PIN_MAP, PREVIEW_ADOPTION, PREVIEW_FOOTPRINT_REVISION, part_digest},
+        part_instances::PLACE_PART,
+        persistence::{decode_documents, decode_packed, encode_documents, encode_packed},
+    };
+
+    let apply = |session: &mut Session, command: &str, mut params: serde_json::Value| {
+        params["expected_revision"] = json!(session.revision());
+        session.apply(command, &params).unwrap();
+    };
+
+    let fixture = banked_bga_1024_fixture();
+    let mut docs = fixture.documents.clone();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    session.execute(LOAD, &json!({"source":"bga-review","documents":docs})).unwrap();
+
+    // 1. Definition-level pin map query matches the 1,024-pin oracle.
+    let queried =
+        session.execute(PART_PIN_MAP, &json!({"library":"bga-review","definition":"banked-bga","definition_revision":1,"package":"bga"})).unwrap();
+    let rows = queried["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1024);
+    assert_eq!(queried["unconnected_pads"], json!([]));
+    for (row, pin) in rows.iter().zip(&fixture.plan.pins) {
+        assert_eq!(row["terminal"], pin.number);
+        assert_eq!(row["pads"], json!([pin.number]));
+    }
+
+    // 2. Place 14 I/O banks on sheet 1 and 2 supply banks on sheet 2.
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Power"}));
+    let sheet1 = session.project().unwrap().sheets().next().unwrap().target;
+    let sheet2 = session.project().unwrap().sheets().nth(1).unwrap().target;
+    let reference = Reference { library: "bga-review".into(), id: "banked-bga".into(), revision: 1 };
+    let digest = part_digest(session.libraries().resolve_part(&reference).unwrap());
+    let io_units: Vec<String> = (0..14).map(|i| format!("io-{i}")).collect();
+    apply(
+        &mut session,
+        PLACE_PART,
+        json!({"sheet":sheet1.id(),"library":"bga-review","definition":"banked-bga","definition_revision":1,
+            "definition_digest":digest,"package":"bga","units":io_units,"columns":7,"x_nm":0,"y_nm":0}),
+    );
+    let component_id = session.project().unwrap().components().next().unwrap().id();
+    apply(&mut session, PLACE_UNIT, json!({"sheet":sheet2.id(),"component":component_id,"unit":"supply-14","x_nm":0,"y_nm":0}));
+    // Leave room for the full 85.09 mm half-height to swing into the horizontal axis.
+    apply(&mut session, PLACE_UNIT, json!({"sheet":sheet2.id(),"component":component_id,"unit":"supply-15","x_nm":127_000_000,"y_nm":0}));
+
+    {
+        let project = session.project().unwrap();
+        assert_eq!(project.components().count(), 1);
+        assert_eq!(project.all_symbols().count(), 16);
+        assert_eq!(project.for_sheet(sheet1).unwrap().symbols().len(), 14);
+        assert_eq!(project.for_sheet(sheet2).unwrap().symbols().len(), 2);
+        assert!(project.available_units(&component_id).is_empty());
+        assert_eq!(project.check_symbol_overlaps(session.revision()).total_groups, 0);
+    }
+
+    // 3. Move and rotate units across both sheets.
+    let unit_symbol = |project: &crate::Project, sheet: crate::SheetTarget, unit: &str| {
+        project.for_sheet(sheet).unwrap().symbols().iter().find(|s| s.unit == unit).unwrap().clone()
+    };
+    let io0_id = unit_symbol(session.project().unwrap(), sheet1, "io-0").id();
+    let supply14_id = unit_symbol(session.project().unwrap(), sheet2, "supply-14").id();
+    let supply15_id = unit_symbol(session.project().unwrap(), sheet2, "supply-15").id();
+    apply(&mut session, MOVE_SYMBOL, json!({"sheet":sheet1.id(),"symbol":io0_id,"x_nm":-38_100_000,"y_nm":0}));
+    apply(&mut session, MOVE_SYMBOL, json!({"sheet":sheet2.id(),"symbol":supply14_id,"x_nm":-25_400_000,"y_nm":0}));
+    apply(&mut session, ROTATE_SYMBOL, json!({"sheet":sheet2.id(),"symbol":supply15_id}));
+    {
+        let project = session.project().unwrap();
+        assert_eq!(unit_symbol(project, sheet1, "io-0").position.x_nm, -38_100_000);
+        assert_eq!(unit_symbol(project, sheet2, "supply-14").position.x_nm, -25_400_000);
+        assert_eq!(unit_symbol(project, sheet2, "supply-15").rotation, 1);
+        assert_eq!(project.check_symbol_overlaps(session.revision()).total_groups, 0);
+    }
+
+    // 4. Connect pins on sheet 1 and across sheets via a global net label, then verify connectivity & netlist.
+    let io0 = unit_symbol(session.project().unwrap(), sheet1, "io-0");
+    let io1 = unit_symbol(session.project().unwrap(), sheet1, "io-1");
+    let supply14 = unit_symbol(session.project().unwrap(), sheet2, "supply-14");
+    let supply15 = unit_symbol(session.project().unwrap(), sheet2, "supply-15");
+    let io0_p0 = io0.terminals()[0];
+    let io1_p0 = io1.terminals()[0];
+    let io0_p1 = io0.terminals()[1];
+    let io0_p2 = io0.terminals()[2];
+    let s14_p0 = supply14.terminals()[0];
+    let s15_p0 = supply15.terminals()[0];
+    let s15_p1 = supply15.terminals()[1];
+    apply(&mut session, CONNECT_PINS, json!({"sheet":sheet1.id(),"from":io0_p0.inspect(),"to":io1_p0.inspect()}));
+    let io0_p1_at = session.project().unwrap().for_sheet(sheet1).unwrap().terminal_position(io0_p1).unwrap();
+    let s14_p0_at = session.project().unwrap().for_sheet(sheet2).unwrap().terminal_position(s14_p0).unwrap();
+    apply(
+        &mut session,
+        crate::net_labels::ADD,
+        json!({"sheet":sheet1.id(),"name":"VDD_CORE","style":"global","x_nm":io0_p1_at.x_nm,"y_nm":io0_p1_at.y_nm}),
+    );
+    apply(
+        &mut session,
+        crate::net_labels::ADD,
+        json!({"sheet":sheet2.id(),"name":"VDD_CORE","style":"global","x_nm":s14_p0_at.x_nm,"y_nm":s14_p0_at.y_nm}),
+    );
+    {
+        let project = session.project().unwrap();
+        let export = project.netlist().unwrap();
+        assert!(export.findings.is_empty(), "{:?}", export.findings);
+        assert_eq!(export.netlist.components.len(), 1);
+        assert_eq!(export.netlist.components[0].units.len(), 16);
+        assert_eq!(export.netlist.components[0].terminals.len(), 1024);
+        assert_eq!(export.netlist.nets.len(), 2);
+        assert_eq!(export.netlist.unconnected.len(), 1020);
+        let vdd = export.netlist.nets.iter().find(|n| n.name == "VDD_CORE").unwrap();
+        let vdd_pins: Vec<&str> = vdd.terminals.iter().map(|t| t.terminal.as_str()).collect();
+        assert!(vdd_pins.contains(&io0_p1.number()) && vdd_pins.contains(&s14_p0.number()), "{vdd_pins:?}");
+        let conn = project.electrical_connectivity();
+        assert_eq!(
+            conn.net_index_for_endpoint(crate::WireEndpoint::Terminal(io0_p1)),
+            conn.net_index_for_endpoint(crate::WireEndpoint::Terminal(s14_p0))
+        );
+    }
+
+    // 5. Check the full registry in order, including pin_conflict after multiply_driven.
+    // Neither the bidirectional pair nor the bidirectional/power_in pair on VDD_CORE conflicts.
+    let check_erc = |session: &mut Session, unconnected: usize| {
+        let erc = session.execute(crate::erc::RUN, &json!({})).unwrap();
+        let report = &erc["erc_report"];
+        let runs = report["rules"].as_array().unwrap();
+        assert_eq!(runs.len(), crate::erc::rules().len());
+        for (run, rule) in runs.iter().zip(crate::erc::rules()) {
+            assert_eq!(run["rule"], rule.id);
+            let expected = if rule.id == crate::erc::NO_CONNECT.id { unconnected } else { 0 };
+            assert_eq!(run["total_findings"], expected, "{}", rule.id);
+        }
+        assert_eq!(report["total_findings"], unconnected);
+        assert_eq!(runs[0]["truncated"], true);
+    };
+    check_erc(&mut session, 1020);
+    apply(&mut session, crate::no_connect::SET, json!({"target":{"part":component_id,"terminal":s15_p0.number()},"marked":true}));
+    check_erc(&mut session, 1019);
+    assert_eq!(session.project().unwrap().check_no_connects(session.revision()).total_findings, 1019);
+
+    // 6. Cross-probing before placement, board update baseline, footprint placement, and all 1,024 counterparts.
+    let io0_source = Source::Terminal(TerminalTarget { sheet: sheet1, terminal: io0_p0 });
+    let s15_source = Source::Terminal(TerminalTarget { sheet: sheet2, terminal: s15_p0 });
+    assert_eq!(session.resolve_counterparts(io0_source, session.revision()).status, Status::UnplacedPackage);
+    assert_eq!(session.resolve_counterparts(s15_source, session.revision()).status, Status::UnplacedPackage);
+
+    let review = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision()})).unwrap();
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":review["board_update_preview"]["plan_token"]}));
+    apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component_id,"x_nm":0,"y_nm":0}));
+    assert_eq!(session.project().unwrap().board.footprints().len(), 1);
+
+    let verify_all_1024_counterparts = |project: &crate::Project, expected_map: &BTreeMap<String, Vec<String>>| {
+        let board = project.board_target().unwrap();
+        let fp_id = format!("footprint-{}", project.board.footprints()[0].id);
+        let mut checked = std::collections::BTreeSet::new();
+        for sheet_info in project.sheets() {
+            let projection = project.for_sheet(sheet_info.target).unwrap();
+            for symbol in projection.symbols() {
+                if symbol.component_id() != component_id {
+                    continue;
+                }
+                for term in symbol.terminals() {
+                    let expected_pads = &expected_map[term.number()];
+                    let t_src = Source::Terminal(TerminalTarget { sheet: sheet_info.target, terminal: term });
+                    let fwd = project.resolve_counterparts(t_src);
+                    assert_eq!(fwd.status, Status::Resolved, "terminal {}", term.number());
+                    let expected_targets: Vec<_> =
+                        expected_pads.iter().map(|pad| PadTarget { board, pad: Pad::parse(&fp_id, pad).unwrap().on_board(board.board) }).collect();
+                    assert_eq!(fwd.pads, expected_targets);
+                    let p_src = Source::Pad(PadTarget { board, pad: Pad::parse(&fp_id, &expected_pads[0]).unwrap().on_board(board.board) });
+                    let rev = project.resolve_counterparts(p_src);
+                    assert_eq!(rev.status, Status::Resolved, "pad {}", expected_pads[0]);
+                    assert_eq!(rev.terminals, vec![TerminalTarget { sheet: sheet_info.target, terminal: term }]);
+                    assert!(checked.insert(term.number().to_owned()));
+                }
+            }
+        }
+        assert_eq!(checked.len(), 1024);
+        assert!(checked.iter().eq(expected_map.keys()));
+    };
+    verify_all_1024_counterparts(session.project().unwrap(), &fixture.part.packages["bga"].mapping);
+    assert_eq!(session.resolve_counterparts(io0_source, session.revision() - 1).status, Status::Stale);
+
+    // Add a cross-sheet net and run another board update; verify board netlist has 1 component and 1,024 pads.
+    let io0_p2_at = session.project().unwrap().for_sheet(sheet1).unwrap().terminal_position(io0_p2).unwrap();
+    let s15_p1_at = session.project().unwrap().for_sheet(sheet2).unwrap().terminal_position(s15_p1).unwrap();
+    apply(
+        &mut session,
+        crate::net_labels::ADD,
+        json!({"sheet":sheet1.id(),"name":"IO_LINK","style":"global","x_nm":io0_p2_at.x_nm,"y_nm":io0_p2_at.y_nm}),
+    );
+    apply(
+        &mut session,
+        crate::net_labels::ADD,
+        json!({"sheet":sheet2.id(),"name":"IO_LINK","style":"global","x_nm":s15_p1_at.x_nm,"y_nm":s15_p1_at.y_nm}),
+    );
+    let review2 = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision()})).unwrap();
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":review2["board_update_preview"]["plan_token"]}));
+    {
+        let board_netlist = session.project().unwrap().boards().next().unwrap().netlist().unwrap();
+        assert_eq!(board_netlist.netlist.components.len(), 1);
+        assert_eq!(board_netlist.netlist.components[0].terminals.len(), 1024);
+        assert!(board_netlist.netlist.nets.iter().any(|n| n.name == "IO_LINK"));
+        for row in &board_netlist.netlist.components[0].terminals {
+            assert_eq!(row.pads.as_deref(), Some(&fixture.part.packages["bga"].mapping[&row.terminal][..]));
+        }
+    }
+
+    // 7. Unit removal retains one component and footprint, reports unplaced_unit/UnplacedSymbol, and Undo restores it.
+    let board_target = session.project().unwrap().board_target().unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+    let s15_pad_source =
+        Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&fp_id, s15_p0.number()).unwrap().on_board(board_target.board) });
+    let io0_pad_source =
+        Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&fp_id, io0_p0.number()).unwrap().on_board(board_target.board) });
+    apply(&mut session, DELETE_SYMBOL, json!({"sheet":sheet2.id(),"symbol":supply15_id}));
+    {
+        let project = session.project().unwrap();
+        assert_eq!(project.components().count(), 1);
+        assert_eq!(project.board.footprints().len(), 1);
+        let export = project.netlist().unwrap();
+        assert!(export.findings.iter().any(|f| f["kind"] == "unplaced_unit" && f["unit"] == "supply-15"), "{:?}", export.findings);
+        assert_eq!(project.resolve_counterparts(s15_pad_source).status, Status::UnplacedSymbol);
+        assert_eq!(project.resolve_counterparts(io0_pad_source).status, Status::Resolved);
+    }
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().resolve_counterparts(s15_pad_source).status, Status::Resolved);
+
+    // 8. Definition revision: name-only adoption succeeds; footprint+map revision refuses naive adoption & bad map, then succeeds.
+    let mut part_r2 = fixture.part.clone();
+    part_r2.revision = 2;
+    part_r2.name = "Banked BGA Rev 2".into();
+    docs.insert("parts/banked-bga-r2.json".into(), part_r2.encode().unwrap());
+    session.execute(LOAD, &json!({"source":"bga-review","documents":docs})).unwrap();
+    let adopt_preview = session.execute(PREVIEW_ADOPTION, &json!({"instances":[component_id],"expected_revision":session.revision()})).unwrap();
+    apply(&mut session, APPLY_ADOPTION, json!({"instances":[component_id],"preview":adopt_preview["preview"]}));
+    assert_eq!(session.project().unwrap().components().count(), 1);
+    assert_eq!(session.project().unwrap().board.footprints().len(), 1);
+
+    let mut fp_r2: serde_json::Value = serde_json::from_str(&fixture.footprint_text).unwrap();
+    fp_r2["revision"] = json!(2);
+    fp_r2["pads"][0]["center"]["x_nm"] = json!(fp_r2["pads"][0]["center"]["x_nm"].as_i64().unwrap() + 100_000);
+    docs.insert("footprints/bga-1024-r2.json".into(), fp_r2.to_string());
+    let mut part_r3 = part_r2.clone();
+    part_r3.revision = 3;
+    let pkg_r3 = part_r3.packages.get_mut("bga").unwrap();
+    pkg_r3.footprint.revision = 2;
+    let swapped_a = fixture.plan.pins[0].number.clone();
+    let swapped_b = fixture.plan.pins[1].number.clone();
+    pkg_r3.mapping.insert(swapped_a.clone(), vec![swapped_b.clone()]);
+    pkg_r3.mapping.insert(swapped_b.clone(), vec![swapped_a.clone()]);
+    let expected_r3_map = pkg_r3.mapping.clone();
+    docs.insert("parts/banked-bga-r3.json".into(), part_r3.encode().unwrap());
+    session.execute(LOAD, &json!({"source":"bga-review","documents":docs})).unwrap();
+
+    let adopt_err = session.execute(PREVIEW_ADOPTION, &json!({"instances":[component_id],"expected_revision":session.revision()})).unwrap_err();
+    assert!(adopt_err.to_string().contains("changes part semantics or exact dependencies"), "{adopt_err}");
+
+    let fp_target = json!({"board":board_target.board,"part_instance":component_id});
+    let fp_preview = session.execute(PREVIEW_FOOTPRINT_REVISION, &fp_target).unwrap();
+    let before_fp_rev = session.snapshot().unwrap();
+    let bad_fp_err = session
+        .apply(
+            APPLY_FOOTPRINT_REVISION,
+            &json!({"board":board_target.board,"part_instance":component_id,"expected_revision":session.revision(),
+                "acceptance":fp_preview["acceptance"],"mapping":fixture.part.packages["bga"].mapping}),
+        )
+        .unwrap_err();
+    assert!(bad_fp_err.to_string().contains("declared map"), "{bad_fp_err}");
+    assert!(Arc::ptr_eq(&before_fp_rev, &session.snapshot().unwrap()));
+
+    apply(
+        &mut session,
+        APPLY_FOOTPRINT_REVISION,
+        json!({"board":board_target.board,"part_instance":component_id,"acceptance":fp_preview["acceptance"],"mapping":expected_r3_map}),
+    );
+    assert_eq!(session.project().unwrap().board.footprints()[0].definition_revision, 2);
+    assert_eq!(session.project().unwrap().components().count(), 1);
+    verify_all_1024_counterparts(session.project().unwrap(), &expected_r3_map);
+
+    // 9. Clipboard copy/paste, Undo/Redo, and folder/archive save/reopen preserve identity and all 1,024 mappings.
+    let pre_paste = session.snapshot().unwrap();
+    let copied = session
+        .execute(
+            crate::clipboard::COPY,
+            &json!({"sheet":sheet2.id(),"items":{"symbols":[supply14_id, supply15_id],"wires":[]},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    apply(&mut session, crate::clipboard::PASTE, json!({"sheet":sheet2.id(),"text":copied["clipboard"],"x_nm":101_600_000,"y_nm":0}));
+    assert_eq!(session.project().unwrap().components().count(), 2);
+    let pasted_component = session.project().unwrap().components().find(|c| c.id() != component_id).unwrap().ordinal;
+    let check_paste = |project: &crate::Project| {
+        let assignment = &project.board.assignments[&pasted_component];
+        assert_eq!(assignment.mapping.len(), 1024);
+        for (terminal, pads) in &expected_r3_map {
+            assert_eq!(assignment.mapping[terminal].pads(), pads.as_slice());
+        }
+        assert_eq!(project.board.footprints().len(), 1);
+    };
+    check_paste(session.project().unwrap());
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().components().count(), 1);
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().components().count(), 2);
+    check_paste(session.project().unwrap());
+    session.apply("edit.undo", &json!({})).unwrap();
+    // Undo restores authored data but must not recycle numeric IDs allocated by paste.
+    crate::assert_same_content(&pre_paste, &session.snapshot().unwrap());
+
+    let saved_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened_folder = decode_documents(&saved_docs).unwrap();
+    assert_eq!(encode_documents(reopened_folder.clone()).unwrap(), saved_docs);
+    verify_all_1024_counterparts(&reopened_folder, &expected_r3_map);
+
+    let saved_archive = encode_packed(session.snapshot().unwrap()).unwrap();
+    let reopened_archive = decode_packed(&saved_archive).unwrap().project;
+    assert_eq!(encode_packed(reopened_archive.clone()).unwrap(), saved_archive);
+    verify_all_1024_counterparts(&reopened_archive, &expected_r3_map);
+}
+
+/// Project complete terminal tables through the native limit; duplicate display names are not identities.
+#[test]
+fn pin_map_keeps_every_row_through_the_native_limit() {
+    let docs = documents();
+    let mut symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    let mut footprint = (*crate::board::definition::read_saved(docs["footprints/resistor-0603.json"].as_bytes()).unwrap()).clone();
+    let mut package = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+    let pin = symbol.pins[0].clone();
+    let pad = footprint.pads[0].clone();
+    for count in [128, 1024] {
+        symbol.pins.clear();
+        footprint.pads.clear();
+        package.mapping.clear();
+        for index in 0..count {
+            let number = index.to_string();
+            let land = format!("P{index}");
+            let mut entry = pin.clone();
+            entry.number.clone_from(&number);
+            symbol.pins.push(entry);
+            let mut contact = pad.clone();
+            contact.number.clone_from(&land);
+            footprint.pads.push(contact);
+            package.mapping.insert(number, vec![land]);
+        }
+        let map = package.pin_map(&symbol, &footprint).unwrap();
+        assert_eq!(map.rows.len(), count);
+        for (i, row) in map.rows.iter().enumerate() {
+            assert_eq!(row.terminal, i.to_string());
+            assert_eq!(row.pads, [format!("P{i}")]);
+        }
+        let swap = PinMapEdit {
+            package: "0603".into(),
+            terminal: "0".into(),
+            old_pad: "P0".into(),
+            new_pad: format!("P{}", count - 1),
+            released: ReleasedPad::Swap,
+        };
+        let (swapped, preview) = package.prepare_pin_map(&symbol, &footprint, &swap).unwrap();
+        assert_eq!(preview.changes.len(), 2);
+        assert_eq!(swapped.mapping["0"], [format!("P{}", count - 1)]);
+        assert_eq!(swapped.mapping[&(count - 1).to_string()], ["P0"]);
+    }
+}
+
 /// Fixed part parameters require declared, correctly typed category fields and canonical quantities.
 #[test]
 fn typed_fixed_values_and_uncategorized_parts_have_distinct_meanings() {

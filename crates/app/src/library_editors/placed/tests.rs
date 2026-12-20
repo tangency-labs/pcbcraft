@@ -142,6 +142,26 @@ fn the_next_part_replaces_the_one_in_the_editor_pane() {
     assert_eq!(app.library_editors.documents[&changed].session.snapshot(), edited);
 }
 
+/// Opening a placed part beside an editor that still shows its untouched starter replaces the
+/// starter without a question. An edited starter is work to keep, so it asks.
+#[test]
+fn a_placed_item_replaces_an_untouched_starter_without_asking() {
+    let ctx = Context::default();
+    for edited in [false, true] {
+        let (mut app, _temp, connector, _) = fixture();
+        let schematic = app.views.active.id();
+        app.enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        let starter = app.library_editors.active.unwrap();
+        assert_eq!(panes(&app).len(), 2);
+        if edited {
+            app.library_editors.edit(starter, 0, Action::Delete { objects: vec![1] }).unwrap();
+        }
+        app.request_placed_library_item(&ctx, schematic, Placed::Symbol(connector)).unwrap();
+        assert_eq!(matches!(app.dialog, Dialog::LibraryReplace(_)), edited);
+        assert_eq!(app.library_editors.documents.contains_key(&starter), edited);
+    }
+}
+
 /// Replacing a changed item from the window asks first. Cancel keeps the pane, Keep open keeps
 /// the changes, Discard drops them, and an unchanged item is replaced without a question.
 #[test]

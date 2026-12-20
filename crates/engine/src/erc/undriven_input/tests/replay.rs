@@ -36,7 +36,8 @@ fn many_nets_keep_exact_counts_and_the_first_rows() {
     let report = erc::run(&project, 1);
     let inputs = report.undriven_input().unwrap();
     let outputs = report.multiply_driven().unwrap();
-    assert_eq!((report.total_findings, report.total_errors()), (1024, 512));
+    assert_eq!((report.total_findings, report.total_errors()), (1536, 1024));
+    assert_eq!(report.pin_conflict().unwrap().total_findings, 512);
     assert_eq!((inputs.total_findings, outputs.total_findings, outputs.total_errors), (512, 512, 512));
     assert!(inputs.truncated && outputs.truncated);
     assert_eq!((inputs.findings.len(), outputs.findings.len()), (256, 256));

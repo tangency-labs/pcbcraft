@@ -144,7 +144,8 @@ is not current. A caller adopting a plan later must check the authority again;
 
 `pcb.plan_route` takes `from`, `to` and a copper `layer` UUID, with optional
 `board`, `width_nm`, `posture` (`diagonal` or `orthogonal`), `flipped` (the elbow's
-other leg first), `previous`, `budget` and `expected_revision`. An omitted width
+other leg first), `previous`, `trace` (see [Trace mode](#trace-mode)), `budget` and
+`expected_revision`. An omitted width
 uses the head contact's net-class preference or the board's preferred width; an
 explicit width must satisfy board and applicable class minimums. A given
 `expected_revision` that is not current answers `stale`. `execute` returns
@@ -153,6 +154,52 @@ the revision, history and saved bytes do not change.
 
 The command is in the engine catalog, so headless MCP discovers it. The live
 editor forwards engine commands to its session like other read-only queries.
+
+## Trace mode
+
+In trace mode the route follows the path a pointer traced instead of the shortest
+elbow to the target. Pass the recorded pointer samples between `from` and `to` as
+`trace` (at most 256 points; `from` and `to` are the first and last samples).
+`board::route::trace` and `Session::plan_trace` take the same samples directly.
+
+The samples become a guide in whole nanometres:
+
+1. Repeated and forward-collinear samples merge (preserving reversals so excursions
+   are not erased), and Douglas–Peucker reduction drops samples within a quarter of
+   the track width of their chord, so pointer jitter is not copied as zigzags.
+2. Each remaining chord becomes a 45° elbow. A chord whose elbow corner lies more
+   than half a track width from it is halved until it does not. Each elbow picks the
+   sense that avoids a 180° fold and minimizes the turn against adjacent legs.
+3. Tiny interior legs at sharp corners are absorbed within tolerance, and every
+   corner of 90° or more is mitred with a 45° (or axis) leg cut at most an eighth of
+   the track width back along each side, and never more than a third of either leg.
+   A 135° corner takes two passes.
+
+The guide keeps the trace's first and last points, every leg is horizontal,
+vertical or exactly diagonal, no corner turns by more than 45°, and the guide stays
+within 0.95 track widths of the trace both ways. A guide that would need more than
+256 vertices, or whose folds or corners cannot be represented within those
+invariants, gives `incomplete` without probing; decimate the samples or split the
+stroke.
+
+The planner then follows the guide with the same exact probes as walkaround. A leg
+that is clear is kept as traced. Where the trace crosses other copper or the board
+edge clearance, the route walks round from the last kept point to the next guide
+vertex that is clear in itself, at the effective clearance, and follows the trace
+again from there. It tries at most four such vertices per obstruction; when none is
+reached, the route is `blocked` at the first try's last legal point and names the
+blocking copper. The whole path is confirmed with its complete membership, like a
+walkaround plan. A trace that loops back within its own track spacing keeps its
+longest prefix that a track path may carry and is `blocked` there without a
+blocker. Blocked plans with drawable copper report `adjusted_target`.
+
+Trace mode uses `mode: "walkaround"` and the `diagonal` posture only, and does not
+combine with `previous`; `flipped` does not apply because the trace chooses every
+elbow. Other modes, the `orthogonal` posture or a non-empty `previous` are invalid
+parameters. The same samples, board revision, width and budget give the same
+points on every platform: the guide uses exact integer tests and ranks candidate
+samples only with correctly rounded floating-point operations. A reached plan
+commits through `pcb.add_tracks` as one undo step, exactly like a walkaround plan.
 
 ## Interactive routing
 
@@ -587,9 +634,12 @@ route, and the command turns it into two coupled tracks and checks them.
   pad. With
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
   way. Without them the tracks end beside the centerline's last point, half a pitch to each
-  side; the last entry of each member's `points` is where to continue. Each pad number used
-  by the route must identify one land on its footprint. Preview and commit refuse a number
-  shared by multiple lands.
+  side; the last entry of each member's `points` is where to continue. Where a
+  footprint has several lands with the same number on the route's layer, add `at` to the pad, a
+  point on the copper of the land you mean: `{"footprint": "footprint-1", "pad": "2", "at":
+  {"x_nm": 5525000, "y_nm": 5000000}}`. Without it, preview and commit refuse the number and list
+  a point for each of the first eight lands. On the canvas, the land you click is the one used. Where lands
+  with the same number overlap, click copper that only the one you mean has.
 - **Layer changes.** `layer_changes` lists centerline vertices, after the first and in
   increasing order, where both tracks change copper layer, in the same `{"at", "layer"}` form
   as [`pcb.add_tracks`](#command): the route starts on `layer` and continues on each change's
@@ -678,14 +728,16 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    status-bar message.
 2. Until the next click, the pair starts at the pointer and each track fans out from its pad
    to it. **/** switches whether the tracks converge next to the pads or next to the pair
-   (`start_converge`). Click where the pair should start running together: the click fixes that
-   point and one pitch of the pair leading straight away from the pads, so the next leg can turn.
-   With a corner radius the stub is longer by two radii, so the turns at both of its ends fit.
+   (`start_converge`). Click where the coupled pair should reach: the pair ends at the click, and
+   the join, where the tracks start running together, lies one pitch before it towards the pads,
+   so the next leg can turn at the click. With a corner radius that stub is longer by two radii,
+   so the turns at both of its ends fit. With less room between the pads and the click, the stub
+   takes half of it; a click with no room at all places nothing and says so.
 3. From there the centerline follows the pointer in the single-track posture: a straight leg
    and a 45° leg, swapped with **/**. **Ctrl+/** switches to a horizontal and a vertical leg,
    with 90° corners, and back, as for single tracks. A leg that would turn back on the route by
    more than 90° takes the other order. Click to fix the vertices up to the pointer;
-   **Backspace** removes the last one, the join last of all. Free points snap to the view's
+   **Backspace** removes the last one, the join with its stub last of all. Free points snap to the view's
    grid laid from the midpoint between the points where tracks meet the two pads, normally
    their centres, not from the board origin, so a pair leaves pads whose midpoint is off the
    grid in whole grid steps. A leg whose 45° or straight part would be shorter than half the
@@ -693,13 +745,15 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    a leg that would bend at the last fixed vertex where the arcs have no room runs straight on
    from it first and bends later. **O** switches to a sideways offset: the route keeps its
    direction and steps over to the pointer's line, early or late with **/**. If the pointer is
-   too near for the two bends, the next vertex moves ahead as far as they need. **O** again
+   too near for the two bends, the route runs straight on to the point level with the pointer
+   and steps over once the pointer is far enough ahead; a pointer less than a quarter of the
+   pitch beside the route's line also runs straight on. **O** again
    turns towards the pointer as before. Near the midpoint between a pair of pads the route can
    end on, a free point snaps to it, and near the horizontal or vertical line through that
-   midpoint it snaps onto the line, which is drawn to the midpoint, so the pair runs straight
+   midpoint it snaps onto the line, which is drawn dashed to the midpoint, so the pair runs straight
    into its end pads. The horizontal and vertical lines through the midpoint of the start pads
    snap the same way, so the pair can leave them straight. **Ctrl** turns this snapping off along
-   with the grid.
+   with the grid, and so does **Snap to grid** off in the Grid menu.
 4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline turns to come in centred on the pads, square to the line between
    them, and splits before them, so each track leaves the coupled run with a 45° leg where the
@@ -731,7 +785,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    leg.
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
-the centerline and markers on the pads.
+the centerline and markers on the pads. The route ends at the pointer and never runs past it:
+where a step or corner has no room before the pointer, the route stops short of it, and a click
+places exactly what the preview shows.
 When the command refuses the current centerline, its reason is shown in the status bar and the
 last accepted preview stays dimmed. A clicked vertex stays pending until its check passes.
 **Backspace** cancels a pending click without removing an earlier vertex. A result for an older
@@ -821,6 +877,23 @@ a path.
 - **Spacing.** Neighbouring tracks are `gap_nm` apart, edge to edge, along the whole
   centerline, through 45° and 90° turns too. The bundle is centred on the centerline. Positions round to whole
   nanometres, which can widen a gap by a few nanometres and never narrows one.
+- **Differential pairs.** With `pair_gap_nm` the two nets of each saved differential pair in the bundle
+  lie that far apart, and `gap_nm` separates the pairs and the single nets from each other. The gap
+  within a pair sets its impedance, so it stays the same when you widen `gap_nm`. Pairs and single
+  nets can be mixed, and a pair with one net in the bundle is an ordinary track. The starts of a pair must
+  lie next to each other: with another net between them, or for a pair that needs review, the command
+  refuses and names the pair. Each gap must keep the clearance between its own two nets.
+  `coupled_pairs` in the report lists the pairs and their lanes. Without
+  `pair_gap_nm` every gap is `gap_nm`, also within pairs.
+- **Wider gap around chosen nets.** `wide_starts` lists the nets to lay farther from the others, such as a
+  clock or strobe, by their index in `starts` counted from 0. They get `wide_gap_nm` on both sides in place of
+  `gap_nm`; the two parameters go together. With `pair_gap_nm`, either net of a differential pair stands for
+  the pair: the wide gap goes around it, and the gap within stays `pair_gap_nm`.
+- **Spacing of the starts.** With `keep_start_spacing` neighbouring tracks stay as far apart as their
+  starts, measured across the first segment of the centerline, until they close up in front of their ends.
+  Without it they close up to `gap_nm` right after the starts. Starts closer together than the gap asked
+  for spread to that gap. A pair with `pair_gap_nm` closes up to it about its middle, and the tracks beside it
+  keep their places. `lane_gaps_nm` in the report lists the gaps between the lanes from left to right.
 - **Width.** `width_nm` applies to every track. Without it each net uses its preferred width
   from its net classes or the board rules, so widths can differ within a bundle.
 - **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
@@ -843,7 +916,7 @@ centerline that runs along the row has every start at the same place across the 
 usually refused because the tracks would cross neighbouring pads.
 
 The command refuses, with the board, revision and history unchanged, when a start is on no net,
-two starts share a net, `gap_nm` is below the clearance between two neighbours, a bend is too
+two starts share a net, `gap_nm`, `pair_gap_nm` or `wide_gap_nm` is below the clearance between two neighbours, a bend is too
 short for the width of the bundle, or a track would come within clearance of another track, of
 other copper or of the board edge. The command also refuses when separate sections of the coupled run
 would bring neighbours closer than the requested gap. The message names the nets, the segment or the obstacle. The
@@ -852,9 +925,30 @@ changing anything.
 
 `length_spread_nm` is the difference between the longest and the shortest track; even it out
 with [Length tuning](length-tuning.md). Not yet covered: layer changes within
-the bundle. Two nets of a differential pair belong in [`pcb.route_pair`](#differential-pairs).
+the bundle. To route one differential pair on its own, or with via pairs, use
+[`pcb.route_pair`](#differential-pairs).
+
+### Select a bus for routing
+
+`pcb.resolve_bus_connections` resolves a schematic bus label (for example `D[0..7]` or
+`D[7..0]`) to its board member connections (airwires) and pads in written bus order without
+editing the project. Pass `bus: {"name": "D[0..7]"}` (with optional `sheet` when the same bus
+name appears on more than one sheet) or `bus: {"sheet": "<sheet UUID>", "label": "net-label-N"}`.
+Each member entry reports `name`, `schematic_net`, `board_net`, `status`
+(`matched`, `pending_update`, `unavailable`, or `no_net`), `connections`
+(`{from, to}` with `{footprint, pad, at}`), and `pads` (`{footprint, pad}`). Only the bus's
+own members are returned; nets outside the bus are never included.
+
+Because `pcb.route_bundle` pad joints accept only `{"footprint", "pad"}` and reject extra fields
+such as `at`, do not pass raw `from`/`to` objects verbatim. Use `at` (or footprint identity) to
+orient each chosen airwire consistently so every member's start lies on the start side and its
+end lies on the far side, then project each chosen endpoint to `{"footprint": endpoint.footprint,
+"pad": endpoint.pad}` for `pcb.route_bundle`'s `starts` and `ends` (or pick `{footprint, pad}`
+entries from `pads` in the same start/end order).
 
 ### Interactive group routing
+
+Try [Route a track group](track-group-spacing.md) on a six-resistor practice board to compare track and pair spacing.
 
 **Route › Track group** in the Layout ribbon's Route menu, or **Shift+X**, arms the canvas client of
 `pcb.route_bundle` on the active copper layer. As for a pair, every preview is the command's `dry_run`
@@ -866,22 +960,37 @@ on the view's copper worker, and finishing is one undo step.
    the group then stays as it is. The centerline starts in the middle of the pads and takes the same
    keys as [a pair](#interactive-pair-routing): **/** flips the posture, **Ctrl+/** switches 45° and 90°
    corners, **O** steps sideways, and **.**, **,** or the wheel
-   over the canvas with **Alt** held change the corner radius. A vertex is fixed only once the dry run
+   over the canvas with **Alt** held change the corner radius. **Alt+.** and **Alt+,**, or the wheel
+   with **Alt** and **Shift** held, make the track gap larger and smaller in round numbers, down to the
+   clearance of the picked nets. They never change the gap within a differential pair. As for a pair, the route ends at the
+   pointer and stops short of it where a step has no room. A vertex is fixed only once the dry run
    for that click passes; a refused click, such as one back along the last run, keeps the route as it
    was and shows why.
 3. Click another pad of one of the nets to finish there. Every other net ends on its pad nearest to the
    clicked one, on the same footprint if it has one there. The pads of these nets are outlined once the
-   route has left its start, and a click on a pad of another net is refused with the name of its net. **Enter**, **End** or a double-click finishes
+   route has left its start, and a click on a pad of another net is refused with the name of its net.
+   Near the horizontal or vertical line through the middle of the row of these pads nearest the pointer, a free
+   point snaps onto the line, which is drawn dashed to that middle, so the group runs straight into the row.
+   **Ctrl** turns this off along with the grid, and so does **Snap to grid** off in the Grid menu. **Enter**, **End** or a double-click finishes
    at the last vertex without end pads.
 4. To route a group from both sides, finish the first half beside its last vertex and start the second
    at the other pads. Where tracks of all the nets end in the open side by side on this layer, their ends
    are marked. Near them the route runs to them, in line with the old tracks, and a click finishes there.
-   Where the old tracks lie about as far apart as the **Track gap** would lay the new ones, the new ones
-   take the old half's gap and run straight into them. Others close up or spread to them, up to three
+   Where the old tracks lie about as far apart as the **Track gap**, and the **Pair gap** within pairs, would lay the new ones, the new ones
+   take the old half's gaps and run straight into them. Others close up or spread to them, up to three
    times their own width across. For up to 64 combinations per starting end, the router chooses the tightest group
    across the row. Above that limit it takes the nearest end of each net to the starting end. The nets have to lie in the same order in both halves. Rounded bends
    lay three or more tracks a few nanometres wider apart than the gap, so they cannot meet tracks that
    lie at the clearance; the pointer then says so, and sharp corners meet them.
+
+To keep the tracks as far apart as their start pads until they close up for the end pads, right-click the
+canvas and choose **Keep pad spacing**. It stays on for later groups in this view until you choose it again.
+Pads closer together than **Track gap** spread to that gap. Tracks that their pads keep farther apart than the
+gaps also close up to the open ends of an earlier half.
+
+To give a clock or strobe more room, right-click its start pad and choose **Wider gap around this net**. The
+gap goes on both sides of that net, and of the whole pair for a net of a picked differential pair. A second
+time takes it back.
 
 **Backspace** takes back the last vertex, then the last pad. **Esc** drops the group, and a second
 **Esc** the tool. A group stays on one layer: **V** says so, and changing the active layer drops the
@@ -890,9 +999,22 @@ can vias be ends.
 
 **Track width**, **Track gap** and **Corner radius** take the place of the track and via sizes in the
 ribbon. Each net keeps the width of its own rules until you enter one; the field reads *By net* while
-they differ. The gap starts as the largest clearance of the picked nets. The live MCP targets are
-`toolbar:Route:menu:Track group`, `routing_size:{view}:group_width`, `group_gap` and `group_radius`, and
-the `canvas_menu:{view}:route_bundle:…` rows.
+they differ. The gap starts as the largest clearance of the picked nets. That is the closest the rules
+allow; single-ended buses usually want more room against crosstalk. A chosen gap is kept for later
+groups in this view until the board or its rules change.
+
+While both nets of a saved differential pair are picked, **Pair gap** joins the fields. It is the gap
+within every picked pair and starts as for [the pair tool](#interactive-pair-routing): the larger clearance of
+the two nets, or the largest one over several pairs. **Track gap** is then the space between the pairs
+and other tracks. The tool sends the two as `pair_gap_nm` and `gap_nm`.
+
+While a net has the wider gap, **Wide gap** joins the fields. It is twice the **Track gap**, also when that
+changes, until you enter one, and never less than the **Track gap**. **Alt+.** and **Alt+,** step the
+**Track gap** only.
+
+The live MCP targets are
+`toolbar:Route:menu:Track group`, `routing_size:{view}:group_width`, `group_gap`, `group_pair_gap` (with a
+complete pair only), `group_wide_gap` (with a wider gap only) and `group_radius`, and the `canvas_menu:{view}:route_bundle:…` rows.
 
 ## Measurement
 

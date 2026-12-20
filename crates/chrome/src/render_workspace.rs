@@ -64,7 +64,7 @@ fn layer_row(ui: &mut Ui, id: Id, name: &str, icon: TreeIcon, visible: bool) -> 
 }
 
 /// Geometry categories controlled by the 3D workspace's visibility filters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Visibility {
     pub substrate: bool,
     pub tracks: bool,

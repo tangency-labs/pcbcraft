@@ -65,13 +65,16 @@ pub(crate) struct PanelState {
     pub browser: [bool; 2],
     pub parts: PartsState,
     pub nets: bool,
+    /// Written only while the Comments card is open, so other arrangements keep their saved form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub comments: bool,
     /// Stable presentation slots: Capture/Layout=0, legacy View=1, Analyze/Libraries/Manage=2..4.
     pub ribbon: usize,
 }
 
 impl Default for PanelState {
     fn default() -> Self {
-        Self { properties: properties_default(), browser: [true, false], parts: PartsState::default(), nets: false, ribbon: 0 }
+        Self { properties: properties_default(), browser: [true, false], parts: PartsState::default(), nets: false, comments: false, ribbon: 0 }
     }
 }
 

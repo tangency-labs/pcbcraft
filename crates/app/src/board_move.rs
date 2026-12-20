@@ -73,7 +73,11 @@ struct Draft {
 impl State {
     /// Pending cancellation also owns the current release, preventing a new single-item gesture.
     pub(super) fn active(&self) -> bool {
-        self.draft.is_some() || self.cancelled || self.pending_drag.is_some()
+        self.has_pending_edit() || self.cancelled
+    }
+    /// A cancelled pickup still owns a release, but has no preview left to protect.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.draft.is_some() || self.pending_drag.is_some()
     }
     /// Discard preview geometry while preserving selection and the source project.
     pub(super) fn cancel(&mut self) {
@@ -396,12 +400,45 @@ impl PcbApp {
             ratsnest_nets: view.board.ratsnest_nets.clone(),
             ratsnest_classes: view.board.ratsnest_classes.clone(),
             selection: items.footprints,
+            preview_selection: true,
             ..Default::default()
         };
         state.drawing.select_many(items.drawings);
         state.zones.zone = true;
         state.zones.select_many(items.zones);
         state.tracks.selected = items.tracks.iter().chain(&items.vias).chain(&items.arcs).copied().collect();
+        if self.preferences.hatch_unconfirmed_previews
+            && !Arc::ptr_eq(shown, &original)
+            && let Some(orig_board) = original.board_view(target)
+        {
+            let orig_footprints: std::collections::BTreeMap<_, _> =
+                orig_board.footprints().map(|fp| (fp.id, (fp.position, fp.rotation, fp.bottom))).collect();
+            for fp in board.footprints() {
+                if orig_footprints.get(&fp.id) != Some(&(fp.position, fp.rotation, fp.bottom)) {
+                    state.preview_footprints.insert(fp.id);
+                }
+            }
+            let orig_tracks: std::collections::BTreeMap<_, _> =
+                orig_board.tracks().iter().map(|t| (t.id, (t.start, t.end, t.layer, t.width_nm))).collect();
+            for track in board.tracks() {
+                if orig_tracks.get(&track.id) != Some(&(track.start, track.end, track.layer, track.width_nm)) {
+                    state.preview_tracks.insert(track.id);
+                }
+            }
+            let orig_arcs: std::collections::BTreeMap<_, _> =
+                orig_board.arc_tracks().iter().map(|a| (a.id, (a.center, a.start, a.end, a.direction, a.layer, a.width_nm))).collect();
+            for arc in board.arc_tracks() {
+                if orig_arcs.get(&arc.id) != Some(&(arc.center, arc.start, arc.end, arc.direction, arc.layer, arc.width_nm)) {
+                    state.preview_tracks.insert(arc.id);
+                }
+            }
+            let orig_vias: std::collections::BTreeMap<_, _> = orig_board.vias().iter().map(|v| (v.id, (v.at, v.diameter_nm, v.drill_nm))).collect();
+            for via in board.vias() {
+                if orig_vias.get(&via.id) != Some(&(via.at, via.diameter_nm, via.drill_nm)) {
+                    state.preview_tracks.insert(via.id);
+                }
+            }
+        }
         let _ = crate::board_canvas::show(
             ui,
             board,
@@ -424,6 +461,7 @@ impl PcbApp {
             &self.keymap,
             None,
             None,
+            self.preferences.hatch_unconfirmed_previews,
         );
         view.board.rotate_requested = 0;
         view.board.flip_requested = false;
