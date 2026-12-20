@@ -3,6 +3,7 @@
 mod components;
 mod copper;
 mod gpu;
+mod inspection;
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 mod pick;

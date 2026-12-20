@@ -81,6 +81,36 @@ Live MCP clients control the same 3D render pane through
 `view.set_render_orientation`, `view.fit`, `view.zoom_to_selection`,
 `view.set_render_card`, `view.set_render_visibility` and `view.set_layer`.
 
+## Net Inspector and opacity
+
+Open the [Sensor Node example](../../examples/sensor-node.pc) and display
+**3D render** beside the schematic and PCB Layout. In the 3D **Browser**,
+open **Net Inspector**, search for **SCL** and click its name. You can also
+start from the schematic by pressing **Backtick** over the SCL wire at pin 30.
+
+[![SCL highlighted at PB6/SCL on the schematic, in red and blue on the PCB, and in gold through the vias in 3D.](../book/images/board-3d-net-inspector.png)](../book/images/board-3d-net-inspector.png)
+
+Follow the gold path from the pad on the left. At each via, compare the
+change in height with the change in trace color in PCB Layout. The rest
+of the assembly fades while the net is highlighted. Inner copper layers
+appear temporarily unless you explicitly set their visibility. Choose
+**Clear** in the 3D Browser to restore the normal view.
+
+If the board has unsupported copper such as teardrops, the inspector can show
+**3D net highlighting unavailable** beside the requested net. The preview
+keeps your opacity settings and shows the board without net emphasis.
+
+In **Layers** and **Visibility filters**, click the half-filled circle to open
+the opacity slider or type a percentage. Click the percentage to reopen the
+control. If the row is hidden, show it before editing its opacity.
+Use **Reset** for one row or **Reset all opacity** in either panel menu.
+Each pane keeps its own values. A track at 50% on a layer at 40% has 20%
+opacity before any inspection fading. The eye and checkbox controls hide
+geometry without changing those percentages. These effects use the interactive
+preview and pause ray tracing. They do not change exported geometry. Blind
+and buried via lands follow their layer spans, but the preview does not yet
+model their physical barrel walls.
+
 ## Selection and Zoom to Selection
 
 A desktop 3D render pane shares its board's selection with PCB Layout:
