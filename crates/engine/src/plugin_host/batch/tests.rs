@@ -120,7 +120,10 @@ fn preview_matches_real_steps_and_discards_changes_and_tokens() {
         json!({
             "project":{"created":0,"changed":1,"deleted":0},
             "component":{"created":1,"changed":0,"deleted":0},
-            "symbol":{"created":1,"changed":0,"deleted":0}
+            "symbol":{"created":1,"changed":0,"deleted":0},
+            "wire":{"created":0,"changed":0,"deleted":0},
+            "junction":{"created":0,"changed":0,"deleted":0},
+            "no_connect_end":{"created":0,"changed":0,"deleted":0}
         })
     );
     let token = execute_batch(&mut session, &json!({"dry_run":true,"steps":[{"command":crate::annotation::PREVIEW}]})).unwrap();
@@ -132,6 +135,33 @@ fn preview_matches_real_steps_and_discards_changes_and_tokens() {
     assert_eq!(preview.steps, applied.steps);
     assert!(applied.committed);
     assert_eq!((session.undo.len(), session.redo.len()), (2, 0));
+}
+
+#[test]
+fn preview_counts_wire_splits_and_replaced_free_ends_by_identity() {
+    for (end, created, deleted) in [(38_100_000, 1, 0), (13_970_000, 0, 1)] {
+        let mut session = open_session();
+        let draw = json!({"expected_revision":session.revision(),"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":end,"y_nm":0},"bends":[]});
+        session.apply(crate::DRAW_WIRE, &draw).unwrap();
+        session.execute("project.rename", &json!({"name":"Pending"})).unwrap();
+        session.execute("edit.undo", &json!({})).unwrap();
+        let before = SnapshotState::capture(&session);
+        let mut params = json!({"dry_run":true,"steps":[
+            {"command":PLACE_SYMBOL,"args":{"definition":"resistor","x_nm":19_050_000,"y_nm":0}}
+        ]});
+        let preview = execute_batch(&mut session, &params).unwrap();
+        before.assert_unchanged(&session);
+        let changes = preview.changes.unwrap();
+        assert_eq!(changes["wire"], json!({"created":created,"changed":1,"deleted":0}));
+        assert_eq!(changes["junction"], json!({"created":0,"changed":0,"deleted":deleted}));
+        params["dry_run"] = json!(false);
+        assert!(execute_batch(&mut session, &params).unwrap().committed);
+        let after = session.project().unwrap();
+        let original = &before.project.wires()[0];
+        assert_eq!(after.wires().len(), 1 + created);
+        assert_ne!(after.wires().iter().find(|wire| wire.ordinal == original.ordinal).unwrap(), original);
+        assert_eq!(after.junctions().count(), before.project.junctions().count() - deleted);
+    }
 }
 
 #[test]

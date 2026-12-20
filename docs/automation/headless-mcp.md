@@ -1035,15 +1035,20 @@ this release; live editor sessions do not list it and return `unavailable`).
 - **Preview:** `dry_run` defaults to `false`. With `true`, the same steps and
   final revision checks run, but scratch edits and review tokens are discarded.
   The reply adds `dry_run: true` and `changes` with `{created, changed, deleted}`
-  counts for each of `project` (name), `component` (logical part) and `symbol`
-  (placed unit). These are net differences from the starting snapshot, not the
-  number of commands. `committed` is false; revision, Undo and Redo stay intact.
+  counts for `project` (name), `component` (logical part), `symbol` (placed
+  unit), `wire`, `junction` (including free ends) and `no_connect_end`. These
+  are net differences by ID from the starting snapshot, including wire healing
+  during placement. `committed` is false; revision, Undo and Redo stay intact.
 - **Cancellation:** Send `notifications/cancelled` on CLI stdio with
   `params.requestId` matching the call ID. Cancellation is cooperative: the
   current command can finish, but cancellation observed before publication
   discards the batch. The `cancelled` error's `details` includes `committed: false`,
   `steps` with the completed results and `not_run` suffix, and `stopped_at`
   (first unrun zero-based index, or the step count at the publication boundary).
+  If another frame arrives while all four input queue slots are full, the
+  reader cancels outstanding batches before waiting for space, since it cannot
+  read further cancellation notices while blocked. Send calls sequentially to
+  avoid this overload cancellation. Replies remain in request order.
 - **Bounded result:** `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}`.
   Each step's `result` (or `error`) is capped at 4 KiB (`4096` bytes) and the
   total batch reply payload at 256 KiB (`262144` bytes); oversized step results

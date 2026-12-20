@@ -252,8 +252,8 @@ fn run_parsed(
     }
 }
 
-/// The allowlist edits project metadata, logical components and symbol placements.
-/// Count final differences by stable ID, not intermediate writes or derived caches.
+/// Placement can heal wiring on the addressed sheet. Compare authored objects
+/// across all sheets by stable ID, not intermediate writes or derived caches.
 fn preview_changes(tx: &super::Transaction) -> Option<Value> {
     fn counts<'a, T: PartialEq + 'a>(before: impl Iterator<Item = (u64, &'a T)>, after: impl Iterator<Item = (u64, &'a T)>) -> Value {
         let mut old: std::collections::BTreeMap<_, _> = before.collect();
@@ -267,6 +267,15 @@ fn preview_changes(tx: &super::Transaction) -> Option<Value> {
         }
         json!({"created": created, "changed": changed, "deleted": old.len()})
     }
+    fn wires(project: &crate::Project) -> impl Iterator<Item = (u64, &crate::Wire)> {
+        project.sheets.iter().flat_map(|sheet| sheet.wires.iter()).map(|wire| (wire.ordinal, wire))
+    }
+    fn junctions(project: &crate::Project) -> impl Iterator<Item = (u64, &crate::Point)> {
+        project.sheets.iter().flat_map(|sheet| sheet.junctions.iter()).map(|(&id, point)| (id, point))
+    }
+    fn no_connect_ends(project: &crate::Project) -> impl Iterator<Item = (u64, &u64)> {
+        project.sheets.iter().flat_map(|sheet| sheet.no_connect_ends.iter()).map(|id| (*id, id))
+    }
     let before = &tx.base;
     // A missing candidate is rejected by adopt, never a successful preview.
     let after = tx.scratch.project()?;
@@ -274,6 +283,9 @@ fn preview_changes(tx: &super::Transaction) -> Option<Value> {
         "project": {"created": 0, "changed": usize::from(before.name != after.name), "deleted": 0},
         "component": counts(before.components().map(|p| (p.ordinal, p)), after.components().map(|p| (p.ordinal, p))),
         "symbol": counts(before.all_symbols().map(|s| (s.ordinal, s)), after.all_symbols().map(|s| (s.ordinal, s))),
+        "wire": counts(wires(before), wires(after)),
+        "junction": counts(junctions(before), junctions(after)),
+        "no_connect_end": counts(no_connect_ends(before), no_connect_ends(after)),
     }))
 }
 

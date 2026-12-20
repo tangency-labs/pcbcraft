@@ -102,16 +102,29 @@ fn cancellation_reaches_in_flight_mcp_request_by_id() {
         json!({"jsonrpc":"2.0","id":"batch","method":"tools/call","params":{"name":EXECUTE_BATCH,"arguments":{"steps":[{"command":INSPECT_SHEET}]}}});
     let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"batch"}});
     for timed in [false, true] {
-        let (send, recv) = mpsc::channel();
-        let mut s = Server::new(Box::new(WaitingBackend(send)));
-        if timed {
-            s = s.with_timing(crate::timing::TimingSink::memory().0);
+        for pings in [0, 5] {
+            let (send, recv) = mpsc::channel();
+            let mut s = Server::new(Box::new(WaitingBackend(send)));
+            if timed {
+                s = s.with_timing(crate::timing::TimingSink::memory().0);
+            }
+            let mut tail = String::new();
+            for id in 0..pings {
+                tail.push_str(&json!({"jsonrpc":"2.0","id":id,"method":"ping"}).to_string());
+                tail.push('\n');
+            }
+            tail.push_str(&format!("{cancel}\n"));
+            let input = Cursor::new(format!("{request}\n")).chain(AfterStart(recv, Cursor::new(tail.into_bytes())));
+            let mut out = Vec::new();
+            s.serve_cancellable(BufReader::new(input), &mut out).unwrap();
+            let mut replies = serde_json::Deserializer::from_slice(&out).into_iter::<Value>();
+            let reply = replies.next().unwrap().unwrap();
+            assert_eq!(reply["result"]["structuredContent"]["error"]["code"], "cancelled");
+            for id in 0..pings {
+                assert_eq!(replies.next().unwrap().unwrap()["id"], id);
+            }
+            assert!(replies.next().is_none());
         }
-        let input = Cursor::new(format!("{request}\n")).chain(AfterStart(recv, Cursor::new(format!("{cancel}\n").into_bytes())));
-        let mut out = Vec::new();
-        s.serve_cancellable(BufReader::new(input), &mut out).unwrap();
-        let reply: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(reply["result"]["structuredContent"]["error"]["code"], "cancelled");
     }
 }
 

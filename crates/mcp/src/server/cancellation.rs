@@ -96,8 +96,22 @@ impl Server {
                     (frame, None)
                 };
                 let flags = requests.register(&frame);
-                if send.send((frame, timing, flags)).is_err() {
-                    break;
+                match send.try_send((frame, timing, flags)) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    Err(mpsc::TrySendError::Full(pending)) => {
+                        // Backpressure would hide subsequent cancellations from every
+                        // outstanding batch. Fail closed before blocking, but retain
+                        // the frames so each request still gets its ordered reply.
+                        for (_, flag) in &requests.0 {
+                            if let Some(flag) = flag.upgrade() {
+                                flag.store(true, Ordering::Release);
+                            }
+                        }
+                        if send.send(pending).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             Ok(())
