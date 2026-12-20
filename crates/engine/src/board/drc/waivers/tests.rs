@@ -274,8 +274,16 @@ fn hole_waivers_distinguish_minimum_from_maximum_before_tolerance() {
         let at = Point { x_nm: 0, y_nm: 0 };
         let items = vec!["footprint-1:2".to_owned()];
         let measure = |value| Some(Measure { value, limit: 400_000, gap_limit: None, layer: None, crosses: false });
-        let finding =
-            |value| Violation { kind, message: String::new(), at, items: items.clone(), clearance: None, nets: Vec::new(), measure: measure(value) };
+        let finding = |value| Violation {
+            origin: Default::default(),
+            kind,
+            message: String::new(),
+            at,
+            items: items.clone(),
+            clearance: None,
+            nets: Vec::new(),
+            measure: measure(value),
+        };
         for sign in [-1, 1] {
             let waiver =
                 Waiver { id: Uuid::from_u128(1), kind, items: items.clone(), measure: measure(400_000 + sign * 50), at, reason: "Accepted".into() };

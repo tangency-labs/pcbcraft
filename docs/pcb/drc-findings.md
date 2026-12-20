@@ -57,6 +57,8 @@ Do not floor it or use the rounded pair to rerun the decision.
 | `min_track_width_nm`, `min_annular_ring_nm` | Minimum width (including hatch lines) or radial copper. |
 | `min_via_diameter_nm`, `min_via_drill_nm` | Lower bound: value must be at least the limit. |
 | `max_via_diameter_nm`, `max_via_drill_nm`, `max_distance_nm` | Upper bound: value must be at most the limit. |
+| `min_plated_drill_nm`, `min_plated_slot_width_nm`, `min_non_plated_drill_nm`, `min_non_plated_slot_width_nm` | Minimum hole diameter or slot width, not slot length. |
+| `max_plated_drill_nm`, `max_plated_slot_width_nm`, `max_non_plated_drill_nm`, `max_non_plated_slot_width_nm` | Maximum hole diameter or slot width. Only plated holes and slots can use `class_rules`; non-plated limits use `sources`. |
 | `length_nm` | Maximum parallel run length where spacing is below `measure.gap_limit` (nm). |
 | `min_thermal_spokes` | Minimum number of connecting spokes on this layer. |
 

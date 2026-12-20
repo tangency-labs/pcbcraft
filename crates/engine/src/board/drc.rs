@@ -1201,7 +1201,7 @@ impl BoardView<'_> {
                 return;
             };
             let measure = Some(Measure::new(value_nm as f64, if value_nm < bounds.0 { bounds.0 } else { bounds.1 }));
-            found.push(Violation { kind, message, at, items: vec![item], clearance: None, nets: Vec::new(), measure });
+            found.push(Violation { origin: Origin::Standard, kind, message, at, items: vec![item], clearance: None, nets: Vec::new(), measure });
         };
         for footprint in &self.project().board.footprints {
             let Some(definition) = self.project().board.definition_for(footprint) else { continue };

@@ -547,7 +547,7 @@ fn ambiguous_meeting_outlines_report_ambiguity_with_drawing_ids() {
 }
 /// Build a validated library footprint holding plated circular drills, a plated slot, an SMD pad,
 /// non-plated circular holes and non-plated mechanical slots, and place it on a board.
-fn mixed_holes_board(setup_layers: bool) -> Session {
+pub(super) fn mixed_holes_board(setup_layers: bool) -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     if setup_layers {

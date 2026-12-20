@@ -85,6 +85,10 @@
         "track_width",
         "via_diameter",
         "via_drill",
+        "plated_drill",
+        "plated_slot_width",
+        "non_plated_drill",
+        "non_plated_slot_width",
         "annular_ring",
         "hole_to_hole",
         "hole_to_copper",
@@ -371,6 +375,46 @@
         },
         {
           "properties": {
+            "kind": {"const": "plated_drill"},
+            "rule_id": {"enum": ["min_plated_drill_nm", "max_plated_drill_nm"]},
+            "rule_source": {"enum": ["sources", "class_rules"]},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "plated_slot_width"},
+            "rule_id": {"enum": ["min_plated_slot_width_nm", "max_plated_slot_width_nm"]},
+            "rule_source": {"enum": ["sources", "class_rules"]},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "non_plated_drill"},
+            "rule_id": {"enum": ["min_non_plated_drill_nm", "max_non_plated_drill_nm"]},
+            "rule_source": {"const": "sources"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "non_plated_slot_width"},
+            "rule_id": {"enum": ["min_non_plated_slot_width_nm", "max_non_plated_slot_width_nm"]},
+            "rule_source": {"const": "sources"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
             "kind": {"const": "annular_ring"},
             "rule_id": {"const": "min_annular_ring_nm"},
             "rule_source": {"enum": ["sources", "class_rules"]},
@@ -501,6 +545,14 @@
         "max_via_diameter_nm": {"type": "integer", "minimum": 0},
         "min_via_drill_nm": {"type": "integer", "minimum": 0},
         "max_via_drill_nm": {"type": "integer", "minimum": 0},
+        "min_plated_drill_nm": {"type": "integer", "minimum": 0},
+        "max_plated_drill_nm": {"type": "integer", "minimum": 0},
+        "min_plated_slot_width_nm": {"type": "integer", "minimum": 0},
+        "max_plated_slot_width_nm": {"type": "integer", "minimum": 0},
+        "min_non_plated_drill_nm": {"type": "integer", "minimum": 0},
+        "max_non_plated_drill_nm": {"type": "integer", "minimum": 0},
+        "min_non_plated_slot_width_nm": {"type": "integer", "minimum": 0},
+        "max_non_plated_slot_width_nm": {"type": "integer", "minimum": 0},
         "preferred_track_width_nm": {"type": "integer", "minimum": 0},
         "preferred_via_diameter_nm": {"type": "integer", "minimum": 0},
         "preferred_via_drill_nm": {"type": "integer", "minimum": 0}
@@ -517,7 +569,15 @@
         "max_via_drill_nm",
         "preferred_track_width_nm",
         "preferred_via_diameter_nm",
-        "preferred_via_drill_nm"
+        "preferred_via_drill_nm",
+        "min_plated_drill_nm",
+        "max_plated_drill_nm",
+        "min_plated_slot_width_nm",
+        "max_plated_slot_width_nm",
+        "min_non_plated_drill_nm",
+        "max_non_plated_drill_nm",
+        "min_non_plated_slot_width_nm",
+        "max_non_plated_slot_width_nm"
       ]
     },
     "sources": {
@@ -531,6 +591,14 @@
         "max_via_diameter_nm": {"$ref": "#/$defs/source"},
         "min_via_drill_nm": {"$ref": "#/$defs/source"},
         "max_via_drill_nm": {"$ref": "#/$defs/source"},
+        "min_plated_drill_nm": {"$ref": "#/$defs/source"},
+        "max_plated_drill_nm": {"$ref": "#/$defs/source"},
+        "min_plated_slot_width_nm": {"$ref": "#/$defs/source"},
+        "max_plated_slot_width_nm": {"$ref": "#/$defs/source"},
+        "min_non_plated_drill_nm": {"$ref": "#/$defs/source"},
+        "max_non_plated_drill_nm": {"$ref": "#/$defs/source"},
+        "min_non_plated_slot_width_nm": {"$ref": "#/$defs/source"},
+        "max_non_plated_slot_width_nm": {"$ref": "#/$defs/source"},
         "preferred_track_width_nm": {"$ref": "#/$defs/source"},
         "preferred_via_diameter_nm": {"$ref": "#/$defs/source"},
         "preferred_via_drill_nm": {"$ref": "#/$defs/source"},
@@ -550,7 +618,15 @@
         "max_via_drill_nm",
         "preferred_track_width_nm",
         "preferred_via_diameter_nm",
-        "preferred_via_drill_nm"
+        "preferred_via_drill_nm",
+        "min_plated_drill_nm",
+        "max_plated_drill_nm",
+        "min_plated_slot_width_nm",
+        "max_plated_slot_width_nm",
+        "min_non_plated_drill_nm",
+        "max_non_plated_drill_nm",
+        "min_non_plated_slot_width_nm",
+        "max_non_plated_slot_width_nm"
       ]
     },
     "run": {
@@ -617,6 +693,10 @@
             "track_width": {"type": "integer", "minimum": 0},
             "via_diameter": {"type": "integer", "minimum": 0},
             "via_drill": {"type": "integer", "minimum": 0},
+            "plated_drill": {"type": "integer", "minimum": 0},
+            "plated_slot_width": {"type": "integer", "minimum": 0},
+            "non_plated_drill": {"type": "integer", "minimum": 0},
+            "non_plated_slot_width": {"type": "integer", "minimum": 0},
             "annular_ring": {"type": "integer", "minimum": 0},
             "hole_to_hole": {"type": "integer", "minimum": 0},
             "hole_to_copper": {"type": "integer", "minimum": 0},

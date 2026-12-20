@@ -16,11 +16,15 @@ pub(crate) enum Origin {
 }
 
 impl Violation {
-    /// Both via dimensions are integers in the board coordinate range. The checker
-    /// records the actual missed endpoint, even when class bounds conflict.
+    /// Via and hole dimensions are integral. Compare with the endpoint actually
+    /// missed, even when class bounds conflict.
+    fn below_limit(&self) -> bool {
+        self.measure.is_some_and(|m| m.value < m.limit)
+    }
+
     fn property(&self) -> Option<Property> {
         use Property::*;
-        let below = self.measure.is_some_and(|m| m.value < m.limit);
+        let below = self.below_limit();
         Some(match self.kind {
             Kind::Clearance => ClearanceNm,
             Kind::EdgeClearance => EdgeClearanceNm,
@@ -30,6 +34,10 @@ impl Violation {
             Kind::ViaDiameter => MaxViaDiameterNm,
             Kind::ViaDrill if below => MinViaDrillNm,
             Kind::ViaDrill => MaxViaDrillNm,
+            Kind::PlatedDrill if below => MinPlatedDrillNm,
+            Kind::PlatedDrill => MaxPlatedDrillNm,
+            Kind::PlatedSlotWidth if below => MinPlatedSlotWidthNm,
+            Kind::PlatedSlotWidth => MaxPlatedSlotWidthNm,
             _ => return None,
         })
     }
@@ -37,20 +45,8 @@ impl Violation {
     /// Resolve the source label only for retained findings. Equal board and class
     /// bounds still have a valid board source; all contributions remain in class_rules.
     pub(super) fn identify(&mut self, rules: Rules) {
-        use Property::*;
         let (Some(property), Some(m)) = (self.property(), self.measure) else { return };
-        let baseline = match property {
-            ClearanceNm => rules.clearance_nm,
-            EdgeClearanceNm => rules.edge_clearance_nm,
-            MinTrackWidthNm => rules.min_track_width_nm,
-            MinAnnularRingNm => rules.min_annular_ring_nm,
-            MinViaDiameterNm => rules.min_via_diameter_nm,
-            MaxViaDiameterNm => rules.max_via_diameter_nm,
-            MinViaDrillNm => rules.min_via_drill_nm,
-            MaxViaDrillNm => rules.max_via_drill_nm,
-            _ => return,
-        };
-        if m.limit == baseline {
+        if m.limit == property.value(&rules) {
             self.origin = Origin::Standard;
         } else if self.origin != Origin::Pad {
             self.origin = Origin::Class;
@@ -58,10 +54,11 @@ impl Violation {
     }
 
     fn rule(&self) -> Option<(&'static str, &'static str)> {
+        use crate::board::rules::Field;
         use Kind::*;
         let implicit = |id| (id, "implicit");
         Some(match self.kind {
-            Clearance | EdgeClearance | TrackWidth | AnnularRing | ViaDiameter | ViaDrill => {
+            Clearance | EdgeClearance | TrackWidth | AnnularRing | ViaDiameter | ViaDrill | PlatedDrill | PlatedSlotWidth => {
                 let source = match self.origin {
                     Origin::Pad => "pad",
                     Origin::Class => "class_rules",
@@ -70,6 +67,10 @@ impl Violation {
                 };
                 (self.property()?.as_str(), source)
             }
+            NonPlatedDrill if self.below_limit() => (Field::MinNonPlatedDrillNm.as_str(), "sources"),
+            NonPlatedDrill => (Field::MaxNonPlatedDrillNm.as_str(), "sources"),
+            NonPlatedSlotWidth if self.below_limit() => (Field::MinNonPlatedSlotWidthNm.as_str(), "sources"),
+            NonPlatedSlotWidth => (Field::MaxNonPlatedSlotWidthNm.as_str(), "sources"),
             HoleToHole => ("hole_to_hole_nm", "sources"),
             HoleToCopper => ("hole_to_copper_nm", "sources"),
             MaskSliver => ("min_mask_sliver_nm", "sources"),

@@ -204,6 +204,32 @@ fn zone_and_outline_reports() -> Vec<Report> {
     vec![stricter, unfilled, disconnected, unavailable, ambiguous]
 }
 
+/// The first terminal has both a 6 mm drill and a 0.5 mm slot on different pads.
+fn hole_reports() -> [Report; 3] {
+    let mut s = super::tests::mixed_holes_board(true);
+    let ranges = report(
+        &mut s,
+        json!({
+            "min_plated_drill_nm":400_000, "max_plated_drill_nm":5_000_000,
+            "min_plated_slot_width_nm":600_000,
+            "min_non_plated_drill_nm":300_000, "max_non_plated_drill_nm":6_000_000,
+            "min_non_plated_slot_width_nm":500_000, "max_non_plated_slot_width_nm":4_000_000
+        }),
+    );
+    let narrow = report(&mut s, json!({"max_plated_slot_width_nm":400_000}));
+    let pin = s.project().unwrap().symbols()[0].pins()[0];
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"SHIELD","style":"global","x_nm":pin.x_nm,"y_nm":pin.y_nm}));
+    let id = class(&mut s, "Shield holes", json!({"max_plated_drill_nm":4_000_000,"min_plated_slot_width_nm":700_000}));
+    assign(&mut s, &[id]);
+    let classified = report(&mut s, json!({"max_plated_drill_nm":5_000_000,"min_plated_slot_width_nm":600_000}));
+    for (kind, limit) in [(Kind::PlatedDrill, 4_000_000), (Kind::PlatedSlotWidth, 700_000)] {
+        let row = classified.violations.iter().find(|v| v.kind == kind).unwrap();
+        assert_eq!(row.measure.unwrap().limit, limit);
+        assert_eq!(json!(row)["rule_source"], "class_rules");
+    }
+    [ranges, narrow, classified]
+}
+
 /// Commands construct the fixtures; unavailable class policy and conflicting via geometry are
 /// fault-injected only after valid construction, since commands refuse those inconsistent states.
 fn fixtures() -> Vec<Report> {
@@ -263,6 +289,7 @@ fn fixtures() -> Vec<Report> {
     assert!(finding.message.contains("Unknown net class"), "{}", finding.message);
     reports.push(unavailable);
     reports.extend(via_reports());
+    reports.extend(hole_reports());
     reports.push(unsupported_geometry_report());
     reports.extend(zone_and_outline_reports());
 
@@ -345,6 +372,7 @@ pub(super) fn validate_report(report: &Value) {
 fn every_kind_has_a_valid_serialized_fixture() {
     let mut covered = BTreeSet::new();
     let mut via_rules = BTreeSet::new();
+    let mut hole_rules = BTreeSet::new();
     for report in fixtures() {
         let envelope = json!({"revision":0,"design_check":report});
         draft2020_12::validate(schema(), &envelope).unwrap();
@@ -364,6 +392,18 @@ fn every_kind_has_a_valid_serialized_fixture() {
                         assert_eq!(row["rule_source"], "class_rules");
                     }
                 }
+                Kind::PlatedDrill | Kind::PlatedSlotWidth | Kind::NonPlatedDrill | Kind::NonPlatedSlotWidth => {
+                    let m = finding.measure.unwrap();
+                    let bound = if m.value < m.limit { "min" } else { "max" };
+                    assert_eq!(id, format!("{bound}_{}_nm", row["kind"].as_str().unwrap()));
+                    if row["rule_source"] == "sources" {
+                        assert_eq!(envelope["design_check"]["rules"][id], m.limit);
+                        hole_rules.insert(id.to_owned());
+                    } else {
+                        let effective = report.class_rules.as_ref().unwrap().limits_for(&finding.items[0], report.rules);
+                        assert_eq!(json!(effective)[id], m.limit);
+                    }
+                }
                 Kind::ThermalSpokes => {
                     assert_eq!(row["measure"]["value"], 1);
                     assert_eq!(row["measure"]["limit"], 2);
@@ -378,6 +418,7 @@ fn every_kind_has_a_valid_serialized_fixture() {
             }
         }
     }
+    assert_eq!(hole_rules, crate::board::rules::HOLE_DRILL_LIMIT_FIELDS.iter().map(|id| (*id).to_owned()).collect());
     assert_eq!(covered, Kind::ALL.into_iter().collect());
     let declared: Vec<Kind> = serde_json::from_value(schema()["$defs"]["kind"]["enum"].clone()).unwrap();
     assert_eq!(declared.len(), Kind::ALL.len());
