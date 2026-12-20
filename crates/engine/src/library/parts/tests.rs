@@ -593,7 +593,7 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
     session.execute(LOAD, &json!({"source":"bga-review","documents":docs})).unwrap();
 
     let adopt_err = session.execute(PREVIEW_ADOPTION, &json!({"instances":[component_id],"expected_revision":session.revision()})).unwrap_err();
-    assert!(adopt_err.to_string().contains("only a name change is supported"), "{adopt_err}");
+    assert!(adopt_err.to_string().contains("changes part semantics or exact dependencies"), "{adopt_err}");
 
     let fp_target = json!({"board":board_target.board,"part_instance":component_id});
     let fp_preview = session.execute(PREVIEW_FOOTPRINT_REVISION, &fp_target).unwrap();
