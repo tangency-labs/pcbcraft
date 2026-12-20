@@ -619,6 +619,9 @@ impl PcbApp {
             Dialog::LabelPins(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::NetJoin(review) => {
+                self.views.bind(review.source.view());
+            }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -626,6 +629,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::OutlineCorners(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::Fanout(edit) => {
                 self.views.bind(edit.source.view());
             }
             Dialog::StraightenTracks(edit) => {
@@ -639,6 +645,9 @@ impl PcbApp {
             }
             Dialog::ArtworkImport(edit) => {
                 self.views.bind(edit.view);
+            }
+            Dialog::Decoupling(edit) => {
+                self.views.bind(edit.view());
             }
             Dialog::OutlinePreview { view, .. } => {
                 self.views.bind(*view);

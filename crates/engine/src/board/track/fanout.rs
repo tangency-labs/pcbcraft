@@ -326,10 +326,21 @@ struct Planner<'q> {
     /// rather than refused.
     transitions: BTreeMap<usize, Vec<usize>>,
     values: super::super::rules::Values,
-    /// The zone fill of the snapshot, resolved on first use by [`Planner::reaches_plane`].
-    fill: Option<Arc<super::super::fill::Fill>>,
+    /// The zone fill of the snapshot, or why it failed. Supplied by the host's worker, or
+    /// resolved on first use by [`Planner::reaches_plane`].
+    fill: Option<ZoneFill>,
     /// The copper-edit job's cancellation, sampled inside the fill computed for this request.
     canceled: &'q AtomicBool,
+}
+
+/// A calculated zone fill, or why the zones could not be filled.
+type ZoneFill = Result<Arc<super::super::fill::Fill>, String>;
+
+/// Whether the board has a zone on an inner copper layer, which a fan-out may have to fill.
+pub(super) fn has_plane(view: BoardView<'_>) -> bool {
+    let inner: BTreeSet<_> =
+        view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper && layer.side.is_none()).map(|layer| layer.id).collect();
+    view.zones().iter().any(|zone| zone.layers.iter().any(|layer| inner.contains(layer)))
 }
 
 impl<'q> Planner<'q> {
@@ -409,13 +420,23 @@ impl<'q> Planner<'q> {
             return Ok(false);
         }
         let fill = match &self.fill {
-            Some(fill) => fill.clone(),
+            Some(Ok(fill)) => fill.clone(),
+            // The board's own fill can have become ready since the worker's attempt failed.
+            // It is kept, so that later pads are planned on the same one.
+            Some(Err(error)) => match view.filled_zones() {
+                Some(Ok(fill)) => {
+                    self.fill = Some(Ok(fill.clone()));
+                    fill
+                }
+                _ => return Err(CommandError::Unavailable(error.clone())),
+            },
             None => {
                 let fill = match view.filled_zones() {
                     Some(Ok(fill)) => fill,
                     _ => super::super::fill::compute_cancellable(view, Some(self.canceled), &mut fill_progress).map_err(CommandError::Unavailable)?,
                 };
-                self.fill.insert(fill).clone()
+                self.fill = Some(Ok(fill.clone()));
+                fill
             }
         };
         for (object, zone, layers) in candidates {
@@ -650,6 +671,7 @@ fn through_via(at: Point, diameter_nm: i64, drill_nm: i64) -> Result<Via, Comman
         net_assignment: None,
         locked: false,
         protection: None,
+        span: None,
         at,
         diameter_nm,
         drill_nm,
@@ -718,16 +740,18 @@ fn direction_name(direction: [i64; 2]) -> &'static str {
 /// candidate. The report names each fanned pad's via and stub, and each refused pad's reason;
 /// created IDs are reported only when the edit is applied. Each candidate spot is one yielded
 /// work unit; a zone fill computed for the plane check runs inside one unit and stops early when
-/// `canceled` is set.
+/// `canceled` is set. A supplied `fill` of the same snapshot is used instead of computing one.
 async fn prepare(
     project: &Project,
     target: BoardTarget,
     query: &ClearanceQuery,
     params: &Value,
     canceled: &AtomicBool,
+    fill: Option<ZoneFill>,
 ) -> Result<Prepared, CommandError> {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let mut planner = Planner::new(query, view, canceled)?;
+    planner.fill = fill;
     if planner.outline.polygons.is_empty() {
         return Err(CommandError::Unavailable("Fan-out needs a closed Board Outline.".into()));
     }
@@ -750,25 +774,34 @@ async fn prepare(
         }
     }
     let apply = !request.dry_run && !fanned.is_empty() && !(request.all_or_nothing && !refused.is_empty());
-    let rows: Vec<_> = fanned
+    let mut rows: Vec<_> = fanned
         .iter()
         .map(|done| {
-            let mut row = json!({
+            json!({
                 "pad":{"footprint":done.pad.0,"pad":done.pad.1},
                 "net":done.net,
                 "net_id":done.net_id,
                 "direction":direction_name(done.direction),
                 "via":{"at":done.via.at,"diameter_nm":done.via.diameter_nm,"drill_nm":done.via.drill_nm},
                 "stub":{"layer":done.stub.layer,"start":done.stub.start,"end":done.stub.end,"width_nm":done.stub.width_nm},
-            });
-            if apply {
-                row["via_id"] = json!(done.via.id);
-                row["track_ids"] = json!([done.stub.id]);
-            }
-            row
+            })
         })
         .collect();
+    // Bind review to the ordered placements and refusals, not to fresh IDs or the dry-run flag.
+    use sha2::{Digest, Sha256};
+    // A blocked candidate can name a freshly generated obstacle in the planning overlay.
+    let refusals: Vec<_> = refused.iter().map(|row| (&row["pad"], &row["net_id"], &row["reason"])).collect();
+    let proposal =
+        serde_json::to_vec(&(target.board, request.all_or_nothing, &rows, refusals)).map_err(|error| CommandError::Unavailable(error.to_string()))?;
+    let proposal_hash = format!("{:x}", Sha256::digest(proposal));
+    if apply {
+        for (row, done) in rows.iter_mut().zip(&fanned) {
+            row["via_id"] = json!(done.via.id);
+            row["track_ids"] = json!([done.stub.id]);
+        }
+    }
     let report = json!({
+        "proposal_hash":proposal_hash,
         "board":target.board,
         "dry_run":request.dry_run,
         "all_or_nothing":request.all_or_nothing,
@@ -808,7 +841,8 @@ pub(super) struct Planning {
 impl Planning {
     /// Capture only owned inputs; the first planning unit runs when polled. `canceled` is the
     /// owning job's cancellation: a set flag stops a zone fill computed inside a planning unit,
-    /// which then returns an unavailable error for the job to discard.
+    /// which then returns an unavailable error for the job to discard. `fill` is the snapshot's
+    /// zone fill when the host already had a worker calculate it.
     pub(super) fn new(
         snapshot: Arc<Project>,
         target: BoardTarget,
@@ -816,11 +850,12 @@ impl Planning {
         params: Arc<Value>,
         canceled: Arc<AtomicBool>,
         command: &str,
+        fill: Option<ZoneFill>,
     ) -> Self {
         if command == ESCAPE_PADS {
             return Self { work: Box::pin(async move { escape::prepare(&snapshot, target, &query, &params, &canceled).await }), completed: 0 };
         }
-        Self { work: Box::pin(async move { prepare(&snapshot, target, &query, &params, &canceled).await }), completed: 0 }
+        Self { work: Box::pin(async move { prepare(&snapshot, target, &query, &params, &canceled, fill).await }), completed: 0 }
     }
 
     /// Consume at most `budget` yields across address resolution, picks and candidate checks.

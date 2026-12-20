@@ -72,8 +72,10 @@ commands](../automation/board-commands.md#intentional-no-connect-targets)).
 including when MCP requests `inspect:false`; both commands use project-owned
 terminal or junction addresses. GUI and MCP share the same engine edits and
 check implementation. The check is also the first rule of the ERC rule registry:
-`schematic.run_erc` evaluates it unchanged, with the same finding keys, and
+`schematic.run_erc` evaluates it with the same finding keys, and
 `schematic.check_no_connects` evaluates only that rule with its original response.
+`schematic.run_erc` leaves out findings that an [ERC waiver](erc-waivers.md) accepts;
+`schematic.check_no_connects` ignores waivers and reports them.
 The second rule, `bus`, checks bus names and bus entries; see
 [bus wires and entries](net-labels.md#bus-wires-and-entries).
 

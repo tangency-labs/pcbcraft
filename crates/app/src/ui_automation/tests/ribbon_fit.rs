@@ -161,10 +161,15 @@ fn track_group_fields_and_menu_are_live_targets() {
         let fields = listed(&mut h, &format!("routing_size:{view}:"));
         let names: Vec<_> = fields.visible.iter().map(|(name, _)| name.clone()).collect();
         assert_eq!(names, ["group_width", "group_gap", "group_radius"].map(|kind| format!("routing_size:{view}:{kind}")), "at {width}");
-        command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
-        assert_eq!(finish(&mut h)["state"], "completed");
-        h.run();
-        click_handle(&mut h, &format!("canvas_menu:{view}:route_bundle:Cancel"));
+        for row in ["Keep pad spacing", "Cancel"] {
+            command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+            let rows = listed(&mut h, &format!("canvas_menu:{view}:route_bundle:"));
+            let wider = format!("canvas_menu:{view}:route_bundle:Wider gap around this net");
+            assert!(rows.visible.iter().any(|(name, _)| *name == wider), "shown away from a pad as well");
+            click_handle(&mut h, &format!("canvas_menu:{view}:route_bundle:{row}"));
+        }
         assert!(!h.state().views.active.board.tracks.bundle.tool);
     }
 }

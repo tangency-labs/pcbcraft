@@ -163,7 +163,8 @@ The location is the offending feature when available or the centre of the
 island's bounds. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
-`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `hole_to_hole` and
+`clearance`, `track_width`, `via_diameter`, `via_drill`, `plated_drill`,
+`plated_slot_width`, `non_plated_drill`, `non_plated_slot_width`, `annular_ring`, `hole_to_hole` and
 `hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
@@ -245,6 +246,17 @@ file's net it is on), `notes` for renamed nets and other changes that leave conn
 alone, and `net_changes`, the terminals each existing net gained or lost, including
 those of added or removed parts. Terminals are matched by part and terminal, never by net name or
 position; see [comparing a file with the design](../formats/netlist-format.md#comparing-a-file-with-the-design).
+With `inputs` instead of `netlist`, compare 2 to 8 inputs, each `"open"` or
+`{"netlist": text}`, against the first. No project need be open if all inputs
+are netlist documents. `report: "full"` adds each net and the terminals on that
+net, with a `same`, `differs` or `missing` status per input; a terminal that no
+input lists on a net, such as one only in `unconnected`, has no terminal row. Pass `pin_map` with two inputs
+(or `netlist`) to compare mirrored twin boards by declared `{reference, twin}`
+pin pairs and exact net display name. See
+[comparing several netlists](../formats/netlist-format.md#comparing-several-netlists)
+and [mirrored boards with different pin numbers](../formats/netlist-format.md#mirrored-boards-with-different-pin-numbers).
+`pcbcraft-cli compare` runs the same comparison on files and saved projects
+without an editor.
 
 `pcb.set_copper_locked` requires an explicit `board` UUID, `expected_revision`,
 `locked` boolean and at least one of `tracks`/`vias` (unique UUID arrays). It locks
@@ -424,8 +436,8 @@ nothing changes. The reply is the same with
 `inspect: false`, and an open editor prepares it off the editor thread like the other
 track edits.
 
-`pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
-`via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
+`pcb.add_via` places one standalone via from `at`, with optional `via_diameter_nm`,
+`via_drill_nm` and [`span`](#blind-and-buried-vias), in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
 `dy_nm`, keeping sizes and layers. It moves only the addressed copper, so a track ending on a moved
 via is left behind; use `pcb.move_items` with `preserve_contacts: true` to keep it attached, as the
@@ -435,7 +447,8 @@ copper worker; a `pcb.move_items` with footprints, graphics, zones or arcs, or w
 `preserve_contacts`, runs directly. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,
-and `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`. Each is one
+`pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`, and
+`pcb.set_via_span` gives them one [`span`](#blind-and-buried-vias). Each is one
 undo step, checks shorts for the copper it changes, and is not an edit when nothing
 changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
 and `.vias`; at least one item is required, and deleting a via keeps its tracks. A route is refused whole when a point is out of range,
@@ -496,6 +509,10 @@ uses the same handler as **View → Display → Show dimensions / Show relations
 or hides the board's [placement dimensions](../pcb/placement-dimensions.md#on-the-canvas)
 in that view only, without changing project revision or undo; `inspect_editor` reports
 `board.dimensions_visible` and `board.relations_visible`.
+`view.set_test_point_visibility` takes `view` and `visible` and uses the same handler as
+**View → Display → Show test points**. It shows or hides the rings round
+[marked test points](../pcb/test-points.md#see-the-marked-points) in that view only;
+`inspect_editor` reports `board.test_points_visible`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective
@@ -542,6 +559,33 @@ read-only `resolve_counterparts` tool returns complete pin/pad sets and explicit
 unavailable states at a captured revision; see [pin/pad correspondence](../formats/pin-pad-correspondence.md)
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
+
+### Blind and buried vias
+
+A via goes through the whole board unless it has a `span`: the UUIDs of the first and last copper
+layer it runs between, in either order.
+
+```json
+{"at": {"x_nm": 10000000, "y_nm": 5000000}, "span": {"start": "<front copper>", "end": "<inner copper>"}}
+```
+
+`pcb.add_via` and `pcb.add_via_array` take it as an option, and `pcb.set_via_span` changes
+existing vias; `"span": null` makes them go through again. Two different copper layers of the
+board are needed. A span between the outer layers is the same as no span and is stored as none.
+
+Such a via has copper only on the layers it reaches. Tracks, pads, zones and other vias connect to
+it there, and only there are its clearance, zone fill and rule areas checked. Its hole keeps its
+distance to the holes that share a layer with it. Board Setup refuses to remove a layer that a via starts or
+ends on. If removing layers leaves the via's two ends as the outer layers, it goes through the
+whole board from then on, also when layers are added again later. Undo brings the span back. [Checking a fabrication profile](../manufacturing/fabrication-profile-check.md) compares
+the spans with the ones the fabricator offers; without a profile any two layers are accepted.
+
+Until they support these vias, the following are refused on a board that has one, with the via
+named: fabrication files, the fabrication drawing, Specctra export, DXF export of holes,
+copying the via or a block's layout, and guided, pair, group, fan-out and escape routing and length
+tuning. The 2D board view draws such a via
+like any other. The 3D view shows its copper on the layers it reaches and, like the exported board
+model, leaves out its hole.
 
 ### Board views in `inspect_project`
 

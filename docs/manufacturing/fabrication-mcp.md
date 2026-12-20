@@ -16,8 +16,10 @@ the closed contours on the selected outline layers. Omitted open paths and unsel
 layers do not shift the output. If no outline layer is selected, the corner follows
 the board-wide profile. A configured `origin` always takes precedence for that run.
 Pass the same `configuration` to [`pcb.export_assembly`](bom-and-placement.md)
-to measure `Placement.csv` from the same corner or configured origin. Without it,
-assembly uses the board-wide placement origin.
+to measure `Placement.csv` from the same corner or configured origin, or pass a
+saved recipe's UUID as `recipe` to use that recipe's origin and selected profile
+layers; passing both is refused as `invalid_params`. With neither, assembly uses
+the board-wide placement origin.
 
 **Upgrading an existing output set:** Regenerate fabrication files and
 `Placement.csv` together. Earlier versions counted open Board Outline paths
@@ -327,8 +329,9 @@ The check covers the file set PCBcraft writes. It does not verify the board mode
 ([#937](https://github.com/tangency-labs/pcbcraft/issues/937) tracks profile-clipped
 pad-to-via connectivity there), package provenance or check freshness
 ([#88](https://github.com/tangency-labs/pcbcraft/issues/88)). Pads with copper only on
-inner layers carry no `.P` attribute and are reported as missing. Blind and buried
-vias and back-drilling are not modelled: every plated hole is a through hole.
+inner layers carry no `.P` attribute and are reported as missing. A board with
+blind or buried vias is refused before any file is written, and back-drilling is not modelled:
+every plated hole is a through hole.
 
 In the Manufacturing workspace, **Review → Package → Check connectivity**
 (`toolbar:Package:Check connectivity`) runs the same checker on the package open in

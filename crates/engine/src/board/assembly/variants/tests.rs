@@ -428,6 +428,9 @@ fn a_not_fitted_part_keeps_its_overrides() {
     let placement = file(&lite, "-Placement.csv");
     assert!(!placement.contains(&r2) && placement.contains(&r1), "{placement}");
     assert_eq!(inspect(&mut f.s)[0]["overrides"][0]["fields"], json!({"value":"4k7"}));
+    let csv = f.s.project().unwrap().variant_matrix_csv().unwrap();
+    assert_eq!(csv.matches("U1,Dual amplifier,").count(), 1);
+    assert!(csv.contains("R2,10k,Fitted,Not fitted; Value=4k7\r\n"), "{csv}");
     populate(&mut f.s, LITE, json!({r2.clone(): null}));
     let lite = export(&mut f.s, json!(LITE)).unwrap();
     assert!(lines(&file(&lite, "-BOM.csv")).contains(&format!("R2,4k7,{R0402},,,,,,{r2},1").as_str()));
@@ -824,6 +827,12 @@ mod substitution {
         let alternative = request(&s, "resistor", Some("test-resistor-alt"));
         substitute(&mut s, &component, alternative).unwrap();
         assert_eq!(s.undo.len(), steps + 1);
+        let project = s.project().unwrap();
+        let matrix = project.variant_matrix();
+        let cell = &matrix.rows.iter().find(|(key, _)| key == &component).unwrap().1[3];
+        assert!(cell.contains("Other Maker OTHER-R100M-0603") && cell.contains("; mapping-compatible; electrical suitability not verified"));
+        let part = project.components().find(|part| part.id() == component).unwrap();
+        assert_eq!(project.assembly_variants()[0].preview_mark(part), Some("Substitute"));
         let row = &rows(&mut s)[0];
         assert_eq!(row["Manufacturer"], "Other Maker", "{row:?}");
         assert_eq!(row["MPN"], "OTHER-R100M-0603", "{row:?}");
@@ -1283,9 +1292,13 @@ mod substitution {
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {sku: "SKU-LITE"}}}));
         assert_eq!(inspect(&mut s)[0]["overrides"][0]["missing_fields"], json!([]));
         assert_eq!(rows(&mut s)[0]["Supplier SKU"], "SKU-LITE");
+        let csv = s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).unwrap();
+        let text = csv["file"]["contents"].as_str().unwrap();
+        assert!(text.contains("Supplier SKU=SKU-LITE") && !text.contains(sku), "{text}");
         set_base_fields(&mut s, &component, json!({sku: null}));
         let listed = inspect(&mut s)[0]["overrides"][0].clone();
         assert_eq!(listed["missing_fields"], json!([sku]), "{listed}");
+        assert!(s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).is_err());
         assert_eq!(listed["fields"][sku], "SKU-LITE", "{listed}");
         let refusals = [
             s.execute(crate::BOM, &json!({"variant":LITE})).unwrap_err(),

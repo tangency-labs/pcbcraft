@@ -19,7 +19,6 @@ use std::collections::BTreeSet;
 
 /// PCB and 3D panes share the board's existing fill owner and worker.
 fn fill_target(view: &crate::editor_view::EditorView) -> Option<BoardTarget> {
-    #[cfg(not(target_arch = "wasm32"))]
     if let Some(render) = &view.render {
         return render.target();
     }
