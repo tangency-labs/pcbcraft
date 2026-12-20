@@ -844,9 +844,21 @@ impl CopperEditJob {
 
     /// The zone fill a straightening now waits for, as a request for an isolated browser worker.
     /// It compares the fill of the board with the fill around the planned tracks, so it can ask
-    /// several times. A board that can't be encoded for the worker is filled in a later step.
+    /// several times. A board that can't be encoded for the worker, or is too large for it, is
+    /// filled in a later step.
     pub fn next_browser_fill_request(&mut self) -> Option<String> {
-        let snapshot = self.host_fill.take_wanted()?;
+        let mut snapshot = self.host_fill.take_wanted()?;
+        // The planned board still lists the tracks it removes in these records, which publication
+        // cleans up or refuses. The worker would not open such a board, and a fill needs no relations.
+        let board = &snapshot.board;
+        let local_nets = board.local_nets.without_deleted_objects(board);
+        if local_nets.is_some() || board.relations.is_some() {
+            let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+            board.relations = None;
+            if let Some(nets) = local_nets {
+                board.local_nets = Arc::new(nets);
+            }
+        }
         let source = Source { fill_authority: snapshot.fill_authority(), snapshot, ..self.context.source.clone() };
         let request = crate::board::fill::FillJob::for_source(&source).and_then(|mut job| job.worker_request().ok().map(|request| (job, request)));
         let Some((job, request)) = request else {
