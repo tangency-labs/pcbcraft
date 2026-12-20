@@ -130,7 +130,7 @@ fn an_id_change_is_reported_for_a_net_that_also_gained_pins() {
         assert_eq!(result["matches"], false);
         let expected = if new_part { "part_missing" } else { "terminal_moved" };
         assert!(kinds(&result["differences"]).contains(&expected), "{result}");
-        assert!(!kinds(&result["differences"]).iter().any(|kind| matches!(*kind, "net_missing" | "net_extra")), "{result}");
+        assert!(!kinds(&result["differences"]).iter().any(|kind| matches!(*kind, "net_missing" | "net_extra" | "net_id_changed")), "{result}");
         let notes = result["notes"].as_array().unwrap();
         let note = notes.iter().find(|note| note["kind"] == "net_id_changed").unwrap();
         assert_eq!((&note["expected_net"], &note["expected"], &note["found"]), (&json!(index), &now["nets"][index]["id"], &json!(old)));
