@@ -668,3 +668,69 @@ fn panel_close_is_independent_of_collapse_and_document_edits() {
         assert_eq!(document(&h), before);
     }
 }
+
+#[test]
+fn browser_drags_free_and_docks_above_the_opposite_column() {
+    use crate::workspace_panels::BROWSER;
+    for board in [false, true] {
+        let mut h = fixture(board);
+        let before = document(&h);
+        let canvas = h.get_by_label(if board { "PCB canvas" } else { "Schematic canvas" }).rect();
+        let panel = &mut h.state_mut().views.active.panels[BROWSER];
+        *panel = Panel::from_state(pcbcraft_chrome::workspace::panels::PanelState { position: Position::Left, at: None, size: Some([300., 410.]) });
+        h.run();
+        let sash = h.get_by_label("Resize Browser width").rect().center();
+        h.drag_at(sash);
+        h.run();
+        h.hover_at(sash + egui::vec2(40., 0.));
+        h.run();
+        h.drop_at(sash + egui::vec2(40., 0.));
+        h.run();
+        let size = h.state().views.active.panels[BROWSER].saved_state().size.unwrap();
+        assert!(size[0] > 320., "{size:?}");
+        assert_eq!(size[1], 410.);
+        let start = h.get_by_label("Move Browser").rect().center();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(canvas.center());
+        h.run();
+        h.drop_at(canvas.center());
+        h.run();
+        assert_eq!(h.state().views.active.panels[BROWSER].position(), Position::Floating);
+        h.get_by_label("Resize Browser height");
+        click(&mut h, "Browser position");
+        click(&mut h, "Dock right");
+        assert_eq!(h.state().views.active.panels[BROWSER].position(), Position::Right);
+        assert!(h.get_by_label("Move Browser").rect().bottom() < h.get_by_label("Move Properties").rect().top());
+        assert_eq!(document(&h), before);
+    }
+}
+
+#[test]
+fn floating_panels_do_not_reposition_board_labels_or_navigation() {
+    use crate::workspace_panels::BROWSER;
+    let mut h = fixture(true);
+    let positions = |h: &Harness<'_, PcbApp>| {
+        let count = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text().ends_with(" footprints") => Some(t.pos),
+                _ => None,
+            })
+            .unwrap();
+        (count, h.get_by_label("Zoom in (PCB canvas)").rect())
+    };
+    let mut baseline = None;
+    for x in [30., 820.] {
+        h.state_mut().views.active.panels[PROPERTIES].set_position(Position::Floating, Some([x, 360.]));
+        h.state_mut().views.active.panels[BROWSER].set_position(Position::Floating, Some([x, 10.]));
+        h.run();
+        let now = positions(&h);
+        if let Some(previous) = baseline {
+            assert_eq!(now, previous);
+        }
+        baseline = Some(now);
+    }
+}

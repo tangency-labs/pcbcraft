@@ -7,6 +7,7 @@ use egui::{Id, Pos2, Rect, Response, Stroke, StrokeKind, Ui, pos2, vec2};
 pub const COMPACT_HOST_WIDTH: f32 = 600.0;
 /// Preferred space for the lower-right filter card before its body needs scrolling.
 pub const FILTER_DOCK_HEIGHT: f32 = 280.0;
+const DEFAULT_FLOATING_HEIGHT: f32 = 440.0;
 
 /// Keep contextual card widths consistent with the shared inspector and floating workspace cards.
 pub fn card_width(canvas: Rect, wide_compact: bool) -> f32 {
@@ -75,6 +76,7 @@ enum CardKind {
     Dismissible,
     /// The user resizes it: floating in both directions, docked in width only.
     Resizable,
+    Browser(u64),
     /// Fills an exact workspace column when docked; resizable when floating.
     Slot,
 }
@@ -227,7 +229,11 @@ impl Panel {
                 }
             }
             if let Some(size) = next {
-                let size = size.clamp(min, max);
+                let mut size = size.clamp(min, max);
+                // A docked sash changes only width. The column owns the current height.
+                if self.state.position != Position::Floating {
+                    size.y = self.state.size.map_or(DEFAULT_FLOATING_HEIGHT, |size| size[1]);
+                }
                 if self.state.size != Some([size.x, size.y]) {
                     self.state.size = Some([size.x, size.y]);
                     if leading && self.state.position == Position::Floating {
@@ -335,6 +341,21 @@ impl Panel {
         self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable, |_| {}, add)
     }
 
+    /// Browser keeps its view-specific collapse handle alongside the standard panel controls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_browser(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        view: u64,
+        canvas: Rect,
+        dock: Rect,
+        collapsed: bool,
+        add: impl FnOnce(&mut Ui),
+    ) -> (Rect, bool, bool) {
+        self.show_card(ui, id, "Browser", canvas, dock, collapsed, card_width(canvas, false), 0.0, CardKind::Browser(view), |_| {}, add)
+    }
+
     /// The dock height this card needs to show all of its content, as measured when it was last
     /// shown: its header alone while collapsed. `None` until it has been shown with room for
     /// its body, or when it should take whatever its column offers.
@@ -354,7 +375,7 @@ impl Panel {
     pub fn resizable_height(&self, canvas: Rect, dock: Rect) -> f32 {
         if self.state.position == Position::Floating {
             let room = (canvas.height() - 2.0 * FLOATING_GAP).max(1.0);
-            self.state.size.map_or(440.0, |size| size[1]).clamp(180.0_f32.min(room), room)
+            self.state.size.map_or(DEFAULT_FLOATING_HEIGHT, |size| size[1]).clamp(180.0_f32.min(room), room)
         } else {
             dock.height()
         }
@@ -417,8 +438,9 @@ impl Panel {
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
         let slot = kind == CardKind::Slot;
-        let resizable = matches!(kind, CardKind::Resizable | CardKind::Slot);
-        let dismissible = matches!(kind, CardKind::Resizable | CardKind::Dismissible);
+        let inspector = matches!(kind, CardKind::Resizable | CardKind::Browser(_));
+        let resizable = inspector || slot;
+        let dismissible = inspector || kind == CardKind::Dismissible;
         let mut close = false;
         let cancel = !ui.is_enabled()
             || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
@@ -443,13 +465,13 @@ impl Panel {
         }
         // Floating slot and resizable cards keep their own size; docked resizable cards keep
         // their own width. Docked slot cards always take the column's width.
-        let own_width = (resizable && floating) || kind == CardKind::Resizable;
+        let own_width = (resizable && floating) || inspector;
         let requested = if resizable && floating {
-            self.state.size.unwrap_or([width, 440.0])
-        } else if kind == CardKind::Resizable {
-            [self.state.size.map_or(width, |size| size[0]), 440.0]
+            self.state.size.unwrap_or([width, DEFAULT_FLOATING_HEIGHT])
+        } else if inspector {
+            [self.state.size.map_or(width, |size| size[0]), DEFAULT_FLOATING_HEIGHT]
         } else {
-            [width, 440.0]
+            [width, DEFAULT_FLOATING_HEIGHT]
         };
         let room = (canvas.size() - vec2(2.0 * gap, 2.0 * gap)).max(vec2(1.0, 1.0));
         let width = if own_width { requested[0].clamp(240.0_f32.min(room.x), room.x) } else { requested[0].min(room.x) };
@@ -544,7 +566,7 @@ impl Panel {
                                     ui.ctx().request_repaint();
                                 }
                             }
-                            if (resizable && floating) || (kind == CardKind::Resizable && self.state.size.is_some()) {
+                            if (resizable && floating) || (inspector && self.state.size.is_some()) {
                                 menu::separator(ui);
                                 if floating && MenuItem::new(&format!("Expand {title}")).named(&format!("{scope}:expand")).show(ui) {
                                     self.state.size = Some([bounds.width(), bounds.height()]);
@@ -561,6 +583,9 @@ impl Panel {
                         let label = format!("{} {title}", if collapsed { "Expand" } else { "Collapse" });
                         let response = solidcraft_ui_kit::panel_host_disclosure(ui, id, rect, &label, ui.is_enabled(), collapsed, true);
                         crate::automation::publish(ui, &response, format!("{scope}:collapse"));
+                        if let CardKind::Browser(view) = kind {
+                            crate::automation::publish(ui, &response, format!("browser:{view}:collapse"));
+                        }
                         collapse = response.clicked();
                         if dismissible {
                             let (_, rect) = ui.allocate_space(vec2(FLOATING_HEADER, FLOATING_HEADER));

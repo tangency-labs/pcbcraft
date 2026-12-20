@@ -2040,6 +2040,10 @@ impl PcbApp {
             }
             covered.push(self.simulation_controls(ui, simulation_area));
         }
+        // Floating cards still block canvas input and Fit, but never anchor canvas controls.
+        cards[crate::workspace_panels::BROWSER] = covered[0];
+        cards[crate::workspace_panels::FILTERS] = filters_rect;
+        let docked = crate::workspace_panels::docked_cards(&slot_panels, &cards);
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
             previous_render_cards = host.render_window_cards.take();
@@ -2162,13 +2166,13 @@ impl PcbApp {
                     return;
                 }
                 let canvas = ui.available_rect_before_wrap();
-                // A sheet or board gets the navigation bar, centred clear of the floating cards. It
+                // A sheet or board gets the navigation bar, centred between docked cards. It
                 // counts as a card itself, so Fit and Zoom to selection frame above it.
                 let navigation = self
                     .views
                     .view(id)
                     .is_some_and(|view| view.workspace == Workspace::Schematic || view.board.target.is_some())
-                    .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &covered), true));
+                    .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &docked), true));
                 let covered = [covered.as_slice(), &[navigation.as_ref().map_or(Rect::NOTHING, |bar| bar.rect)]].concat();
                 let uncovered = workspace::catalog::uncovered(canvas, &covered);
                 if let Some(view) = self.views.view_mut(id) {
@@ -2317,6 +2321,7 @@ impl PcbApp {
                     && !empty_board
                     && let Some(path) = self.views.active.sheet_path(&self.session)
                 {
+                    let [left, right] = crate::workspace_panels::heading_edges(&slot_panels, &cards);
                     let count = if self.views.active.workspace == Workspace::Board {
                         format!(
                             "{} footprints",
@@ -2336,19 +2341,10 @@ impl PcbApp {
                     };
                     if self.views.active.workspace == Workspace::Board {
                         let scheme = pcbcraft_chrome::canvas_scheme::active();
-                        workspace::canvas_heading(
-                            ui.painter(),
-                            canvas,
-                            covered[0],
-                            covered[2],
-                            &path,
-                            &count,
-                            [scheme.text; 2],
-                            Some(scheme.background),
-                        );
+                        workspace::canvas_heading(ui.painter(), canvas, left, right, &path, &count, [scheme.text; 2], Some(scheme.background));
                     } else {
                         let backing = self.preferences.schematic_display().appearance.canvas;
-                        workspace::sheet_heading(ui.painter(), canvas, covered[0], &path, &count, backing);
+                        workspace::sheet_heading(ui.painter(), canvas, left, right, &path, &count, backing);
                     }
                 }
             });
@@ -2385,15 +2381,31 @@ impl PcbApp {
     fn editor_panels(&mut self, ui: &mut Ui, area: Rect) -> Option<(crate::ViewInput, crate::project_browser::Action)> {
         let source = self.views.active.input(&self.session)?;
         let browser_area = self.parts.browser_area(area).intersect(area);
-        let browser_area =
+        let mut browser_area =
             if self.properties_open && !self.parts.open { pcbcraft_chrome::properties::browser_area(browser_area) } else { browser_area };
         let can_close_project = self.can_close_document();
+        let target = self.views.active.target()?;
+        use crate::workspace_panels::{BROWSER, COMMENTS, FILTERS, NETS, PROPERTIES};
+        let side = self.views.active.panels[BROWSER].position();
+        let adjacent = [
+            (PROPERTIES, self.properties_open),
+            (COMMENTS, self.comments.open),
+            (NETS, self.net_inspector.open),
+            (FILTERS, self.views.active.filters_open),
+        ];
+        let shared = adjacent.iter().any(|&(i, open)| open && self.views.active.panels[i].position() == side);
+        let browser = &mut self.views.active.panels[BROWSER];
+        if shared && side != pcbcraft_chrome::workspace::panels::Position::Floating {
+            browser_area.max.y = pcbcraft_chrome::board::browser_bottom(browser_area);
+        }
         let pick = self.browser.show(
             ui,
+            browser,
+            area,
             browser_area,
             &self.session,
             source.view(),
-            self.views.active.target()?,
+            target,
             &self.views.active.schematic.selection,
             &self.views.active.board.selection,
             self.views.active.filters,

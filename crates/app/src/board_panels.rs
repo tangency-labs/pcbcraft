@@ -81,12 +81,13 @@ impl PcbApp {
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
         let (browser, collapse, close) = if self.browser.open {
-            workspace::browser_card(
+            self.views.active.panels[crate::workspace_panels::BROWSER].show_browser(
                 ui,
                 host.with("browser"),
+                view_id.0,
+                area,
                 browser_area,
                 state.browser_collapsed,
-                &format!("browser:{}:collapse", view_id.0),
                 |ui| {
                     pick = self.browser.tree(
                         ui,

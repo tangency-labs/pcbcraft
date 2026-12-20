@@ -725,18 +725,20 @@ the header to close a panel, even when folded. **View → Panels** reopens Brows
 Properties, Selection filters, Nets and Comments, plus Layers and Pours in PCB
 Layout. The chevron folds the panel while leaving its header visible.
 
-Drag the edge
-facing the canvas to change a docked inspector’s width. A floating inspector
-also has a bottom edge for changing its height.
+Drag the edge facing the canvas to change the width of Browser or a docked
+inspector. When floating, these panels also have a bottom edge for changing
+their height.
 
-These panels, Selection filters, Layers and Properties have draggable titles and a **…** position
+Browser, the inspectors, Selection filters, Layers and Properties have draggable titles and a **…** position
 menu with **Float**, **Dock left** and **Dock right**. Drag a title away from its
 edge to float the card, or release near either edge to dock it; **Esc** restores
 the position from before the drag. Cards docked on the same edge stack beneath
-one another, with Browser above left-docked cards. Short cards use the space their
+one another, with Browser at the top of its chosen edge. Short cards use the space their
 content needs, and taller cards share the rest. Collapse a card with its chevron
 to give the others more room. Positions belong to the view,
 survive split and detached layouts, and are kept in local project arrangements.
+Floating panels leave the canvas heading, count and zoom toolbar in place.
+Fit still accounts for floating panels when framing the design.
 **Preferences → Appearance → Panel style** chooses whether the ribbon, Browser
 and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking

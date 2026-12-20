@@ -264,7 +264,8 @@ when collapsed. Use the displayed title, such as `panel:Browser:close` or
 `panel:Net Inspector:close`. This leaves existing body actions available when expanded.
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
-Net Inspector, Comments and Pour Inspector use these too; Pour Inspector
+Browser uses these controls and retains `browser:VIEW_ID:collapse` for compatibility.
+Net Inspector, Comments and Pour Inspector use these too. Pour Inspector
 collapses through `panel:Pour Inspector:collapse` and keeps its rows, overview
 and close under `pour_inspector:VIEW_ID:`. Resizable panels add `:expand` and
 `:reset_size` to the Position menu where they apply.

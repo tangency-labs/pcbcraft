@@ -1456,9 +1456,9 @@ pub(crate) fn paint_menu_glyph(p: &egui::Painter, icon: ToolIcon, center: Pos2, 
 /// Browser rectangle is not finite. The sheet count sits at the right, as in PCBcraft Next.
 /// Paint after the canvas so the text overlays it without reserving space or taking input.
 /// `backing` is the canvas colour the text sits on; see [`canvas_heading`].
-pub fn sheet_heading(p: &egui::Painter, canvas: Rect, browser: Rect, title: &str, count: &str, backing: Color32) {
+pub fn sheet_heading(p: &egui::Painter, canvas: Rect, left: Rect, right: Rect, title: &str, count: &str, backing: Color32) {
     let t = Tokens::get();
-    canvas_heading(p, canvas, browser, Rect::NOTHING, title, count, [t.text, t.text_dim], Some(backing));
+    canvas_heading(p, canvas, left, right, title, count, [t.text, t.text_dim], Some(backing));
 }
 
 /// A full-width notice strip above an editor canvas, saying what the open document is and
@@ -1499,11 +1499,11 @@ pub fn canvas_heading(
     backing: Option<Color32>,
 ) {
     let t = Tokens::get();
-    let left = if left_panel.is_finite() { left_panel.right() + FLOATING_GAP } else { canvas.left() + FLOATING_GAP };
-    let right = if right_panel.is_finite() { right_panel.left() - FLOATING_GAP } else { canvas.right() - FLOATING_GAP };
     // Centre on the Browser header, which sits at the edge gap of the current Panel style.
     let inset = if PanelStyle::compact(p.ctx()) { f32::from(COMPACT_MARGIN.top) } else { FLOATING_MARGIN };
     let y = canvas.top() + edge_gap(p.ctx()) + FLOATING_HEADER / 2.0 + inset;
+    let left = if left_panel.y_range().contains(y) { left_panel.right() + FLOATING_GAP } else { canvas.left() + FLOATING_GAP };
+    let right = if right_panel.y_range().contains(y) { right_panel.left() - FLOATING_GAP } else { canvas.right() - FLOATING_GAP };
     let count_galley = p.layout_no_wrap(count.to_owned(), FontId::proportional(t.font_body), ink[1]);
     let count_width = count_galley.size().x;
     let width = (right - count_width - t.space_24 - left).max(0.0);
@@ -1577,15 +1577,7 @@ pub fn named_floating_card(
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool, bool) {
     let width = (area.width() * 0.4).min(260.0);
-    floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), false, add)
-}
-
-/// Float the project Browser like [`named_floating_card`], with the shared panel header: the
-/// toolkit grip and a semibold title, and the toolkit disclosure at the right, which alone folds
-/// the card and is published as `header`. The card stays anchored; the grip marks the title.
-pub fn browser_card(ui: &Ui, id: egui::Id, area: Rect, collapsed: bool, header: &str, add: impl FnOnce(&mut Ui)) -> (Rect, bool, bool) {
-    let width = (area.width() * 0.4).min(260.0);
-    floating_card_body(ui, id, "Browser", area, collapsed, false, width, Some(header), true, add)
+    floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), add)
 }
 
 /// Render a floating card with an explicit host identity, allowing independent native windows.
@@ -1636,7 +1628,7 @@ pub fn floating_card_width(
     width: f32,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool) {
-    let (rect, toggle, _) = floating_card_body(ui, id, title, area, collapsed, right, width, None, false, add);
+    let (rect, toggle, _) = floating_card_body(ui, id, title, area, collapsed, right, width, None, add);
     (rect, toggle)
 }
 
@@ -1653,11 +1645,10 @@ pub fn named_floating_card_width(
     header: &str,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool, bool) {
-    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), false, add)
+    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), add)
 }
 
-/// Share the layout and collapse response between ordinary and named floating cards. A
-/// `panel_header` card uses [`panel_card_header`] instead of the clickable title bar.
+/// Share the layout and collapse response between ordinary and named floating cards.
 #[allow(clippy::too_many_arguments)]
 fn floating_card_body(
     ui: &Ui,
@@ -1668,7 +1659,6 @@ fn floating_card_body(
     right: bool,
     width: f32,
     header: Option<&str>,
-    panel_header: bool,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool, bool) {
     let t = Tokens::get();
@@ -1703,8 +1693,7 @@ fn floating_card_body(
                 } else {
                     false
                 };
-                let response =
-                    if panel_header { panel_card_header(ui, id, rect, title, collapsed) } else { card_header(ui, id, rect, title, collapsed) };
+                let response = card_header(ui, id, rect, title, collapsed);
                 if let Some(header) = header {
                     crate::automation::publish(ui, &response, header);
                 }
@@ -1753,26 +1742,6 @@ fn card_header(ui: &mut Ui, id: egui::Id, rect: Rect, title: &str, collapsed: bo
         solidcraft_ui_kit::icons::paint_ink_flipped(ui.painter(), icon, "chevron", t.text_dim);
     }
     response.on_hover_text(format!("{action} {title}"))
-}
-
-/// An anchored card's header in the shared panel style: the toolkit grip and a semibold title,
-/// which take no input, and the toolkit disclosure at the right. Returns the disclosure, labelled
-/// "Expand …" or "Collapse …", whose click folds the card.
-fn panel_card_header(ui: &mut Ui, id: egui::Id, rect: Rect, title: &str, collapsed: bool) -> Response {
-    let t = Tokens::get();
-    let disclosure = Rect::from_min_max(pos2((rect.right() - 22.0).max(rect.left()), rect.top()), rect.max);
-    let heading = Rect::from_min_max(rect.min, pos2(disclosure.left(), rect.bottom()));
-    drag_grip(ui, heading);
-    let label = Rect::from_min_max(pos2((heading.left() + 18.0).min(heading.right()), rect.top()), heading.max);
-    ui.painter().with_clip_rect(ui.clip_rect().intersect(label)).text(
-        label.left_center(),
-        Align2::LEFT_CENTER,
-        title,
-        fonts::interface_heading(ui, t.font_body),
-        if ui.is_enabled() { t.text } else { t.text_dim },
-    );
-    let action = if collapsed { "Expand" } else { "Collapse" };
-    solidcraft_ui_kit::panel_host_disclosure(ui, id, disclosure, &format!("{action} {title}"), ui.is_enabled(), collapsed, true)
 }
 
 /// Plain panel titles have no hover fill or tooltip of their own. The caller supplies one

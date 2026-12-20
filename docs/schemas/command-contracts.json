@@ -43088,7 +43088,8 @@
               "preview",
               "net_inspector",
               "comments",
-              "pour_inspector"
+              "pour_inspector",
+              "browser"
             ],
             "type": "string"
           },

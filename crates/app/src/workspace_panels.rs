@@ -16,7 +16,8 @@ pub(super) const ROUTER: usize = 3;
 pub(super) const NETS: usize = 4;
 pub(super) const COMMENTS: usize = 5;
 pub(super) const POURS: usize = 6;
-pub(super) const PANEL_COUNT: usize = 7;
+pub(super) const BROWSER: usize = 7;
+pub(super) const PANEL_COUNT: usize = 8;
 
 /// Fresh contextual cards reproduce the FigCraft left/right arrangement. The inspectors start
 /// on the right, stacked under Properties above Selection filters.
@@ -29,6 +30,7 @@ pub(super) fn defaults() -> [Panel; PANEL_COUNT] {
         Panel::new(Position::Right),
         Panel::new(Position::Right),
         Panel::new(Position::Right),
+        Panel::new(Position::Left),
     ]
 }
 
@@ -41,6 +43,7 @@ pub(super) fn saved_defaults() -> SavedPanels {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct SavedPanels {
+    browser: PanelState,
     layers: PanelState,
     properties: PanelState,
     selection_filters: PanelState,
@@ -61,6 +64,7 @@ impl SavedPanels {
     /// Capture positions without serializing any active pointer gesture.
     pub(super) fn capture(panels: &[Panel; PANEL_COUNT]) -> Self {
         Self {
+            browser: panels[BROWSER].saved_state(),
             layers: panels[LAYERS].saved_state(),
             properties: panels[PROPERTIES].saved_state(),
             selection_filters: panels[FILTERS].saved_state(),
@@ -72,9 +76,18 @@ impl SavedPanels {
     }
     /// Refuse invalid saved coordinates before adopting any part of the arrangement.
     pub(super) fn valid(&self) -> bool {
-        [self.layers, self.properties, self.selection_filters, self.router_settings, self.net_inspector, self.comments, self.pour_inspector]
-            .iter()
-            .all(PanelState::valid)
+        [
+            self.browser,
+            self.layers,
+            self.properties,
+            self.selection_filters,
+            self.router_settings,
+            self.net_inspector,
+            self.comments,
+            self.pour_inspector,
+        ]
+        .iter()
+        .all(PanelState::valid)
     }
     /// Recreate runtime cards in their initial slot order with no drag ownership.
     pub(super) fn restore(&self) -> [Panel; PANEL_COUNT] {
@@ -86,6 +99,7 @@ impl SavedPanels {
             Panel::from_state(self.net_inspector),
             Panel::from_state(self.comments),
             Panel::from_state(self.pour_inspector),
+            Panel::from_state(self.browser),
         ]
     }
 }
@@ -93,7 +107,7 @@ impl SavedPanels {
 /// Top-to-bottom order of the cards that share an edge, which is also the order they are drawn
 /// in, so a Compact card can start below the cards drawn above it. Selection filters always
 /// take the bottom of its edge.
-pub(super) const STACK: [usize; PANEL_COUNT - 1] = [LAYERS, PROPERTIES, NETS, COMMENTS, ROUTER, POURS];
+pub(super) const STACK: [usize; PANEL_COUNT - 2] = [LAYERS, PROPERTIES, NETS, COMMENTS, ROUTER, POURS];
 
 /// The shown rectangles of the cards stacked above `index` on its edge, for [`follow`].
 pub(super) fn above(panels: &[Panel; PANEL_COUNT], index: usize, drawn: &[Rect; PANEL_COUNT]) -> Vec<Rect> {
@@ -103,12 +117,12 @@ pub(super) fn above(panels: &[Panel; PANEL_COUNT], index: usize, drawn: &[Rect; 
 }
 
 /// Split edge slots between visible cards, keeping filters at the bottom and Browser above
-/// left-docked cards. Floating cards consume no dock slot and clamp against the full host instead.
+/// cards docked on its edge. Floating cards consume no dock slot and clamp against the full host instead.
 pub(super) fn areas(
     canvas: Rect,
     browser: Rect,
     panels: &[Panel; PANEL_COUNT],
-    visible: [bool; PANEL_COUNT],
+    visible: [bool; PANEL_COUNT - 1],
     schematic: bool,
 ) -> [Rect; PANEL_COUNT] {
     let mut result = [canvas; PANEL_COUNT];
@@ -118,7 +132,8 @@ pub(super) fn areas(
             continue;
         }
         let top = if browser.is_positive()
-            && (side == Position::Left || (schematic && canvas.width() < pcbcraft_chrome::workspace::panels::COMPACT_HOST_WIDTH))
+            && panels[BROWSER].position() != Position::Floating
+            && (side == panels[BROWSER].position() || (schematic && canvas.width() < pcbcraft_chrome::workspace::panels::COMPACT_HOST_WIDTH))
         {
             browser.bottom()
         } else {
@@ -201,6 +216,24 @@ pub(super) fn on_side(panels: &[Panel; PANEL_COUNT], index: usize, side: Positio
     if panels[index].position() == side && side != Position::Floating { rect } else { Rect::NOTHING }
 }
 
+/// Only docked cards reserve space for the canvas navigation bar.
+pub(super) fn docked_cards(panels: &[Panel; PANEL_COUNT], cards: &[Rect; PANEL_COUNT]) -> [Rect; PANEL_COUNT] {
+    std::array::from_fn(|i| if panels[i].position() == Position::Floating { Rect::NOTHING } else { cards[i] })
+}
+
+/// The top card on each edge bounds the breadcrumb and count, regardless of its identity.
+pub(super) fn heading_edges(panels: &[Panel; PANEL_COUNT], cards: &[Rect; PANEL_COUNT]) -> [Rect; 2] {
+    [Position::Left, Position::Right].map(|side| {
+        panels
+            .iter()
+            .zip(cards)
+            .filter(|(p, r)| p.position() == side && r.is_positive())
+            .map(|(_, r)| *r)
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .unwrap_or(Rect::NOTHING)
+    })
+}
+
 impl PcbApp {
     /// Apply a card position atomically through the GUI/live shared placement state. Layers
     /// requires a PCB view; Properties also supports definition panes. Unknown panels, bad
@@ -213,13 +246,14 @@ impl PcbApp {
             .filter(|view| view.library.is_some() || view.definition.is_some() || !view.unavailable())
             .ok_or("Panel placement requires an available editor view")?;
         let panel = match params["panel"].as_str() {
-            Some("layers") if view.library.is_none() && view.definition.is_none() && view.workspace == Workspace::Board => LAYERS,
+            Some("layers") if !view.auxiliary() && view.workspace == Workspace::Board => LAYERS,
             Some("properties") => PROPERTIES,
             Some("preview") if view.library.is_some() => PROPERTIES,
-            Some("selection_filters") if view.library.is_none() && view.definition.is_none() => FILTERS,
-            Some("net_inspector") if view.library.is_none() && view.definition.is_none() => NETS,
-            Some("comments") if view.library.is_none() && view.definition.is_none() => COMMENTS,
-            Some("pour_inspector") if view.library.is_none() && view.definition.is_none() && view.workspace == Workspace::Board => POURS,
+            Some("browser") if !view.auxiliary() => BROWSER,
+            Some("selection_filters") if !view.auxiliary() => FILTERS,
+            Some("net_inspector") if !view.auxiliary() => NETS,
+            Some("comments") if !view.auxiliary() => COMMENTS,
+            Some("pour_inspector") if !view.auxiliary() && view.workspace == Workspace::Board => POURS,
             _ => return Err("That panel is unavailable in this workspace".into()),
         };
         let position = match params["position"].as_str() {
@@ -240,7 +274,7 @@ impl PcbApp {
             (None, None) => view.panels[panel].saved_state().size,
             (Some(width), Some(height))
                 if position == Position::Floating
-                    && ((view.library.is_some() && panel == PROPERTIES) || [NETS, COMMENTS, POURS].contains(&panel)) =>
+                    && ((view.library.is_some() && panel == PROPERTIES) || [BROWSER, NETS, COMMENTS, POURS].contains(&panel)) =>
             {
                 Some([width.as_f64().ok_or("width must be a number")? as f32, height.as_f64().ok_or("height must be a number")? as f32])
             }
@@ -275,6 +309,7 @@ impl PcbApp {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn inspect(panels: &[Panel; PANEL_COUNT]) -> Value {
     json!({
+        "browser": panels[BROWSER].saved_state(),
         "layers": panels[LAYERS].saved_state(),
         "properties": panels[PROPERTIES].saved_state(),
         "selection_filters": panels[FILTERS].saved_state(),
