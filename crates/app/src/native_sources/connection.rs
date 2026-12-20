@@ -175,8 +175,9 @@ impl Flow {
         *testing = false;
         match outcome {
             PreviewOutcome::Ready(preview) => {
-                if let Some(commit) = self.picker.commit() {
-                    if commit != preview.revision {
+                if let Some(discovery) = self.picker.preview() {
+                    let Staged::Git(staged) = &preview.staged;
+                    if !discovery.matches_snapshot(&staged.snapshot) {
                         *error = Some("Git revision changed. Go back and preview again before connecting.".into());
                         return;
                     }
@@ -363,7 +364,7 @@ impl PcbApp {
                             if controls::named_button(ui, !*testing && !flow.picker.busy(), "Back", "add_connection:back").clicked() {
                                 actions.back = true;
                             }
-                            let (label, handle) = if flow.picker.commit().is_some() {
+                            let (label, handle) = if flow.picker.preview().is_some() {
                                 ("Connect", "add_connection:save")
                             } else {
                                 ("Test & preview", "add_connection:test")

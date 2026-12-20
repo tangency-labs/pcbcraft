@@ -62,6 +62,10 @@ fn discovery_large_library_preview_peak_and_revision_choices() -> Result<(), Str
     assert_eq!(tagged.reference, selection.reference);
     assert_eq!(tagged.libraries.len(), 1);
     assert_eq!(tagged.libraries[0].folder, "second");
+    let (_, mut snapshot) = fetch(&root.path().join("cache"), selection.clone(), None, &cancel, |_| {})?;
+    assert!(tagged.matches_snapshot(&snapshot));
+    snapshot.object = "0".repeat(40);
+    assert!(!tagged.matches_snapshot(&snapshot));
     cancel.store(true, Ordering::Relaxed);
     assert!(discover(&selection, &cancel).is_err());
     Ok(())

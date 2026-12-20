@@ -79,7 +79,7 @@ pub(super) const SHARED_ORIGIN_NOTE: &str = "Shared project files record this re
 /// Validated Git snapshot ready to save when the user confirms the connection preview.
 #[derive(Debug)]
 pub(crate) struct StagedConnection {
-    snapshot: Snapshot,
+    pub(super) snapshot: Snapshot,
     locator: String,
     name: String,
     generation: u64,

@@ -1239,7 +1239,8 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     // Add connection + opens a provider choice with Git as the only provider.
     let before_buttons: BTreeSet<String> =
         h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
-    click(&mut h, "+");
+    // The live-handle test exercises the Browser +; this path tests its ribbon shortcut.
+    click(&mut h, "Add connection");
     let git_row = h.get_by_label("Git");
     assert!(!git_row.accesskit_node().is_disabled());
     assert!(h.query_by_label("Connect remote catalog…").is_none());
@@ -1331,7 +1332,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     assert!(h.state().library_sources.registered.is_empty());
     assert!(h.state().session.libraries().search("Git fixture resistor", Some(Kind::Part)).is_empty());
 
-    // Connecting again and clicking Save verifies the cache on a background worker and registers
+    // Connecting again and clicking Connect verifies the cache on a background worker and registers
     // the source in Library workspace and Parts Catalog.
     click(&mut h, "Add connection");
     click(&mut h, "Git");

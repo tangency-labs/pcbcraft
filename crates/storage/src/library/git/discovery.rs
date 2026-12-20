@@ -23,10 +23,18 @@ pub struct Discovery {
     pub reference: String,
     /// Peeled commit to compare before registration.
     pub commit: String,
+    object: String,
     /// Valid native manifests at this revision.
     pub libraries: Vec<LibraryChoice>,
     /// First unreadable manifest, without hiding other usable choices.
     pub warning: Option<String>,
+}
+
+impl Discovery {
+    /// Reject a changed annotated tag even when it still points at the same commit.
+    pub fn matches_snapshot(&self, snapshot: &Snapshot) -> bool {
+        self.reference == snapshot.selection.reference && self.commit == snapshot.commit && self.object == snapshot.object
+    }
 }
 
 /// Resolve remote HEAD unless explicitly overridden. Keep all transport restrictions and the
@@ -78,6 +86,7 @@ pub fn discover(selection: &Selection, cancel: &AtomicBool) -> Result<Discovery,
         1024,
     )?;
     git.check_pack()?;
+    result.object = git.resolve("refs/pcbcraft/selected")?;
     result.commit = git.resolve("refs/pcbcraft/selected^{commit}")?;
     let tree = git.run(&["ls-tree", "-rz", &result.commit], 4 << 20)?;
     let mut count = 0;

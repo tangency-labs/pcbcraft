@@ -51,8 +51,9 @@ impl Picker {
         self.selected = None;
         self.found.take().is_some()
     }
-    pub(in crate::native_sources) fn commit(&self) -> Option<&str> {
-        self.selected.and_then(|_| self.found.as_ref().map(|d| d.commit.as_str()))
+    pub(in crate::native_sources) fn preview(&self) -> Option<&Discovery> {
+        self.selected?;
+        self.found.as_ref()
     }
     pub(in crate::native_sources) fn start(&mut self, ctx: &egui::Context, selection: Option<Selection>) -> Result<(), String> {
         if self.busy() {
@@ -131,10 +132,9 @@ impl Picker {
                     }
                 });
                 if reference != found.reference {
-                    form.reference = reference;
-                    form.folder.clear();
+                    let changed = Selection { origin: form.origin.clone(), reference, folder: String::new() };
                     self.back();
-                    *error = self.start(ui.ctx(), Some(form.clone())).err();
+                    *error = self.start(ui.ctx(), Some(changed)).err();
                     return;
                 }
                 if found.libraries.len() > 1 {
@@ -161,6 +161,10 @@ impl Picker {
             } else {
                 let origin_label = ui.label("Repository URL or absolute path (no credentials)");
                 let origin = controls::text(ui, &mut form.origin).labelled_by(origin_label.id);
+                if origin.changed() && !self.advanced {
+                    form.reference.clear();
+                    form.folder.clear();
+                }
                 pcbcraft_chrome::automation::publish_enabled(ui, &origin, "add_connection:git:origin", enabled);
                 ui.horizontal(|ui| {
                     if controls::named_button(ui, enabled, "Browse…", "add_connection:git:browse").clicked() {
