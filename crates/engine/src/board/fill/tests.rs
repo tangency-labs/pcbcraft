@@ -271,6 +271,29 @@ fn circular_void_clearance_threshold() {
     }
 }
 
+/// Boundary vertices alone cannot distinguish a void from legal stock at zero clearance.
+#[test]
+fn zero_clearance_checks_the_interior_side_of_circular_contact() {
+    let mut s = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+    let v = view(&s);
+    let mut rules = v.effective_rules().values;
+    rules.edge_clearance_nm = 0;
+    let (geometry, _, _) = BoardGeometry::try_with_physical_islands(v).unwrap();
+    let mut fill = compute(v).unwrap();
+    let diamond = Regions::polygon(&[[11_000_000, 15_000_000], [10_000_000, 16_000_000], [9_000_000, 15_000_000], [10_000_000, 14_000_000]]).unwrap();
+    let tangent = Regions::circle([11_500_000, 15_000_000], 1_000_000).unwrap();
+    let disk = Regions::circle([10_000_000, 15_000_000], 4_000_000).unwrap();
+    let hole = Regions::circle([10_000_000, 15_000_000], 2_000_000).unwrap();
+    let ring = clip(&disk, &hole, Operation::Difference).unwrap();
+    for (region, violation) in [(diamond, true), (tangent, false), (ring, false)] {
+        Arc::make_mut(&mut fill).zones[0].islands[0].region = region;
+        let findings = diagnostics_for_fill(v, &geometry, rules, &fill);
+        assert!(!findings.iter().any(|p| p.kind == ProblemKind::Unavailable), "{findings:?}");
+        assert_eq!(findings.iter().any(|p| p.kind == ProblemKind::BoardEdge), violation, "{findings:?}");
+    }
+}
+
 /// No edge intersection is needed to put an entire island on the wrong side.
 #[test]
 fn copper_inside_a_circular_void_is_not_board_material() {

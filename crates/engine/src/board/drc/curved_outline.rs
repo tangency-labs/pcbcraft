@@ -85,6 +85,20 @@ impl Outline {
                 return Ok(false);
             }
         }
+        // At zero clearance even every vertex can lie on the outline (for example,
+        // a diamond inscribed in a circular hole). Classify a strict interior grid
+        // point instead. Erosion only proposes a witness; check it against the
+        // original island, never against another island or the eroded shape.
+        if clearance_nm == 0 {
+            for island in copper.islands() {
+                let point = interior_witness(&island)?;
+                if !self.on_board(point) {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        // Positive integer clearance exceeds the displacement from rounding.
         for boundary in copper.boundaries().map_err(|e| e.to_string())? {
             let (Edge::Line { start_nm } | Edge::Arc { start_nm, .. }) = boundary.outer.first().ok_or("Empty copper boundary")?;
             if !self.on_board(Point { x_nm: start_nm[0].round() as i64, y_nm: start_nm[1].round() as i64 }) {
@@ -164,6 +178,30 @@ impl Outline {
             })
             .collect()
     }
+}
+
+/// Try the centre first, then move a few grid steps inside concave or hollow copper.
+/// Refuse an unresolved island rather than choosing a side of a tangent boundary.
+fn interior_witness(island: &Regions) -> Result<Point, String> {
+    use pcbcraft_geometry::planar::Edge;
+
+    let check = |[x, y]: [f64; 2]| {
+        let point = Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
+        island.contains([point.x_nm, point.y_nm]).map(|inside| (inside == Some(true)).then_some(point)).map_err(|e| e.to_string())
+    };
+    let [left, top, right, bottom] = island.bounds_nm().ok_or("Empty copper island")?;
+    if let Some(point) = check([left.midpoint(right), top.midpoint(bottom)])? {
+        return Ok(point);
+    }
+    let inset = island.offset_line_arc(-4).map_err(|e| format!("Cannot establish an interior copper point: {e}"))?;
+    for boundary in inset.boundaries().map_err(|e| e.to_string())? {
+        if let Some(Edge::Line { start_nm } | Edge::Arc { start_nm, .. }) = boundary.outer.first()
+            && let Some(point) = check(*start_nm)?
+        {
+            return Ok(point);
+        }
+    }
+    Err("Cannot establish an interior copper point for the zero-clearance Board Outline check.".into())
 }
 
 /// Combine component material by even-odd nesting, as [`Outline::closed_material`] does: a
