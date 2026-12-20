@@ -99,8 +99,16 @@ fn portable_rules_preserve_native_sets_and_refuse_lossy_changes() {
     edit(&mut session, design_rules::CREATE, json!({"definition":definition})).unwrap();
     let review = preview(&mut session, &document, &json!({"remove_missing":true}));
     assert!(review["errors"].to_string().contains("named set reference"));
-    document["scoped_rules"][0]["scope"] = json!({"class_pair":[id,board(&session)]});
+    let mut cells = empty();
+    let a = class(&mut cells, "A", json!({"clearance_nm":200_000}));
+    let b = class(&mut cells, "B", json!({"clearance_nm":200_000}));
+    document["scoped_rules"][0]["scope"] = json!({"class_pair":[a,b]});
+    document["scoped_rules"][0]["enabled"]["live"] = json!(true);
     assert!(RuleSet::from_value(&document).unwrap_err().contains("class pair"));
+    let mut cell = document["scoped_rules"][0].clone();
+    cell.as_object_mut().unwrap().remove("id");
+    edit(&mut cells, design_rules::CREATE, json!({"definition":cell})).unwrap();
+    assert!(cells.execute(EXPORT, &json!({"name":"Shared rules"})).is_err());
 }
 
 /// The exported document as a client gets it.
