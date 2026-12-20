@@ -30,6 +30,7 @@ mod board_drawing;
 mod board_drc;
 mod board_dxf;
 mod board_fills;
+mod board_mass;
 mod board_measure;
 mod board_move;
 mod board_nudge;
@@ -398,6 +399,8 @@ enum Dialog {
     Bom(Box<assembly_export::Table>),
     /// Board size, counts and smallest features, captured when the window opened.
     Statistics(Box<board_statistics::Report>),
+    /// What the board and its parts weigh, for the chosen build.
+    Mass(Box<board_mass::Report>),
     /// The board's results against fabrication profiles opened from files.
     FabricationCheck(Box<fabrication_check::Edit>),
     /// Lists a junction's branches and previews detaching the chosen one, for its opening view and revision.
@@ -1043,12 +1046,18 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
         let revision_before = self.session.revision();
-        let selected_pad = if id == pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES
+        // An edit of the selected pad's own properties or test point keeps it selected.
+        let edited_pad = match id {
+            pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES => Some(&params),
+            pcbcraft_engine::SET_TEST_POINT => Some(&params["target"]),
+            _ => None,
+        };
+        let selected_pad = if let Some(edited) = edited_pad
             && let [source @ pcbcraft_engine::board::correspondence::Source::Pad(pad)] = self.views.active.inspection.as_slice()
         {
             let address = pad.pad.inspect();
-            (address["footprint"] == params["footprint"]
-                && address["pad"] == params["pad"]
+            (address["footprint"] == edited["footprint"]
+                && address["pad"] == edited["pad"]
                 && (params["board"].is_null() || address["board"] == params["board"]))
                 .then_some((self.views.active.id(), *source))
         } else {
@@ -1685,6 +1694,7 @@ impl PcbApp {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
             Dialog::Statistics(report) => self.views.owner(report.view),
+            Dialog::Mass(report) => self.views.owner(report.view),
             Dialog::FabricationCheck(edit) => self.views.owner(edit.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::TestPoints(edit) => self.views.owner(edit.view),
@@ -2022,8 +2032,8 @@ impl PcbApp {
             active: self.preferences.grid_visible(!schematic),
             menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
         }];
-        // PCB Layout lists the board's placement dimensions and relations as menu rows, so the
-        // ribbon row keeps its width.
+        // PCB Layout lists the board's placement dimensions, relations and test points as menu
+        // rows, so the ribbon row keeps its width.
         let board = &self.views.active.board;
         let overlays = [
             RibbonTool {
@@ -2044,6 +2054,15 @@ impl PcbApp {
                 active: board.relations_visible(),
                 menu_check: Some(CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Pad,
+                label: "Show test points",
+                description: "Show marked test points",
+                shortcut: "",
+                enabled: board_nets,
+                active: board.test_points_visible(),
+                menu_check: Some(CheckKind::Toggle),
+            },
         ];
         let overlays: &[RibbonTool<'_>] = if schematic { &[] } else { &overlays };
         match workspace::ribbon_group_with_menu(ui, "Display", &grid, overlays) {
@@ -2055,6 +2074,10 @@ impl PcbApp {
             Some(2) => {
                 let board = &mut self.views.active.board;
                 board.set_relations_visible(!board.relations_visible());
+            }
+            Some(3) => {
+                let board = &mut self.views.active.board;
+                board.set_test_points_visible(!board.test_points_visible());
             }
             _ => {}
         }
@@ -3877,6 +3900,7 @@ impl PcbApp {
             Dialog::Variants(table) => self.variants_dialog(ctx, table),
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
             Dialog::Statistics(report) => self.statistics_dialog(ctx, report),
+            Dialog::Mass(report) => self.mass_dialog(ctx, report),
             Dialog::FabricationCheck(edit) => self.fabrication_check_dialog(ctx, edit),
             Dialog::DetachBranch(edit) => self.detach_branch_dialog(ctx, *edit),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),

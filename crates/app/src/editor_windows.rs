@@ -817,6 +817,7 @@ impl PcbApp {
         }
         let dialog_view = match &self.dialog {
             Dialog::Statistics(report) => Some(report.view),
+            Dialog::Mass(report) => Some(report.view),
             Dialog::FabricationCheck(edit) => Some(edit.view),
             Dialog::OutlinePreview { view, .. } => Some(*view),
             _ => None,

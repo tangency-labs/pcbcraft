@@ -6,12 +6,14 @@
 
 use super::{
     assembly::{is_custom, variants::Variant},
+    fill::{board_region, clip},
     layer_copper::{joined, layer_copper},
     setup::Stratum,
     statistics::Figure,
-    view::BoardView,
+    view::{BoardTarget, BoardView},
 };
 use crate::{CommandError, PartInstance, Session};
+use pcbcraft_geometry::planar::{Operation, Regions};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -170,16 +172,30 @@ fn part_mass(base: &PartInstance, variant: Option<&Variant>) -> Result<Option<Pa
     }))
 }
 
+/// The area of `piece` that lies on `board`, or all of it when the material of the board is not known.
+fn area_on_board(piece: &Regions, board: Option<&Regions>) -> Result<f64, String> {
+    let area = |regions: &Regions| regions.area().map(|area| area.value_nm2).map_err(|error| error.to_string());
+    let (Some(board), Some(bounds)) = (board, piece.bounds_nm()) else { return area(piece) };
+    if board.covers_box(bounds).map_err(|error| error.to_string())? {
+        return area(piece);
+    }
+    if !board.may_intersect_box(bounds).map_err(|error| error.to_string())? {
+        return Ok(0.);
+    }
+    area(&clip(piece, board, Operation::Intersection)?)
+}
+
 impl BoardView<'_> {
     /// Weigh the laminate and the copper of each layer. The laminate fills the Board Outline less its
     /// cutouts over the thickness of the dielectric layers, or of the finished board less its
-    /// copper when a dielectric has no thickness. Drilled holes are not taken out. Copper is
-    /// counted as drawn, so copper that the design check reports off the board or inside a
-    /// cutout still adds to its layer. A layer whose copper or thickness is unknown carries the
+    /// copper when a dielectric has no thickness. Drilled holes are not taken out. Copper
+    /// off the board or inside a cutout does not count, except on a board whose outline has no exact
+    /// material, such as a curved one, where copper counts as drawn. A layer whose copper or thickness is unknown carries the
     /// reason, and so does the bare board's total.
     fn bare_board(self, laminate_density_kg_m3: i64) -> BareBoard {
         let strata = self.setup().map_or(&[][..], |setup| &setup.stackup().strata);
         let layers = self.layers();
+        let board = board_region(self).ok();
         let copper: Vec<_> = strata
             .iter()
             .filter_map(|stratum| match stratum {
@@ -188,9 +204,9 @@ impl BoardView<'_> {
             })
             .map(|(layer, thickness_nm)| {
                 let name = layers.iter().find(|entry| entry.id == layer).map_or_else(String::new, |entry| entry.name.clone());
-                let area = layer_copper(self, layer, "estimating the mass").and_then(joined).and_then(|pieces| {
-                    pieces.iter().map(|piece| piece.area().map(|area| area.value_nm2).map_err(|error| error.to_string())).sum::<Result<f64, _>>()
-                });
+                let area = layer_copper(self, layer, "estimating the mass")
+                    .and_then(joined)
+                    .and_then(|pieces| pieces.iter().map(|piece| area_on_board(piece, board.as_ref())).sum::<Result<f64, _>>());
                 // Likewise for a layer without copper.
                 let area = area.map(|area| area + 0.);
                 let mass = area.clone().and_then(|area| match thickness_nm {
@@ -256,16 +272,33 @@ impl Session {
     /// Answer [`BOARD_MASS`] without changing revision, history or saved bytes. An unknown board or
     /// variant is refused. Figures that cannot be derived carry their reason.
     pub(crate) fn board_mass_query(&self, params: &Value) -> Result<Value, CommandError> {
-        let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        let variant = project.selected_variant(params)?;
+        let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         let density = params.get("laminate_density_kg_m3").and_then(Value::as_i64).unwrap_or(LAMINATE_DENSITY_KG_M3);
-        let mut mass = serde_json::to_value(view.mass(variant, density)?).map_err(|error| CommandError::Unavailable(error.to_string()))?;
+        let (mass, variant) = self.weigh(target, params, density)?;
+        let mut mass = serde_json::to_value(mass).map_err(|error| CommandError::Unavailable(error.to_string()))?;
         mass["version"] = json!(REPORT_VERSION);
         mass["board"] = json!(target.board);
-        mass["variant"] = json!(variant.map(|variant| variant.id));
+        mass["variant"] = json!(variant);
         Ok(json!({"revision": self.revision(), "mass": mass}))
+    }
+
+    /// Estimate the mass of one board as `variant` builds it, or as Base does, with the default
+    /// laminate density.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Unavailable`] when no project is open or the variant has entries for removed
+    /// parts, and [`CommandError::NotFound`] for an unknown board or variant.
+    pub fn board_mass(&self, target: BoardTarget, variant: Option<Uuid>) -> Result<Mass, CommandError> {
+        self.weigh(target, &json!({"variant": variant}), LAMINATE_DENSITY_KG_M3).map(|(mass, _)| mass)
+    }
+
+    /// The estimate for the variant `params` selects, with that variant's ID.
+    fn weigh(&self, target: BoardTarget, params: &Value, density: i64) -> Result<(Mass, Option<Uuid>), CommandError> {
+        let project = self.open_project()?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
+        let variant = project.selected_variant(params)?;
+        Ok((view.mass(variant, density)?, variant.map(|variant| variant.id)))
     }
 }
 

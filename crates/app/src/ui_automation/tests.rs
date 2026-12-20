@@ -3469,6 +3469,80 @@ fn named_via_protection_choice_sets_and_restores_the_board_default() {
     }
 }
 
+/// The Test point field of a selected via and pad sets and clears one purpose per undo step
+/// through named targets. Marking a pad keeps it selected and keeps its unapplied fields, and the
+/// field never widens the Properties panel.
+#[test]
+fn named_test_point_choices_edit_the_selected_via_and_pad() {
+    use pcbcraft_engine::{
+        ADD_VIA,
+        board::{
+            Pad,
+            correspondence::{PadTarget, Source},
+            test_points::{Flags, Sides},
+        },
+    };
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 1050.));
+        h.state_mut().preferences.theme = theme;
+        h.state_mut().browser.open = false;
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        let session = &mut h.state_mut().session;
+        session.apply(ADD_VIA, &json!({"at":{"x_nm":2_540_000,"y_nm":20_000_000},"expected_revision":session.revision()})).unwrap();
+        let board = session.project().unwrap().boards().next().unwrap();
+        let (target, via) = (board.target, board.vias()[0].id);
+        let footprint = board.footprints().next().unwrap();
+        let (part, number) = (footprint.id.clone(), footprint.pads[0].number.clone());
+        let view = h.state().views.active.id();
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.state_mut().views.active.board.layers_collapsed = true;
+        h.state_mut().views.active.board.tracks.selected = [via].into();
+        h.run();
+        let via_marks = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().vias()[0].test_points;
+        let scope = format!("test_point:{}:{via}", view.0);
+        let revision = h.state().session.revision();
+        click_handle(&mut h, &format!("{scope}:assembly"));
+        click_handle(&mut h, &format!("{scope}:assembly:bottom"));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: None });
+        // The via has no protection value, so the solder mask covers it.
+        h.get_by_label("A marked side has no open copper.");
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:both"));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: Some(Sides::Both) });
+        assert_eq!(h.state().session.revision(), revision + 2);
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: None });
+
+        h.state_mut().views.active.filters.pads = true;
+        let pad = Source::Pad(PadTarget { board: target, pad: Pad::parse(&part, &number).unwrap().on_board(target.board) });
+        h.state_mut().select_inspection(view, vec![pad], "replace").unwrap();
+        h.run();
+        let pad_mark = |h: &Harness<'_, PcbApp>| {
+            let board = h.state().session.project().unwrap().boards().next().unwrap();
+            board.pad_test_points(&part).and_then(|marks| marks.get(&number).copied())
+        };
+        let scope = format!("test_point:{}:{part}:{number}", view.0);
+        // The pad's own fields can leave the second choice below the card's visible body.
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Test point, bare board").scroll_to_me();
+        h.run();
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:top"));
+        assert_eq!(pad_mark(&h), Some(Flags { assembly: None, fabrication: Some(Sides::Top) }));
+        assert_eq!(h.state().views.active.inspection, [pad], "the pad stays selected");
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:none"));
+        assert_eq!((pad_mark(&h), h.state().message.clone()), (None, None));
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:")})).unwrap();
+        let limit = pcbcraft_chrome::workspace::panels::card_width(h.ctx.content_rect(), false);
+        for handle in handles["handles"].as_array().unwrap() {
+            assert!(handle["rect"][2].as_f64().unwrap() as f32 <= limit, "{handle}");
+        }
+    }
+}
+
 /// Pad fields follow the selected aperture and keep changes in the draft until Apply.
 #[test]
 fn named_pad_properties_keep_layer_fields_scoped_until_apply() {
