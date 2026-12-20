@@ -215,7 +215,7 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
     let (project, folder) = read_project_with(path, |root| Ok((load(root)?, root.to_owned())))?;
     let mut project = pcbcraft_engine::persistence::prepare_opened(project)?;
-    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), None);
+    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), &[]);
     Ok(project)
 }
 

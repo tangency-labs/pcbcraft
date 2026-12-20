@@ -1325,7 +1325,9 @@ mod chat_tests {
         )?;
         app.assistant.detection = Some(Default::default());
         let script = Arc::new(Mutex::new(Script::default()));
-        let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        // Ending the chat stops its endpoint, whose worker asks for one more repaint as it exits. That
+        // can land in any frame, so leave room for frames beyond the default limit of four.
+        let mut harness = Harness::builder().with_max_steps(16).with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
         click(&mut harness, "Assistant");
         let ctx = harness.ctx.clone();

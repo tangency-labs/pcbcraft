@@ -250,6 +250,14 @@ pub enum Kind {
     TrackWidth,
     ViaDiameter,
     ViaDrill,
+    /// Plated circular component pad drill outside the configured minimum/maximum range.
+    PlatedDrill,
+    /// Plated slot finished width outside the configured minimum/maximum range.
+    PlatedSlotWidth,
+    /// Non-plated circular mounting/tooling hole diameter outside the configured minimum/maximum range.
+    NonPlatedDrill,
+    /// Non-plated mechanical slot finished width outside the configured minimum/maximum range.
+    NonPlatedSlotWidth,
     AnnularRing,
     /// Two drilled holes are closer than the optional hole-to-hole rule, or overlap.
     HoleToHole,
@@ -294,7 +302,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind in report order.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 38] = [
         Self::ZoneNetUnavailable,
         Self::ZoneDisconnected,
         Self::ThermalSpokes,
@@ -309,6 +317,10 @@ impl Kind {
         Self::TrackWidth,
         Self::ViaDiameter,
         Self::ViaDrill,
+        Self::PlatedDrill,
+        Self::PlatedSlotWidth,
+        Self::NonPlatedDrill,
+        Self::NonPlatedSlotWidth,
         Self::AnnularRing,
         Self::HoleToHole,
         Self::HoleToCopper,
@@ -356,7 +368,8 @@ pub(crate) struct ClearanceMeasurement {
 
 /// One finding: what, where (a representative point in board nanometers) and which items.
 /// Items are footprint IDs (`footprint-N`), pads (`footprint-N:pad`), mechanical
-/// openings (`footprint-N:npth:index`, 1-based in the pinned definition), or track/via UUIDs.
+/// openings (`footprint-N:npth:index` and `footprint-N:np_slot:index`, 1-based in the pinned
+/// definition), or track/via UUIDs.
 /// A copper item or non-plated hole inside a board cut-out also lists the cut-out's Board
 /// Outline drawing UUID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -382,6 +395,7 @@ pub struct Violation {
 /// `counts` and `total` cover every finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
+    #[serde(serialize_with = "super::rules::serialize_resolved")]
     pub rules: Rules,
     /// Drill-spacing minimums used by this check; omitted when neither is set.
     #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
@@ -754,6 +768,19 @@ fn capture_class_rules(
     let tracks: std::collections::BTreeSet<_> =
         view.tracks().iter().map(|track| track.id).chain(view.arc_tracks().iter().map(|arc| arc.id)).map(|id| id.to_string()).collect();
     let vias: std::collections::BTreeSet<_> = view.vias().iter().map(|via| via.id.to_string()).collect();
+    let mut plated_drill_pads = std::collections::BTreeSet::new();
+    let mut plated_slot_pads = std::collections::BTreeSet::new();
+    for footprint in &view.project().board.footprints {
+        let Some(definition) = view.project().board.definition_for(footprint) else { continue };
+        for (pad, _, physical) in footprint.projected_pads(Some(definition)) {
+            let Some(physical) = physical else { continue };
+            if physical.drill_nm.is_some() {
+                plated_drill_pads.insert(format!("footprint-{}:{}", footprint.id, pad.as_str()));
+            } else if physical.plated_slot.is_some() {
+                plated_slot_pads.insert(format!("footprint-{}:{}", footprint.id, pad.as_str()));
+            }
+        }
+    }
     let mut conflicts = BTreeMap::<(usize, String), Vec<String>>::new();
     for (name, &index) in &context.objects {
         let mut needed = vec![ClearanceNm, EdgeClearanceNm];
@@ -762,6 +789,12 @@ fn capture_class_rules(
         }
         if vias.contains(name) {
             needed.extend([MinViaDiameterNm, MaxViaDiameterNm, MinViaDrillNm, MaxViaDrillNm, MinAnnularRingNm]);
+        }
+        if plated_drill_pads.contains(name) {
+            needed.extend([MinPlatedDrillNm, MaxPlatedDrillNm]);
+        }
+        if plated_slot_pads.contains(name) {
+            needed.extend([MinPlatedSlotWidthNm, MaxPlatedSlotWidthNm]);
         }
         if let Err(error) = context.policies[index].require(&needed) {
             conflicts.entry((index, error.to_string())).or_default().push(name.clone());
@@ -1125,6 +1158,67 @@ impl BoardView<'_> {
                     nets: Vec::new(),
                     measure: Some(Measure::new(ring as f64, rules.min_annular_ring_nm)),
                 });
+            }
+        }
+        let mut check_hole = |kind: Kind, name: &str, value_nm: i64, bounds: (i64, i64), at: Point, item: String| {
+            let message = if value_nm < bounds.0 {
+                format!("{name} is {}, below the {} minimum", mm(value_nm as f64), mm(bounds.0 as f64))
+            } else if value_nm > bounds.1 {
+                format!("{name} is {}, above the {} maximum", mm(value_nm as f64), mm(bounds.1 as f64))
+            } else {
+                return;
+            };
+            let measure = Some(Measure::new(value_nm as f64, if value_nm < bounds.0 { bounds.0 } else { bounds.1 }));
+            found.push(Violation { kind, message, at, items: vec![item], clearance: None, nets: Vec::new(), measure });
+        };
+        for footprint in &self.project().board.footprints {
+            let Some(definition) = self.project().board.definition_for(footprint) else { continue };
+            for (pad, center, physical) in footprint.projected_pads(Some(definition)) {
+                let Some(physical) = physical else { continue };
+                if let Some(drill_nm) = physical.drill_nm {
+                    let key = format!("footprint-{}:{}", footprint.id, pad.as_str());
+                    let limits = context.map_or(rules, |context| context.limits_for(&key, rules));
+                    check_hole(
+                        Kind::PlatedDrill,
+                        "Plated pad drill",
+                        drill_nm,
+                        (limits.min_plated_drill_nm, limits.max_plated_drill_nm),
+                        center,
+                        key,
+                    );
+                } else if let Some(slot) = physical.plated_slot {
+                    let (width_nm, _, _) = slot.dimensions();
+                    let key = format!("footprint-{}:{}", footprint.id, pad.as_str());
+                    let limits = context.map_or(rules, |context| context.limits_for(&key, rules));
+                    check_hole(
+                        Kind::PlatedSlotWidth,
+                        "Plated slot width",
+                        width_nm,
+                        (limits.min_plated_slot_width_nm, limits.max_plated_slot_width_nm),
+                        center,
+                        key,
+                    );
+                }
+            }
+            for (index, hole) in footprint.non_plated_holes(definition).enumerate() {
+                check_hole(
+                    Kind::NonPlatedDrill,
+                    "Non-plated hole drill",
+                    hole.diameter_nm,
+                    (rules.min_non_plated_drill_nm, rules.max_non_plated_drill_nm),
+                    hole.center,
+                    format!("footprint-{}:npth:{}", footprint.id, index + 1),
+                );
+            }
+            for (index, (center, slot)) in footprint.mechanical_slots(definition).enumerate() {
+                check_hole(
+                    Kind::NonPlatedSlotWidth,
+                    "Non-plated slot width",
+                    slot.width_nm(),
+                    (rules.min_non_plated_slot_width_nm, rules.max_non_plated_slot_width_nm),
+                    center,
+                    format!("footprint-{}:np_slot:{}", footprint.id, index + 1),
+                );
             }
         }
     }
