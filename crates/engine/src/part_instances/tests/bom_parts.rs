@@ -390,6 +390,33 @@ fn bom_parts_validation_and_persistence_format_86() {
     assert_eq!(entry(&cleared)["format"], PAGE_REFERENCE_PROJECT_FORMAT);
 }
 
+#[test]
+fn number_conflict_lists_the_owner_of_two_bom_only_lines_once() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Hardware"})).unwrap();
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let ids = components(&s);
+    let mut other = m3_screw(1);
+    other["value"] = json!("M4 screw");
+    run(
+        &mut s,
+        json!([{
+            "component": ids[0],
+            "reference": "J1",
+            "fields": {"manufacturer_part_number": {"name": "MPN", "value": "CONN-4P"}},
+            "bom_parts": [m3_screw(4), other]
+        }]),
+        false,
+    )
+    .unwrap();
+    let checked = s.execute(CHECK_BOM, &json!({})).unwrap();
+    let findings = checked["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["rule"], "part_number.conflict");
+    assert_eq!(findings[0]["references"], json!(["J1"]));
+    assert_eq!(findings[0]["components"], json!([ids[0]]));
+}
+
 /// `project.check_bom` checks BOM-only parts for missing MPN and required fields (pointing at the
 /// parent component) without flagging package mismatch, and `project.compare_bom` tracks BOM-only
 /// additions, removals, quantity changes, field edits and parent renumbering against both builds

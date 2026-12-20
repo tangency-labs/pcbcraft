@@ -198,6 +198,8 @@ fn check(project: &Project, tables: &Tables, required: &[&str], level: impl Fn(R
     let mut report = |rule, parts: &[&PartInstance], message| {
         let mut parts = parts.to_vec();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
+        // A number conflict can span several BOM lines belonging to one component.
+        parts.dedup_by_key(|part| part.ordinal);
         findings.push(Finding {
             rule,
             level: level(rule),
