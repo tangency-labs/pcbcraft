@@ -228,14 +228,17 @@ netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs the no-connect check, the
-[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries) and an
+[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries), an
 [unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
 without a parent placement. It also warns once per wired or named net with input pins but no
-[driving pin](../automation/board-commands.md#electrical-rules-check). It checks pairs of physical driver types
+[driving pin](../automation/board-commands.md#electrical-rules-check), and checks pairs of physical driver types
 against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
 one warning or error per conflicting net. Use **Show** to navigate to a receiver
-or a conflicting driver. Independent parent sheet-pin mismatch checks, other
-pin-type conflicts, missing power drivers,
+or a conflicting driver. The `pin_conflict` rule also reports each conflicting type
+pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
+[part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
+[one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
+Independent parent sheet-pin mismatch checks, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).
 

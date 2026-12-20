@@ -1,6 +1,6 @@
 //! Driver contention on resolved nets. Compare type counts, not pairs of physical pins.
 
-use super::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, net_pins, undriven_input::is_driver};
+use super::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, net_pins, undriven_input::is_driver, waivers::Screen};
 use crate::{Project, schematic::ElectricalType};
 use serde::Serialize;
 
@@ -34,6 +34,7 @@ pub struct Report {
     pub truncated: bool,
 }
 
+#[derive(Clone)]
 struct Contention {
     severity: ConflictSeverity,
     pairs: Vec<String>,
@@ -69,16 +70,21 @@ fn contention(table: &ConflictTable, pins: impl Iterator<Item = ElectricalType>)
 
 /// Count only physical drivers involved in a non-OK table cell. Interfaces join nets but do not drive them.
 pub fn check(project: &Project, revision: u64) -> Report {
+    screen(project, revision, &mut Screen::default())
+}
+
+/// The same check, leaving out the findings `screen` covers.
+pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
     let table = ConflictTable::defaults();
-    let mut total_errors = 0;
-    let (findings, total_findings) = net_pins::findings(
+    let (findings, total_findings, total_errors) = net_pins::findings(
         project,
         RULE_ID,
         net_pins::NetScope::All,
+        screen,
         |pins| {
             let conflict = contention(&table, pins.values().map(|pin| pin.electrical_type))?;
-            total_errors += usize::from(conflict.severity == ConflictSeverity::Error);
-            Some(conflict)
+            let error = conflict.severity == ConflictSeverity::Error;
+            Some((conflict, error))
         },
         |conflict, kind| conflict.involved[ConnectionKind::Pin(kind).index()],
         |conflict, net| Finding {

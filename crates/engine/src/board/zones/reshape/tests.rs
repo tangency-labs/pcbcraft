@@ -180,7 +180,8 @@ fn merging_needs_one_net_and_names_different_settings() {
     refused(&mut s, MERGE_ZONES, json!({"zones":[left, foreign]}), "different nets");
     refused(&mut s, MERGE_ZONES, json!({"zones":[left, back]}), "different copper layers");
 
-    let options = json!({"priority":3,"thermal_gap_nm":300_000,"spoke_width_nm":400_000,"connection":"thermal","min_island_area_nm2":0});
+    let min_width = zone(&s, left).options.min_width_nm;
+    let options = json!({"priority":3,"thermal_gap_nm":300_000,"spoke_width_nm":400_000,"connection":"thermal","min_island_area_nm2":0,"min_width_nm":min_width});
     run(&mut s, SET_ZONE, json!({"zone":right,"options":options})).unwrap();
     refused(&mut s, MERGE_ZONES, json!({"zones":[left, right]}), "(priority, spoke_width_nm)");
     refused(&mut s, MERGE_ZONES, json!({"zones":[left, right],"keep":apart}), "one of the merged zones");

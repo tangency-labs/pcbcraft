@@ -1,20 +1,23 @@
 //! Assembly drawings: one vector PDF page per board side with placed parts, top first, drawn from
-//! one board snapshot with the schematic PDF writer. A page carries the closed Board Outline, that
-//! side's footprint fabrication outlines, each part's reference designator at its footprint's
-//! assembly label position as searchable text, and the paths of one chosen User layer. The bottom
-//! page is the view from below, mirrored left to right, and its title says so. Ink, line weights
-//! and paper are fixed, so the editor theme, selection and view never change the document.
+//! one board snapshot with the schematic PDF writer. A page carries the closed Board Outline, each
+//! part's mounting-side footprint fabrication outlines (a part without one shows its courtyard, or
+//! else the bounding box of its pads and holes), each part's reference designator at its
+//! footprint's assembly label position as searchable text, and the paths of one chosen User layer.
+//! The bottom page is the view from below, mirrored left to right, and its title says so. Ink,
+//! line weights and paper are fixed, so the editor theme, selection and view never change the
+//! document.
 
 use crate::{
     Command, CommandError, Param, ParamKind, Session,
     board::{
+        assembly::variants::Variant,
         fabrication::file_part,
         placed_point,
         setup::{LayerPurpose, Side},
         view::{BoardView, FootprintView},
     },
     library_graphics::Fill,
-    schematic::{Point, TextAlign},
+    schematic::{PartInstance, Point, TextAlign},
     schematic_pdf::{
         PdfError,
         pdf::{Bookmark, Document, Page},
@@ -22,7 +25,7 @@ use crate::{
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Generate a board's assembly drawing as one PDF, without editing it.
@@ -31,7 +34,7 @@ pub const EXPORT_ASSEMBLY_DRAWING: &str = "pcb.export_assembly_drawing";
 pub(crate) const COMMAND: Command = Command {
     id: EXPORT_ASSEMBLY_DRAWING,
     title: "Generate Assembly Drawing",
-    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline, without placed parts, or when placed parts have duplicate references. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
+    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, each part's mounting-side fabrication outlines (or its courtyard, then the bounds of its effective pads, holes and slots, with unset labels centred on the selected outline), each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. Parts that are not fitted in Base, or in the given variant, are crossed out; a variant is named on every page. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts, when placed parts have duplicate references, for a variant with entries that no longer fit the project, and while a placed part awaits removal by Update PCB. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param {
@@ -40,6 +43,7 @@ pub(crate) const COMMAND: Command = Command {
             summary: "User layer UUID from inspection whose drawings are printed on every page as assembly notes",
             kind: ParamKind::DrawingId,
         },
+        crate::VARIANT,
     ],
 };
 
@@ -48,17 +52,23 @@ const PAPER: [f64; 2] = [841.89, 595.28];
 const MARGIN: f64 = 36.;
 const TITLE: f64 = 12.;
 /// Room above the board for the drawing title and project name.
-const TITLE_BAND: f64 = 30.;
+const TITLE_BAND: f64 = 33.;
+/// From the first title line to the second.
+const TITLE_LINE: f64 = 17.;
 const OUTLINE_WIDTH: f64 = 1.;
 const PART_WIDTH: f64 = 0.5;
 const NOTE_WIDTH: f64 = 0.5;
+/// Line width of the cross over a part that is not fitted.
+const CROSS_WIDTH: f64 = 1.2;
+/// Grey of that cross, so that the reference printed over it can still be read.
+const CROSS_INK: [u8; 3] = [150; 3];
 /// Reference designators never print smaller than this, so a large board stays readable.
 const MIN_TEXT: f64 = 4.;
 
 /// One generated assembly drawing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssemblyDrawing {
-    /// Suggested file name: `<project>-Assembly_Drawing.pdf`.
+    /// Suggested file name: `<project>-Assembly_Drawing.pdf`, with the variant's name at the end.
     pub name: String,
     /// The sides drawn, one page each, in page order.
     pub sides: Vec<Side>,
@@ -69,9 +79,13 @@ pub struct AssemblyDrawing {
 /// One placement as the drawing prints it, in board coordinates.
 struct Part {
     side: Side,
-    /// Fabrication outlines and whether each is closed.
+    /// Body outlines and whether each is closed: the mounting-side fabrication outlines (including
+    /// non-body text on the part's Fabrication layer), plus the courtyard or the bounding box when
+    /// the footprint's mounting-side body comes from one.
     outlines: Vec<(Vec<Point>, bool)>,
     label: Option<Label>,
+    /// Whether the drawn build has this part on the board.
+    fitted: bool,
 }
 
 /// A reference designator at its assembly label, with a point one millimetre along its baseline.
@@ -104,26 +118,57 @@ impl Label {
 }
 
 impl Part {
-    /// Resolve the side, the fabrication outlines (definition graphics and layer artwork on the
-    /// part's own Fabrication layer, `fabrication` by side) and, for a part with a reference, the
-    /// reference at the pinned definition's assembly label position and rotation. A legacy
-    /// placement without a pinned definition prints it at its origin along the part's rotation, at
-    /// the default size, as a pinned label at rotation 0 would.
-    fn new(view: BoardView<'_>, footprint: &FootprintView<'_>, fabrication: [Option<Uuid>; 2]) -> Self {
-        use super::super::definition::{AssemblyLabel, GraphicPurpose, ResolvedAssemblyLabel};
+    /// Resolve the side, the body outlines and, for a part with a reference, the reference at the
+    /// pinned definition's assembly label position and rotation.
+    ///
+    /// The mounting-side fabrication outlines (definition graphics and layer artwork on the part's
+    /// own Fabrication layer, `fabrication` by side, including non-body text) always print. When
+    /// the definition's mounting-side body comes from its courtyard instead, the courtyard graphics
+    /// print too; when it comes from the placement's effective pads and the definition's holes and
+    /// slots, their local bounding box prints as one closed rectangle that turns and mirrors with
+    /// the part. An unset assembly label is centred on that same mounting-side body, while an
+    /// authored label position stays where placed.
+    ///
+    /// A legacy placement without a pinned definition has no body outline and prints its
+    /// reference at its origin along the part's rotation, at the default size, as a pinned label
+    /// at rotation 0 would.
+    ///
+    /// `left_out` names the components the drawn build does not fit.
+    fn new(view: BoardView<'_>, footprint: &FootprintView<'_>, fabrication: [Option<Uuid>; 2], left_out: &BTreeSet<String>) -> Self {
+        use super::super::definition::{AssemblyLabel, BodySource, FootprintDefinition, GraphicPurpose, ResolvedAssemblyLabel};
         let side = if footprint.bottom { Side::Back } else { Side::Front };
         let layer = fabrication[usize::from(footprint.bottom)];
-        let outlines = footprint
-            .graphics
-            .iter()
-            .filter(|graphic| graphic.purpose == GraphicPurpose::Fabrication && !graphic.reference)
-            .map(|graphic| (graphic.points.clone(), graphic.closed))
+        let placement = view.placement(&footprint.id);
+        let definition = placement.and_then(|placed| view.project().board.definition_for(placed));
+        let place = |local| placed_point(footprint.position, footprint.rotation, footprint.bottom, local);
+        let drawn = |purpose: GraphicPurpose| {
+            footprint
+                .graphics
+                .iter()
+                .filter(move |graphic| graphic.purpose == purpose && !graphic.reference)
+                .map(|graphic| (graphic.points.clone(), graphic.closed))
+        };
+        let mut outlines: Vec<_> = drawn(GraphicPurpose::Fabrication)
             .chain(footprint.user_graphics.iter().filter(|path| layer == Some(path.layer)).map(|path| (path.points.clone(), path.closed)))
             .collect();
+        let body = placement.zip(definition).and_then(|(placed, definition)| {
+            let pads = definition.pads.iter().map(|pad| placed.pad_overrides.get(&pad.number).unwrap_or(pad));
+            definition.body_with_fabrication_layer(layer.is_some(), pads)
+        });
+        match body {
+            Some((BodySource::Courtyard, _)) => outlines.extend(drawn(GraphicPurpose::Courtyard)),
+            Some((BodySource::Bounds, [min, max])) => {
+                let corners = [(min.x_nm, min.y_nm), (max.x_nm, min.y_nm), (max.x_nm, max.y_nm), (min.x_nm, max.y_nm)];
+                outlines.push((corners.map(|(x_nm, y_nm)| place(Point { x_nm, y_nm })).to_vec(), true));
+            }
+            Some((BodySource::Fabrication, _)) | None => {}
+        }
         let legacy = ResolvedAssemblyLabel { position: Point { x_nm: 0, y_nm: 0 }, rotation: 0, size: AssemblyLabel::DEFAULT_SIZE };
         let label = (!footprint.reference.is_empty()).then(|| {
-            let label = view.footprint_definition(&footprint.id).map_or(legacy, |definition| definition.assembly_label());
-            let place = |local| placed_point(footprint.position, footprint.rotation, footprint.bottom, local);
+            let mut label = definition.map_or(legacy, |definition| definition.assembly_label());
+            if definition.is_some_and(|definition| definition.assembly_label.and_then(|label| label.position).is_none()) {
+                label.position = FootprintDefinition::body_centre_from(body);
+            }
             // Counterclockwise on screen; board Y grows downward.
             let rotation = if view.silkscreen().text_readability.flips_footprint_text(footprint.rotation, footprint.bottom, label.rotation) {
                 (label.rotation + 180) % 360
@@ -137,7 +182,33 @@ impl Part {
             };
             Label { text: footprint.reference.to_string(), at: place(label.position), toward: place(along), height_nm: label.size.height_nm }
         });
-        Self { side, outlines, label }
+        let fitted = !left_out.contains(&footprint.component);
+        Self { side, outlines, label, fitted }
+    }
+
+    /// The two lines that cross out a part the build does not fit: the diagonals of the box around
+    /// its outlines, or around its reference position when it has none. A box without width or
+    /// height, such as one around a single line or a point, grows by a millimetre each way on that
+    /// axis, so the two lines never coincide.
+    fn cross(&self) -> Option<[[Point; 2]; 2]> {
+        if self.fitted {
+            return None;
+        }
+        let shown: Vec<Point> = self.outlines.iter().flat_map(|(points, _)| points).copied().collect();
+        let points = match &self.label {
+            Some(label) if shown.is_empty() => vec![label.at],
+            _ => shown,
+        };
+        let (min, max) = points.iter().fold(None, |bounds: Option<(Point, Point)>, p| {
+            let (min, max) = bounds.unwrap_or((*p, *p));
+            let low = Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) };
+            Some((low, Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) }))
+        })?;
+        let grow = |low: i64, high: i64| if low == high { 1_000_000 } else { 0 };
+        let [x_margin, y_margin] = [grow(min.x_nm, max.x_nm), grow(min.y_nm, max.y_nm)];
+        let [left, top, right, bottom] = [min.x_nm - x_margin, min.y_nm - y_margin, max.x_nm + x_margin, max.y_nm + y_margin];
+        let corner = |x_nm, y_nm| Point { x_nm, y_nm };
+        Some([[corner(left, top), corner(right, bottom)], [corner(left, bottom), corner(right, top)]])
     }
 }
 
@@ -213,11 +284,29 @@ fn check_labels(project: &crate::Project) -> Result<(), CommandError> {
 }
 
 impl BoardView<'_> {
+    /// Every placement as the assembly drawing prints it, in placement order.
+    fn assembly_parts(self, variant: Option<&Variant>) -> Vec<Part> {
+        let layers = self.layers();
+        let fabrication = [Side::Front, Side::Back]
+            .map(|side| layers.iter().find(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(side)).map(|layer| layer.id));
+        let fitted = |part: &PartInstance| variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part));
+        let left_out: BTreeSet<_> = self.project().components().filter(|part| !fitted(part)).map(PartInstance::id).collect();
+        self.footprints().map(|footprint| Part::new(self, &footprint, fabrication, &left_out)).collect()
+    }
+
     /// Draw this board's assembly drawing as one PDF, as [`EXPORT_ASSEMBLY_DRAWING`] describes.
     /// `notes_layer` must be a User layer of this board; its drawings print on every page.
-    /// Refuses a board without a closed Board Outline, without placed parts, or with
-    /// ambiguous schematic labels, including footprints pending removal.
-    pub fn assembly_drawing(self, notes_layer: Option<Uuid>) -> Result<AssemblyDrawing, CommandError> {
+    /// `variant` is the build to draw, `None` for Base; parts it does not fit are crossed out.
+    /// Refuses a variant that is not one of this project's usable variants, a board without a
+    /// closed Board Outline or without placed parts, ambiguous schematic labels, and a placement whose part was removed from
+    /// the schematic or kept off the board until Update PCB removes it, since the drawing could
+    /// call it neither fitted nor left out. Returns nothing else on refusal.
+    pub fn assembly_drawing(self, notes_layer: Option<Uuid>, variant: Option<&Variant>) -> Result<AssemblyDrawing, CommandError> {
+        if let Some(variant) = variant
+            && self.project().usable_variant(variant.id)? != variant
+        {
+            return Err(CommandError::InvalidParams(format!("Variant {} is not this project's variant as it is now.", variant.id)));
+        }
         let notes: Vec<_> = match notes_layer {
             Some(id) if self.layers().iter().any(|layer| layer.id == id && layer.purpose == LayerPurpose::User) => {
                 self.drawings().into_iter().filter(|drawing| drawing.layer == id).map(|drawing| (drawing.points, drawing.closed)).collect()
@@ -229,16 +318,21 @@ impl BoardView<'_> {
         if outline.is_empty() {
             return Err(CommandError::Unavailable("Draw a closed Board Outline before generating an assembly drawing.".into()));
         }
-        let layers = self.layers();
-        let fabrication = [Side::Front, Side::Back]
-            .map(|side| layers.iter().find(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(side)).map(|layer| layer.id));
-        let parts: Vec<_> = self.footprints().map(|footprint| Part::new(self, &footprint, fabrication)).collect();
+        let parts = self.assembly_parts(variant);
         if parts.is_empty() {
             return Err(CommandError::Unavailable("Place a part on the board before generating an assembly drawing.".into()));
         }
         check_labels(self.project())?;
+        let removed: Vec<_> =
+            self.footprints().filter(|footprint| footprint.pending_removal).map(|footprint| footprint.reference.into_owned()).collect();
+        if !removed.is_empty() {
+            return Err(CommandError::Unavailable(format!(
+                "The board does not match the schematic: {} removed from the schematic or kept off the board. Apply Update PCB, then generate the assembly drawing again.",
+                removed.join(", ")
+            )));
+        }
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
-        let fixed: Vec<Point> = outline
+        let mut fixed: Vec<Point> = outline
             .iter()
             .map(|drawing| &drawing.points)
             .chain(notes.iter().map(|(points, _)| points))
@@ -246,6 +340,8 @@ impl BoardView<'_> {
             .flatten()
             .copied()
             .collect();
+        // A cross can reach past its part's outlines, so the page fits it too.
+        fixed.extend(parts.iter().filter_map(Part::cross).flat_map(|lines| lines.into_iter().flatten()));
         let mut frame = Frame::new(&fixed);
         // Text keeps a minimum size in points, so its board extent depends on the scale; each
         // refit changes the scale less, and the margin absorbs what remains after three.
@@ -261,6 +357,7 @@ impl BoardView<'_> {
         }
         let name = &self.project().name;
         let heading_name = name.replace(['\r', '\n'], " ");
+        let build = variant.map(|variant| format!("Variant: {}.", variant.name));
         let mut document = Document::new();
         let mut sides = Vec::new();
         let mut titles = Vec::new();
@@ -272,10 +369,12 @@ impl BoardView<'_> {
             let mut page = Page::new(PAPER);
             let title_y = PAPER[1] - MARGIN;
             page.text([MARGIN, title_y], TITLE, 0., TextAlign::Start, &format!("Assembly drawing, {title}")).map_err(pdf)?;
-            let name_width = page.text_width(TITLE, &heading_name).map_err(pdf)?;
+            let crossed = parts.iter().any(|part| part.side == side && !part.fitted).then(|| "Crossed-out parts are not fitted.".to_owned());
+            let heading = std::iter::once(heading_name.clone()).chain(build.clone()).chain(crossed).collect::<Vec<_>>().join("   ");
+            let name_width = page.text_width(TITLE, &heading).map_err(pdf)?;
             let available_width = PAPER[0] - 2. * MARGIN;
             let name_size = if name_width > available_width { TITLE * available_width / name_width } else { TITLE };
-            page.text([MARGIN, title_y - 14.], name_size, 0., TextAlign::Start, &heading_name).map_err(pdf)?;
+            page.text([MARGIN, title_y - TITLE_LINE], name_size, 0., TextAlign::Start, &heading).map_err(pdf)?;
             for drawing in &outline {
                 page.path(drawing.points.iter().map(|&point| frame.map(point, mirrored)), OUTLINE_WIDTH, true, Fill::None);
             }
@@ -285,6 +384,13 @@ impl BoardView<'_> {
             for part in parts.iter().filter(|part| part.side == side) {
                 for (points, closed) in &part.outlines {
                     page.path(points.iter().map(|&point| frame.map(point, mirrored)), PART_WIDTH, *closed, Fill::None);
+                }
+                if let Some(lines) = part.cross() {
+                    page.set_ink(CROSS_INK);
+                    for line in lines {
+                        page.path(line.map(|point| frame.map(point, mirrored)), CROSS_WIDTH, false, Fill::None);
+                    }
+                    page.set_ink([0; 3]);
                 }
                 if let Some(label) = &part.label {
                     let [at, toward] = [label.at, label.toward].map(|point| frame.map(point, mirrored));
@@ -299,7 +405,8 @@ impl BoardView<'_> {
         }
         let bookmarks: Vec<_> = titles.iter().map(|title| Bookmark { title, parent: None }).collect();
         let bytes = document.finish(&bookmarks).map_err(pdf)?;
-        Ok(AssemblyDrawing { name: format!("{}-Assembly_Drawing.pdf", file_part(name)), sides, bytes })
+        let build = variant.map_or_else(String::new, |variant| format!("-{}", file_part(&variant.name)));
+        Ok(AssemblyDrawing { name: format!("{}-Assembly_Drawing{build}.pdf", file_part(name)), sides, bytes })
     }
 }
 
@@ -315,7 +422,7 @@ impl Session {
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-        let drawing = view.assembly_drawing(notes)?;
+        let drawing = view.assembly_drawing(notes, project.selected_variant(params)?)?;
         let contents = base64::engine::general_purpose::STANDARD.encode(&drawing.bytes);
         Ok(json!({"revision": self.revision, "file": {"name": drawing.name, "encoding": "base64", "contents": contents}, "sides": drawing.sides}))
     }
