@@ -155,11 +155,17 @@ fn catalogs_select_the_oldest_vocabulary_that_expresses_them() {
     let refuse = |text: String| decode(serde_json::from_str(&text).unwrap()).unwrap_err();
 
     let unary = catalog(vec![Rule::clone(&inline)], Vec::new());
+    assert_eq!(content_format(&unary.rules), FORMAT);
     assert_eq!(unary.format(), FORMAT);
     let unary_text = round_trip(&unary);
     let netted = catalog(vec![Rule::clone(&inline), net_rule.clone()], Vec::new());
+    assert_eq!(content_format(&netted.rules), NET_FORMAT);
     assert_eq!(netted.format(), NET_FORMAT);
     let netted_text = round_trip(&netted);
+    assert_eq!(content_format(&[Arc::new(cell.clone())]), SET_FORMAT);
+    let mut net_reference = borrowing.clone();
+    net_reference.scope.nets.clone_from(&net_rule.scope.nets);
+    assert_eq!(content_format(&[Arc::new(net_reference)]), SET_FORMAT);
     for (rules, sets) in [
         (vec![Rule::clone(&inline), cell.clone()], Vec::new()),
         (vec![Rule::clone(&inline), net_rule.clone(), cell.clone()], Vec::new()),

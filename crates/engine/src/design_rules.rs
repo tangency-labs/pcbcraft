@@ -407,9 +407,13 @@ pub(crate) fn validate(project: &Project, catalog: &Catalog) -> Result<(), Strin
     rules.iter().try_for_each(|rule| rule.validate(project))
 }
 
-/// The oldest record vocabulary that expresses the rules alone: a `nets` term needs [`NET_FORMAT`].
-/// Named sets and class-pair cells raise a whole catalog to [`SET_FORMAT`].
+/// The oldest vocabulary for these rules alone. Set references and class-pair cells need
+/// [`SET_FORMAT`], even with a `nets` term that would otherwise need only [`NET_FORMAT`].
+/// Unreferenced sets are not visible here and also require [`SET_FORMAT`] when saving a catalog.
 pub fn content_format(rules: &[Arc<Rule>]) -> &'static str {
+    if rules.iter().any(|rule| rule.rule_set.is_some() || rule.scope.class_pair.is_some()) {
+        return SET_FORMAT;
+    }
     if rules.iter().any(|rule| rule.scope.nets.is_some()) { NET_FORMAT } else { FORMAT }
 }
 
