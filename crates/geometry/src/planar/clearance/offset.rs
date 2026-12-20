@@ -6,7 +6,9 @@ use solidcore_record::Seg2;
 impl Regions {
     /// Every offset edge must stay at least the requested distance from all
     /// input edges and within that distance of one generating edge, to a
-    /// tenth of the profile tolerance. Check whole curves, including joins.
+    /// tenth of the profile tolerance. An arc may instead follow several
+    /// edges, each part between their joints within that distance of one.
+    /// Check whole curves, including joins.
     pub(in crate::planar) fn check_offset(&self, result: &Regions, r: f64) -> Option<()> {
         if result.is_empty() {
             return None;
