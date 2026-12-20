@@ -27,7 +27,7 @@ use std::{
 };
 use uuid::Uuid;
 #[cfg(not(target_arch = "wasm32"))]
-use {egui::emath::GuiRounding, std::time::Instant};
+use {egui::emath::GuiRounding, pcbcraft_engine::board::view::BoardView, std::time::Instant};
 
 /// A job may publish only to the original view, board and immutable project revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,7 +381,7 @@ impl State {
 
     /// The immutable board view and presentation of the frame currently on screen.
     #[cfg(not(target_arch = "wasm32"))]
-    fn displayed_frame(&self) -> Option<(pcbcraft_engine::board::view::BoardView<'_>, Request, &pick::Openings)> {
+    fn displayed_frame(&self) -> Option<(BoardView<'_>, Request, &pick::Openings)> {
         let source = self.frame_source.as_ref()?;
         Some((source.project.board_view(source.request.target)?, source.request, &source.openings))
     }
@@ -1180,8 +1180,8 @@ impl PcbApp {
         let input = snapshot.as_ref().map(|project| SceneInput {
             #[cfg(not(target_arch = "wasm32"))]
             catalog: self.session.model_catalog(),
-#[cfg(not(target_arch = "wasm32"))]
             // Partial snapshots are for interaction only, not for reuse or ray tracing.
+            #[cfg(not(target_arch = "wasm32"))]
             bodies: state.displayed.and(state.bodies.clone()),
             project: Arc::clone(project),
             fill: completed_fill.map(|(_, fill)| fill),
