@@ -13,6 +13,8 @@ mod impedance;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
 mod pin_contacts;
+#[cfg(not(target_arch = "wasm32"))]
+mod preroute;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
@@ -603,6 +605,8 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][1]["rule"], "bus");
     assert_eq!(ran["erc_report"]["rules"][2]["rule"], "hierarchy_pairing");
     assert_eq!(ran["erc_report"]["rules"][2]["total_findings"], 0);
+    assert_eq!(ran["erc_report"]["rules"][5]["rule"], "pin_conflict");
+    assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
@@ -1712,6 +1716,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.list_sources",
         "library.load_source",
         "library.parse_quantity",
+        "library.part_pin_map",
         "library.prepare_model_import",
         "library.prepare_part_publication",
         "library.prepare_publication",
@@ -4249,6 +4254,31 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// Replace a test-point report's opening identity, which differs between independent sessions,
+/// in its header and in the JSON file text.
+fn without_report_opening(report: &Value) -> Value {
+    let opening = report["header"]["opening"].as_str().expect("test-point report opening");
+    assert_eq!(opening.len(), 64);
+    serde_json::from_str(&report.to_string().replace(opening, "<opening>")).unwrap()
+}
+
+/// The headless MCP tool returns the same CSV and JSON report as the engine dispatcher without
+/// changing history; only the opening identity of each independent session differs.
+#[test]
+fn test_point_report_uses_the_shared_dispatcher() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let mut server = Server::new(Box::new(Headless::with_project(session.snapshot().unwrap())));
+    for dry in [false, true] {
+        let params = json!({"board":board,"purpose":"assembly","dry_run":dry});
+        let expected = session.execute(pcbcraft_engine::EXPORT_TEST_POINTS, &params).unwrap();
+        let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::EXPORT_TEST_POINTS,"params":params,"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        assert_eq!(without_report_opening(&body(&response)["test_points"]), without_report_opening(&expected["test_points"]));
+    }
+}
+
 /// Running a saved output recipe through MCP `pcb.export_fabrication` writes captured
 /// `.CreationDate` and `.ProjectId` headers and returns provenance without editing the project;
 /// ordinary exports without `recipe` keep omitting those headers, combining `recipe` with
@@ -5174,6 +5204,21 @@ fn native_part_selection_and_compatibility_are_available_through_mcp() {
         "execute",
         json!({"command":"library.resolve_part","params":{"library":"parts-demo","definition":"resistor","definition_revision":1}}),
     ));
+    let mut map_request = json!({"command":"library.part_pin_map","inspect":false,"params":{
+        "library":"parts-demo","definition":"resistor","definition_revision":1,"package":"0603"
+    }});
+    let map = body(&call(&mut s, "execute", map_request.clone()));
+    assert_eq!(map["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(map["rows"][0]["terminal"], "1");
+    assert_eq!(map["rows"][0]["type"], "passive");
+    assert_eq!(map["rows"][0]["pads"], json!(["1"]));
+    assert_eq!(map["unconnected_pads"], json!([]));
+    for (param, invalid) in [("package", json!("wrong")), ("definition_revision", json!(2))] {
+        let original = std::mem::replace(&mut map_request["params"][param], invalid);
+        assert_eq!(call(&mut s, "execute", map_request.clone())["isError"], true);
+        map_request["params"][param] = original;
+    }
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), created);
     let manufacturers =
         body(&call(&mut s, "execute", json!({"command":"library.search","params":{"kind":"manufacturer_part","query":"TEST-R100M"}})));
     let placed = body(&call(

@@ -83,6 +83,7 @@ pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
+pub use board::test_point_report::EXPORT_TEST_POINTS;
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
@@ -234,6 +235,10 @@ enum ParamKind {
     DecouplingTies,
     /// A longest decoupling distance, or null for none.
     DecouplingLimit,
+    /// The project's whole list of voltage rating rules.
+    RatingRules,
+    /// The identity of one ERC finding.
+    ErcFinding,
     Flag,
     /// A terminal, named label or hierarchical port, excluding junction/geometry anchors.
     NetTarget,
@@ -576,6 +581,10 @@ enum ParamKind {
     PhysicalPadId,
     TestPointPurpose,
     TestPointSides,
+    /// Non-negative finite millimeter threshold for probe-access checks.
+    NonNegativeMillimeters,
+    /// Strictly positive finite number for probe-access density and cell sizing.
+    PositiveNumber,
     /// One board face probed for test: top or bottom.
     TestPointFace,
     /// Test points wanted on each net.
@@ -626,6 +635,7 @@ enum ParamKind {
     PairId,
     PairName,
     PairRevision,
+    PairSuffix,
     ClassTarget,
     /// The authored fields of a design rule.
     DesignRuleDraft,
@@ -744,6 +754,8 @@ impl ParamKind {
             }
             Self::DecouplingTies => decoupling::ties_schema(),
             Self::DecouplingLimit => json!({"type":["integer","null"],"minimum":1,"maximum":schematic::MAX_CENTER_NM}),
+            Self::RatingRules => erc::voltage_rating::rules_schema(),
+            Self::ErcFinding => erc::waivers::finding_schema(),
             Self::PinFunction => json!({"type":["string","null"],"minLength":1,"maxLength":pin_functions::MAX_NAME}),
             Self::NoConnectTargets => json!({"type":"array","minItems":1,"maxItems":no_connect::MAX_MARKERS,"items":Self::PartTerminal.schema()}),
             Self::PartTerminal => {
@@ -1046,6 +1058,8 @@ impl ParamKind {
             Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
+            Self::NonNegativeMillimeters => json!({"type":"number","minimum":0,"maximum":1_000_000}),
+            Self::PositiveNumber => json!({"type":"number","exclusiveMinimum":0,"maximum":1_000_000}),
             Self::TestPointFace => json!({"type":"string","enum":["top","bottom"]}),
             Self::TestPointCount => json!({"type":"integer","minimum":1,"maximum":board::test_points::choose::MAX_PER_NET,"default":1}),
             Self::ViaProtection => board::via_protection::schema(),
@@ -1107,6 +1121,7 @@ impl ParamKind {
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
             Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
+            Self::PairSuffix => nets::pair_suffix_schema(),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::HoleDrillMin => json!({"type":"integer","minimum":0,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::HoleDrillMax => json!({"type":"integer","minimum":1,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
@@ -1881,6 +1896,8 @@ impl ParamKind {
             Self::PairName => Err("must be a pair name string"),
             Self::PairRevision if value.as_u64().is_some() => Ok(()),
             Self::PairRevision => Err("must be an unsigned 64-bit JSON integer token without a fraction or exponent"),
+            Self::PairSuffix if value.as_str().is_some_and(nets::valid_pair_suffix_text) => Ok(()),
+            Self::PairSuffix => Err("must be a trimmed, nonempty, control-free suffix of 1–32 characters"),
             Self::NetAppearance => nets::validate_appearance_patch(value),
             Self::NetPropertyTargets => nets::validate_property_targets(value),
             Self::NetPropertyChanges => nets::validate_property_changes(value),
@@ -1966,6 +1983,16 @@ impl ParamKind {
             Self::TestPointPurpose => Err("must be assembly or fabrication"),
             Self::TestPointSides if serde_json::from_value::<Option<board::test_points::Sides>>(value.clone()).is_ok() => Ok(()),
             Self::TestPointSides => Err("must be top, bottom, both or null"),
+            Self::NonNegativeMillimeters
+                if value.as_f64().is_some_and(|n| n.is_finite() && (0.0..=board::test_point_report::MAX_PARAM_VALUE).contains(&n)) =>
+            {
+                Ok(())
+            }
+            Self::NonNegativeMillimeters => Err("must be a finite non-negative number up to 1000000"),
+            Self::PositiveNumber if value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0 && n <= board::test_point_report::MAX_PARAM_VALUE) => {
+                Ok(())
+            }
+            Self::PositiveNumber => Err("must be a finite positive number up to 1000000"),
             Self::TestPointFace if matches!(value.as_str(), Some("top" | "bottom")) => Ok(()),
             Self::TestPointFace => Err("must be top or bottom"),
             Self::TestPointCount if value.as_u64().is_some_and(|count| (1..=board::test_points::choose::MAX_PER_NET).contains(&count)) => Ok(()),
@@ -2247,6 +2274,10 @@ impl ParamKind {
             Self::DecouplingTies => Err("must be a list of 1 to 4096 decoupling ties"),
             Self::DecouplingLimit if value.is_null() || value.as_i64().is_some_and(|limit| (1..=schematic::MAX_CENTER_NM).contains(&limit)) => Ok(()),
             Self::DecouplingLimit => Err("must be a distance from 1 nm within the coordinate range, or null"),
+            Self::ErcFinding if erc::waivers::valid_finding(value) => Ok(()),
+            Self::ErcFinding => Err("must be a finding's key, with the sheet of a bus finding"),
+            Self::RatingRules if erc::voltage_rating::valid_rules(value) => Ok(()),
+            Self::RatingRules => Err("must contain rating rules, each with a category, a field and a percentage from 1 to 100"),
             Self::PinFunction => Err("must be a trimmed pin function name or null"),
             Self::ParameterValue if value.is_null() || value.as_str().is_some_and(|v| v.len() <= parameters::MAX_VALUE_LEN) => Ok(()),
             Self::ParameterText if value.as_str().is_some_and(|v| v.len() <= parameters::MAX_TEXT_LEN) => Ok(()),
@@ -2550,6 +2581,9 @@ impl Command {
         }
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
+        }
+        if self.id == nets::PROPOSE_PAIRS {
+            schema["dependentRequired"] = json!({"positive_suffix":["negative_suffix"], "negative_suffix":["positive_suffix"]});
         }
         if self.id == EXPORT_FABRICATION {
             schema["if"] = json!({"required": ["recipe"]});
@@ -3012,10 +3046,60 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: erc::voltage_rating::SET,
+        title: "Set Voltage Rating Rules",
+        summary: "Choose, per part category, the field that holds the voltage rating and the percentage of it that may be used. The list replaces the project's earlier rules; an empty list removes them. The electrical rules check compares each part of those categories with the declared working voltages of its nets.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "rules",
+                kind: ParamKind::RatingRules,
+                required: true,
+                summary: "One rule per category: its library and id, the voltage field with the rating, and the usable percentage of the rating, such as 50 for 50 % derating",
+            },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Report without changing the project or history" },
+        ],
+    },
+    Command {
         id: decoupling::INSPECT,
         title: "Inspect Decoupling Ties",
         summary: "List each decoupling capacitor with the pins it serves, its longest allowed distance and the measured one, pad edge to pad edge between pads on the same net.",
         params: &[BOARD],
+    },
+    Command {
+        id: erc::voltage_rating::INSPECT,
+        title: "Inspect Voltage Rating Rules",
+        summary: "List the voltage rating rules and every part category used in the project that has a voltage field, with its fields and part count.",
+        params: &[],
+    },
+    Command {
+        id: erc::waivers::WAIVE,
+        title: "Waive ERC Finding",
+        summary: "Accept one finding of the electrical rules check with a reason, in one undo step. It leaves the counts and is listed under waived. It counts again when the circuit behind it changes, and the waiver is then listed under stale_waivers. Waiving a finding again replaces its reason.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                kind: ParamKind::ErcFinding,
+                required: true,
+                summary: "The finding's key from schematic.run_erc. For a bus finding, also the sheet UUID from its sheet field",
+            },
+            Param { name: "reason", kind: ParamKind::Text, required: true, summary: "Why the finding is accepted, 1 to 500 characters on one line" },
+        ],
+    },
+    Command {
+        id: erc::waivers::REMOVE,
+        title: "Remove ERC Waiver",
+        summary: "Remove one waiver in one undo step, so its finding counts again.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                kind: ParamKind::ErcFinding,
+                required: true,
+                summary: "The id of a waived entry, or the finding of a stale waiver, from schematic.run_erc",
+            },
+        ],
     },
     Command {
         id: no_connect::SET,
@@ -4814,6 +4898,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[23],
     library::sources::COMMANDS[24],
     library::sources::COMMANDS[25],
+    library::sources::COMMANDS[26],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -6421,6 +6506,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::preroute::PREROUTE_CHECK,
+        title: "Pre-Route Check",
+        summary: "Report pre-route obstacles without editing the board. Check for local pad enclosures, missing outline and optional grid offsets. Counts cover all findings; at most 1000 are listed.",
+        params: &[
+            BOARD,
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Optional revision guard verified against the current session",
+                kind: ParamKind::Revision,
+            },
+            Param {
+                name: "grid_nm",
+                required: false,
+                summary: "Optional positive routing grid in nanometers for pad.off_grid checks",
+                kind: ParamKind::CopperGap,
+            },
+        ],
+    },
+    Command {
         id: board::via_nets::INSPECT_VIA_CONTACTS,
         title: "Inspect Physical Via Contacts",
         summary: "Report pad contact for selected vias using copper clipped to the Board Outline and the current Ready zone fill, without editing or refilling.",
@@ -7356,6 +7461,57 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: EXPORT_TEST_POINTS,
+        title: "Export Test-Point Report",
+        summary: "Export marked test points as CSV and JSON. Includes same-side probe-access checks and staleness metadata; edits nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { name: "purpose", required: true, summary: "Assembly or fabrication test", kind: ParamKind::TestPointPurpose },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "True returns file names, header and findings without file text",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "raw_csv",
+                required: false,
+                summary: "True preserves exact text for interchange; default escapes spreadsheet formulas",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "min_probe_spacing_mm",
+                required: false,
+                summary: "Minimum spacing in mm between probes on the same side (default 1.27)",
+                kind: ParamKind::NonNegativeMillimeters,
+            },
+            Param {
+                name: "min_part_gap_mm",
+                required: false,
+                summary: "Minimum gap in mm from a probe to another same-side part outline (default 0.5)",
+                kind: ParamKind::NonNegativeMillimeters,
+            },
+            Param {
+                name: "allow_under_part",
+                required: false,
+                summary: "True suppresses probe_under_part findings while keeping the under_part column populated (default false)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "max_probes_per_cm2",
+                required: false,
+                summary: "Optional maximum probe density per square centimeter (default off)",
+                kind: ParamKind::PositiveNumber,
+            },
+            Param {
+                name: "density_cell_mm",
+                required: false,
+                summary: "Square grid cell size in mm used for probe density checks (default 10)",
+                kind: ParamKind::PositiveNumber,
+            },
+        ],
+    },
+    Command {
         id: board::dxf::EXPORT_DXF,
         title: "Export DXF",
         summary: "Write chosen board layers and the holes as DXF for mechanical CAD, one drawing layer per board layer. Copper, mask and silkscreen are outlines of the joined material; the Board Outline, courtyards and drawing layers are lines. Arcs and holes stay exact. Edits nothing; execute returns each file's name and text. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
@@ -7752,6 +7908,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         title: "Remove Differential Pair",
         summary: "Remove one relationship without changing either of its member nets.",
         params: &[PAIR_REVISION, PAIR_ID, PAIR_DRY_RUN],
+    },
+    Command {
+        id: nets::PROPOSE_PAIRS,
+        title: "Review Differential Pair Suggestions",
+        summary: "Suggest differential pairs from net name suffixes. Lists candidate pairs and skipped nets by literal suffix without changing the project.",
+        params: &[
+            PAIR_REVISION,
+            Param {
+                name: "positive_suffix",
+                kind: ParamKind::PairSuffix,
+                required: false,
+                summary: "Custom positive suffix; supply both suffixes to replace the default patterns",
+            },
+            Param {
+                name: "negative_suffix",
+                kind: ParamKind::PairSuffix,
+                required: false,
+                summary: "Custom negative suffix; must not overlap the positive suffix",
+            },
+        ],
     },
     Command {
         id: nets::intent::SET,
@@ -8241,6 +8417,10 @@ pub struct Project {
     pin_functions: Arc<pin_functions::Selections>,
     /// Which supply pins each decoupling capacitor serves.
     decoupling: Arc<decoupling::Decoupling>,
+    /// Which category field holds the voltage rating, and how much of it may be used.
+    rating_rules: Arc<erc::voltage_rating::Rules>,
+    /// Accepted ERC findings, in finding order.
+    erc_waivers: Arc<Vec<erc::waivers::Waiver>>,
     /// Derived index of each placed component unit to its symbol ID.
     units: Arc<BTreeMap<(u64, String), u64>>,
     /// Whether labels show the other pages of their signals; none while they do not.
@@ -8773,6 +8953,9 @@ pub struct Session {
     relation_capture: Option<(board::relations::RelationInput, Option<board::relations::Prepared>)>,
     /// Session-local salt for plane reviews, initialized on demand and never persisted or included in history.
     plane_review_identity: std::sync::OnceLock<uuid::Uuid>,
+    /// Session-local salt for test-point report openings, initialized by the first report and
+    /// never persisted or included in history.
+    test_point_report_identity: std::sync::OnceLock<uuid::Uuid>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
@@ -8831,6 +9014,7 @@ impl Session {
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
             plane_review_identity: std::sync::OnceLock::new(),
+            test_point_report_identity: std::sync::OnceLock::new(),
             setup_preview: None,
             annotation_preview: None,
             erc: None,
@@ -9069,6 +9253,7 @@ impl Session {
             | library::sources::LIST
             | library::sources::SEARCH
             | library::sources::RESOLVE_PART
+            | library::sources::PART_PIN_MAP
             | library::sources::REVIEW_PACKAGE_MAP
             | library::sources::READ_SYMBOL
             | library::sources::PARSE_QUANTITY
@@ -9141,6 +9326,10 @@ impl Session {
             | pin_functions::SET
             | decoupling::EDIT
             | decoupling::INSPECT
+            | erc::voltage_rating::SET
+            | erc::voltage_rating::INSPECT
+            | erc::waivers::WAIVE
+            | erc::waivers::REMOVE
             | no_connect::SET
             | no_connect::CHECK
             | erc::RUN
@@ -9159,6 +9348,7 @@ impl Session {
             | nets::CREATE_PAIR
             | nets::UPDATE_PAIR
             | nets::REMOVE_PAIR
+            | nets::PROPOSE_PAIRS
             | nets::SET_CLASSES
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
@@ -9276,6 +9466,7 @@ impl Session {
             | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
+            | board::preroute::PREROUTE_CHECK
             | board::impedance::CALCULATE_IMPEDANCE
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::circular_guide::INSPECT_GUIDES
@@ -9295,6 +9486,7 @@ impl Session {
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
+            | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -9479,6 +9671,8 @@ impl Session {
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if let Some(settings) = p.page_reference_settings { inspected["page_references"] = json!(settings); }
             if !p.decoupling.is_empty() { inspected["decoupling"] = json!(p.decoupling()); }
+            if !p.rating_rules.is_empty() { inspected["rating_rules"] = json!(p.rating_rules); }
+            if !p.erc_waivers.is_empty() { inspected["erc_waivers"] = json!(p.erc_waivers); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
@@ -9781,6 +9975,10 @@ impl Session {
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
         }
+        if id == EXPORT_TEST_POINTS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"test_points":self.test_point_report(params, true)?}));
+        }
         if id == board::impedance::CALCULATE_IMPEDANCE {
             self.validate_project_command(id, params)?;
             return self.board_calculate_impedance(params);
@@ -9796,6 +9994,10 @@ impl Session {
         if id == netlist::EXPORT_BOARD_NETLIST {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.board_netlist_report(params)?}));
+        }
+        if id == nets::PROPOSE_PAIRS {
+            self.validate_project_command(id, params)?;
+            return self.propose_pairs(params);
         }
         if id == board::dxf::EXPORT_DXF {
             self.validate_project_command(id, params)?;
@@ -9860,6 +10062,10 @@ impl Session {
         if id == board::class_rules::ROUTE_RULES {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
+        }
+        if id == board::preroute::PREROUTE_CHECK {
+            self.validate_project_command(id, params)?;
+            return self.board_preroute_check(params);
         }
         if id == board::replication::MATCH_BLOCK_TARGETS {
             self.validate_project_command(id, params)?;
@@ -10008,6 +10214,19 @@ impl Session {
             self.validate_project_command(id, params)?;
             let before = self.revision;
             let report = self.edit_decoupling(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
+        }
+        if id == erc::voltage_rating::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.rating_rules_query(params);
+        }
+        if id == erc::voltage_rating::SET {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.set_rating_rules(params)?;
             if self.revision != before {
                 self.report_committed(id, params);
             }
@@ -10658,9 +10877,10 @@ impl Session {
     /// must see the arcs. Copper commands other than the copper edits refuse active teardrops.
     /// Track merge, straightening and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
-    /// the writer because a configured run can leave copper out. The Specctra export writes no
-    /// routed copper and reports arcs and teardrops among what it leaves out, so it runs on any
-    /// board. State-specific setup diagnostics remain with handlers.
+    /// the writer because a configured run can leave copper out, and the test-point report checks
+    /// copper only when it needs to resolve a marked via. The Specctra export writes no routed
+    /// copper and reports arcs and teardrops among what it leaves out, so it runs on any board.
+    /// State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
@@ -10677,6 +10897,7 @@ impl Session {
                     | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
+                    | EXPORT_TEST_POINTS
                     | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -10697,6 +10918,8 @@ impl Session {
                     | board::impedance::CALCULATE_IMPEDANCE
                     // Reads the stackup and one track record only, never arc or teardrop copper.
                     | board::impedance::ESTIMATE_IMPEDANCE
+                    // Reads board outlines, pad contours and net classes only, never arc or teardrop copper.
+                    | board::preroute::PREROUTE_CHECK
                     // Adds board drawings only, and refuses outlines on teardrop boards itself.
                     | board::artwork_import::IMPORT_ARTWORK
                     // Edit only the waiver list, which never changes copper, so teardrops never block them.
@@ -10796,6 +11019,7 @@ impl Session {
                 | board::plane_zone::APPLY_PLANE_ZONE
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
+                | board::preroute::PREROUTE_CHECK
                 | board::via_nets::INSPECT_VIA_CONTACTS
                 | board::circular_guide::INSPECT_GUIDES
                 | board::region::INSPECT_REGION
@@ -10814,6 +11038,7 @@ impl Session {
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
+                | EXPORT_TEST_POINTS
                 | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -10897,6 +11122,10 @@ impl Session {
                 | pin_functions::SET
                 | decoupling::EDIT
                 | decoupling::INSPECT
+                | erc::voltage_rating::SET
+                | erc::voltage_rating::INSPECT
+                | erc::waivers::WAIVE
+                | erc::waivers::REMOVE
                 | no_connect::SET
                 | no_connect::CHECK
                 | erc::RUN
@@ -10915,6 +11144,7 @@ impl Session {
                 | nets::CREATE_PAIR
                 | nets::UPDATE_PAIR
                 | nets::REMOVE_PAIR
+                | nets::PROPOSE_PAIRS
                 | nets::SET_CLASSES
                 | nets::INSPECT_CLASSES
                 | nets::FIND_CLASS_CANDIDATES
@@ -11054,6 +11284,8 @@ impl Session {
                     components: Arc::default(),
                     pin_functions: Arc::default(),
                     decoupling: Arc::default(),
+                    rating_rules: Arc::default(),
+                    erc_waivers: Arc::default(),
                     units: Arc::default(),
                     page_reference_settings: None,
                     page_references: Arc::default(),
@@ -11106,6 +11338,14 @@ impl Session {
             decoupling::INSPECT => {
                 self.decoupling_query(params)?;
             }
+            erc::waivers::WAIVE => self.waive_erc_finding(params)?,
+            erc::waivers::REMOVE => self.remove_erc_waiver(params)?,
+            erc::voltage_rating::SET => {
+                self.set_rating_rules(params)?;
+            }
+            erc::voltage_rating::INSPECT => {
+                self.rating_rules_query(params)?;
+            }
             pin_functions::SET => {
                 self.set_pin_function(params)?;
             }
@@ -11118,6 +11358,7 @@ impl Session {
                 self.net_class_query(id, params)?;
             }
             nets::CREATE_PAIR | nets::UPDATE_PAIR | nets::REMOVE_PAIR => self.edit_pair(id, params)?,
+            nets::PROPOSE_PAIRS => return Err(CommandError::Unavailable("Use execute to read the differential pair review list.".into())),
             nets::intent::SET => self.set_electrical_intent(params)?,
             nets::intent::INSPECT => {
                 self.inspect_electrical_intent(params)?;
@@ -11442,6 +11683,9 @@ impl Session {
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
             }
+            board::preroute::PREROUTE_CHECK => {
+                self.board_preroute_check(params)?;
+            }
             board::replication::MATCH_BLOCK_TARGETS => {
                 self.match_block_targets(params)?;
             }
@@ -11507,6 +11751,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            EXPORT_TEST_POINTS => {
+                self.test_point_report(params, false)?;
             }
             INSPECT_PAD_OPENINGS => {
                 self.pad_opening_report(params)?;

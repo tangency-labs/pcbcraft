@@ -1007,6 +1007,7 @@ impl PcbApp {
             self.bom_tool(),
             self.variants_tool(),
             self.statistics_tool(),
+            self.mass_tool(),
             self.fabrication_check_tool(),
             #[cfg(not(target_arch = "wasm32"))]
             RibbonTool {
@@ -1023,9 +1024,10 @@ impl PcbApp {
             Some(0) => self.open_bom(),
             Some(1) => self.open_variants(),
             Some(2) => self.open_statistics(),
-            Some(3) => self.open_fabrication_check(),
+            Some(3) => self.open_mass(),
+            Some(4) => self.open_fabrication_check(),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(4) => {
+            Some(5) => {
                 self.message = self.compare_board(ui.ctx(), view, None).err();
             }
             _ => {}
@@ -1573,6 +1575,10 @@ impl PcbApp {
                 Dialog::TestPoints(edit) if edit.view == id => Some(edit),
                 _ => None,
             },
+            fanout: match &self.dialog {
+                Dialog::Fanout(edit) if source == Some(edit.source) && edit.current(&self.session) => Some(edit),
+                _ => None,
+            },
             straighten: match &self.dialog {
                 // A proposal made from an earlier project snapshot is not drawn.
                 Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {
@@ -1639,7 +1645,8 @@ impl PcbApp {
         {
             self.message = None;
         }
-        if (pick.properties.is_some()
+        if (pick.fanout.is_some()
+            || pick.properties.is_some()
             || pick.library_footprint.is_some()
             || pick.inspection.is_some()
             || pick.clipboard.is_some()
@@ -1657,7 +1664,8 @@ impl PcbApp {
             || pick.placement.is_some())
             && (enabled
                 || owner_enabled
-                    && (pick.properties.is_some()
+                    && (pick.fanout.is_some()
+                        || pick.properties.is_some()
                         || pick.library_footprint.is_some()
                         || pick.clipboard.is_some()
                         || pick.track_edit.is_some()
@@ -1672,6 +1680,10 @@ impl PcbApp {
             }
             if let Some(request) = pick.outline_corners {
                 self.begin_outline_corners(request);
+                self.repaint_editors(ui.ctx());
+            }
+            if let Some(params) = pick.fanout {
+                self.begin_fanout(params);
                 self.repaint_editors(ui.ctx());
             }
             if let Some(target) = pick.properties {

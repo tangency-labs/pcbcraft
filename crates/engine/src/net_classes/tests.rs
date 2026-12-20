@@ -50,7 +50,7 @@ fn hole_limits_version_only_the_affected_catalog_and_project() {
         edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":rules})).unwrap();
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
         let custom = entry(&session);
-        assert_eq!(custom["format"], "pcbcraft-project/81");
+        assert_eq!(custom["format"], "pcbcraft-project/83");
         assert!(custom.get("comments").is_none());
         assert!(!persistence::project_owns_comments(&saved[ENTRY_POINT]));
         assert_eq!(custom["net_classes"]["format"], HOLE_FORMAT);
@@ -92,7 +92,7 @@ fn hole_limits_version_only_the_affected_catalog_and_project() {
     assert_eq!(entry(&session)["format"], plain["format"]);
     round_trip(&session);
 
-    // Review comments coexist with class hole overrides under project/81 via `"comments": true`,
+    // Review comments coexist with class hole overrides under project/83 via `"comments": true`,
     // and clearing the override drops back to project/79 without losing comments or ownership.
     session
         .execute(
@@ -114,7 +114,7 @@ fn hole_limits_version_only_the_affected_catalog_and_project() {
     edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{"min_plated_drill_nm":400_000}})).unwrap();
     let with_both = encode_documents(session.snapshot().unwrap()).unwrap();
     let both_entry = entry(&session);
-    assert_eq!(both_entry["format"], "pcbcraft-project/81");
+    assert_eq!(both_entry["format"], "pcbcraft-project/83");
     assert_eq!(both_entry["comments"], json!(true));
     assert!(persistence::project_owns_comments(&with_both[ENTRY_POINT]));
     round_trip(&session);
@@ -132,10 +132,10 @@ fn hole_limits_version_only_the_affected_catalog_and_project() {
         assert!(decode_documents(&invalid).is_err());
     }
 
-    // With decoupling as well, /81 must preserve the /80 record and both ownership signals.
+    // With decoupling as well, /83 must preserve the /80 record and both ownership signals.
     edit(&mut session, crate::decoupling::EDIT, json!({"default_max_distance_nm":3_000_000})).unwrap();
     let combined = entry(&session);
-    assert_eq!(combined["format"], "pcbcraft-project/81");
+    assert_eq!(combined["format"], "pcbcraft-project/83");
     assert_eq!(combined["decoupling"]["max_distance_nm"], 3_000_000);
     assert_eq!(combined["comments"], true);
     round_trip(&session);

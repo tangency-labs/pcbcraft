@@ -86,15 +86,16 @@ moving an object changes no comment.
 
 From the first saved comment on, `project.json` owns the `comments` folder without listing the
 comments. `pcbcraft-project/79` implies ownership. While a net class overrides a plated drill or
-slot width limit, the project uses `pcbcraft-project/81`. Clearing the last such override returns
-a project that owns comments to `pcbcraft-project/79`, or `/80` if it still has decoupling data.
+slot width limit, the project uses `pcbcraft-project/83`. Clearing the last such override returns
+a project that owns comments to `pcbcraft-project/79`, `/80` with decoupling data, `/81` with
+voltage rating rules, or `/82` with ERC waivers.
 
 Two branches that each add a comment therefore change `project.json` in the same way
 and add two different files, so Git merges them. Two branches that reply to the same comment
 can still conflict in that comment's file. Deleting the last comment keeps ownership, so a
 comment that another branch adds is still there after a merge.
 
-A project that needs a newer format, `pcbcraft-project/80` or `/81`, has `"comments": true` in
+A project that needs a newer format, `pcbcraft-project/80`, `/81`, `/82` or `/83`, has `"comments": true` in
 `project.json` from its first saved comment on, also after the last one is deleted. The field is
 omitted while the project does not own the `comments` folder; `false` is refused, and so is the
 field in `/79` and earlier formats.

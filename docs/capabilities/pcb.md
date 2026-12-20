@@ -30,6 +30,30 @@
 
 ### Available
 
+- `pcb.preroute_check` and `pcbcraft-cli preroute-check` run a read-only pre-route check catalogue
+  (`pad.unreachable`, `pad.layer_enclosed`, `board.no_outline`, and `pad.off_grid` when `grid_nm` is supplied) with
+  per-severity counts and nanometre measurements where applicable, without editing or blocking routing.
+  The CLI exits 0 when clean, 1 for findings and 2 on failure, including report write errors.
+  A grid of 1–987300000 nm checks physical pad centres even before stackup setup, excluding legacy
+  centre-only markers. Omit command parameters to run without a grid on the sole board. The sorted list
+  stops at 1000 findings; `truncated` indicates omissions and counts include all findings.
+  A closed barrier of foreign pads (including plated barrels where a through-hole land is omitted)
+  on every occupied copper layer is evaluated using minimum legal trace width, not preferred width.
+  On a multi-layer board, this is a `pad.layer_enclosed` warning unless foreign copper excludes
+  even the minimum legal via inside the barrier on every occupied layer (including for pads on
+  all copper layers, whose per-layer barriers can differ). The check splits each barrier bounding
+  box into eight triangles and requires each tile to lie strictly inside one via exclusion disk.
+  It does not validate via escapes inside the barrier (including dog-bones or vias in pads). On a
+  single-copper-layer board, or when via exclusion is proven on every occupied layer, it yields a
+  `pad.unreachable` error. The reported gap is one link in the barrier. Failed pad copper
+  projection aborts the report.
+  This local check searches within twice the width-plus-two-clearances distance
+  (using the largest pad clearance). It considers only convex, non-analytic lands and cannot
+  certify routability. `blocked_checks` lists limitations. Above 32768 lands (counting an
+  unconfigured physical pad as one), 64 nearby
+  foreign candidates per land or 2000000 index and pair steps, the command returns an error
+  rather than a partial result.
+
 - The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
   shows the board substrate, cutouts, round through holes, copper, solder mask, silkscreen and
   placed parts from their pinned STEP models with a navigable camera and GPU ray tracing.
@@ -423,20 +447,28 @@
 
 - Exact cross-view highlighting/Reveal #398.
 
-## Test-point marks
+## Test-point marks and reports
 
 ### Available
 
 - [Shared command](../automation/board-commands.md#test-point-marks) to mark placed pads and vias
   for assembly or bare-board testing, independently by board face, with undo/redo and native
   save/reopen.
+- [Shared CSV and JSON reports](../automation/board-commands.md#test-point-csv-and-json-report)
+  list marked test points for each test purpose with board revision, coordinate origin, units,
+  same-side probe clearance and spacing findings, optional density findings, and digest
+  metadata for checking staleness.
 - [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias
   (Manufacture › **Test Points** or `pcb.choose_test_points`),
-  with limits for probe spacing, land size, parts and the board edge.
+  with limits for probe spacing, land size, parts and the board edge, and the kept and new points
+  of each net.
+- [Rings round marked pads and vias](../pcb/test-points.md#see-the-marked-points) in PCB Layout,
+  shown or hidden per view, and [manual marks](../pcb/test-points.md#mark-a-single-pad-or-via)
+  from Properties and the canvas context menu.
 
 ### Remaining scope
 
-- No fixture report, check of hand-marked points, variant filtering, or editor controls to mark or clear a single pad or via yet.
+- No variant filtering, IPC-D-356A output, or editor controls to export the report yet.
 
 ## Footprint locks
 
@@ -561,7 +593,9 @@ commands. It survives undo, save/reopen and first-board creation without storing
 a second connectivity graph. [Differential pair records](../formats/net-registry-storage.md#differential-pair-records)
 retain explicit positive and negative net UUIDs and stored review intent.
 [Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
-edit and remove them, with one Undo per change. Route › Pair and `pcb.route_pair` route both nets of a saved pair along the path you give; they do not search for one.
+edit and remove them, with one Undo per change. A read-only review lists literal
+suffix suggestions and skipped nets without creating pairs. Route › Pair and
+`pcb.route_pair` route both nets of a saved pair along the path you give; they do not search for one.
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
 persistent nets, signal paths through series parts or differential pairs, with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and

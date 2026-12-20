@@ -159,6 +159,8 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
+        Dialog::WaiveErc(_) => ("waive_erc_finding", Some("Waive Finding"), fixed(dialog_target!("waive_erc_finding", "cancel"))),
+        Dialog::RatingRules(edit) => ("rating_rules", Some("Voltage Ratings"), owned(edit.dismiss_target())),
         Dialog::NoConnects(_) => ("no_connect_check", Some("Electrical rules check"), fixed(dialog_target!("no_connect_check", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::KiCadImport(status) => {
@@ -175,6 +177,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
         Dialog::Statistics(_) => ("statistics", Some("Board statistics"), fixed(dialog_target!("statistics", "close"))),
+        Dialog::Mass(_) => ("mass", Some("Board mass"), fixed(dialog_target!("mass", "close"))),
         Dialog::FabricationCheck(_) => ("fabrication_check", Some("Fabrication check"), fixed(dialog_target!("fabrication_check", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
@@ -230,6 +233,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Versions(_) => ("versions", Some("Version History"), fixed(crate::project_versions::CLOSE)),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some(edit.title()), owned(edit.dismiss_target())),
         Dialog::StraightenTracks(edit) => ("straighten_tracks", Some("Straighten Tracks"), owned(edit.dismiss_target())),
+        Dialog::Fanout(edit) => ("fanout", Some("Fan out to planes"), owned(edit.dismiss_target())),
         Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
@@ -411,8 +415,11 @@ mod tests {
             | Dialog::Variants(_)
             | Dialog::Bom(_)
             | Dialog::Statistics(_)
+            | Dialog::Mass(_)
             | Dialog::FabricationCheck(_)
             | Dialog::NoConnects(_)
+            | Dialog::RatingRules(_)
+            | Dialog::WaiveErc(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)
             | Dialog::NetLabel(_)
@@ -448,6 +455,7 @@ mod tests {
             | Dialog::Versions(_)
             | Dialog::OutlineCorners(_)
             | Dialog::StraightenTracks(_)
+            | Dialog::Fanout(_)
             | Dialog::SelectMatching(_)
             | Dialog::Code(_)
             | Dialog::ArtworkImport(_)

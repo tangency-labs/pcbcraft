@@ -368,6 +368,19 @@ impl Coverage {
                     assert_eq!(headless, live);
                     (headless, None)
                 }
+                Payload(payload @ "test_points") => {
+                    // Each session has its own opening identity. Compare everything else,
+                    // including the JSON file text that repeats the header.
+                    let (headless, live) = pair.replies("engine.execute", &request);
+                    let canonical = |reply: Value| -> Value {
+                        let opening = reply[payload]["header"]["opening"].as_str().expect("test-point report opening").to_owned();
+                        assert_eq!(opening.len(), 64, "{id} opening");
+                        serde_json::from_str(&reply.to_string().replace(&opening, "<opening>")).unwrap()
+                    };
+                    let headless = canonical(headless);
+                    assert_eq!(headless, canonical(live), "{id} reply");
+                    (headless, None)
+                }
                 PreparedClipboard { board } => {
                     let (mut headless, mut live) = pair.replies("engine.execute", &request);
                     prepared_clipboard(&mut headless, fixture, board);
@@ -582,6 +595,8 @@ fn schematic_cases(coverage: &mut Coverage) {
     let buses = seed(&mut s, "schematic.place_bus_entry", json!({"x_nm":2_540_000,"y_nm":-25_400_000,"direction":"down_right"}));
     let bus = buses["project"]["schematic"]["buses"][0]["id"].clone();
     let entry = buses["project"]["schematic"]["bus_entries"][0]["id"].clone();
+    let erc = s.execute("schematic.run_erc", &json!({})).unwrap();
+    let open_pin = json!({"key":erc["erc_report"]["rules"][0]["result"]["no_connect_check"]["findings"][0]["key"]});
     let project = s.project().unwrap();
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
@@ -683,6 +698,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.set_net_label", Edit, json!({"id":label,"name":"RESET","style":"local","x_nm":0,"y_nm":10_160_000,"expected_revision":null})),
             ("schematic.set_symbol_fields", Edit, json!({"symbol":a,"reference":"R10","value":"2k2","expected_revision":null})),
             ("schematic.set_no_connect", Edit, json!({"target":unused_pin,"marked":true,"expected_revision":null})),
+            ("schematic.waive_erc_finding", Edit, json!({"finding":open_pin,"reason":"Not used","expected_revision":null})),
             ("schematic.set_wires_locked", Edit, json!({"items":{"symbols":[],"wires":[wire]},"locked":true,"expected_revision":null})),
             ("sheet.rename", Edit, json!({"sheet":sheet,"name":"Control","expected_revision":null})),
             ("sheet.set_page", Edit, json!({"sheet":sheet,"paper":"a3","orientation":"portrait","expected_revision":null})),
@@ -694,6 +710,10 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("comment.set_resolved", EditReport("comment"), json!({"comment":comment,"resolved":true,"expected_revision":null})),
         ],
     );
+    let mut waived = Session::default();
+    waived.open_snapshot(s.snapshot().unwrap());
+    seed(&mut waived, "schematic.waive_erc_finding", json!({"finding":open_pin,"reason":"Not used"}));
+    coverage.run(&waived, &[("schematic.remove_erc_waiver", Edit, json!({"finding":open_pin,"expected_revision":null}))]);
     // Run history commands against history created by the adapters, not the fixture session.
     let mut pair = Pair::open(&s);
     let initial = pair.inspect();
@@ -861,6 +881,7 @@ fn board_cases(coverage: &mut Coverage) {
         &[
             ("pcb.check_heights", Payload("height_check"), json!({"board":board,"max_nm":2_000_000,"heights":{}})),
             ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
+            ("pcb.export_test_points", Payload("test_points"), json!({"board":board,"purpose":"assembly"})),
             ("pcb.inspect_layer_groups", Read, json!({"board":board})),
             ("pcb.inspect_zone_fill", Read, json!({"board":board})),
             (
@@ -990,6 +1011,7 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
+            ("pcb.preroute_check", Payload("preroute_check"), json!({"board":board})),
             ("pcb.find_matching_objects", Payload("matching_objects"), json!({"object":track,"properties":["layer","width"]})),
             (
                 "pcb.route_radius", Payload("radius_route"),
@@ -1438,6 +1460,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         &[
             "library.compare_parts",
             "library.load_source",
+            "library.part_pin_map",
             "library.prepare_model_import",
             "library.prepare_part_publication",
             "library.prepare_publication",
@@ -1483,6 +1506,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("requires each adapter's own reviewed annotation plan", &["annotate.apply"]),
     ("no paired pin-table input and diagnostic expectations", &["library.preview_pin_table"]),
     ("no paired fixture with a net spanning sheets", &["nets.sheet_overview", "project.page_references"]),
+    ("no paired board fixture with suffix-named differential pair candidates", &["nets.propose_pairs"]),
     ("no paired multi-component field update with per-component readback", &["part.set_fields"]),
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
     (
@@ -1548,12 +1572,14 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.delete_text",
             "schematic.erc_report",
             "schematic.inspect_bus_members",
+            "schematic.inspect_rating_rules",
             "schematic.join_wires",
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
             "schematic.route_wire",
             "schematic.run_erc",
+            "schematic.set_rating_rules",
             "schematic.set_text",
             "schematic.split_sheet",
         ],

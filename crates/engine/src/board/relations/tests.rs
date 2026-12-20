@@ -2083,6 +2083,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(severity.remove("symbol.contact.mixed").is_some());
                 // The optional missing-courtyard warning adds one more override the same way.
                 assert!(severity.remove("footprint.courtyard.missing").is_some());
+                for rule in ["pad.annular_ring.plated", "hole.annular_ring.non_plated", "pad.paste.area_ratio"] {
+                    assert!(severity.remove(rule).is_some(), "missing optional rule {rule}");
+                }
             }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());

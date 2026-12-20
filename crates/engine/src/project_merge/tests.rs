@@ -801,7 +801,7 @@ fn a_first_comment_merges_with_a_first_class_drill_limit() {
     for (ours, theirs) in [(&comments, &limits), (&limits, &comments)] {
         let merged = merge(&base, ours, theirs, None).unwrap().documents;
         let entry = &parse(&merged).unwrap()[ENTRY_POINT];
-        assert_eq!(entry["format"], "pcbcraft-project/81");
+        assert_eq!(entry["format"], "pcbcraft-project/83");
         assert_eq!(entry["comments"], true);
         assert_eq!(entry["net_classes"], parse(&limits).unwrap()[ENTRY_POINT]["net_classes"]);
         let session = open(&merged);

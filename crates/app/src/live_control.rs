@@ -504,9 +504,10 @@ fn is_package_completion(body: &Value) -> bool {
     body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::COMPLETE_PACKAGES
 }
 
-/// Differential-pair edits, including dry-run previews, prepare on a background worker.
+/// Differential-pair edits, previews and name-based reviews prepare on a background worker.
 fn is_pair_job(body: &Value) -> bool {
-    body["method"] == "engine.execute" && body["params"]["command"].as_str().is_some_and(nets::is_pair_edit)
+    body["method"] == "engine.execute"
+        && body["params"]["command"].as_str().is_some_and(|command| nets::is_pair_edit(command) || command == nets::PROPOSE_PAIRS)
 }
 
 /// Refuse a pair edit's complete reply, the project inspection unless `inspect` is false, when it
@@ -800,11 +801,57 @@ pub(super) struct RemoteCopper {
     request: Option<(Request, bool, u16)>,
 }
 
-/// One pair preparation retains the original endpoint identity and request lease until commit.
+/// One pair preparation or read-only review retains the original endpoint identity and request lease.
 #[derive(Debug, Default)]
 pub(super) struct RemotePair {
-    queue: jobs::Queue<nets::PairEditJob>,
+    queue: jobs::Queue<RemotePairJob>,
     request: Option<(Request, Owner)>,
+}
+
+enum RemotePairJob {
+    Edit(Box<nets::PairEditJob>),
+    Proposal(Box<nets::PairProposalJob>),
+}
+
+enum PreparedRemotePair {
+    Edit(Box<nets::PreparedPairEdit>),
+    Proposal(Box<nets::PairProposal>),
+}
+
+impl jobs::Work for RemotePairJob {
+    type Output = Result<PreparedRemotePair, CommandError>;
+    type Source = nets::PairEditSource;
+    #[cfg(any(target_arch = "wasm32", test))]
+    const BROWSER_BATCH: usize = 8;
+
+    fn source(&self) -> &Self::Source {
+        match self {
+            Self::Edit(job) => job.source(),
+            Self::Proposal(job) => job.source(),
+        }
+    }
+
+    fn progress(&self) -> Progress {
+        match self {
+            Self::Edit(job) => job.progress(),
+            Self::Proposal(job) => job.progress(),
+        }
+    }
+
+    fn step(&mut self, budget: usize) -> bool {
+        match self {
+            Self::Edit(job) => job.step(budget),
+            Self::Proposal(job) => job.step(budget),
+        }
+    }
+
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(match self {
+            Self::Edit(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemotePair::Edit(Box::new(edit)))),
+            Self::Proposal(job) => job.take_result().map(|proposal| proposal.map(|proposal| PreparedRemotePair::Proposal(Box::new(proposal)))),
+        }
+        .transpose())
+    }
 }
 
 enum RemoteEditJob {
@@ -1371,7 +1418,7 @@ impl PcbApp {
         }
     }
 
-    /// Pair commands, including read-only previews, must not drain the Save encoder inline.
+    /// Pair edits, previews and name-based reviews must not walk graphs or drain Save inline.
     pub(super) fn defer_pair(&self, body: &Value) -> bool {
         is_pair_job(body)
     }
@@ -1413,7 +1460,7 @@ impl PcbApp {
         } else if let Err(failure) = check_deferred_version(command, &request.body()["params"]) {
             Err(failure)
         } else if self.remote_pair.queue.busy() {
-            Err(Failure::new(ErrorCode::Busy, "A pair edit is already preparing; retry after it completes"))
+            Err(Failure::new(ErrorCode::Busy, "A pair request is already preparing; retry after it completes"))
         } else {
             Ok(())
         };
@@ -1422,7 +1469,17 @@ impl PcbApp {
         }
         let result = precheck.and_then(|()| {
             let exec_start = timed.then(Instant::now);
-            let prepared = self.session.prepare_pair_edit(command, &request.body()["params"]["params"]).map_err(Failure::from);
+            let prepared = if command == nets::PROPOSE_PAIRS {
+                self.session
+                    .prepare_pair_proposal(&request.body()["params"]["params"])
+                    .map(|job| RemotePairJob::Proposal(Box::new(job)))
+                    .map_err(Failure::from)
+            } else {
+                self.session
+                    .prepare_pair_edit(command, &request.body()["params"]["params"])
+                    .map(|job| RemotePairJob::Edit(Box::new(job)))
+                    .map_err(Failure::from)
+            };
             if let Some(started) = exec_start {
                 request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
             }
@@ -1469,48 +1526,54 @@ impl PcbApp {
             } else if !completion.source.is_current(&self.session) {
                 Err(obsolete(self.pair_lease_current(&request, &owner), OBSOLETE, revision))
             } else {
-                completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
-                    let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, OBSOLETE))??;
+                completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|prepared| {
+                    let prepared = prepared.ok_or_else(|| Failure::new(ErrorCode::Cancelled, OBSOLETE))??;
                     let inspect = request.body()["params"]["inspect"].as_bool() != Some(false);
                     if !self.pair_lease_current(&request, &owner) {
                         return Err(Failure::new(ErrorCode::Cancelled, OBSOLETE));
                     }
-                    if edit.is_effectful() {
-                        before_commit(&request.authority);
-                        if !request.authority.grant_commit(request.deadline) {
-                            return Err(Failure::new(ErrorCode::Cancelled, OBSOLETE));
+                    match prepared {
+                        PreparedRemotePair::Edit(edit) => {
+                            if edit.is_effectful() {
+                                before_commit(&request.authority);
+                                if !request.authority.grant_commit(request.deadline) {
+                                    return Err(Failure::new(ErrorCode::Cancelled, OBSOLETE));
+                                }
+                            }
+                            // Refuse a reply the transport cannot carry before the edit is published.
+                            if timed {
+                                let commit_start = Instant::now();
+                                let mut inspect_ns: u64 = 0;
+                                let mut size_ns: u64 = 0;
+                                let reply = self.session.complete_pair_edit_with_reply_check_and_inspector(
+                                    *edit,
+                                    inspect,
+                                    |value| {
+                                        let size_start = Instant::now();
+                                        let checked = check_pair_reply_size(value);
+                                        size_ns = size_ns.saturating_add(elapsed_ns(size_start));
+                                        checked
+                                    },
+                                    |session| {
+                                        let inspect_start = Instant::now();
+                                        let inspected = session.inspect();
+                                        inspect_ns = inspect_ns.saturating_add(elapsed_ns(inspect_start));
+                                        inspected
+                                    },
+                                );
+                                let wall_ns = elapsed_ns(commit_start);
+                                request.with_timing(|t| {
+                                    t.editor.execute_ns =
+                                        t.editor.execute_ns.saturating_add(wall_ns.saturating_sub(inspect_ns.saturating_add(size_ns)));
+                                    t.editor.post_edit_inspect_ns = t.editor.post_edit_inspect_ns.saturating_add(inspect_ns);
+                                    t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(size_ns);
+                                });
+                                reply
+                            } else {
+                                self.session.complete_pair_edit_with_reply_check(*edit, inspect, check_pair_reply_size)
+                            }
                         }
-                    }
-                    // Refuse a reply the transport cannot carry before the edit is published.
-                    if timed {
-                        let commit_start = Instant::now();
-                        let mut inspect_ns: u64 = 0;
-                        let mut size_ns: u64 = 0;
-                        let reply = self.session.complete_pair_edit_with_reply_check_and_inspector(
-                            edit,
-                            inspect,
-                            |value| {
-                                let size_start = Instant::now();
-                                let checked = check_pair_reply_size(value);
-                                size_ns = size_ns.saturating_add(elapsed_ns(size_start));
-                                checked
-                            },
-                            |session| {
-                                let inspect_start = Instant::now();
-                                let inspected = session.inspect();
-                                inspect_ns = inspect_ns.saturating_add(elapsed_ns(inspect_start));
-                                inspected
-                            },
-                        );
-                        let wall_ns = elapsed_ns(commit_start);
-                        request.with_timing(|t| {
-                            t.editor.execute_ns = t.editor.execute_ns.saturating_add(wall_ns.saturating_sub(inspect_ns.saturating_add(size_ns)));
-                            t.editor.post_edit_inspect_ns = t.editor.post_edit_inspect_ns.saturating_add(inspect_ns);
-                            t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(size_ns);
-                        });
-                        reply
-                    } else {
-                        self.session.complete_pair_edit_with_reply_check(edit, inspect, check_pair_reply_size)
+                        PreparedRemotePair::Proposal(proposal) => Ok(json!({"revision":revision, "pair_proposal":*proposal})),
                     }
                 })
             };
@@ -2389,6 +2452,9 @@ mod tests {
                 assert_eq!(waits.for_request(&body), waits.deferred, "{command} dry_run={dry_run}");
             }
         }
+        let proposal = json!({"method":"engine.execute","params":{"command":nets::PROPOSE_PAIRS,"params":{}}});
+        assert!(is_deferred_job(&proposal));
+        assert_eq!(waits.for_request(&proposal), waits.deferred);
         let other = json!({"method":"engine.execute","params":{"command":"project.rename","params":{"name":"x"}}});
         assert!(!is_deferred_job(&other));
         assert_eq!(waits.for_request(&other), waits.command);
@@ -4098,6 +4164,68 @@ mod copper_tests {
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         app.session.apply("edit.redo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&after, &app.session.snapshot().unwrap()));
+    }
+
+    /// `nets.propose_pairs` runs through the deferred pair queue without arbitrating a commit,
+    /// returns the exact read-only proposal, and refuses cancellation or concurrent revision edits.
+    #[test]
+    fn remote_pair_proposal_defers_read_only_and_rejects_stale_or_cancelled() {
+        let (mut app, ctx, _) = fixture();
+        for (i, name) in [(0, "CLK_P"), (1, "CLK_N"), (2, "SOLO_P")] {
+            let rev = app.session.revision();
+            app.session
+                .apply(pcbcraft_engine::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":i * 2_540_000,"y_nm":0,"expected_revision":rev}))
+                .unwrap();
+            let id = app.session.project().unwrap().net_labels().last().unwrap().object_id();
+            let rev = app.session.revision();
+            app.session.apply(nets::PROMOTE, &json!({"anchor":{"net_label":id},"expected_revision":rev})).unwrap();
+        }
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let make_body =
+            |rev: u64| json!({"method":"engine.execute","params":{"command":nets::PROPOSE_PAIRS,"inspect":false,"params":{"expected_revision":rev}}});
+        assert!(app.defer_pair(&make_body(revision)));
+
+        let (req, reply, authority) = request(&app, make_body(revision));
+        app.start_remote_pair(&ctx, req, false);
+        assert!(app.remote_pair.queue.busy());
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair_with_boundary(&ctx, |_| panic!("read-only proposal never arbitrates a commit"));
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(result["result"]["revision"], revision);
+        assert_eq!(result["result"]["pair_proposal"]["pairs"][0]["name"], "CLK");
+        assert_eq!(result["result"]["pair_proposal"]["skipped"][0]["reason"], "missing_partner");
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        // Revoking the request while queued cancels cleanly with no state change.
+        let (req, reply, authority) = request(&app, make_body(revision));
+        app.start_remote_pair(&ctx, req, false);
+        authority.cancel();
+        let cancelled = (0..64)
+            .find_map(|_| {
+                app.poll_remote_pair(&ctx);
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(cancelled["code"], "cancelled");
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        // A concurrent edit while queued invalidates the deferred proposal as stale_revision.
+        let (req, reply, _) = request(&app, make_body(revision));
+        app.start_remote_pair(&ctx, req, false);
+        app.session.apply("project.rename", &json!({"name":"Changed mid-review"})).unwrap();
+        let stale = (0..64)
+            .find_map(|_| {
+                app.poll_remote_pair(&ctx);
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(stale["code"], "stale_revision");
+        assert_eq!(stale["details"], json!({"current_revision": revision + 1}));
     }
 
     /// A dialog that holds the editor refuses a pair edit with the same structured blocker as

@@ -564,6 +564,14 @@ separate from its geometry, saved engineering files and document undo.
 counterpart highlight into view without changing zoom. Switching back restores
 the schematic camera. These actions do not modify project data or undo history.
 
+For fixture planning, use the [test-point CSV and JSON command](automation/board-commands.md#test-point-csv-and-json-report)
+on a board with marked pads or vias and an accepted board update. The CSV lists
+the marked test points for the selected purpose with their per-row probe gaps.
+The JSON file adds the board revision, coordinate origin, units and the finding
+records for same-side probe clearance and spacing, plus density findings when
+enabled. Save the JSON file when you need this metadata or the findings. An
+editor export button is not yet available.
+
 The **Selection filters** card below Properties limits which supported object
 types can be selected. **All items** toggles them together and **Reset** enables
 them all. Filters are independent for each view, are retained in local saved
@@ -723,6 +731,11 @@ pages using the same editors as **Analyze → Rules**. Navigation retains pendin
 fields; each page's Save/Apply action saves that page and keeps other drafts.
 Cancel discards fields that have not been saved. The dialog stays in its originating
 window.
+
+To review name-based differential pair suggestions, open **Analyze → Rules →
+Differential pairs…**, then **Review pair suggestions… → Build review list**. No
+pairs are created by this review. See [Differential pairs](pcb/net-class-editor.md#differential-pairs)
+for suffix patterns and manual creation.
 
 **Board defaults…** in Rules opens the board form with the same bounded fields and
 dimension drawings as the class editor. Clear **Use built-in

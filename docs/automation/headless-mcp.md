@@ -497,6 +497,10 @@ uses the same handler as **View → Display → Show dimensions / Show relations
 or hides the board's [placement dimensions](../pcb/placement-dimensions.md#on-the-canvas)
 in that view only, without changing project revision or undo; `inspect_editor` reports
 `board.dimensions_visible` and `board.relations_visible`.
+`view.set_test_point_visibility` takes `view` and `visible` and uses the same handler as
+**View → Display → Show test points**. It shows or hides the rings round
+[marked test points](../pcb/test-points.md#see-the-marked-points) in that view only;
+`inspect_editor` reports `board.test_points_visible`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective

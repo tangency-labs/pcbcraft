@@ -17,6 +17,8 @@ mod assembly_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 #[cfg(not(target_arch = "wasm32"))]
+mod board_mass;
+#[cfg(not(target_arch = "wasm32"))]
 mod board_statistics;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
@@ -88,6 +90,7 @@ mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
 mod project_template;
+mod rating_rules;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;

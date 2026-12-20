@@ -67,8 +67,9 @@ There are no controls for ties in the editor yet.
 ## Storage
 
 Ties are project data. `project.json` holds them in `decoupling`, one tie per line, and then has
-format [`pcbcraft-project/80`](../formats/native-project-storage.md#native-write-policy), or `/81`
-while a net class overrides a plated drill or slot width limit. Removing
+format [`pcbcraft-project/80`](../formats/native-project-storage.md#native-write-policy), `/81` with
+voltage rating rules, `/82` with ERC waivers, or `/83` while a net class overrides a plated drill
+or slot width limit. Removing
 the last tie and the default restores the format the rest of the project needs. The first tie in a
 project opened from older storage also adopts current project storage, in the same undo step. On
 opening, a tie must name an existing capacitor. Its part may be deleted, but a deleted part's number
