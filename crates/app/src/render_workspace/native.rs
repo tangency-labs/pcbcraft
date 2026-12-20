@@ -1298,9 +1298,7 @@ impl PcbApp {
                 return None;
             }
             ui.ctx().request_repaint_after(Duration::from_secs_f64(remaining));
-            let area = workspace::catalog::uncovered(canvas, &cards);
-            let area = if area.width() >= 300.0 && area.height() >= 60.0 { area } else { canvas };
-            Some((area, message))
+            Some(message)
         });
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
@@ -1429,8 +1427,8 @@ impl PcbApp {
                 }
                 update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, input, now);
             }
-            if let Some((area, message)) = zoom_notice {
-                chrome::render_notice(ui, area, message, false);
+            if let Some(message) = zoom_notice {
+                paint_zoom_notice(ui, canvas, &cards, message);
             } else if let Some(error) = &state.error {
                 chrome::render_notice(ui, notices, error, false);
             } else if updating {
@@ -1455,8 +1453,8 @@ impl PcbApp {
                     chrome::render_notice(ui, notices, "Some component models could not be displayed.", false);
                 }
             }
-        } else if let Some((area, message)) = zoom_notice {
-            chrome::render_notice(ui, area, message, false);
+        } else if let Some(message) = zoom_notice {
+            paint_zoom_notice(ui, canvas, &cards, message);
         } else {
             match (&state.error, state.target, &state.mesh) {
                 (Some(error), _, _) => chrome::render_notice(ui, canvas, error, false),
@@ -1595,6 +1593,26 @@ fn update_trace(
             ctx.request_repaint();
         }
     }
+}
+
+/// Window-edge cards can cover a whole split pane. Paint above them without taking input.
+fn paint_zoom_notice(ui: &Ui, canvas: Rect, cards: &[Rect], message: &str) {
+    let pane = canvas.intersect(ui.clip_rect());
+    if !pane.is_positive() {
+        return;
+    }
+    let layer = egui::LayerId::new(egui::Order::Foreground, ui.make_persistent_id("zoom_notice"));
+    let painter = ui.ctx().layer_painter(layer).with_clip_rect(pane);
+    let t = Tokens::get();
+    let font = egui::FontId::proportional(t.font_body);
+    let text = painter.layout(message.to_owned(), font, t.text, (pane.width() - 24.0).max(1.0));
+    let size = text.size() + egui::vec2(20.0, 12.0);
+    let clear = workspace::catalog::uncovered(pane, cards);
+    let area = if clear.width() >= size.x && clear.height() >= size.y { clear } else { pane };
+    let y = (area.bottom() - 12.0 - size.y / 2.0).max(area.center().y);
+    let panel = Rect::from_center_size(egui::pos2(area.center().x, y), size);
+    painter.rect_filled(panel, t.radius_lg, t.panel);
+    painter.galley(panel.min + egui::vec2(10.0, 6.0), text, t.text);
 }
 
 /// Unlike board Fit, a selection can move off the canvas centre to clear floating controls.
@@ -1830,6 +1848,36 @@ mod tests {
         assert!((camera.distance - 10.0).abs() < 1e-9, "{}", camera.distance);
         assert!(navigate_bar(&mut camera, Command::Fit));
         assert!((camera.distance - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zoom_notice_wraps_above_filters_in_a_narrow_split() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 300.0));
+        let pane = Rect::from_min_max(egui::pos2(780.0, 0.0), screen.max);
+        let layers = Rect::from_min_max(egui::pos2(700.0, 0.0), egui::pos2(960.0, 150.0));
+        let filters = Rect::from_min_max(egui::pos2(700.0, 150.0), screen.max);
+        let message = "Cannot zoom: selection no longer visible";
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let output = Context::default().run_ui(input, |ui| {
+            paint_zoom_notice(ui, pane, &[layers, filters], message);
+            let layer = egui::LayerId::new(egui::Order::Middle, ui.make_persistent_id("filters"));
+            ui.ctx().layer_painter(layer).rect_filled(filters, 0.0, egui::Color32::RED);
+        });
+        let mut saw_card = false;
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect == filters => saw_card = true,
+                egui::Shape::Text(text) if text.galley.text() == message => {
+                    let bounds = text.visual_bounding_rect();
+                    assert!(saw_card && filters.contains_rect(bounds));
+                    assert!(pane.contains_rect(shape.clip_rect) && shape.clip_rect.contains_rect(bounds));
+                    assert!(text.galley.rows.len() > 1);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("missing zoom notice");
     }
 
     #[test]
