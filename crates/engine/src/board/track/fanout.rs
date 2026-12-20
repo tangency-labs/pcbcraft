@@ -422,8 +422,12 @@ impl<'q> Planner<'q> {
         let fill = match &self.fill {
             Some(Ok(fill)) => fill.clone(),
             // The board's own fill can have become ready since the worker's attempt failed.
+            // It is kept, so that later pads are planned on the same one.
             Some(Err(error)) => match view.filled_zones() {
-                Some(Ok(fill)) => fill,
+                Some(Ok(fill)) => {
+                    self.fill = Some(Ok(fill.clone()));
+                    fill
+                }
                 _ => return Err(CommandError::Unavailable(error.clone())),
             },
             None => {
