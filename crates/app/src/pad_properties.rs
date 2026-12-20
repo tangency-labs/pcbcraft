@@ -24,8 +24,9 @@ struct Staged {
 }
 
 /// Edit the selected pad: its board-local properties are staged until Apply or Reset, and its
-/// test point changes at once, also on a locked part. An edit that leaves the pad's own
-/// properties alone, such as a mark, keeps what is staged; any other change of the pad drops it.
+/// test point changes at once, also on a locked part. Staged fields are kept as long as the pad
+/// has the properties they were typed over, so a mark keeps them, and so does a change of the
+/// pad that was undone before the panel showed it again. With other properties they are dropped.
 /// Returns the command and its parameters, without board and revision.
 pub(super) fn placed(
     ui: &mut Ui,
