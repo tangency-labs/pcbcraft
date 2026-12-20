@@ -977,9 +977,15 @@ impl State {
 
     /// The end pad's centre and the previewed point of a single track that lies level with it, while
     /// [`paint_draft`] shows the dashed line between them: not with the pointer outside the canvas or
-    /// with the route menu open, nor while an arc around a circle is drawn. The canvas then leaves out the airwire from the route's head to that pad.
+    /// with the route menu open, nor while an arc around a circle is drawn or a clicked point awaits its
+    /// plan, as the pointer may have moved on from that point. The canvas then leaves out the airwire from the route's head to that pad.
     pub(super) fn alignment(&self, response: &Response) -> Option<[Point; 2]> {
-        if self.draft.is_none() || self.radius.active || menu_anchor(response).is_some() || draft_pointer(response).is_none() {
+        if self.draft.is_none()
+            || self.radius.active
+            || self.planning.committing()
+            || menu_anchor(response).is_some()
+            || draft_pointer(response).is_none()
+        {
             return None;
         }
         Some([self.lined_up?, self.preview_target?.0])

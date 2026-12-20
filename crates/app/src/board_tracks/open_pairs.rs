@@ -428,14 +428,13 @@ impl OpenGroup {
         let asked = |gaps_nm: [i64; 3]| Meeting { gaps_nm, ends, room_nm: if ends { uneven } else { 0 } };
         let want_nm = old_nm.map(|old_nm| old_nm.map(|old_nm| old_nm - widen_nm));
         let like_asked = (0..3).all(|kind| want_nm[kind].is_none_or(|want_nm| (want_nm - asked_nm[kind]).abs() as f64 <= STRAIGHT_NM));
-        // The gaps that lay the tracks exactly on the ends are up to that much smaller than the ones asked for,
-        // and the pads may not keep the tracks farther apart than those.
-        let kept = across.windows(2).any(|pair| {
-            let asked = asked_nm[kind(pair) as usize] as f64 + half_widths(pair);
-            gaps.start_pitch(pair[0].net, pair[1].net).is_some_and(|start| start > asked - STRAIGHT_NM)
-        });
         let laid_nm = [0, 1, 2].map(|kind| old_nm[kind].unwrap_or(asked_nm[kind]));
-        if like_asked && !kept && off(&|pair| laid_nm[kind(pair) as usize] as f64 + half_widths(pair)).0 <= 2. {
+        // Start pads that keep the tracks farther apart than the ends take them off the ends.
+        let laid = |pair: &[Across]| {
+            let pitch = laid_nm[kind(pair) as usize] as f64 + half_widths(pair);
+            gaps.start_pitch(pair[0].net, pair[1].net).map_or(pitch, |start| start.max(pitch))
+        };
+        if like_asked && off(&laid).0 <= 2. {
             let close = (0..3).find(|kind| want_nm[*kind].is_some_and(|want_nm| want_nm <= 0 || want_nm < clearances_nm[*kind]));
             return Some(match close {
                 None => Ok(asked([0, 1, 2].map(|kind| want_nm[kind].unwrap_or(asked_nm[kind])))),
@@ -881,6 +880,15 @@ mod tests {
             Wanted { gaps, ..wanted.clone() }
         };
         assert_eq!(group.meet(&kept(300_000.)), meeting(false, 0), "pads closer together than the gaps change nothing");
+        // Pads exactly as far apart as the ends change nothing either, also where the ends are arcs.
+        let even = OpenGroup { ends: [0, 400_000, 800_000, 1_200_000].map(|x_nm| p(x_nm, 0)).to_vec(), joints: None, ..group.clone() };
+        let all_tracks = |pitch: f64| {
+            let mut wanted = kept(pitch);
+            wanted.gaps.wide = Vec::new();
+            wanted
+        };
+        assert_eq!(even.meet(&all_tracks(400_000.)), meeting(false, 0));
+        assert_eq!(even.meet(&all_tracks(400_100.)), None, "pads farther apart need a fan, which an arc does not take");
         // Lanes 1 mm apart reach 1.5 mm to either side, and the ends 1 mm.
         assert_eq!(group.meet(&kept(1_000_000.)), meeting(true, 500_000));
     }
