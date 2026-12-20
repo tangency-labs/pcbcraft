@@ -169,6 +169,7 @@ impl State {
             narrowed_steps: Vec::new(),
             pending_contact: None,
             pending_preserve: false,
+            pending_remove_vias: true,
             preserved_segments: Vec::new(),
             via_steps: Vec::new(),
             contacts: Vec::new(),

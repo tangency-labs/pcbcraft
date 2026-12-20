@@ -225,6 +225,65 @@ fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
     assert!(preview_other.is_some_and(|(_, contacted)| !contacted), "other-net track body must NOT snap mid-route, got {preview_other:?}");
 }
 
+#[test]
+fn zoomed_via_land_is_a_net_filtered_contact_beyond_the_center_magnet() {
+    for (foreign, finish, alt) in [(false, true, false), (false, false, false), (false, true, true), (true, true, false)] {
+        let TwoNetBoard { mut h, a: (a1, a2), b: (_, b2), .. } = two_net_board();
+        let center = p(a2.x_nm, -5_080_000);
+        let top = layer_named(&h, "Top");
+        let bottom = layer_named(&h, "Bottom");
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({
+                "layer":top,"width_nm":250_000,"points":[a1,p(a1.x_nm,center.y_nm),p(a1.x_nm+5_080_000,center.y_nm),center,a2],
+                "layer_changes":[{"at":2,"layer":bottom},{"at":3,"layer":top}],
+                "via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev
+            }),
+        );
+        assert!(vias(&h).iter().any(|via| via.at == center));
+        add_circle_guide(&mut h);
+        h.state_mut().preferences.routing.auto_remove_loops = false;
+        h.state_mut().preferences.routing.auto_finish_on_contact = finish;
+        h.key_press(Key::X);
+        h.run();
+        click_route(&mut h, if foreign { b2 } else { p(center.x_nm, -2_540_000) });
+        let camera = &mut h.state_mut().views.active.camera;
+        camera.set_zoom(8.);
+        camera.center_on(p(center.x_nm, -6_350_000));
+        h.run_steps(5);
+        if !foreign {
+            click_route(&mut h, p(center.x_nm + 2_540_000, -2_540_000));
+            click_route(&mut h, p(center.x_nm + 2_540_000, center.y_nm));
+        }
+        let revision = h.state().session.revision();
+        // On the annulus, away from both entering traces and outside even the latch radius.
+        let land = p(center.x_nm + 200_000, center.y_nm);
+        assert!(at(&h, land).distance(at(&h, center)) > 12.);
+        let modifiers = if alt { Modifiers::ALT } else { Modifiers::NONE };
+        h.event(egui::Event::ModifiersChanged(modifiers));
+        h.hover_at(at(&h, land));
+        h.run_steps(20);
+        let preview = h.state().views.active.board.tracks.preview_target_for_test();
+        if foreign {
+            assert!(preview.is_some_and(|(_, contact)| !contact), "{preview:?}");
+            continue;
+        }
+        assert_eq!(preview, Some((center, true)));
+        click_route_with_modifiers(&mut h, land, modifiers);
+        let state = &h.state().views.active.board.tracks;
+        assert!(!state.radius.active);
+        if finish && !alt {
+            assert!(!state.routing());
+            assert_eq!(h.state().session.revision(), revision + 1);
+            assert!(tracks(&h).iter().any(|track| track.end == center && track.start.x_nm > center.x_nm));
+        } else {
+            assert_eq!(state.fixed_route_points().unwrap().last(), Some(&center));
+            assert_eq!(h.state().session.revision(), revision);
+        }
+    }
+}
+
 /// A foreign endpoint inside the magnetic pickup radius must not shadow a direct body hit.
 #[test]
 fn foreign_endpoint_does_not_override_same_net_body() {
@@ -845,14 +904,15 @@ fn check_circle_approach(manual: bool, held: bool, cancel: bool, closed_off: boo
 
 #[test]
 fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
-    for held in [true, false] {
+    for (held, automatic, toggle) in [(true, false, false), (false, false, false), (false, false, true), (false, true, true)] {
         let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
         let original = tracks(&h);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         let revision = h.state().session.revision();
         let routing = &mut h.state_mut().preferences.routing;
-        routing.auto_remove_loops = false;
-        routing.modifier_loop_removal = true;
+        routing.auto_remove_loops = automatic;
+        routing.modifier_loop_removal = !toggle;
         routing.remove_loops_modifier = RouteClickModifier::AltShift;
         h.key_press(Key::X);
         h.run();
@@ -862,16 +922,14 @@ fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
         click_route(&mut h, p(a.x_nm, -8_890_000));
         click_route(&mut h, p(b.x_nm, -8_890_000));
         // Deliver the final target and click together, without preparing a hover first.
-        let pos = at(&h, b);
         let chord = Modifiers::ALT | Modifiers::SHIFT;
-        let modifiers = if held { chord } else { Modifiers::NONE };
-        h.event(egui::Event::ModifiersChanged(modifiers));
-        h.event(egui::Event::PointerMoved(pos));
-        for pressed in [true, false] {
-            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers });
+        cold_click(&mut h, b, if held { chord } else { Modifiers::NONE });
+        assert!(h.state().views.active.board.tracks.committing());
+        if toggle {
+            h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+        } else {
+            h.event(egui::Event::ModifiersChanged(if held { Modifiers::NONE } else { chord }));
         }
-        h.step();
-        h.event(egui::Event::ModifiersChanged(if held { Modifiers::NONE } else { chord }));
         let mut shown = false;
         for _ in 0..300 {
             if h.state().session.revision() != revision {
@@ -883,13 +941,16 @@ fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
             h.step();
         }
         assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
-        assert_eq!(shown, held);
+        assert_eq!(h.state().preferences.routing.auto_remove_loops, automatic ^ toggle);
+        assert_eq!(shown, held || automatic);
         let after = tracks(&h);
-        if held {
+        if held || automatic {
             assert_trunk_replaced(&original, &after, a, b);
         } else {
-            assert!(original.iter().all(|old| after.iter().any(|t| t.id == old.id)));
+            assert!(original.iter().all(|old| after.contains(old)));
         }
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     }
 }
 
@@ -1198,7 +1259,16 @@ fn remove_loops_with_vias_controls_via_loop_removal() {
         click_route(&mut h, a1);
         click_route(&mut h, p(a1.x_nm, 5_080_000));
         click_route(&mut h, p(a2.x_nm, 5_080_000));
-        click_route(&mut h, a2);
+        let revision = h.state().session.revision();
+        if retry || test_point {
+            click_route(&mut h, a2);
+        } else {
+            cold_click(&mut h, a2, Modifiers::NONE);
+            assert!(h.state().views.active.board.tracks.committing());
+            h.state_mut().preferences.routing.remove_loops_with_vias = !remove_vias;
+            h.run_steps(80);
+        }
+        assert_eq!(h.state().session.revision(), revision + 1);
         assert_eq!(h.state().message, None);
 
         if retry {

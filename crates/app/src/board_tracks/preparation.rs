@@ -540,6 +540,7 @@ impl PcbApp {
                             let original = circle_entry.then(|| draft.clone());
                             let fixed_finish = points.len() == draft.points.len();
                             let preserved = draft.preserved_segments.len();
+                            let (remove_loops, remove_vias) = draft.pending_cleanup(&points, action.cleanup_held());
                             let preserve = draft.adopt_path(points, sizes.0, narrowed);
                             draft.replacements = replacements;
                             draft.via_moves = via_moves;
@@ -550,11 +551,6 @@ impl PcbApp {
                                 planning::Action::Vertex { finish: true, .. } | planning::Action::CircleEntry { .. } => {
                                     let landing = draft.points.last().copied();
                                     let remove_loops_modifier = action.cleanup_held();
-                                    let net_override = target
-                                        .zip(draft.route_net.net_id)
-                                        .map_or(NetLoopOverride::Default, |(board, net)| self.board_appearance.net_loop_override(board, net));
-                                    let (remove_loops, remove_vias) =
-                                        effective_loop_removal(self.preferences.routing, net_override, remove_loops_modifier);
                                     // A later Finish must see the same disabled crossings as if the click
                                     // had already settled. Only a finishing click owns its entire new leg.
                                     if !deferred_finish {

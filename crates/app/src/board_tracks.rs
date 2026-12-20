@@ -202,6 +202,8 @@ struct Draft {
     pending_contact: Option<(Point, bool, RouteNet)>,
     /// Policy for an unsnapped landing, including a plan that stops short of its target.
     pending_preserve: bool,
+    /// Captured with the landing, not sampled again when validation completes.
+    pending_remove_vias: bool,
     /// Accepted legs placed with cleanup off. The engine determines which actually closed cycles.
     preserved_segments: Vec<usize>,
     /// Via placement is a separate action even when it adds no route points.
@@ -280,15 +282,32 @@ impl Draft {
         Some(widths)
     }
 
-    /// Stage a contact without binding a free draft to a target the planner may not reach.
-    fn stage_contact(&mut self, at: Point, net: Option<RouteNet>, board: BoardTarget, appearance: &Appearance, routing: RoutingPreferences) {
+    fn stage_policy(&mut self, board: BoardTarget, appearance: &Appearance, routing: RoutingPreferences) {
         let policy = self.route_net.net_id.map_or(NetLoopOverride::Default, |id| appearance.net_loop_override(board, id));
         self.pending_preserve = !effective_loop_removal(routing, policy, false).0;
+        self.pending_remove_vias = routing.remove_loops_with_vias;
+        self.pending_contact = None;
+    }
+
+    /// Stage a contact without binding a free draft to a target the planner may not reach.
+    fn stage_contact(&mut self, at: Point, net: Option<RouteNet>, board: BoardTarget, appearance: &Appearance, routing: RoutingPreferences) {
+        self.stage_policy(board, appearance, routing);
         self.pending_contact = net.map(|net| {
             let id = self.route_net.net_id.or(net.net_id);
             let policy = id.map_or(NetLoopOverride::Default, |id| appearance.net_loop_override(board, id));
             (at, !effective_loop_removal(routing, policy, false).0, net)
         });
+    }
+
+    /// Preview and publication must resolve the same click-time policy, even if a
+    /// shortcut changes the defaults while the planner is still validating this leg.
+    fn pending_cleanup(&self, path: &[Point], modifier: bool) -> (bool, bool) {
+        let preserve = self
+            .pending_contact
+            .as_ref()
+            .filter(|(at, ..)| path.len() > self.points.len() && path.last() == Some(at))
+            .map_or(self.pending_preserve, |(_, preserve, _)| *preserve);
+        (!preserve || modifier, self.pending_remove_vias)
     }
 
     /// Adopt only the resolved planner geometry, retaining widths across later gestures.
@@ -411,8 +430,8 @@ struct SegmentDrag {
     slide: bool,
     held: bool,
     placing: bool,
-    /// Placement modifier captured on the drop click when automatic loop removal is off.
-    remove_loops_modifier: bool,
+    /// Effective cleanup and via policy captured on the drop click.
+    drop_cleanup: (bool, bool),
     last_clear: (i64, i64),
     boundary: Option<DragBoundary>,
     drop: Option<DragDrop>,
@@ -713,7 +732,7 @@ impl State {
 
     /// Cancel any non-committing speculative copper preparation when loop-removal toggles change.
     pub(super) fn invalidate_preview_preparation(&mut self) {
-        if !self.preparation.committing() {
+        if !self.preparation.committing() && !self.planning.committing() && !self.segment.as_ref().is_some_and(|drag| drag.placing) {
             self.preparation.cancel();
         }
     }
@@ -1691,18 +1710,20 @@ fn route_target(
     });
     let tracks = view.tracks().iter().filter(|track| Some(track.layer) == layer);
     let arcs = view.arc_tracks().iter().filter(|arc| Some(arc.layer) == layer).flat_map(|arc| arc_snap_points(arc).map(|point| (point, arc.id)));
-    let ends = tracks
-        .clone()
-        .flat_map(|track| [(track.start, track.id), (track.end, track.id)])
-        .chain(arcs)
-        .chain(view.vias().iter().map(|via| (via.at, via.id)))
-        .filter_map(|(point, id)| {
-            let distance = camera.screen(point, rect).distance(pointer);
-            (distance <= SNAP_PX).then_some((distance, point, RouteContact::Copper(id)))
-        });
+    let ends = tracks.clone().flat_map(|track| [(track.start, track.id), (track.end, track.id)]).chain(arcs).filter_map(|(point, id)| {
+        let distance = camera.screen(point, rect).distance(pointer);
+        (distance <= SNAP_PX).then_some((distance, point, RouteContact::Copper(id)))
+    });
+    let vias = view.vias().iter().filter_map(|via| {
+        let distance = camera.screen(via.at, rect).distance(pointer);
+        let radius = width_px(camera, rect, via.diameter_nm) / 2.;
+        (distance <= SNAP_PX.max(radius)).then_some((if distance <= radius { 0. } else { distance }, via.at, RouteContact::Copper(via.id)))
+    });
     // Filter before ranking or latching: an ineligible endpoint must not mask a body hit.
-    let eligible =
-        pads.chain(ends).filter(|(_, _, contact)| starting || active_net.is_none_or(|active| active.accepts_contact(contact, connectivity)));
+    let eligible = pads
+        .chain(ends)
+        .chain(vias)
+        .filter(|(_, _, contact)| starting || active_net.is_none_or(|active| active.accepts_contact(contact, connectivity)));
     if let Some((_, point, contact)) = eligible.min_by(|a, b| a.0.total_cmp(&b.0)) {
         return SnapResult { point, contact: Some(contact), mid_segment: false };
     }
@@ -2199,6 +2220,12 @@ pub(super) fn interact(
         Ok(false) => {}
     }
     if state.radius.active {
+        if !state.planning.committing()
+            && let Some(draft) = &mut state.draft
+        {
+            // A guide approach has no destination net of its own.
+            draft.stage_policy(view.target, appearance, routing);
+        }
         // Unsupported shortcuts belong to this frame, never to a later tool or selection.
         state.take_key_requests();
         return radius::interact(
@@ -2575,12 +2602,13 @@ pub(super) fn interact(
         }
 
         if finish || action == Some(RouteAction::Finish) {
-            if let Some(draft) = state.draft.take() {
+            if let Some(mut draft) = state.draft.take() {
                 let held = if finish { finish_remove_loops_modifier } else { routing.remove_loops_modifier.matches(click_modifiers) };
                 let remove_loops_modifier = routing.modifier_loop_removal && held;
                 if draft.shove_prefix_dirty
                     && let Some(&head) = draft.points.last()
                 {
+                    draft.stage_policy(view.target, appearance, routing);
                     state.planning.request(
                         &draft,
                         view.target,
@@ -2718,7 +2746,7 @@ pub(super) fn interact(
                 slide,
                 held: !drag_segment,
                 placing: false,
-                remove_loops_modifier: false,
+                drop_cleanup: (false, true),
                 last_clear: (0, 0),
                 boundary: None,
                 drop: None,
@@ -2789,17 +2817,12 @@ pub(super) fn interact(
             return out;
         }
         let drop_requested = !segment.placing && (released || !segment.held && response.clicked_by(primary));
-        let modifier_held = if segment.placing {
-            segment.remove_loops_modifier
-        } else {
-            let held = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
-            if drop_requested {
-                segment.remove_loops_modifier = held;
-            }
-            held
-        };
-        let net_override = segment.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
-        let (remove_loops, remove_vias) = if segment.free { (false, true) } else { effective_loop_removal(routing, net_override, modifier_held) };
+        if !segment.placing && !segment.free {
+            let held = routing.remove_loops_modifier.matches(click_modifiers);
+            let net_override = segment.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+            segment.drop_cleanup = effective_loop_removal(routing, net_override, held);
+        }
+        let (remove_loops, remove_vias) = segment.drop_cleanup;
         let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
         if segment.stop.is_some() {
             match segment.update_stop(&mut state.preparation, view.target, sizes, offset, drop_requested, (remove_loops, remove_vias)) {
@@ -3822,14 +3845,14 @@ pub(super) fn prepare_preview(
                 .pending_modifier()
                 .unwrap_or_else(|| routing.modifier_loop_removal && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers)));
             // A captured click can outlive the hover, or the planner can stop short of it.
-            let destination = if state.planning.committing() {
-                draft.pending_contact.as_ref().filter(|(at, ..)| Some(at) == path.last()).and_then(|(_, _, net)| net.net_id)
+            let (remove_loops, remove_vias) = if state.planning.committing() {
+                draft.pending_cleanup(&path, remove_loops_modifier)
             } else {
-                state.preview_target.filter(|(at, contact)| *contact && Some(at) == path.last()).and(state.last_preview_net.net_id)
+                let destination = state.preview_target.filter(|(at, contact)| *contact && Some(at) == path.last()).and(state.last_preview_net.net_id);
+                let net_override =
+                    draft.route_net.net_id.or(destination).map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+                effective_loop_removal(routing, net_override, remove_loops_modifier)
             };
-            let net_override =
-                draft.route_net.net_id.or(destination).map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
-            let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, remove_loops_modifier);
             apply_loop_params(&mut params, remove_loops, remove_vias);
             let edit = if state.planning.deferred_finish() {
                 // Replay the captured click exactly as adoption will, before applying Enter.
