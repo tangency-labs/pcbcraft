@@ -231,7 +231,9 @@ type Reads = BTreeMap<(bool, ModelGroupKey), PlacedModel>;
 const ASSIGNED: bool = false;
 const DEFAULT: bool = true;
 
-/// Join the two entries of a record used both ways, so that a check reads and counts it once.
+/// Join the two entries of a record used both ways from the same bytes, so that a check reads and
+/// counts it once. An embedded copy and a library file stay apart: either can be missing or differ,
+/// and each row reports its own.
 fn one_per_record(reads: Reads) -> Vec<PlacedModel> {
     let mut records: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
     for ((_, key), mut model) in reads {
