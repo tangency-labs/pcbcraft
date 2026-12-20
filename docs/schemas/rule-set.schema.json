@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:pcbcraft:schema:rule-set",
   "title": "PCBcraft rule set, formats 1 and 2",
-  "description": "Format 2 adds scope.nets and is used only when a rule has it. Unique record IDs, trimmed names, limits that contradict each other, references between records and the 1 MiB size limit are checked by the reader. IDs are lowercase with hyphens, as the program writes them; the reader also takes other spellings.",
+  "description": "Format 2 adds drill and slot limits and is used only when the board has one that differs from its default, or a net class sets one. Unique record IDs, trimmed names, limits that contradict each other, references between records and the 1 MiB size limit are checked by the reader. IDs are lowercase with hyphens, as the program writes them; the reader also takes other spellings.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -43,26 +43,48 @@
     }
   },
   "if": {
-    "properties": {
-      "scoped_rules": {
-        "contains": {
-          "type": "object",
-          "required": [
-            "scope"
-          ],
-          "properties": {
-            "scope": {
+    "anyOf": [
+      {
+        "required": [
+          "board"
+        ],
+        "properties": {
+          "board": {
+            "type": "object",
+            "required": [
+              "values"
+            ],
+            "properties": {
+              "values": {
+                "type": "object",
+                "$ref": "#/$defs/board_hole_limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "required": [
+          "net_classes"
+        ],
+        "properties": {
+          "net_classes": {
+            "type": "array",
+            "contains": {
               "type": "object",
               "required": [
-                "nets"
-              ]
+                "rules"
+              ],
+              "properties": {
+                "rules": {
+                  "type": "object",
+                  "$ref": "#/$defs/class_hole_limit"
+                }
+              }
             }
           }
         }
       }
-    },
-    "required": [
-      "scoped_rules"
     ]
   },
   "then": {
@@ -73,9 +95,30 @@
     }
   },
   "else": {
+    "description": "Format 1 leaves out every board drill and slot limit, even one at its default.",
     "properties": {
       "format": {
         "const": "pcbcraft-rule-set/1"
+      },
+      "board": {
+        "properties": {
+          "values": {
+            "propertyNames": {
+              "not": {
+                "enum": [
+                  "max_non_plated_drill_nm",
+                  "max_non_plated_slot_width_nm",
+                  "max_plated_drill_nm",
+                  "max_plated_slot_width_nm",
+                  "min_non_plated_drill_nm",
+                  "min_non_plated_slot_width_nm",
+                  "min_plated_drill_nm",
+                  "min_plated_slot_width_nm"
+                ]
+              }
+            }
+          }
+        }
       }
     }
   },
@@ -113,6 +156,26 @@
               "minimum": 0,
               "type": "integer"
             },
+            "max_non_plated_drill_nm": {
+              "maximum": 100000000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_non_plated_slot_width_nm": {
+              "maximum": 100000000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_plated_drill_nm": {
+              "maximum": 100000000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_plated_slot_width_nm": {
+              "maximum": 100000000,
+              "minimum": 1,
+              "type": "integer"
+            },
             "max_via_diameter_nm": {
               "maximum": 10000000,
               "minimum": 50001,
@@ -125,6 +188,26 @@
             },
             "min_annular_ring_nm": {
               "maximum": 987300000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_non_plated_drill_nm": {
+              "maximum": 100000000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_non_plated_slot_width_nm": {
+              "maximum": 100000000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_plated_drill_nm": {
+              "maximum": 100000000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_plated_slot_width_nm": {
+              "maximum": 100000000,
               "minimum": 0,
               "type": "integer"
             },
@@ -281,6 +364,16 @@
               "minimum": 0,
               "type": "integer"
             },
+            "max_plated_drill_nm": {
+              "maximum": 100000000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_plated_slot_width_nm": {
+              "maximum": 100000000,
+              "minimum": 1,
+              "type": "integer"
+            },
             "max_via_diameter_nm": {
               "maximum": 10000000,
               "minimum": 50001,
@@ -293,6 +386,16 @@
             },
             "min_annular_ring_nm": {
               "maximum": 987300000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_plated_drill_nm": {
+              "maximum": 100000000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_plated_slot_width_nm": {
+              "maximum": 100000000,
               "minimum": 0,
               "type": "integer"
             },
@@ -380,16 +483,6 @@
           }
         },
         "net_classes": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 256,
-          "uniqueItems": true,
-          "items": {
-            "$ref": "#/$defs/id"
-          }
-        },
-        "nets": {
-          "description": "Format 2 only.",
           "type": "array",
           "minItems": 1,
           "maxItems": 256,
@@ -683,6 +776,132 @@
               }
             }
           }
+        }
+      ]
+    },
+    "board_hole_limit": {
+      "description": "A drill or slot limit that differs from its default.",
+      "anyOf": [
+        {
+          "required": [
+            "max_non_plated_drill_nm"
+          ],
+          "properties": {
+            "max_non_plated_drill_nm": {
+              "not": {
+                "const": 100000000
+              }
+            }
+          }
+        },
+        {
+          "required": [
+            "max_non_plated_slot_width_nm"
+          ],
+          "properties": {
+            "max_non_plated_slot_width_nm": {
+              "not": {
+                "const": 100000000
+              }
+            }
+          }
+        },
+        {
+          "required": [
+            "max_plated_drill_nm"
+          ],
+          "properties": {
+            "max_plated_drill_nm": {
+              "not": {
+                "const": 100000000
+              }
+            }
+          }
+        },
+        {
+          "required": [
+            "max_plated_slot_width_nm"
+          ],
+          "properties": {
+            "max_plated_slot_width_nm": {
+              "not": {
+                "const": 100000000
+              }
+            }
+          }
+        },
+        {
+          "required": [
+            "min_non_plated_drill_nm"
+          ],
+          "properties": {
+            "min_non_plated_drill_nm": {
+              "not": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "required": [
+            "min_non_plated_slot_width_nm"
+          ],
+          "properties": {
+            "min_non_plated_slot_width_nm": {
+              "not": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "required": [
+            "min_plated_drill_nm"
+          ],
+          "properties": {
+            "min_plated_drill_nm": {
+              "not": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "required": [
+            "min_plated_slot_width_nm"
+          ],
+          "properties": {
+            "min_plated_slot_width_nm": {
+              "not": {
+                "const": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "class_hole_limit": {
+      "description": "A plated drill or slot limit, whatever its value.",
+      "anyOf": [
+        {
+          "required": [
+            "max_plated_drill_nm"
+          ]
+        },
+        {
+          "required": [
+            "max_plated_slot_width_nm"
+          ]
+        },
+        {
+          "required": [
+            "min_plated_drill_nm"
+          ]
+        },
+        {
+          "required": [
+            "min_plated_slot_width_nm"
+          ]
         }
       ]
     }

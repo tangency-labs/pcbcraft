@@ -64,17 +64,26 @@ class RuleSetSchemaTests(unittest.TestCase):
         for section in ("net_classes", "scoped_rules"):
             self.assertTrue(self.accepts(changed(self.document, [section], [])))
 
-    def test_net_scopes_need_format_2(self):
-        """`scope.nets` is refused in format 1, and format 2 is refused without it."""
+    def test_drill_and_slot_limits_need_format_2(self):
+        """Format 2 needs a board limit that differs from its default, or any class limit."""
         second = changed(self.document, ["format"], "pcbcraft-rule-set/2")
-        nets = ["scoped_rules", 3, "scope", "nets"]
-        net = str(uuid.UUID(int=7))
+        values, rules = ["board", "values"], ["net_classes", 0, "rules"]
         self.assertFalse(self.accepts(second))
-        self.assertFalse(self.accepts(changed(second, ["scoped_rules"], MISSING)))
-        self.assertTrue(self.accepts(changed(second, nets, [net])))
-        self.assertFalse(self.accepts(changed(self.document, nets, [net])))
-        for bad in ([], None, [net, net], ["GND"]):
-            self.assertFalse(self.accepts(changed(second, nets, bad)), bad)
+        self.assertFalse(self.accepts(changed(second, ["board"], MISSING)))
+        limits = [([*values, "min_non_plated_drill_nm"], 500_000), ([*values, "max_plated_slot_width_nm"], 6_000_000),
+                  ([*rules, "min_plated_drill_nm"], 0), ([*rules, "max_plated_slot_width_nm"], 100_000_000)]
+        for path, value in limits:
+            with self.subTest(path=path):
+                self.assertTrue(self.accepts(changed(second, path, value)))
+                self.assertFalse(self.accepts(changed(self.document, path, value)))
+        for field, default in (("min_plated_drill_nm", 0), ("max_plated_drill_nm", 100_000_000)):
+            with self.subTest(field=field):
+                # A board limit at its default belongs in neither format on its own, but may
+                # accompany another one in format 2.
+                for document in (self.document, second):
+                    self.assertFalse(self.accepts(changed(document, [*values, field], default)))
+                self.assertTrue(self.accepts(changed(changed(second, *limits[0]), [*values, field], default)))
+        self.assertFalse(self.accepts(changed(second, [*rules, "min_non_plated_drill_nm"], 0)))
 
     def test_other_documents_are_refused(self):
         """Unknown fields, formats and IDs, missing fields and values out of range fail."""
@@ -100,6 +109,7 @@ class RuleSetSchemaTests(unittest.TestCase):
             ([*rule, "revision"], 1),
             ([*rule, "enabled"], {"live": True}),
             ([*rule, "scope", "layers"], []),
+            ([*rule, "scope", "nets"], [str(uuid.UUID(int=7))]),
             ([*rule, "scope", "boards"], []),
             ([*rule, "kind"], "width"),
             ([*rule, "value_nm"], 1.5),
