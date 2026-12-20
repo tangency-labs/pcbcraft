@@ -234,6 +234,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::TestPoints(edit) => ("test_points", Some("Choose Test Points"), owned(edit.dismiss_target())),
         Dialog::CopyLayout(edit) => ("copy_layout", Some("Copy Layout to Matching Blocks"), owned(edit.dismiss_target())),
+        Dialog::OutlinePreview { .. } => ("outline_preview", Some("Set Board Outline"), fixed(dialog_target!("outline_preview", "cancel"))),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
@@ -453,6 +454,7 @@ mod tests {
             | Dialog::ArtworkImport(_)
             | Dialog::TestPoints(_)
             | Dialog::CopyLayout(_)
+            | Dialog::OutlinePreview { .. }
             | Dialog::ArrangeCircle(_)
             | Dialog::OutputSetup(_)
             | Dialog::Dxf(_)
