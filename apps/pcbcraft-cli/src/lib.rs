@@ -1229,6 +1229,8 @@ mod tests {
                 .current_dir(&root)
                 .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
                 .args(["-c", "core.autocrlf=false"])
+                // Keep post-commit maintenance locks out of the byte-for-byte repository snapshots.
+                .args(["-c", "maintenance.auto=false"])
                 .args(arguments)
                 .status()
                 .unwrap();

@@ -370,7 +370,8 @@ fn a_local_version_is_restored_as_a_copy() {
     let id = record(history.path(), &h, minutes_ago(1));
     run(&mut h, "file.versions", &json!({})).unwrap();
     let state = settle_local(&mut h);
-    let parent = std::fs::canonicalize(folder.path()).unwrap();
+    // The editor uses the equivalent plain Windows path for the saved project and its siblings.
+    let parent = pcbcraft_storage::plain_path_if_equivalent(std::fs::canonicalize(folder.path()).unwrap());
     let expected = parent.join(format!("board (earlier version {})", &id[..8]));
     assert_eq!(state["local"]["versions"][0]["copy_to"], json!(expected), "{state}");
     assert_eq!(target(&h, RESTORE_COPY), Some(false));

@@ -278,6 +278,11 @@ pub enum Kind {
     ParallelRun,
     /// A saved parallel run limit names a net class that no longer exists, so it was not checked.
     ParallelRunUnavailable,
+    /// A decoupling capacitor is farther from its supply pin than its tie or the project allows.
+    DecouplingDistance,
+    /// A decoupling tie names a part or pin that is gone, or no pads that share a net, or pads
+    /// whose distance cannot be measured.
+    DecouplingUnavailable,
     RuleArea,
 }
 
@@ -916,6 +921,7 @@ impl BoardView<'_> {
         while !drills.step(&geometry, 4096, &mut found) {}
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
+        self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
 
         found.finish(self, effective, class_rules)
     }
@@ -2127,7 +2133,7 @@ mod mask;
 mod mask_bridge;
 mod parallel;
 pub(crate) mod placement;
-mod silkscreen;
+pub(super) mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
     let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
