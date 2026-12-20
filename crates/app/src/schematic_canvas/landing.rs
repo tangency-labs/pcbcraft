@@ -45,44 +45,50 @@ impl Candidate {
     }
 }
 
-/// The pins that gain a connection in `after`: more wires end on them than in `before`, or one that
-/// joins them to something new at the same point. The second finds a part that leaves one
-/// connection behind and lands on another.
+/// The pins that gain a connection in `after`: more wires end on them than in `before`, or a moved
+/// part's pin now lies on a pin of a part that stays.
 fn connections(before: &Project, after: &Project) -> Vec<Point> {
-    if std::ptr::eq(before.wires(), after.wires()) {
+    let mut points = landed(before, after);
+    if !std::ptr::eq(before.wires(), after.wires()) {
+        points.extend(wired(before, after));
+    }
+    points.sort_unstable_by_key(|at| (at.x_nm, at.y_nm));
+    points.dedup();
+    points
+}
+
+/// Where a moved part's pin lies on a pin of a part that stays, and did not before. This also finds
+/// pins that gain no wire, because a net label already joins them there, or that lose one as they land.
+fn landed(before: &Project, after: &Project) -> Vec<Point> {
+    let (before, after) = (before.symbols(), after.symbols());
+    if before.len() != after.len() || std::ptr::eq(before, after) {
         return Vec::new();
     }
-    // Each end on a pin, with what the wire joins it to.
+    let (moved, fixed): (Vec<_>, Vec<_>) = before.iter().zip(after).partition(|(old, new)| old != new);
+    let new_places = moved.iter().flat_map(|(old, new)| old.pins().into_iter().zip(new.pins())).filter(|(old, new)| old != new);
+    let places: HashSet<(i64, i64)> = new_places.map(|(_, new)| (new.x_nm, new.y_nm)).collect();
+    if places.is_empty() {
+        return Vec::new();
+    }
+    fixed.iter().flat_map(|(_, symbol)| symbol.pins()).filter(|at| places.contains(&(at.x_nm, at.y_nm))).collect()
+}
+
+/// The pins that more wires end on in `after` than in `before`.
+fn wired(before: &Project, after: &Project) -> Vec<Point> {
     let ends = |project: &Project| {
-        let mut ends: Vec<(Terminal, WireEndpoint)> = Vec::new();
+        let mut ends: HashMap<Terminal, usize> = HashMap::new();
         for wire in project.wires() {
-            let [from, to] = wire.endpoints();
-            for (end, other) in [(from, to), (to, from)] {
+            for end in wire.endpoints() {
                 if let WireEndpoint::Terminal(pin) = end {
-                    ends.push((pin, other));
+                    *ends.entry(pin).or_default() += 1;
                 }
             }
         }
         ends
     };
-    let count = |ends: &[(Terminal, WireEndpoint)]| {
-        let mut counts: HashMap<Terminal, usize> = HashMap::new();
-        for (pin, _) in ends {
-            *counts.entry(*pin).or_default() += 1;
-        }
-        counts
-    };
-    let (old, new) = (ends(before), ends(after));
-    let (old_counts, new_counts) = (count(&old), count(&new));
-    let old: HashSet<_> = old.into_iter().collect();
-    let gained = new.into_iter().filter(|&(pin, other)| {
-        new_counts.get(&pin) > old_counts.get(&pin)
-            || !old.contains(&(pin, other)) && after.endpoint_position(other).is_some_and(|at| after.terminal_position(pin) == Some(at))
-    });
-    let mut points: Vec<Point> = gained.filter_map(|(pin, _)| after.terminal_position(pin)).collect();
-    points.sort_unstable_by_key(|at| (at.x_nm, at.y_nm));
-    points.dedup();
-    points
+    let old = ends(before);
+    let gained = ends(after).into_iter().filter(|(pin, count)| old.get(pin).is_none_or(|before| before < count));
+    gained.filter_map(|(pin, _)| after.terminal_position(pin)).collect()
 }
 
 /// The pins of a new part `symbol`, drawn with its center at `at`, that lie on another part's pin or on a

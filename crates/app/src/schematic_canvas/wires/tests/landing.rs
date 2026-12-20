@@ -68,10 +68,10 @@ fn a_dragged_part_connects_to_the_pin_it_is_dropped_on() {
     crate::tests::assert_same_content(&before, &h.state().session.snapshot().unwrap());
 }
 
-/// A part that leaves its own net label behind and lands on a labelled pin gains one connection and
-/// loses one. The pin is still marked.
+/// A part that leaves its own net label behind and lands on a labelled pin connects there through the
+/// label, without a new wire. The pin is still marked.
 #[test]
-fn a_pin_that_swaps_one_connection_for_another_is_marked() {
+fn a_pin_that_lands_on_a_labelled_pin_is_marked() {
     let mut h = parts(&[(0, 0), (16, 0)], &[]);
     for (name, at) in [("VIN", grid(4, 0)), ("OUT", grid(12, 0))] {
         let revision = h.state().session.revision();
