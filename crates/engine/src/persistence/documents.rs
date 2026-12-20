@@ -4294,7 +4294,7 @@ impl DocumentsEncoder {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
                     // /80 and /81 own the `comments` folder only through this flag; /79 owns it implicitly.
-                    if p.owns_comments && COMMENT_FLAG_FORMATS.contains(&format) {
+                    if p.owns_comments && (self.header.has_bom_parts || !p.decoupling.is_empty()) {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }
                     let ties = !p.decoupling.is_empty();
