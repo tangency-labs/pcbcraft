@@ -48,6 +48,35 @@ fn generate_symbol(csv: &str) -> Item {
 }
 
 #[test]
+fn default_and_drawing_order_are_compared_independently_of_pin_changes() {
+    let csv = synthetic_csv(3, [1, 0, 0, 0], &[]);
+    let mut symbol = generate_symbol(&csv);
+    let parsed = preview(&csv, Delimiter::Comma, true, None);
+    assert!(parsed.diff_against(&symbol).unwrap().unwrap().is_empty());
+
+    symbol.unit_order.swap(1, 2);
+    let order_only = parsed.diff_against(&symbol).unwrap().unwrap();
+    assert!(!order_only.is_empty());
+    assert!(order_only.changes.is_empty());
+    assert!(order_only.default_unit_change.is_none());
+    let order = order_only.unit_order_change.unwrap();
+    assert_eq!(order.before, ["bank-1", "bank-3", "bank-2"]);
+    assert_eq!(order.after, ["bank-1", "bank-2", "bank-3"]);
+
+    symbol.unit_order.swap(1, 2);
+    let other = symbol.other_units.remove("bank-2").unwrap();
+    symbol.other_units.insert(symbol.unit.clone(), std::mem::replace(&mut symbol.objects, other));
+    symbol.unit = "bank-2".into();
+    let default_only = parsed.diff_against(&symbol).unwrap().unwrap();
+    assert!(!default_only.is_empty());
+    assert!(default_only.changes.is_empty());
+    assert!(default_only.unit_order_change.is_none());
+    let default = default_only.default_unit_change.unwrap();
+    assert_eq!(default.before, "bank-2");
+    assert_eq!(default.after, "bank-1");
+}
+
+#[test]
 fn same_table_reports_lost_alternates_on_the_affected_terminal() {
     let csv = synthetic_csv(1, [2, 0, 0, 0], &[]);
     let symbol = generate_symbol(&csv);

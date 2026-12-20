@@ -861,14 +861,24 @@ impl PcbApp {
                         ui.label(shell::dim(format!("No pin changes against the current symbol ({} unchanged).", diff.unchanged_count)));
                     } else {
                         let total_changes = diff.changes.len();
-                        ui.label(format!(
-                            "{total_changes} {} against the current symbol · {} modified · {} added · {} removed · {} unchanged",
-                            plural(total_changes, "change", "changes"),
-                            diff.modified_count,
-                            diff.added_count,
-                            diff.removed_count,
-                            diff.unchanged_count,
-                        ));
+                        if total_changes == 0 {
+                            ui.label(format!("Unit changes only · {} unchanged pins", diff.unchanged_count));
+                        } else {
+                            ui.label(format!(
+                                "{total_changes} {} against the current symbol · {} modified · {} added · {} removed · {} unchanged",
+                                plural(total_changes, "change", "changes"),
+                                diff.modified_count,
+                                diff.added_count,
+                                diff.removed_count,
+                                diff.unchanged_count,
+                            ));
+                        }
+                        if let Some(change) = &diff.default_unit_change {
+                            ui.label(format!("Default unit: {} → {}", change.before, change.after));
+                        }
+                        if let Some(change) = &diff.unit_order_change {
+                            ui.label(format!("Unit order: {} → {}", change.before.join(", "), change.after.join(", ")));
+                        }
                         if !diff.added_units.is_empty() || !diff.removed_units.is_empty() {
                             let mut unit_parts = Vec::new();
                             if !diff.added_units.is_empty() {
@@ -2458,6 +2468,34 @@ mod tests {
         assert!(matches!(h.state().dialog, Dialog::LibraryPinTable(_)));
     }
 
+    #[test]
+    fn reimport_shows_new_default_and_order_with_unchanged_pins() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
+        let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+            panic!("expected pin table dialog");
+        };
+        draft.raw_text = TWO_UNIT_TABLE.into();
+        draft.recompute();
+        h.run();
+        h.get_by_label("Generate symbol").scroll_to_me();
+        h.run();
+        click(&mut h, "Generate symbol");
+        h.run();
+        h.state_mut().begin_library_pin_table(doc_id).unwrap();
+        let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+            panic!("expected pin table dialog");
+        };
+        let mut rows: Vec<_> = TWO_UNIT_TABLE.lines().collect();
+        rows[1..].rotate_left(2);
+        draft.raw_text = rows.join("\n");
+        draft.recompute();
+        h.run();
+        h.get_by_label("Unit changes only · 4 unchanged pins").scroll_to_me();
+        h.run();
+        h.get_by_label("Default unit: power → io");
+        h.get_by_label("Unit order: power, io → io, power");
+    }
+
     /// Re-opening on a draft symbol with an extra zero-pin unit shows the removed unit without
     /// claiming no changes and without rendering an empty diff table.
     #[test]
@@ -2492,7 +2530,7 @@ mod tests {
         h.run();
         h.get_by_label("Removed units: aux").scroll_to_me();
         h.run();
-        h.get_by_label("0 changes against the current symbol · 0 modified · 0 added · 0 removed · 4 unchanged");
+        h.get_by_label("Unit changes only · 4 unchanged pins");
         assert!(h.query_by_label_contains("No pin changes against the current symbol").is_none());
         assert!(h.query_by_label("No matching items").is_none());
     }

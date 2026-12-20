@@ -175,11 +175,13 @@ unit and side just as the editor does.
 Passing an existing symbol `item` to `library.preview_pin_table` (or reopening the pin-table
 dialog on an existing symbol) previews the re-import without editing the symbol. The diff
 matches pins by terminal number and reports added, removed and modified pins (name, electrical
-type, unit, side or alternate functions), unit additions and removals, and existing `(unit, object)` primitive
-references. Generating the symbol removes alternate pin functions even when the table is unchanged.
-The dialog lists affected terminal numbers above the change rows. `has_terminal_number_changes`
-flags additions or removals so renumbering can be
-reviewed separately in Remap pins.
+type, unit, side or alternate functions), unit additions and removals, and existing `(unit, object)`
+primitive references. The first unit in the table becomes the default, and units are drawn in
+order of first appearance. The preview reports changes to the default and drawing order even
+when no pins change. Generating the symbol removes alternate pin functions even when the table
+is unchanged. The dialog lists affected terminal numbers above the change rows.
+`has_terminal_number_changes` flags additions or removals so renumbering can be reviewed
+separately in Remap pins.
 
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod diff;
 mod generate;
-pub use diff::{ExistingPinRef, PinChange, PinChangeKind, PinFieldChange, PinState, SymbolDiff, diff_pins};
+pub use diff::{ExistingPinRef, PinChange, PinChangeKind, PinFieldChange, PinState, SymbolDiff, UnitChange, diff_pins};
 pub use generate::{GeneratedPin, GeneratedUnit, MAX_PINS, MAX_PINS_PER_LONE_SIDE, MAX_PINS_PER_SIDE, generate_from_params, layout_units};
 
 /// Maximum UTF-8 byte length accepted for a pasted or loaded pin table.

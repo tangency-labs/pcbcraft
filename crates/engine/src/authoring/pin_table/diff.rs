@@ -78,6 +78,13 @@ pub struct PinChange {
     pub existing_objects: Vec<ExistingPinRef>,
 }
 
+/// A change to the default unit or the ordered list of drawings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnitChange<T> {
+    pub before: T,
+    pub after: T,
+}
+
 /// Complete read-only re-import difference against an existing symbol authoring item.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SymbolDiff {
@@ -90,14 +97,20 @@ pub struct SymbolDiff {
     pub has_terminal_number_changes: bool,
     pub added_units: Vec<String>,
     pub removed_units: Vec<String>,
+    pub default_unit_change: Option<UnitChange<String>>,
+    pub unit_order_change: Option<UnitChange<Vec<String>>>,
     pub changes: Vec<PinChange>,
 }
 
 impl SymbolDiff {
     /// True when every pin and unit in the table matches the existing symbol with no pin
-    /// additions, removals or field modifications and no unit additions or removals.
+    /// additions, removals or field modifications and no unit, default or order changes.
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty() && self.added_units.is_empty() && self.removed_units.is_empty()
+        self.changes.is_empty()
+            && self.added_units.is_empty()
+            && self.removed_units.is_empty()
+            && self.default_unit_change.is_none()
+            && self.unit_order_change.is_none()
     }
 }
 
@@ -302,12 +315,29 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
         }
     }
 
-    let added_units = incoming_units.into_iter().filter(|unit| !existing_unit_set.contains(unit.as_str())).collect();
+    // Generation makes the first unit named in the table the default. The current
+    // default can differ from the first drawing, so compare them independently.
+    let default_unit_change = incoming_units
+        .first()
+        .filter(|unit| **unit != item.unit)
+        .map(|unit| UnitChange { before: item.unit.clone(), after: unit.clone() });
+    let added_units = incoming_units.iter().filter(|unit| !existing_unit_set.contains(unit.as_str())).cloned().collect();
     let removed_units = existing_unit_order
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|unit| existing_unit_set.contains(unit) && !incoming_unit_set.contains(unit))
         .map(str::to_owned)
         .collect();
+
+    // Legacy drafts without explicit order use sorted drawing keys. This also
+    // normalizes the empty order stored for a single generated unit.
+    if item.unit_order.is_empty() {
+        existing_unit_order.sort_unstable();
+    }
+    let unit_order_change = (existing_unit_order != incoming_units).then(|| UnitChange {
+        before: existing_unit_order.into_iter().map(str::to_owned).collect(),
+        after: incoming_units,
+    });
 
     Ok(SymbolDiff {
         existing_pin_count: existing_by_number.len(),
@@ -319,6 +349,8 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
         has_terminal_number_changes: added_count > 0 || removed_count > 0,
         added_units,
         removed_units,
+        default_unit_change,
+        unit_order_change,
         changes,
     })
 }
