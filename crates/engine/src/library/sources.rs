@@ -4,6 +4,7 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod local_footprint;
 mod model_assets;
 pub use model_assets::ModelAssetError;
 mod read_symbol;
@@ -60,6 +61,10 @@ const ADOPTION_INSTANCES: Param =
 pub const WHERE_USED: &str = "library.where_used";
 /// Read-only pad geometry and endpoint preview for one placed part instance.
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
+/// Validate a forked footprint variant for one part instance without editing the project.
+pub const PREVIEW_LOCAL_FOOTPRINT: &str = "library.preview_local_footprint";
+/// Apply a validated project-local footprint variant to one part instance in one undo step.
+pub const APPLY_LOCAL_FOOTPRINT: &str = "library.apply_local_footprint";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
 /// Review package terminal-to-pad maps and inspect all pads and terminals in natural order.
@@ -117,7 +122,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 23] = [
+pub(crate) const COMMANDS: [Command; 25] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -542,6 +547,31 @@ pub(crate) const COMMANDS: [Command; 23] = [
                 required: false,
                 kind: ParamKind::CheckSeverities,
             },
+        ],
+    },
+    Command {
+        id: PREVIEW_LOCAL_FOOTPRINT,
+        title: "Preview Project-only footprint variant",
+        summary: "Preview a Project-only footprint variant for one part. Validates a forked footprint draft without editing the project or any external library.",
+        params: &[
+            Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
+            Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            Param {
+                name: "expected_revision",
+                summary: "Optional project revision check before previewing",
+                required: false,
+                kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
+        id: APPLY_LOCAL_FOOTPRINT,
+        title: "Apply Project-only footprint variant",
+        summary: "Apply a Project-only footprint variant to one part. Pins a local footprint (and derived local part when applicable) in one undoable edit.",
+        params: &[
+            Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
+            Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            crate::EXPECTED_REVISION,
         ],
     },
 ];
@@ -1761,7 +1791,8 @@ impl Session {
         Arc::make_mut(&mut self.libraries).mark_unavailable(id);
     }
 
-    /// Execute validated library commands. Adoption and local saves can edit the project and history.
+    /// Execute validated library commands. Adoption, local saves and [`APPLY_LOCAL_FOOTPRINT`]
+    /// can edit the project and history; previews do not commit changes.
     /// Revision discovery treats the saved dependency closure as input, so inconsistent pins
     /// are InvalidParams even when the command has no parameter fields.
     pub(crate) fn library_command(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
@@ -1898,6 +1929,7 @@ impl Session {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
                 updates::preview_footprint(project, &self.libraries, self.revision(), params)
             }
+            PREVIEW_LOCAL_FOOTPRINT | APPLY_LOCAL_FOOTPRINT => local_footprint::run(self, params, id == APPLY_LOCAL_FOOTPRINT),
             PARSE_QUANTITY => {
                 let quantity: super::parts::Quantity =
                     serde_json::from_value(params["quantity"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;

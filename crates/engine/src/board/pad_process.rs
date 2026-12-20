@@ -71,7 +71,10 @@ impl Process {
         }
     }
 
-    /// Resolve the exact policy for a pad in a zone after footprint inheritance.
+    /// Resolve the exact policy for a pad in a zone after footprint inheritance: the connection,
+    /// thermal gap and spoke width. An explicit pad value wins over `zone`'s own for each setting.
+    /// The spoke width is never narrower than the zone's minimum copper width, so the minimum-width
+    /// trim cannot remove a spoke drawn this way and a narrower override is drawn at that width.
     pub(super) fn resolve(self, zone: &zones::Options, through_hole: bool) -> (zones::Connection, i64, i64) {
         let connection = match self.zone_connection {
             Some(Connection::Solid) => zones::Connection::Solid,
@@ -81,7 +84,8 @@ impl Process {
             Some(Connection::ThermalThroughHole) => zones::Connection::Solid,
             None => zone.connection,
         };
-        (connection, self.thermal_gap_nm.unwrap_or(zone.thermal_gap_nm), self.thermal_spoke_width_nm.unwrap_or(zone.spoke_width_nm))
+        let spoke_width_nm = self.thermal_spoke_width_nm.unwrap_or(zone.spoke_width_nm).max(zone.min_width_nm);
+        (connection, self.thermal_gap_nm.unwrap_or(zone.thermal_gap_nm), spoke_width_nm)
     }
 
     /// Whether any inherited manufactured opening needs a nonzero offset.
