@@ -278,7 +278,7 @@ impl Session {
         }
         super::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
         crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
-        self.change(candidate)?;
+        self.change_from_catalog(candidate)?;
         Ok(())
     }
     /// Inside a placement transaction, add the remaining `units` of the new part `id` at their
@@ -389,7 +389,7 @@ impl Session {
         let candidate = transaction.open_project()?.clone();
         super::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
         crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
-        self.change(candidate)?;
+        self.change_from_catalog(candidate)?;
         Ok(())
     }
 }

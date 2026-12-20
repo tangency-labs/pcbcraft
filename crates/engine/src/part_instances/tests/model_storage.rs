@@ -15,6 +15,7 @@ use std::{
     },
 };
 
+mod adoption;
 mod model_states;
 
 const SET: &str = "project.set_model_storage";

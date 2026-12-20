@@ -38,7 +38,68 @@ Library supports the normal split, open-beside, detach, dock and window paths,
 including beside a Symbol Editor. Like definition editor panes, Library panes
 are runtime workspaces excluded from saved project arrangements.
 
-**Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
+**Add library** opens a native library folder or a `pcbcraft-library-bundle/1` bundle.
+On desktop, click **+** beside **Sources** in the Library Browser, or use
+**Add connection** beside **Add library** on the ribbon. Choose **Git**.
+Paste a credential-free HTTPS URL or absolute path and choose **Test & preview**,
+or **Browse…** to a local repository. Private repositories need no release or
+index. Install Git and configure authentication in your environment first;
+terminal prompts are disabled. Git URL rewrites are refused; use the destination
+address directly. HTTPS certificate verification is required.
+
+The picker starts at the repository's default branch and looks for `library.json`.
+One library opens directly in preview. For several, choose by name and path.
+Use **Revision** to change branch or tag, or **Back → Advanced** for a manual
+ref (`refs/heads/main` or `refs/tags/release`) and optional subfolder. If the
+repository has too many manifests, enter `.` to preview only the root library
+or enter its subfolder to target a nested library. If a revision lookup fails,
+**Test & preview** retries that revision, or you can choose another from the list.
+Preview reads manifests, not item records. It shows the name, origin, path, commit and
+what travels with a shared project (including a local path if used).
+
+**Connect** fetches the selected library, checks the revision, validates the
+records against the catalog and verifies the offline snapshot before registration.
+If the revision changed, preview again. Errors keep your inputs for correction;
+**Cancel** leaves existing sources unchanged. Never put secrets in the address.
+
+The Library workspace and Parts Catalog read the same verified native records.
+After saving, selecting the Git connection in **Parts Library** shows its origin,
+current resolved revision and offline availability, with **Refresh** and
+**Disconnect** actions in the Sources ribbon. If **Refresh** detects local edits to
+the cached snapshot, the already-loaded catalog stays in memory while the header
+reports that its cache cannot reopen offline until a later verification succeeds.
+On placement, the project records
+each definition's origin, exact commit, folder, file and fingerprints. **Refresh**
+fetches a new offer, not a project edit. Review project updates separately. The
+last snapshot reopens from the personal OS cache without contacting the remote.
+Cached sources that do not load on their own are
+first tried together, without any that would break a part that already resolves.
+Sources that fail beside the others are taken out together with every source that
+disputes one of them, and the rest is tried once more, so neither of two disputing
+sources is chosen. Each one still left is then tried alone and loads when no other cached source that
+also loads alone disputes it. Two such sources that dispute each other both stay
+unavailable; neither is chosen. This repeats while sources load, so a provider lets
+its dependents load. Sources that need each other stay unavailable while another
+cached source fails only because a third one failed; remove or refresh the failing
+source. A source that stays unavailable keeps its cache and shows why. A conflict names the
+record. It also names the other source when the restore can tell which one holds it,
+but not when the source would break a record that already resolves. Refresh or disconnect it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
+revision fingerprints, including records omitted by later commits. A full history
+refuses new revisions rather than forgetting old ones. A moved tag, unverifiable branch advance, changed
+revision, local cache edit or failed fetch does not replace a working library.
+**Disconnect** unregisters it without modifying a checkout or previously placed
+project items. Only native JSON records
+are fetched into the snapshot, not external model or image payloads.
+Before a fetch, cleanup can reclaim unused snapshots. It keeps the registrations
+read at startup and any submitted for saving during this session. If desktop
+instances overlap, cleanup waits until a later launch with no other instance.
+
+Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients with an enabled local connection and credential use `app.library_source`
+with the required `view` ID (from `inspect_editor`), `action: git`, `origin`, `reference` and optional `folder` to register a Git source directly without the GUI preview (bounded by the desktop account's Git access and the connector's transport checks); `action: refresh` (with `view` and `source`) and `action: cancel_git` (with `view`) also require `view` to refresh a registered connection or stop the active fetch. Follow `inspect_editor.library_git`
+and `library.list_sources`. One worker reads at most 128 levels of Git history,
+with a 120-second Git deadline and 256 MiB pack budget. Branch updates beyond
+that history window are refused rather than guessed.
+
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
 `categories/`, `parts/`, `manufacturer-parts/`, `models/`, and `lifecycle-assertions/` directories. A
 `models/assets/` folder beside the [model records](../design/3d-model-records.md)
@@ -415,12 +476,17 @@ connections must match exactly: units, terminal IDs, the pins each unit shows,
 connection points, electrical types, alternate functions (in any order) and power behavior. Otherwise
 the update is refused and names the pin or unit that differs. Changed pin names,
 reference prefix, default fields, category, simulation model or attribution are refused too.
-Generic-part updates allow only a new name and a newer, redrawn revision of the
-part's own symbol, which follows the same rules as a plain symbol; its dependencies and
-requirements otherwise stay identical. A different, older, added or removed
+Generic-part updates allow only a new name, a newer, redrawn revision of the
+part's own symbol, which follows the same rules as a plain symbol, and new 3D models or
+alignments for its packages; its dependencies and
+requirements otherwise stay identical. Each changed model is listed in `fields` as `model` with its
+`package`, and the project pins and stores it as it does for a newly placed part. The update is refused
+when a changed model's record is neither pinned by the part nor loaded, or when the project uses other
+content at that record's address; a record the part already pins is kept as it is. A model that was not
+loaded when the part was placed, and now is, is listed too. A different, older, added or removed
 symbol or any other part change is refused. The change record then also carries
 the new symbol's `symbol_digest`, so Apply refuses a different drawing loaded at
-the same address after the preview. Explicit manufacturer selections still
+the same address after the preview. `models_digest` does the same for newly pinned model records. Explicit manufacturer selections still
 pin the old generic part revision: use a separate review for those. Standalone
 footprint updates, changed pin connections or names (in a plain symbol or a part's
 redrawn symbol) and changed package maps are not adopted by these commands. A conflict, unresolved
@@ -725,7 +791,7 @@ Select a symbol or footprint in a writable library and choose **Edit** to open
 that exact revision in its existing editor. **Edit copy** creates a derivative
 under a fresh item identity and is also available for read-only libraries.
 **New → Symbol / Footprint** starts an independent draft. Generic-part authoring,
-comparison, export and Git/remote connections remain separate work.
+comparison, export and remote catalog connections remain separate work.
 Both definition editors use the shared editor zoom range up to 102400%, with the
 same pointer anchoring and pan controls as PCB layout. Fit uses the available
 canvas around panels without magnifying its screen margin with tiny artwork.
@@ -819,7 +885,7 @@ reader. Project commands and editing remain independent of the reader.
 
 Native part/category definitions and exact dependency resolution are described
 in [part-schema.md](part-schema.md). Native part selection pins its complete dependency closure into project
-instances. Reviewed project updates, additional library authoring tools, Git/providers and
+instances. Reviewed project updates, additional library authoring tools, remote providers and
 external-format imports remain separate work. The native source, assignment and
 offline handoff behavior is the bounded library MVP in #92.
 
@@ -893,7 +959,10 @@ It takes the destination `documents` (including `library.json`, as for
   solid, or one with any refused solid is refused. Any refused solid is
   reported first: the error counts them and names the first refused entity
   and its geometry code. Only a file with no solid and no refused solid
-  reports that it contains no solid.
+  reports that it contains no solid. This is the reader the 3D views use, so a
+  solid with an edge it can fit to a surface within the accuracy the file states,
+  such as a pin cut at an angle, is accepted. A file that states a very fine
+  accuracy can [still be refused](../design/geometry-kernel.md#known-limits-and-open-work).
 - **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
   for other publications, needs a `base_revision` no older than the latest
   revision, or `allow_older`. Content identical to the latest revision is refused
