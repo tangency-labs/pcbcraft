@@ -2314,10 +2314,10 @@ fn minimum_width_above_the_spoke_width_draws_spokes_at_the_minimum_width_and_war
 fn a_spoke_override_below_the_minimum_width_is_drawn_at_the_minimum_width() {
     use super::super::definition::USER_ARTWORK_FORMAT;
     use crate::board::zones::SET_ZONE;
-    // Fill with every pad overriding its spoke width to 0.15 mm, then report the resolved spoke
+    // Fill with every pad overriding its spoke width, then report the resolved spoke
     // width, whether the pour joins any pads, and how many of the probed pad's spokes span 0.12
     // and 0.24 mm midway across the thermal gap.
-    let fill = |min_width_nm: i64| {
+    let fill = |override_nm: i64, min_width_nm: i64| {
         let mut s = fixture(Connection::Thermal, 0);
         let zone = view(&s).zones()[0].clone();
         let options = Options { min_width_nm, ..zone.options.clone() };
@@ -2327,7 +2327,7 @@ fn a_spoke_override_below_the_minimum_width_is_drawn_at_the_minimum_width() {
         for definition in board.definitions.values_mut() {
             let definition = Arc::make_mut(definition);
             definition.format = USER_ARTWORK_FORMAT.into();
-            definition.process = Some(Process { thermal_spoke_width_nm: Some(150_000), ..Process::default() });
+            definition.process = Some(Process { thermal_spoke_width_nm: Some(override_nm), ..Process::default() });
         }
         let v = snapshot.boards().next().unwrap();
         let zone = &v.zones()[0];
@@ -2357,14 +2357,18 @@ fn a_spoke_override_below_the_minimum_width_is_drawn_at_the_minimum_width() {
         };
         (spoke, joined, spanning(60_000.), spanning(120_000.))
     };
-    let (spoke, joined, narrow, wide) = fill(0);
+    let (spoke, joined, narrow, wide) = fill(150_000, 0);
     assert_eq!(spoke, 150_000);
     assert!(joined && narrow > 0, "the 0.15 mm spokes join the pad");
     assert_eq!(wide, 0, "a 0.15 mm spoke does not span 0.24 mm");
-    let (spoke, joined, narrow, wide) = fill(250_000);
+    let (spoke, joined, narrow, wide) = fill(150_000, 250_000);
     assert_eq!(spoke, 250_000, "the override is raised to the minimum width");
     assert!(joined, "the minimum-width trim keeps the widened spokes");
     assert!(wide > 0 && wide == narrow, "every retained spoke is at least 0.24 mm wide: {wide} of {narrow}");
+    // A new zone's default minimum width over a 0.1 mm override.
+    let (spoke, joined, narrow, _) = fill(100_000, crate::board::zones::Options::new_zone().min_width_nm);
+    assert_eq!(spoke, crate::board::zones::DEFAULT_MIN_WIDTH_NM);
+    assert!(joined && narrow > 0, "a new zone keeps the pad connected with 0.15 mm spokes");
 }
 
 /// A minimum width is stored only when set, in board format 69; a board without one keeps

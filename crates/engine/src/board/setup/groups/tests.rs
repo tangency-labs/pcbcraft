@@ -468,6 +468,7 @@ fn groups_preserve_reports_vias_and_profile_adoptions() {
         &mut s,
         crate::board::zones::ADD_ZONE,
         json!({"board":board_id,"layer":ids[0],"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]},
+            "options":crate::board::zones::Options::default(),
             "points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},
                 {"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}]}),
     );
