@@ -211,8 +211,9 @@ fn properties_edit_the_tie_one_step_at_a_time() {
     assert!(h.state().session.project().unwrap().decoupling().is_empty());
 }
 
-/// A limit typed in one display unit keeps its size when Ctrl+U switches the unit before the field
-/// is left, in both editors.
+/// A limit typed in one display unit keeps its size when the unit changes before the field is left,
+/// as it can from live MCP or another window, in both editors. Ctrl+U itself does nothing while a
+/// field has focus.
 #[test]
 fn a_typed_limit_survives_a_unit_switch() {
     for workspace in [Workspace::Board, Workspace::Schematic] {
@@ -230,7 +231,9 @@ fn a_typed_limit_survives_a_unit_switch() {
         enter(&mut h, "Limit (mm)", "2");
         h.key_press_modifiers(Modifiers::COMMAND, Key::U);
         h.run();
-        assert_eq!((h.state().preferences.units, h.state().session.revision()), (Unit::Mil, revision));
+        assert_eq!((h.state().preferences.units, h.state().session.revision()), (Unit::Mm, revision));
+        h.state_mut().preferences.units = Unit::Mil;
+        h.run();
         h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Limit (mil)");
         h.key_press(Key::Enter);
         h.run();
