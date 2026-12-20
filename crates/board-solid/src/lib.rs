@@ -71,14 +71,16 @@ impl BoardSolid {
     }
 }
 
-/// Build a disposable 3D display mesh and report the same thickness source as the solid.
+/// Build a disposable 3D display mesh and report the same thickness source as the solid. Blind and
+/// buried via holes are triangulated with the through drills when they are apart from other
+/// openings and the outline; recesses and touching openings use the solid kernel.
 pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::BoardMesh, Thickness)> {
     let (thickness, outline, drills) = board_profile(board, Profile::Display)?;
     let recesses = recesses(board);
     let slots = slot_drills(board);
     let depths = depth_drills(board, thickness.nm());
-    let mesh = if recesses.is_empty() && depths.is_empty() {
-        substrate::display_board_with_slots(&outline, &drills, &slots, thickness.nm(), chord_nm)?
+    let mesh = if recesses.is_empty() {
+        substrate::display_board_with_depth_drills(&outline, &drills, &slots, &depths, thickness.nm(), chord_nm)?
     } else {
         let body = substrate::build_with_depth_drills(&outline, &drills, &slots, &recesses, &depths, thickness.nm())?;
         let mut mesh = substrate::tessellate(&body, chord_nm)?;

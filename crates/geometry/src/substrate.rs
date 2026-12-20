@@ -107,18 +107,7 @@ pub fn build_with_depth_drills(
     depth_drills: &[DepthDrill],
     thickness_nm: i64,
 ) -> Result<Body> {
-    for hole in depth_drills {
-        let reach = i128::from(hole.drill.center.0.into_iter().map(i64::abs).max().unwrap_or_default()) * 2 + i128::from(hole.drill.diameter_nm);
-        if !(1..=MAX_LENGTH_NM).contains(&hole.drill.diameter_nm)
-            || reach > i128::from(MAX_LENGTH_NM) * 2
-            || hole.top_nm < 0
-            || hole.bottom_nm > thickness_nm
-            || hole.top_nm >= hole.bottom_nm
-            || (hole.top_nm == 0 && hole.bottom_nm == thickness_nm)
-        {
-            return Err(invalid("a depth drill must fit in the geometry range and run between two depths within the board"));
-        }
-    }
+    check_depth_drills(depth_drills, thickness_nm)?;
     let (regions, drills) = inputs(paths, drills, thickness_nm)?;
     for recess in recesses {
         if !drills.contains(&recess.pilot)
@@ -167,7 +156,7 @@ pub fn display_board_with_slots(
         return Err(invalid("mesh chord tolerance must be positive and within the geometry range"));
     }
     let (regions, drills) = inputs(paths, drills, thickness_nm)?;
-    if let Some(mesh) = preview::mesh(&regions, &drills, slots, thickness_nm, chord_nm) {
+    if let Some(mesh) = preview::mesh(&regions, &drills, slots, &[], thickness_nm, chord_nm) {
         return Ok(mesh);
     }
     let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
@@ -176,6 +165,54 @@ pub fn display_board_with_slots(
         point[2] -= thickness_nm;
     }
     Ok(mesh)
+}
+
+/// Mesh the substrate as [`display_board_with_slots`] does, with holes that stop inside the board.
+/// Separated holes are triangulated directly, like through drills; others are cut by the solid
+/// kernel. The depth drills are checked as [`build_with_depth_drills`] checks them.
+pub fn display_board_with_depth_drills(
+    paths: &[OutlinePath],
+    drills: &[RoundDrill],
+    slots: &[SlotDrill],
+    depth_drills: &[DepthDrill],
+    thickness_nm: i64,
+    chord_nm: i64,
+) -> Result<BoardMesh> {
+    if depth_drills.is_empty() {
+        return display_board_with_slots(paths, drills, slots, thickness_nm, chord_nm);
+    }
+    if !(1..=MAX_LENGTH_NM).contains(&chord_nm) {
+        return Err(invalid("mesh chord tolerance must be positive and within the geometry range"));
+    }
+    check_depth_drills(depth_drills, thickness_nm)?;
+    let (regions, drills) = inputs(paths, drills, thickness_nm)?;
+    if let Some(mesh) = preview::mesh(&regions, &drills, slots, depth_drills, thickness_nm, chord_nm) {
+        return Ok(mesh);
+    }
+    let solid = kernel::cut_depth_drills(kernel::substrate(&regions, drills, slots, thickness_nm)?, depth_drills, thickness_nm)?;
+    let mut mesh = kernel::substrate_mesh(&solid, chord_nm)?;
+    for point in &mut mesh.positions_nm {
+        point[2] -= thickness_nm;
+    }
+    Ok(mesh)
+}
+
+/// Refuse a depth drill outside the geometry range, without a positive diameter, or that does not
+/// run downwards between two depths within the thickness without going through the board.
+fn check_depth_drills(depth_drills: &[DepthDrill], thickness_nm: i64) -> Result<()> {
+    for hole in depth_drills {
+        let reach = i128::from(hole.drill.center.0.into_iter().map(i64::abs).max().unwrap_or_default()) * 2 + i128::from(hole.drill.diameter_nm);
+        if !(1..=MAX_LENGTH_NM).contains(&hole.drill.diameter_nm)
+            || reach > i128::from(MAX_LENGTH_NM) * 2
+            || hole.top_nm < 0
+            || hole.bottom_nm > thickness_nm
+            || hole.top_nm >= hole.bottom_nm
+            || (hole.top_nm == 0 && hole.bottom_nm == thickness_nm)
+        {
+            return Err(invalid("a depth drill must fit in the geometry range and run between two depths within the board"));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the board's planar stock before drilling, preserving cutouts and nested islands.
