@@ -972,6 +972,7 @@ fn adjusted_auto_contact_uses_the_subsequent_finish_policy() {
 fn check_adjusted_contact(settled: bool, toggle: bool, held: bool, via_change: Option<bool>) {
     let TwoNetBoard { mut h, a: (a, b), .. } = two_net_board();
     add_via_detour(&mut h, a, b);
+    let detour = tracks(&h);
     let top = layer_named(&h, "Top");
     let target = p(b.x_nm + 3_810_000, 3_810_000);
     // The thin stub clears the obstacle by 225 µm, but the 250 µm approach would
@@ -1001,6 +1002,7 @@ fn check_adjusted_contact(settled: bool, toggle: bool, held: bool, via_change: O
     h.state_mut().preferences.routing.remove_loops_with_vias = !via_change.unwrap_or(false);
     cold_click(&mut h, target, Modifiers::NONE);
     assert!(h.state().views.active.board.tracks.committing());
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((target, true)));
     if settled {
         h.run_steps(200);
         let fixed = h.state().views.active.board.tracks.fixed_route_points().unwrap();
@@ -1036,12 +1038,16 @@ fn check_adjusted_contact(settled: bool, toggle: bool, held: bool, via_change: O
     assert_eq!(h.state().session.revision(), revision + 1, "{case}: {:?}", h.state().message);
     assert_eq!(shown, cleanup, "{case}");
     let after = tracks(&h);
-    assert!(after.iter().any(|t| !original.contains(t) && t.end.x_nm > b.x_nm && t.end.y_nm < target.y_nm), "{case}: {after:?}");
+    assert!(after.iter().any(|t| !original.contains(t) && t.end.x_nm == target.x_nm && t.end.y_nm < target.y_nm), "{case}: {after:?}");
     if cleanup {
         assert!(vias(&h).is_empty(), "{case}");
+        assert!(detour.iter().all(|t| !after.contains(t)), "{case}");
     } else {
         assert_eq!(vias(&h), old_vias, "{case}");
-        assert!(original.iter().all(|t| after.contains(t)), "{case}");
+        // A via veto protects the A–B detour, not the independent thin stub
+        // touching the new copper. Only disabling cleanup protects both.
+        let protected = if toggle { &original } else { &detour };
+        assert!(protected.iter().all(|t| after.contains(t)), "{case}: {after:?}");
     }
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
