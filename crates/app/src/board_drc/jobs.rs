@@ -170,6 +170,21 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(self.take_result().transpose())
     }
+    /// A fan-out's zone fill runs in an isolated worker first; the planning then continues here.
+    /// A board that can't be encoded for the worker is filled here, as before.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_request(&mut self) -> Option<Result<String, String>> {
+        self.browser_fill_request().filter(Result::is_ok)
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_prepares(&self) -> bool {
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
+        self.accept_browser_fill(response)?;
+        Ok(None)
+    }
     /// Share the job's own flag, so a host cancel also stops a fan-out's zone fill mid-step.
     fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         Some(self.cancellation())

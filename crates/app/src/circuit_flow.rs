@@ -862,7 +862,7 @@ impl Flow {
         }
 
         let dock = if self.dock_open {
-            let (rect, toggle) = workspace::named_floating_card_width(
+            let (rect, toggle, close) = workspace::named_floating_card_width(
                 ui,
                 egui::Id::unique(("simulation-card", view)),
                 "Simulation",
@@ -913,6 +913,9 @@ impl Flow {
                     });
                 },
             );
+            if close {
+                self.dock_open = false;
+            }
             if toggle {
                 self.dock_collapsed = !self.dock_collapsed;
             }

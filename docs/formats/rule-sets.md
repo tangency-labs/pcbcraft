@@ -5,6 +5,18 @@ classes and the scoped design rules. Export it from one project and import it in
 it as a company standard. Export and import are available on the command line and
 [through MCP](../mcp.md); there is no window for them yet.
 
+Export uses `pcbcraft-rule-set/3` if any rule has `scope.nets`, whether or not the file also
+has drill or slot limits. Without net scopes, export uses `pcbcraft-rule-set/2` when
+`board.values` has a non-default minimum or maximum
+for a plated or non-plated drill diameter or slot width, or a net class sets a plated drill or
+slot limit (even a zero minimum). Otherwise export uses `pcbcraft-rule-set/1`. Via limits and
+hole spacing alone do not require `/2`. Reset the board limits to their defaults (0 and 100 mm)
+and remove the class overrides and net scopes to export `/1` again.
+
+On import the tag must match the contents. Omit the eight board drill and slot fields when
+all are at their defaults. A `/1` file cannot include even a default-valued one. A `/2` file
+must contain a non-default board limit or a class override for these openings.
+
 ## Reuse rules on another project
 
 On the command line:
@@ -45,7 +57,7 @@ changes nothing and adds no Undo step.
   "name": "Four-layer defaults",
   "source_board": "<board ID>",
   "board": {
-    "values": {"clearance_nm": 150000, "min_track_width_nm": 120000, "…": "all 11 fields"},
+    "values": {"clearance_nm": 150000, "min_track_width_nm": 120000, "…": "all 11 base fields"},
     "hole_spacing": {"hole_to_hole_nm": 250000},
     "solder_mask": {"min_mask_sliver_nm": 100000},
     "parallel_runs": [
@@ -82,9 +94,8 @@ changes nothing and adds no Undo step.
 | `net_classes` | The [net classes](net-classes.md), with the fields `net_classes.create` takes |
 | `scoped_rules` | The [design rules](../pcb/design-rules.md), with the fields `rules.create` takes |
 
-A file with `scope.nets` on any rule uses `pcbcraft-rule-set/2`. Otherwise it uses
-`pcbcraft-rule-set/1`, as in the example. A mismatched label is refused. Readers that only
-support `/1` cannot import `/2` files. Net IDs are kept exactly, not mapped by name. If any ID
+Readers that only support `/1` or `/2` cannot import `/3` files. Net IDs are kept exactly,
+not mapped by name. If any ID
 is missing or inactive in the destination, preview lists it under `unresolved` with the rule name
 and `scope.nets`, and import is refused without changing the project.
 

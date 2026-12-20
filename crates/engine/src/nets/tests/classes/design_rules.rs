@@ -57,12 +57,14 @@ fn rule_set_round_trip_keeps_net_scope_and_refuses_an_unresolved_destination() {
     assert_eq!(export(&mut s)["format"], "pcbcraft-rule-set/1");
     add(&mut s, &json!({"boards":[board],"nets":[net]}), 1, true, true);
     let document = export(&mut s);
-    assert_eq!(document["format"], "pcbcraft-rule-set/2");
+    assert_eq!(document["format"], "pcbcraft-rule-set/3");
     let set = RuleSet::decode(&serde_json::to_vec(&document).unwrap()).unwrap();
     assert_eq!(RuleSet::decode(&set.encode().unwrap()).unwrap(), set);
-    let mut mislabeled = document.clone();
-    mislabeled["format"] = json!(crate::rule_set::FORMAT);
-    assert!(RuleSet::decode(&serde_json::to_vec(&mislabeled).unwrap()).is_err());
+    for label in [crate::rule_set::FORMAT, crate::rule_set::HOLE_FORMAT] {
+        let mut mislabeled = document.clone();
+        mislabeled["format"] = json!(label);
+        assert!(RuleSet::decode(&serde_json::to_vec(&mislabeled).unwrap()).is_err());
+    }
 
     apply(&mut s, "edit.undo", json!({}));
     assert!(s.project().unwrap().design_rules().is_empty());
@@ -74,6 +76,13 @@ fn rule_set_round_trip_keeps_net_scope_and_refuses_an_unresolved_destination() {
         let query = json!({"resolve":{"board":board,"net":id,"kind":"clearance_nm","mode":"live"}});
         assert_eq!(s.execute(INSPECT, &query).unwrap()["winner"].is_object(), id == net);
     }
+
+    class(&mut s, "Power", json!({"min_plated_slot_width_nm":400_000}));
+    let mut mixed = export(&mut s);
+    assert_eq!(mixed["format"], "pcbcraft-rule-set/3");
+    RuleSet::decode(&serde_json::to_vec(&mixed).unwrap()).unwrap();
+    mixed["format"] = json!(crate::rule_set::HOLE_FORMAT);
+    assert!(RuleSet::decode(&serde_json::to_vec(&mixed).unwrap()).is_err());
 
     let (mut destination, _) = circuit(2, true);
     let before = destination.snapshot().unwrap();

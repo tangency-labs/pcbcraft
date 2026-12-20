@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 mod allocation_tests;
+pub mod altium_import;
 pub mod annotation;
 pub mod authoring;
 pub mod board;
@@ -27,6 +28,7 @@ pub mod hierarchy;
 pub mod id_entropy;
 #[cfg(test)]
 mod identity_tests;
+mod import_report;
 pub mod inspection_page;
 pub mod instances;
 pub mod kicad_import;
@@ -286,6 +288,7 @@ enum ParamKind {
     BomSeverities,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
+    AltiumSchematicText,
     ClipboardUnits,
     BoardSelection,
     SchematicPasteTargets,
@@ -391,6 +394,8 @@ enum ParamKind {
     BoardRotation,
     PadNumber,
     PadAddress,
+    /// A pad address that can name one land among several with the same number.
+    LandAddress,
     /// Pads to fan out, each a footprint ID and a pad number.
     FanoutPads,
     /// Ordered, distinct pad addresses for signal escape.
@@ -576,6 +581,8 @@ enum ParamKind {
     HeightArea,
     InstalledHeights,
     RuleLength,
+    HoleDrillMin,
+    HoleDrillMax,
     /// Positive distance between the edges of two tracks.
     CopperGap,
     /// A design-check page start in the canonical finding order, from 0.
@@ -807,6 +814,8 @@ impl ParamKind {
             }
             Self::BomFieldNames => board::assembly::bom::check::names_schema(),
             Self::BomSeverities => board::assembly::bom::check::severity_schema(),
+            Self::AltiumSchematicText => json!({"type":"string","maxLength":altium_import::MAX_TEXT_BYTES,
+                "description":"An Altium ASCII .SchDoc's text, at most 8 MiB when encoded as UTF-8."}),
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
             Self::NetlistInputs => {
@@ -1177,6 +1186,8 @@ impl ParamKind {
             Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
             Self::PairSuffix => nets::pair_suffix_schema(),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
+            Self::HoleDrillMin => json!({"type":"integer","minimum":0,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
+            Self::HoleDrillMax => json!({"type":"integer","minimum":1,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
             Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
@@ -1320,6 +1331,7 @@ impl ParamKind {
             }
             Self::PadNumber => json!({"type":"integer", "enum":[1, 2]}),
             Self::PadAddress => board::track::pad_address_schema(),
+            Self::LandAddress => board::track::land_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::EscapePads => board::track::fanout::escape_pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
@@ -1438,6 +1450,8 @@ impl ParamKind {
             Self::BomFieldNames => Err("must be at most 64 different names of 1 to 128 characters"),
             Self::BomSeverities if board::assembly::bom::check::is_severity(value) => Ok(()),
             Self::BomSeverities => Err("must map BOM check rules to error, warning or off"),
+            Self::AltiumSchematicText if value.as_str().is_some_and(|s| s.len() <= altium_import::MAX_TEXT_BYTES) => Ok(()),
+            Self::AltiumSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::NetlistInputs
@@ -2004,8 +2018,8 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a design rule by non-nil UUID"),
-            Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
-            Self::BoardRules => Err("must contain complete board rule values or null to reset"),
+            Self::BoardRules if value.is_null() => Ok(()),
+            Self::BoardRules => board::rules::command_values(value).map(|_| ()),
             Self::ImpedanceTopology if value.is_string() && board::impedance::Topology::deserialize(value).is_ok() => Ok(()),
             Self::ImpedanceTopology => Err("must name a transmission-line topology"),
             Self::ImpedanceMode if value.is_string() && board::impedance::CalculationMode::deserialize(value).is_ok() => Ok(()),
@@ -2186,6 +2200,10 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::HoleDrillMin if value.as_i64().is_some_and(|n| (0..=board::rules::MAX_HOLE_DRILL_NM).contains(&n)) => Ok(()),
+            Self::HoleDrillMin => Err("must be a hole drill minimum from 0 to 100000000 nanometers"),
+            Self::HoleDrillMax if value.as_i64().is_some_and(|n| (1..=board::rules::MAX_HOLE_DRILL_NM).contains(&n)) => Ok(()),
+            Self::HoleDrillMax => Err("must be a hole drill maximum from 1 to 100000000 nanometers"),
             Self::HeightArea => board::height::validate_area(value),
             Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -2433,6 +2451,7 @@ impl ParamKind {
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
+            Self::LandAddress if board::track::land_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::EscapePads => board::track::fanout::validate_escape_pads(value),
             Self::SidewaysSteps => board::track::validate_sideways_steps(value),
@@ -2533,6 +2552,7 @@ impl ParamKind {
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
             Self::PadAddress => Err("must give a footprint ID and a pad number on the addressed board"),
+            Self::LandAddress => Err("must give a footprint ID and a pad number on the addressed board, and at most a point at on its copper"),
             Self::NetLabelStyle => Err("must be local, global or bus"),
             Self::PasteLabelStyle => Err("must be local or global"),
             Self::NetLabelId => Err("must identify a named net label"),
@@ -2946,7 +2966,12 @@ fn junction_revision(value: &Value) -> Option<u64> {
 
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
-const RULE_SET: Param = Param { required: true, name: "document", summary: "A complete rule set document", kind: ParamKind::RuleSet };
+const RULE_SET: Param = Param {
+    required: true,
+    name: "document",
+    summary: "A complete pcbcraft-rule-set/1 document, /2 with drill or slot limits, or /3 with net scopes",
+    kind: ParamKind::RuleSet,
+};
 const RULE_SET_REMOVE_MISSING: Param = Param {
     required: false,
     name: "remove_missing",
@@ -3726,6 +3751,15 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Explicitly create the first PCB along with this project; defaults to schematic-only.",
             },
+        ],
+    },
+    Command {
+        id: altium_import::IMPORT,
+        title: "Import Altium ASCII Schematic",
+        summary: "Import one Altium ASCII schematic. Replaces the open project after validation. Reports omissions and refuses ambiguous connectivity. Undoable. Headless sessions only.",
+        params: &[
+            NEW_NAME,
+            Param { name: "text", kind: ParamKind::AltiumSchematicText, required: true, summary: "The ASCII schematic's UTF-8 text, at most 8 MiB" },
         ],
     },
     Command {
@@ -5404,7 +5438,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: SET_OUTLINE_DIMENSION,
         title: "Set Outline Dimension",
-        summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
+        summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. With arc edges only the width and height can be set: straight edges along that axis change length and every radius stays. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6063,25 +6097,25 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "start_positive",
                 required: true,
                 summary: "Pad on the pair's positive net where its track starts",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "start_negative",
                 required: true,
                 summary: "Pad on the pair's negative net where its track starts",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "end_positive",
                 required: false,
                 summary: "Pad on the positive net the track fans out to at the centerline's end; give with end_negative",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "end_negative",
                 required: false,
                 summary: "Pad on the negative net the track fans out to at the centerline's end; give with end_positive",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "corner_radius_nm",
@@ -6413,6 +6447,54 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::BoardRules,
             },
             Param {
+                name: "min_plated_drill_nm",
+                required: false,
+                summary: "Minimum plated circular pad drill diameter in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_drill_nm",
+                required: false,
+                summary: "Maximum plated circular pad drill diameter in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_plated_slot_width_nm",
+                required: false,
+                summary: "Minimum plated slot finished width in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_slot_width_nm",
+                required: false,
+                summary: "Maximum plated slot finished width in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_drill_nm",
+                required: false,
+                summary: "Minimum non-plated hole diameter in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_drill_nm",
+                required: false,
+                summary: "Maximum non-plated hole diameter in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_slot_width_nm",
+                required: false,
+                summary: "Minimum non-plated slot finished width in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_slot_width_nm",
+                required: false,
+                summary: "Maximum non-plated slot finished width in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
                 name: "hole_spacing",
                 required: false,
                 summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
@@ -6485,7 +6567,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: rule_set::EXPORT,
         title: "Export Rule Set",
-        summary: "Return a board's limits, the net classes and the scoped rules as one rule set document. Net scopes retain their persistent IDs. Leaves out which nets are in a class. Edits nothing.",
+        summary: "Return board limits, net classes and scoped rules as pcbcraft-rule-set/1 (/2 with drill or slot limits, /3 with net scopes). Net scopes retain persistent IDs. Leaves out class memberships. Edits nothing.",
         params: &[
             BOARD,
             Param { name: "name", required: false, summary: "Name of the rule set; the project's name when omitted", kind: ParamKind::Text },
@@ -7262,6 +7344,54 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Request-local via limit; cannot weaken saved hard limits",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "min_plated_drill_nm",
+                required: false,
+                summary: "Request-local plated pad drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_drill_nm",
+                required: false,
+                summary: "Request-local plated pad drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_drill_nm",
+                required: false,
+                summary: "Request-local non-plated hole drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_drill_nm",
+                required: false,
+                summary: "Request-local non-plated hole drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local non-plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local non-plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
             },
             Param {
                 name: "hole_to_hole_nm",
@@ -8335,7 +8465,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
 /// Hosts protect unsaved work and ask for approval before such commands. The KiCad import is
 /// also [`headless_only`], so open editors refuse it before reaching those checks.
 pub fn replaces_project(id: &str) -> bool {
-    matches!(id, "project.new" | kicad_import::IMPORT)
+    matches!(id, "project.new" | kicad_import::IMPORT | altium_import::IMPORT)
 }
 
 /// Whether the synchronous command must stay out of live editor automation. Live hosts leave
@@ -8348,6 +8478,7 @@ pub fn headless_only(id: &str) -> bool {
     matches!(
         id,
         kicad_import::IMPORT
+            | altium_import::IMPORT
             | library::check::CHECK
             | library::sources::PREPARE_MODEL_IMPORT
             | clipboard::blocks::CAPTURE
@@ -9429,7 +9560,7 @@ impl Session {
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
-            kicad_import::IMPORT => true,
+            kicad_import::IMPORT | altium_import::IMPORT => true,
             sheets::CREATE_SHEET => self.project.as_ref().is_some_and(|p| p.sheets.len() < sheets::MAX_SHEETS),
             sheets::DELETE_SHEET => self.project.as_ref().is_some_and(|p| p.sheets.len() > 1),
             net_labels::ADD
@@ -10088,8 +10219,8 @@ impl Session {
             }
             return Ok(result);
         }
-        if id == kicad_import::IMPORT {
-            let report = self.import_kicad(params)?;
+        if matches!(id, kicad_import::IMPORT | altium_import::IMPORT) {
+            let report = self.import_schematic(id, params)?;
             self.report_committed(id, params);
             return Ok(json!({"revision": self.revision, "report": report.to_json()}));
         }
@@ -10968,26 +11099,35 @@ impl Session {
         Some(json!({"component":part.id(),"reference":part.reference(),"units":units}))
     }
 
-    /// Replace the open project with one imported from the KiCad schematic text in `params`, as
-    /// one undoable change. A refused or unreadable file leaves the session unchanged.
-    fn import_kicad(&mut self, params: &Value) -> Result<kicad_import::Report, CommandError> {
-        self.validate_project_command(kicad_import::IMPORT, params)?;
+    /// Adopt a validated schematic import as a single undoable change.
+    fn import_schematic(&mut self, id: &str, params: &Value) -> Result<import_report::Report, CommandError> {
+        self.validate_project_command(id, params)?;
         let name = if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() };
         let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
-        let imported = kicad_import::import(text, &name)?;
-        self.change(Project::clone(&imported.project))?;
+        let (project, report) = match id {
+            kicad_import::IMPORT => {
+                let result = kicad_import::import(text, &name)?;
+                (result.project, result.report)
+            }
+            altium_import::IMPORT => {
+                let result = altium_import::import(text, &name)?;
+                (result.project, result.report)
+            }
+            _ => return Err(CommandError::Unknown(id.to_owned())),
+        };
+        self.change(Project::clone(&project))?;
         self.erc = None;
-        Ok(imported.report)
+        Ok(report)
     }
 
     /// Tell the edit observer that `command` with `params` produced the current project. Large
-    /// payloads (KiCad, artwork and `.pcblock` imports) are reported as their SHA-256
+    /// payloads (KiCad, Altium, artwork and `.pcblock` imports) are reported as their SHA-256
     /// and length: the resulting project already carries everything a journal needs, and the file
     /// itself stays out of recovery records.
     pub(crate) fn report_committed(&self, command: &str, params: &Value) {
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
             let mut params = params.clone();
-            if matches!(command, kicad_import::IMPORT | board::artwork_import::IMPORT_ARTWORK | clipboard::blocks::INSERT)
+            if matches!(command, kicad_import::IMPORT | altium_import::IMPORT | board::artwork_import::IMPORT_ARTWORK | clipboard::blocks::INSERT)
                 && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
             {
                 params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
@@ -11467,7 +11607,7 @@ impl Session {
     fn apply_inner(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         phase_timing::timed("validate", || self.validate_project_command(id, params))?;
         match id {
-            kicad_import::IMPORT => self.import_kicad(params).map(|_| ())?,
+            kicad_import::IMPORT | altium_import::IMPORT => self.import_schematic(id, params).map(|_| ())?,
             "project.new" => {
                 self.change(Project {
                     name: if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() },
