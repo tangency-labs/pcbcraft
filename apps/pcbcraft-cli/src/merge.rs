@@ -70,8 +70,7 @@ pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Sid
         // still checked under its writer lock, so a stale merge is refused as a real one is.
         Some(package) if merged.documents == our_documents => package.keep()?,
         Some(package) => package.replace(merged.documents)?,
-        None if conversion::encoding_for(output) == Encoding::Zip => conversion::create(decode_documents(&merged.documents)?, output, Encoding::Zip)?,
-        None => create_folder(decode_documents(&merged.documents)?, output)?,
+        None => create(decode_documents(&merged.documents)?, output)?,
     }
     let side = if prefer == Some(Side::Theirs) { "theirs" } else { "ours" };
     let mut notes: Vec<_> = merged.settled.iter().map(|conflict| format!("settled for {side}: {conflict}")).collect();
@@ -86,9 +85,24 @@ pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Sid
 /// it. The folder is the project's own whether `path` names it or its entry file; a package has
 /// none.
 fn read(path: &Path) -> Result<(Documents, Option<PathBuf>), String> {
+    let (project, folder) = open(path)?;
+    Ok((documents(path, project)?, folder))
+}
+
+/// Read the project at `path` without a lock, with the resolved folder that holds it, as for [`read`].
+pub(crate) fn open(path: &Path) -> Result<(Arc<Project>, Option<PathBuf>), String> {
     let (project, split) = pcbcraft_storage::preview_with_folder_root(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
     let folder = split.map(|_| resolve(if path.is_dir() { path } else { parent(path) })).transpose()?;
-    Ok((documents(path, project)?, folder))
+    Ok((project, folder))
+}
+
+/// Write `project` to the unused `output`: a package for a `.pc` name, else a new folder. A failure
+/// leaves no `output`, except where its parent folder could not be synced; see [`merge`].
+pub(crate) fn create(project: Arc<Project>, output: &Path) -> Result<(), String> {
+    match conversion::encoding_for(output) {
+        Encoding::Zip => conversion::create(project, output, Encoding::Zip),
+        Encoding::Json => create_folder(project, output),
+    }
 }
 
 /// The folder `path` is in: the current one for a bare name.
@@ -110,7 +124,7 @@ fn documents(path: &Path, project: Arc<Project>) -> Result<Documents, String> {
 /// that project would find an unexpected file or a second entry point. The nearest existing
 /// folder above `output` is resolved, following symbolic links, and compared with each folder;
 /// package inputs have none to protect. An unresolvable path is an error.
-fn outside_folders(output: &Path, inputs: [(&Path, Option<PathBuf>); 3]) -> Result<(), String> {
+pub(crate) fn outside_folders<'a>(output: &Path, inputs: impl IntoIterator<Item = (&'a Path, Option<PathBuf>)>) -> Result<(), String> {
     let above = resolve(parent(output).ancestors().find(|folder| fs::metadata(folder).is_ok()).unwrap_or(Path::new(".")))?;
     for (input, folder) in inputs {
         if folder.is_some_and(|folder| above.starts_with(folder)) {
@@ -201,7 +215,7 @@ fn sync_parent(output: &Path) -> std::io::Result<()> {
 fn installed(output: &Path, synced: std::io::Result<()>) -> Result<(), String> {
     synced.map_err(|error| {
         format!(
-            "{} was written, but its parent folder could not be synced, so it may not survive a crash: {error}. Check or delete it before merging again.",
+            "{} was written, but its parent folder could not be synced, so it may not survive a crash: {error}. Check or delete it before running this again.",
             output.display()
         )
     })

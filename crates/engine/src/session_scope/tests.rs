@@ -186,6 +186,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                     "version_date":"2026-12-13","provenance":{"document":"Synthetic"},"units":{"length":"nm","ratio":"1"},
                     "constraints":{"holes":{"min_finished_plated_hole_nm":200_000}}}})
             }
+            crate::rule_set::EXPORT => json!({"board":board,"name":"Review rules"}),
+            crate::rule_set::PREVIEW => {
+                let document = control.execute(crate::rule_set::EXPORT, &json!({})).unwrap()["rule_set"].clone();
+                json!({"board":board,"document":document})
+            }
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
                 // A read: both hosts check the same generated files and give the same report.
                 json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})

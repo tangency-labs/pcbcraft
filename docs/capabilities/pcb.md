@@ -12,6 +12,8 @@
 - Project-owned scoped [design rules](../pcb/design-rules.md), each with a stable id, a kind, a
   project, board or net-class scope, a value, a priority and separate live/full enabling, created,
   updated, removed and inspected through shared commands with undo and save/reopen.
+- [Rule sets](../formats/rule-sets.md): export a board's limits, the net classes and the scoped rules
+  as one file through shared commands/MCP, then preview and import it into another project.
 
 - Project-level [class definitions and dimensional resolution](../formats/net-classes.md), plus [persistent
   assignments](../formats/net-class-assignments.md), are available through shared commands/MCP.
