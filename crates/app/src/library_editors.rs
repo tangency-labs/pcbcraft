@@ -287,9 +287,10 @@ impl Editors {
             || self.documents.get(&id).is_some_and(Document::unsaved)
     }
     /// Whether closing this document would lose work: unsaved edits, unapplied fields, an
-    /// unconfirmed publication, or a drawing saved only as a draft and never published.
+    /// unconfirmed publication, or a drawing saved only as a draft and never published. An
+    /// untouched starter loses nothing.
     fn has_unpublished_work(&self, id: u64) -> bool {
-        self.document_unsaved(id) || self.documents.get(&id).is_some_and(|doc| doc.session.publication_dirty())
+        self.document_unsaved(id) || self.documents.get(&id).is_some_and(|doc| doc.session.publication_dirty() && !doc.session.untouched())
     }
     /// Unpublished geometry and unapplied fields both prevent deleting their origin library.
     pub(crate) fn unpublished_in(&self, library: &str) -> bool {

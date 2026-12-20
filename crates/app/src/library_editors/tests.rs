@@ -1505,6 +1505,9 @@ fn native_definition_window_survives_original_close() -> eframe::Result {
                     0 => {
                         self.app.enter_workspace(&ctx, "footprint_editor", pcbcraft_chrome::workspace::Placement::Window).unwrap();
                         self.child = self.app.views.detached_hosts().first().copied();
+                        // Only an edited starter asks before its last window closes.
+                        let id = self.app.library_editors.active.unwrap();
+                        self.app.library_editors.edit(id, 0, Action::Delete { objects: vec![1] }).unwrap();
                         self.stage = 1;
                     }
                     1 => {

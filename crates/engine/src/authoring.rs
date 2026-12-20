@@ -1591,14 +1591,15 @@ impl Session {
     pub fn revision(&self) -> u64 {
         self.revision
     }
+    /// Whether this is a [`Self::starter`] that was never saved and holds what it started with, so
+    /// closing it loses nothing.
+    pub fn untouched(&self) -> bool {
+        self.saved.is_none() && self.starter.as_ref().is_some_and(|starter| self.item.same_content(starter))
+    }
     /// A download or an older save cannot clear newer unsaved changes. A [`Self::starter`] that was
     /// never saved is clean while its content is what it started with.
     pub fn dirty(&self) -> bool {
-        match (&self.saved, &self.starter) {
-            (Some(saved), _) => saved != &self.item,
-            (None, Some(starter)) => !self.item.same_content(starter),
-            (None, None) => true,
-        }
+        self.saved.as_ref().map_or_else(|| !self.untouched(), |saved| saved != &self.item)
     }
     /// Whether an authored transaction can be undone without restoring project history.
     pub fn can_undo(&self) -> bool {
