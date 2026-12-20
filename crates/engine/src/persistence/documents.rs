@@ -94,12 +94,15 @@ pub const RATING_PROJECT_FORMAT: &str = "pcbcraft-project/81";
 /// Project/81 with every one of its records optional, rating rules included, plus the required
 /// `erc_waivers` list. Written only while the project has ERC waivers.
 pub const WAIVER_PROJECT_FORMAT: &str = "pcbcraft-project/82";
-/// Project/82 with every one of its records optional, ERC waivers included, plus the required
-/// `matching_groups` list. Written only while a project without a board has matching groups; a
-/// registered board saves them in its own document.
-pub const MATCHING_PROJECT_FORMAT: &str = "pcbcraft-project/83";
+/// Project/82 with optional ERC waivers and at least one custom recipe placement layout.
+pub(crate) const PLACEMENT_COLUMNS_PROJECT_FORMAT: &str = "pcbcraft-project/83";
+/// Project/83 with every one of its records optional, custom placement columns included, plus the
+/// required `matching_groups` list. Written only while a project without a board has matching
+/// groups; a registered board saves them in its own document.
+pub const MATCHING_PROJECT_FORMAT: &str = "pcbcraft-project/84";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
-const COMMENT_FLAG_FORMATS: &[&str] = &[DECOUPLING_PROJECT_FORMAT, RATING_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT, MATCHING_PROJECT_FORMAT];
+pub(crate) const COMMENT_FLAG_FORMATS: &[&str] =
+    &[DECOUPLING_PROJECT_FORMAT, RATING_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT, PLACEMENT_COLUMNS_PROJECT_FORMAT, MATCHING_PROJECT_FORMAT];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -464,6 +467,7 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | DECOUPLING_PROJECT_FORMAT
                     | RATING_PROJECT_FORMAT
                     | WAIVER_PROJECT_FORMAT
+                    | PLACEMENT_COLUMNS_PROJECT_FORMAT
                     | MATCHING_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
@@ -482,6 +486,7 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
     )
 }
@@ -502,7 +507,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80`, `/81`, `/82` and `/83` do when their `comments` field is true. In other projects that folder
+/// does, and `/80` to `/84` do when their `comments` field is true. In other projects that folder
 /// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -542,6 +547,7 @@ struct EnvelopeNeeds {
     decoupling: bool,
     rating_rules: bool,
     erc_waivers: bool,
+    placement_columns: bool,
     /// Matching groups of a project without a board.
     matching_groups: bool,
 }
@@ -550,6 +556,8 @@ struct EnvelopeNeeds {
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
     if needs.matching_groups {
         MATCHING_PROJECT_FORMAT
+    } else if needs.placement_columns {
+        PLACEMENT_COLUMNS_PROJECT_FORMAT
     } else if needs.erc_waivers {
         WAIVER_PROJECT_FORMAT
     } else if needs.rating_rules {
@@ -581,6 +589,10 @@ fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
     }
 }
 
+fn has_placement_columns(project: &Project) -> bool {
+    project.output_recipes().iter().any(|recipe| recipe.content.placement_columns.is_some())
+}
+
 /// Detect reserved variable syntax in scalar names. Ordinary strings keep their previous
 /// envelope; the incremental writer gathers this same fact one component/label row at a time.
 fn has_variable_net_names(project: &Project) -> bool {
@@ -607,6 +619,7 @@ fn project_write_format(project: &Project) -> &'static str {
         decoupling: !project.decoupling.is_empty(),
         rating_rules: !project.rating_rules.is_empty(),
         erc_waivers: !project.erc_waivers.is_empty(),
+        placement_columns: has_placement_columns(project),
         matching_groups: !project.schematic_matching_groups().is_empty(),
     })
 }
@@ -835,6 +848,7 @@ impl ProjectDocument {
             | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
@@ -1170,8 +1184,9 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// so a comment that another branch adds is still read after a merge.
 /// Project/80 accepts every project/79 record, each optional, and requires `decoupling`. Project/81
 /// makes that optional too and requires `rating_rules`, and project/82 makes both optional and
-/// requires `erc_waivers`. Project/83 makes that optional as well and requires `matching_groups` and
-/// no registered board. They own the comment documents only when their `comments` field is true;
+/// requires `erc_waivers`. Project/83 makes waivers optional and requires custom placement columns.
+/// Project/84 makes those optional as well and requires `matching_groups` and no registered board.
+/// They own the comment documents only when their `comments` field is true;
 /// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
@@ -1227,16 +1242,19 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // review comments, and it requires `decoupling`. Project/81 does the same with the ties optional
     // too, and requires `rating_rules`.
     // Project/82 does the same with the rating rules optional too, and requires `erc_waivers`.
-    // Project/83 does the same with the waivers optional too, and requires `matching_groups` in a
+    // Project/83 requires a custom placement layout and makes waivers optional too.
+    // Project/84 does the same with the layout optional too, and requires `matching_groups` in a
     // project without a board. The groups are checked below, once the net registry is loaded.
     let matching_format = project.format == MATCHING_PROJECT_FORMAT;
     let schematic_groups = project.matching_groups.take();
     if matching_format != schematic_groups.is_some() {
         check_project_field(&project.format, "matching_groups", matching_format, schematic_groups.is_some())?;
     }
-    let waiver_format = matching_format || project.format == WAIVER_PROJECT_FORMAT;
+    let placement_format = project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let waivers_optional = matching_format || placement_format;
+    let waiver_format = waivers_optional || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
-        (true, None) if matching_format => Vec::new(),
+        (true, None) if waivers_optional => Vec::new(),
         (true, Some(waivers)) if !waivers.is_empty() => {
             crate::erc::waivers::validate(&waivers).map_err(|error| format!("{ENTRY_POINT}: {error}."))?;
             waivers
@@ -1299,6 +1317,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT,
             Some(true),
         ) => true,
@@ -1310,6 +1329,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT,
             Some(false),
         ) => {
@@ -1339,7 +1359,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT} or {MATCHING_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT} or {MATCHING_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1426,6 +1446,19 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
+    let mut has_columns = false;
+    for columns in output_recipes.iter().filter_map(|recipe| recipe.content.placement_columns.as_deref()) {
+        if !placement_format && !matching_format {
+            return Err(format!("{ENTRY_POINT}: placement_columns requires {PLACEMENT_COLUMNS_PROJECT_FORMAT}."));
+        }
+        if crate::board::output_recipe::is_standard_layout(columns) {
+            return Err(format!("{ENTRY_POINT}: omit placement_columns for the standard layout."));
+        }
+        has_columns = true;
+    }
+    if placement_format && !has_columns {
+        return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
+    }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
     let layout_format = project.layout_format().to_owned();
     let incoming_format = std::mem::replace(&mut project.format, layout_format);
@@ -4101,7 +4134,7 @@ impl DocumentsEncoder {
         if !groups.is_empty() {
             write_records(&mut self.bytes, "matching_groups", groups)?;
         }
-        // /75, /76 and /78 to /83 own the setup document only through this flag; /74 owns it implicitly.
+        // /75, /76 and /78 to /84 own the setup document only through this flag; /74 owns it implicitly.
         if (p.net_classes.has_thermal()
             || self.header.has_alternates
             || p.page_reference_settings.is_some()
@@ -4109,6 +4142,7 @@ impl DocumentsEncoder {
             || !p.decoupling.is_empty()
             || !p.rating_rules.is_empty()
             || !p.erc_waivers.is_empty()
+            || has_placement_columns(p)
             || !groups.is_empty())
             && !p.simulation_setups.is_empty()
         {
@@ -4322,6 +4356,7 @@ impl DocumentsEncoder {
                         decoupling: !p.decoupling.is_empty(),
                         rating_rules: !p.rating_rules.is_empty(),
                         erc_waivers: !p.erc_waivers.is_empty(),
+                        placement_columns: has_placement_columns(p),
                         matching_groups: !p.schematic_matching_groups().is_empty(),
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
@@ -4393,8 +4428,14 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /82 own the `comments` folder only through this flag; /79 owns it implicitly.
-                    if p.owns_comments && (!p.decoupling.is_empty() || !p.rating_rules.is_empty() || !p.erc_waivers.is_empty()) {
+                    // /80 to /84 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    if p.owns_comments
+                        && (!p.decoupling.is_empty()
+                            || !p.rating_rules.is_empty()
+                            || !p.erc_waivers.is_empty()
+                            || has_placement_columns(p)
+                            || !p.schematic_matching_groups().is_empty())
+                    {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }
                     let ties = !p.decoupling.is_empty();

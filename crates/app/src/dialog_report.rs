@@ -217,7 +217,6 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::BoardRenumber(edit) => ("board_renumber", Some("Renumber by Position"), owned(edit.dismiss_target())),
         Dialog::Annotate(_) => ("annotate", Some("Annotate Schematic"), fixed("annotation_review:close")),
         Dialog::BoardColor(edit) => ("board_color", None, owned(edit.dismiss_target())),
-        #[cfg(not(target_arch = "wasm32"))]
         Dialog::BrowseRenderBoard(_) => ("render_board", None, fixed("browse_render_board:cancel")),
         Dialog::Zone(_) => ("zone", Some("New Zone"), fixed(dialog_target!("zone", "cancel"))),
         Dialog::CopperPour(_) => ("copper_pour", Some("Pouring copper"), fixed(dialog_target!("copper_pour", "cancel"))),

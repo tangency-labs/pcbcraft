@@ -687,7 +687,7 @@ fn schematic_groups_move_to_the_first_board() {
 
     let authored = save(&session);
     let entry = String::from_utf8(authored[ENTRY_POINT].clone()).unwrap();
-    assert!(entry.contains("\"format\": \"pcbcraft-project/83\""), "{entry}");
+    assert!(entry.contains("\"format\": \"pcbcraft-project/84\""), "{entry}");
     assert_eq!(entry.lines().filter(|line| line.contains("RGMII RX")).count(), 1);
     let reopened = decode_documents(&authored).unwrap();
     assert_eq!(reopened.matching_groups(), session.project().unwrap().matching_groups());
@@ -709,6 +709,22 @@ fn schematic_groups_move_to_the_first_board() {
     let remove = json!({"group":created["id"],"expected_revision":session.revision()});
     session.execute(REMOVE, &remove).unwrap();
     assert_eq!(save(&session), plain);
+}
+
+/// A project with both review comments and groups but no board keeps its claim on the comments
+/// folder, so the comments are read again after a save.
+#[test]
+fn schematic_groups_keep_the_review_comments() {
+    let (mut session, nets) = schematic_with_nets(2);
+    let comment = json!({"expected_revision":session.revision(),"at":{"x_nm":0,"y_nm":0},"text":"Match these","author":"Ada"});
+    session.execute(crate::review_comments::ADD, &comment).unwrap();
+    session.execute(CREATE, &group(&session, &nets)).unwrap();
+    let saved = save(&session);
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/84"), &json!(true)));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.review_comments().len(), 1);
+    assert_eq!(save_project(reopened), saved);
 }
 
 /// The project file refuses groups that are empty, unknown to the registry, in an earlier format,
