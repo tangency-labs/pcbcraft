@@ -154,7 +154,11 @@ that the result stays within the island. If those checks are inconclusive,
 it uses the general offset calculation and clips the result to the island.
 Necks, slivers and spikes narrower than the width disappear, which also removes
 the narrow strips and near-folded corners that fabrication export refuses
-(see below). A removed neck can split an island in two. An island with no
+(see below). A removed neck can split an island in two. Between two rounded
+clearances only slightly closer together than the width, shrinking and growing
+would leave a thinner neck, or two ends that almost touch. The engine cuts such
+a place with a slot 0.1 mm wide, or as wide as the minimum width if that is less,
+so the copper there is either wide enough or clearly separated. An island with no
 part that wide is removed with reason
 `minimum_width`. Convex corners of the fill become arcs of half the width;
 wider copper and inside corners are unchanged. Thermal spokes are never drawn

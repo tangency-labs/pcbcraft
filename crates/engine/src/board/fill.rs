@@ -24,6 +24,7 @@ pub(in crate::board) mod coverage;
 mod cuts;
 mod hatch;
 pub(crate) mod inspect;
+mod necks;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
@@ -644,6 +645,7 @@ const OPENING_RETRIES: i64 = 3;
 /// the result to the island so no copper moves toward an obstacle. Necks, slivers and spikes
 /// narrower than the width disappear, and convex corners become arcs of half the width; wider
 /// copper and concave corners are unchanged. A neck's removal can split an island in two.
+/// Where the opening itself would leave a thinner neck, [`necks::cut_apart`] cuts it.
 /// Islands with no part that wide vanish and are returned as removed, with their area and
 /// bounds before the opening. A width of 0 returns the islands unchanged.
 ///
@@ -665,6 +667,8 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
     // at least 2 nm wide: the kernel drops a 1 nm core without an error, which would remove an
     // exact-width island at an odd width. At an odd width, copper 1 nm narrower is kept too.
     let radius = ((width_nm - 2) / 2).max(0);
+    // Copper this wide can come from a retry at the smallest radius, so it is not a neck.
+    let narrowest = 2 * (radius - OPENING_RETRIES * OPENING_RETRY_STEP_NM);
     let mut kept = Vec::new();
     let mut removed = Vec::new();
     for island in material.islands() {
@@ -673,7 +677,7 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
         // A stopped offset must never enter the general geometry fallback.
         check_cancel(canceled)?;
         if let Some(opened) = direct {
-            kept.extend(opened.islands());
+            kept.extend(necks::cut_apart(opened, radius, narrowest).islands());
             continue;
         }
         let opened = match open_in_parts(&island, radius, canceled)? {
@@ -685,7 +689,7 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
             let bounds_nm = island.bounds_nm().ok_or("Removed island has no bounds.")?;
             removed.push(RemovedIsland { reason: RemovalReason::MinimumWidth, area_nm2, bounds_nm });
         } else {
-            kept.extend(opened.islands());
+            kept.extend(necks::cut_apart(opened, radius, narrowest).islands());
         }
     }
     Ok((kept, removed))
