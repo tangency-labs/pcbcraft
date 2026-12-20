@@ -283,12 +283,16 @@ impl PcbApp {
     }
 
     /// Frame the addressed view on its own selection: the selected objects on its schematic
-    /// sheet, including a selected sheet symbol or hierarchical label, or the selected objects on
-    /// its board. Label names are measured as drawn, so a long or offset name stays in view. This
-    /// is view state only; the project, its history and other views stay unchanged. Fails, leaving
-    /// the camera alone, when the view closed or shows no sheet or board, when nothing in it is
-    /// selected, or before its first paint.
+    /// sheet, including a selected sheet symbol or hierarchical label, the selected objects on
+    /// its board, or in a 3D render pane the parts it highlights. Label names are measured as
+    /// drawn, so a long or offset name stays in view. This is view state only; the project, its
+    /// history and other views stay unchanged. Fails, leaving the camera alone, when the view
+    /// closed or shows no sheet or board, when nothing in it is selected, or before its first paint.
     pub(super) fn zoom_to_selection(&mut self, ctx: &Context, id: crate::ViewId) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.views.view(id).is_some_and(|view| view.render.is_some()) {
+            return self.zoom_render_to_selection(ctx, id);
+        }
         let session = &self.session;
         let view = self.views.view_mut(id).ok_or("The addressed view closed")?;
         let project = view.snapshot(session).ok_or("The addressed view must show a schematic sheet or a board")?;
@@ -968,9 +972,22 @@ mod live {
                     name: "action",
                     summary: "Source operation",
                     required: true,
-                    kind: Kind::Choice(&["new", "add", "refresh", "relocate", "remove", "delete", "export"]),
+                    kind: Kind::Choice(&["new", "add", "refresh", "relocate", "remove", "delete", "export", "git", "cancel_git"]),
                 },
                 Param { name: "source", summary: "Registration ID, defaults to selected source", required: false, kind: Kind::Name },
+                Param {
+                    name: "origin",
+                    summary: "git: credential-free HTTPS URL or absolute repository path",
+                    required: false,
+                    kind: Kind::Text(1024),
+                },
+                Param {
+                    name: "reference",
+                    summary: "git: refs/heads/name or refs/tags/name; refresh fetches the same selection",
+                    required: false,
+                    kind: Kind::Text(256),
+                },
+                Param { name: "folder", summary: "git: optional relative native library subfolder", required: false, kind: Kind::Text(512) },
                 Param {
                     name: "path",
                     summary: "Desktop only: absolute library folder for new, add or relocate, used instead of the picker; at most 4096 UTF-8 bytes. New, as the folder picker, makes an empty folder the library and refuses an occupied one",
@@ -1534,7 +1551,7 @@ mod live {
         WindowCommand {
             id: "view.zoom_to_selection",
             title: "Zoom to Selection",
-            summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. Fails when nothing in the view is selected.",
+            summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. In a 3D render pane, frame the parts it highlights. Fails when nothing in the view is selected.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -1904,7 +1921,7 @@ mod live {
         WindowCommand {
             id: "view.select_footprints",
             title: "Select Footprints",
-            summary: "Replace a PCB view's selection with these footprints, or select one footprint's reference text (element=reference). An empty footprint list clears selection. Other views highlight the counterpart symbols under the Follow selection setting.",
+            summary: "Replace a PCB view's selection with these footprints, or select one footprint's reference text (element=reference). An empty footprint list clears selection. Other views highlight the counterpart symbols under the Follow selection setting. Addressed to a 3D render pane, it selects the footprints in a PCB view of the board the pane shows, as clicking their parts there does.",
             params: &[
                 VIEW,
                 Param {
@@ -2581,7 +2598,7 @@ mod live {
                     "definition":view.definition,
                     "library_view":app.inspect_library_view(id),
                     "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, &app.manufacturing_checks, id)),
-                    "render":view.render.as_ref().map(|state| app.inspect_render_state(state)),
+                    "render":view.render.as_ref().map(|state| app.inspect_render(id, state)),
                     "library_workspace":view.library.as_ref().map(|state|app.inspect_library_workspace(state)),
                     "sheet": view.sheet_path(&app.session),
                     "sheet_id": match view.target() {Some(crate::editor_view::DocumentTarget::Sheet(sheet))=>Some(sheet.id()),_=>None},
@@ -2679,6 +2696,7 @@ mod live {
             "library_editors":pin_remap.map_or_else(|| app.library_editors.inspect(), |(_, review)| app.library_editors.inspect_with_remap(review)),
             "library_destinations":app.inspect_library_destinations(),
             "library_item_deletion":app.inspect_library_item_deletion(),
+            "library_git":app.library_sources.git_status(),
             "part_dependency_updates":app.part_updates,
             "views": views,
             "arrangements": {
@@ -2883,11 +2901,22 @@ mod live {
                     return Err("No project is open.".into());
                 }
                 let render = state.render.is_some();
-                if render && matches!(id, "view.center" | "view.zoom" | "view.zoom_to_selection") {
-                    return Err("This command requires a 2D canvas. For 3D Render, use view.fit or view.set_render_orientation.".into());
+                if render && matches!(id, "view.center" | "view.zoom") {
+                    return Err(
+                        "This command requires a 2D canvas. For 3D Render, use view.fit, view.zoom_to_selection or view.set_render_orientation."
+                            .into(),
+                    );
                 }
-                let render_command =
-                    render && matches!(id, "view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility" | "view.set_layer");
+                let render_command = render
+                    && matches!(
+                        id,
+                        "view.set_render_orientation"
+                            | "view.set_render_card"
+                            | "view.set_render_visibility"
+                            | "view.set_layer"
+                            | "view.zoom_to_selection"
+                            | "view.select_footprints"
+                    );
                 if state.auxiliary()
                     && !render_command
                     && !matches!(
@@ -3190,7 +3219,8 @@ mod live {
                 }
                 ("view.select" | "view.select_footprints", Some((view, _)), _)
                     if self.views.view(view).map(|view| view.workspace)
-                        != Some(if id == "view.select" { Workspace::Schematic } else { Workspace::Board }) =>
+                        != Some(if id == "view.select" { Workspace::Schematic } else { Workspace::Board })
+                        && !(id == "view.select_footprints" && self.views.view(view).is_some_and(|view| view.render.is_some())) =>
                 {
                     return Err(if id == "view.select" {
                         format!("View {} shows the PCB layout. Use view.select_footprints, or view.set_workspace to show its schematic.", view.0)
@@ -3204,17 +3234,15 @@ mod live {
                     if reference && wanted.len() != 1 {
                         return Err("Reference selection requires exactly one footprint ID".into());
                     }
-                    let state = self.views.view(view).ok_or("The addressed view closed")?;
-                    let board = state.board.target.and_then(|target| self.session.project()?.board_view(target));
-                    if wanted.iter().any(|id| board.and_then(|board| board.footprint_locked(id)).is_none()) {
-                        return Err("Some of those footprints aren't on this view's board. Inspect the project for current IDs.".to_owned());
+                    if self.views.view(view).is_some_and(|state| state.render.is_some()) {
+                        if reference {
+                            return Err("Reference selection needs a PCB view. Address a view that shows the PCB layout.".into());
+                        }
+                        self.views.select_from_render(view, wanted, &self.session, self.preferences.selection_follow)?;
+                        self.repaint_editors(ctx);
+                        return Ok(());
                     }
-                    if !wanted.is_empty() && !state.filters.footprints {
-                        return Err("Footprint selection is disabled in this view".into());
-                    }
-                    if !state.filters.include_locked && wanted.iter().any(|id| board.and_then(|board| board.footprint_locked(id)) == Some(true)) {
-                        return Err("Locked footprint selection is disabled in this view".into());
-                    }
+                    self.views.check_footprint_selection(view, &wanted, &self.session)?;
                     let previous = self.views.active.id();
                     self.views.bind(view);
                     self.views.active.cancel_gesture();

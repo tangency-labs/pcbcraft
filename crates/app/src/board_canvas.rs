@@ -1013,6 +1013,8 @@ pub(super) fn show(
         drag_ends: drag_ends.as_ref(),
         collisions: state.tracks.routing_collisions(),
         end_pads: state.tracks.end_pads(),
+        camera,
+        rect,
         net_names: !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY),
     };
     if active_copper.is_some() {
@@ -2570,6 +2572,8 @@ struct PadInk<'a> {
     collisions: Option<&'a BTreeSet<String>>,
     /// The pads a pair or group route in progress can end on.
     end_pads: Option<&'a crate::board_tracks::EndPads>,
+    camera: &'a Camera,
+    rect: Rect,
     net_names: bool,
 }
 
@@ -2616,7 +2620,7 @@ impl PadInk<'_> {
         }
         if let Some(end_pads) = self.end_pads {
             for pad in pads.iter() {
-                if end_pads.contains(&footprint.id, &pad.number) {
+                if end_pads.contains(&footprint.id, &pad.number, |middle| self.camera.screen(middle, self.rect) == pad.center) {
                     let accent = pcbcraft_chrome::canvas_scheme::active().selection;
                     let stroke = egui::Stroke::new(2., accent);
                     if pad.copper.is_some() {

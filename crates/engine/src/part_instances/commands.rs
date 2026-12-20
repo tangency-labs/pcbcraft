@@ -88,6 +88,8 @@ pub(crate) const COMMANDS: [Command; 2] = [
             crate::PLACE_Y,
             crate::EXPECTED_REVISION,
             crate::AUTO_HEAL,
+            crate::CONNECT_TOUCHING_PINS,
+            crate::JOIN_NETS,
         ],
     },
     Command {
@@ -276,7 +278,7 @@ impl Session {
         }
         super::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
         crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
-        self.change(candidate)?;
+        self.change_from_catalog(candidate)?;
         Ok(())
     }
     /// Inside a placement transaction, add the remaining `units` of the new part `id` at their
@@ -297,7 +299,7 @@ impl Session {
         for (unit, at) in units.iter().zip(positions) {
             let mut unit_params =
                 json!({"component":format!("component-{id}"),"unit":unit,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":self.revision});
-            for key in ["rotation", "auto_heal"] {
+            for key in ["rotation", "auto_heal", "connect_pins", "join_nets"] {
                 if let Some(value) = params.get(key) {
                     unit_params[key] = value.clone();
                 }
@@ -387,7 +389,7 @@ impl Session {
         let candidate = transaction.open_project()?.clone();
         super::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
         crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
-        self.change(candidate)?;
+        self.change_from_catalog(candidate)?;
         Ok(())
     }
 }

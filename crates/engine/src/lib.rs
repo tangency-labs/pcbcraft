@@ -372,6 +372,8 @@ enum ParamKind {
     LibraryDigest,
     DefinitionRevision,
     AutoHeal,
+    /// Whether touching pins connect; true when omitted.
+    ConnectPins,
     Disconnect,
     KeepConnected,
     /// Optional boolean: keep wires attached to deleted symbols, ending at the former pins.
@@ -398,6 +400,8 @@ enum ParamKind {
     BoardRotation,
     PadNumber,
     PadAddress,
+    /// A pad address that can name one land among several with the same number.
+    LandAddress,
     /// Pads to fan out, each a footprint ID and a pad number.
     FanoutPads,
     /// Ordered, distinct pad addresses for signal escape.
@@ -583,6 +587,8 @@ enum ParamKind {
     HeightArea,
     InstalledHeights,
     RuleLength,
+    HoleDrillMin,
+    HoleDrillMax,
     /// Positive distance between the edges of two tracks.
     CopperGap,
     /// A design-check page start in the canonical finding order, from 0.
@@ -1185,6 +1191,8 @@ impl ParamKind {
             Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
             Self::PairSuffix => nets::pair_suffix_schema(),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
+            Self::HoleDrillMin => json!({"type":"integer","minimum":0,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
+            Self::HoleDrillMax => json!({"type":"integer","minimum":1,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
             Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
@@ -1239,7 +1247,7 @@ impl ParamKind {
                 json!({"oneOf":[Self::Terminal.schema(),hierarchy_endpoint_schema("net_label"),hierarchy_endpoint_schema("label"),hierarchy_endpoint_schema("sheet_pin"),nets::anchor_schema()]})
             }
             Self::CopperLayers => json!({"type":"integer", "minimum":2,"maximum":64,"multipleOf":2}),
-            Self::AutoHeal => json!({"type":"boolean","default":true}),
+            Self::AutoHeal | Self::ConnectPins => json!({"type":"boolean","default":true}),
             Self::Disconnect | Self::KeepConnected | Self::KeepWires => json!({"type":"boolean","default":false}),
             Self::Junctions => json!({"type":"array","maxItems":2,"uniqueItems":true,"items":Self::JunctionId.schema()}),
             Self::Selection => json!({"type":"object", "properties": {
@@ -1328,6 +1336,7 @@ impl ParamKind {
             }
             Self::PadNumber => json!({"type":"integer", "enum":[1, 2]}),
             Self::PadAddress => board::track::pad_address_schema(),
+            Self::LandAddress => board::track::land_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::EscapePads => board::track::fanout::escape_pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
@@ -2015,8 +2024,8 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a design rule by non-nil UUID"),
-            Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
-            Self::BoardRules => Err("must contain complete board rule values or null to reset"),
+            Self::BoardRules if value.is_null() => Ok(()),
+            Self::BoardRules => board::rules::command_values(value).map(|_| ()),
             Self::ImpedanceTopology if value.is_string() && board::impedance::Topology::deserialize(value).is_ok() => Ok(()),
             Self::ImpedanceTopology => Err("must name a transmission-line topology"),
             Self::ImpedanceMode if value.is_string() && board::impedance::CalculationMode::deserialize(value).is_ok() => Ok(()),
@@ -2197,6 +2206,10 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::HoleDrillMin if value.as_i64().is_some_and(|n| (0..=board::rules::MAX_HOLE_DRILL_NM).contains(&n)) => Ok(()),
+            Self::HoleDrillMin => Err("must be a hole drill minimum from 0 to 100000000 nanometers"),
+            Self::HoleDrillMax if value.as_i64().is_some_and(|n| (1..=board::rules::MAX_HOLE_DRILL_NM).contains(&n)) => Ok(()),
+            Self::HoleDrillMax => Err("must be a hole drill maximum from 1 to 100000000 nanometers"),
             Self::HeightArea => board::height::validate_area(value),
             Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -2394,7 +2407,7 @@ impl ParamKind {
             }
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
-            Self::AutoHeal | Self::Disconnect | Self::KeepConnected | Self::KeepWires if value.is_boolean() => Ok(()),
+            Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires if value.is_boolean() => Ok(()),
             Self::Junctions
                 if value.as_array().is_some_and(|ends| {
                     ends.len() <= 2 && ends.iter().all(|end| Self::JunctionId.validate(end).is_ok()) && (ends.len() < 2 || ends[0] != ends[1])
@@ -2444,6 +2457,7 @@ impl ParamKind {
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
+            Self::LandAddress if board::track::land_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::EscapePads => board::track::fanout::validate_escape_pads(value),
             Self::SidewaysSteps => board::track::validate_sideways_steps(value),
@@ -2530,7 +2544,7 @@ impl ParamKind {
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
-            Self::AutoHeal | Self::Disconnect | Self::KeepConnected | Self::KeepWires => Err("must be a boolean"),
+            Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires => Err("must be a boolean"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
             Self::FootprintDefinition => Err("must identify an available built-in footprint"),
             Self::FootprintMapping => Err("must map terminal IDs to pad IDs of 1 to 8 letters, digits, +, - or _"),
@@ -2544,6 +2558,7 @@ impl ParamKind {
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
             Self::PadAddress => Err("must give a footprint ID and a pad number on the addressed board"),
+            Self::LandAddress => Err("must give a footprint ID and a pad number on the addressed board, and at most a point at on its copper"),
             Self::NetLabelStyle => Err("must be local, global or bus"),
             Self::PasteLabelStyle => Err("must be local or global"),
             Self::NetLabelId => Err("must identify a named net label"),
@@ -2957,17 +2972,22 @@ fn junction_revision(value: &Value) -> Option<u64> {
 
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
-const RULE_SET: Param = Param { required: true, name: "document", summary: "A complete pcbcraft-rule-set/1 document", kind: ParamKind::RuleSet };
+const RULE_SET: Param = Param {
+    required: true,
+    name: "document",
+    summary: "A complete pcbcraft-rule-set/1 document, or pcbcraft-rule-set/2 with drill or slot limits",
+    kind: ParamKind::RuleSet,
+};
 const RULE_SET_REMOVE_MISSING: Param = Param {
     required: false,
     name: "remove_missing",
-    summary: "Also remove net classes and scoped rules the document's sections do not have; off when omitted. A class still in use is never removed",
+    summary: "Also remove net classes and scoped rules the document's sections do not have; off when omitted. A class still in use is never removed, and a scoped rule that limits something is removed only with apply_looser_limits",
     kind: ParamKind::Flag,
 };
 const RULE_SET_APPLY_LOOSER: Param = Param {
     required: false,
     name: "apply_looser_limits",
-    summary: "Apply limits looser than the board's and its classes' own instead of keeping theirs; off when omitted",
+    summary: "Apply limits looser than the project's own, on the board, its classes and its scoped rules, instead of keeping them; off when omitted",
     kind: ParamKind::Flag,
 };
 const PAIR_REVISION: Param = Param {
@@ -3020,6 +3040,19 @@ const AUTO_HEAL: Param = Param {
     name: "auto_heal",
     summary: "Clean up touched wire overlaps, returns and redundant loops; defaults to true. False preserves authored routes; explicit attachments still connect.",
     kind: ParamKind::AutoHeal,
+};
+
+const CONNECT_TOUCHING_PINS: Param = Param {
+    required: false,
+    name: "connect_pins",
+    summary: "Connect a pin that lands exactly on another symbol's pin, as drawing a wire between them does; defaults to true. False leaves the two unconnected.",
+    kind: ParamKind::ConnectPins,
+};
+const JOIN_NETS: Param = Param {
+    required: false,
+    name: "join_nets",
+    summary: "Accept that pins landing on wires or other pins join two nets. Defaults to false, which refuses the edit and lists every such pair in the error's merges.",
+    kind: ParamKind::Flag,
 };
 
 /// Move a group of symbols and wire routes as one revision and undo step.
@@ -3465,6 +3498,8 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Text,
                 summary: "Append to copied label/power names to isolate named nets",
             },
+            CONNECT_TOUCHING_PINS,
+            JOIN_NETS,
         ],
     },
     Command {
@@ -3903,7 +3938,7 @@ const CATALOG: &[Command] = &[
         id: PLACE_RESISTOR,
         title: "Place Resistor",
         summary: "Compatibility command for the starter library's 1k resistor. Use schematic.place_symbol for new calls. Undoable.",
-        params: &[PLACE_X, PLACE_Y, EXPECTED_REVISION, AUTO_HEAL],
+        params: &[PLACE_X, PLACE_Y, EXPECTED_REVISION, AUTO_HEAL, CONNECT_TOUCHING_PINS, JOIN_NETS],
     },
     Command {
         id: PLACE_SYMBOL,
@@ -3931,6 +3966,8 @@ const CATALOG: &[Command] = &[
             PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
+            CONNECT_TOUCHING_PINS,
+            JOIN_NETS,
         ],
     },
     Command {
@@ -3966,6 +4003,8 @@ const CATALOG: &[Command] = &[
             PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
+            CONNECT_TOUCHING_PINS,
+            JOIN_NETS,
         ],
     },
     Command {
@@ -4200,6 +4239,8 @@ const CATALOG: &[Command] = &[
             },
             EXPECTED_REVISION,
             AUTO_HEAL,
+            CONNECT_TOUCHING_PINS,
+            JOIN_NETS,
             Param {
                 required: false,
                 name: "disconnect",
@@ -4213,13 +4254,13 @@ const CATALOG: &[Command] = &[
         id: ROTATE_SYMBOL,
         title: "Rotate Symbol",
         summary: "Turn a symbol 90 degrees counterclockwise. Its wires follow its pins. Nets the turn splits, joins or renames are reported. Undoable.",
-        params: &[SYMBOL, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
+        params: &[SYMBOL, EXPECTED_REVISION, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: MIRROR_SYMBOL,
         title: "Mirror Symbol",
         summary: "Mirror a symbol about its center across the screen's horizontal or vertical axis, after its quarter-turn rotation. Attached wires follow its pins. Nets the mirror splits, joins or renames are reported. Undoable.",
-        params: &[SYMBOL, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
+        params: &[SYMBOL, MIRROR_AXIS, EXPECTED_REVISION, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: DELETE_SYMBOL,
@@ -4341,6 +4382,8 @@ const CATALOG: &[Command] = &[
             Param { required: false, ..SYMBOL_Y },
             EXPECTED_REVISION,
             AUTO_HEAL,
+            CONNECT_TOUCHING_PINS,
+            JOIN_NETS,
         ],
     },
     Command {
@@ -4676,6 +4719,8 @@ const CATALOG: &[Command] = &[
             },
             EXPECTED_REVISION,
             AUTO_HEAL,
+            CONNECT_TOUCHING_PINS,
+            JOIN_NETS,
             SCHEMATIC_MOVE_DRY_RUN,
         ],
     },
@@ -4683,7 +4728,7 @@ const CATALOG: &[Command] = &[
         id: MIRROR_ITEMS,
         title: "Mirror Selected Items",
         summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
-        params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
+        params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: schematic::replace_text::REPLACE_TEXT,
@@ -5433,7 +5478,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: SET_OUTLINE_DIMENSION,
         title: "Set Outline Dimension",
-        summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
+        summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. With arc edges only the width and height can be set: straight edges along that axis change length and every radius stays. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6092,25 +6137,25 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "start_positive",
                 required: true,
                 summary: "Pad on the pair's positive net where its track starts",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "start_negative",
                 required: true,
                 summary: "Pad on the pair's negative net where its track starts",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "end_positive",
                 required: false,
                 summary: "Pad on the positive net the track fans out to at the centerline's end; give with end_negative",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "end_negative",
                 required: false,
                 summary: "Pad on the negative net the track fans out to at the centerline's end; give with end_positive",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "corner_radius_nm",
@@ -6442,6 +6487,54 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::BoardRules,
             },
             Param {
+                name: "min_plated_drill_nm",
+                required: false,
+                summary: "Minimum plated circular pad drill diameter in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_drill_nm",
+                required: false,
+                summary: "Maximum plated circular pad drill diameter in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_plated_slot_width_nm",
+                required: false,
+                summary: "Minimum plated slot finished width in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_slot_width_nm",
+                required: false,
+                summary: "Maximum plated slot finished width in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_drill_nm",
+                required: false,
+                summary: "Minimum non-plated hole diameter in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_drill_nm",
+                required: false,
+                summary: "Maximum non-plated hole diameter in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_slot_width_nm",
+                required: false,
+                summary: "Minimum non-plated slot finished width in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_slot_width_nm",
+                required: false,
+                summary: "Maximum non-plated slot finished width in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
                 name: "hole_spacing",
                 required: false,
                 summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
@@ -6509,7 +6602,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: rule_set::EXPORT,
         title: "Export Rule Set",
-        summary: "Return a board's limits, the net classes and the scoped rules as one pcbcraft-rule-set/1 document to reuse on another project. Leaves out which nets are in a class. Edits nothing.",
+        summary: "Return a board's limits, the net classes and the scoped rules as one pcbcraft-rule-set/1 document (/2 with drill or slot limits) to reuse on another project. Leaves out which nets are in a class. Edits nothing.",
         params: &[
             BOARD,
             Param { name: "name", required: false, summary: "Name of the rule set; the project's name when omitted", kind: ParamKind::Text },
@@ -6524,7 +6617,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: rule_set::IMPORT,
         title: "Import Rule Set",
-        summary: "Apply a previewed rule set in one undo step. Give the preview's document, options and acceptance digest. Limits of the board and of classes the project already has are kept where the document would loosen them, unless apply_looser_limits is on. Scoped rules take the document's values.",
+        summary: "Apply a previewed rule set in one undo step. Give the preview's document, options and acceptance digest. Limits of the board, and of classes and scoped rules the project already has, are kept where the document would loosen them, unless apply_looser_limits is on.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -7286,6 +7379,54 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Request-local via limit; cannot weaken saved hard limits",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "min_plated_drill_nm",
+                required: false,
+                summary: "Request-local plated pad drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_drill_nm",
+                required: false,
+                summary: "Request-local plated pad drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_drill_nm",
+                required: false,
+                summary: "Request-local non-plated hole drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_drill_nm",
+                required: false,
+                summary: "Request-local non-plated hole drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local non-plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local non-plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
             },
             Param {
                 name: "hole_to_hole_nm",
@@ -11735,7 +11876,7 @@ impl Session {
                     .libraries
                     .latest_symbol("basic-components", "resistor")
                     .ok_or_else(|| CommandError::Unavailable("Basic components has no resistor symbol".to_owned()))?;
-                self.place_symbol(resistor, params)?;
+                self.place_symbol_from(resistor, params, true)?;
             }
             part_instances::PLACE_PART => self.place_library_part(params)?,
             part_instances::SET_PART => self.edit_library_part(params)?,
@@ -11770,7 +11911,7 @@ impl Session {
                 {
                     return Err(CommandError::InvalidParams("symbol content changed; search the library again".into()));
                 }
-                self.place_symbol(definition, params)?;
+                self.place_symbol_from(definition, params, true)?;
             }
             CONNECT_PINS => self.connect_pins(params)?,
             DRAW_WIRE => self.draw_wire(params)?,
@@ -12156,10 +12297,15 @@ impl Session {
     /// An existing part retains its shared fields and package; only the new drawing is allocated.
     /// Reserve above the allocation watermark and runtime revision so undo cannot recycle it.
     /// Exact wire contacts connect; a two-pin placement on a straight run inserts the part.
+    /// Pins landing on other pins connect as the `connect_pins` and `join_nets` parameters say.
     /// Explicit native selections reject conflicting pinned content. Calls omitting all
     /// selection qualifiers retain the compatibility behavior of reusing saved definitions.
     /// Placing a version-5 or later symbol adopts current project storage in the same undoable edit.
     fn place_symbol(&mut self, definition: Arc<SymbolDefinition>, params: &Value) -> Result<(), CommandError> {
+        self.place_symbol_from(definition, params, false)
+    }
+
+    fn place_symbol_from(&mut self, definition: Arc<SymbolDefinition>, params: &Value, catalog: bool) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         if project.all_symbols().count() >= MAX_SYMBOLS {
@@ -12251,9 +12397,8 @@ impl Session {
             mirrored: false,
         });
         project.sheet_mut().connectivity = Arc::default();
-        let project = project.healed(self.open_project()?, self.revision(), wire::auto_heal(params))?;
-        self.change(project)?;
-        Ok(())
+        let project = project.healed(self.open_project()?, self.revision(), wire::Healing::from_params(params))?;
+        if catalog { self.change_from_catalog(project) } else { self.change(project) }
     }
 
     /// Move a placement as one undo step, retaining connections by default. With `disconnect`,
@@ -12277,7 +12422,7 @@ impl Session {
                 None,
                 params["disconnect"].as_bool().unwrap_or(false),
                 self.revision(),
-                wire::auto_heal(params),
+                wire::Healing::from_params(params),
             )?;
             self.change(next)?;
         }
@@ -12300,7 +12445,14 @@ impl Session {
         let project = self.open_project()?;
         let index = Self::symbol_param(project, params)?;
         let symbol = &project.symbols[index];
-        let next = project.retained_symbol_pose(index, symbol.position, (symbol.rotation + 1) % 4, symbol.mirrored, self.revision())?;
+        let next = project.retained_symbol_pose(
+            index,
+            symbol.position,
+            (symbol.rotation + 1) % 4,
+            symbol.mirrored,
+            self.revision(),
+            wire::Landing::from_params(params),
+        )?;
         self.change(next)?;
         Ok(())
     }
@@ -12319,7 +12471,7 @@ impl Session {
             .ok_or_else(|| CommandError::InvalidParams("mirror axis must be horizontal or vertical".into()))?;
         let symbol = &project.symbols[index];
         let (rotation, mirrored) = schematic::mirror_pose(symbol.rotation, symbol.mirrored, axis);
-        let next = project.retained_symbol_pose(index, symbol.position, rotation, mirrored, self.revision())?;
+        let next = project.retained_symbol_pose(index, symbol.position, rotation, mirrored, self.revision(), wire::Landing::from_params(params))?;
         self.change(next)?;
         Ok(())
     }
@@ -12494,22 +12646,32 @@ impl Session {
         component.part = part_selection;
         component.metadata = metadata;
         component.simulation_source = simulation_source;
+        // The new Value is in place before the pose, so that a renamed power symbol is reviewed under
+        // the name it ends up with.
+        let mut valued = project.clone();
+        Arc::make_mut(&mut valued.components).insert(component.ordinal, component);
+        // Only the review of a new pose reads nets before the edit is applied, so other edits keep
+        // the nets they share with the project before them.
+        if position != original_position || project.symbols[index].rotation != rotation {
+            valued.named_graph = Arc::default();
+            valued.sheet_mut().connectivity = Arc::default();
+        }
         let mut next = if position != original_position {
-            project.transformed_symbol(
+            valued.transformed_symbol(
                 &project.symbols[index].id(),
                 position,
                 Some(rotation),
                 None,
                 false,
                 self.revision(),
-                wire::auto_heal(params),
+                wire::Healing::from_params(params),
             )?
         } else if project.symbols[index].rotation != rotation {
-            project.retained_symbol_pose(index, position, rotation, project.symbols[index].mirrored, self.revision())?
+            let landing = wire::Landing::from_params(params);
+            valued.retained_symbol_pose(index, position, rotation, project.symbols[index].mirrored, self.revision(), landing)?
         } else {
-            project.clone()
+            valued
         };
-        Arc::make_mut(&mut next.components).insert(component.ordinal, component);
         let symbol = &mut Arc::make_mut(&mut next.sheet_mut().symbols)[index];
         symbol.field_layout = field_layout;
         if introduced_lock {
@@ -12990,6 +13152,9 @@ impl Session {
         let (mut project, highest) =
             phase_timing::timed("core", || Self::prepare_core_from_snapshot(source, self.defer_net_reconciliation, project, reconcile))?;
         self.embed_new_model_pins(&mut project);
+        // Drop unused pins before certification. Ordinary edits (notably paste) never
+        // acquire provenance from coincidental matches in the destination catalog.
+        self.libraries.pin_git(self.project.as_deref(), &mut project, false).map_err(CommandError::InvalidParams)?;
         let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
@@ -13074,6 +13239,12 @@ impl Session {
         candidate.drawings = before.board.drawings.clone();
         candidate.outline = before.board.outline;
         Self::board_changed_beyond_reference_intent(&before.board, &Arc::new(candidate))
+    }
+
+    /// Only edits that actually resolved definitions from this catalog may acquire pins.
+    fn change_from_catalog(&mut self, mut project: Project) -> Result<(), CommandError> {
+        self.libraries.pin_git(self.project.as_deref(), &mut project, true).map_err(CommandError::InvalidParams)?;
+        self.change(project)
     }
 
     /// A preview's private session captures one prepared candidate; ordinary callers publish
@@ -13873,7 +14044,11 @@ mod tests {
         let mut s = Session::default();
         s.execute("project.new", &json!({"name": "blinky"})).unwrap();
         for definition in ["resistor", "led", "resistor", "led"] {
-            s.execute(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+            s.execute(
+                PLACE_SYMBOL,
+                &json!({"definition": definition, "x_nm": 0, "y_nm": 0, "connect_pins": false, "expected_revision": s.revision()}),
+            )
+            .unwrap();
         }
         let inspected = s.inspect();
         let schematic = &inspected["project"]["schematic"];
@@ -13962,7 +14137,8 @@ mod wiring_tests {
         let mut session = Session::default();
         session.execute("project.new", &json!({"name": "wiring"})).unwrap();
         for x_nm in [0, 0, 20 * schematic::GRID_NM] {
-            session.execute(PLACE_RESISTOR, &json!({"x_nm": x_nm, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+            let params = json!({"x_nm": x_nm, "y_nm": 0, "connect_pins": false, "expected_revision": session.revision()});
+            session.execute(PLACE_RESISTOR, &params).unwrap();
         }
         session
     }
