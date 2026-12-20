@@ -18,6 +18,7 @@ pub mod canvas_scheme_themes;
 pub mod canvas_text;
 pub mod canvas_warning;
 pub mod catalog;
+pub mod comment_marker;
 pub mod controls;
 pub mod cursor;
 pub mod editor;
@@ -36,6 +37,7 @@ pub mod net_label;
 pub mod paper;
 pub mod part_form;
 pub mod pcb_update;
+pub mod pour_inspector;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
 pub mod properties;

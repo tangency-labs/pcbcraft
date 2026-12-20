@@ -913,6 +913,8 @@ pub(super) struct BoardState {
     pub(super) compare: crate::board_compare::State,
     /// A request-local voltage-drop trial and result, tied to this board view.
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
+    /// Read-only Pour Inspector table with Up/Down canvas highlight stepping.
+    pub(super) pour_inspector: crate::board_panels::pour_inspector::State,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
     /// The Dimension tool, its Driving choice and a refused driving add offered as a reference.
@@ -1874,6 +1876,7 @@ impl EditorView {
             {
                 self.simulation = None;
             }
+            self.board.pour_inspector = Default::default();
             self.sheet = None;
             // Another document's nets never match, and a stale "show only" would hide every airwire.
             self.board.ratsnest_nets = RatsnestNets::default();

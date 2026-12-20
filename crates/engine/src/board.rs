@@ -13,6 +13,7 @@ pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub(crate) mod back_annotation;
+pub mod bus_selection;
 pub mod census;
 pub mod circular_guide;
 pub mod class_rules;
@@ -26,6 +27,7 @@ pub mod definition;
 pub mod diff;
 pub mod drawing;
 pub mod drc;
+pub mod dxf;
 pub mod fabrication;
 pub mod fabrication_profile;
 pub mod fill;
@@ -38,6 +40,7 @@ pub mod height;
 pub mod identity;
 pub mod impedance;
 pub mod land_pattern;
+mod layer_copper;
 mod library_migration;
 pub(crate) mod local_nets;
 #[cfg(test)]
@@ -51,6 +54,7 @@ std::thread_local! {
     static PLACEMENT_LOOKUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub mod mass;
 pub mod matching_groups;
 pub mod matching_objects;
 pub mod materials;
@@ -82,6 +86,7 @@ pub mod round_corners;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
+pub mod routing_proposal;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
@@ -320,7 +325,7 @@ impl Footprint {
         Some((self.library.clone()?, self.definition.clone(), self.definition_revision))
     }
     /// Enumerate every physical land belonging to a logical terminal; NC pads have no terminal.
-    fn pads_for(&self, pin: &str) -> Vec<PinNumber> {
+    pub(crate) fn pads_for(&self, pin: &str) -> Vec<PinNumber> {
         if let Some(mapping) = &self.mapping {
             return mapping.get(pin).into_iter().flat_map(|pads| pads.pads()).filter_map(|pad| PinNumber::new(pad)).collect();
         }

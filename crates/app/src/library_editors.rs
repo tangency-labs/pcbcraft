@@ -610,12 +610,16 @@ impl Document {
     /// Validate a shared transaction and invalidate cached forms/tools after an effective edit.
     /// Only an unchanged RemapPins transaction preserves UI state; legacy no-op actions still
     /// invalidate their cached forms/tools. Selecting a unit clears primitive selection rather
-    /// than treating its existing objects as inserts.
+    /// than treating its existing objects as inserts. Generating a symbol from a pin table
+    /// replaces every object with a fresh ID, so it clears primitive and vertex selections in
+    /// every pane of the document while preserving other panes' navigation and unapplied fields.
     fn execute(&mut self, revision: u64, action: Action) -> Result<(), String> {
         if self.pending() {
             return Err("Apply or reset the property fields before editing the document.".into());
         }
-        let selecting_unit = matches!(&action, Action::SelectUnit { .. } | Action::AddUnit { .. });
+        let history = matches!(&action, Action::Undo | Action::Redo);
+        let replaces_every_object = matches!(&action, Action::GenerateFromPinTable { .. });
+        let clears_selection = replaces_every_object || matches!(&action, Action::SelectUnit { .. } | Action::AddUnit { .. });
         let remapping = matches!(&action, Action::RemapPins { .. });
         let transforming = matches!(&action, Action::Transform { .. });
         let previous_selected = self.selected;
@@ -630,7 +634,7 @@ impl Document {
         }
         let inserted: std::collections::BTreeSet<_> = next.objects.keys().filter(|id| !old.objects.contains_key(id)).copied().collect();
         self.selection.retain(|id| next.objects.contains_key(id));
-        if selecting_unit {
+        if clears_selection {
             self.selection.clear();
         } else if !inserted.is_empty() {
             self.selection = inserted;
@@ -646,6 +650,9 @@ impl Document {
             self.selected_vertex = None;
         }
         self.remap_selected_vertex_after(&old, transforming);
+        if replaces_every_object || history {
+            self.reconcile_retained_selections(&next, replaces_every_object);
+        }
         self.error = None;
         Ok(())
     }

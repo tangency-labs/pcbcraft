@@ -965,3 +965,332 @@ fn a_code_beside_an_arc_saves_in_either_order() {
     }
     assert_eq!(first.len(), 2, "both orders were saved");
 }
+
+/// A configured board with one added mechanical layer, carrying the given open or closed paths.
+fn mechanical_paths(paths: &[(&[(i64, i64)], bool)]) -> (Session, Vec<Uuid>) {
+    let mut s = session(true, false);
+    let mut setup = json!(s.project().unwrap().board_setup().unwrap());
+    let layer = Uuid::from_u128(0x6d65_6368);
+    setup["layers"].as_array_mut().unwrap().push(json!({"id":layer,"name":"Mechanical 1","purpose":"mechanical"}));
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    s.apply(ADD_DRAWING, &json!({"layer":edge(&s),"points":points(),"closed":true,"expected_revision":s.revision()})).unwrap();
+    let mut ids = Vec::new();
+    for (path, closed) in paths {
+        let before: BTreeSet<_> = s.project().unwrap().boards().next().unwrap().drawings().into_iter().map(|d| d.id).collect();
+        let points: Vec<_> = path.iter().map(|(x, y)| json!({"x_nm":x,"y_nm":y})).collect();
+        s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":closed,"stroke_nm":150_000,"expected_revision":s.revision()})).unwrap();
+        ids.extend(s.project().unwrap().boards().next().unwrap().drawings().into_iter().map(|d| d.id).filter(|id| !before.contains(id)));
+    }
+    (s, ids)
+}
+
+const MM: i64 = 1_000_000;
+
+/// Four separate edges of a square, drawn in mixed directions on a mechanical layer, replace
+/// the outline in one undo step; the edges stay and Undo restores the previous bytes.
+#[test]
+fn closed_mechanical_chain_replaces_outline_in_one_undo_step() {
+    let (mut s, ids) = mechanical_paths(&[
+        (&[(0, 0), (30 * MM, 0)], false),
+        (&[(30 * MM, 20 * MM), (30 * MM, 0)], false),
+        (&[(30 * MM, 20 * MM), (0, 20 * MM)], false),
+        (&[(0, 0), (0, 20 * MM)], false),
+    ]);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let old = s.project().unwrap().boards().next().unwrap().drawings();
+    let outline = edge(&s);
+    let result = s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":ids,"expected_revision":s.revision()})).unwrap();
+    let report = &result["outline_from_drawings"];
+    assert_eq!(report["replaced"], json!([old.iter().find(|d| d.layer == outline).unwrap().id]));
+    let view = s.project().unwrap().boards().next().unwrap();
+    let edges: Vec<_> = view.drawings().into_iter().filter(|d| d.layer == outline).collect();
+    assert_eq!(edges.len(), 1);
+    assert!(edges[0].closed);
+    assert_eq!(edges[0].stroke_nm, Some(150_000));
+    let corners: Vec<_> = edges[0].points.iter().map(|p| (p.x_nm, p.y_nm)).collect();
+    assert_eq!(corners, [(0, 0), (30 * MM, 0), (30 * MM, 20 * MM), (0, 20 * MM)]);
+    assert_eq!(view.outline_bounds(), Some((Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30 * MM, y_nm: 20 * MM })));
+    for id in &ids {
+        assert!(view.drawings().iter().any(|d| d.id == *id));
+    }
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+}
+
+/// An open chain names both unjoined ends, a branch names its point, and outline or unknown
+/// sources are refused; none of them changes revision, history or bytes. A dry run reports
+/// an outer loop with a closed cut-out and leaves the project untouched.
+#[test]
+fn open_or_branched_chains_are_refused_with_their_points() {
+    let (mut s, ids) = mechanical_paths(&[
+        (&[(0, 0), (30 * MM, 0), (30 * MM, 20 * MM)], false),
+        (&[(30 * MM, 20 * MM), (0, 20 * MM)], false),
+        (&[(0, 20 * MM), (0, MM)], false),
+        (&[(30 * MM, 20 * MM), (40 * MM, 20 * MM)], false),
+        (&[(10 * MM, 5 * MM), (12 * MM, 5 * MM), (12 * MM, 7 * MM)], true),
+    ]);
+    let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let refuse = |s: &mut Session, drawings: Value| {
+        let error = s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":drawings,"expected_revision":revision})).unwrap_err();
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        error.to_string()
+    };
+    let gap = refuse(&mut s, json!(ids[..3]));
+    assert!(gap.contains("(0, 0)") && gap.contains("(0, 1000000)"), "{gap}");
+    let branch = refuse(&mut s, json!([ids[0], ids[1], ids[2], ids[3]]));
+    assert!(branch.contains("branch at (30000000, 20000000)"), "{branch}");
+    let outline = edge_drawing(&s);
+    assert!(refuse(&mut s, json!([outline])).contains("Board Outline"));
+    assert!(refuse(&mut s, json!([Uuid::from_u128(1)])).contains("unknown board drawing"));
+    s.apply(
+        SET_DRAWING,
+        &json!({"drawing":ids[2],"points":[{"x_nm":0,"y_nm":20 * MM},{"x_nm":0,"y_nm":0}],"closed":false,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let dry = s
+        .execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":[ids[0], ids[1], ids[2], ids[4]],"dry_run":true,"expected_revision":revision}))
+        .unwrap();
+    assert_eq!(dry["outline_from_drawings"]["loops"].as_array().unwrap().len(), 2);
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Reject non-simple or non-manufacturable topology on both apply and dry-run, leaving
+/// the original outline, revision and both history stacks intact.
+#[test]
+fn invalid_outline_topology_is_refused_without_replacing_the_board() {
+    let (mut s, ids) = mechanical_paths(&[
+        (&[(0, 0), (10 * MM, 10 * MM), (0, 10 * MM), (10 * MM, 0)], true), // bow-tie
+        (&[(0, 0), (5 * MM, 0), (2 * MM, 0), (0, 5 * MM)], true),          // doubled-back edge
+        (&[(0, 0), (10 * MM, 0), (10 * MM, 10 * MM), (0, 10 * MM)], true), // outer
+        (&[(11 * MM, MM), (13 * MM, MM), (13 * MM, 3 * MM), (11 * MM, 3 * MM)], true), // disjoint
+        (&[(0, MM), (2 * MM, MM), (2 * MM, 4 * MM), (0, 4 * MM)], true),   // touches outer
+        (&[(2 * MM, 2 * MM), (6 * MM, 2 * MM), (6 * MM, 6 * MM), (2 * MM, 6 * MM)], true), // good cut-out
+        (&[(5 * MM, 5 * MM), (7 * MM, 5 * MM), (7 * MM, 7 * MM), (5 * MM, 7 * MM)], true), // overlaps cut-out
+        (&[(3 * MM, 3 * MM), (4 * MM, 3 * MM), (4 * MM, 4 * MM), (3 * MM, 4 * MM)], true), // nested cut-out
+    ]);
+    let layer = edge(&s);
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points(),"closed":true,"expected_revision":s.revision()})).unwrap();
+    s.apply("edit.undo", &json!({})).unwrap();
+    let revision = s.revision();
+    let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    let history = (s.undo.len(), s.redo.len());
+    assert!(history.1 > 0);
+    for (drawings, reason) in [
+        (vec![ids[0]], "edges 1 and 3; edge starts (nm): (0, 0) and (0, 10000000)"),
+        (vec![ids[1]], "edges 1 and 2; edge starts (nm): (0, 0) and (5000000, 0)"),
+        (vec![ids[2], ids[3]], "exactly one outer outline"),
+        (vec![ids[2], ids[4]], "cross, touch or overlap at edges 4 and 1; edge starts (nm): (0, 10000000) and (0, 1000000)"),
+        (vec![ids[2], ids[5], ids[6]], "cross, touch or overlap"),
+        (vec![ids[2], ids[5], ids[7]], "cannot enclose another cut-out"),
+    ] {
+        for dry_run in [false, true] {
+            let error =
+                s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":drawings,"expected_revision":revision,"dry_run":dry_run})).unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(revision, s.revision());
+            assert_eq!(bytes, encode_documents(s.snapshot().unwrap()).unwrap());
+            assert_eq!(history, (s.undo.len(), s.redo.len()));
+        }
+    }
+}
+
+/// DRC treats selected cut-outs as holes, the space around them as board, and disallows
+/// copper beyond the outer edge of the replacement outline.
+#[test]
+fn selected_outline_and_cutout_control_drc_containment() {
+    use crate::board::drc::{Kind, Rules};
+    let (mut s, ids) = mechanical_paths(&[
+        (&[(0, 0), (10 * MM, 0), (10 * MM, 10 * MM), (0, 10 * MM)], true),
+        (&[(3 * MM, 2 * MM), (6 * MM, 2 * MM), (6 * MM, 6 * MM), (3 * MM, 6 * MM)], true),
+    ]);
+    for x in [4, 8, 12] {
+        s.apply(
+            crate::ADD_VIA,
+            &json!({"at":{"x_nm":x * MM,"y_nm":3 * MM},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":ids,"expected_revision":s.revision()})).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let cutout = view.drawings().into_iter().find(|drawing| drawing.layer == edge(&s) && drawing.points[0].x_nm == 3 * MM).unwrap().id.to_string();
+    let report = view.check_design(Rules::default());
+    let outside: Vec<_> = report.violations.iter().filter(|v| v.kind == Kind::OutsideBoard).collect();
+    assert_eq!(outside.len(), 2, "{report:?}");
+    assert!(outside.iter().any(|v| v.at.x_nm == 4 * MM && v.message == "Copper lies inside a board cut-out" && v.items.contains(&cutout)));
+    assert!(outside.iter().any(|v| v.at.x_nm == 12 * MM && v.message == "Copper lies outside the Board Outline"));
+}
+
+/// Reversing a multi-edge source flips its true arc direction and remaps the edge index;
+/// a dry run reports the same geometry without writing it.
+#[test]
+fn selected_mixed_chain_preserves_and_reverses_circular_edges() {
+    let (mut s, ids) = mechanical_paths(&[
+        (&[(0, 0), (10 * MM, 0)], false),
+        (&[(0, 10 * MM), (10 * MM, 10 * MM), (10 * MM, 0)], false),
+        (&[(0, 10 * MM), (0, 0)], false),
+    ]);
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let center = p(10 * MM, 5 * MM);
+    let points = [p(0, 10 * MM), p(10 * MM, 10 * MM), p(10 * MM, 0)];
+    s.apply(SET_DRAWING, &json!({"drawing":ids[1],"points":points,"closed":false,"arcs":[{"edge":1,"center":center,"direction":"counterclockwise"}],"expected_revision":s.revision()})).unwrap();
+    let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let preview = s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":ids,"expected_revision":revision,"dry_run":true})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    let outline = edge(&s);
+    s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":ids,"expected_revision":revision})).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let drawing = view.drawings().into_iter().find(|d| d.layer == outline).unwrap();
+    assert_eq!(drawing.points, [p(0, 0), p(10 * MM, 0), p(10 * MM, 10 * MM), p(0, 10 * MM)]);
+    assert_eq!(drawing.arcs, [DrawingArc { edge: 1, center, direction: crate::board::arc::Direction::Clockwise }]);
+    assert_eq!(preview["outline_from_drawings"]["arcs"], json!([drawing.arcs]));
+    assert_eq!(view.outline_bounds(), Some((p(0, 0), p(15 * MM, 10 * MM))));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+}
+
+#[test]
+fn selected_unequal_radius_arc_keeps_its_start_circle_in_either_order() {
+    let path = [(-5 * MM - 1, 0), (5 * MM, 0)];
+    let (mut s, ids) = mechanical_paths(&[(&path, false), (&path, false)]);
+    let points = path.map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let set_arc = |s: &mut Session, id: Uuid, direction: &str| {
+        let arcs = json!([{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":direction}]);
+        s.apply(SET_DRAWING, &json!({"drawing":id,"points":points,"closed":false,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+        arcs
+    };
+    let arcs = set_arc(&mut s, ids[1], "clockwise");
+    for drawings in [[ids[0], ids[1]], [ids[1], ids[0]]] {
+        let revision = s.revision();
+        for dry_run in [true, false] {
+            let params = json!({"drawings":drawings,"expected_revision":revision,"dry_run":dry_run});
+            let result = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap();
+            assert_eq!(result["outline_from_drawings"]["loops"], json!([points]));
+            assert_eq!(result["outline_from_drawings"]["arcs"], json!([arcs]));
+        }
+        s.apply("edit.undo", &json!({})).unwrap();
+    }
+    set_arc(&mut s, ids[0], "counterclockwise");
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let params = json!({"drawings":ids,"expected_revision":revision,"dry_run":dry_run});
+        let error = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap_err();
+        assert!(error.to_string().contains("conflicting unequal-radius arc directions at (-5000001, 0)"), "{error}");
+        assert_eq!(s.revision(), revision);
+    }
+}
+
+/// Two complementary semicircles form a closed outline; retracing the same sweep does not.
+#[test]
+fn selected_arcs_must_not_retrace_one_another() {
+    let (mut s, ids) = mechanical_paths(&[(&[(-5 * MM, 0), (5 * MM, 0)], false), (&[(5 * MM, 0), (-5 * MM, 0)], false)]);
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let params = json!({"drawings":ids,"expected_revision":revision,"dry_run":dry_run});
+        let error = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap_err();
+        assert!(error.to_string().contains("edges 1 and 2; edge starts (nm): (-5000000, 0) and (5000000, 0)"), "{error}");
+        assert_eq!(s.revision(), revision);
+    }
+    let set_half = |s: &mut Session, id, x, direction| {
+        let points = [Point { x_nm: x, y_nm: 0 }, Point { x_nm: -x, y_nm: 0 }];
+        s.apply(SET_DRAWING, &json!({"drawing":id,"points":points,"closed":false,"arcs":[{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":direction}],"expected_revision":s.revision()})).unwrap();
+    };
+    set_half(&mut s, ids[0], -5 * MM, "clockwise");
+    set_half(&mut s, ids[1], 5 * MM, "counterclockwise");
+    let revision = s.revision();
+    let error = s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":ids,"expected_revision":revision})).unwrap_err();
+    assert!(error.to_string().contains("edges 1 and 2; edge starts (nm): (-5000000, 0) and (5000000, 0)"), "{error}");
+    assert_eq!(s.revision(), revision);
+    set_half(&mut s, ids[1], 5 * MM, "clockwise");
+    s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":ids,"expected_revision":s.revision()})).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let outline = view.drawings().into_iter().find(|d| d.layer == edge(&s)).unwrap();
+    assert_eq!(outline.points.len(), 2);
+    assert_eq!(outline.arcs.len(), 2);
+    assert_eq!(view.outline_bounds(), Some((Point { x_nm: -5 * MM, y_nm: -5 * MM }, Point { x_nm: 5 * MM, y_nm: 5 * MM })));
+}
+
+/// A line leaves the arc's shared vertex just outside its sweep; its other circle root rounds
+/// onto that vertex in floating point. The simple loop is accepted on dry run and apply.
+#[test]
+fn selected_line_beside_a_shared_arc_vertex_is_a_simple_loop() {
+    let (p, u, e) = ((99_999_999, 99_999_998), (599_999_996, -400 * MM), (-899_999_998, 99_999_999));
+    let (mut s, ids) = mechanical_paths(&[(&[p, u], false), (&[u, e], false), (&[e, p], false)]);
+    let points = [e, p].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let center = Point { x_nm: -400 * MM, y_nm: -400 * MM };
+    let arcs = json!([{"edge":0,"center":center,"direction":"counterclockwise"}]);
+    s.apply(SET_DRAWING, &json!({"drawing":ids[2],"points":points,"closed":false,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    let ring = [p, u, e].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let params = json!({"drawings":ids,"expected_revision":revision,"dry_run":dry_run});
+        let result = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap();
+        assert_eq!(result["outline_from_drawings"]["loops"], json!([ring]));
+        assert_eq!(result["outline_from_drawings"]["arcs"], json!([[{"edge":2,"center":center,"direction":"counterclockwise"}]]));
+    }
+    assert_eq!(s.revision(), revision + 1);
+}
+
+/// The replacement is checked with the footprint-owned cut-outs that physical outputs add to
+/// it: an outline that leaves a cut-out outside the board, or a curved outline beside one, is
+/// refused on dry run and apply with the cut-out's location, and an enclosing outline applies.
+#[test]
+fn selected_outline_is_checked_with_footprint_owned_cutouts() {
+    use std::sync::Arc;
+    let (mut s, ids) = mechanical_paths(&[
+        (&[(0, 0), (10 * MM, 0), (10 * MM, 10 * MM), (0, 10 * MM)], true),
+        (&[(-10 * MM, 0), (10 * MM, 0)], false),
+        (&[(10 * MM, 0), (-10 * MM, 0)], false),
+        (&[(-10 * MM, -10 * MM), (10 * MM, -10 * MM), (10 * MM, 10 * MM), (-10 * MM, 10 * MM)], true),
+    ]);
+    for (id, x) in [(ids[1], -10 * MM), (ids[2], 10 * MM)] {
+        let points = [Point { x_nm: x, y_nm: 0 }, Point { x_nm: -x, y_nm: 0 }];
+        let arcs = json!([{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}]);
+        s.apply(SET_DRAWING, &json!({"drawing":id,"points":points,"closed":false,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    }
+    let component = s.inspect()["project"]["components"][0]["id"].clone();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    // The unturned footprint at the origin puts its cut-out at (5, -5)..(7, -3) mm on the board.
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
+    let ring = [(5, -5), (7, -5), (7, -3), (5, -3)];
+    definition.outline_cutouts = vec![ring.map(|(x, y)| Point { x_nm: x * MM, y_nm: y * MM }).to_vec()];
+    s.open_snapshot(Arc::new(project));
+    assert!(s.project().unwrap().boards().next().unwrap().profile_drawings().is_ok(), "the old outline encloses the cut-out");
+    let revision = s.revision();
+    let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    for (drawings, reason) in [
+        (json!([ids[0]]), "footprint cutouts must be enclosed by board material"),
+        (json!([ids[1], ids[2]]), "do not yet support curved Board Outline drawings"),
+    ] {
+        for dry_run in [true, false] {
+            let params = json!({"drawings":drawings,"expected_revision":revision,"dry_run":dry_run});
+            let error = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap_err().to_string();
+            assert!(error.contains("do not form a valid board profile") && error.contains(reason), "{error}");
+            assert!(error.contains("footprint-owned outline path at (5000000, -5000000)"), "{error}");
+            assert_eq!(s.revision(), revision);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        }
+    }
+    s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":[ids[3]],"expected_revision":revision})).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(s.project().unwrap().boards().next().unwrap().profile_drawings().unwrap().len(), 2);
+}
+
+fn edge_drawing(s: &Session) -> Uuid {
+    let outline = edge(s);
+    s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.layer == outline).unwrap().id
+}

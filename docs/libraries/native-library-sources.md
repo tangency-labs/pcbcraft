@@ -415,11 +415,15 @@ connections must match exactly: units, terminal IDs, the pins each unit shows,
 connection points, electrical types, alternate functions (in any order) and power behavior. Otherwise
 the update is refused and names the pin or unit that differs. Changed pin names,
 reference prefix, default fields, category, simulation model or attribution are refused too.
-Generic-part updates allow
-a new name with identical selected dependencies and requirements. Explicit
-manufacturer selections still pin the old generic part revision: use a separate
-review for those. Standalone footprint updates, redrawn symbols of generic parts,
-changed pin connections or names, and changed package maps are not adopted by these commands. A conflict, unresolved
+Generic-part updates allow only a new name and a newer, redrawn revision of the
+part's own symbol, which follows the same rules as a plain symbol; its dependencies and
+requirements otherwise stay identical. A different, older, added or removed
+symbol or any other part change is refused. The change record then also carries
+the new symbol's `symbol_digest`, so Apply refuses a different drawing loaded at
+the same address after the preview. Explicit manufacturer selections still
+pin the old generic part revision: use a separate review for those. Standalone
+footprint updates, changed pin connections or names (in a plain symbol or a part's
+redrawn symbol) and changed package maps are not adopted by these commands. A conflict, unresolved
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 
@@ -548,13 +552,13 @@ Every footprint format this build reads is accepted, including footprints with
 plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
 stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`), assembly label settings
 (`pcbcraft-footprint/21`), courtyard height metadata (`pcbcraft-footprint/22`),
-filled silkscreen artwork (`pcbcraft-footprint/23`), rule areas that allow pad nets (`pcbcraft-footprint/24`)
-and hole tolerances and press-fit (`pcbcraft-footprint/25`). Format `pcbcraft-footprint/7` and later accept
+filled silkscreen artwork (`pcbcraft-footprint/23`), rule areas that allow pad nets (`pcbcraft-footprint/24`),
+hole tolerances and press-fit (`pcbcraft-footprint/25`), and castellated pads (`pcbcraft-footprint/26`). Format `pcbcraft-footprint/7` and later accept
 any supported mix of holes and optional orientation metadata;
 `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
-match their authored pad-stack fields, only `pcbcraft-footprint/21` to `/25`
+match their authored pad-stack fields, only `pcbcraft-footprint/21` to `/26`
 accept `assembly_label` (with optional per-layer pad stacks), and only
-`pcbcraft-footprint/22` to `/25` accept courtyard height bands and `courtyard_required`. An older format
+`pcbcraft-footprint/22` to `/26` accept courtyard height bands and `courtyard_required`. An older format
 must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.

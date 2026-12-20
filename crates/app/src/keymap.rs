@@ -886,7 +886,7 @@ impl Keymap {
 
     /// Primary platform-formatted chord label for menus, buttons, and ribbon hints.
     pub fn display_for(&self, id: &str) -> Option<String> {
-        self.effective(id).map(|key| pcbcraft_chrome::chord_label(&key))
+        self.display_for_platform(id, MAC)
     }
 
     /// Primary platform-formatted chord label, or `""` when unassigned.
@@ -896,17 +896,26 @@ impl Keymap {
 
     /// Primary platform-formatted chord label for an explicit platform (`mac = true` for macOS).
     pub fn display_for_platform(&self, id: &str, mac: bool) -> Option<String> {
-        self.effective(id).map(|key| pcbcraft_chrome::chord_label_for_platform(&key, mac))
+        self.labels(id, mac, cfg!(target_arch = "wasm32")).next()
     }
 
     /// All platform-formatted chord labels for `id` (e.g. for Preferences → Shortcuts).
     pub fn display_all_for(&self, id: &str) -> Vec<String> {
-        self.keys(id).into_iter().map(|key| pcbcraft_chrome::chord_label(&key)).collect()
+        self.display_all_for_platform(id, MAC)
     }
 
     /// All platform-formatted chord labels for `id` on an explicit platform.
     pub fn display_all_for_platform(&self, id: &str, mac: bool) -> Vec<String> {
-        self.keys(id).into_iter().map(|key| pcbcraft_chrome::chord_label_for_platform(&key, mac)).collect()
+        self.labels(id, mac, cfg!(target_arch = "wasm32")).collect()
+    }
+
+    pub(crate) fn labels(&self, id: &str, mac: bool, browser: bool) -> impl Iterator<Item = String> {
+        // Save is desktop-only for projects, but still exports a browser library document.
+        let desktop = id != FILE_SAVE && find_spec(id).is_some_and(|spec| spec.desktop_only);
+        self.keys(id)
+            .into_iter()
+            .filter(move |key| !browser || (!desktop && browser_delivers(key)))
+            .map(move |key| pcbcraft_chrome::chord_label_for_platform(&key, mac))
     }
 
     /// Action IDs available on this target and bound to canonical chord `key`.
@@ -963,6 +972,9 @@ impl Keymap {
     /// Control press spells no bindable chord, so no exact holder blocks either fallback.
     /// [`MatchMode::Exact`] stops after the exact and `Plus` checks.
     fn matches_key_event_with(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, mode: MatchMode, ignore: &[&str], mac: bool) -> bool {
+        if cfg!(target_arch = "wasm32") && eframe::web_shortcuts::reserved(key, modifiers) {
+            return false;
+        }
         let name = key_name(key, modifiers);
         if self.matches_mods(id, key, modifiers, mac) {
             return true;
@@ -1037,25 +1049,19 @@ impl Keymap {
         self.matches_key_event_with(id, key, modifiers, MatchMode::Logical, ignore, MAC)
     }
 
-    /// Like [`Self::matches_key_event`], accepting a normalized [`ChordKey`] so Windows AltGr
-    /// events (whose `Ctrl+Alt` modifiers came from [`with_altgr`]) require an exact match and
-    /// never fall back to stripping `Alt` or `Ctrl`.
+    /// Like [`Self::matches_key_event`], excluding Windows AltGr text input.
     pub fn matches_chord_key(&self, id: &str, event: ChordKey) -> bool {
         self.matches_chord_key_with_mode(id, event, MatchMode::Logical)
     }
 
-    /// Like [`Self::matches_key_event_with_mode`], restricting Windows AltGr-normalized events to
-    /// [`MatchMode::Exact`].
+    /// Like [`Self::matches_key_event_with_mode`], excluding AltGr text.
     pub fn matches_chord_key_with_mode(&self, id: &str, event: ChordKey, mode: MatchMode) -> bool {
-        let effective_mode = if event.from_altgr() { MatchMode::Exact } else { mode };
-        self.matches_key_event_with(id, event.key, event.modifiers, effective_mode, &[], MAC)
+        !event.from_altgr() && self.matches_key_event_with(id, event.key, event.modifiers, mode, &[], MAC)
     }
 
-    /// Like [`Self::matches_key_event_ignoring`], restricting Windows AltGr-normalized events to
-    /// [`MatchMode::Exact`].
+    /// Like [`Self::matches_key_event_ignoring`], excluding AltGr text.
     pub fn matches_chord_key_ignoring(&self, id: &str, event: ChordKey, ignore: &[&str]) -> bool {
-        let effective_mode = if event.from_altgr() { MatchMode::Exact } else { MatchMode::Logical };
-        self.matches_key_event_with(id, event.key, event.modifiers, effective_mode, ignore, MAC)
+        !event.from_altgr() && self.matches_key_event_with(id, event.key, event.modifiers, MatchMode::Logical, ignore, MAC)
     }
 
     /// Whether any of `ids` is bound exactly to the chord of `event` (no modifier tolerance).
@@ -1140,9 +1146,8 @@ impl Keymap {
 
     /// Find the first pressed, non-AltRight-repeat key event in `input` that runs `id` and remove
     /// it from `input.events`; return whether one was found (nothing changes otherwise). Events
-    /// are normalized for Windows AltGr ([`with_altgr`], `options.windows`) and then matched with
-    /// [`Self::matches_key_event_with`] in `options.mode` (AltGr events always in
-    /// [`MatchMode::Exact`]). With `command_only`, events without `Ctrl`/`Cmd` are skipped. With
+    /// from Windows AltGr are skipped before matching. With `command_only`, events without
+    /// `Ctrl`/`Cmd` and ambiguous Ctrl+Alt text input are skipped. With
     /// `ctrl_bypass`, an event that did not come from AltGr and holds `Ctrl` but not macOS `Cmd`
     /// (so a macOS `Ctrl+Cmd` press never bypasses) is also tried with `Ctrl` stripped, always in
     /// [`MatchMode::Logical`] whatever `options.mode` is; that retry is skipped when the full
@@ -1165,18 +1170,21 @@ impl Keymap {
             if !*pressed || (*repeat && *key == egui::Key::AltRight) {
                 continue;
             }
-            let raw = *modifiers;
-            if command_only && !(raw.ctrl || raw.command || raw.mac_cmd) {
+            let normalized = *modifiers;
+            if suppress_altgr_key(*key, normalized, altgr, windows) {
                 continue;
             }
-            let normalized = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
-            let chord_key = ChordKey { key: *key, pressed: true, repeat: *repeat, raw, modifiers: normalized };
-            let effective_mode = if chord_key.from_altgr() { MatchMode::Exact } else { mode };
-            if self.matches_key_event_with(id, *key, normalized, effective_mode, ignore, mac) {
+            if command_only
+                && (!(normalized.ctrl || normalized.command || normalized.mac_cmd)
+                    || (normalized.ctrl && normalized.alt && is_text_producing_key(*key)))
+            {
+                continue;
+            }
+            if self.matches_key_event_with(id, *key, normalized, mode, ignore, mac) {
                 matched_index = Some(index);
                 break;
             }
-            if ctrl_bypass && !chord_key.from_altgr() && normalized.ctrl && !normalized.mac_cmd {
+            if ctrl_bypass && normalized.ctrl && !normalized.mac_cmd {
                 let full_chord = key_name(*key, normalized);
                 if !is_reserved(&full_chord)
                     && !self.has_clashing_exact_binding(id, &full_chord, ignore)
@@ -1610,7 +1618,7 @@ impl Keymap {
     /// Build the visible binding slots for one command row, adding a spare slot only when
     /// unassigned or actively recording an alternate chord.
     fn shortcut_slots(&self, spec: &ShortcutSpec, keys: &[String]) -> Vec<(usize, String)> {
-        let mut slots: Vec<_> = keys.iter().enumerate().map(|(slot, key)| (slot, shortcuts::chord_label(key))).collect();
+        let mut slots: Vec<_> = keys.iter().enumerate().map(|(slot, key)| (slot, slot_label(key, cfg!(target_arch = "wasm32")))).collect();
         if slots.is_empty() || (spec.editable && slots.len() < MAX_KEYS && self.capturing.as_deref() == Some(spec.id) && self.slot == slots.len()) {
             slots.push((slots.len(), String::new()));
         }
@@ -1829,6 +1837,17 @@ fn row_matches(spec: &ShortcutSpec, keys: &[String], searching: bool, page_match
     }
 }
 
+/// Whether canonical chord `key` reaches the app as a key event in a browser.
+fn browser_delivers(key: &str) -> bool {
+    chord(key).is_some_and(|c| eframe::web_shortcuts::delivered(c.logical_key, c.modifiers))
+}
+
+/// Keycap text for one assigned chord; in a browser a chord the page never receives says so,
+/// and clicking it still records a replacement.
+fn slot_label(key: &str, browser: bool) -> String {
+    if browser && !browser_delivers(key) { format!("{} (unavailable in browser)", shortcuts::chord_label(key)) } else { shortcuts::chord_label(key) }
+}
+
 /// Refuse new assignments for common browser actions that eframe leaves to the browser.
 /// Check the canonical chord: the user can press the letter before the modifier, bypassing
 /// the browser action during capture but not during dispatch. Keep desktop defaults intact.
@@ -2020,8 +2039,7 @@ pub struct ChordKey {
 
 impl ChordKey {
     /// Whether `modifiers` was synthesized by Windows AltGr normalization ([`with_altgr`]),
-    /// where the raw event lacked `Ctrl`/`Alt`. Such events only match explicit `Ctrl+Alt`
-    /// bindings and never fall back to modifier stripping or `Ctrl` bypass.
+    /// where the raw event lacked `Ctrl`/`Alt`. Such events are text, not shortcuts.
     pub fn from_altgr(self) -> bool {
         self.modifiers != self.raw
     }
@@ -2036,6 +2054,19 @@ pub fn with_altgr(mods: egui::Modifiers, altgr: bool, windows: bool) -> egui::Mo
     } else {
         mods
     }
+}
+
+// Right Alt on a Windows layout without AltGr still runs Leave sheet.
+// Backspace cannot produce a layout character; keep printable keys guarded.
+fn suppress_altgr_key(key: egui::Key, raw: egui::Modifiers, altgr: bool, windows: bool) -> bool {
+    windows && altgr && Modifier::of(key).is_none() && !(key == egui::Key::Backspace && raw.alt)
+}
+
+/// Keys that can produce text (including AltGr characters on European layouts).
+/// Non-text keys such as function and navigation keys cannot produce AltGr text
+/// and remain available as `Ctrl+Alt` commands while typing.
+fn is_text_producing_key(key: egui::Key) -> bool {
+    matches!(key, egui::Key::Space | egui::Key::IntlBackslash) || (egui::Key::Colon..=egui::Key::Z).contains(&key)
 }
 
 /// Whether `AltRight` was already down before the frame's first event.
@@ -2071,7 +2102,8 @@ pub fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<ChordKey> {
             let raw = *modifiers;
             let modifiers = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
             // A consumed AltRight transition is kept as a repeat event only for AltGr history.
-            let pressed = *pressed && !(*repeat && *key == egui::Key::AltRight);
+            let text = suppress_altgr_key(*key, raw, altgr, windows);
+            let pressed = *pressed && !text && !(*repeat && *key == egui::Key::AltRight);
             Some(ChordKey { key: *key, pressed, repeat: *repeat, raw, modifiers })
         })
         .collect()
@@ -2181,7 +2213,23 @@ mod tests {
     }
 
     #[test]
-    fn windows_altgr_requires_exact_ctrl_alt_and_never_triggers_ctrl_or_plain_commands() {
+    fn windows_right_alt_backspace_leaves_the_sheet() {
+        use egui::Key::{AltRight, Backspace};
+        let km = Keymap::default();
+        let mut input = input_with(vec![
+            pressed(AltRight, egui::Modifiers::ALT),
+            pressed(Backspace, egui::Modifiers::ALT),
+            egui::Event::Key { key: AltRight, physical_key: Some(AltRight), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        let keys = chord_keys_on(&input, true);
+        assert!(keys[1].pressed && km.matches_chord_key(SCHEMATIC_LEAVE_SHEET, keys[1]));
+        assert!(!keys[2].pressed);
+        assert!(km.consume_in_input_on(&mut input, SCHEMATIC_LEAVE_SHEET, true, false, &[]));
+        assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_LEAVE_SHEET, true, false, &[]));
+    }
+
+    #[test]
+    fn windows_altgr_never_triggers_ctrl_alt_ctrl_or_plain_commands() {
         let altgr_input = |key: egui::Key, shift: bool, from_keys_down: bool| {
             let mut input = egui::InputState::default();
             if from_keys_down {
@@ -2248,11 +2296,11 @@ mod tests {
             let mut input = altgr_input(egui::Key::Q, false, from_keys_down);
             assert!(!remapped_layer.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, true, true, &[]));
 
-            // Explicit Ctrl+Alt+Q binding still matches Windows AltGr+Q (exact), while Shift+AltGr+Q does not.
+            // Even an explicit Ctrl+Alt+Q binding must leave German @ alone.
             let mut explicit = Keymap::default();
             assert_eq!(explicit.bind(SCHEMATIC_DRAW_WIRE, "Ctrl+Alt+Q", false), Ok(()));
             let mut input = altgr_input(egui::Key::Q, false, from_keys_down);
-            assert!(explicit.consume_in_input_on(&mut input, SCHEMATIC_DRAW_WIRE, true, false, &[]));
+            assert!(!explicit.consume_in_input_on(&mut input, SCHEMATIC_DRAW_WIRE, true, false, &[]));
             let mut shifted = altgr_input(egui::Key::Q, true, from_keys_down);
             assert!(!explicit.consume_in_input_on(&mut shifted, SCHEMATIC_DRAW_WIRE, true, false, &[]));
         }
@@ -2597,6 +2645,249 @@ mod tests {
         let mut move_on_a = Keymap::default();
         assert_eq!(move_on_a.bind(LIBRARY_MOVE, "A", false), Ok(()));
         assert!(!move_on_a.matches_key_event_with_mode(LIBRARY_MOVE, egui::Key::A, ctrl, MatchMode::AnyModifier));
+    }
+
+    #[test]
+    fn platform_defaults_and_browser_policy_agree() {
+        use eframe::web_shortcuts::{delivered, prevent_default, reserved, text_input};
+        let km = Keymap::default();
+        for spec in SHORTCUTS {
+            let mut visible = 0;
+            for &name in spec.defaults {
+                let shortcut = chord(name).unwrap();
+                let key = shortcut.logical_key;
+                let blocked = matches!(name, "Ctrl+N" | "Ctrl+Q" | "Ctrl+L" | "Ctrl+Shift+M");
+                // Ctrl+Alt with a letter is left to AltGr text input in the browser.
+                let text = matches!(name, "Ctrl+Alt+F");
+                let cancel = matches!(
+                    name,
+                    "Ctrl+O"
+                        | "Ctrl+S"
+                        | "Ctrl+Shift+S"
+                        | "Ctrl+Comma"
+                        | "Ctrl+Z"
+                        | "Ctrl+Y"
+                        | "Ctrl+Shift+Z"
+                        | "Ctrl+D"
+                        | "Ctrl+A"
+                        | "Ctrl+U"
+                        | "Alt+Backspace"
+                        | "Ctrl+Shift+X"
+                        | "Ctrl+B"
+                        | "PageUp"
+                        | "PageDown"
+                        | "Ctrl+Slash"
+                );
+                if !blocked && !text && (!spec.desktop_only || spec.id == FILE_SAVE) {
+                    visible += 1;
+                }
+                assert_eq!(slot_label(name, true).ends_with("(unavailable in browser)"), blocked || text, "{name}");
+                assert_eq!(slot_label(name, false), shortcuts::chord_label(name), "{name}");
+                for mac in [false, true] {
+                    let mut mods = shortcut.modifiers;
+                    if mac && mods.ctrl {
+                        mods.ctrl = false;
+                        mods.mac_cmd = true;
+                    }
+                    let expected = !cfg!(target_arch = "wasm32") || !blocked;
+                    assert_eq!(km.matches_key_event_with(spec.id, key, mods, MatchMode::Exact, &[], mac), expected, "{name}");
+                    assert_eq!(reserved(key, mods), blocked, "{name}");
+                    assert_eq!(delivered(key, mods), !blocked && !text, "{name}");
+                    assert_eq!(prevent_default(key, mods, false), cancel, "{name}");
+                    if !mac {
+                        assert_eq!(text_input(false, mods, &key.name().to_lowercase()), text, "{name}");
+                    }
+                }
+            }
+            for mac in [false, true] {
+                assert_eq!(km.labels(spec.id, mac, false).count(), spec.defaults.len());
+                assert_eq!(km.labels(spec.id, mac, true).count(), visible, "{}", spec.id);
+            }
+        }
+        for key in [egui::Key::T, egui::Key::W, egui::Key::H] {
+            assert!(reserved(key, egui::Modifiers::COMMAND));
+            assert!(!prevent_default(key, egui::Modifiers::COMMAND, false));
+        }
+        assert!(!prevent_default(egui::Key::X, CTRL_SHIFT, true));
+        for (name, key, cancel) in [("Backspace", egui::Key::Backspace, true), ("Escape", egui::Key::Escape, false)] {
+            assert!(!text_input(true, egui::Modifiers::ALT, name));
+            assert!(!reserved(key, egui::Modifiers::ALT));
+            assert_eq!(prevent_default(key, egui::Modifiers::ALT, false), cancel);
+        }
+        let ctrl_alt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        assert!(!delivered(egui::Key::Space, ctrl_alt) && !delivered(egui::Key::Comma, ctrl_alt));
+        assert!(delivered(egui::Key::Backspace, ctrl_alt) && delivered(egui::Key::F1, ctrl_alt));
+        for text in ["@", "€", "ł", "ź", "Dead"] {
+            assert!(text_input(true, egui::Modifiers::NONE, text));
+            assert!(text_input(false, egui::Modifiers::CTRL | egui::Modifiers::ALT, text));
+            assert!(!text_input(false, egui::Modifiers::COMMAND, text));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_via_releases_x_before_or_after_shift_and_focus_changes() {
+        use winit::event::ElementState::{Pressed, Released};
+        use winit::keyboard::{Key as WinitKey, KeyCode, PhysicalKey};
+        let physical = PhysicalKey::Code(KeyCode::KeyX);
+        let letter = WinitKey::Character("x".into());
+        for shift_first in [false, true] {
+            for focus_field in [false, true] {
+                let ctx = egui::Context::default();
+                let mut state = keyboard_state(&ctx);
+                state.set_modifiers_for_testing(CTRL_SHIFT);
+                state.translate_keyboard_input_for_testing(physical, &letter, None, Pressed);
+                let mut transitions = Vec::new();
+                let mut text = String::new();
+                let mut frame = |state: &mut egui_winit::State| {
+                    ctx.run_ui(state.egui_input_mut().take(), |ui| {
+                        if focus_field {
+                            ui.text_edit_singleline(&mut text).request_focus();
+                        }
+                        ui.input(|input| {
+                            for event in &input.events {
+                                if let egui::Event::Key { key: egui::Key::X, pressed, repeat, .. } = event {
+                                    transitions.push((*pressed, *repeat));
+                                }
+                            }
+                        });
+                    })
+                    .textures_delta
+                    .clear();
+                };
+                frame(&mut state);
+                assert!(ctx.input(|input| input.key_down(egui::Key::X)));
+                assert_eq!(ctx.egui_wants_keyboard_input(), focus_field);
+                if shift_first {
+                    state.set_modifiers_for_testing(egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+                }
+                state.translate_keyboard_input_for_testing(physical, &letter, None, Released);
+                state.set_modifiers_for_testing(egui::Modifiers::NONE);
+                frame(&mut state);
+                assert!(!ctx.input(|input| input.key_down(egui::Key::X)));
+                state.translate_keyboard_input_for_testing(physical, &letter, None, Pressed);
+                frame(&mut state);
+                assert_eq!(transitions, [(true, false), (false, false), (true, false)]);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_alt_graph_balances_releases_across_modifier_changes() {
+        use winit::event::ElementState::{Pressed, Released};
+        use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};
+        let ctx = egui::Context::default();
+        let mut state = keyboard_state(&ctx);
+        let alt = PhysicalKey::Code(KeyCode::AltRight);
+        let graph = WinitKey::Named(NamedKey::AltGraph);
+        let physical = PhysicalKey::Code(KeyCode::KeyA);
+        let letter = WinitKey::Character("q".into());
+        let symbol = WinitKey::Character("@".into());
+        state.translate_keyboard_input_for_testing(physical, &letter, None, Pressed);
+        state.translate_keyboard_input_for_testing(alt, &graph, None, Pressed);
+        state.translate_keyboard_input_for_testing(physical, &symbol, None, Released);
+        state.translate_keyboard_input_for_testing(physical, &symbol, None, Pressed);
+        state.translate_keyboard_input_for_testing(alt, &graph, None, Released);
+        state.translate_keyboard_input_for_testing(physical, &letter, None, Released);
+        state.translate_keyboard_input_for_testing(physical, &letter, None, Pressed);
+        let mut transitions = Vec::new();
+        ctx.run_ui(state.egui_input().clone(), |ui| {
+            ui.input(|input| {
+                for event in &input.events {
+                    if let egui::Event::Key { key, pressed, repeat, physical_key: Some(egui::Key::A), .. } = event {
+                        transitions.push((*key, *pressed, *repeat));
+                    }
+                }
+            });
+        })
+        .textures_delta
+        .clear();
+        use egui::Key::Q;
+        assert_eq!(transitions, [(Q, true, false), (Q, false, false), (Q, true, false)]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_repeats_dispatch_updated_logical_key_and_pair_release() {
+        use winit::event::ElementState::{Pressed, Released};
+        use winit::keyboard::{Key as WinitKey, KeyCode, PhysicalKey};
+        let ctx = egui::Context::default();
+        let mut state = keyboard_state(&ctx);
+        let physical = PhysicalKey::Code(KeyCode::Equal);
+        let equals = WinitKey::Character("=".into());
+        let plus = WinitKey::Character("+".into());
+        state.translate_keyboard_input_for_testing(physical, &equals, Some("="), Pressed);
+        state.translate_keyboard_input_for_testing(physical, &equals, Some("="), Pressed);
+        state.set_modifiers_for_testing(egui::Modifiers::SHIFT);
+        state.translate_keyboard_input_for_testing(physical, &plus, Some("+"), Pressed);
+        state.translate_keyboard_input_for_testing(physical, &plus, Some("+"), Pressed);
+        state.set_modifiers_for_testing(egui::Modifiers::NONE);
+        state.translate_keyboard_input_for_testing(physical, &equals, None, Released);
+        let mut transitions = Vec::new();
+        let mut drain = |state: &mut egui_winit::State| {
+            ctx.run_ui(state.egui_input_mut().take(), |ui| {
+                ui.input(|input| {
+                    for event in &input.events {
+                        if let egui::Event::Key { key, pressed, repeat, physical_key: Some(egui::Key::Equals), .. } = event {
+                            transitions.push((*key, *pressed, *repeat));
+                        }
+                    }
+                });
+            })
+            .textures_delta
+            .clear();
+        };
+        drain(&mut state);
+        assert!(ctx.input(|input| input.keys_down.is_empty()), "previous and updated keys must both be released");
+        state.translate_keyboard_input_for_testing(physical, &equals, Some("="), Pressed);
+        drain(&mut state);
+        use egui::Key::{Equals, Plus};
+        assert_eq!(
+            transitions,
+            [
+                (Equals, true, false),
+                (Equals, true, true),
+                (Equals, false, false),
+                (Plus, true, false),
+                (Plus, true, true),
+                (Plus, false, false),
+                (Equals, true, false),
+            ]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keyboard_state(ctx: &egui::Context) -> egui_winit::State {
+        use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle};
+        struct NoDisplay;
+        impl HasDisplayHandle for NoDisplay {
+            fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+                Err(HandleError::NotSupported)
+            }
+        }
+        egui_winit::State::new(ctx.clone(), egui::ViewportId::ROOT, &NoDisplay, None, None, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_alt_graph_text_reaches_the_field_without_physical_shortcuts() {
+        use winit::event::ElementState::Pressed;
+        use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};
+        let ctx = egui::Context::default();
+        let mut state = keyboard_state(&ctx);
+        state.set_modifiers_for_testing(egui::Modifiers::CTRL | egui::Modifiers::ALT | egui::Modifiers::COMMAND);
+        state.translate_keyboard_input_for_testing(PhysicalKey::Code(KeyCode::AltRight), &WinitKey::Named(NamedKey::AltGraph), None, Pressed);
+        for (code, text) in [(KeyCode::KeyQ, "@"), (KeyCode::KeyE, "€"), (KeyCode::KeyL, "ł"), (KeyCode::KeyX, "ź")] {
+            state.translate_keyboard_input_for_testing(PhysicalKey::Code(code), &WinitKey::Character(text.into()), Some(text), Pressed);
+        }
+        let mut value = String::new();
+        let mut field = |ui: &mut egui::Ui| ui.text_edit_singleline(&mut value).request_focus();
+        ctx.run_ui(egui::RawInput::default(), &mut field).textures_delta.clear();
+        let input = state.egui_input().clone();
+        assert!(input.events.iter().all(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { key: egui::Key::AltRight, .. })));
+        ctx.run_ui(egui::RawInput { focused: true, ..input }, field).textures_delta.clear();
+        assert_eq!(value, "@€łź");
     }
 
     #[test]
@@ -3414,8 +3705,25 @@ mod tests {
         // Command chords still work while typing; AltGr chords produce text and do not.
         let mut command = Keymap::default();
         assert!(typing(&command, CTRL_SHIFT, egui::Key::L, false, false));
-        assert_eq!(command.bind(ASSISTANT_NEW_CHAT, "Ctrl+Alt+J", false), Ok(()));
-        assert!(!typing(&command, egui::Modifiers::NONE, egui::Key::J, true, true), "AltGr+J types text");
+        let ctrl_alt = egui::Modifiers::CTRL | egui::Modifiers::ALT | egui::Modifiers::COMMAND;
+        for key in [egui::Key::J, egui::Key::Space, egui::Key::IntlBackslash, egui::Key::Num2, egui::Key::Slash] {
+            let binding = key_name(key, ctrl_alt);
+            assert_eq!(command.bind(ASSISTANT_NEW_CHAT, &binding, false), Ok(()));
+            assert!(!typing(&command, egui::Modifiers::NONE, key, true, true), "AltGr+{binding} types text");
+            assert!(!typing(&command, ctrl_alt, key, true, false), "{binding} is ambiguous with AltGr text");
+            assert!(!typing(&command, ctrl_alt, key, false, false), "{binding} stays guarded while typing");
+        }
+        // Non-text keys cannot produce AltGr characters, so explicit Ctrl+Alt commands stay
+        // available while typing; the preceding Windows AltGr guard still blocks AltRight chords.
+        for (binding, key) in [("Ctrl+Alt+F9", egui::Key::F9), ("Ctrl+Alt+PageDown", egui::Key::PageDown)] {
+            assert_eq!(command.bind(ASSISTANT_NEW_CHAT, binding, false), Ok(()));
+            assert!(typing(&command, ctrl_alt, key, false, false), "{binding} works while typing on non-Windows");
+            assert!(typing(&command, ctrl_alt, key, true, false), "{binding} works while typing on Windows");
+            assert!(!typing(&command, egui::Modifiers::NONE, key, true, true), "AltGr guard still blocks {binding}");
+            assert!(!typing(&command, ctrl_alt, key, true, true), "AltGr guard still blocks {binding} with Ctrl+Alt");
+            assert!(!typing(&command, egui::Modifiers::NONE, key, false, false), "plain {key:?} stays with text");
+            assert!(!typing(&command, egui::Modifiers::ALT, key, false, false), "Alt+{key:?} stays with text");
+        }
     }
 
     #[test]
@@ -3551,7 +3859,9 @@ mod tests {
         assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "Ctrl+Alt+V", false), Ok(()));
         let mut input = input_with(vec![pressed(egui::Key::AltRight, egui::Modifiers::NONE), pressed(egui::Key::V, egui::Modifiers::NONE)]);
         assert!(!km.consume_unbound_key_on(&mut input, egui::Key::V, egui::Modifiers::COMMAND, &active_in(Scope::Schematic), true));
-        assert!(km.consume_in_input_on(&mut input, SCHEMATIC_DRAW_WIRE, true, false, &[]));
+        // Windows AltGr+V is text, so even an explicit Ctrl+Alt+V binding leaves it alone.
+        assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_DRAW_WIRE, true, false, &[]));
+        assert_eq!(input.events.len(), 2);
     }
 
     #[test]
