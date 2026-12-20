@@ -181,7 +181,7 @@ fn importing_a_clearance_rule_protects_net_coverage_unless_overridden() {
             let mut narrow = wide.clone();
             narrow["nets"] = json!([a]);
             if filtered {
-                wide["nets"] = json!([a.min(b),a.max(b)]);
+                wide["nets"] = json!([a.min(b), a.max(b)]);
             }
             let (original, incoming) = if narrowing { (&wide, &narrow) } else { (&narrow, &wide) };
             add(&mut s, original, 1, true, true);
