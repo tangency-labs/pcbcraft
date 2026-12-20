@@ -3608,7 +3608,15 @@ pub(super) fn paint_loop_removal_preview(
             && !hidden.contains(&arcs[index].layer.to_string())
         {
             let color = pcbcraft_chrome::canvas_scheme::active().collision;
-            paint_arc(painter, camera, rect, &arcs[index], color, &mut pcbcraft_chrome::board::TrackLabels::new(painter.clone()));
+            paint_arc(
+                painter,
+                camera,
+                rect,
+                &arcs[index],
+                color,
+                &mut pcbcraft_chrome::board::TrackLabels::new(painter.clone()),
+                pcbcraft_chrome::board::PreviewState::commit(false),
+            );
         }
     }
     let vias = view.vias();

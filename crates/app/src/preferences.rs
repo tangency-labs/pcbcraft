@@ -1144,6 +1144,7 @@ fn pages<'a>() -> Vec<Page<PageData<'a>>> {
     pages.push(page("prefs_shortcuts", "Shortcuts", None, SHORTCUTS, shortcuts_page, |data| {
         data.keymap.stop_capture();
         data.keymap.reset_all();
+        restore_page_defaults(data.preferences, SHORTCUTS);
     }));
     #[cfg(not(target_arch = "wasm32"))]
     pages.push(page("prefs_assistant", "AI", Some("Extend"), AI, ai_page, |_| {}));
@@ -1307,7 +1308,7 @@ impl PreferencesWindow {
     /// Open on PCB Editor / Routing preferences.
     #[cfg(test)]
     pub(crate) fn at_pcb_editor(preferences: Preferences) -> Self {
-        Self { state: opened_at(PCB_EDITOR), ..Self::new(preferences) }
+        Self { state: opened_at(PCB_EDITOR), ..Self::new(preferences, &crate::keymap::Keymap::default()) }
     }
 
     /// Open on the Shortcuts page, for Help › Keyboard Shortcuts.
@@ -2321,6 +2322,14 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     let mut matched = data.keymap.page(ui, searching, &query);
     // Fixed keys follow the local filter too; global search filters them through the rows.
     let filter = if searching { String::new() } else { data.keymap.local_filter() };
+    let shortcut = &mut data.preferences.routing.post_placement_shortcut;
+    if "board routing".contains(&filter)
+        || crate::POST_PLACEMENT_SHORTCUT_ACTION.to_lowercase().contains(&filter)
+        || shortcut.format(ui.ctx()).to_lowercase().contains(&filter)
+    {
+        matched = true;
+        settings::section(ui, "Board routing", |ui| post_placement_shortcut_row(ui, shortcut, data.keymap));
+    }
     for &section in crate::keymap::SECTIONS {
         let mut extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.preferences.routing, data.keymap, section);
         if !filter.is_empty() && !section.to_lowercase().contains(&filter) {
@@ -2335,9 +2344,6 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
                 settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
                     settings::key_chip(ui, keys);
                 });
-            }
-            if section == "Board" {
-                post_placement_shortcut_row(ui, &mut data.preferences.routing.post_placement_shortcut, data.keymap);
             }
         });
     }
@@ -3145,9 +3151,9 @@ mod tests {
                 let ctx = ui.ctx();
                 let catalog = pcbcraft_engine::library::sources::Catalog::default();
                 #[cfg(not(target_arch = "wasm32"))]
-                let _ = host.window.show(ctx, &mut host.preferences, &host.keymap, &mut host.library, &catalog, &mut host.assistant);
+                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog, &mut host.assistant);
                 #[cfg(target_arch = "wasm32")]
-                let _ = host.window.show(ctx, &mut host.preferences, &host.keymap, &mut host.library, &catalog);
+                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog);
             },
             host,
         );

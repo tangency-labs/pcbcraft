@@ -648,7 +648,7 @@ fn class_pair_spacing_does_not_widen_drag_returns() {
         let query = s.clearance_query(view(s).target, 200_000).unwrap();
         let end = Point { y_nm: start.y_nm + distance, ..start };
         let bends = vec![far, Point { y_nm: end.y_nm, ..far }];
-        let mut search = Search::drag(Arc::new(query), vec![Ends { track, start, end, bends }], Mode::Highlight, false);
+        let mut search = Search::drag(Arc::new(query), vec![Ends { track, start, end, bends }], Mode::Highlight, false, false);
         search.step(10_000).unwrap()
     };
     drag(&s, 2_000_000).unwrap();
