@@ -837,6 +837,46 @@ fn merged_drill_resets_omit_the_last_two_waivers() {
     assert!(decode_documents(&merged).unwrap_err().contains("waivers require board format"));
 }
 
+#[test]
+fn reopened_drill_waivers_accept_improvements_but_not_the_opposite_bound() {
+    use crate::{
+        board::padstack::SET_PAD_PROPERTIES,
+        persistence::{decode_documents, encode_documents},
+    };
+    for (accepted, improved, opposite) in [(300_000, 350_000, 500_000), (500_000, 450_000, 300_000)] {
+        let mut s = mixed_holes_board(true);
+        let board = view(&s).target.board;
+        let fp = view(&s).footprints().next().unwrap().id.clone();
+        let items = json!([format!("{fp}:2")]);
+        let set_drill = |s: &mut Session, diameter| {
+            let mut properties = view(s).pad_properties(&fp, "2").unwrap().default.clone();
+            properties.drill_nm = Some(diameter);
+            let params = json!({"footprint":fp,"pad":"2","properties":properties,"expected_revision":s.revision()});
+            s.apply(SET_PAD_PROPERTIES, &params).unwrap();
+        };
+        if accepted != 300_000 {
+            set_drill(&mut s, accepted);
+        }
+        let params = json!({"board":board,"min_plated_drill_nm":400_000,"max_plated_drill_nm":400_000});
+        let report = s.check_design(&params).unwrap();
+        let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "plated_drill" && v["items"] == items).unwrap();
+        assert_eq!(finding["measure"], json!({"value":accepted,"limit":400_000}));
+        let accept = json!({"board":board,"finding":finding,"reason":"Agreed","expected_revision":s.revision()});
+        s.apply(super::waivers::WAIVE_FINDING, &accept).unwrap();
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        s.open_snapshot(decode_documents(&saved).unwrap());
+        set_drill(&mut s, improved);
+        let report = s.check_design(&params).unwrap();
+        assert_eq!(report["waived"][0]["finding"]["measure"]["value"], improved);
+        assert_eq!(report["counts"]["plated_drill"], 1); // Only pad 1.
+        set_drill(&mut s, opposite);
+        let report = s.check_design(&params).unwrap();
+        assert_eq!(report["stale_waivers"][0]["status"], "limit_changed");
+        assert_eq!(report["counts"]["plated_drill"], 2);
+        assert!(report.get("waived").is_none());
+    }
+}
+
 /// A waived request-only limit needs the new board vocabulary even without a saved rule.
 #[test]
 fn hole_limit_waivers_select_board_98_without_saved_limits() {
