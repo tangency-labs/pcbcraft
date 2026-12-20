@@ -584,8 +584,10 @@ Until they support these vias, the following are refused on a board that has one
 named: fabrication files, the fabrication drawing, Specctra export, DXF export of holes,
 copying the via or a block's layout, and guided, pair, group, fan-out and escape routing and length
 tuning. The 2D board view draws such a via
-like any other. The 3D view shows its copper on the layers it reaches and, like the exported board
-model, leaves out its hole.
+like any other. The 3D view shows its copper on the layers it reaches. Its hole and plated barrel run from its first
+to its last layer, in the 3D view and in the exported board model: a blind hole opens one face, a
+buried one is closed inside the board. Inner layers lie at the middle of their copper by the
+stackup's thicknesses, scaled to the finished thickness, or evenly spaced while a thickness is unknown.
 
 ### Board views in `inspect_project`
 
