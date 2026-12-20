@@ -856,7 +856,7 @@ mod tests {
 
     #[test]
     fn destination_policy_follows_accepted_contacts_only() {
-        let (_, view, mut draft) = fixture();
+        let (session, view, mut draft) = fixture();
         let board = view.board.target.unwrap();
         let mut appearance = Appearance::default();
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
@@ -870,8 +870,21 @@ mod tests {
         let start = draft.points[0];
         let bend = Point { x_nm: goal.x_nm, y_nm: 0 };
         stage(&mut draft, a);
-        assert!(!draft.route_net.identified()); // No adoption on refusal.
-        draft.pending_contact = None;
+        let mut planner = Planning::default();
+        let sizes = (250_000, 600_000, 300_000);
+        let finish = Action::Vertex { finish: true, remove_loops_modifier: true };
+        planner.request(&draft, board, goal, Bend::default(), sizes, Some(finish));
+        let refusal = (0..100)
+            .find_map(|_| {
+                planner.mark_preparation_requested();
+                planner.poll(&session, view.input(&session), Some(&draft.layer), sizes, Some(Err("blocked".into())))
+            })
+            .unwrap();
+        assert_eq!(refusal.unwrap_err(), "blocked");
+        assert!(!draft.route_net.identified());
+        assert!(!planner.committing());
+        stage(&mut draft, b);
+        assert!(!draft.pending_contact.as_ref().unwrap().1);
         stage(&mut draft, a);
         draft.adopt_path(vec![start, bend], 250_000, None);
         assert!(!draft.route_net.identified()); // Shift fell short.
@@ -1184,8 +1197,14 @@ mod tests {
             let shift = egui::Modifiers::SHIFT;
             let both = shift | egui::Modifiers::ALT;
             let manual = RoutingPreferences { modifier_loop_removal: true, ..Default::default() };
-            let continued = RoutingPreferences { continue_past_contact_modifier: manual.remove_loops_modifier, ..Default::default() };
-            for (keys, routing, partial) in [(shift, manual, true), (both, manual, false), (both, continued, false)] {
+            let continued = RoutingPreferences {
+                continue_past_contact_modifier: manual.remove_loops_modifier,
+                remove_loops_modifier: manual.continue_past_contact_modifier,
+                ..Default::default()
+            };
+            let ctrl_shift = shift | egui::Modifiers::CTRL;
+            let custom = RoutingPreferences { remove_loops_modifier: crate::preferences::RouteClickModifier::CtrlShift, ..manual };
+            for (keys, routing, partial) in [(shift, manual, true), (both, manual, false), (both, continued, false), (ctrl_shift, custom, false)] {
                 let mut state = State::default();
                 let ctx = egui::Context::default();
                 ctx.input_mut(|i| i.modifiers = keys);

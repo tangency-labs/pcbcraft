@@ -1322,7 +1322,7 @@ impl CopperEditJob {
         self.work = 0;
         Ok(())
     }
-    /// Whether `pcb.add_tracks` asked for `remove_loops: true` and the planner has not run yet.
+    /// Whether this edit still needs a cleanup pass.
     fn needs_loop_removal(&self) -> bool {
         loop_flags(self.command, &self.params).0 && self.loop_removal.is_none() && !self.allows_copper_collisions()
     }
@@ -3479,9 +3479,9 @@ mod tests {
         assert!(job.take_result().unwrap().is_none());
     }
 
-    /// Loop-removal and dry-run flags apply only to `pcb.add_tracks` edits, including Phase 0 no-ops.
+    /// Only add supports dry run; the last-route job is not a dispatchable command.
     #[test]
-    fn phase0_loop_flags_follow_add_tracks_only() {
+    fn loop_flags_distinguish_edit_kinds_and_private_cleanup() {
         let both = json!({"remove_loops": true, "dry_run": true});
         assert_eq!(loop_flags(ADD_TRACKS, &both), (true, true, true));
         assert_eq!(loop_flags(ADD_TRACKS, &json!({"remove_loops": true})), (true, false, true));

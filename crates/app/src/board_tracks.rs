@@ -3719,7 +3719,6 @@ pub(super) fn prepare_preview(
     let Some(draft) = &state.draft else {
         return;
     };
-    let mut hover_net_id = None;
     if !state.radius.active {
         if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|p| rect.contains(*p)) {
             let layer = draft.layer.clone();
@@ -3727,7 +3726,6 @@ pub(super) fn prepare_preview(
             let (candidate, middle) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
             state.last_preview_net = RouteNet::from_contact(snapped.contact.as_ref(), connectivity);
-            hover_net_id = state.last_preview_net.net_id;
             let at = snapped.point;
             state.preview_target = Some((at, snapped.contact.is_some()));
             state.lined_up = middle.filter(|_| snapped.contact.is_none());
@@ -3772,8 +3770,14 @@ pub(super) fn prepare_preview(
                 params["corner_radius_nm"] = json!(radius_nm);
             }
             let remove_loops_modifier = routing.modifier_loop_removal && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers));
+            // A captured click can outlive the hover, or the planner can stop short of it.
+            let destination = if state.planning.committing() {
+                draft.pending_contact.as_ref().filter(|(at, ..)| Some(at) == path.last()).and_then(|(_, _, net)| net.net_id)
+            } else {
+                state.preview_target.filter(|(at, contact)| *contact && Some(at) == path.last()).and(state.last_preview_net.net_id)
+            };
             let net_override =
-                draft.route_net.net_id.or(hover_net_id).map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+                draft.route_net.net_id.or(destination).map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
             let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, remove_loops_modifier);
             apply_loop_params(&mut params, remove_loops, remove_vias);
             if state
