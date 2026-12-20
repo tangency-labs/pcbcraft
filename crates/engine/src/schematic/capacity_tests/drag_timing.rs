@@ -6,7 +6,12 @@
 //! frame builds, so a pass over every wire of the sheet fails here in a debug build too. Release
 //! builds also require 60 frames per second at the median and the 95th percentile.
 use super::connectivity_timing::fixture;
-use crate::{Project, schematic::WireEndpoint, selection::Selection, wire::{Healing, Landing, Reshape};
+use crate::{
+    Project,
+    schematic::WireEndpoint,
+    selection::Selection,
+    wire::{Healing, Landing, Reshape},
+};
 use std::{error::Error, time::Instant};
 
 /// Steps per drag; a release build samples enough moves for a stable p95.
