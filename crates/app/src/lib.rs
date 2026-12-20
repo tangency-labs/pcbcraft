@@ -2016,10 +2016,16 @@ impl PcbApp {
     /// so the ribbon reserves room for each: the layer, then the track width and via size, plus the
     /// corner radius while the track tool is armed and the via net while the via tool is. While
     /// Route › Pair or Track group is armed it is the layer and that tool's width, gap and corner
-    /// radius.
+    /// radius, plus a group's gap within pairs and its wide gap while it has such nets.
     fn pinned_board_fields(&self) -> usize {
         let tracks = &self.views.active.board.tracks;
-        if tracks.pair.tool || tracks.bundle.tool { 4 } else { 3 + usize::from(tracks.tool) + usize::from(tracks.via_tool) }
+        if tracks.bundle.tool {
+            4 + usize::from(tracks.bundle.has_pairs()) + usize::from(tracks.bundle.has_wide())
+        } else if tracks.pair.tool {
+            4
+        } else {
+            3 + usize::from(tracks.tool) + usize::from(tracks.via_tool)
+        }
     }
 
     /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
@@ -3381,12 +3387,17 @@ impl PcbApp {
         self.select(selected);
     }
 
-    /// Read the armed pair or bundle tool's keys into its requests: the sideways step, corner
+    /// Read the armed pair or bundle tool's keys into its requests: a group's track gap, the sideways step, corner
     /// radius and corner shortcuts, then Enter or End to finish, as KiCad's pair router does,
     /// Backspace and `/`. V requests a via pair or explains the single-layer limit for a group.
     /// A pair in progress or a group with a picked pad gets these keys before board shortcuts.
     fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
         let group = self.views.active.board.tracks.bundle.tool;
+        if group {
+            let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_GAP_UP, true));
+            let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_GAP_DOWN, true));
+            self.views.active.board.tracks.bundle.gap.steps += i32::from(larger) - i32::from(smaller);
+        }
         if ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_ROUTE_OFFSET, true)) {
             let tracks = &mut self.views.active.board.tracks;
             if group { tracks.bundle.toggle_offset(ctx) } else { tracks.pair.toggle_offset(ctx) }
