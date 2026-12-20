@@ -52,11 +52,16 @@ impl PackageGeneration {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum PublishError {
     /// `Create` collided at `RENAME_NOREPLACE` with a directory holding a regular `manifest.json`.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "Only Linux publishes folders, but the native result handler matches both failures.")
+    )]
     DestinationExists { message: String, generation: PackageGeneration },
     /// Any other pre-commit refusal or failure.
     Failed(String),
 }
 
+#[cfg(target_os = "linux")]
 impl PublishError {
     /// Drop collision metadata when the caller only needs the diagnostic.
     pub(crate) fn into_message(self) -> String {
