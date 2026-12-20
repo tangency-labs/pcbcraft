@@ -2829,14 +2829,23 @@ fn exposed_mounting_land(pad: &RectPad, footprint_process: Option<Process>, work
     match pad.pad_stack.as_ref().and_then(|stack| stack.mounting_mask.as_ref()) {
         Some(LayerFeature::Omitted) => Ok(None),
         Some(LayerFeature::Shape { land }) => {
-            // Independent mask and copper offsets can leave only part of either shape exposed.
-            let material = |feature: &OffsetLand| {
-                let contour = feature.geometry.footprint_contour(feature.center(pad.center)?)?;
-                contour.resolved_regions().cloned().or_else(|| contour.planar_region(|p| [p.x_nm, p.y_nm], 0).ok())
-            };
             let units = land_build_work(&copper.geometry.shape).saturating_add(land_build_work(&land.geometry.shape));
             work.charge(units.saturating_mul(units))?;
-            let (Some(metal), Some(opening)) = (material(&copper), material(land)) else { return Ok(None) };
+            let placed = |feature: &OffsetLand| feature.geometry.footprint_contour(feature.center(pad.center)?);
+            let (Some(metal), Some(opening)) = (placed(&copper), placed(land)) else { return Ok(None) };
+            // Four contained corners prove full exposure in a convex rectangular opening.
+            // Keep native nm distances here: a planar mm round-trip can turn contact into overlap.
+            if copper.geometry.shape == PadShape::Rectangle && land.geometry.shape == PadShape::Rectangle {
+                work.charge(16)?;
+                if metal.vertices().iter().all(|&corner| opening.contains_core(corner)) {
+                    return MeasuredLand::from_offset(pad, copper, work);
+                }
+            }
+            // Independent mask and copper offsets can leave only part of either shape exposed.
+            let material = |contour: &Contour| {
+                contour.resolved_regions().cloned().or_else(|| contour.planar_region(|p| [p.x_nm, p.y_nm], 0).ok())
+            };
+            let (Some(metal), Some(opening)) = (material(&metal), material(&opening)) else { return Ok(None) };
             let Ok(exposed) = metal.boolean(&opening, Operation::Intersection) else { return Ok(None) };
             MeasuredLand::from_regions(exposed, work)
         }
