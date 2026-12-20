@@ -32,7 +32,7 @@ const CAPTURE: &[(&str, usize, &[&str])] = &[
 const LAYOUT: &[(&str, usize, &[&str])] = &[
     ("Place", 2, &["Footprint", "Zone"]),
     ("Route", 3, &["Track", "Via", "Router Settings", "Follow circle", "Radius track", "Pair", "Track group", "Tune"]),
-    ("Board", 5, &["Update PCB", "Setup", "Pour copper", "Remove pours", "Output Setup"]),
+    ("Board", 5, &["Update PCB", "Setup", "Pour copper", "Remove pours", "Output Setup", "Renumber by position…"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
     ("Modify", 3, &["Move", "Rotate", "Flip", "Delete", "Merge Tracks", "Straighten Tracks…", "Arrange on Circle…"]),
 ];

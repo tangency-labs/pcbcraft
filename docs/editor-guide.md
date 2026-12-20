@@ -502,9 +502,14 @@ The check is a snapshot of one revision: after a project edit, or an Undo or Red
 dialog hides its rows and says the schematic changed until you choose **Run again**.
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
-and [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md).
-Choose **Show** to navigate to an unmatched label finding. Parent sheet-pin mismatch,
-boundary direction, type-conflict and power-driver checks are not part of this report.
+[hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
+undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md).
+Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
+**Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
+or hierarchical label. For a component pin it also selects the symbol. The row summarizes
+the severity, conflicting types, net, endpoint count and reason; hover over it for the full text.
+The report also includes the participating pins or interfaces. Parent sheet-pin
+mismatch, boundary direction and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
@@ -1041,7 +1046,7 @@ Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
 Analyze contains checks, measurement, cross-probing, the BOM report and
 [Compare](pcb/board-object-diff.md), which shows changes since an earlier copy; Manufacture contains
-fabrication outputs; Libraries contains library editors and sources; View contains
+fabrication outputs and [choosing test points](pcb/test-points.md); Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
 **Active layer**, **Track / line width** and **Via pad / drill** stay visible as
@@ -1337,7 +1342,8 @@ to each other or to copper of another net. With the optional
 [minimum solder mask sliver](pcb/board-rules.md#solder-mask-sliver) set, it reports
 neighbouring mask openings on one side that leave too narrow a strip of mask between
 them. With [parallel run limits](pcb/board-rules.md#parallel-runs), it reports nets that run side
-by side, closer than a gap, for too long. Courtyards on the same side are
+by side, closer than a gap, for too long. With [decoupling ties](pcb/decoupling.md), it reports
+capacitors too far from the supply pins they serve. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are
@@ -1424,9 +1430,12 @@ replace the displayed package or report an error. Clear the option to show only
 the save notice. This per-user preference is saved with
 your app settings, is never stored in the project, output recipes or archive,
 and does not change the exported ZIP. Run DRC first: outputs do not
-check the design. **Generate assembly drawing** in the same form saves the board's
+check the design. **Generate fabrication drawing** in the same form saves a PDF with the
+outline, the [drill table and the stackup](manufacturing/fabrication-drawing.md) for the
+fabricator. **Generate assembly drawing** saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
-chosen User layer.
+chosen User layer. **Export DXF** beside Output Setup saves chosen layers and the
+holes as a [DXF drawing](manufacturing/dxf-export.md) for mechanical CAD.
 
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
 Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft
@@ -1721,6 +1730,8 @@ Desktop projects default to a folder containing separate project, schematic,
 board and saved symbol documents. **Save** keeps the opened form, and
 **File → Save As…** offers **Project folder…** and **Packed project (.pc)…**.
 Commit the folder to Git; use the archive to share the complete project.
+To combine two edited copies, such as two branches, use
+[`pcbcraft-cli merge`](automation/command-line-merge.md) instead of a text merge.
 
 [![Save Project As offers Project folder and Packed project (.pc).](book/images/save-as.png)](book/images/save-as.png)
 
@@ -1737,6 +1748,27 @@ the folder after archiving. If the folder is in a Git working tree, contains oth
 files, or has changed on disk, PCBcraft saves the archive and explains why it
 kept the original folder. On Windows, a folder that can't go to the Recycle Bin,
 for example on a network drive, is also kept instead of being deleted.
+
+**File → Version History…** has two tabs. It opens on **Local History**, which lists the
+versions that earlier saves replaced. PCBcraft keeps them on this computer whether or not
+Git is installed or the project is in a repository; see [local history of saved
+versions](formats/native-project-storage.md#local-history-of-saved-versions) for how many
+are kept and for how long. Each row shows the start of the version's ID, when a later save replaced that
+version and whether it was a folder or a `.pc` archive. Choose one, and the dialog says where **Restore
+as Copy** will write it: a separate project beside the open one, named after it and the
+version, such as `Board (earlier version 3f2a9c1b)`. The open project and its files are not
+changed; open the copy with **File → Open** to look at it. A project that has never been
+saved has nowhere to write the copy yet.
+
+**Git History** lists the Git commits that changed the open project, newest first, with
+their tags, author and date. Choose one and press **Restore** to bring back the whole
+project as it was in that commit. This restore replaces the open project's content in
+one undo step, and the saved files change only when you save. PCBcraft uses the installed
+`git` to read the local repository. It creates no commits and changes no branch. The
+project must be saved in a Git repository; commits that changed only other files are not
+listed. When Git is missing or the project is not in a repository, this tab says so and
+Local History still works.
+
 Ordinary hand-zipped project folders open too, including those without a manifest.
 The browser uploads and downloads current `.pc` archives. Version 0.1.0 breaks
 older project layouts; see the [release notes](../CHANGELOG.md).
@@ -1762,4 +1794,7 @@ and any violations in existing copper. Rule edits make previous checks and route
 drafts out of date. See [board-rules.md](pcb/board-rules.md) for units, local size
 choices, provenance and file compatibility. **Analyze → Rules → Differential pairs…**
 [authors pair intent](pcb/net-class-editor.md#differential-pairs) independently of board
-rules and does not change routing.
+rules and does not change routing. **Analyze → Matching Groups** in the PCB editor
+[edits length-matching groups](pcb/net-class-editor.md#matching-groups) of nets and
+pairs, with each member's routed length, deviation, pair skew and status from the
+matching-group report.
