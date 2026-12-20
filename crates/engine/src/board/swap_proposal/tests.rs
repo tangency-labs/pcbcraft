@@ -271,7 +271,7 @@ fn crosswise_gates_swap_and_total_length_drops_by_twenty_millimetres() {
     assert_eq!(swap["component"], format!("component-{}", fixture.quad));
     let rows = swap["assignments"].as_array().unwrap();
     assert_eq!(rows.len(), 6);
-    for pair in rows.chunks_exact(2) {
+    for pair in rows.as_chunks::<2>().0 {
         assert_eq!(pair[0]["proposed_net"], pair[1]["old_net"]);
         assert_eq!(pair[1]["proposed_net"], pair[0]["old_net"]);
         for row in pair {
