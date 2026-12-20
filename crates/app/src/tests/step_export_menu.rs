@@ -80,10 +80,13 @@ fn the_file_menu_exports_the_board_assembly() {
     };
     let points: Vec<_> = [(0, 0), (20, 0), (20, 10), (0, 10)].iter().map(|(x, y)| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000})).collect();
     apply(&mut h, pcbcraft_engine::board::drawing::ADD_DRAWING, json!({"layer": outline, "points": points, "closed": true, "stroke_nm": 250_000}));
-    let bytes = expected(&h, step_export::Options::default());
+    let options = step_export::Options { origin_nm: [1_000_000, -2_000_000, 500_000], ..Default::default() };
+    let bytes = expected(&h, options);
 
     click(&mut h, "File");
     click_handle(&mut h, "file:export_step");
+    let Dialog::StepExport(edit) = &mut h.state_mut().dialog else { panic!("expected export form") };
+    edit.options.origin_nm = options.origin_nm;
     click_handle(&mut h, "dialog:step_export:ok");
     finish_export(&mut h);
     assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
@@ -126,8 +129,7 @@ fn harness_with_unbound_parts() -> (Harness<'static, PcbApp>, Vec<String>) {
 #[test]
 fn unbound_parts_appear_only_after_saving_and_not_after_cancelling() {
     let (mut h, unbound) = harness_with_unbound_parts();
-    let unbound_text = format!("No 3D model was written for {}.", unbound.join(", "));
-    let saved_notice = format!("Saved STEP assembly. {unbound_text}");
+    let saved_notice = format!("Saved STEP assembly. No 3D model was written for {} (", unbound.join(", "));
 
     // Save completes: nothing appears while the Save dialog is open; once saved, both
     // "Saved STEP assembly" and the unbound note appear in the status bar with no error.
@@ -143,7 +145,7 @@ fn unbound_parts_appear_only_after_saving_and_not_after_cancelling() {
     h.run();
     assert!(h.state().message.is_none(), "error slot stays clear after save: {:?}", h.state().message);
     assert!(h.state().step_export_note.is_none());
-    assert!(h.query_by_label(&saved_notice).is_some(), "expected `{saved_notice}` in status bar, got {:?}", h.state().file_notice);
+    assert!(h.query_by_label_contains(&saved_notice).is_some(), "expected `{saved_notice}` in status bar, got {:?}", h.state().file_notice);
 
     // Save cancelled: quiet, with neither "Saved STEP assembly" nor "No 3D model was written".
     click(&mut h, "File");

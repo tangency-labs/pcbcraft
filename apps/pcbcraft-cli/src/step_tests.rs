@@ -65,9 +65,17 @@ fn export_step_writes_the_assembly_through_mcp() {
     reply(&export(&mut cli, json!({"path": second})));
     assert_eq!(std::fs::read(&second).unwrap(), bytes, "the same project gives the same bytes");
 
+    assert_eq!(written["origin_nm"], json!([0, 0, 0]));
+    let shifted = root.join("shifted.step");
+    let origin = [10_000_000, -6_000_000, 1_000_000];
+    let report = reply(&export(&mut cli, json!({"path": shifted, "origin_nm": origin})));
+    assert_eq!(report["origin_nm"], json!(origin));
+    assert_ne!(std::fs::read(shifted).unwrap(), bytes);
     let board = root.join("board-only.step");
     let written = reply(&export(&mut cli, json!({"path": board, "include_components": false, "include_copper": true})));
     assert_eq!(written["components"], json!([]));
+    assert_eq!(written["excluded"].as_array().unwrap().len(), 14);
+    assert_eq!(written["excluded"][0]["reason"], "components_disabled");
     assert_eq!(written["copper_layers"].as_array().unwrap().len(), 2, "{written}");
     assert_eq!(occurrences(&std::fs::read(&board).unwrap()), 3);
 }
@@ -114,6 +122,9 @@ fn export_step_refusals_are_coded() {
     assert_eq!(code(&export(&mut edit, json!({}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({"path": root.join("b.step"), "include_copper": "yes"}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({"path": root.join("c.step"), "colour": true}))), "invalid_params");
+    for origin in [json!([1, 2]), json!([1, 2, 3, 4]), json!([1, 2, 0.5])] {
+        assert_eq!(code(&export(&mut edit, json!({"path":root.join("bad.step"),"origin_nm":origin}))), "invalid_params");
+    }
     assert_eq!(code(&export(&mut edit, json!({"path": taken}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({"path": source.join("nested").join("d.step")}))), "invalid_params");
     assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
@@ -143,10 +154,16 @@ fn export_step_flags_parse_once_each() {
     let options = |flags: &[&str]| step_options(&flags.iter().map(OsString::from).collect::<Vec<_>>());
     assert_eq!(options(&[]), Some(StepOptions::default()));
     assert_eq!(
-        options(&["--copper", "--no-components", "--exclude-dnp"]),
-        Some(StepOptions { include_components: false, include_copper: true, exclude_dnp: true })
+        options(&["--copper", "--origin-nm", "10", "-6", "1", "--no-components", "--exclude-dnp"]),
+        Some(StepOptions { include_components: false, include_copper: true, exclude_dnp: true, origin_nm: [10, -6, 1] })
     );
-    for bad in [&["--copper", "--copper"][..], &["--dnp"], &["--size", "2x2"]] {
+    for bad in [
+        &["--copper", "--copper"][..],
+        &["--dnp"],
+        &["--size", "2x2"],
+        &["--origin-nm", "0", "1"],
+        &["--origin-nm", "1", "2", "3", "--origin-nm", "1", "2", "3"],
+    ] {
         assert_eq!(options(bad), None, "{bad:?}");
     }
 }

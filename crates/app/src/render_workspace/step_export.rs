@@ -49,11 +49,13 @@ pub struct Options {
     pub include_copper: bool,
     /// Leave out do-not-populate parts and placements waiting for removal. Off by default.
     pub exclude_dnp: bool,
+    /// Point in board/1 coordinates (nanometres) to map to STEP (0, 0, 0).
+    pub origin_nm: [i64; 3],
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { include_components: true, include_copper: false, exclude_dnp: false }
+        Self { include_components: true, include_copper: false, exclude_dnp: false, origin_nm: [0; 3] }
     }
 }
 
@@ -64,7 +66,7 @@ pub struct Part {
     pub reference: String,
     /// The placement, `footprint-N`.
     pub footprint: String,
-    /// Why the part is excluded or has no body: `do_not_populate`, `pending_removal`, or the
+    /// Why the part is excluded or has no body: `components_disabled`, `do_not_populate`, `pending_removal`, or the
     /// model problem in words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -78,7 +80,9 @@ pub struct Export {
     pub thickness_nm: i64,
     /// Each component placed with its model, in board order, named as in the assembly.
     pub components: Vec<Part>,
-    /// The parts left out by [`Options::exclude_dnp`], in board order.
+    /// The selected board/1 origin in nanometres.
+    pub origin_nm: [i64; 3],
+    /// The parts left out by the export options, in board order.
     pub excluded: Vec<Part>,
     /// The placed footprints with no readable model, in board order. They get no body.
     pub unbound: Vec<Part>,
@@ -89,12 +93,35 @@ pub struct Export {
 }
 
 impl Export {
+    /// Group references by reason for the CLI and the editor's save notice.
+    pub fn omissions(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (label, parts) in [("No 3D model was written for", &self.unbound), ("Left out", &self.excluded)] {
+            let mut groups = BTreeMap::<_, Vec<_>>::new();
+            for part in parts {
+                let reason = match part.reason.as_deref() {
+                    Some("components_disabled") => "component models disabled",
+                    Some("do_not_populate") => "do not populate",
+                    Some("pending_removal") => "waiting for removal",
+                    Some(other) => other,
+                    None => "not bound",
+                };
+                groups.entry(reason).or_default().push(part.reference.as_str());
+            }
+            for (reason, references) in groups {
+                lines.push(format!("{label} {} ({reason}).", references.join(", ")));
+            }
+        }
+        lines
+    }
+
     /// The report shared by MCP, the CLI and the editor, without the file bytes.
     pub fn summary(&self) -> Value {
         json!({
             "board": self.target.board,
             "thickness_nm": self.thickness_nm,
             "bytes": self.step.len(),
+            "origin_nm": self.origin_nm,
             "components": self.components,
             "excluded": self.excluded,
             "unbound": self.unbound,
@@ -189,10 +216,12 @@ fn export_inner<S: Stop>(
     let label = |reference: &str, footprint: &str| if reference.trim().is_empty() { footprint.to_owned() } else { reference.trim().to_owned() };
 
     let mut excluded = Vec::new();
-    if options.exclude_dnp {
+    if options.exclude_dnp || !options.include_components {
         let dnp: BTreeSet<String> = project.components().filter(|part| part.metadata.attributes.do_not_populate).map(|part| part.id()).collect();
         for footprint in &footprints {
-            let reason = if footprint.pending_removal {
+            let reason = if !options.include_components {
+                "components_disabled"
+            } else if footprint.pending_removal {
                 "pending_removal"
             } else if dnp.contains(&footprint.component) {
                 "do_not_populate"
@@ -255,7 +284,7 @@ fn export_inner<S: Stop>(
     let part_bodies: Vec<Vec<&Body>> = models.parts.iter().map(|(_, bodies)| bodies.iter().collect()).collect();
     let parts: Vec<AssemblyPart<'_>> =
         models.parts.iter().zip(&part_bodies).map(|((name, _), bodies)| AssemblyPart { name, bodies: bodies.as_slice() }).collect();
-    let built = BoardAssembly::build_parts(board, board.name(), &parts, &models.bindings, &fixed)?;
+    let built = BoardAssembly::build_parts_at(board, board.name(), &parts, &models.bindings, &fixed, options.origin_nm)?;
 
     let unbound = if options.include_components {
         footprints
@@ -272,6 +301,7 @@ fn export_inner<S: Stop>(
     };
     Ok(Export {
         target: built.target,
+        origin_nm: options.origin_nm,
         thickness_nm: built.thickness_nm,
         components: built
             .components

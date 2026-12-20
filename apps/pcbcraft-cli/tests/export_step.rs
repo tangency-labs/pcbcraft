@@ -115,7 +115,7 @@ fn exclude_dnp_leaves_the_part_out() {
     assert!(output.status.success(), "{}", text(&output.stderr));
     let stdout = text(&output.stdout);
     assert!(stdout.contains("the board and 13 component(s)"), "{stdout}");
-    assert!(stdout.contains(&format!("Left out (do not populate or waiting for removal): {reference}")), "{stdout}");
+    assert!(stdout.contains(&format!("Left out {reference} (do not populate)")), "{stdout}");
     let names = occurrences(&dir.path().join("fitted.step"));
     assert_eq!(names.len(), 14);
     assert!(!names.contains(&reference));

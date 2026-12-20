@@ -90,7 +90,7 @@ pub struct BoardAssembly {
     pub components: Vec<PlacedComponent>,
     /// The placed footprints without a binding, in board order. They get no body.
     pub unbound: Vec<String>,
-    /// The AP242 STEP assembly: the board at the identity, then each component at its pose.
+    /// The AP242 STEP assembly, with poses relative to the selected origin.
     pub step: Vec<u8>,
 }
 
@@ -126,7 +126,34 @@ impl BoardAssembly {
         bindings: &BTreeMap<String, Binding>,
         fixed: &[AssemblyPart<'_>],
     ) -> Result<Self, AssemblyError> {
+        Self::build_parts_at(board, name, models, bindings, fixed, [0; 3])
+    }
+
+    /// Like [`Self::build_parts`], relative to a point in board/1 coordinates (nm).
+    /// Translate occurrences, not part geometry: the drilled substrate, fixed layers and
+    /// aligned components all move together without changing their orientation.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::build_parts`], or if a relative position overflows.
+    pub fn build_parts_at(
+        board: BoardView<'_>,
+        name: &str,
+        models: &[AssemblyPart<'_>],
+        bindings: &BTreeMap<String, Binding>,
+        fixed: &[AssemblyPart<'_>],
+        origin_nm: [i64; 3],
+    ) -> Result<Self, AssemblyError> {
         let thickness_nm = exportable_thickness(board)?;
+        let relative = |mut pose: Transform| -> Result<Transform, GeometryError> {
+            for (value, origin) in pose.translation_nm.iter_mut().zip(origin_nm) {
+                *value = value
+                    .checked_sub(origin)
+                    .ok_or_else(|| GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, "STEP export origin is out of range"))?;
+            }
+            Ok(pose)
+        };
+        let substrate = relative(Transform::IDENTITY)?;
         let mut placed = Vec::new();
         let mut unbound = Vec::new();
         for footprint in board.footprints() {
@@ -138,7 +165,7 @@ impl BoardAssembly {
                 return Err(AssemblyError::UnknownModel { footprint: footprint.id, model: binding.model });
             }
             let transform = component_pose(footprint.position, footprint.rotation, footprint.bottom, thickness_nm, &binding.alignment);
-            placed.push((footprint.id, footprint.reference.into_owned(), binding.model, transform));
+            placed.push((footprint.id, footprint.reference.into_owned(), binding.model, relative(transform)?));
         }
         if let Some(id) = bindings.keys().find(|id| !placed.iter().any(|(footprint, ..)| footprint == *id)) {
             return Err(AssemblyError::UnknownFootprint(id.clone()));
@@ -162,8 +189,8 @@ impl BoardAssembly {
             *part = parts.len();
             parts.push(models[model]);
         }
-        let mut occurrences = vec![Occurrence { part: 0, name: BOARD_NAME, transform: Transform::IDENTITY }];
-        occurrences.extend(fixed.iter().enumerate().map(|(i, part)| Occurrence { part: i + 1, name: part.name, transform: Transform::IDENTITY }));
+        let mut occurrences = vec![Occurrence { part: 0, name: BOARD_NAME, transform: substrate }];
+        occurrences.extend(fixed.iter().enumerate().map(|(i, part)| Occurrence { part: i + 1, name: part.name, transform: substrate }));
         occurrences.extend(components.iter().map(|c| Occurrence { part: part_indices[&c.model], name: &c.name, transform: c.transform }));
         let step = write_step_assembly(name, &parts, &occurrences)?;
         Ok(Self { target: solid.target, thickness_nm, components, unbound, step })

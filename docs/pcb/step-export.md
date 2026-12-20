@@ -38,6 +38,15 @@ never change the project.
 | Component models | on | `--no-components` turns them off | `include_components` |
 | Outer copper | off | `--copper` | `include_copper` |
 | Leave out do-not-populate parts and placements waiting for removal | off | `--exclude-dnp` | `exclude_dnp` |
+| Export origin | `[0,0,0]` | `--origin-nm X Y Z` | `origin_nm` |
+
+Enter the point to put at STEP zero, in **millimetres** in the editor or
+**integer nanometres** on the CLI and in MCP. Use board/1 coordinates: X
+right, Y up (negate the layout Y), Z positive above the top face. For example,
+`--origin-nm 10000000 -6000000 1000000` puts zero 1 mm above layout point
+(10, 6) mm. This subtracts (10, −6, 1) mm from the drilled board, copper
+and component positions alike. It does not turn the assembly or edit the board.
+Only placed footprints participate; schematic-only parts have no position.
 
 ## What is reported
 
@@ -50,19 +59,19 @@ from the record, or the STEP reader refused one of its solids.
 
 - **MCP (`pcb.export_step`)** returns structured lists of `components` (each
   written part's reference and placement ID), `excluded` (parts left out by
-  `exclude_dnp`, each with `do_not_populate` or `pending_removal`), and
+  `exclude_dnp`, each with `do_not_populate` or `pending_removal`, or all
+  placements with `components_disabled` for board-only export), and
   `unbound` (each placed footprint that got no body, with `reason`), together
-  with `copper_layers`, `thickness_nm`, `bytes` and `path`.
+  with `origin_nm`, `copper_layers`, `thickness_nm`, `bytes` and `path`.
 - **CLI (`pcbcraft-cli export-step`)** prints the written component count, the
-  written copper layer names when `--copper` is set, the excluded references
-  when `--exclude-dnp` leaves parts out, and one line per unbound footprint
-  with its reason.
+  written copper layer names when `--copper` is set, and the missing and
+  excluded references grouped by reason.
 - **Editor (`File → Export STEP…`)** runs the export in the background: the
   form shows a progress line until the file is ready, then the system Save
   dialog asks where to put it. **Cancel** closes the form, signals an export
   still running to stop at its next step and drops its result. Once saving
   completes, the status bar confirms `Saved STEP assembly` and names any
-  unbound references (`No 3D model was written for …`); cancelling the Save
+  missing and excluded references grouped by reason; cancelling the Save
   dialog leaves no saved or unbound notice.
 
 ## Refusals
@@ -99,7 +108,7 @@ pcbcraft-cli export-step board.pc board-with-copper.step --copper --exclude-dnp
 
 The MCP result lists `components`, `excluded` and `unbound` (each with
 `reference`, `footprint` and, where it applies, `reason`), `copper_layers`,
-`thickness_nm`, `bytes` and the written `path`.
+`origin_nm`, `thickness_nm`, `bytes` and the written `path`.
 
 ## Not covered yet
 

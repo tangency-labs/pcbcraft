@@ -105,6 +105,16 @@ impl PcbApp {
                 automation::publish(ui, &copper, dialog_target!("step_export", "copper"));
                 let dnp = controls::checkbox(ui, &mut options.exclude_dnp, "Leave out do-not-populate parts");
                 automation::publish(ui, &dnp, dialog_target!("step_export", "exclude_dnp"));
+                ui.label("Export origin (mm, +Y up, +Z above board)");
+                ui.horizontal(|ui| {
+                    for (axis, nm) in ["X", "Y", "Z"].into_iter().zip(&mut options.origin_nm) {
+                        ui.label(axis);
+                        let mut mm = *nm as f64 / 1_000_000.;
+                        if ui.add(egui::DragValue::new(&mut mm).speed(0.01).max_decimals(6).range(-1_000_000.0..=1_000_000.0)).changed() {
+                            *nm = (mm * 1_000_000.).round() as i64;
+                        }
+                    }
+                });
             });
         };
         let closing = shell::form_dialog_width(ctx, "step_export", "Export STEP", 400., &mut edit, body, |ui, edit| {
@@ -169,7 +179,8 @@ impl PcbApp {
     /// slot never hides the saved notice. Returns why there is no file.
     fn offer_step(&mut self, ctx: &egui::Context, running: Running, finished: Result<step_export::Export, String>) -> Result<(), String> {
         let export = finished?;
-        let note = unbound_note(&export.unbound);
+        let omissions = export.omissions();
+        let note = (!omissions.is_empty()).then(|| omissions.join(" "));
         self.file_notice = None;
         self.fabrication_exports.start_file(ctx, board_outputs::Kind::Step, running.name, export.step, running.directory)?;
         self.message = None;
@@ -189,15 +200,6 @@ impl PcbApp {
             self.file_notice = Some(format!("{saved}. {note}"));
         }
     }
-}
-
-/// Post-save status-bar detail for placed parts that got no 3D model.
-fn unbound_note(unbound: &[step_export::Part]) -> Option<String> {
-    if unbound.is_empty() {
-        return None;
-    }
-    let parts: Vec<_> = unbound.iter().map(|part| part.reference.as_str()).collect();
-    Some(format!("No 3D model was written for {}.", parts.join(", ")))
 }
 
 /// The worker's result once it has reported; a worker that stopped without reporting is an

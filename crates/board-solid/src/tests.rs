@@ -541,6 +541,36 @@ fn exports_the_board_and_both_models_at_their_placed_transforms() {
     assert_box(placed_box, [28_000_000, -6_500_000, -3_600_000], [31_000_000, -4_500_000, -1_600_000]);
 }
 
+/// Rebase the two-sided fixture on a point 1 mm above the top face, keeping the
+/// quarter turn, bottom flip and copper registration intact.
+#[test]
+fn step_origin_moves_the_whole_assembly() {
+    use pcbcraft_geometry::AssemblyPart;
+    if no_kernel() {
+        return;
+    }
+    let (mut session, ids) = two_sided_board();
+    draw(&mut session, &[[18_000_000, 8_000_000], [22_000_000, 8_000_000], [22_000_000, 12_000_000], [18_000_000, 12_000_000]], true);
+    for x_nm in [5_000_000, 35_000_000] {
+        apply(&mut session, "pcb.add_via", json!({"at":{"x_nm":x_nm,"y_nm":15_000_000},"via_diameter_nm":1_600_000,"via_drill_nm":1_000_000}));
+    }
+    let [a, b] = models();
+    let parts = [AssemblyPart { name: "a", bodies: &[&a] }, AssemblyPart { name: "b", bodies: &[&b] }];
+    let pad = Body::cuboid("foil", [0, -1_000_000, 0], [1_000_000, 1_000_000, 35_000]).unwrap();
+    let fixed = [AssemblyPart { name: "top", bodies: &[&pad] }];
+    let build = |origin| BoardAssembly::build_parts_at(view(&session), "fixture", &parts, &bindings(&ids), &fixed, origin);
+    let baseline = build([0; 3]).unwrap();
+    assert_eq!(baseline.step, BoardAssembly::build_parts(view(&session), "fixture", &parts, &bindings(&ids), &fixed).unwrap().step);
+    let assembly = build([10_000_000, -6_000_000, 1_000_000]).unwrap();
+    let read = read_back(&assembly.step);
+    assert_eq!(read.len(), 4);
+    assert_box(&read["Board substrate"].1, [-10_000_000, -14_000_000, -2_600_000], [30_000_000, 6_000_000, -1_000_000]);
+    assert_box(&read["foil"].1, [-10_000_000, 5_000_000, -1_000_000], [-9_000_000, 6_000_000, -965_000]);
+    assert_near(&read["model-a"].0, &Transform { axes: [[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]], translation_nm: [0, 0, -800_000] });
+    assert_near(&read["model-b"].0, &Transform { axes: [[-1., 0., 0.], [0., 1., 0.], [0., 0., -1.]], translation_nm: [20_000_000, 0, -2_600_000] });
+    assert!(build([i64::MIN, 0, 0]).is_err());
+}
+
 /// Exporting the same board again gives the same bytes. Moving the top part 2 mm and exporting
 /// again changes that part's transform and nothing else: the board and the bottom part read back
 /// as before.
