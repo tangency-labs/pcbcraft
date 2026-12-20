@@ -634,13 +634,13 @@ point: that join stays, and the wire connects through it. Drawing through two un
 stacked at one point is refused, as dropping a wire end there is. A pin under a power symbol or a named label
 already connects through that name, so the drawn wire is not split there.
 
-Placing, moving, rotating or mirroring a part so that a pin lands exactly on another part's pin
+Placing, moving, rotating, mirroring or pasting a part so that a pin lands exactly on another part's pin
 connects the two, in the same undo step. The join is the zero-length wire that **Draw Wire** makes
 between touching pins. Moving the part away draws it out into a wire, and moving it away with
-**disconnect** removes it. While you place or drag a part, a ring marks each pin that will connect.
+**disconnect** removes it. While you place, paste or drag a part, a ring marks each pin that will connect.
 
 If the edit would join two nets, a dialog lists every pair, and you choose **Join Nets** or
-**Cancel**. While you drag, those pins are ringed in red with the nets beside them. A net counts
+**Cancel**, which leaves the sheet as it was. While you drag, those pins are ringed in red with the nets beside them. A net counts
 here when it has a name, or a pin with a wire or another part's pin on it; a loose unnamed wire
 connects without asking. The edit is refused at a no-connect marker, and on a stack of pins that
 are not connected to each other yet. Parts that are moved together keep the connections between
@@ -649,7 +649,8 @@ them as they are, and opening a project never connects pins that were left apart
 The commands refuse such a join with `invalid_params`. The error's `details.merges` lists each pair
 in `nets`, with the `pin`, `part` and point `at` where they meet. To accept it, repeat the command
 at the same `expected_revision` with `join_nets: true`. `connect_pins: false` leaves touching pins
-unconnected; pins that land on wires still connect.
+unconnected; pins that land on wires still connect. A paste connects only pins, and leaves wires
+under them alone.
 
 Moving a whole wire onto a part also connects an exactly touching endpoint to its pin.
 `schematic.draw_wire` with both ends at one point and no bends joins two touching pins, or a

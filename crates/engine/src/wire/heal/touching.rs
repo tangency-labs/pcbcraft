@@ -181,6 +181,28 @@ impl Connections {
     }
 }
 
+impl Project {
+    /// Connect the pins of the symbols that `before` does not have, as a paste adds them, to the pins of
+    /// its symbols at exactly the same point. Wires are left alone.
+    pub(crate) fn landed(&self, before: &Project, landing: Landing) -> Result<Project, CommandError> {
+        if !landing.connect_pins {
+            return Ok(self.clone());
+        }
+        let old: BTreeSet<u64> = before.symbols.iter().map(|symbol| symbol.ordinal).collect();
+        let new: BTreeSet<u64> = self.symbols.iter().map(|symbol| symbol.ordinal).filter(|ordinal| !old.contains(ordinal)).collect();
+        let mut edit = Edit::new(self, 0);
+        let mut connections = None;
+        edit.link_touching_pins(before, &new, &mut connections)?;
+        if let Some(connections) = connections {
+            connections.review(landing)?;
+        }
+        if edit.project.wires.len() == self.wires.len() {
+            return Ok(self.clone());
+        }
+        edit.finish(false)
+    }
+}
+
 impl Edit {
     /// Connect the pins of `moved` symbols to the stationary pins of other symbols at exactly the
     /// same point, with the zero-length wire that drawing a wire between them makes. Pins that were

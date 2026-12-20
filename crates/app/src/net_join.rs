@@ -8,7 +8,7 @@ use pcbcraft_engine::CommandError;
 use serde_json::{Value, json};
 
 /// Shown once the project changed under the review, as its list may no longer be right.
-const STALE: &str = "View or project changed. Cancel, then place or move the part again.";
+const STALE: &str = "View or project changed. Cancel, then place, move or paste again.";
 
 /// Height of the list, after which it scrolls.
 const LIST_HEIGHT: f32 = 240.0;

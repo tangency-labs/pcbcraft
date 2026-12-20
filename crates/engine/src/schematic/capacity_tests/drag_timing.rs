@@ -6,7 +6,7 @@
 //! frame builds, so a pass over every wire of the sheet fails here in a debug build too. Release
 //! builds also require 60 frames per second at the median and the 95th percentile.
 use super::connectivity_timing::fixture;
-use crate::{Project, schematic::WireEndpoint, selection::Selection, wire::Reshape};
+use crate::{Project, schematic::WireEndpoint, selection::Selection, wire::{Healing, Landing, Reshape};
 use std::{error::Error, time::Instant};
 
 /// Steps per drag; a release build samples enough moves for a stable p95.
@@ -63,8 +63,8 @@ fn middle_leg(project: &Project) -> Result<(String, crate::schematic::Point), Bo
     Ok((wire.id(), crate::schematic::Point { x_nm: a.x_nm, y_nm: (a.y_nm + b.y_nm) / 2 }))
 }
 
-/// Drag three ways across the oversized sheet, one snapped grid step to four steps from home in
-/// turn: a mid-sheet symbol (`transformed_symbol`), a selected trunk leg (`Selection::transformed`)
+/// Drag four ways across the oversized sheet, one snapped grid step to four steps from home in
+/// turn: a mid-sheet symbol (`transformed_symbol`), the same one held on another symbol's pin, a selected trunk leg (`Selection::transformed`)
 /// and a segment reshape of that leg (`reshaped` then `healed_with_connections`), all with
 /// auto-heal on. The first step of each drag warms up and is not sampled. Every build requires
 /// each step to yield a valid candidate within `MAX_ROUTES_PER_FRAME` routes; only release
@@ -90,6 +90,22 @@ fn drag_preview_frames_on_an_oversized_sheet() -> Result<(), Box<dyn Error>> {
         }
     }
     report("symbol_move", &project, samples, failed, routes);
+
+    // The same symbol held with its first pin on another symbol's, which compares the nets that would join.
+    let pin = |symbol: &crate::schematic::SymbolPlacement| symbol.pins().first().copied().ok_or("missing pin");
+    let (own, other) = (pin(symbol)?, pin(project.symbols().first().ok_or("missing symbol")?)?);
+    let to = crate::schematic::Point { x_nm: home.x_nm + other.x_nm - own.x_nm, y_nm: home.y_nm + other.y_nm - own.y_nm };
+    let healing = Healing { auto_heal: true, landing: Landing { connect_pins: true, join_nets: true } };
+    let (mut samples, mut failed, mut routes) = (Vec::new(), 0, 0);
+    for step in 0..=steps() {
+        let (elapsed, ok, built) = frame(|| project.transformed_symbol(&id, to, None, None, true, revision, healing).ok());
+        failed += usize::from(!ok);
+        routes = routes.max(built);
+        if step > 0 {
+            samples.push(elapsed);
+        }
+    }
+    report("symbol_on_pin", &project, samples, failed, routes);
 
     // Selected-wire drag: Tool::MoveItems previews `Selection::transformed` with the pointer delta.
     let (leg, at) = middle_leg(&project)?;

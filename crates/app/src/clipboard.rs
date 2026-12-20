@@ -533,6 +533,7 @@ impl PcbApp {
             &self.keymap,
             None,
         );
+        crate::schematic_canvas::landing::paint_paste(ui.painter(), rect, &self.views.active.camera, project, &candidate, &selection);
         if input_enabled && pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             if ui.input(|i| i.pointer.secondary_clicked()) {
@@ -550,6 +551,7 @@ impl PcbApp {
 
     /// Submit a captured revision and explicit sheet, then select only the newly created objects.
     /// The engine performs the authoritative whole-project validation and creates one history entry.
+    /// A paste that would join nets opens their review instead.
     fn commit_schematic_clipboard(&mut self, placement: &Placement, at: Point) -> Result<(), String> {
         if !self.views.active.accepts(placement.source, &self.session) {
             return Err("Paste destination changed; paste again.".into());
@@ -567,7 +569,14 @@ impl PcbApp {
         let params = json!({"text":placement.text,"x_nm":at.x_nm,"y_nm":at.y_nm,"sheet":project.sheet_target().id(),
             "expected_revision":placement.source.revision,"reuse_sheets":placement.options.reuse_sheets,"rotation":u16::from(placement.options.quarter_turns)*90,
             "references":if placement.options.preserve_references {"preserve"}else{"renumber"},"net_name_suffix":placement.options.net_name_suffix});
-        self.session.apply(engine::PASTE, &params).map_err(|e| e.to_string())?;
+        if let Err(error) = self.session.apply(engine::PASTE, &params) {
+            self.review_net_joins(engine::PASTE, &params, &error);
+            if matches!(self.dialog, Dialog::NetJoin(_)) {
+                self.views.active.schematic.clipboard = State::default();
+                return Ok(());
+            }
+            return Err(error.to_string());
+        }
         self.views.active.schematic.clipboard = State::default();
         self.views.sync(&self.session);
         let project = self.views.active.snapshot(&self.session).ok_or("Schematic unavailable after paste.")?;

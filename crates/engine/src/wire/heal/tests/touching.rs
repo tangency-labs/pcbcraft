@@ -207,3 +207,47 @@ fn one_refusal_lists_every_merge_with_wires_and_pins() {
     move_to(&mut s, 2, p(8, 0), json!({"join_nets":true})).unwrap();
     assert!(joined(&s, pin(&s, 0, 2), pin(&s, 2, 1)));
 }
+
+/// Pasted parts connect to the pins they land on in the paste's own Undo step. One refusal lists every
+/// merge, and leaves the sheet as it was; wires under the pasted pins are left alone.
+#[test]
+fn pasted_parts_connect_to_the_pins_they_land_on() {
+    let mut s = session();
+    for at in [p(0, 0), p(0, 10), p(40, 0), p(40, 10)] {
+        resistor(&mut s, at, json!({})).unwrap();
+    }
+    let ids: Vec<_> = s.project().unwrap().symbols()[2..].iter().map(|symbol| symbol.id()).collect();
+    let wires: Vec<_> = [0, 10].map(|y| (p(36, y), p(36, y - 4))).into();
+    for (from, to) in &wires {
+        draw(&mut s, *from, *to);
+    }
+    let copied: Vec<_> = s.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
+    let paste = |s: &mut Session, wires: &[String], landing: Value| {
+        let items = json!({"items":{"symbols":ids,"wires":wires},"expected_revision":s.revision()});
+        let text = s.execute(crate::clipboard::COPY, &items).unwrap()["clipboard"].as_str().unwrap().to_owned();
+        let anchor = crate::clipboard::Fragment::from_text(&text).unwrap().anchor();
+        let mut params = json!({"text":text,"x_nm":anchor.x_nm - p(32, 0).x_nm,"y_nm":anchor.y_nm,"expected_revision":s.revision()});
+        with(&mut params, landing);
+        s.apply(crate::clipboard::PASTE, &params).map(|_| ())
+    };
+    let before = s.snapshot().unwrap();
+    paste(&mut s, &[], json!({})).unwrap();
+    for (old, new) in [(0, 4), (1, 5)] {
+        assert!(joined(&s, pin(&s, old, 2), pin(&s, new, 1)));
+    }
+    s.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+    paste(&mut s, &[], json!({"connect_pins":false})).unwrap();
+    assert!(!joined(&s, pin(&s, 0, 2), pin(&s, 4, 1)));
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    for y in [0, 10] {
+        draw(&mut s, p(4, y), p(10, y));
+    }
+    let error = refused(&mut s, |s| paste(s, &copied, json!({})));
+    assert_eq!(error.details()["merges"].as_array().unwrap().len(), 2, "{error}");
+    paste(&mut s, &copied, json!({"join_nets":true})).unwrap();
+    for (old, new) in [(0, 4), (1, 5)] {
+        assert!(joined(&s, pin(&s, old, 2), pin(&s, new, 1)));
+    }
+}

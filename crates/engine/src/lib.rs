@@ -3272,6 +3272,8 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Text,
                 summary: "Append to copied label/power names to isolate named nets",
             },
+            CONNECT_TOUCHING_PINS,
+            JOIN_NETS,
         ],
     },
     Command {

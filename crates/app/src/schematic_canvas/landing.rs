@@ -5,9 +5,10 @@ use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     CommandError, Project,
     schematic::{Point, SymbolPlacement, Terminal, WireEndpoint},
+    selection::Selection,
     wire::{Healing, Landing},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A drag's disposable result, with the marks for where it connects.
 #[derive(Clone, Debug)]
@@ -97,6 +98,18 @@ fn landings(project: &Project, symbol: &SymbolPlacement, at: Point) -> Vec<Point
 pub(super) fn paint_placement(painter: &Painter, rect: Rect, camera: &Camera, project: &Project, symbol: &SymbolPlacement, at: Point) {
     for pin in landings(project, symbol, at) {
         wires::paint_pin(painter, camera.screen(pin, rect), Tokens::drawing().accent);
+    }
+}
+
+/// Ring the pins of the parts in `pasted` that lie on pins of `before` and will connect to them.
+pub(crate) fn paint_paste(painter: &Painter, rect: Rect, camera: &Camera, before: &Project, after: &Project, pasted: &Selection) {
+    if pasted.symbols.is_empty() {
+        return;
+    }
+    let fixed: HashSet<(i64, i64)> = before.symbols().iter().flat_map(SymbolPlacement::pins).map(|at| (at.x_nm, at.y_nm)).collect();
+    let new = after.symbols().iter().filter(|symbol| pasted.symbols.contains(&symbol.id())).flat_map(SymbolPlacement::pins);
+    for at in new.filter(|at| fixed.contains(&(at.x_nm, at.y_nm))) {
+        wires::paint_pin(painter, camera.screen(at, rect), Tokens::drawing().accent);
     }
 }
 

@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 pub(crate) mod fields;
-mod landing;
+pub(crate) mod landing;
 mod overlaps;
 pub(crate) use overlaps::Cache as OverlapCache;
 mod selection;
