@@ -1330,7 +1330,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT} through {BOM_PARTS_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
