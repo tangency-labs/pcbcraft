@@ -21,7 +21,7 @@ pub use outline::Edge;
 pub use process::{PadProcess, ProcessClearances};
 pub use routing::{Route, RouteGeometry};
 pub use stackup::{StackLayer, Stackup};
-pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection};
+pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection, ZoneHatch};
 
 /// Maximum UTF-8 board source size, also used to bound file reads before parsing.
 pub const MAX_BYTES: usize = 96 << 20;

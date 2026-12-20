@@ -17,7 +17,7 @@ mod symbol_source_tests;
 use crate::{
     board::definition as footprint,
     library,
-    schematic::{ElectricalType, Point, Shape, SymbolDefinition, TextAlign},
+    schematic::{ElectricalType, Point, Shape, SwapGroups, SymbolDefinition, TextAlign},
 };
 pub use ball_grid::{JEDEC_SKIP_LETTERS, generate_identifiers, natural_cmp, natural_sort, row_label};
 pub use operations::{next_number, number_in_use};
@@ -61,6 +61,10 @@ const PAD_NET_AREA_ITEM_FORMAT: &str = "pcbcraft-library-item/17";
 /// Library item format 13 plus a finished-hole tolerance or press-fit, which it requires. Filled
 /// silkscreen artwork and rule areas that allow pad nets are optional here.
 const FINISHED_HOLE_ITEM_FORMAT: &str = "pcbcraft-library-item/18";
+/// Format 19 requires a castellated pad and allows all format 18 features.
+const CASTELLATED_ITEM_FORMAT: &str = "pcbcraft-library-item/19";
+/// A version-12 symbol draft with explicit pin or gate swap groups.
+const SWAP_GROUP_FORMAT: &str = "pcbcraft-library-item/20";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -304,6 +308,8 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     /// Optional model binding. Its terminal IDs and parameters are validated when publishing a symbol.
     pub simulation: Option<library::SimulationBinding>,
+    #[serde(default, skip_serializing_if = "SwapGroups::is_empty")]
+    swap_groups: SwapGroups,
     pub unit: String,
     /// Native drawing order, whose first entry remains the default independently of the active editor unit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -322,6 +328,9 @@ pub struct Item {
     /// For a symbol it is the definition's own `source` record, kept across edits and forks and
     /// written back only by the version-9 symbol format.
     pub original_source: Option<footprint::Source>,
+    /// Exact fork origin for project preview and apply, independent of editable source text.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub(crate) forked_footprint: Option<library::parts::Reference>,
     /// A footprint flag the library check uses to report pads drawn without a courtyard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "footprint::present_true")]
     pub courtyard_required: bool,
@@ -499,6 +508,11 @@ pub enum Action {
     RemapPins {
         pins: Vec<remap::PinRemap>,
     },
+    /// Replace every unit of a symbol with the units of a validated pin table: one body and the
+    /// stated pins per unit, laid out by [`pin_table::layout_units`]. Undo restores the old units.
+    GenerateFromPinTable {
+        pins: Vec<pin_table::PlannedPin>,
+    },
     Delete {
         objects: Vec<u64>,
     },
@@ -671,6 +685,7 @@ impl Item {
             defaults: None,
             category: None,
             simulation: None,
+            swap_groups: SwapGroups::default(),
             unit: "main".into(),
             unit_order: Vec::new(),
             other_units: BTreeMap::new(),
@@ -678,6 +693,7 @@ impl Item {
             reference_offset: None,
             assembly_label: None,
             original_source: None,
+            forked_footprint: None,
             courtyard_required: false,
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
@@ -741,6 +757,7 @@ impl Item {
                             opposite_copper: None,
                             pad_stack: None,
                             process: None,
+                            castellated: false,
                             finished_hole: None,
                         },
                     },
@@ -827,6 +844,7 @@ impl Item {
         item.category = definition.category.clone();
         item.simulation = definition.simulation.clone();
         item.original_source = definition.source.clone();
+        item.swap_groups = definition.swap_groups().clone();
         item.allocation.object = 0;
         for unit in &definition.units {
             let mut consumed = std::collections::BTreeSet::new();
@@ -865,6 +883,7 @@ impl Item {
             item.format = MULTI_UNIT_FORMAT.into();
         }
         match definition.format() {
+            library::SWAP_GROUP_FORMAT => item.format = SWAP_GROUP_FORMAT.into(),
             library::SYMBOL_FORMAT_V10 => item.format = SIMULATION_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V11 => item.format = SEMICONDUCTOR_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V9 => item.format = SOURCED_SYMBOL_FORMAT.into(),
@@ -889,6 +908,8 @@ impl Item {
     /// Fork physical data while retaining its license and source; the original receives no writes.
     pub fn from_footprint(definition: &footprint::FootprintDefinition) -> Result<Self, String> {
         let mut item = Self::read_footprint(definition)?;
+        item.forked_footprint =
+            Some(library::parts::Reference { library: definition.library.clone(), id: definition.id.clone(), revision: definition.revision });
         item.name = copy_name(&definition.name);
         item.source =
             bounded_text(format!("Fork of {}/{} r{}; {}", definition.library, definition.id, definition.revision, definition.source.reference), 2048);
@@ -955,8 +976,9 @@ impl Item {
         self.objects.values().any(courtyard::is_courtyard_primitive)
     }
 
-    /// Whether the draft records a courtyard height band or requires a courtyard; only
-    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`] carries these fields.
+    /// Whether the draft records a courtyard height band or requires a courtyard;
+    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`], [`FILLED_SILK_ITEM_FORMAT`],
+    /// [`PAD_NET_AREA_ITEM_FORMAT`], [`FINISHED_HOLE_ITEM_FORMAT`] and [`CASTELLATED_ITEM_FORMAT`] carry these fields.
     fn has_courtyard_height_content(&self) -> bool {
         self.courtyard_required
             || self.objects.values().any(|object| match object {
@@ -968,12 +990,16 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
+    /// Castellated pads select format 19. Otherwise use the first applicable format below.
     /// A hole tolerance or press-fit selects format 18, which keeps every other feature.
     /// A rule area that allows pad nets selects format 17, which keeps every other feature.
     /// Filled silkscreen artwork selects format 16, which keeps every format 13 feature. Courtyard height content
     /// selects format 13 (keeping every format 11 feature); separate paste openings select format 11 (keeping every
     /// format 10 feature), so drafts without any of them keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.castellated)) {
+            return CASTELLATED_ITEM_FORMAT;
+        }
         if self.objects.values().any(|object| match object {
             Primitive::Pad { pad } => pad.finished_hole.is_some(),
             Primitive::NonPlatedHole { hole } => hole.finished_hole.is_some(),
@@ -1113,6 +1139,7 @@ impl Item {
                 SIMULATION_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V10,
                 SEMICONDUCTOR_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V11,
                 SOURCED_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V9,
+                SWAP_GROUP_FORMAT => library::SWAP_GROUP_FORMAT,
                 WIDE_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V8,
                 SHARED_CONTACT_FORMAT => library::SYMBOL_FORMAT_V7,
                 EXACT_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V6,
@@ -1134,6 +1161,9 @@ impl Item {
             }
             if let Some(binding) = &self.simulation {
                 value["simulation"] = json!(binding);
+            }
+            if !self.swap_groups.is_empty() {
+                value["swap_groups"] = json!(self.swap_groups);
             }
             if draft {
                 library::read_saved_draft(value.clone())?;
@@ -1158,7 +1188,7 @@ impl Item {
                 }
             }
             // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
-            // format 22 to 25; an invalid pad carrying both representations stays untouched for validation.
+            // format 22 to 26; an invalid pad carrying both representations stays untouched for validation.
             for pad in &mut pads {
                 pad.adopt_legacy_stack();
             }
@@ -1166,7 +1196,7 @@ impl Item {
                 // Every footprint the editor writes is a new revision in the current format, including
                 // a fork of a footprint saved in an earlier one: format 23 when it has filled
                 // artwork, format 24 when a rule area allows pad nets, format 25 when a hole has a
-                // tolerance or press-fit, otherwise format 22. Existing files keep their format.
+                // tolerance or press-fit, format 26 for castellated pads, otherwise format 22. Existing files keep their format.
                 format: footprint::write_format(&pads, &non_plated_holes, &artwork, &self.rule_areas).into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
@@ -1219,6 +1249,7 @@ impl Item {
                         | SOURCED_SYMBOL_FORMAT
                         | SIMULATION_SYMBOL_FORMAT
                         | SEMICONDUCTOR_SYMBOL_FORMAT
+                        | SWAP_GROUP_FORMAT
                 ) =>
             {
                 MAX_EXACT_SYMBOL_OBJECTS
@@ -1239,9 +1270,16 @@ impl Item {
     }
     /// Bound the editor envelope as well as the derived native geometry and electrical metadata.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(origin) = &self.forked_footprint {
+            if self.kind != Kind::Footprint {
+                return Err("Only a footprint draft can carry a footprint fork origin.".into());
+            }
+            origin.validate()?;
+        }
         let all_objects: Vec<_> = self.objects.iter().chain(self.other_units.values().flat_map(|objects| objects.iter())).collect();
         let unique: std::collections::BTreeSet<_> = all_objects.iter().map(|(id, _)| *id).collect();
         let limit = self.max_objects();
+        let grouped = self.format == SWAP_GROUP_FORMAT;
         if !matches!(
             self.format.as_str(),
             FORMAT
@@ -1256,18 +1294,26 @@ impl Item {
                 | USER_ARTWORK_ITEM_FORMAT
                 | SIMULATION_SYMBOL_FORMAT
                 | SEMICONDUCTOR_SYMBOL_FORMAT
+                | SWAP_GROUP_FORMAT
                 | WINDOWED_PASTE_ITEM_FORMAT
                 | SOURCED_SYMBOL_FORMAT
                 | COURTYARD_HEIGHT_ITEM_FORMAT
                 | FILLED_SILK_ITEM_FORMAT
                 | PAD_NET_AREA_ITEM_FORMAT
                 | FINISHED_HOLE_ITEM_FORMAT
-        ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
+                | CASTELLATED_ITEM_FORMAT
+        ) || grouped == self.swap_groups.is_empty()
+            || (grouped && self.kind != Kind::Symbol)
+            || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol
                 && self.original_source.is_some()
-                && !matches!(self.format.as_str(), SOURCED_SYMBOL_FORMAT | SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT))
+                && !matches!(
+                    self.format.as_str(),
+                    SOURCED_SYMBOL_FORMAT | SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT | SWAP_GROUP_FORMAT
+                ))
             || (self.simulation.is_some()
-                && (self.kind != Kind::Symbol || !matches!(self.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT)))
+                && (self.kind != Kind::Symbol
+                    || !matches!(self.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT | SWAP_GROUP_FORMAT)))
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
@@ -1280,6 +1326,7 @@ impl Item {
                         | FILLED_SILK_ITEM_FORMAT
                         | PAD_NET_AREA_ITEM_FORMAT
                         | FINISHED_HOLE_ITEM_FORMAT
+                        | CASTELLATED_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
@@ -1306,6 +1353,7 @@ impl Item {
                     | SOURCED_SYMBOL_FORMAT
                     | SIMULATION_SYMBOL_FORMAT
                     | SEMICONDUCTOR_SYMBOL_FORMAT
+                    | SWAP_GROUP_FORMAT
             ) && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
@@ -1396,10 +1444,15 @@ impl Item {
             return Err("Library item exceeds the 1 MiB limit.".into());
         }
         let scope = footprint::HeightKeyScope::enter();
+        let raw: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if let Some(swap_groups) = raw.get("swap_groups") {
+            crate::library::validate_swap_groups_json(swap_groups)?;
+        }
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         // Formats that keep courtyard heights; earlier ones do not know the keys at all.
-        let heights = [COURTYARD_HEIGHT_ITEM_FORMAT, FILLED_SILK_ITEM_FORMAT, PAD_NET_AREA_ITEM_FORMAT, FINISHED_HOLE_ITEM_FORMAT]
-            .contains(&item.format.as_str());
+        let heights =
+            [COURTYARD_HEIGHT_ITEM_FORMAT, FILLED_SILK_ITEM_FORMAT, PAD_NET_AREA_ITEM_FORMAT, FINISHED_HOLE_ITEM_FORMAT, CASTELLATED_ITEM_FORMAT]
+                .contains(&item.format.as_str());
         if scope.saw_null() && (item.kind != Kind::Footprint || !heights) {
             return Err("Invalid or oversized native library item.".into());
         }
@@ -1462,6 +1515,16 @@ impl Item {
             value.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
         }
         Ok(value)
+    }
+
+    /// Export a native footprint definition for pinning inside a project, retaining packaged
+    /// footprint assets only when their content-addressed payloads exist in `payloads`.
+    /// Standalone external exports still go through [`Self::export_native`].
+    pub(crate) fn export_project_footprint(&self, payloads: &crate::persistence::assets::Payloads) -> Result<footprint::FootprintDefinition, String> {
+        self.encode()?;
+        let definition = self.footprint()?;
+        crate::persistence::assets::check_references(&definition, payloads)?;
+        Ok(definition)
     }
 }
 
@@ -1632,6 +1695,7 @@ impl Session {
                                 | SOURCED_SYMBOL_FORMAT
                                 | SIMULATION_SYMBOL_FORMAT
                                 | SEMICONDUCTOR_SYMBOL_FORMAT
+                                | SWAP_GROUP_FORMAT
                         ) {
                             next.format = MULTI_UNIT_FORMAT.into();
                         }
@@ -1662,6 +1726,7 @@ impl Session {
                     }
                     Action::EditPins { changes } => pin_edit::apply(&mut next, changes, &mut cursor)?,
                     Action::RemapPins { pins } => remap::apply(&mut next, &pins)?,
+                    Action::GenerateFromPinTable { pins } => generate_units(&mut next, &pins, &mut cursor)?,
                     Action::Delete { objects } => {
                         if objects.is_empty() {
                             return Err("Choose at least one primitive.".into());
@@ -1755,7 +1820,9 @@ impl Session {
                                 next.category = category;
                             }
                             if let Some(source) = settings.source {
-                                if source.is_some() && !matches!(next.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT) {
+                                if source.is_some()
+                                    && !matches!(next.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT | SWAP_GROUP_FORMAT)
+                                {
                                     next.format = SOURCED_SYMBOL_FORMAT.into();
                                 }
                                 next.original_source = source;
@@ -1905,6 +1972,7 @@ impl Session {
                         | SOURCED_SYMBOL_FORMAT
                         | SIMULATION_SYMBOL_FORMAT
                         | SEMICONDUCTOR_SYMBOL_FORMAT
+                        | SWAP_GROUP_FORMAT
                 ) && next.has_alternate_functions()
                 {
                     next.format = PIN_FUNCTION_FORMAT.into();
@@ -2026,6 +2094,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::ResizeRectangle { .. } => "resize_rectangle",
         Action::EditPins { .. } => "edit_pins",
         Action::RemapPins { .. } => "remap_pins",
+        Action::GenerateFromPinTable { .. } => "generate_from_pin_table",
         Action::Delete { .. } => "delete",
         Action::Transform { .. } => "transform",
         Action::SetOrigin { .. } => "set_origin",
@@ -2123,6 +2192,52 @@ fn restored(item: &Arc<Item>, allocation: Allocation) -> Result<Arc<Item>, Strin
     item.allocation = allocation;
     item.validate()?;
     Ok(Arc::new(item))
+}
+
+/// Replace a symbol's units with the units laid out from `pins`, in table order. Each unit holds
+/// its pins in table order followed by its body rectangle, under fresh primitive IDs from
+/// `cursor`; the first unit the table names becomes the default unit. Only the original
+/// single-unit editor format needs upgrading when the table produces multiple units.
+fn generate_units(item: &mut Item, pins: &[pin_table::PlannedPin], cursor: &mut u64) -> Result<(), String> {
+    if item.kind != Kind::Symbol {
+        return Err("Symbol generation from a pin table requires a symbol document.".into());
+    }
+    let mut drawings = Vec::new();
+    for unit in pin_table::layout_units(pins)? {
+        let mut objects = BTreeMap::new();
+        let primitives = unit
+            .pins
+            .into_iter()
+            .map(|pin| Primitive::Pin {
+                number: pin.number,
+                name: pin.name,
+                electrical_type: pin.electrical_type,
+                alternates: Vec::new(),
+                at: pin.at,
+                appearance: Some(pin.appearance),
+            })
+            .chain(std::iter::once(Primitive::Rectangle { min: unit.body_min, max: unit.body_max }));
+        for primitive in primitives {
+            objects.insert(*cursor, primitive);
+            *cursor = cursor.checked_add(1).ok_or("Primitive ID limit reached.")?;
+        }
+        drawings.push((unit.unit, objects));
+    }
+    let unit_order: Vec<String> = drawings.iter().map(|(unit, _)| unit.clone()).collect();
+    let mut drawings = drawings.into_iter();
+    let (unit, objects) = drawings.next().ok_or("A pin table needs at least one pin to generate a symbol.")?;
+    item.unit = unit;
+    item.objects = objects;
+    item.other_units = drawings.collect();
+    if item.other_units.is_empty() {
+        item.unit_order.clear();
+    } else {
+        if item.format == FORMAT {
+            item.format = MULTI_UNIT_FORMAT.into();
+        }
+        item.unit_order = unit_order;
+    }
+    Ok(())
 }
 
 /// Keep a bounded, unpadded copy label with the complete suffix and valid UTF-8 in both editors.

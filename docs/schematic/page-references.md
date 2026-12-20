@@ -39,6 +39,11 @@ keeps that sheet's labels.
 
 ## Storage
 
-While the references are shown, `project.json` has format `pcbcraft-project/78`
-and `"page_references": {"limit": 5}`. Turning them off restores the earlier
-format. See [native project storage](../formats/native-project-storage.md).
+Showing references adds `page_references` to `project.json`, for example
+`"page_references": {"limit": 5}`. This uses `pcbcraft-project/78` unless the
+project owns review comments (`pcbcraft-project/79`), stores decoupling settings
+(`pcbcraft-project/80`), voltage rating rules (`pcbcraft-project/81`), ERC waivers
+(`pcbcraft-project/82`) or custom placement columns (`pcbcraft-project/83`). In those cases the higher
+format stays whether references are on or off. Otherwise, turning references
+off restores the earlier format.
+See [native project storage](../formats/native-project-storage.md).

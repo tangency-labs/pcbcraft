@@ -153,6 +153,15 @@ fn warnings_fail_only_when_asked() {
     assert!(summary.ends_with("DRC: not run; the project has no board\n"), "{summary}");
     assert_eq!(run(dir.path(), &["check", "board.pc", "--fail-on", "warning"]).status.code(), Some(3));
     assert_eq!(run(dir.path(), &["check", "board.pc", "--drc"]).status.code(), Some(1));
+
+    // A waived finding no longer counts; the summary says that there is one.
+    let pin = session.execute(erc::RUN, &json!({})).unwrap()["erc_report"]["rules"][0]["result"]["no_connect_check"]["findings"][0]["key"].take();
+    let waiver = json!({"finding": {"key": pin}, "reason": "Spare part", "expected_revision": session.revision()});
+    session.apply(erc::waivers::WAIVE, &waiver).unwrap();
+    save(&session, dir.path());
+    let summary = run(dir.path(), &["check", "board.pc"]).stdout;
+    assert!(text(&summary).starts_with("ERC: 0 errors, 1 warning\n"), "{}", text(&summary));
+    assert!(text(&summary).contains("\n  note: 1 finding waived\n"), "{}", text(&summary));
 }
 
 /// A project without a board has nothing for DRC to check. Asking for DRC by name fails the run,

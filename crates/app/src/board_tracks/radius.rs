@@ -88,10 +88,9 @@ impl Radius {
     pub(super) fn entry_prepared(&mut self, point: Point) {
         self.guide.next_start = Some(point);
     }
-    /// Whether the canvas gesture has captured its first point.
-    #[cfg(test)]
-    pub(crate) fn has_start(&self) -> bool {
-        self.start.is_some()
+    /// A picked circle precedes the first endpoint; hovering or arming alone is idle.
+    pub(crate) fn has_pending_input(&self) -> bool {
+        self.start.is_some() || self.guide.from.is_some() || (self.active && self.guided && self.guide.pending_pickup)
     }
     /// Back out of the sweep, then the pickup, then the tool without changing the board.
     pub(crate) fn escape(&mut self) -> bool {
@@ -273,10 +272,19 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
 }
 
 /// Draw the exact constrained arc, its tangent and projected endpoint using existing copper
-/// and target painters. A refused preview stays under the cursor with collision ink.
-pub(crate) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
+/// and target painters. A refused preview stays under the cursor with collision ink. With
+/// `hatch_unconfirmed_previews` on, the arc the next click places is hatched.
+pub(crate) fn paint(
+    p: &egui::Painter,
+    response: &Response,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &State,
+    appearance: &Appearance,
+    hatch_unconfirmed_previews: bool,
+) {
     if state.radius.guided {
-        guided::paint(p, response, camera, view, state, appearance);
+        guided::paint(p, response, camera, view, state, appearance, hatch_unconfirmed_previews);
         return;
     }
     let rect = response.rect;
@@ -289,7 +297,15 @@ pub(crate) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, vie
         } else {
             layer_color(view, appearance, layer)
         };
-        paint_arc(p, camera, rect, arc, color, &mut pcbcraft_chrome::board::TrackLabels::new(p.clone()));
+        paint_arc(
+            p,
+            camera,
+            rect,
+            arc,
+            color,
+            &mut pcbcraft_chrome::board::TrackLabels::new(p.clone()),
+            pcbcraft_chrome::board::PreviewState::commit(hatch_unconfirmed_previews),
+        );
         pcbcraft_chrome::board::drawing_target(p, camera.screen(arc.end, rect));
     } else if let Some(pointer) = response.hover_pos() {
         p.line_segment([a, pointer], egui::Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().collision));
@@ -300,6 +316,74 @@ pub(crate) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, vie
 mod tests {
     use super::*;
     use crate::editor_view::{EditorView, ViewId, Workspace};
+
+    /// Paint the circular tool's preview once at 32 px/mm and count the layer-coloured hatch
+    /// strokes and the solid copper strokes wider than 8 px (open polylines and segments).
+    pub(super) fn preview_strokes(state: &State, view: BoardView<'_>, layer: &str, hatch: bool) -> (usize, usize) {
+        let appearance = Appearance::default();
+        let color = layer_color(view, &appearance, layer);
+        let mut camera = Camera::default();
+        camera.set_zoom(4.);
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 1000.))), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            let response = ui.allocate_rect(ui.max_rect(), egui::Sense::hover());
+            paint(ui.painter(), &response, &camera, view, state, &appearance, hatch);
+        });
+        output.textures_delta.clear();
+        let hatch_width = pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH;
+        let hatches = output
+            .shapes
+            .iter()
+            .filter(
+                |s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == color && (stroke.width - hatch_width).abs() < 0.01),
+            )
+            .count();
+        let solid = output
+            .shapes
+            .iter()
+            .filter(|s| match &s.shape {
+                egui::Shape::Path(path) => !path.closed && path.stroke.width > 8.,
+                egui::Shape::LineSegment { stroke, .. } => stroke.width > 8.,
+                _ => false,
+            })
+            .count();
+        (hatches, solid)
+    }
+
+    /// The numeric-radius arc the next click places is hatched with the preference on and
+    /// keeps its solid copper stroke with the preference off.
+    #[test]
+    fn radius_preview_arc_hatches_only_when_enabled() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let mut editor = EditorView::new(ViewId(783));
+        editor.bind_opened_project(&session);
+        editor.switch(Workspace::Board, &session);
+        let source = editor.input(&session).unwrap();
+        let board = session.project().unwrap().board_view(editor.board.target.unwrap()).unwrap();
+        let layer = board.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+        let mut state = State::default();
+        state.radius.active = true;
+        state.radius.start = Some((source, layer.to_string(), Point { x_nm: 0, y_nm: 0 }));
+        state.radius.preview = Some(ArcTrack {
+            id: Uuid::from_u128(9),
+            layer,
+            width_nm: 500_000,
+            center: Point { x_nm: 0, y_nm: 3_000_000 },
+            start: Point { x_nm: 0, y_nm: 0 },
+            end: Point { x_nm: 3_000_000, y_nm: 3_000_000 },
+            direction: Direction::Clockwise,
+        });
+        let (hatches, solid) = preview_strokes(&state, board, &layer.to_string(), false);
+        assert_eq!(hatches, 0, "off: the preview arc is not hatched");
+        assert!(solid >= 1, "off: the preview arc keeps its solid copper stroke");
+        let (hatches, solid) = preview_strokes(&state, board, &layer.to_string(), true);
+        assert!(hatches >= 4, "on: the preview arc is hatched, got {hatches} strokes");
+        assert_eq!(solid, 0, "on: no solid copper stroke is left for the preview arc");
+    }
 
     /// Numeric and guided requests survive nonmodal pointer suspension, while ownership or
     /// source loss still revokes them before publication. No worker is polled in this test.

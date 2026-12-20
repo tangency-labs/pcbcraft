@@ -1,6 +1,6 @@
 //! Headless/live parity for the authored persistent-identity commands and their revision policy.
 
-use super::{Backend, Headless};
+use super::{Backend, Failure, Headless};
 use crate::live::{Editor, call_editor};
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, Session, nets, selection::Selection};
 use serde_json::{Value, json};
@@ -99,7 +99,9 @@ fn part_group_commands_share_live_and_headless_behavior() {
     session.open_snapshot(snapshot.clone());
     let mut editor = OpenEditor { session, blocked: false };
     let catalog = headless.call("engine.commands", json!({})).unwrap();
-    for command in [groups::CREATE, groups::UPDATE, groups::REMOVE, groups::INSPECT, groups::SET_GROUPS, groups::INSPECT_GROUPS] {
+    for command in
+        [groups::CREATE, groups::UPDATE, groups::REMOVE, groups::INSPECT, groups::SET_GROUPS, groups::INSPECT_GROUPS, groups::FIND_GROUP_CANDIDATES]
+    {
         assert!(catalog.as_array().unwrap().iter().any(|entry| entry["id"] == command));
     }
     let run = |editor: &mut OpenEditor, headless: &mut Headless, request: Value| {
@@ -117,6 +119,12 @@ fn part_group_commands_share_live_and_headless_behavior() {
     let query = json!({"command":groups::INSPECT_GROUPS,"inspect":false,"params":{}});
     let report = run(&mut editor, &mut headless, query);
     assert_eq!(report["part_instance_memberships"], json!([{"part_instance":part_instance,"groups":[group]}]));
+    let revision = editor.session.revision();
+    let query = json!({"command":groups::FIND_GROUP_CANDIDATES,"inspect":false,"params":{"field":"Rating","pattern":"*"}});
+    let preview = run(&mut editor, &mut headless, query);
+    assert!(preview.get("project").is_none());
+    assert!(preview["candidates"].is_array());
+    assert_eq!((preview["revision"].clone(), editor.session.revision()), (json!(revision), revision));
     call_editor(&mut editor, &json!({"method":"engine.execute","params":{"command":"edit.undo","params":{}}})).unwrap();
     assert_eq!(
         pcbcraft_engine::persistence::encode_documents(editor.session.snapshot().unwrap()).unwrap(),
@@ -339,16 +347,410 @@ impl Editor for OpenEditor {
 
 /// Keep original fixture authoring on the ordinary shared command path.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
-    if command != "project.new" {
+    if !matches!(command, "project.new" | "project.rename" | "edit.undo" | "edit.redo") {
         params["expected_revision"] = json!(session.revision());
     }
     session.apply(command, &params).unwrap();
 }
 
+/// MCP preserves typed removal references and readable messages on live and headless paths.
+#[test]
+fn part_group_removal_refusals_keep_structured_references_through_mcp() {
+    use pcbcraft_engine::part_groups as groups;
+    let mut setup = circuit(2);
+    apply(&mut setup, groups::CREATE, json!({"name":"Assembly"}));
+    let group = setup.project().unwrap().part_groups().groups[0].id;
+    let addresses: Vec<_> = setup.project().unwrap().part_instance_addresses().collect();
+    for part_instance in &addresses {
+        apply(&mut setup, groups::SET_GROUPS, json!({"part_instance":part_instance,"groups":[group]}));
+    }
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut session = Session::default();
+    session.open_snapshot(snapshot.clone());
+    let mut editor = OpenEditor { session, blocked: false };
+    for inspect in [true, false] {
+        let request = json!({"command":groups::REMOVE,"params":{"group":group,"expected_revision":editor.session.revision()},"inspect":inspect});
+        let live_error = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err();
+        let headless_error = headless.call("engine.execute", request.clone()).unwrap_err();
+        assert_eq!(live_error, headless_error);
+        assert_eq!(
+            live_error.message(),
+            format!(
+                "The part group still has members; remove them from the group first or explicitly rebind it before removal. References: {}",
+                addresses.join(", ")
+            )
+        );
+        let references = addresses.iter().map(|part_instance| json!({"kind":"part_membership","part_instance":part_instance})).collect::<Vec<_>>();
+        let payload = json!({"code":"invalid_params","message":live_error.message(),"details":{"references":references}});
+        let result = crate::tools::call_tool(&mut headless, "execute", &request, None);
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["error"], payload);
+        for address in &addresses {
+            assert!(result["content"][0]["text"].as_str().unwrap().contains(address));
+        }
+        let preview =
+            json!({"command":groups::REMOVE,"params":{"group":group,"dry_run":true,"expected_revision":editor.session.revision()},"inspect":inspect});
+        let live_preview = call_editor(&mut editor, &json!({"method":"engine.execute","params":preview})).unwrap();
+        assert_eq!(live_preview, headless.call("engine.execute", preview).unwrap());
+        assert_eq!(live_preview["references"], payload["details"]["references"]);
+        assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    }
+}
+
+/// A synchronous editor host must authorize a rebind after preparing it, too.
+#[test]
+fn live_rebind_denied_by_host_keeps_the_source() {
+    use pcbcraft_engine::{error_codes::ErrorCode, part_groups as groups};
+    for timed in [false, true] {
+        for inspect in [false, true] {
+            let mut session = circuit(2);
+            for name in ["First", "Second", "Redo"] {
+                apply(&mut session, groups::CREATE, json!({"name":name}));
+            }
+            apply(&mut session, "edit.undo", json!({}));
+            let snapshot = session.snapshot().unwrap();
+            let ids = &snapshot.part_groups().groups;
+            let revision = session.revision();
+            let wire = json!({"method":"engine.execute","params":{"command":groups::REMOVE,"inspect":inspect,
+                "params":{"group":ids[0].id,"rebind":ids[1].id,"expected_revision":revision}}});
+            let mut editor = OpenEditor { session, blocked: false };
+            let run = |editor: &mut OpenEditor, grant: bool| {
+                let mut called = false;
+                let authorize = || {
+                    called = true;
+                    if grant { Ok(()) } else { Err(Failure::new(ErrorCode::Cancelled, "denied")) }
+                };
+                let result = if timed {
+                    crate::live::call_editor_with_package_commit_timed(editor, &wire, &mut crate::timing::EditorTiming::default(), authorize)
+                } else {
+                    crate::live::call_editor_with_package_commit(editor, &wire, authorize)
+                };
+                assert!(called);
+                result
+            };
+            let denied = run(&mut editor, false).unwrap_err();
+            assert_eq!(denied.message(), "denied");
+            assert_eq!(editor.session.revision(), revision);
+            assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+            assert!(editor.session.available("edit.undo") && editor.session.available("edit.redo"));
+
+            let reply = run(&mut editor, true).unwrap();
+            assert_eq!(editor.session.revision(), revision + 1);
+            assert_eq!(reply, if inspect { editor.session.inspect() } else { json!({"revision":revision + 1}) });
+            assert_eq!(editor.session.snapshot().unwrap().part_groups().groups.len(), 1);
+            assert!(!editor.session.available("edit.redo"));
+            apply(&mut editor.session, "edit.undo", json!({}));
+            let restored = editor.session.snapshot().unwrap();
+            assert!(restored.part_groups().groups.iter().map(|group| group.id).eq(ids.iter().map(|group| group.id)));
+        }
+    }
+}
+
+/// Exercise the production Remote, authenticated loopback framing, live adapter and final
+/// MCP wrapper, without claiming an OS window. Each finite exchange joins its client and
+/// drops its socket/listener; a missing connection has a bounded acceptance deadline.
+fn remote_tool(editor: &mut OpenEditor, request: &Value) -> Value {
+    remote_reply(request, |authenticated| match call_editor(editor, authenticated) {
+        Ok(value) => json!({"result":value}),
+        Err(error) => json!({"error":error.message(),"code":error.code(),"details":error.details()}),
+    })
+}
+
+/// Run one bounded authenticated exchange with an explicit server reply producer.
+fn remote_reply(request: &Value, dispatch: impl FnOnce(&Value) -> Value) -> Value {
+    use craft_control::loopback::{Listener, Token};
+    use std::{
+        io::ErrorKind,
+        thread,
+        time::{Duration, Instant},
+    };
+    let token = Token::generate().unwrap();
+    let listener = Listener::bind(0).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut remote = crate::live::Remote::new(listener.port().unwrap(), token.secret()).unwrap();
+    thread::scope(|scope| {
+        let client = scope.spawn(|| crate::tools::call_tool(&mut remote, "execute", request, None));
+        let timeout = Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
+        let mut peer = loop {
+            match listener.accept(timeout) {
+                Ok(peer) => break peer,
+                Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => thread::yield_now(),
+                Err(error) => panic!("live fixture could not accept its client: {error}"),
+            }
+        };
+        let authenticated = peer.authenticate(&token).unwrap();
+        assert_eq!(authenticated, json!({"method":"engine.execute","params":request}));
+        peer.send(&dispatch(&authenticated)).unwrap();
+        client.join().unwrap()
+    })
+}
+
+/// Assert both text and structured tool output from the current coded error contract.
+fn tool_error(code: &str, message: &str, details: Value) -> Value {
+    let error = json!({"error":{"code":code,"message":message,"details":details}});
+    json!({"isError":true,"content":[{"type":"text","text":message},{"type":"text","text":error.to_string()}],"structuredContent":error})
+}
+
+/// Arbitrary backend errors retain their own code and details even if the message looks typed.
+#[test]
+fn json_looking_plain_errors_do_not_become_class_refusals() {
+    struct PlainError(String);
+    impl Backend for PlainError {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, Failure> {
+            Err(self.0.clone().into())
+        }
+        fn describe(&self) -> String {
+            "plain error fixture".into()
+        }
+    }
+    for references in [
+        json!([{"kind":"part_membership","part_instance":"component-2"}]),
+        json!([{"kind":"net_assignment","address":{"project":"00000000-0000-0000-0000-000000000001","scope":{"kind":"schematic","id":"00000000-0000-0000-0000-000000000001"},"net":"00000000-0000-0000-0000-000000000002"}}]),
+    ] {
+        let message = json!({"code":"invalid_params","message":"ordinary JSON text","details":{"references":references}}).to_string();
+        let expected = tool_error("unavailable", &message, json!({}));
+        let mut backend = PlainError(message.clone());
+        for command in [pcbcraft_engine::net_classes::REMOVE, pcbcraft_engine::part_groups::REMOVE, "not.a.command"] {
+            let request = json!({"command":command,"params":{},"inspect":false});
+            assert_eq!(crate::tools::call_tool(&mut backend, "execute", &request, None), expected);
+            assert_eq!(remote_reply(&request, |_| json!({"error":message,"code":"unavailable","details":{}})), expected);
+        }
+        for tool in ["list_commands", "describe_command", "inspect_project", "inspect_editor", "cross_probe"] {
+            assert_eq!(crate::tools::call_tool(&mut backend, tool, &json!({"command":"not.a.command"}), None), expected);
+        }
+    }
+}
+
+/// Both typed references survive the real live wire and the final MCP tool wrapper, just as
+/// in headless mode. Oracles come from authored IDs, not either reference collector. Preview,
+/// typed refusal, invalid/stale preview and ordinary non-class errors all preserve both histories.
+#[test]
+fn removal_references_survive_remote_and_headless_final_tool_results() {
+    use pcbcraft_engine::{net_classes as classes, part_groups as groups, persistence::encode_documents};
+    for board in [false, true] {
+        let mut setup = circuit_with_board(4, board);
+        if board {
+            apply(&mut setup, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        }
+        let p = setup.project().unwrap();
+        let scope = if board {
+            let physical = p.board_target().expect("fixture registers a physical board");
+            assert_ne!(physical.board, p.id());
+            json!({"kind":"board","id":physical.board})
+        } else {
+            assert!(p.board_target().is_none());
+            json!({"kind":"schematic","id":p.id()})
+        };
+        assert_eq!(json!(p.net_scope()), scope);
+        let parts: Vec<_> = p.part_instance_addresses().collect();
+        assert_eq!(parts.len(), 4);
+        let pins: Vec<_> = p.symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect();
+        for name in ["Old", "Replacement"] {
+            apply(&mut setup, classes::CREATE, json!({"name":name,"rules":{}}));
+            apply(&mut setup, groups::CREATE, json!({"name":name}));
+        }
+        let p = setup.project().unwrap();
+        let net_class = |name| p.net_classes().definitions.iter().find(|class| class.name == name).unwrap().id;
+        let group = |name| p.part_groups().groups.iter().find(|group| group.name == name).unwrap().id;
+        let (old_class, new_class, old_group, new_group) = (net_class("Old"), net_class("Replacement"), group("Old"), group("Replacement"));
+        for part in &parts {
+            apply(&mut setup, groups::SET_GROUPS, json!({"part_instance":part,"groups":[old_group]}));
+        }
+        // Author two independently assigned networks and merge them. Both parents remain
+        // retained; the new active record and both old records must appear on the wire.
+        let registry = |session: &Session| -> nets::Registry {
+            serde_json::from_value(json!({"records":session.inspect()["project"]["net_registry"]["records"]})).unwrap()
+        };
+        let assigned = |session: &mut Session, net| {
+            let p = session.project().unwrap();
+            let target = json!({"kind":"persistent","project":p.id(),"scope":scope,"net":net});
+            apply(session, nets::SET_CLASSES, json!({"target":target,"classes":[old_class]}));
+        };
+        let initial = registry(&setup);
+        assert_eq!(initial.records.len(), 1);
+        let left = initial.records[0].id;
+        assigned(&mut setup, left);
+        apply(&mut setup, CONNECT_PINS, json!({"from":pins[2],"to":pins[3]}));
+        let right = registry(&setup).records.iter().find(|record| record.id != left).unwrap().id;
+        assigned(&mut setup, right);
+        apply(&mut setup, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]}));
+        let merged = registry(&setup);
+        assert_eq!(merged.records.len(), 3);
+        let current = merged.records.iter().find(|record| matches!(record.state, nets::State::Active {})).unwrap().id;
+        assert_ne!(current, left);
+        assert_ne!(current, right);
+        for parent in [left, right] {
+            assert!(matches!(&merged.record(parent).unwrap().state,
+                nets::State::Retired { reason:nets::Retirement::Merged, successors, .. } if successors == &vec![current]));
+        }
+        let mut addresses: Vec<_> =
+            [left, right, current].into_iter().map(|net| json!({"project":setup.project().unwrap().id(),"scope":scope,"net":net})).collect();
+        for (index, name) in ["VBUS", "GND"].into_iter().enumerate() {
+            apply(
+                &mut setup,
+                pcbcraft_engine::net_labels::ADD,
+                json!({"name":name,"style":"local","x_nm":index as i64*25_400_000,"y_nm":76_200_000}),
+            );
+            let p = setup.project().unwrap();
+            let registry = p.inspect_net_registry().unwrap();
+            let net = registry["nets"].as_array().unwrap().iter().find(|net| net["names"].as_array().unwrap().contains(&json!(name))).unwrap();
+            let address = json!({"project":p.id(),"scope":scope,"net":net["id"]});
+            assert!(address["net"].is_string());
+            let mut target = address.clone();
+            target["kind"] = json!("persistent");
+            apply(&mut setup, nets::SET_CLASSES, json!({"target":target,"classes":[old_class]}));
+            addresses.push(address);
+        }
+        addresses.sort_by_key(|address| address["net"].as_str().unwrap().to_owned());
+        let snapshot = setup.snapshot().unwrap();
+        let mut headless = Headless::with_project(snapshot.clone());
+        let mut session = Session::default();
+        session.open_snapshot(snapshot);
+        let mut editor = OpenEditor { session, blocked: false };
+        // Populate Undo and Redo using real backend edits, not private session-field injection.
+        for name in ["Before", "After"] {
+            let revision = editor.session.revision();
+            let request = json!({"command":"project.rename","inspect":false,"params":{"name":name}});
+            let live = remote_tool(&mut editor, &request);
+            let headless_result = crate::tools::call_tool(&mut headless, "execute", &request, None);
+            assert!(live.get("isError").is_none(), "{live}");
+            assert!(headless_result.get("isError").is_none(), "{headless_result}");
+            assert_eq!(live, headless_result);
+            assert_eq!(editor.session.revision(), revision + 1);
+            assert_eq!(editor.session.inspect()["project"]["name"], name);
+            let inspected = headless.call("project.inspect", json!({})).unwrap();
+            assert_eq!(inspected["revision"], revision + 1);
+            assert_eq!(inspected["project"]["name"], name);
+        }
+        let undo = json!({"command":"edit.undo","inspect":false,"params":{}});
+        let undone = remote_tool(&mut editor, &undo);
+        assert!(undone.get("isError").is_none(), "{undone}");
+        assert_eq!(undone, crate::tools::call_tool(&mut headless, "execute", &undo, None));
+        assert_eq!(editor.session.inspect()["project"]["name"], "Before");
+        assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"]["name"], "Before");
+        assert!(editor.session.available("edit.undo") && editor.session.available("edit.redo"));
+        let before = editor.session.snapshot().unwrap();
+        let docs = encode_documents(before.clone()).unwrap();
+        let inspection = editor.session.inspect();
+        let revision = editor.session.revision();
+        let unchanged = |editor: &OpenEditor, headless: &mut Headless| {
+            assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
+            assert_eq!(encode_documents(editor.session.snapshot().unwrap()).unwrap(), docs);
+            assert_eq!(editor.session.inspect(), inspection);
+            assert_eq!(headless.call("project.inspect", json!({})).unwrap(), inspection);
+            assert!(editor.session.available("edit.undo") && editor.session.available("edit.redo"));
+        };
+        // A real modal owner refuses before document dispatch; it is a plain policy error,
+        // not a synthetic typed class refusal, and must preserve the reachable redo branch.
+        editor.blocked = true;
+        let blocked = json!({"command":classes::REMOVE,"inspect":false,"params":{"class":old_class,"dry_run":true,"expected_revision":revision}});
+        assert_eq!(remote_tool(&mut editor, &blocked), tool_error("unavailable", "finish the dialog", json!({})));
+        unchanged(&editor, &mut headless);
+        editor.blocked = false;
+        for (command, key, source, replacement, references, message, invalid) in [
+            (
+                classes::REMOVE,
+                "class",
+                old_class,
+                new_class,
+                json!(addresses.iter().map(|address| json!({"kind":"net_assignment","address":address})).collect::<Vec<_>>()),
+                "The class has current or retained net assignments; explicitly rebind it before removal.",
+                "Choose a different existing replacement class.",
+            ),
+            (
+                groups::REMOVE,
+                "group",
+                old_group,
+                new_group,
+                json!(parts.iter().map(|part| json!({"kind":"part_membership","part_instance":part})).collect::<Vec<_>>()),
+                "The part group still has members; remove them from the group first or explicitly rebind it before removal.",
+                "Choose a different existing replacement group.",
+            ),
+        ] {
+            let ids: Vec<_> = references
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(
+                    |reference| {
+                        if key == "class" { reference["address"]["net"].as_str().unwrap() } else { reference["part_instance"].as_str().unwrap() }
+                    },
+                )
+                .collect();
+            let readable = format!("{message} References: {}", ids.join(", "));
+            let refusal = tool_error("invalid_params", &readable, json!({"references":references}));
+            for inspect in [false, true] {
+                let request = json!({"command":command,"inspect":inspect,"params":{key:source,"expected_revision":revision}});
+                assert_eq!(remote_tool(&mut editor, &request), refusal);
+                assert_eq!(crate::tools::call_tool(&mut headless, "execute", &request, None), refusal);
+                unchanged(&editor, &mut headless);
+                for rebind in [None, Some(replacement)] {
+                    let mut request = json!({"command":command,"inspect":inspect,"params":{key:source,"dry_run":true,"expected_revision":revision}});
+                    if let Some(rebind) = rebind {
+                        request["params"]["rebind"] = json!(rebind);
+                    }
+                    let live = remote_tool(&mut editor, &request);
+                    assert_eq!(live, crate::tools::call_tool(&mut headless, "execute", &request, None));
+                    assert!(live.get("isError").is_none());
+                    let payload: Value = serde_json::from_str(live["content"][0]["text"].as_str().unwrap()).unwrap();
+                    assert_eq!(payload, json!({"revision":revision,"references":references}));
+                    unchanged(&editor, &mut headless);
+                }
+                for (params, expected) in [
+                    (
+                        json!({key:source,"rebind":source,"dry_run":true,"expected_revision":revision}),
+                        tool_error("invalid_params", invalid, json!({})),
+                    ),
+                    (
+                        json!({key:source,"dry_run":true,"expected_revision":revision+1}),
+                        tool_error(
+                            "stale_revision",
+                            &format!("project changed, inspect the current revision ({revision}) and retry"),
+                            json!({"current_revision":revision}),
+                        ),
+                    ),
+                ] {
+                    let request = json!({"command":command,"inspect":inspect,"params":params});
+                    assert_eq!(remote_tool(&mut editor, &request), expected);
+                    assert_eq!(crate::tools::call_tool(&mut headless, "execute", &request, None), expected);
+                    unchanged(&editor, &mut headless);
+                }
+            }
+        }
+        for inspect in [false, true] {
+            let request = json!({"command":"not.a.command","inspect":inspect,"params":{}});
+            let expected = tool_error("unknown_command", "unknown command `not.a.command`", json!({}));
+            assert_eq!(remote_tool(&mut editor, &request), expected);
+            assert_eq!(crate::tools::call_tool(&mut headless, "execute", &request, None), expected);
+            unchanged(&editor, &mut headless);
+        }
+        // Actual Redo success proves the intervening reads did not silently clear it.
+        let redo = json!({"command":"edit.redo","inspect":false,"params":{}});
+        let redone = remote_tool(&mut editor, &redo);
+        assert!(redone.get("isError").is_none(), "{redone}");
+        assert_eq!(redone, crate::tools::call_tool(&mut headless, "execute", &redo, None));
+        assert_eq!(editor.session.inspect()["project"]["name"], "After");
+        assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"]["name"], "After");
+        let undone = remote_tool(&mut editor, &undo);
+        assert!(undone.get("isError").is_none(), "{undone}");
+        assert_eq!(undone, crate::tools::call_tool(&mut headless, "execute", &undo, None));
+        assert_eq!(editor.session.inspect()["project"]["name"], "Before");
+        assert_eq!(encode_documents(editor.session.snapshot().unwrap()).unwrap(), docs);
+        assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"], inspection["project"]);
+    }
+}
+
 /// Build a meaningful unnamed network through the ordinary numbered authoring path.
 fn circuit(count: usize) -> Session {
+    circuit_with_board(count, false)
+}
+
+/// The board fixture registers a physical board at project creation, never by assuming one.
+fn circuit_with_board(count: usize, board: bool) -> Session {
     let mut session = Session::default();
-    apply(&mut session, "project.new", json!({}));
+    apply(&mut session, "project.new", json!({"create_board":board}));
     for index in 0..count {
         apply(&mut session, PLACE_RESISTOR, json!({"x_nm":index as i64*25_400_000,"y_nm":0}));
     }
@@ -897,6 +1299,53 @@ fn electrical_intent_wire_refuses_repeated_members() {
     assert_ne!(cleared["result"]["isError"], true, "{cleared}");
     assert_eq!(body(&cleared)["revision"], json!(revision + 1), "the refusals published nothing");
     assert_eq!(body(&reply(&mut server, &inspect))["intent"]["working_voltage"], Value::Null);
+}
+
+/// `nets.propose_pairs` appears in live and headless catalogs, returns the exact same review list
+/// with `inspect: false` or `true` in edit and read-only sessions, respects modal refusal, and
+/// leaves revision and snapshot untouched.
+#[test]
+fn pair_proposal_shares_live_headless_and_read_only_mcp_behavior() {
+    use pcbcraft_engine::{SessionScope, net_labels};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({}));
+    for (index, name) in ["CLK_P", "CLK_N", "SOLO_P"].into_iter().enumerate() {
+        apply(&mut setup, net_labels::ADD, json!({"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":0}));
+        let id = setup.project().unwrap().net_labels().last().unwrap().object_id();
+        apply(&mut setup, nets::PROMOTE, json!({"anchor":{"net_label":id}}));
+    }
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut read_only = Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()));
+    let mut live_session = Session::default();
+    live_session.open_snapshot(snapshot.clone());
+    let revision = live_session.revision();
+    let mut editor = OpenEditor { session: live_session, blocked: false };
+
+    let live_commands = call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap();
+    assert!(live_commands.as_array().unwrap().iter().any(|c| c["id"] == nets::PROPOSE_PAIRS));
+    let headless_commands = headless.call("engine.commands", json!({})).unwrap();
+    assert!(headless_commands.as_array().unwrap().iter().any(|c| c["id"] == nets::PROPOSE_PAIRS));
+
+    for inspect in [false, true] {
+        let params = json!({"command":nets::PROPOSE_PAIRS,"inspect":inspect,"params":{"expected_revision":revision}});
+        let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap();
+        let edit = headless.call("engine.execute", params.clone()).unwrap();
+        let ro = read_only.call("engine.execute", params).unwrap();
+        assert_eq!(live, edit);
+        assert_eq!(live, ro);
+        assert_eq!(live["revision"], revision);
+        assert_eq!(live["pair_proposal"]["pairs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(live["pair_proposal"]["pairs"][0]["name"], "CLK");
+        assert_eq!(live["pair_proposal"]["skipped"].as_array().map(Vec::len), Some(1));
+        assert_eq!(live["pair_proposal"]["skipped"][0]["reason"], "missing_partner");
+    }
+
+    editor.blocked = true;
+    let params = json!({"command":nets::PROPOSE_PAIRS,"inspect":false,"params":{"expected_revision":revision}});
+    assert_eq!(call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap_err().code(), "unavailable");
+    assert_eq!(editor.session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
 }
 
 /// Track capacity reports the same per-segment result through live and headless
@@ -1627,4 +2076,108 @@ fn create_pair_replies_with_the_record_in_live_and_headless() {
         assert_eq!((reply["pair"]["positive"].clone(), reply["pair"]["negative"].clone()), (positive.clone(), negative.clone()));
         assert!(reply["pair"].get("state").is_none());
     }
+}
+
+/// Part-field candidate previews publish the same constrained field/pattern schemas on live and
+/// headless adapters, respect modal guards, refuse malformed inputs identically without mutating
+/// state, and return matching part instances with their group sets when inspection is off.
+#[test]
+fn part_group_field_preview_keeps_live_and_headless_payload() {
+    use pcbcraft_engine::{error_codes::ErrorCode, part_groups as groups};
+    let mut setup = circuit(2);
+    let part_instance = setup.project().unwrap().part_instance_addresses().next().unwrap();
+    let symbol = setup.project().unwrap().symbols().iter().find(|sym| sym.component_id() == part_instance).unwrap().id();
+    let part = setup.project().unwrap().components().find(|p| p.id() == part_instance).unwrap();
+    let (reference, value, mut metadata) = (part.reference().to_owned(), part.value().to_owned(), part.metadata.clone());
+    metadata.fields.insert(
+        pcbcraft_engine::schematic::fields::new_id().unwrap(),
+        pcbcraft_engine::schematic::fields::Field { name: "Rating".into(), value: "HV\"界\\".into() },
+    );
+    apply(&mut setup, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":value,"metadata":metadata}));
+    apply(&mut setup, groups::CREATE, json!({"name":"HighVoltage"}));
+    let group = setup.project().unwrap().part_groups().groups[0].id;
+    apply(&mut setup, groups::SET_GROUPS, json!({"part_instance":part_instance,"groups":[group]}));
+
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut session = Session::default();
+    session.open_snapshot(snapshot.clone());
+    let revision = session.revision();
+    let mut editor = OpenEditor { session, blocked: false };
+    let command = groups::FIND_GROUP_CANDIDATES;
+
+    let catalogs = [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap()];
+    for catalog in catalogs {
+        let entry = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == command).unwrap();
+        let field_schema = &entry["params"]["properties"]["field"];
+        assert_eq!(field_schema["minLength"], 1);
+        assert_eq!(field_schema["maxLength"], 64);
+        assert!(field_schema["pattern"].as_str().unwrap().ends_with("(?![\\s\\S])"));
+        let pattern_schema = &entry["params"]["properties"]["pattern"];
+        assert_eq!(pattern_schema["minLength"], 1);
+        assert_eq!(pattern_schema["maxLength"], 200);
+        assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])");
+    }
+
+    let request = json!({"command":command,"inspect":false,"params":{"field":"Rating","pattern":"HV*"}});
+    editor.blocked = true;
+    let blocked = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err();
+    assert_eq!(blocked.code(), ErrorCode::Unavailable.as_str());
+    assert!(blocked.message().contains("dialog"));
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    assert_eq!(editor.session.revision(), revision);
+    editor.blocked = false;
+
+    for bad_params in [
+        json!({"field":"","pattern":"HV*"}),
+        json!({"field":" Rating","pattern":"HV*"}),
+        json!({"field":"Rating\u{3000}","pattern":"HV*"}),
+        json!({"field":"Rat\u{85}ing","pattern":"HV*"}),
+        json!({"field":"Rating","pattern":""}),
+        json!({"field":"Rating","pattern":"HV\n"}),
+    ] {
+        let bad = json!({"command":command,"inspect":false,"params":bad_params});
+        let live_err = call_editor(&mut editor, &json!({"method":"engine.execute","params":bad})).unwrap_err();
+        let headless_err = headless.call("engine.execute", bad).unwrap_err();
+        assert_eq!(live_err.code(), ErrorCode::InvalidParams.as_str());
+        assert_eq!(headless_err.code(), ErrorCode::InvalidParams.as_str());
+        assert_eq!(live_err.message(), headless_err.message());
+        assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+        assert_eq!(editor.session.revision(), revision);
+    }
+
+    for field in ["\u{feff}Rating", "Rating\u{feff}", "Rat\u{3000}ing"] {
+        let query = json!({"command":command,"inspect":false,"params":{"field":field,"pattern":"*"}});
+        let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":query})).unwrap();
+        assert_eq!(live, headless.call("engine.execute", query).unwrap());
+        assert_eq!(live["candidates"], json!([]));
+    }
+    let result = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    assert_eq!(result, headless.call("engine.execute", request.clone()).unwrap());
+    assert_eq!(result["revision"], json!(revision));
+    assert_eq!(result["field"], "Rating");
+    assert_eq!(result["pattern"], "HV*");
+    assert_eq!(result["candidates"], json!([{"part_instance":part_instance,"value":"HV\"界\\","groups":[group]}]));
+    assert!(result.get("project").is_none());
+
+    let wire = json!({"method":"engine.execute","params":request});
+    let frame_len = serde_json::to_vec(&crate::live::success_reply(&wire, result.clone())).unwrap().len();
+    let before = editor.session.inspect();
+    for timed in [false, true] {
+        let mut run = |limit| {
+            let authorize = || panic!("preview requested a commit");
+            if timed {
+                crate::live::call_editor_with_commit_limit_timed(&mut editor, &wire, limit, &mut crate::timing::EditorTiming::default(), authorize)
+            } else {
+                crate::live::call_editor_with_commit_limit(&mut editor, &wire, limit, authorize)
+            }
+        };
+        assert_eq!(run(frame_len).unwrap(), result);
+        let error = run(frame_len - 1).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
+        assert!(error.message().contains("narrower"));
+    }
+    assert_eq!(before, editor.session.inspect());
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    assert_eq!(editor.session.revision(), revision);
 }
