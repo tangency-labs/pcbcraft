@@ -133,7 +133,7 @@ class SchemaTypes:
         if not fields:
             return f"Record<string, {self.render(additional, root)}>"
         variants = list(self.tagged_fields(schema, root)) if additional is True else []
-        if variants:
+        if variants or schema.get("additionalProperties") is True:
             fields.append("[key: string]: unknown;")
         record = "{\n" + indent("\n".join(fields), "  ") + "\n}"
         return combine([record, *variants], "&")

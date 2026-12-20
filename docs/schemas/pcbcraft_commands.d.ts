@@ -5413,6 +5413,7 @@ export interface CommandSignatures {
         "limit": number;
         "value": number;
       };
+      [key: string]: unknown;
     };
     "reason": string;
     "replaces"?: string;

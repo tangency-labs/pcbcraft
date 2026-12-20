@@ -12,6 +12,15 @@ const target = { part: "component-1", terminal: "A" };
 client["part_instances.set_pin_function"]({ expected_revision: 1, target, function: null });
 client["parameter.set"]({ expected_revision: 1, scope: "project", name: "A", value: null });
 client["window.set_ribbon_tab"]({ window: 1, tab: "view" });
+const waiver = { board: "27b22cbc-faea-4fb3-8cd5-2fa4a5415385", expected_revision: 1, reason: "Reviewed" };
+client["pcb.waive_finding"]({
+  ...waiver,
+  finding: { kind: "short", items: ["a", "b"], at: { x_nm: 0, y_nm: 0 }, message: "Short", nets: [] },
+});
+// @ts-expect-error extra display fields do not replace required items
+client["pcb.waive_finding"]({ ...waiver, finding: { kind: "short", at: { x_nm: 0, y_nm: 0 }, message: "Short" } });
+// @ts-expect-error only the finding is open, not its coordinates
+client["pcb.waive_finding"]({ ...waiver, finding: { kind: "short", items: ["a"], at: { x_nm: 0, y_nm: 0, z_nm: 0 } } });
 const edit = { document: 1, expected_revision: 1 };
 client["app.library_edit"]({ ...edit, action: { operation: "generate_courtyard", clearance_nm: 1000 } });
 client["app.library_edit"]({ ...edit, action: { operation: "edit_pins", changes: [{}] } });
