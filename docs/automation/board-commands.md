@@ -164,6 +164,8 @@ includes `test_point` on marked pads and vias, and native save/reopen preserves
 it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
 or generate a fixture report. On a board with relations, changing test-point marks
 is a metadata-only edit and is never refused as `affected_short`.
+In the editor, [Properties and the canvas context menu](../pcb/test-points.md#mark-a-single-pad-or-via)
+use this command.
 [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
 
@@ -288,6 +290,11 @@ The rules, in this order, are:
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
+- `pin_conflict`: `result.pin_conflict_check` evaluates pin-type and
+  hierarchical-interface conflicts from connection-kind counts against the
+  [pin-type conflict table](../schematic/erc-pin-conflict-table.md), with exact
+  totals and bounded participating-endpoint lists. A conflicting driver pair can
+  appear here as a cell and in `multiply_driven` as part of the net summary.
 
 Two runs on one revision return identical bytes.
 
