@@ -26,6 +26,7 @@ pub mod hierarchy;
 pub mod id_entropy;
 #[cfg(test)]
 mod identity_tests;
+pub mod inspection_page;
 pub mod instances;
 pub mod kicad_import;
 pub mod library;
@@ -8511,6 +8512,10 @@ pub struct Session {
     /// Revision at the latest file adoption. View bindings use it to distinguish reopening the
     /// same persistent project from an edit or undo within the current history.
     history_root_revision: u64,
+    /// Lazily allocated cursor authority, renewed at file opens, closes and save metadata adoption.
+    inspection_opening: OnceLock<Result<uuid::Uuid, CommandError>>,
+    /// One disposable serialized project summary for paged `kind: "summary"` reads; never retained by history snapshots.
+    inspection_summary_cache: std::sync::Mutex<Option<inspection_page::CachedSummary>>,
     /// One runtime-only review capability; never serialized or counted as an authored edit.
     update_plan: Option<board::relations::ReviewSlot>,
     relation_stage: board::relations::RelationStage,
@@ -8563,6 +8568,8 @@ impl Default for Session {
             local_history_step: None,
             revision: 0,
             history_root_revision: 0,
+            inspection_opening: OnceLock::new(),
+            inspection_summary_cache: std::sync::Mutex::new(None),
             update_plan: None,
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
@@ -8636,6 +8643,8 @@ impl Session {
         self.erc = None;
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
+        self.inspection_opening = OnceLock::new();
+        self.inspection_summary_cache = std::sync::Mutex::new(None);
         self.project = Some(project);
         self.undo.clear();
         self.redo.clear();
@@ -8667,6 +8676,8 @@ impl Session {
         self.redo.clear();
         self.local_history_step = None;
         self.clearance_cache = std::sync::Mutex::new(None);
+        self.inspection_opening = OnceLock::new();
+        self.inspection_summary_cache = std::sync::Mutex::new(None);
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
@@ -8739,6 +8750,8 @@ impl Session {
             }
         }
         if changed {
+            self.inspection_opening = OnceLock::new();
+            self.inspection_summary_cache = std::sync::Mutex::new(None);
             if prior
                 .as_ref()
                 .zip(self.project.as_ref())
@@ -12328,6 +12341,7 @@ impl Session {
     fn publish_change_checked<E>(&mut self, project: Arc<Project>, highest: u64, check: impl FnOnce(&Self) -> Result<(), E>) -> Result<(), E> {
         let update_plan = self.update_plan.take();
         let setup_preview = self.setup_preview.take();
+        let inspection_summary_cache = self.inspection_summary_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let redo = std::mem::take(&mut self.redo);
         let revision = self.revision;
         let previous = self.project.replace(project);
@@ -12341,6 +12355,7 @@ impl Session {
             self.redo = redo;
             self.update_plan = update_plan;
             self.setup_preview = setup_preview;
+            *self.inspection_summary_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = inspection_summary_cache;
             return Err(error);
         }
         let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
@@ -12391,6 +12406,7 @@ impl Session {
             Some(HistoryEntry::Project(state)) => {
                 self.update_plan = None;
                 self.setup_preview = None;
+                self.inspection_summary_cache = std::sync::Mutex::new(None);
                 let prior = std::mem::replace(&mut self.project, state);
                 if let (Some(project), Some(previous)) = (&self.project, &prior)
                     && previous.same_document(project)
