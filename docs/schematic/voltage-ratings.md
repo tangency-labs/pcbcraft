@@ -68,7 +68,9 @@ A part is listed as not checked, and never counted as within its limit, when:
 | `out_of_range` | A voltage is too large to compare exactly. |
 
 A part with one voltage over its limit is a finding even if other voltages are
-unknown.
+unknown. It is then also listed as not checked, with the first pair of nets it
+could not compare. A [waiver](erc-waivers.md) of the finding accepts only the
+compared voltage, so the part stays listed as not checked.
 
 The check does not cover the supply input ranges of device terminals, or
 substitute parts in assembly variants.

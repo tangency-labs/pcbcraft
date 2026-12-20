@@ -31,7 +31,13 @@ pcbcraft-cli check board.pc --drc --fail-on warning --json report.json
 
 ERC findings are errors or warnings; an unconnected pin, for example, is a
 warning. Every DRC finding is an error, including one saying that part of the
-check could not run.
+check could not run. [Waived ERC findings](../schematic/erc-waivers.md) do not
+count; the summary says how many there are.
+
+Waivers are saved in the project, in the `erc_waivers` list of `project.json`,
+so a pull request that adds one shows it in its diff. Review those lines like
+any other design change. To fail on waived findings as well, read `erc.waived`
+in the JSON report: it lists every waived finding with its `severity`.
 
 Without either option, a project without a board is checked by ERC alone, and
 the summary says so. Asking for `--drc` on such a project fails with status 1,
@@ -98,6 +104,8 @@ jobs:
           sudo apt-get install --yes "$RUNNER_TEMP/pcbcraft-linux-x86_64.deb"
       - name: Run ERC and DRC
         run: pcbcraft-cli check board.pc --json "$RUNNER_TEMP/report.json"
+      - name: Refuse waived ERC errors
+        run: jq -e '[.erc.waived[]? | select(.finding.severity == "error")] | length == 0' "$RUNNER_TEMP/report.json"
       - name: Write the fabrication files
         run: pcbcraft-cli export board.pc "Fabrication" "$RUNNER_TEMP/fabrication.zip"
       - uses: actions/upload-artifact@v4
@@ -108,3 +116,10 @@ jobs:
             ${{ runner.temp }}/report.json
             ${{ runner.temp }}/fabrication.zip
 ```
+
+The check honours waivers saved in the project, so a pull request could add a
+waiver for the only error that would otherwise stop the export. The
+`Refuse waived ERC errors` step stops the job before the export when any waived
+ERC finding is an error, whoever added the waiver. Leave it out if waivers in
+pull requests need an approval that your repository already enforces before
+this job runs.

@@ -1451,3 +1451,31 @@ fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
     h.get_by_label("No-connect markers: 0 · Findings: 0");
     h.get_by_label("No problems found.");
 }
+
+/// A run whose only finding a waiver accepts says how many findings were waived instead of
+/// claiming that nothing was found.
+#[test]
+fn erc_dialog_counts_waived_findings_instead_of_no_problems() {
+    use pcbcraft_engine::{erc, hierarchy::ADD_LABEL, sheets::CREATE_SHEET};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    app.run(erc::RUN, &json!({}));
+    let key = app.session.erc_report().unwrap().0.hierarchy_pairing().unwrap().findings[0].key.clone();
+    app.run(
+        erc::waivers::WAIVE,
+        &json!({"finding": {"key": key}, "reason": "Driven by the test fixture", "expected_revision": app.session.revision()}),
+    );
+    assert_eq!(app.message, None);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    assert!(h.query_by_label("No problems found.").is_none(), "an accepted finding is still reported");
+    assert_eq!(h.state().session.erc_report().unwrap().0.waived[0].reason, "Driven by the test fixture");
+}

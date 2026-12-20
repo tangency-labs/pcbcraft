@@ -13,11 +13,14 @@
 //! nets whose drivers conflict ([`multiply_driven::check`]). The sixth checks per-net pin-type and
 //! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
 //! voltage ratings with declared net voltages ([`voltage_rating::check`]).
+//! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
+//! `schematic.check_no_connects` ignores waivers and still reports them.
 
 use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use waivers::{Screen, StaleWaiver, Waived};
 
 mod budget;
 pub mod conflict_table;
@@ -27,6 +30,7 @@ mod net_pins;
 pub mod pin_conflict;
 pub mod undriven_input;
 pub mod voltage_rating;
+pub mod waivers;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -40,13 +44,19 @@ pub struct Rule {
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, u64) -> RuleResult,
+    evaluate: fn(&Project, u64, &mut Screen) -> RuleResult,
 }
 
 impl Rule {
-    /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
+    /// Evaluate only this rule on `project`, stamped with `revision`, with every finding counted,
+    /// waived or not. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        (self.evaluate)(project, revision)
+        self.screened(project, revision, &mut Screen::default())
+    }
+
+    /// Evaluate this rule, leaving out the findings `screen` covers. Read-only.
+    pub(crate) fn screened(&self, project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+        (self.evaluate)(project, revision, screen)
     }
 }
 
@@ -81,36 +91,38 @@ pub fn rules() -> &'static [Rule] {
 }
 
 /// Reuse the existing focused evaluator; its report, keys and limits are unchanged.
-fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::NoConnectCheck(project.check_no_connects(revision))
+fn no_connect_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::NoConnectCheck(project.screen_no_connects(revision, screen))
 }
 
 /// Evaluate every sheet's buses and entries; the revision is stamped by the report.
-fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
-    RuleResult::BusCheck(project.check_buses())
+fn bus_rule(project: &Project, _revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::BusCheck(project.check_buses(screen))
 }
 
 /// Report hierarchical labels on sheets without a parent placement across the project.
-fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
+fn hierarchy_pairing_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::HierarchyPairing(hierarchy_pairing::screen(project, revision, screen))
 }
 
-fn undriven_input_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::UndrivenInputCheck(undriven_input::check(project, revision))
+/// Report nets with an input pin and no driver.
+fn undriven_input_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::UndrivenInputCheck(undriven_input::screen(project, revision, screen))
 }
 
-fn multiply_driven_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision))
+/// Report nets whose drivers conflict.
+fn multiply_driven_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::MultiplyDrivenCheck(multiply_driven::screen(project, revision, screen))
 }
 
 /// Evaluate per-net pin-type and hierarchical-interface conflicts against the default table.
-fn pin_conflict_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::PinConflictCheck(project.check_pin_conflicts(revision))
+fn pin_conflict_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::PinConflictCheck(project.screen_pin_conflicts(revision, &ConflictTable::defaults(), screen))
 }
 
 /// Compare the parts of every category with a rating rule.
-fn voltage_rating_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::VoltageRating(voltage_rating::check(project, revision))
+fn voltage_rating_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen))
 }
 
 /// The output of one rule, in that rule's existing result shape.
@@ -248,7 +260,17 @@ pub struct Report {
     pub project: uuid::Uuid,
     pub revision: u64,
     pub rules: Vec<RuleRun>,
+    /// Findings that count: those a waiver covers are only in `waived`.
     pub total_findings: usize,
+    /// Accepted findings with their reasons, in rule order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waived: Vec<Waived>,
+    /// Whether `waived` leaves out entries, or places of a pin, to keep the report within one reply.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waived_truncated: bool,
+    /// Waivers whose finding changed or is gone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_waivers: Vec<StaleWaiver>,
 }
 
 /// Whether a report describes the project as it is now.
@@ -309,17 +331,20 @@ impl Report {
     }
 }
 
-/// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
+/// Evaluate every registered rule on `project`, stamped with `revision`, and apply its waivers.
+/// Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
+    let mut screen = Screen::new(project.erc_waivers());
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = rule.evaluate(project, revision);
+            let result = rule.screened(project, revision, &mut screen);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-    let mut report = Report { project: project.id(), revision, rules, total_findings };
+    let (waived, stale_waivers) = screen.finish();
+    let mut report = Report { project: project.id(), revision, rules, total_findings, waived, waived_truncated: false, stale_waivers };
     budget::fit(&mut report, budget::MAX_FRAME_BYTES);
     report
 }

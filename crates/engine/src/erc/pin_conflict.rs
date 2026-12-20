@@ -16,6 +16,7 @@
 //! another sheet cannot join local groups.
 
 use super::conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind};
+use super::waivers::{self, Screen};
 use crate::no_connect::Appearance;
 use crate::schematic::Point;
 use crate::{Project, SheetTarget, WireEndpoint};
@@ -181,6 +182,8 @@ struct NetContext<'a> {
     net_name: &'a str,
     sheet: Option<SheetTarget>,
     scope_key: &'a str,
+    /// What a waiver of a conflict on this net depends on; empty unless `screen` watches for one.
+    circuit: &'a [String],
 }
 
 impl Project {
@@ -193,6 +196,11 @@ impl Project {
     /// Evaluate pin-type and hierarchical-interface conflicts on every electrical net against
     /// `table` using per-net connection-kind counts (no pin-pair enumeration). Read-only.
     pub fn check_pin_conflicts_with_table(&self, revision: u64, table: &ConflictTable) -> Report {
+        self.screen_pin_conflicts(revision, table, &mut Screen::default())
+    }
+
+    /// The same check, leaving the findings `screen` covers out of the list and every total.
+    pub(crate) fn screen_pin_conflicts(&self, revision: u64, table: &ConflictTable, screen: &mut Screen) -> Report {
         let electrical = self.borrowed_electrical_connectivity();
         let net_ids = self.persistent_net_ids().unwrap_or_default();
 
@@ -325,6 +333,7 @@ impl Project {
             }
             checked_nets.insert(net_index);
 
+            let circuit = if screen.watches() { self.conflict_circuit(electrical.net_names(net_index), &pins, &BTreeMap::new()) } else { Vec::new() };
             let mut buckets: [KindBucket; ConnectionKind::COUNT] = std::array::from_fn(|_| KindBucket::default());
             for ((part_ordinal, pin_index), appearances) in pins {
                 if let Some(member) = self.pin_member(part_ordinal, pin_index, appearances)
@@ -347,8 +356,8 @@ impl Project {
                     format!("terminal/component-{first_part}/{terminal}")
                 }
             };
-            let context = NetContext { net_id, net_name: &net_name, sheet: None, scope_key: &scope_key };
-            evaluate_buckets(&mut report, table, &buckets, 0..PIN_KIND_COUNT, 0..PIN_KIND_COUNT, &context);
+            let context = NetContext { net_id, net_name: &net_name, sheet: None, scope_key: &scope_key, circuit: &circuit };
+            evaluate_buckets(&mut report, screen, table, &buckets, 0..PIN_KIND_COUNT, 0..PIN_KIND_COUNT, &context);
         }
 
         // Pass 2: sheet-local pin x interface and interface x interface conflicts.
@@ -371,6 +380,8 @@ impl Project {
             };
             checked_nets.insert(net_index);
 
+            let circuit =
+                if screen.watches() { self.conflict_circuit(electrical.net_names(net_index), &data.pins, &data.interfaces) } else { Vec::new() };
             let mut buckets: [KindBucket; ConnectionKind::COUNT] = std::array::from_fn(|_| KindBucket::default());
             for ((part_ordinal, pin_index), appearances) in data.pins {
                 if let Some(member) = self.pin_member(part_ordinal, pin_index, appearances)
@@ -389,13 +400,30 @@ impl Project {
             let net_name = electrical.net_name(net_index);
             // Distinct local groups can share the same global net ID.
             let scope_key = format!("sheet/{sheet_id}/interface/{}", first_iface.key_token());
-            let context = NetContext { net_id, net_name: &net_name, sheet: Some(data.target), scope_key: &scope_key };
-            evaluate_buckets(&mut report, table, &buckets, 0..ConnectionKind::COUNT, PIN_KIND_COUNT..ConnectionKind::COUNT, &context);
+            let context = NetContext { net_id, net_name: &net_name, sheet: Some(data.target), scope_key: &scope_key, circuit: &circuit };
+            evaluate_buckets(&mut report, screen, table, &buckets, 0..ConnectionKind::COUNT, PIN_KIND_COUNT..ConnectionKind::COUNT, &context);
         }
 
         report.nets_checked = checked_nets.len();
         report.truncated = report.total_findings > report.findings.len() || report.findings.iter().any(|finding| finding.members_truncated);
         report
+    }
+
+    /// What a waiver of a conflict depends on: the names of the net, and every pin and interface
+    /// evaluated on it with its kind. Part references, positions and the order of pins in a symbol
+    /// are left out.
+    fn conflict_circuit(&self, names: &[String], pins: &PinAppearances, interfaces: &BTreeMap<InterfaceOrder, Member>) -> Vec<String> {
+        let mut members: Vec<String> = pins
+            .keys()
+            .filter_map(|&(part_ordinal, pin_index)| {
+                let part = self.components.get(&part_ordinal)?;
+                let pin = part.definition.pins().get(pin_index)?;
+                Some(format!("{}/{} {}", part.id(), pin.number, self.effective_pin(part, pin).1.as_str()))
+            })
+            .chain(interfaces.iter().map(|(order, member)| format!("{} {}", order.key_token(), member.kind.as_str())))
+            .collect();
+        members.sort();
+        waivers::counted(names, members)
     }
 
     /// Build a canonical pin [`Member`] from a logical component terminal and its appearances.
@@ -420,6 +448,7 @@ impl Project {
 /// `second in second_range` and `first <= second`, strictly from per-kind counts.
 fn evaluate_buckets(
     report: &mut Report,
+    screen: &mut Screen,
     table: &ConflictTable,
     buckets: &[KindBucket; ConnectionKind::COUNT],
     first_range: std::ops::Range<usize>,
@@ -456,51 +485,62 @@ fn evaluate_buckets(
                 continue;
             }
 
+            let pair = ConflictPair::new(first_kind, second_kind);
+            let cell = pair.key();
+            let key = format!("{RULE_ID}/{}/{cell}", context.scope_key);
+            let finding = || conflict_finding(pair, severity, key.clone(), first_bucket, second_bucket, context);
+            if screen.covers(&key, None, || context.circuit.to_vec(), || waivers::Finding::PinConflict(finding())) {
+                continue;
+            }
+
             report.total_findings += 1;
             match severity {
                 ConflictSeverity::Error => report.error_count += 1,
                 ConflictSeverity::Warning => report.warning_count += 1,
                 ConflictSeverity::Ok => {}
             }
-
-            if report.findings.len() >= MAX_FINDINGS {
-                continue;
+            if report.findings.len() < MAX_FINDINGS {
+                report.findings.push(finding());
             }
-
-            let pair = ConflictPair::new(first_kind, second_kind);
-            let cell = pair.key();
-            let (first_count, second_count, total_members, members) = if first_idx == second_idx {
-                let members: Vec<Member> = first_bucket.members.iter().take(MAX_FINDING_MEMBERS).cloned().collect();
-                (first_bucket.count, first_bucket.count, first_bucket.count, members)
-            } else {
-                let half = MAX_FINDING_MEMBERS / 2;
-                let take_first = first_bucket.members.len().min(half + (MAX_FINDING_MEMBERS - half).saturating_sub(second_bucket.members.len()));
-                let take_second = second_bucket.members.len().min(MAX_FINDING_MEMBERS.saturating_sub(take_first));
-                let mut members = Vec::with_capacity(take_first + take_second);
-                members.extend(first_bucket.members.iter().take(take_first).cloned());
-                members.extend(second_bucket.members.iter().take(take_second).cloned());
-                (first_bucket.count, second_bucket.count, first_bucket.count + second_bucket.count, members)
-            };
-            let members_truncated = total_members > members.len();
-
-            report.findings.push(Finding {
-                key: format!("{RULE_ID}/{}/{cell}", context.scope_key),
-                rule: RULE_ID,
-                severity,
-                cell,
-                first_kind: pair.first(),
-                second_kind: pair.second(),
-                net_id: context.net_id,
-                net: context.net_name.to_owned(),
-                sheet: context.sheet,
-                reason: ConflictTable::default_reason(pair.first(), pair.second()),
-                first_count,
-                second_count,
-                total_members,
-                members_truncated,
-                members,
-            });
         }
+    }
+}
+
+/// Describe the conflict of one table cell on a net, with a bounded sample of its members. For a
+/// diagonal cell both buckets are the same one, and its members are listed once.
+fn conflict_finding(
+    pair: ConflictPair,
+    severity: ConflictSeverity,
+    key: String,
+    first: &KindBucket,
+    second: &KindBucket,
+    context: &NetContext<'_>,
+) -> Finding {
+    let (total_members, members) = if pair.first() == pair.second() {
+        (first.count, first.members.clone())
+    } else {
+        let half = MAX_FINDING_MEMBERS / 2;
+        let take_first = first.members.len().min(half + (MAX_FINDING_MEMBERS - half).saturating_sub(second.members.len()));
+        let take_second = second.members.len().min(MAX_FINDING_MEMBERS.saturating_sub(take_first));
+        let members = first.members.iter().take(take_first).chain(second.members.iter().take(take_second)).cloned().collect();
+        (first.count + second.count, members)
+    };
+    Finding {
+        key,
+        rule: RULE_ID,
+        severity,
+        cell: pair.key(),
+        first_kind: pair.first(),
+        second_kind: pair.second(),
+        net_id: context.net_id,
+        net: context.net_name.to_owned(),
+        sheet: context.sheet,
+        reason: ConflictTable::default_reason(pair.first(), pair.second()),
+        first_count: first.count,
+        second_count: second.count,
+        total_members,
+        members_truncated: total_members > members.len(),
+        members,
     }
 }
 

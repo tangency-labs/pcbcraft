@@ -582,6 +582,8 @@ fn schematic_cases(coverage: &mut Coverage) {
     let buses = seed(&mut s, "schematic.place_bus_entry", json!({"x_nm":2_540_000,"y_nm":-25_400_000,"direction":"down_right"}));
     let bus = buses["project"]["schematic"]["buses"][0]["id"].clone();
     let entry = buses["project"]["schematic"]["bus_entries"][0]["id"].clone();
+    let erc = s.execute("schematic.run_erc", &json!({})).unwrap();
+    let open_pin = json!({"key":erc["erc_report"]["rules"][0]["result"]["no_connect_check"]["findings"][0]["key"]});
     let project = s.project().unwrap();
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
@@ -683,6 +685,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.set_net_label", Edit, json!({"id":label,"name":"RESET","style":"local","x_nm":0,"y_nm":10_160_000,"expected_revision":null})),
             ("schematic.set_symbol_fields", Edit, json!({"symbol":a,"reference":"R10","value":"2k2","expected_revision":null})),
             ("schematic.set_no_connect", Edit, json!({"target":unused_pin,"marked":true,"expected_revision":null})),
+            ("schematic.waive_erc_finding", Edit, json!({"finding":open_pin,"reason":"Not used","expected_revision":null})),
             ("schematic.set_wires_locked", Edit, json!({"items":{"symbols":[],"wires":[wire]},"locked":true,"expected_revision":null})),
             ("sheet.rename", Edit, json!({"sheet":sheet,"name":"Control","expected_revision":null})),
             ("sheet.set_page", Edit, json!({"sheet":sheet,"paper":"a3","orientation":"portrait","expected_revision":null})),
@@ -694,6 +697,10 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("comment.set_resolved", EditReport("comment"), json!({"comment":comment,"resolved":true,"expected_revision":null})),
         ],
     );
+    let mut waived = Session::default();
+    waived.open_snapshot(s.snapshot().unwrap());
+    seed(&mut waived, "schematic.waive_erc_finding", json!({"finding":open_pin,"reason":"Not used"}));
+    coverage.run(&waived, &[("schematic.remove_erc_waiver", Edit, json!({"finding":open_pin,"expected_revision":null}))]);
     // Run history commands against history created by the adapters, not the fixture session.
     let mut pair = Pair::open(&s);
     let initial = pair.inspect();

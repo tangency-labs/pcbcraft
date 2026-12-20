@@ -259,12 +259,17 @@ project data, revision or undo history. A successful run returns `revision`,
 `status` (set to `"current"`) and `erc_report`.
 
 The `erc_report` object contains `project`, the `revision` it ran on,
-`total_findings` and a `rules` array. Each entry has a stable `rule` id,
+`total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
+are left out of the rules and the counts; the report lists them in `waived` and
+waivers that no longer apply in `stale_waivers`, both omitted when empty. Each rule has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
 The rules, in this order, are:
 
 - `no_connect`: `result.no_connect_check` matches what `schematic.check_no_connects`
-  returns under that key.
+  returns under that key, except that waived findings are left out of its lists and
+  counts and appear in `waived`. `schematic.check_no_connects` ignores waivers, so use
+  it when a decision must count every no-connect finding; use `schematic.run_erc`
+  for the result after accepted findings.
 - `bus`: `result.bus_check` lists bus and bus entry findings with `key`, `rule`,
   `severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
   any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
@@ -298,7 +303,9 @@ The rules, in this order, are:
   declared net voltages, for the part categories that have a
   [rating rule](../schematic/voltage-ratings.md). `findings` lists the parts over
   their limit, `not_checked` the parts that could not be compared, each with a
-  `reason`. Unchecked parts do not count as findings or as passes.
+  `reason`. Unchecked parts do not count as findings or as passes. A part over its
+  limit with a pair of nets that could not be compared is in both lists (or in
+  `waived` and `not_checked`).
 
 Two runs on one revision return identical bytes.
 

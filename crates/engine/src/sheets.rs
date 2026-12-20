@@ -287,6 +287,8 @@ pub fn scoped_command(id: &str) -> bool {
                 | crate::erc::REPORT
                 | crate::erc::voltage_rating::SET
                 | crate::erc::voltage_rating::INSPECT
+                | crate::erc::waivers::WAIVE
+                | crate::erc::waivers::REMOVE
                 | crate::schematic::overlaps::CHECK
                 | crate::schematic::replace_text::REPLACE_TEXT
         ))

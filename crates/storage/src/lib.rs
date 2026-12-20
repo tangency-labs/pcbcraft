@@ -630,6 +630,14 @@ mod tests {
         check_comments_folder_ownership("pcbcraft-project/81", "rating_rules", serde_json::json!([rule]));
     }
 
+    /// A project with waived ERC findings owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_waiver_project_owns_comments_from_the_first_one() {
+        let waiver =
+            serde_json::json!({"finding":{"key":"no_connect:component-1:1"},"circuit":"0123456789abcdef0123456789abcdef","reason":"Not used"});
+        check_comments_folder_ownership("pcbcraft-project/82", "erc_waivers", serde_json::json!([waiver]));
+    }
+
     /// Capture every name and file byte so previews cannot silently create locks or recover data.
     fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut output = BTreeMap::new();

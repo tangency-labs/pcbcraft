@@ -301,7 +301,8 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);
-    let notes = if unchecked > 0 { vec![format!("voltage rating not checked for {}", counted(unchecked, "part"))] } else { Vec::new() };
+    let notes = [(report.waived.len(), "finding", " waived"), (unchecked, "part", " not checked for voltage rating")];
+    let notes = notes.into_iter().filter(|(count, ..)| *count > 0).map(|(count, noun, rest)| format!("{}{rest}", counted(count, noun))).collect();
     let errors = report.total_errors();
     Ok(Checked {
         errors,
