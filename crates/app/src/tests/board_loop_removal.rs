@@ -926,7 +926,12 @@ fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
         cold_click(&mut h, b, if held { chord } else { Modifiers::NONE });
         assert!(h.state().views.active.board.tracks.committing());
         if toggle {
-            h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+            // Queue the shortcut without advancing the harness past a preview frame.
+            h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+            for pressed in [true, false] {
+                h.event(egui::Event::Key { key: Key::D, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT });
+            }
+            h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
         } else {
             h.event(egui::Event::ModifiersChanged(if held { Modifiers::NONE } else { chord }));
         }
@@ -942,13 +947,13 @@ fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
         }
         assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
         assert_eq!(h.state().preferences.routing.auto_remove_loops, automatic ^ toggle);
-        assert_eq!(shown, held || automatic);
         let after = tracks(&h);
         if held || automatic {
             assert_trunk_replaced(&original, &after, a, b);
         } else {
             assert!(original.iter().all(|old| after.contains(old)));
         }
+        assert_eq!(shown, held || automatic, "held={held} automatic={automatic} toggle={toggle}");
         h.state_mut().run("edit.undo", &json!({}));
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     }
