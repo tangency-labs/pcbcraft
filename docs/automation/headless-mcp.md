@@ -575,13 +575,14 @@ board are needed. A span between the outer layers is the same as no span and is 
 Such a via has copper only on the layers it reaches. Tracks, pads, zones and other vias connect to
 it there, and only there are its clearance, zone fill and rule areas checked. Its hole keeps its
 distance to the holes that share a layer with it. Board Setup refuses to remove a layer that a via starts or
-ends on. [Checking a fabrication profile](../manufacturing/fabrication-profile-check.md) compares
+ends on. If removing layers leaves the via's two ends as the outer layers, it goes through the
+whole board from then on, also when layers are added again later. Undo brings the span back. [Checking a fabrication profile](../manufacturing/fabrication-profile-check.md) compares
 the spans with the ones the fabricator offers; without a profile any two layers are accepted.
 
 Until they support these vias, the following are refused on a board that has one, with the via
-named: fabrication files, the fabrication drawing, Specctra export, DXF export of holes, the board
-cross-section, copying the via or a block's layout, and guided, pair, group, fan-out and escape
-routing and length tuning. The 2D board view draws such a via
+named: fabrication files, the fabrication drawing, Specctra export, DXF export of holes,
+copying the via or a block's layout, and guided, pair, group, fan-out and escape routing and length
+tuning. The 2D board view draws such a via
 like any other. The 3D view shows its copper on the layers it reaches and, like the exported board
 model, leaves out its hole.
 

@@ -272,9 +272,10 @@ fn vias_with_a_span_connect_on_their_own_layers() {
             }
             edit(&mut session, ADD_VIA, params);
         }
-        let ids: Vec<_> = session.project().unwrap().board_view(target).unwrap().vias().iter().map(|via| via.id).collect();
-        let reply = session.inspect_via_contacts(&json!({"board":board,"vias":ids})).unwrap();
-        for (row, expected) in reply["vias"].as_array().unwrap().iter().zip([connected, false]) {
+        let vias = session.project().unwrap().board_view(target).unwrap().vias().to_vec();
+        for via in vias {
+            let expected = via.at == VIA_AT && connected;
+            let row = &session.inspect_via_contacts(&json!({"board":board,"vias":[via.id]})).unwrap()["vias"][0];
             assert!(row.get("geometry_error").is_none(), "{row}");
             assert_eq!(row["connected_to_pad"], expected, "{row}");
         }

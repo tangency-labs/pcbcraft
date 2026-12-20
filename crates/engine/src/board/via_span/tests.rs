@@ -4,6 +4,7 @@ use crate::{
     persistence::{decode_documents, encode_documents},
     schematic::Point,
 };
+use std::collections::BTreeMap;
 
 const MM: i64 = 1_000_000;
 
@@ -137,9 +138,9 @@ fn only_tracks_on_reached_layers_follow_a_moved_via() {
         let board = &s.project().unwrap().board;
         let preview = crate::board::movement::ContactPreview::capture(&board.tracks, &board.vias, &BTreeSet::from([id])).unwrap().unwrap();
         let ends = preview.ends((0, MM));
-        board.tracks.iter().map(|track| (track.layer, ends.get(&track.id).map(|ends| ends[0]))).collect::<Vec<_>>()
+        board.tracks.iter().map(|track| (track.layer, ends.get(&track.id).map(|ends| ends[0]))).collect::<BTreeMap<_, _>>()
     };
-    assert_eq!(preview, [(stack[0], Some(moved)), (stack[3], None)]);
+    assert_eq!(preview, BTreeMap::from([(stack[0], Some(moved)), (stack[3], None)]));
     let board = s.project().unwrap().board_target().unwrap().board;
     run(
         &mut s,

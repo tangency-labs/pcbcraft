@@ -27,9 +27,11 @@ use uuid::Uuid;
 
 /// Add a routed path of straight track segments, with any vias where it changes layer, in one undo step.
 pub const ADD_TRACKS: &str = "pcb.add_tracks";
-/// Place one standalone through via, for stitching or to start a route, in one undo step.
+/// Place one standalone via, for stitching or to start a route, in one undo step. It goes through the
+/// whole board unless `span` names the layers of a blind or buried via.
 pub const ADD_VIA: &str = "pcb.add_via";
-/// Place a linear or circular array of standalone through vias in one undo step.
+/// Place a linear or circular array of standalone vias in one undo step, all with the same optional
+/// `span`.
 pub const ADD_VIA_ARRAY: &str = "pcb.add_via_array";
 /// Move addressed tracks and vias by one displacement, keeping their sizes and layers.
 pub const MOVE_TRACKS: &str = "pcb.move_tracks";

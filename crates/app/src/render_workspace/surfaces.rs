@@ -26,7 +26,8 @@ use super::{
 };
 
 /// Build the selected exterior surfaces over the same outline as the substrate. Each side
-/// gets its own pad openings, artwork and outward-facing triangles.
+/// gets its own pad openings, artwork and outward-facing triangles. The mask also opens over a blind
+/// via on the face it reaches, if its protection leaves that face open.
 pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
