@@ -84,12 +84,16 @@ Live MCP clients control the same 3D render pane through
 
 A desktop 3D render pane shares its board's selection with PCB Layout:
 
-- Clicking a part selects its footprint in a PCB Layout pane of the same board,
-  through the same selection change as a click on that footprint there. Shift
-  adds the part to the PCB Layout selection and Ctrl or Command toggles it.
+- Click a part to select its footprint in a PCB Layout pane of the same board.
+  Shift adds the part to the PCB Layout selection and Ctrl or Command toggles it.
   These clicks start from the selected footprints, not the parts highlighted
   by a schematic or report. A plain click on empty space clears the selection;
   a modified click there leaves it unchanged. Dragging still orbits the camera.
+- PCB Layout skips filtered objects when looking for a hit. The 3D view picks
+  a part first, then checks the PCB Layout pane's selection filters. If the
+  pane rejects the pick (for example, a locked part with **Locked objects**
+  off), you get a message and keep your previous selection. The 3D view
+  doesn't look for another part behind it.
 - The pane outlines the parts that PCB Layout selects on its board. A schematic
   selection outlines its placed parts, and a report row that highlights parts in
   PCB Layout outlines the same parts. Selections on another board are ignored.

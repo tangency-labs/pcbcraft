@@ -719,10 +719,10 @@ impl PcbApp {
         inspection
     }
 
-    /// Select in PCB Layout the part under `pointer` on 3D pane `id`'s `canvas`, as a click there
-    /// does: the part alone, or with Shift, Ctrl or Command added to the parts the pane highlights
-    /// (Ctrl or Command on a highlighted part removes it). A plain click over empty space clears
-    /// the selection. Selection is view state only and makes no undo step.
+    /// Select the part under `pointer` in the receiving PCB Layout pane. Shift adds the part
+    /// and Ctrl or Command toggles it in that pane's edit selection, not the schematic or report
+    /// highlights. A plain click selects only that part or clears the selection on empty space.
+    /// Selection is view state only and makes no undo step.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn click_render(
         &mut self,
