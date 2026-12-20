@@ -3965,10 +3965,8 @@ fn drc_rerun_retains_back_mask_sliver_across_one_row_pages_and_reorder() {
         assert_eq!(h.state().message, None);
     }
     let revision = h.state().session.revision();
-    h.state_mut().run(
-        engine::SET_VIA_PROTECTION,
-        &json!({"board":board.board,"board_default":true,"protection":"open","expected_revision":revision}),
-    );
+    h.state_mut()
+        .run(engine::SET_VIA_PROTECTION, &json!({"board":board.board,"board_default":true,"protection":"open","expected_revision":revision}));
     assert_eq!(h.state().message, None);
     let revision = h.state().session.revision();
     let rules = engine::board::rules::Values { clearance_nm: 0, ..engine::board::rules::Values::default() };
