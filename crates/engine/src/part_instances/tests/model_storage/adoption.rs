@@ -10,6 +10,18 @@ fn bound(model: &str) -> Json {
 /// Install the demo part at revision 1 with its package bound to `before`, and at revision 2
 /// bound to `after` and changed by `edit`. The records of `models` are loaded with their bytes.
 fn install(session: &mut Session, before: Option<Json>, after: Option<Json>, models: &[(&str, &[u8])], edit: impl FnOnce(&mut Json)) {
+    install_with(session, before, after, models, edit, |_| {});
+}
+
+/// Like [`install`], with other documents of the library changed by `more`.
+fn install_with(
+    session: &mut Session,
+    before: Option<Json>,
+    after: Option<Json>,
+    models: &[(&str, &[u8])],
+    edit: impl FnOnce(&mut Json),
+    more: impl FnOnce(&mut BTreeMap<String, String>),
+) {
     let mut documents = documents();
     let mut first: Json = serde_json::from_str(&documents["parts/resistor.json"]).unwrap();
     let mut second = first.clone();
@@ -26,6 +38,7 @@ fn install(session: &mut Session, before: Option<Json>, after: Option<Json>, mod
     for (model, bytes) in models {
         documents.insert(format!("models/{model}.json"), record(model, bytes, "allowed").encode().unwrap());
     }
+    more(&mut documents);
     let held = library(&models.iter().map(|(_, bytes)| *bytes).collect::<Vec<_>>());
     let source = NativeSource::load(&documents)
         .unwrap()
@@ -159,4 +172,57 @@ fn an_update_keeps_the_model_records_already_pinned() {
             assert_eq!(session.snapshot().unwrap().components().next().unwrap().part.as_ref().unwrap().resolved.definition.revision, 2);
         }
     }
+}
+
+/// An update can't bring different content to a model address that the project uses, even when the same
+/// edit takes the old record from its last part.
+#[test]
+fn an_update_never_replaces_the_content_of_a_model_address() {
+    let mut session = placed(Some(bound("resistor-body")), None, &[("resistor-body", BODY)], |_| {});
+    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    // A second part gains the model that the first one drops, from a library with other content there.
+    install_with(
+        &mut session,
+        Some(bound("resistor-body")),
+        None,
+        &[("resistor-body", TALL)],
+        |_| {},
+        |documents| {
+            for (path, old, revision) in [("parts/other.json", "parts/resistor-r2.json", 1), ("parts/other-r2.json", "parts/resistor.json", 2)] {
+                let mut part: Json = serde_json::from_str(&documents[old]).unwrap();
+                part["id"] = json!("other-resistor");
+                part["revision"] = json!(revision);
+                documents.insert(path.into(), part.to_string());
+            }
+        },
+    );
+    let reference = Reference { library: "parts-demo".into(), id: "other-resistor".into(), revision: 1 };
+    let digest = sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+    let params =
+        json!({"library":"parts-demo","definition":"other-resistor","definition_revision":1,"definition_digest":digest,"x_nm":20_000_000,"y_nm":0});
+    apply(&mut session, PLACE_PART, params);
+
+    let before = session.snapshot().unwrap();
+    let ids: Vec<_> = before.components().map(|component| component.id()).collect();
+    assert_eq!(ids.len(), 2);
+    let params = json!({"instances":ids,"expected_revision":session.revision()});
+    let error = session.execute(PREVIEW_ADOPTION, &params).unwrap_err().to_string();
+    assert!(error.contains("already uses a different 3D model at parts-demo/resistor-body r1"), "{error}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// A model whose record was missing when the part was placed, and is loaded now, is listed in the review.
+#[test]
+fn an_update_lists_an_unchanged_model_that_it_pins() {
+    let rename: fn(&mut Json) = |part| part["name"] = json!("Renamed resistor");
+    let body = Some(bound("resistor-body"));
+    let mut session = placed(body.clone(), body.clone(), &[], rename);
+    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    install(&mut session, body.clone(), body, &[("resistor-body", BODY)], rename);
+    let params = selection(&session);
+    let change = session.execute(PREVIEW_ADOPTION, &params).unwrap()["changes"][0].clone();
+    let text = "parts-demo/resistor-body r1";
+    let model = json!({"field":"model","package":"0603","before":format!("{text} (not loaded)"),"after":text});
+    assert!(change["fields"].as_array().unwrap().contains(&model), "{change}");
+    assert!(change["models_digest"].is_string());
 }

@@ -43,6 +43,7 @@ pub(in crate::library::sources) fn run(session: &mut Session, params: &Value, ap
 fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(Project, Vec<Value>), String> {
     let catalog = &*project.library_updates(catalog)?;
     let inventory = Inventory::from_project(project)?;
+    let pinned_models = project.pinned_models();
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::new();
     // Many instances usually share a few pinned roots; discover each root once, as `inspect` does.
@@ -125,6 +126,16 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
             let pinned = instance.part.as_ref().map(|part| &part.resolved.models);
             let records: Vec<_> =
                 next.resolved.models.iter().filter(|(reference, _)| pinned.is_none_or(|pinned| !pinned.contains_key(*reference))).collect();
+            // Another part may pin that address with other content. The model storage compares addresses
+            // only, so it would keep the old record's choices and bytes even if this edit releases it.
+            if let Some((model, _)) =
+                records.iter().find(|(reference, record)| pinned_models.get(*reference).is_some_and(|pinned| pinned.as_ref() != record.as_ref()))
+            {
+                return Err(invalid(&format!(
+                    "The project already uses a different 3D model at {}/{} r{}.",
+                    model.library, model.id, model.revision
+                )));
+            }
             if !records.is_empty() {
                 let records: Vec<_> = records.into_iter().map(|(_, record)| record.as_ref()).collect();
                 change["models_digest"] = json!(format!("{:x}", Sha256::digest(json!(records).to_string())));
@@ -198,17 +209,23 @@ fn keep_pinned_models(old: &ResolvedPart, next: &ResolvedPart) -> ResolvedPart {
     kept
 }
 
-/// The before/after text of every package whose 3D model or its alignment differs. Refuses a
+/// The before/after text of every package whose 3D model or its alignment differs, or whose unchanged
+/// model was not loaded when the part was placed and now is, so that the part gains its body. Refuses a
 /// changed binding whose model record is neither pinned nor loaded: the project could not pin
 /// that record, so the part would lose its body.
 fn changed_models(old: &ResolvedPart, next: &ResolvedPart) -> Result<Vec<Value>, String> {
     let mut changes = Vec::new();
     for (id, package) in &next.definition.packages {
         let before = old.definition.packages.get(id).and_then(|package| package.model.as_ref());
+        let model = package.model.as_ref().and_then(ModelBinding::definition);
         if before == package.model.as_ref() {
+            if model.is_some_and(|model| next.models.contains_key(model) && !old.models.contains_key(model)) {
+                let text = model_text(before);
+                changes.push(json!({"field":"model","package":id,"before":format!("{text} (not loaded)"),"after":text}));
+            }
             continue;
         }
-        if let Some(model) = package.model.as_ref().and_then(ModelBinding::definition)
+        if let Some(model) = model
             && !next.models.contains_key(model)
         {
             return Err(format!("The update's 3D model for package {id} is not loaded: {}/{} r{}.", model.library, model.id, model.revision));
