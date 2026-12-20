@@ -663,3 +663,63 @@ fn limited_net_missing_from_accepted_connectivity_is_not_measured() {
     while !job.step(5) {}
     assert_eq!(json!(job.take_report().unwrap()), report);
 }
+
+#[test]
+fn limited_net_partly_missing_from_accepted_connectivity_is_not_measured() {
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let (from, to, target, net, _) = two_pad_net(&s);
+    route_with_vias(&mut s, from, to, from.y_nm.max(to.y_nm) + 3_000_000, 2);
+    let class_id = create_class(&mut s, "MaxOne", Some(1));
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
+    assert_eq!(findings(&s.check_design(&json!({})).unwrap(), "via_count").len(), 1);
+
+    // Keep one accepted terminal, as if the net gained its other terminal after acceptance.
+    let mut pending = s.snapshot().unwrap().as_ref().clone();
+    let board = std::sync::Arc::make_mut(&mut pending.board);
+    let baseline = std::sync::Arc::make_mut(board.baseline.as_mut().unwrap());
+    baseline.nets[net].terminals.truncate(1);
+    s.open_snapshot(std::sync::Arc::new(pending));
+
+    let report = s.check_design(&json!({})).unwrap();
+    assert!(findings(&report, "via_count").is_empty(), "{report}");
+    let unavailable = findings(&report, "via_count_unavailable");
+    assert_eq!(unavailable.len(), 1, "{report}");
+    assert!(unavailable[0]["message"].as_str().unwrap().contains("accepted connectivity"), "{report}");
+
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while !job.step(5) {}
+    assert_eq!(json!(job.take_report().unwrap()), report);
+}
+
+#[test]
+fn via_count_findings_with_many_vias_keep_the_cursor_bounded() {
+    let s = routed_fixture();
+    let board = view(&s);
+    let finding = |kind: Kind, net: u128| Violation {
+        kind,
+        message: format!("Net {net}"),
+        at: Point { x_nm: 0, y_nm: 0 },
+        items: (0..400u128).map(|via| Uuid::from_u128(net << 64 | via).to_string()).collect(),
+        clearance: None,
+        nets: Vec::new(),
+    };
+    let all = [finding(Kind::ViaCount, 1), finding(Kind::ViaCount, 2), finding(Kind::ViaCountUnavailable, 3), finding(Kind::ViaCountUnavailable, 4)];
+    let check = |page: Page| {
+        let mut found = Findings::new(page);
+        all.iter().cloned().for_each(|violation| found.push(violation));
+        found.finish(board, board.effective_rules(), None)
+    };
+    let full = check(Page::default());
+    let mut listed = Vec::new();
+    let mut page = Page { limit: 1, ..Page::default() };
+    while listed.len() < all.len() {
+        let report = check(page);
+        listed.extend(report.violations.iter().cloned());
+        let Some(next) = report.next else { break };
+        let params = json!({"after":next,"limit":1});
+        assert!(params["after"].as_str().unwrap().len() <= MAX_CURSOR_LEN, "cursor of {} bytes", params["after"].as_str().unwrap().len());
+        page = Page::from_params(&params).unwrap();
+    }
+    assert_eq!(listed, full.violations);
+}

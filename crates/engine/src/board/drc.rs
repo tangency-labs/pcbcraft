@@ -425,7 +425,9 @@ impl Findings {
     /// Bridges use the component's snapshot-local index so a compact cursor can recover the
     /// item tie-breaker from that component before streaming the rest of the board.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
-        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
+        // A via count finding lists every via of its net; its digest keeps the cursor bounded.
+        let items = if matches!(violation.kind, Kind::ViaCount | Kind::ViaCountUnavailable) { Cursor::bridge_tag(&violation) } else { violation.items.clone() };
+        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, items, ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
@@ -910,7 +912,11 @@ impl BoardView<'_> {
             None => self.ratsnest(),
         };
         push_unrouted(self, &ratsnest, &mut found);
-        let ratsnest_summary = via_count::RatsnestSummary::from_ratsnest(self, &ratsnest);
+        let ratsnest_summary = if self.project().net_classes().has_max_via_count() {
+            via_count::RatsnestSummary::from_ratsnest(self, &ratsnest)
+        } else {
+            via_count::RatsnestSummary::Ready(Default::default())
+        };
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
