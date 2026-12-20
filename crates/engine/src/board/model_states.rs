@@ -237,8 +237,8 @@ impl Project {
         fp: &super::definition::FootprintDefinition,
         placement: ModelPlacement,
         reads: &mut BTreeMap<ModelGroupKey, PlacedModel>,
-    ) -> Option<ModelMode> {
-        let mut placed = None;
+        row: &mut Row,
+    ) {
         for body in &fp.imported_body_models {
             use super::footprint_assets::{MediaType, Storage};
             if body.visible == Some(false) || body.opacity_ppm == Some(0) {
@@ -246,9 +246,15 @@ impl Project {
             }
             let Some(asset) = fp.assets.iter().find(|a| a.media_type == MediaType::Step && body.asset.as_ref() == Some(&a.id)) else { continue };
             let embedded = asset.storage == Storage::Packaged;
-            let Some(bytes) = (if embedded { self.asset_payloads.get(&asset.path) } else { self.linked_steps.get(&asset.sha256) }) else { continue };
+            let Some(bytes) = (if embedded { self.asset_payloads.get(&asset.path) } else { self.linked_steps.get(&asset.sha256) }) else {
+                // Keep readable siblings for previews, but mark the footprint incomplete for export.
+                row.state = State::GeometryUnavailable;
+                let source = if embedded { "embedded" } else { "linked" };
+                row.reason.get_or_insert_with(|| format!("{source} STEP body unavailable"));
+                continue;
+            };
             let record = imported_record(asset, bytes.len() as u64);
-            placed = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
+            row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
             let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
                 record: Arc::new(record),
                 bytes: if embedded { Bytes::Embedded(bytes.clone()) } else { Bytes::Linked(bytes.clone()) },
@@ -258,7 +264,6 @@ impl Project {
             let alignment = Some(Alignment { offset: body.offset, rotation_mdeg });
             group.placements.push(ModelPlacement { alignment, kicad_rotation: true, scale_ppm: body.scale_ppm, ..placement });
         }
-        placed
     }
 
     /// External geometry verified for this session is never part of the saved archive.
@@ -289,8 +294,9 @@ impl Project {
     /// [`Project::placed_models`] without a catalog), with every placed footprint's row as far
     /// as the snapshot can classify it. A footprint with no placed model keeps the state and
     /// reason that leave it without one: `no_body`, `unbound`, `record_missing`,
-    /// `geometry_unavailable` or `hash_mismatch`. A row whose model is placed stays `unbound`
-    /// until its bytes are read, so its state says nothing about the model yet.
+    /// `geometry_unavailable` or `hash_mismatch`. An imported footprint missing a visible STEP
+    /// asset is `geometry_unavailable` even if other bodies are placed. Otherwise placed rows
+    /// stay `unbound` until their bytes are read.
     pub fn placed_models_and_rows(&self, catalog: Option<&Catalog>) -> (Vec<Row>, Vec<PlacedModel>) {
         self.model_rows(catalog, true)
     }
@@ -355,11 +361,8 @@ impl Project {
                         continue;
                     };
                     let link = super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models);
-                    if include_packaged
-                        && link.is_none()
-                        && let Some(mode) = self.place_imported(fp, placement, &mut reads)
-                    {
-                        row.mode = Some(mode);
+                    if include_packaged && link.is_none() {
+                        self.place_imported(fp, placement, &mut reads, &mut row);
                         rows.push(row);
                         continue;
                     }

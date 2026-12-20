@@ -243,7 +243,7 @@ fn export_inner<S: Stop>(
     if options.include_components {
         let fallback = Catalog::default();
         let (rows, placed) = project.placed_models_and_rows(catalog);
-        // Why a footprint has no placed model, as the model states report it.
+        // A footprint can have readable bodies but still lack a visible imported STEP asset.
         for row in rows {
             if let Some(reason) = missing_model(&row) {
                 failed.insert(row.footprint, reason);
@@ -260,6 +260,9 @@ fn export_inner<S: Stop>(
         let mut local: BTreeMap<usize, Result<Vec<Body>, String>> = BTreeMap::new();
         for footprint in footprints.iter().filter(|footprint| !skipped.contains(footprint.id.as_str())) {
             stop.check().map_err(StopOr::Cancelled)?;
+            if failed.contains_key(&footprint.id) {
+                continue;
+            }
             let Some(uses) = uses.get(&footprint.id) else { continue };
             for &(index, _) in uses {
                 stop.check().map_err(StopOr::Cancelled)?;

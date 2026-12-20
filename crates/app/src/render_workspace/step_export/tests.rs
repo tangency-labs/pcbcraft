@@ -118,6 +118,56 @@ fn damaged_embedded_models_are_reported_with_their_reason() {
     }
 }
 
+/// A linked body can disappear between import and reopen. Do not present a partial
+/// footprint as complete, or confuse an unresolved source path with a binding.
+#[test]
+fn offline_step_body_omits_the_whole_imported_footprint() {
+    use pcbcraft_storage::kicad::{ModelOptions, import_with_models, restore_links};
+
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("Board.kicad_pcb");
+    let missing = dir.path().join("missing.step");
+    std::fs::write(&missing, include_bytes!("../../../../geometry/tests/fixtures/step/cylinder.step")).unwrap();
+    std::fs::write(dir.path().join("box.step"), include_bytes!("../../../../geometry/tests/fixtures/step/box.step")).unwrap();
+    std::fs::write(
+        &board,
+        r#"(kicad_pcb (version 20260206) (general (thickness 1.6))
+          (gr_rect (start 0 0) (end 40 20) (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))
+          (footprint "Test:Single" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+            (model "${KICAD10_3DMODEL_DIR}/missing.step"))
+          (footprint "Test:Pair" (layer "F.Cu") (at 20 10) (attr board_only) (property "Reference" "H2")
+            (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+            (model "${KICAD10_3DMODEL_DIR}/box.step") (model "${KICAD10_3DMODEL_DIR}/missing.step"))
+          (footprint "Test:Visible" (layer "F.Cu") (at 30 10) (attr board_only) (property "Reference" "H3")
+            (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+            (model "${KICAD10_3DMODEL_DIR}/box.step") (model "${KICAD10_3DMODEL_DIR}/never-bound.step")))"#,
+    )
+    .unwrap();
+    let options = ModelOptions { embed: false, directories: vec![dir.path().to_owned()] };
+    let imported = import_with_models(&board, None, None, Some(&options)).unwrap();
+    assert_eq!(imported.project.placed_models().len(), 2);
+    let docs = encode_documents(imported.project).unwrap();
+    std::fs::remove_file(missing).unwrap();
+    let mut project = decode_documents(&docs).unwrap();
+    restore_links(&mut project, &board, &options.directories);
+    let placed = project.placed_models();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].placements.len(), 2);
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let export = run(&session, Options::default()).unwrap();
+    assert_eq!(occurrences(&export), ["board", "H3"]);
+    let summary = export.summary();
+    assert_eq!(summary["unbound"].as_array().unwrap().len(), 2);
+    for part in &export.unbound {
+        assert_eq!(part.reason.as_deref(), Some("linked STEP body unavailable"));
+    }
+    let notices = export.omissions();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("H1") && notices[0].contains("H2") && notices[0].contains("linked STEP body unavailable"));
+}
+
 /// The same snapshot and options give the same bytes, from a fresh session too.
 #[test]
 fn reruns_write_identical_bytes() {

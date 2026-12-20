@@ -51,7 +51,10 @@ Only placed footprints participate; schematic-only parts have no position.
 ## What is reported
 
 An unbound part never fails the export, and a model with a refused solid is
-left out whole rather than written in part. Unbound reasons follow the words of
+left out whole rather than written in part. If a visible imported STEP body
+is bound but unavailable (for example, a linked file is offline), the whole
+footprint is omitted and reported even if another body is readable.
+Unbound reasons follow the words of
 the [model states](../design/3d-model-records.md#model-states) where they
 apply: no model is bound, the package has no 3D body, the project does not pin
 the model record, the project does not carry the model bytes, the bytes differ
