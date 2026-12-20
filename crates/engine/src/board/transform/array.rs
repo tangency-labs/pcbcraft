@@ -590,7 +590,8 @@ impl Session {
         let added_ids: BTreeSet<String> = placed.iter().map(|copy| format!("footprint-{}", copy.footprint)).collect();
         let courtyards = prepared.snapshot.board_view(target).map(|view| view.courtyard_overlaps_involving(&added_ids)).unwrap_or_default();
 
-        let report = build_report(frame, origin_at, spec, resolved_board_center, &source_ids, &slot_metas, &placed);
+        let mut report = build_report(frame, origin_at, spec, resolved_board_center, &source_ids, &slot_metas, &placed);
+        report["schematic_additions"] = schematic_additions(project, &prepared.snapshot);
         Ok((prepared, report, courtyards))
     }
 
@@ -629,6 +630,31 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// Board clipboard circuits append to existing sheets without reordering them. Use the
+/// prepared sheet's inspection records so wire paths resolve against the new symbols.
+fn schematic_additions(before: &Project, after: &Project) -> Value {
+    let mut additions = Vec::new();
+    for (index, (old, new)) in before.sheets.iter().zip(after.sheets.iter()).enumerate() {
+        debug_assert_eq!(old.sheet_id, new.sheet_id);
+        if old.symbols.len() == new.symbols.len() {
+            continue;
+        }
+        let sheet = Project { sheet_index: index, ..after.clone() };
+        let symbols = new.symbols[old.symbols.len()..].iter().map(|symbol| sheet.inspect_symbol(symbol));
+        let wires = new.wires[old.wires.len()..].iter().map(|wire| sheet.inspect_wire(wire));
+        let junctions = sheet.junctions().filter(|(id, _)| !old.junctions.contains_key(id)).map(|(id, at)| sheet.inspect_junction(id, at));
+        let labels = new.net_labels[old.net_labels.len()..].iter().map(crate::net_labels::Label::inspect);
+        additions.push(json!({
+            "sheet": new.sheet_id,
+            "symbols": symbols.collect::<Vec<_>>(),
+            "wires": wires.collect::<Vec<_>>(),
+            "junctions": junctions.collect::<Vec<_>>(),
+            "net_labels": labels.collect::<Vec<_>>(),
+        }));
+    }
+    Value::Array(additions)
 }
 
 fn build_report(

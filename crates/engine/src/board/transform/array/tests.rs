@@ -186,18 +186,33 @@ fn grid_anchors_and_multi_footprint_wired_selection() {
     let syms: Vec<String> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
     run(&mut s, "schematic.connect_pins", json!({"from": {"symbol": syms[0], "terminal": "1"}, "to": {"symbol": syms[1], "terminal": "1"}})).unwrap();
     assert_eq!(s.project().unwrap().wires().len(), 1);
-    let reply = run(
-        &mut s,
-        PLACE_FOOTPRINT_ARRAY,
-        json!({
-            "footprints": ids,
-            "kind": "grid",
-            "rows": 1,
-            "columns": 2,
-            "column_pitch_nm": 20 * MM,
-        }),
-    )
-    .unwrap();
+    let params = json!({
+        "footprints": ids,
+        "kind": "grid",
+        "rows": 1,
+        "columns": 2,
+        "column_pitch_nm": 20 * MM,
+    });
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let preview = run(&mut s, PLACE_FOOTPRINT_ARRAY, with(params.clone(), json!({"dry_run": true}))).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    let reply = run(&mut s, PLACE_FOOTPRINT_ARRAY, params).unwrap();
+    assert_eq!(preview["placement"], reply["placement"]);
+    let project = s.project().unwrap();
+    let schematic = project.inspect_schematic();
+    assert_eq!(project.symbols().len(), 4);
+    assert_eq!(
+        preview["placement"]["schematic_additions"],
+        json!([{
+            "sheet": project.sheet_id,
+            "symbols": &schematic["symbols"].as_array().unwrap()[2..],
+            "wires": &schematic["wires"].as_array().unwrap()[1..],
+            "junctions": [],
+            "net_labels": [],
+        }])
+    );
     assert_eq!(reply["placement"]["added_count"], json!(2));
     assert_eq!(s.project().unwrap().board.footprints.len(), 4);
     assert_eq!(s.project().unwrap().wires().len(), 2);
