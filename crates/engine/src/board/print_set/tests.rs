@@ -275,16 +275,64 @@ fn actual_size_survives_the_printable_clip_and_layer_order_is_visible() {
     assert!(runs.iter().all(|(_, m)| m[5] > 36. && m[5] < 140.));
 }
 
+const EDGE: i64 = 271_500_000;
+
+fn wide(s: &mut Session) {
+    let layer = view(s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    apply(s, crate::ADD_DRAWING, json!({"layer":layer,"closed":true,"points":[p(0,0),p(EDGE,0),p(EDGE,40_000_000),p(0,40_000_000)]}));
+}
+
+#[test]
+fn fit_includes_selected_edge_strokes_and_pad_flashes_only() {
+    let (mut s, layers) = board_with_parts(wide, [EDGE; 2]);
+    let p = |y: i64| json!({"x_nm":EDGE,"y_nm":y});
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":layers.silk,"points":[p(5_000_000),p(15_000_000)],"closed":false,"stroke_nm":1_000_000}));
+    let outline = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    for selected in [[layers.silk; 2], [layers.front, layers.back]] {
+        let mut content = two_pages(&s, &layers);
+        for (i, layer) in selected.into_iter().enumerate() {
+            let page = &mut content["pages"][i];
+            page["layers"] = json!([layer]);
+            page["presentation"]["line_weight_nm"] = json!(100_000);
+            page["scale"] = json!("fit");
+        }
+        set(&mut s, ID, &content).unwrap();
+        let (reply, bytes) = export(&mut s, ID).unwrap();
+        let parts = objects(&bytes);
+        for (i, page) in kids(&parts).into_iter().enumerate() {
+            assert!(reply["pages"][i]["paper_per_board"].as_f64().unwrap() < 1.);
+            let stream = vector_ink(&parts, page).concat();
+            let clip = stream.lines().filter_map(|line| line.strip_suffix(" re W n")).nth(1).unwrap();
+            let [x, _, w, _] = clip.split_whitespace().map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>()[..] else { panic!("{clip}") };
+            let paths = painted(&parts, page);
+            let mut nearest = w;
+            for path in &paths[..paths.len() - 2] {
+                let radius = if path.op == "f*" { 0. } else { path.width / 2. };
+                for [a, _] in &path.points {
+                    assert!(*a - radius >= x && *a + radius <= x + w, "{path:?} outside {clip}");
+                    nearest = nearest.min((if i == 0 { x + w - a } else { a - x }) - radius);
+                }
+            }
+            close(nearest, 0.05 * POINTS_PER_MM, "edge ink leaves half the outline pen");
+            content["pages"][i]["scale"] = json!("1:1");
+            set(&mut s, ID, &content).unwrap();
+            let error = export(&mut s, ID).unwrap_err().to_string();
+            assert!(error.contains(&format!("page {} at 1:1", i + 1)), "{error}");
+            // The other page still selects overhanging ink. This page now fits at 1:1.
+            content["pages"][i]["layers"] = json!([outline]);
+            set(&mut s, ID, &content).unwrap();
+            export(&mut s, ID).unwrap();
+            content["pages"][i]["layers"] = json!([selected[i]]);
+            content["pages"][i]["scale"] = json!("fit");
+        }
+    }
+}
+
 /// A 271.5 mm outline alone fits A4 landscape at 1:1. References and bodies
 /// centred on its right edge need more space, on the left after mirroring.
 #[test]
 fn fit_includes_edge_references_and_body_strokes_on_both_sides() {
-    const EDGE: i64 = 271_500_000;
-    let wide = |s: &mut Session| {
-        let layer = view(s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
-        let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
-        apply(s, crate::ADD_DRAWING, json!({"layer":layer,"closed":true,"points":[p(0,0),p(EDGE,0),p(EDGE,40_000_000),p(0,40_000_000)]}));
-    };
     let (mut s, layers) = board_with_parts(wide, [EDGE; 2]);
     let mut content = two_pages(&s, &layers);
     for (i, side) in [Side::Front, Side::Back].into_iter().enumerate() {

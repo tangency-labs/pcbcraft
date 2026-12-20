@@ -123,78 +123,90 @@ fn ring(segments: &[Segment]) -> Vec<[f64; 2]> {
     points
 }
 
-/// A round-tool line; a single point is a dot.
-fn stroke(page: &mut Page, view: &View, points: &[[f64; 2]], width_nm: i64) {
-    let mut mapped: Vec<_> = points.iter().map(|&point| view.map(point)).collect();
-    if let [only] = mapped[..] {
-        mapped.push(only);
+/// Use the same flattened paths and round pen for measuring and painting. A filled
+/// area can contain holes, so keep its rings together for the PDF even-odd fill.
+enum Artwork {
+    Stroke(Vec<[f64; 2]>, i64),
+    Grown(Vec<[f64; 2]>, i64),
+    Area(Vec<Vec<[f64; 2]>>),
+}
+
+impl Artwork {
+    fn include(&self, low: &mut [f64; 2], high: &mut [f64; 2]) {
+        let mut include = |points: &[[f64; 2]], radius: f64| {
+            for point in points {
+                for axis in 0..2 {
+                    low[axis] = low[axis].min(point[axis] - radius);
+                    high[axis] = high[axis].max(point[axis] + radius);
+                }
+            }
+        };
+        match self {
+            Self::Stroke(points, width) | Self::Grown(points, width) => include(points, *width as f64 / 2.),
+            Self::Area(rings) => rings.iter().for_each(|points| include(points, 0.)),
+        }
     }
-    page.path(mapped, view.width(width_nm), false, Fill::None);
-}
 
-/// A filled polygon grown by half of `width_nm` with round corners.
-fn grown(page: &mut Page, view: &View, points: &[[f64; 2]], width_nm: i64) {
-    page.path(points.iter().map(|&point| view.map(point)), view.width(width_nm), true, Fill::Solid);
-}
-
-/// A filled polygon with nothing stroked.
-fn filled(page: &mut Page, view: &View, points: &[[f64; 2]]) {
-    page.area([points.iter().map(|&point| view.map(point)).collect::<Vec<_>>()]);
+    fn draw(self, page: &mut Page, view: &View) {
+        let map = |point| view.map(point);
+        match self {
+            Self::Stroke(mut points, width) => {
+                if let [only] = points[..] {
+                    points.push(only);
+                }
+                if !points.is_empty() {
+                    page.path(points.into_iter().map(map), view.width(width), false, Fill::None);
+                }
+            }
+            Self::Grown(points, width) => page.path(points.into_iter().map(map), view.width(width), true, Fill::Solid),
+            Self::Area(rings) => page.area(rings.into_iter().map(|points| points.into_iter().map(map).collect())),
+        }
+    }
 }
 
 /// One aperture flashed at `center`.
-fn flash(page: &mut Page, view: &View, center: [f64; 2], aperture: &Aperture) {
+fn flash(center: [f64; 2], aperture: &Aperture) -> Artwork {
     match aperture {
-        Aperture::Circle(diameter) => stroke(page, view, &[center], *diameter),
+        Aperture::Circle(diameter) => Artwork::Stroke(vec![center], *diameter),
         Aperture::Rectangle(width, height) => {
             let [w, h] = [*width as f64 / 2., *height as f64 / 2.];
             let [x, y] = center;
-            filled(page, view, &[[x - w, y - h], [x + w, y - h], [x + w, y + h], [x - w, y + h]]);
+            Artwork::Area(vec![vec![[x - w, y - h], [x + w, y - h], [x + w, y + h], [x - w, y + h]]])
         }
         Aperture::Obround(width, height) => {
             let reach = (width - height).abs() as f64 / 2.;
             let [x, y] = center;
             let ends = if width >= height { [[x - reach, y], [x + reach, y]] } else { [[x, y - reach], [x, y + reach]] };
-            stroke(page, view, &ends, *width.min(height));
+            Artwork::Stroke(ends.to_vec(), *width.min(height))
         }
         Aperture::Diamond(diameter) => {
             let r = *diameter as f64 / 2.;
             let [x, y] = center;
-            filled(page, view, &[[x + r, y], [x, y + r], [x - r, y], [x, y - r]]);
+            Artwork::Area(vec![vec![[x + r, y], [x, y + r], [x - r, y], [x, y - r]]])
         }
         Aperture::Rounded { diameter, core, .. } => match core {
-            RoundedCore::Dot(point) => stroke(page, view, &[offset(center, *point)], *diameter),
-            RoundedCore::Line(points) => stroke(page, view, &points.map(|point| offset(center, point)), *diameter),
-            RoundedCore::Quad(points) => grown(page, view, &points.map(|point| offset(center, point)), *diameter),
+            RoundedCore::Dot(point) => Artwork::Stroke(vec![offset(center, *point)], *diameter),
+            RoundedCore::Line(points) => Artwork::Stroke(points.map(|point| offset(center, point)).to_vec(), *diameter),
+            RoundedCore::Quad(points) => Artwork::Grown(points.map(|point| offset(center, point)).to_vec(), *diameter),
         },
         Aperture::Polygon { vertices, stroke_nm, .. } => {
             let points: Vec<_> = vertices.iter().map(|&point| offset(center, point)).collect();
-            grown(page, view, &points, *stroke_nm);
+            Artwork::Grown(points, *stroke_nm)
         }
     }
 }
 
 /// One plotted shape.
-fn draw(page: &mut Page, view: &View, ink: &Ink) {
+fn artwork(ink: &Ink) -> Artwork {
     match ink {
-        Ink::Stroke { points, width_nm } => {
-            let points: Vec<_> = points.iter().map(|&point| at(point)).collect();
-            if !points.is_empty() {
-                stroke(page, view, &points, *width_nm);
-            }
-        }
+        Ink::Stroke { points, width_nm } => Artwork::Stroke(points.iter().copied().map(at).collect(), *width_nm),
         Ink::Arc { ends: [start, end], center, clockwise, width_nm } => {
             let mut points = vec![at(*start)];
             points.extend(arc_points(at(*start), at(*end), at(*center), *clockwise));
-            stroke(page, view, &points, *width_nm);
+            Artwork::Stroke(points, *width_nm)
         }
-        Ink::Flash { at: point, aperture } => flash(page, view, at(*point), aperture),
-        Ink::Area(area) => {
-            let rings = std::iter::once(&area.outer)
-                .chain(&area.holes)
-                .map(|segments| ring(segments).into_iter().map(|point| view.map(point)).collect::<Vec<_>>());
-            page.area(rings);
-        }
+        Ink::Flash { at: point, aperture } => flash(at(*point), aperture),
+        Ink::Area(area) => Artwork::Area(std::iter::once(&area.outer).chain(&area.holes).map(|segments| ring(segments)).collect()),
     }
 }
 
@@ -348,7 +360,17 @@ impl BoardView<'_> {
 
         let min = at(outline.min);
         let max = at(outline.max);
-        let size = [(max[0] - min[0]).max(1.), (max[1] - min[1]).max(1.)];
+        // Measure once per plot, not once per page or assembly fit iteration.
+        let plot_bounds: Vec<_> = plots
+            .iter()
+            .map(|plot| {
+                let (mut low, mut high) = (min, max);
+                for item in &plot.items {
+                    artwork(&item.ink).include(&mut low, &mut high);
+                }
+                (plot.surface, low, high)
+            })
+            .collect();
         let project = &self.project().name;
         let one_line = |text: &str| -> String { text.replace(['\r', '\n'], " ") };
         let total = content.pages.len();
@@ -364,6 +386,16 @@ impl BoardView<'_> {
             let area_max = [paper[0] - MARGIN, paper[1] - MARGIN];
             let area = [area_max[0] - area_min[0], area_max[1] - area_min[1]];
             let weight = f64::from(spec.presentation.line_weight_nm) * POINTS_PER_NM;
+            let (mut min, mut max) = (min, max);
+            for &(surface, low, high) in &plot_bounds {
+                if resolved.iter().any(|(_, layer)| *layer == Drawn::Plot(surface)) {
+                    for axis in 0..2 {
+                        min[axis] = min[axis].min(low[axis]);
+                        max[axis] = max[axis].max(high[axis]);
+                    }
+                }
+            }
+            let size = [(max[0] - min[0]).max(1.), (max[1] - min[1]).max(1.)];
             // Body pens and the minimum label height are fixed in paper points. Measure at
             // the candidate scale, in the same output frame as the board outline.
             let mut measure = Page::new(paper);
@@ -472,7 +504,7 @@ impl BoardView<'_> {
                     page.set_ink(if spec.presentation.mode == Mode::Colour { colour(layer, copper_faces) } else { BLACK });
                     for plot in plots.iter().filter(|plot| plot.surface == *surface) {
                         for item in &plot.items {
-                            draw(&mut page, &view, &item.ink);
+                            artwork(&item.ink).draw(&mut page, &view);
                         }
                     }
                 }
