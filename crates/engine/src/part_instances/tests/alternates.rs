@@ -133,10 +133,10 @@ fn saved_alternates_need_their_project_format() {
     refused(&saved, |v| v["components"][0]["alternates"][0]["price"] = json!(1), "unknown field");
     // How this version reports a later file that adds a member to an alternate.
     let later = |v: &mut Value| {
-        v["format"] = json!("pcbcraft-project/81");
+        v["format"] = json!("pcbcraft-project/82");
         v["components"][0]["alternates"][0]["stock"] = json!(3);
     };
-    refused(&saved, later, "saved by a newer PCBCraft in format pcbcraft-project/81; this version reads formats up to pcbcraft-project/80");
+    refused(&saved, later, "saved by a newer PCBCraft in format pcbcraft-project/82; this version reads formats up to pcbcraft-project/81");
 }
 
 /// Alternates on a project with a saved Simulation setup and no class thermal settings select

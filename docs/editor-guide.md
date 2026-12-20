@@ -503,7 +503,9 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
-undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md).
+undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
+and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
+against the declared net voltages. Parts it cannot compare are listed as not checked.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
 or hierarchical label. For a component pin it also selects the symbol. The row summarizes

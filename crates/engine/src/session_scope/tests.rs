@@ -222,7 +222,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | crate::BOM
             | crate::CHECK_BOM
             | crate::COMPARE_BOM
-            | crate::decoupling::INSPECT => json!({}),
+            | crate::decoupling::INSPECT
+            | crate::erc::voltage_rating::INSPECT => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
