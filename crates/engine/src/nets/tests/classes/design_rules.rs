@@ -1,6 +1,6 @@
 //! Exercise unary rule selection with real promoted nets and class bindings.
 use super::*;
-use crate::design_rules::{CREATE, FORMAT, INSPECT, NET_FORMAT, SET_FORMAT};
+use crate::design_rules::{CREATE, FORMAT, INSPECT, NET_FORMAT, SET_FORMAT, UPDATE};
 
 fn add(s: &mut Session, scope: &Value, priority: u32, live: bool, full: bool) {
     apply(
@@ -100,7 +100,7 @@ fn net_scopes_select_the_newer_rule_vocabulary_only_while_present() {
 }
 
 #[test]
-fn inspection_filters_modes_and_kinds_and_breaks_ties_by_id() {
+fn inspection_filters_modes_and_kinds_and_combines_ties_before_display_order() {
     let (mut s, _) = circuit(1, true);
     let board = s.project().unwrap().board_target().unwrap().board;
     let query = |mode: &str| json!({"resolve":{"board":board,"kind":"clearance_nm","mode":mode}});
@@ -110,7 +110,8 @@ fn inspection_filters_modes_and_kinds_and_breaks_ties_by_id() {
     add(&mut s, &json!({}), 3, false, true);
     add(&mut s, &json!({}), 4, false, false);
     let revision = s.revision();
-    let expected = s.project().unwrap().design_rules().iter().filter(|r| r.priority == 2).map(|r| r.id).min().unwrap();
+    let tied: Vec<_> = s.project().unwrap().design_rules().iter().filter(|r| r.priority == 2).map(|r| r.id).collect();
+    let expected = tied[0];
     let live = s.execute(INSPECT, &query("live")).unwrap();
     assert_eq!(live["winner"]["id"], json!(expected));
     assert_eq!(live["level"], "project");
@@ -118,7 +119,7 @@ fn inspection_filters_modes_and_kinds_and_breaks_ties_by_id() {
     let mut different = query("full");
     different["resolve"]["kind"] = json!("min_track_width_nm");
     let empty = s.execute(INSPECT, &different).unwrap();
-    assert_eq!(empty, json!({"revision":revision,"level":null,"winner":null}));
+    assert_eq!(empty, json!({"revision":revision,"level":null,"winner":null,"contributors":[],"conflicts":[]}));
     assert!(s.execute(INSPECT, &query("invalid")).is_err());
     for (key, value) in [("net", Value::Null), ("net", json!(Uuid::from_u128(9))), ("board", json!(Uuid::from_u128(9))), ("extra", json!(true))] {
         let mut bad = query("live");
@@ -126,6 +127,69 @@ fn inspection_filters_modes_and_kinds_and_breaks_ties_by_id() {
         assert!(s.execute(INSPECT, &bad).is_err());
     }
     assert_eq!(s.revision(), revision);
+
+    // Change only the values on the same UUIDs. Neither the lower priority nor the
+    // disabled rules should participate, even when their limits would be tighter.
+    for (index, values) in [[300000, 200000], [200000, 300000]].into_iter().enumerate() {
+        for (id, value) in tied.iter().zip(values) {
+            apply(
+                &mut s,
+                UPDATE,
+                json!({"rule":id,"definition":{"name":"Gap","kind":"clearance_nm","value_nm":value,"scope":{},
+                "priority":2,"enabled":{"live":true,"full":false}}}),
+            );
+        }
+        let live = s.execute(INSPECT, &query("live")).unwrap();
+        assert_eq!(live["winner"]["value_nm"], 300000);
+        assert_eq!(live["winner"]["id"], json!(tied[index]));
+        assert_eq!(live["contributors"].as_array().unwrap().len(), 2);
+        assert_eq!(live["conflicts"], json!([]));
+    }
+}
+
+#[test]
+fn inspection_tightens_maxima_and_reports_incompatible_bounds_and_preferences() {
+    let (mut s, _) = circuit(1, true);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let query = |kind: &str| json!({"resolve":{"board":board,"kind":kind,"mode":"full"}});
+    let insert = |s: &mut Session, kind: &str, value: i64, priority: u32| {
+        apply(
+            s,
+            CREATE,
+            json!({"definition":{"name":"Size","kind":kind,"value_nm":value,"scope":{},
+            "priority":priority,"enabled":{"live":true,"full":true}}}),
+        );
+    };
+    let max = "max_via_diameter_nm";
+    let min = "min_via_diameter_nm";
+    insert(&mut s, max, 400000, 0);
+    insert(&mut s, max, 600000, 1);
+    insert(&mut s, max, 500000, 1);
+    let result = s.execute(INSPECT, &query(max)).unwrap();
+    assert_eq!(result["winner"]["value_nm"], 500000);
+    assert_eq!(result["contributors"].as_array().unwrap().len(), 2);
+    insert(&mut s, min, 550000, 1);
+    for kind in [min, max] {
+        let result = s.execute(INSPECT, &query(kind)).unwrap();
+        assert!(result["winner"].is_null());
+        assert_eq!(result["level"], "project");
+        assert_eq!(result["conflicts"][0]["properties"], json!([min, max]));
+        assert_eq!(result["contributors"].as_array().unwrap().len(), 3);
+    }
+    let preferred = "preferred_track_width_nm";
+    insert(&mut s, preferred, 200000, 1);
+    assert_eq!(s.execute(INSPECT, &query(preferred)).unwrap()["conflicts"], json!([]));
+    insert(&mut s, preferred, 300000, 1);
+    let result = s.execute(INSPECT, &query(preferred)).unwrap();
+    assert!(result["winner"].is_null());
+    assert_eq!(result["conflicts"][0]["properties"], json!([preferred]));
+    assert_eq!(result["contributors"].as_array().unwrap().len(), 2);
+    insert(&mut s, preferred, 200000, 2);
+    insert(&mut s, "min_track_width_nm", 300000, 1);
+    let result = s.execute(INSPECT, &query(preferred)).unwrap();
+    assert!(result["winner"].is_null());
+    assert_eq!(result["conflicts"][0]["properties"], json!([preferred, "min_track_width_nm"]));
+    assert_eq!(s.execute(INSPECT, &query("min_track_width_nm")).unwrap()["winner"]["value_nm"], 300000);
 }
 
 /// A class-pair cell or a named set needs the set vocabulary even beside a net-scoped rule. Undo
@@ -162,7 +226,8 @@ fn sets_and_cells_select_the_set_vocabulary_above_net_scopes() {
     // A net-scoped rule that borrows its value from a named set also needs the set vocabulary.
     apply(&mut s, CREATE, json!({"definition":{"name":"Isolation","values":{"clearance_nm":350000}}}));
     let set = s.project().unwrap().rule_sets()[0].id;
-    let borrowed = json!({"name":"Borrowed","kind":"clearance_nm","scope":{"nets":[net]},"rule_set":set,"priority":1,"enabled":enabled});
+    // Tie the inline rule on rank so the larger effective value must win, independent of UUID.
+    let borrowed = json!({"name":"Borrowed","kind":"clearance_nm","scope":{"nets":[net]},"rule_set":set,"priority":0,"enabled":enabled});
     apply(&mut s, CREATE, json!({"definition":borrowed}));
     let board = s.project().unwrap().board_target().unwrap().board;
     let query = json!({"resolve":{"board":board,"net":net,"kind":"clearance_nm","mode":"live"}});
@@ -171,6 +236,10 @@ fn sets_and_cells_select_the_set_vocabulary_above_net_scopes() {
         assert_eq!(result["level"], "net");
         assert_eq!(result["winner"]["value_nm"], 350000);
         assert_eq!(result["rule_set"]["id"], json!(set));
+        let mut values: Vec<_> = result["contributors"].as_array().unwrap().iter().map(|item| item["value_nm"].as_i64().unwrap()).collect();
+        values.sort_unstable();
+        assert_eq!(values, [300000, 350000]);
+        assert_eq!(result["conflicts"], json!([]));
     };
     check(&mut s);
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();

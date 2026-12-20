@@ -530,7 +530,7 @@ pub(crate) fn parse_draft(value: &Value) -> Result<Definition, String> {
 }
 
 mod resolve;
-pub use resolve::{Mode, Resolved};
+pub use resolve::{Conflict, Contributor, Mode, Resolution};
 pub(crate) use resolve::{parse_query, query_schema};
 
 impl Project {
@@ -598,10 +598,10 @@ impl Session {
     ///
     /// Without `resolve`, return `{revision, rules, sets}` with each list in ascending id order.
     /// With `resolve` (`board`, optional `net`, `kind` and `mode`), return
-    /// `{revision, winner, level}`: the winning rule from [`Project::resolve_design_rule`] and
-    /// its scope level, both null when no enabled rule of that kind and mode matches. A winner
-    /// that borrows its dimension from a named set also carries the effective `value_nm`, and
-    /// the result adds that set as `rule_set`.
+    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule`].
+    /// No match gives null winner and level; an unresolved match retains its level and conflicts.
+    /// A winner borrowing a dimension includes the effective `value_nm` and returns its source
+    /// as the top-level `rule_set`.
     ///
     /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
     /// for a malformed `resolve` object; `NotFound` for an unknown board or net.
@@ -609,11 +609,11 @@ impl Session {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let winner = project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?;
-            let mut result = json!({"revision":self.revision(),"winner":winner.map(|w| w.rule),"level":winner.map(|w| w.rule.scope.level())});
-            if let Some(Resolved { rule_set: Some(set), value_nm, .. }) = winner {
-                result["winner"]["value_nm"] = json!(value_nm);
-                result["rule_set"] = json!(set);
+            let resolution = project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?;
+            let mut result = json!(resolution);
+            result["revision"] = json!(self.revision());
+            if let Some(set) = resolution.rule_set {
+                result["winner"]["value_nm"] = json!(set.values.get(&query.kind));
             }
             return Ok(result);
         }

@@ -6164,7 +6164,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
-        summary: "List rules and named sets or resolve a rule. Returns the revision and either the catalog or the winning rule, source and level.",
+        summary: "List rules and named sets or resolve a dimension. Returns the revision and either the catalog or the winner, source, level, contributors and conflicts.",
         params: &[Param {
             name: "resolve",
             kind: ParamKind::DesignRuleQuery,
