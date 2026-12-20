@@ -516,6 +516,12 @@ pub fn tile(ui: &mut Ui, view: View, width: f32, item: Item<'_>, paint: impl FnO
 /// in the middle. Candidate horizontal edges come from the canvas and obstacle boundaries;
 /// scanning their vertical gaps finds the largest empty rectangle without a pixel grid.
 pub fn uncovered(canvas: Rect, cards: &[Rect]) -> Rect {
+    uncovered_where(canvas, cards, |_| true).unwrap_or_else(|| Rect::from_min_size(canvas.center(), Vec2::ZERO))
+}
+
+/// Find the largest clear rectangle that can accommodate the caller's controls.
+/// A wider but shallower strip must not displace a smaller usable region.
+pub fn uncovered_where(canvas: Rect, cards: &[Rect], fits: impl Fn(Rect) -> bool) -> Option<Rect> {
     let cards: Vec<_> = cards.iter().map(|r| r.intersect(canvas)).filter(Rect::is_positive).collect();
     let mut xs = vec![canvas.left(), canvas.right()];
     for card in &cards {
@@ -532,14 +538,14 @@ pub fn uncovered(canvas: Rect, cards: &[Rect]) -> Rect {
             let end = Rect::from_min_max(pos2(left, canvas.bottom()), pos2(right, canvas.bottom()));
             for block in blocks.into_iter().chain(std::iter::once(&end)) {
                 let candidate = Rect::from_min_max(pos2(left, top), pos2(right, block.top()));
-                if candidate.is_positive() && candidate.area() > best.area() {
+                if candidate.is_positive() && candidate.area() > best.area() && fits(candidate) {
                     best = candidate;
                 }
                 top = top.max(block.bottom());
             }
         }
     }
-    best
+    best.is_positive().then_some(best)
 }
 
 #[cfg(test)]

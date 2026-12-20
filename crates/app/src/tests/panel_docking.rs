@@ -999,3 +999,31 @@ fn floating_filters_clear_reserved_drc_controls() {
     assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Floating);
     assert!(!card_rect(&h, "Move Selection filters").intersects(card_rect(&h, "Collapse DRC")));
 }
+
+#[test]
+fn docked_router_settings_keeps_drag_until_release() {
+    use crate::workspace_panels::ROUTER;
+    let mut h = fixture(true);
+    h.set_size(egui::vec2(1600., 1200.));
+    h.state_mut().views.active.board.router_settings_open = true;
+    h.state_mut().views.active.panels[ROUTER].set_position(Position::Right, None);
+    h.run();
+    let start = h.get_by_label("Move Router Settings").rect().center();
+    let target = h.get_by_label("PCB canvas").rect().center();
+    h.drag_at(start);
+    h.run();
+    for point in [target - egui::vec2(50., 40.), target] {
+        h.hover_at(point);
+        h.run();
+        let panel = &h.state().views.active.panels[ROUTER];
+        assert!(panel.is_dragging());
+        assert_eq!(panel.position(), Position::Floating);
+        assert_eq!(panel.saved_state().position, Position::Right);
+    }
+    h.drop_at(target);
+    h.run();
+    let panel = &h.state().views.active.panels[ROUTER];
+    assert!(!panel.is_dragging());
+    assert_eq!(panel.saved_state().position, Position::Floating);
+    assert!(panel.saved_state().at.is_some());
+}

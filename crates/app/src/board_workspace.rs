@@ -640,7 +640,7 @@ impl PcbApp {
         let state = &mut view.board;
         let panel = &mut view.panels[crate::workspace_panels::ROUTER];
         let width = workspace::panels::card_width(area, false);
-        if panel.position() == Position::Floating && panel.saved_state().at.is_none() {
+        if !panel.is_dragging() && panel.position() == Position::Floating && panel.saved_state().at.is_none() {
             panel.set_position(Position::Floating, Some([(area.width() - width) / 2.0, 20.0]));
         }
         let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();

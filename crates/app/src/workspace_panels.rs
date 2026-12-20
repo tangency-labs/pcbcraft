@@ -184,8 +184,7 @@ pub(super) const WIDE_VERIFICATION: f32 = 1200.;
 /// Keep the verification header and a scrollable body reachable even when a
 /// floating inspector leaves only a thin strip of uncovered canvas.
 pub(super) fn verification_space(canvas: Rect, covered: &[Rect]) -> Option<Rect> {
-    let clear = pcbcraft_chrome::workspace::catalog::uncovered(canvas, covered);
-    verification_fits(clear).then_some(clear)
+    pcbcraft_chrome::workspace::catalog::uncovered_where(canvas, covered, verification_fits)
 }
 
 fn verification_fits(rect: Rect) -> bool {
@@ -443,6 +442,17 @@ mod tests {
         let inspector = Rect::from_min_max(canvas.min, pos2(1400., 370.));
         assert_eq!(verification_space(canvas, &[inspector]), None);
         assert_eq!(verification_space(canvas, &[]), Some(canvas));
+    }
+
+    #[test]
+    fn verification_controls_choose_a_smaller_region_that_fits() {
+        let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1400., 400.));
+        let inspector = Rect::from_min_max(canvas.min, pos2(1080., 250.));
+        // The 1400 × 150 strip below the inspector has more area than the usable space beside it.
+        assert_eq!(pcbcraft_chrome::workspace::catalog::uncovered(canvas, &[inspector]).height(), 150.);
+        assert_eq!(verification_space(canvas, &[inspector]), Some(Rect::from_min_max(pos2(1080., 0.), canvas.max)));
+        let narrow = Rect::from_min_max(canvas.min, pos2(1081., 250.));
+        assert_eq!(verification_space(canvas, &[narrow]), None);
     }
 
     /// Short cards keep their own height and the rest share what they leave.
