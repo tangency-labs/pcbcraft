@@ -542,8 +542,8 @@ fn cancelling_during_the_plane_fill_stops_the_job_without_a_result() {
 }
 
 /// The browser gets the zone fill from an isolated worker before planning starts, so no planning
-/// step fills a zone, and the pad is refused as on the desktop. This also holds after the
-/// pours were removed, which the fan-out must not undo.
+/// step fills a zone, and the pad is refused as on the desktop. The board keeps the fill state it
+/// showed: removed pours, a failed fill, or none yet.
 #[test]
 fn a_worker_fill_replaces_the_fill_inside_planning() {
     let (mut s, footprints) = decoupling_board();
@@ -572,25 +572,40 @@ fn a_worker_fill_replaces_the_fill_inside_planning() {
     assert_eq!(zones, 2);
     assert_eq!(expected.as_array().unwrap().len(), 1, "{expected}");
 
-    for removed in [true, false] {
-        if removed {
+    for state in ["removed", "failed", "missing"] {
+        if state == "removed" {
             s.execute(crate::board::fill::UNFILL_ZONES, &json!({"board":b})).unwrap();
         } else {
             s.execute(crate::board::fill::REFILL_ZONES, &json!({"board":b})).unwrap();
             s.open_snapshot(crate::persistence::decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap());
         }
+        if state == "failed" {
+            let job = s.prepare_zone_fill(view(&s).target, false).unwrap();
+            assert!(s.fail_zone_fill(job.source(), "Worker could not load".into()));
+        }
         let mut params = params.clone();
         params["expected_revision"] = json!(s.revision());
+        // The board shows the same fill state as before, whatever the worker answers.
+        let shown = |s: &Session| view(s).filled_zones().map(|fill| fill.err());
+        let before = shown(&s);
         let mut job = s.prepare_copper_edit(FANOUT_PADS, &params).unwrap();
         let request = job.browser_fill_request().unwrap().unwrap();
-        job.accept_browser_fill(&crate::board::fill::worker::execute(&request)).unwrap();
-        assert_eq!(finish(job), (0, expected.clone()), "pours removed: {removed}");
-        assert_eq!(view(&s).filled_zones().is_none(), removed);
+        let response = crate::board::fill::worker::execute(&request);
+        job.accept_browser_fill(&response).unwrap();
+        assert_eq!(finish(job), (0, expected.clone()), "{state}");
+        assert_eq!(shown(&s), before, "{state}");
 
-        let mut foreign = s.prepare_copper_edit(FANOUT_PADS, &params).unwrap();
-        assert!(foreign.accept_browser_fill("{}").is_err());
+        let mut foreign: Value = serde_json::from_str(&response).unwrap();
+        foreign["source"] = json!("0".repeat(64));
+        for bad in ["{}".to_owned(), foreign.to_string()] {
+            let mut job = s.prepare_copper_edit(FANOUT_PADS, &params).unwrap();
+            job.browser_fill_request().unwrap().unwrap();
+            let error = job.accept_browser_fill(&bad).unwrap_err();
+            assert!(!error.contains("No isolated"), "{error}");
+        }
     }
-    // The worker's result is kept for the snapshot, so applying after a preview fills nothing.
+    // A fill the board already shows is used as it is.
+    s.execute(crate::board::fill::REFILL_ZONES, &json!({"board":b})).unwrap();
     let mut params = params;
     params["expected_revision"] = json!(s.revision());
     assert!(s.prepare_copper_edit(FANOUT_PADS, &params).unwrap().browser_fill_request().is_none());
