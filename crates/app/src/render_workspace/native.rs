@@ -1111,7 +1111,12 @@ impl PcbApp {
         let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), true);
         cards.push(bar.rect);
         let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
-        if follow && !blocked && !state.fit && state.frame.is_none() && let Some((bounds, _, _)) = &state.mesh {
+        if follow
+            && !blocked
+            && !state.fit
+            && state.frame.is_none()
+            && let Some((bounds, _, _)) = &state.mesh
+        {
             let boxes = state.selection_boxes(&highlight);
             pan_to_selection(&mut state.camera, canvas, &cards, bounds, &boxes);
         }
