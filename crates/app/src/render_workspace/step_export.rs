@@ -431,7 +431,7 @@ fn scale(placement: &ModelPlacement) -> Transform {
 /// the footprint rotation, which equals a half turn about Z here, since that commutes with the
 /// side turn-over.
 fn alignment(placement: &ModelPlacement) -> Transform {
-    let mut alignment = crate::model_preview::geometry::alignment_transform(placement.alignment);
+    let mut alignment = crate::model_frame::alignment_transform(placement.alignment);
     if placement.kicad_rotation {
         let axes = alignment.axes;
         alignment.axes = std::array::from_fn(|i| std::array::from_fn(|j| axes[j][i]));
