@@ -563,12 +563,7 @@ impl Drc {
         self.focus = Some(index);
         self.bookmark = self.result.as_ref().and_then(|ran| {
             let row = ran.report.violations.get(index.checked_sub(ran.report.offset)?)?;
-            Some(Bookmark {
-                board: ran.source.target(),
-                opening: self.opening,
-                filter: ran.report.filter.clone(),
-                identity: Identity::of(row),
-            })
+            Some(Bookmark { board: ran.source.target(), opening: self.opening, filter: ran.report.filter.clone(), identity: Identity::of(row) })
         });
         self.hidden_layers_hint = hidden_layers_hint;
         self.hidden_layers_synced = Some(hidden_layers.clone());
