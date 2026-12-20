@@ -60,6 +60,7 @@ struct Drag {
 
 #[derive(Debug)]
 struct Resize {
+    lower: bool,
     lower_height: Option<f32>,
     pointer: Pos2,
     size: egui::Vec2,
@@ -239,10 +240,18 @@ impl Panel {
             if response.drag_started()
                 && let Some(pointer) = ui.input(|i| i.pointer.press_origin())
             {
-                self.resize = Some(Resize { lower_height: self.lower_height, pointer, size: rect.size(), before: self.state, horizontal, leading });
+                self.resize = Some(Resize {
+                    lower: self.lower,
+                    lower_height: self.lower_height,
+                    pointer,
+                    size: rect.size(),
+                    before: self.state,
+                    horizontal,
+                    leading,
+                });
             }
             let mut next = None;
-            if response.dragged()
+            if (response.dragged() || response.drag_stopped())
                 && let Some(resize) = &self.resize
                 && resize.horizontal == horizontal
                 && resize.leading == leading
@@ -472,8 +481,14 @@ impl Panel {
     }
 
     /// Reserve the whole lower strip before laying out competing columns.
+    /// An active resize keeps its starting orientation until release or cancellation so the
+    /// live sash stays alive through responsive breakpoints.
     pub fn lower_strip(&self, canvas: Rect, width: f32, collapsed: bool) -> Option<f32> {
-        if self.explicit || self.position() != Position::Right || canvas.width() >= self.state.size.map_or(width, |s| s[0]) + 340. {
+        let lower = match &self.resize {
+            Some(resize) => resize.lower,
+            None => !self.explicit && self.position() == Position::Right && canvas.width() < self.state.size.map_or(width, |s| s[0]) + 340.,
+        };
+        if !lower {
             return None;
         }
         Some(if collapsed { super::card_header_height() + 2. * FLOATING_GAP } else { self.lower_height.unwrap_or(320.).min(canvas.height() * 0.6) })
@@ -636,7 +651,7 @@ impl Panel {
         let mut close = false;
         let cancel = !ui.is_enabled()
             || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
-        if cancel && self.cancel_drag() {
+        if (cancel || (collapsed && self.resize.is_some())) && self.cancel_drag() {
             ui.ctx().request_repaint();
         }
         let floating = self.state.position == Position::Floating;
@@ -915,6 +930,109 @@ mod tests {
         assert_eq!(draw(&mut panel, 520., false).width(), 344.);
         assert!(panel.set_position(Position::Left, None));
         assert_eq!(draw(&mut panel, 520., false).left(), 40.);
+    }
+
+    /// Dragging the responsive right card across its lower-strip breakpoint must keep the
+    /// width sash alive through reversal or release, clear resize state on release, and only
+    /// then evaluate the responsive default so a later Escape cannot revert the resize.
+    #[test]
+    fn responsive_width_drag_survives_breakpoint_and_clears_on_release() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let canvas = Rect::from_min_size(pos2(0., 0.), vec2(800., 700.));
+        let mut panel = Panel::new(Position::Right);
+        let step = |panel: &mut Panel, events: Vec<egui::Event>| {
+            let mut rect = Rect::NOTHING;
+            let raw = egui::RawInput { screen_rect: Some(canvas), events, ..egui::RawInput::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                PanelStyle::Compact.publish(ui.ctx());
+                rect = panel.show_responsive(ui, Id::unique("responsive_drag"), "DRC", canvas, canvas, false, 344., "collapse", None, |_| {}).0;
+            });
+            output.textures_delta.clear();
+            rect
+        };
+        let press = |at: Pos2| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        let move_to = |at: Pos2| vec![egui::Event::PointerMoved(at)];
+        let release = |at: Pos2| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        let escape = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+
+        let mut rect = Rect::NOTHING;
+        for _ in 0..3 {
+            rect = step(&mut panel, Vec::new());
+        }
+        assert!((rect.width() - 344.).abs() <= 1., "{rect:?}");
+        assert!(panel.lower_strip(canvas, 344., false).is_none());
+        assert!(!panel.is_dragging());
+
+        // 1. Drag from 344 to 480 (800 < 480 + 340), hold for another frame, then drag back to 320 and release.
+        let start = pos2(rect.left() + 2., rect.center().y);
+        let wide = pos2(start.x - 136., start.y);
+        let narrow = pos2(start.x + 24., start.y);
+        step(&mut panel, press(start));
+        step(&mut panel, move_to(wide));
+        rect = step(&mut panel, move_to(wide));
+        assert!(panel.is_dragging(), "width sash stays active past the breakpoint");
+        assert!(panel.lower_strip(canvas, 344., false).is_none(), "must not flip to lower strip mid-drag");
+        assert!((rect.width() - 480.).abs() <= 2., "expected ~480 wide while dragging: {rect:?}");
+        // Hold another frame past the breakpoint, then shrink back.
+        rect = step(&mut panel, move_to(wide));
+        assert!(panel.is_dragging());
+        assert!((rect.width() - 480.).abs() <= 2., "{rect:?}");
+        step(&mut panel, move_to(narrow));
+        rect = step(&mut panel, move_to(narrow));
+        assert!(panel.is_dragging());
+        assert!((rect.width() - 320.).abs() <= 2., "dragging back must shrink width: {rect:?}");
+        step(&mut panel, release(narrow));
+        rect = step(&mut panel, Vec::new());
+        assert!(!panel.is_dragging(), "release clears resize state");
+        assert!(panel.lower_strip(canvas, 344., false).is_none());
+        assert!((rect.width() - 320.).abs() <= 2., "{rect:?}");
+        step(&mut panel, escape());
+        rect = step(&mut panel, Vec::new());
+        assert!((rect.width() - 320.).abs() <= 2., "Escape after release must not revert width: {rect:?}");
+
+        // 2. Drag past the breakpoint to 480, hold, and release beyond it.
+        let start = pos2(rect.left() + 2., rect.center().y);
+        let beyond = pos2(start.x - 160., start.y);
+        step(&mut panel, press(start));
+        step(&mut panel, move_to(beyond));
+        rect = step(&mut panel, move_to(beyond));
+        assert!(panel.is_dragging());
+        assert!(panel.lower_strip(canvas, 344., false).is_none());
+        assert!((rect.width() - 480.).abs() <= 2., "{rect:?}");
+        step(&mut panel, release(beyond));
+        assert!(!panel.is_dragging(), "release beyond breakpoint must observe drag_stopped");
+        rect = step(&mut panel, Vec::new());
+        assert!(panel.lower_strip(canvas, 344., false).is_some(), "responsive default evaluates after release");
+        assert!((rect.width() - 800.).abs() <= 1., "card reflows to lower strip after release: {rect:?}");
+        let committed_width = panel.saved_state().size.expect("committed width")[0];
+        assert!((committed_width - 480.).abs() <= 2., "{committed_width}");
+
+        // Escape after release must not roll back the committed resize.
+        step(&mut panel, escape());
+        rect = step(&mut panel, Vec::new());
+        assert!(!panel.is_dragging());
+        assert!(panel.lower_strip(canvas, 344., false).is_some());
+        assert!((rect.width() - 800.).abs() <= 1., "{rect:?}");
+        assert!((panel.saved_state().size.unwrap()[0] - committed_width).abs() <= 0.5);
     }
 
     /// The contextual renderer must not lift a bottom-aligned Compact header above its short dock.

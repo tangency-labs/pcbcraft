@@ -3928,6 +3928,135 @@ fn drc_large_island_crossing_and_reverse_wrap() {
     assert_eq!(h.state().views.active.board.drc.focused(), Some(1));
 }
 
+/// Two open vias produce Front and Back mask sliver findings with identical kind, items and
+/// midpoint. Selecting the Back sliver and rerunning must retain Back across one-row pages,
+/// both unchanged and after an unrelated earlier finding shifts its page and index.
+#[test]
+fn drc_rerun_retains_back_mask_sliver_across_one_row_pages_and_reorder() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let board = h.state().session.project().unwrap().board_target().unwrap();
+    let outline = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        engine::ADD_DRAWING,
+        &json!({
+            "layer": outline,
+            "points": [
+                {"x_nm": 0, "y_nm": 0},
+                {"x_nm": 50_000_000, "y_nm": 0},
+                {"x_nm": 50_000_000, "y_nm": 50_000_000},
+                {"x_nm": 0, "y_nm": 50_000_000}
+            ],
+            "closed": true,
+            "expected_revision": revision
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    for x_nm in [10_000_000, 10_650_000] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            engine::ADD_VIA,
+            &json!({"at":{"x_nm":x_nm,"y_nm":10_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None);
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        engine::SET_VIA_PROTECTION,
+        &json!({"board":board.board,"board_default":true,"protection":"open","expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        engine::SET_RULES,
+        &json!({
+            "board": board.board,
+            "rules": engine::board::rules::Values::default(),
+            "solder_mask": {"min_mask_sliver_nm": 100_000},
+            "expected_revision": revision
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.run();
+
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let slivers: Vec<_> = report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "mask_sliver").collect();
+    assert_eq!(slivers.len(), 2, "{report:#}");
+    assert_eq!(slivers[0]["items"], slivers[1]["items"]);
+    assert_eq!(slivers[0]["at"], slivers[1]["at"]);
+    assert!(slivers[0]["message"].as_str().unwrap().starts_with("Front "));
+    assert!(slivers[1]["message"].as_str().unwrap().starts_with("Back "));
+
+    let finish_restore = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..8 {
+            finish_drc(h);
+            if !h.state().views.active.board.drc.pending() && h.state().views.active.board.drc.focused().is_some() {
+                return;
+            }
+        }
+        panic!("restore did not focus a finding");
+    };
+
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let initial = h.state().views.active.board.drc.report().unwrap();
+    assert_eq!(initial.total, 2);
+    assert_eq!(initial.offset, 0);
+    assert!(initial.violations[0].message.starts_with("Front "));
+
+    // Step to index 0 (Front), then across the one-row page boundary to index 1 (Back).
+    h.key_press(Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    h.key_press(Key::F3);
+    h.run();
+    finish_drc(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.focused(), Some(1));
+        let page = drc.report().unwrap();
+        assert_eq!(page.offset, 1);
+        assert!(page.violations[0].message.starts_with("Back "), "{}", page.violations[0].message);
+    }
+
+    // Rerun unchanged: Back must be retained rather than colliding with Front on page 0.
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.focused(), Some(1));
+        let page = drc.report().unwrap();
+        assert_eq!(page.offset, 1);
+        assert!(page.violations[0].message.starts_with("Back "), "{}", page.violations[0].message);
+    }
+
+    // Insert an unrelated earlier finding (TrackWidth sorts before MaskSliver) and rerun:
+    // Front moves to index 1 and Back moves to index 2; Back must still be retained.
+    let top = layer_named(&h, "Top");
+    let revision = h.state().session.revision();
+    let points = [Point { x_nm: 30_000_000, y_nm: 30_000_000 }, Point { x_nm: 35_000_000, y_nm: 30_000_000 }];
+    h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.focused(), Some(2));
+        let page = drc.report().unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.offset, 2);
+        assert!(page.violations[0].message.starts_with("Back "), "{}", page.violations[0].message);
+    }
+}
+
 /// A short's pad addresses select their owning footprints for editing and reveal their
 /// schematic units without selecting them there. A marker-only finding replaces that highlight
 /// and clears the selection without guessing a counterpart.

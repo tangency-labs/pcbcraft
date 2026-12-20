@@ -416,6 +416,7 @@ impl PcbApp {
         for panel in &mut self.views.active.panels {
             cancelled |= panel.cancel_drag();
         }
+        cancelled |= self.views.active.board.drc.panel.cancel_drag();
         if cancelled {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             ctx.request_repaint();

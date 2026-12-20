@@ -247,6 +247,71 @@ fn drc_embedded_lower_sash_and_explicit_dock_survive_workspace_resize() {
     assert_eq!(card_rect(&h, "Collapse DRC").width(), wide.width());
 }
 
+/// Dragging the responsive right DRC card past its lower-strip breakpoint keeps the width
+/// sash alive through reversal or release, clears resize state on release, and prevents a
+/// later Escape from rolling back the committed resize.
+#[test]
+fn drc_responsive_width_drag_across_breakpoint_and_escape_after_release() {
+    let mut h = fixture(true);
+    h.state_mut().preferences.panel_style = PanelStyle::Compact;
+    h.state_mut().views.active.board.drc.open = true;
+    h.set_size(egui::vec2(860., 700.));
+    h.run();
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(canvas.width() > 684., "{canvas:?}");
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_none());
+    let start_rect = card_rect(&h, "Collapse DRC");
+    let start = h.get_by_label("Resize DRC width from left").rect().center();
+    let beyond_delta = (canvas.width() - 340. - start_rect.width()).max(0.) + 40.;
+    let beyond = start - egui::vec2(beyond_delta, 0.);
+    let back = start + egui::vec2(20., 0.);
+
+    // Drag across the breakpoint, hold another frame, then drag back and release.
+    h.drag_at(start);
+    h.step();
+    h.hover_at(beyond);
+    h.step();
+    h.hover_at(beyond);
+    h.step();
+    assert!(h.state().views.active.board.drc.panel.is_dragging());
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_none());
+    assert!(card_rect(&h, "Collapse DRC").width() > canvas.width() - 340.);
+    h.hover_at(back);
+    h.step();
+    h.step();
+    assert!(h.state().views.active.board.drc.panel.is_dragging());
+    assert!(card_rect(&h, "Collapse DRC").width() < start_rect.width(), "dragging back must shrink width");
+    h.drop_at(back);
+    h.run();
+    assert!(!h.state().views.active.board.drc.panel.is_dragging());
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_none());
+
+    // Drag past the breakpoint again, hold, and release beyond it.
+    let start = h.get_by_label("Resize DRC width from left").rect().center();
+    let beyond = start - egui::vec2(beyond_delta + 20., 0.);
+    h.drag_at(start);
+    h.step();
+    h.hover_at(beyond);
+    h.step();
+    h.hover_at(beyond);
+    h.step();
+    assert!(h.state().views.active.board.drc.panel.is_dragging());
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_none());
+    h.drop_at(beyond);
+    h.run();
+    assert!(!h.state().views.active.board.drc.panel.is_dragging());
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some(), "reflows after release");
+    let committed = h.state().views.active.board.drc.panel.saved_state().size.unwrap()[0];
+    assert!(committed > canvas.width() - 340., "{committed}");
+
+    // Escape after release must not roll back the committed width or lower-strip state.
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.drc.panel.is_dragging());
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some());
+    assert!((h.state().views.active.board.drc.panel.saved_state().size.unwrap()[0] - committed).abs() <= 0.5);
+}
+
 /// The whole card around the header control labelled `label`: the smallest visible area holding it.
 fn card_rect(h: &Harness<'_, PcbApp>, label: &str) -> egui::Rect {
     let header = h.get_by_label(label).rect();

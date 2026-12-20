@@ -7,8 +7,9 @@ use pcbcraft_engine::{
     board::{
         clipboard::BoardSelection,
         definition::GraphicPurpose,
-        drc::{CheckSource, Cursor, FINDING_KINDS, Filter, Kind, Report, Severity},
+        drc::{CheckSource, Cursor, FINDING_KINDS, Filter, Kind, Report, Severity, Violation},
         setup::{Layer, LayerPurpose, Side},
+        update::TerminalKey,
         view::{BoardTarget, BoardView, CopperLayers, PadView},
     },
     schematic::Point,
@@ -39,20 +40,95 @@ impl Ran {
 /// the board.
 pub(super) const OUT_OF_DATE: &str = "This check is out of date. Run it again to inspect its findings.";
 
+/// Stable identity for one finding, including face/layer/detail discriminators for
+/// findings that can share `(kind, items, at)`.
+#[derive(Debug, PartialEq, Eq)]
+struct Identity {
+    kind: Kind,
+    items: Vec<String>,
+    at: Point,
+    face: Option<Side>,
+    layer: Option<Uuid>,
+    zone_layer: Option<String>,
+    parallel_place: Option<String>,
+    gap_limit: Option<i64>,
+    crosses: bool,
+    nets: Vec<(String, Vec<TerminalKey>)>,
+    detail: Option<String>,
+}
+
+impl Identity {
+    fn of(row: &Violation) -> Self {
+        let face = match row.kind {
+            Kind::MaskSliver | Kind::SolderMaskBridge | Kind::SilkscreenClearance => {
+                if row.message.starts_with("Front ") {
+                    Some(Side::Front)
+                } else if row.message.starts_with("Back ") {
+                    Some(Side::Back)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let zone_layer = matches!(row.kind, Kind::ZoneDisconnected | Kind::Clearance | Kind::EdgeClearance | Kind::ZoneFabrication)
+            .then(|| {
+                [": Filled copper ", ": Minimum-area "]
+                    .into_iter()
+                    .find_map(|marker| row.message.find(marker).map(|end| row.message[..end].to_owned()))
+            })
+            .flatten();
+        let parallel_place = (row.kind == Kind::ParallelRun)
+            .then(|| {
+                let after = row.message.split_once(" run side by side for ")?.1;
+                let on = after.split_once(" on ")?.1;
+                Some(on.split_once(", ")?.0.to_owned())
+            })
+            .flatten();
+        let detail = match row.kind {
+            Kind::RuleArea
+            | Kind::NetClassConflict
+            | Kind::ViaNetUnresolved
+            | Kind::UnsupportedGeometry
+            | Kind::UnsupportedNetClasses
+            | Kind::ZoneNetUnavailable
+            | Kind::ZoneFillUnavailable
+            | Kind::UnconnectedUnavailable
+            | Kind::SilkscreenUnavailable
+            | Kind::MaskSliverUnavailable
+            | Kind::ParallelRunUnavailable
+            | Kind::DecouplingUnavailable => Some(row.message.clone()),
+            Kind::AnnularRing => row.message.split_once(" annular ring").map(|(subject, _)| subject.to_owned()),
+            _ => None,
+        };
+        Self {
+            kind: row.kind,
+            items: row.items.clone(),
+            at: row.at,
+            face,
+            layer: row.measure.and_then(|measure| measure.layer),
+            zone_layer,
+            parallel_place,
+            gap_limit: row.measure.and_then(|measure| measure.gap_limit),
+            crosses: row.measure.is_some_and(|measure| measure.crosses),
+            nets: row.nets.iter().map(|net| (net.name.clone(), net.terminals.clone())).collect(),
+            detail,
+        }
+    }
+}
+
 /// Preserve one finding across edits, not a position or an obsolete snapshot.
 #[derive(Debug)]
 struct Bookmark {
     board: BoardTarget,
     opening: u64,
     filter: Filter,
-    kind: Kind,
-    items: Vec<String>,
-    at: Point,
+    identity: Identity,
 }
 
 impl Bookmark {
     fn find(&self, report: &Report) -> Option<usize> {
-        report.violations.iter().position(|row| row.kind == self.kind && row.items == self.items && row.at == self.at).map(|i| report.offset + i)
+        report.violations.iter().position(|row| Identity::of(row) == self.identity).map(|i| report.offset + i)
     }
 }
 
@@ -491,9 +567,7 @@ impl Drc {
                 board: ran.source.target(),
                 opening: self.opening,
                 filter: ran.report.filter.clone(),
-                kind: row.kind,
-                items: row.items.clone(),
-                at: row.at,
+                identity: Identity::of(row),
             })
         });
         self.hidden_layers_hint = hidden_layers_hint;
@@ -694,6 +768,7 @@ impl Drc {
     ) -> Action {
         if !self.open {
             let cancel_deferred_frame = self.deferred_frame_hint;
+            self.panel.cancel_drag();
             self.rect = Rect::NOTHING;
             self.clear_focus_hints();
             return if cancel_deferred_frame { Action::Close { cancel_deferred_frame: true } } else { Action::None };
@@ -927,6 +1002,7 @@ impl Drc {
             self.collapsed = !self.collapsed;
         }
         if close || header_close {
+            self.panel.cancel_drag();
             if !self.valid_net() {
                 self.net.clear();
             }
