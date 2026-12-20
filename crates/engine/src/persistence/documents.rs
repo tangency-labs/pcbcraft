@@ -490,7 +490,7 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/80`, `/81`, `/82` and `/83` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/80`, `/81`, `/82`, `/83` and `/84` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -1355,7 +1355,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT} , {PLACEMENT_COLUMNS_PROJECT_FORMAT} or {PRINT_SET_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT} or {PRINT_SET_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),

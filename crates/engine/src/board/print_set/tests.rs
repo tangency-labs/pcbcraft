@@ -234,6 +234,43 @@ fn two_page_set_draws_chosen_layers_at_their_scale_and_mirrors_the_bottom() {
     assert!(!bottom_text.iter().any(|line| line.starts_with("Notes:") || line.contains("Revision:")), "{bottom_text:?}");
 }
 
+/// Rasterize the outline strokes from the PDF onto a 254 dpi grid (10 pixels/mm),
+/// including the PDF drawing clip. The title band must remain outside the clip.
+#[test]
+fn actual_size_survives_the_printable_clip_and_layer_order_is_visible() {
+    let (mut s, layers) = fixture();
+    let mut content = two_pages(&s, &layers);
+    let outline = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    content["pages"][0]["layers"] = json!([outline, layers.front, layers.silk]);
+    content["pages"][0]["title_block"]["notes"] = json!("W".repeat(200));
+    set(&mut s, ID, &content).unwrap();
+    let (_, bytes) = export(&mut s, ID).unwrap();
+    let parts = objects(&bytes);
+    let page = kids(&parts)[0];
+    let paths = painted(&parts, page);
+    let edge = &paths[0];
+    assert_eq!(edge.ink, ink([0; 3]));
+    assert!(paths[1..].iter().any(|path| path.ink == ink([200, 30, 30])));
+    let ink = vector_ink(&parts, page).concat();
+    let clip = ink.lines().filter_map(|line| line.strip_suffix(" re W n")).nth(1).unwrap();
+    let [x, y, w, h] = clip.split_whitespace().map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>()[..] else { panic!("{clip}") };
+    assert!(y > 120.);
+    for (axis, from, span, pixels) in [(0, x, w, 300), (1, y, h, 400)] {
+        let dots = 10. / POINTS_PER_MM;
+        let mut row = BTreeSet::new();
+        for point in &edge.points {
+            let center = point[axis];
+            let first = ((center - edge.width / 2.).max(from) * dots).ceil() as i32;
+            let last = ((center + edge.width / 2.).min(from + span) * dots).floor() as i32;
+            row.extend(first..=last);
+        }
+        assert!((row.last().unwrap() - row.first().unwrap() - pixels).abs() <= 2);
+    }
+    let runs = text_runs(&parts, page);
+    assert_eq!(runs.iter().map(|(line, _)| line.matches('W').count()).sum::<usize>(), 200);
+    assert!(runs.iter().all(|(_, m)| m[5] > 36. && m[5] < 120.));
+}
+
 /// A page naming a layer the board does not have is refused with that layer's ID, and so is a
 /// layer with no Gerber plot; neither refusal edits the project.
 #[test]
@@ -255,6 +292,56 @@ fn missing_or_unplotted_layer_is_refused_with_its_id() {
 
     let unknown = export(&mut s, Uuid::from_u128(0x52)).unwrap_err().to_string();
     assert!(unknown.contains("no print set"), "{unknown}");
+}
+
+#[test]
+fn mixed_pages_keep_identity_and_bind_only_selected_fields() {
+    let (mut s, layers) = fixture();
+    let mut content = two_pages(&s, &layers);
+    let pages = content["pages"].as_array_mut().unwrap();
+    pages[0]["title_block"]["title"] = json!({"property":"Release"});
+    pages[1]["title_block"]["title"] = json!("Release");
+    pages[1]["paper"] = json!("letter");
+    pages[1]["orientation"] = json!("portrait");
+    pages[1]["presentation"]["mode"] = json!("monochrome");
+    for (page, side) in pages.iter_mut().zip([Side::Front, Side::Back]) {
+        let layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Fabrication && l.side == Some(side)).unwrap();
+        page["layers"].as_array_mut().unwrap().push(json!(layer.id));
+    }
+    set(&mut s, ID, &content).unwrap();
+    let missing = export(&mut s, ID).unwrap_err().to_string();
+    assert!(missing.contains("page 1") && missing.contains("Release"), "{missing}");
+    for value in ["First issue", "Revised issue"] {
+        apply(&mut s, "parameter.set", json!({"scope":"project","name":"Release","value":value}));
+        let (reply, bytes) = export(&mut s, ID).unwrap();
+        assert_eq!(reply["pages"][0]["title"], value);
+        assert_eq!(reply["pages"][1]["title"], "Release");
+        let parts = objects(&bytes);
+        let pages = kids(&parts);
+        assert!(parts[pages[0] - 1].contains("/MediaBox [0 0 841.89000 595.28000]"));
+        assert!(parts[pages[1] - 1].contains("/MediaBox [0 0 612.00000 792.00000]"));
+        assert!(painted(&parts, pages[1]).iter().all(|path| path.ink == ink([0; 3])));
+        for (page, title, reference) in [(pages[0], value, "R1"), (pages[1], "Release", "R2")] {
+            let runs = text_runs(&parts, page);
+            assert!(runs.iter().any(|(text, matrix)| text == title && matrix[0] > 0. && matrix[3] > 0. && matrix[5] > 36. && matrix[5] < 120.));
+            assert!(runs.iter().any(|(text, _)| text == reference), "{runs:?}");
+            assert!(runs.iter().any(|(text, _)| text == "Board: 30.000000 x 40.000000 mm"));
+        }
+    }
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    content["pages"].as_array_mut().unwrap().reverse();
+    set(&mut s, ID, &content).unwrap();
+    let (reply, bytes) = export(&mut s, ID).unwrap();
+    for i in 0..2 {
+        assert_eq!(reply["pages"][i]["id"], content["pages"][i]["id"]);
+    }
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap());
+    let (again, reopened_bytes) = export(&mut reopened, ID).unwrap();
+    assert_eq!(again["pages"], reply["pages"]);
+    assert_eq!(reopened_bytes, bytes);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Exports are reproducible: twice in a session, and in a fresh session after save and reopen,

@@ -14,17 +14,41 @@ takes `print_set` (a UUID; a new UUID creates a set), `content` (the complete se
 `content` holds:
 
 - `name`: 1–80 characters on one trimmed line.
-- `board`: the registered board UUID.
-- `paper`: `a4`, `a3`, `letter` or `tabloid`.
-- `orientation`: `landscape` or `portrait`.
 - `pages`: 1–32 pages, printed in this order. Each page has:
+  - `id`: a non-nil UUID unique in the set. Keep it when editing or reordering.
+  - `board`: the registered board UUID.
+  - `paper`: `a4`, `a3`, `letter` or `tabloid`.
+  - `orientation`: `landscape` or `portrait`.
+  - `presentation`: `mode` (`colour` or `monochrome`) and `line_weight_nm`
+    (100000–1000000 nm on the paper for the board outline, not copper widths).
   - `layers`: 1–32 distinct board layer UUIDs, drawn in this order, so later layers
     are drawn over earlier ones.
   - `side`: `top`, or `bottom` for the view from below, mirrored left to right.
+  - `mirrored`: `false` for top and `true` for bottom. Only the board is mirrored.
   - `scale`: `fit`, or a ratio `drawing:board` with whole numbers from 1 to 999.
     `1:1` is actual size, `2:1` twice it and `1:2` half of it.
   - `title_block`: `title` (1–80 characters), with optional `revision` (1–32) and
-    `notes` (1–240), each a trimmed single line.
+    `notes` (1–240), each a trimmed single line. Instead of a literal string, any
+    field can bind to a project parameter, for example `{"property":"Name"}` or
+    `{"property":"Revision"}`. Values come from the project snapshot at export;
+    literal text is never expanded. A missing, blank or invalid value stops export.
+
+For example, replace the sample board and layer IDs with IDs from your project:
+
+```json
+{
+  "name": "Review",
+  "pages": [{
+    "id": "f55eb8cb-d919-4c26-a66d-becc4ac33821",
+    "board": "424e6039-878e-4f53-8664-56c880f3d8c7",
+    "layers": ["4ce43543-07cc-47a2-a10d-4d36ef32b193"],
+    "side": "bottom", "mirrored": true,
+    "paper": "a4", "orientation": "landscape", "scale": "1:1",
+    "presentation": {"mode": "monochrome", "line_weight_nm": 180000},
+    "title_block": {"title": {"property": "Name"}, "revision": "B"}
+  }]
+}
+```
 
 Layers are checked when the set is exported, not when it is saved, so a set
 survives a layer change and reports the problem when it is next printed.
@@ -38,7 +62,7 @@ Redo, Save and reopening keep them. `inspect_project` lists them under `print_se
 `pcb.export_print_set` takes `print_set` and an optional `board`, and draws the set as
 one vector PDF with one page per entry, without editing the project. `execute` returns
 `file` with the suggested `name` (`<project>-<print set>.pdf`), `encoding` (`base64`)
-and `contents`, and `pages`: for each page its `title`, `side`, `mirrored`, `scale`,
+and `contents`, and `pages`: for each page its `id`, `title`, `side`, `mirrored`, `scale`,
 and `paper_per_board`, drawing millimetres per board millimetre. The caller writes
 the file. The command also runs in a `--read-only` session, where a copper zone
 fill that has not been calculated is poured in memory first, as for
@@ -61,23 +85,23 @@ with `pcb.set_print_set`; the editor has no print set form yet.
 
 ## Pages
 
-Each page is drawn on the set's paper with 36 pt margins. A title block along the
+Each page is drawn on its own paper with 36 pt margins. A title block along the
 bottom edge carries, as searchable text:
 
 - the page title;
 - the project name, the print set name and the page's revision;
-- the page number, the side (**Top side, viewed from above** or **Bottom side, viewed
+- the page number, the side (**Top side, viewed from above (not mirrored)** or **Bottom side, viewed
   from below (mirrored)**) and the scale, such as **Scale 1:1** or **Scale fit (3.768:1)**;
 - the names of the page's layers;
-- the page's notes.
+- the page's notes and overall board dimensions in millimetres.
 
-Above it, the board is centred in the drawing area. Each layer is drawn from the same
+Above it, the board is centred in the drawing area. Production layers use the same
 shapes as its Gerber file: tracks, arcs, pads, zone fills, drawings and text on
-copper; openings on solder mask and paste; silkscreen and adhesive artwork. The
-closed Board Outline is drawn on top of every page in black, whether or not the page
-lists it. Each page has a bookmark with its title.
+copper; openings on solder mask and paste; silkscreen and adhesive artwork. A Fabrication
+layer uses the assembly drawing's outlines and searchable references on that side.
+The closed Board Outline is drawn in black in its listed position, or last if omitted. Each page has a bookmark with its title.
 
-Colours are fixed and opaque: top copper red, bottom copper blue, inner copper green,
+Monochrome uses black ink. Colour uses fixed opaque inks: top copper red, bottom copper blue, inner copper green,
 top silkscreen and the outline black, bottom silkscreen grey, solder mask purple,
 paste grey and adhesive orange. The editor theme, layer visibility, selection and view
 never change the document. Nothing in it depends on the date or time, so the same
@@ -89,8 +113,9 @@ The export is refused, and returns no file, when:
 
 - a page names a layer the board does not have; the message gives the page number and
   the layer UUID;
-- a page names a layer with no Gerber plot (Fabrication, Courtyard, User and
+- a page names an unsupported layer (Courtyard, User and
   Mechanical layers); the message names the layer;
+- the title block cannot fit at a readable size, even after wrapping;
 - a ratio does not fit the drawing area of the paper; the message gives both sizes in
   millimetres;
 - the board cannot be plotted for fabrication, for example without a closed Board
@@ -100,5 +125,5 @@ The export is refused, and returns no file, when:
 ## Not yet available
 
 Print sets draw the Base assembly only, not an assembly variant. SVG and PNG output
-of a print set, an editor form for building sets, dimensions and component reference
+of a print set, an editor form for building sets, dimension annotations and component reference
 tables are not part of print sets yet.

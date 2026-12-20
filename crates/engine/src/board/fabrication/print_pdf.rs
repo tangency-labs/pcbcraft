@@ -237,11 +237,36 @@ fn ratio_text(ratio: f64) -> String {
     if ratio >= 1. { format!("{}:1", trim(ratio)) } else { format!("1:{}", trim(1. / ratio)) }
 }
 
-/// Write one line of title block text, shrunk to `width` when it is wider.
-fn field(page: &mut Page, at: [f64; 2], size: f64, width: f64, text: &str) -> Result<(), PdfError> {
-    let natural = page.text_width(size, text)?;
-    let size = if natural > width { size * width / natural } else { size };
-    page.text(at, size, 0., TextAlign::Start, text)
+/// Lay out resolved sheet text independently of board geometry. Wrap long values rather
+/// than making them illegible, and reject overflow rather than clipping a field.
+fn sheet_fields(page: &mut Page, width: f64, lines: &[(f64, String)], number: usize) -> Result<(), CommandError> {
+    const MIN: f64 = 6.;
+    let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
+    let mut y = MARGIN + TITLE_BAND - PADDING;
+    for (size, text) in lines {
+        let natural = page.text_width(*size, text).map_err(pdf)?;
+        let size = (size * width / natural).clamp(MIN, *size);
+        let mut start = 0;
+        let mut used = 0.;
+        for (index, ch) in text.char_indices() {
+            let advance = page.text_width(size, ch.encode_utf8(&mut [0; 4])).map_err(pdf)?;
+            if used + advance > width + 1e-6 {
+                page.text([MARGIN + PADDING, y - size / 2.], size, 0., TextAlign::Start, &text[start..index]).map_err(pdf)?;
+                y -= size * 1.25;
+                start = index;
+                used = 0.;
+            }
+            used += advance;
+        }
+        if y - size < MARGIN + 2. {
+            return Err(CommandError::Unavailable(format!(
+                "Print set page {number}: title block does not fit. Shorten the fields or choose wider paper."
+            )));
+        }
+        page.text([MARGIN + PADDING, y - size / 2.], size, 0., TextAlign::Start, &text[start..]).map_err(pdf)?;
+        y -= size * 1.25;
+    }
+    Ok(())
 }
 
 /// The layers of each page of `set`, resolved against the board's `layers`, and the one ad-hoc
@@ -370,7 +395,27 @@ impl BoardView<'_> {
             let ratio = scale / POINTS_PER_NM;
             let mut page = Page::new(paper);
             page.clip_rect(area_min.map(|n| n - weight / 2.), area_max.map(|n| n + weight / 2.));
+            let draw_outline = |page: &mut Page| {
+                page.set_ink(BLACK);
+                for (contour_index, contour) in outline.contours.iter().enumerate() {
+                    let arcs = outline.arcs.get(&contour_index);
+                    let mut points = Vec::new();
+                    for (edge, &start) in contour.iter().enumerate() {
+                        points.push(at(start));
+                        if let Some(arc) = arcs.and_then(|arcs| arcs.iter().find(|arc| arc.edge == edge)) {
+                            let end = contour[(edge + 1) % contour.len()];
+                            let mut curve = arc_points(at(start), at(end), at(arc.center), arc.direction == Direction::Clockwise);
+                            curve.pop();
+                            points.extend(curve);
+                        }
+                    }
+                    page.path(points.into_iter().map(|point| view.map(point)), weight, true, Fill::None);
+                }
+            };
             for (layer, drawn) in resolved {
+                if *drawn == Drawn::Outline {
+                    draw_outline(&mut page);
+                }
                 if let Drawn::Assembly(side) = drawn {
                     page.set_ink(BLACK);
                     self.print_assembly_layer(*side, &mut page, scale, |point| view.map(at(fabrication.origin.frame().to_output(point))))?;
@@ -384,21 +429,8 @@ impl BoardView<'_> {
                     }
                 }
             }
-            // The closed Board Outline frames every page, on top of the layers.
-            page.set_ink(BLACK);
-            for (contour_index, contour) in outline.contours.iter().enumerate() {
-                let arcs = outline.arcs.get(&contour_index);
-                let mut points = Vec::new();
-                for (edge, &start) in contour.iter().enumerate() {
-                    points.push(at(start));
-                    if let Some(arc) = arcs.and_then(|arcs| arcs.iter().find(|arc| arc.edge == edge)) {
-                        let end = contour[(edge + 1) % contour.len()];
-                        let mut curve = arc_points(at(start), at(end), at(arc.center), arc.direction == Direction::Clockwise);
-                        curve.pop();
-                        points.extend(curve);
-                    }
-                }
-                page.path(points.into_iter().map(|point| view.map(point)), weight, true, Fill::None);
+            if !resolved.iter().any(|(_, layer)| *layer == Drawn::Outline) {
+                draw_outline(&mut page);
             }
             page.restore();
 
@@ -430,17 +462,8 @@ impl BoardView<'_> {
             if let Some(notes) = &block.notes {
                 lines.push((FIELD_SIZE, format!("Notes: {}", notes.resolve(self.project(), number)?)));
             }
-            lines.push((
-                FIELD_SIZE,
-                format!("Board: {} x {} mm", super::mm(outline.max.x_nm - outline.min.x_nm, 6), super::mm(outline.max.y_nm - outline.min.y_nm, 6)),
-            ));
-            let width = right - left - 2. * PADDING;
-            let mut y = top - PADDING;
-            for (size, text) in &lines {
-                y -= size;
-                field(&mut page, [left + PADDING, y + size / 2.], *size, width, text).map_err(pdf)?;
-                y -= size / 2.;
-            }
+            lines.push((FIELD_SIZE, format!("Board: {} x {} mm", super::mm(outline.width_nm, 6), super::mm(outline.height_nm, 6))));
+            sheet_fields(&mut page, right - left - 2. * PADDING, &lines, number)?;
             document.add_page(page);
             printed.push(PrintedPage {
                 id: spec.id,
