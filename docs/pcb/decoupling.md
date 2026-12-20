@@ -39,17 +39,25 @@ its pins and shows the distance. The line is red when the capacitor is too far a
 
 ### In Properties
 
-Select one capacitor and look under **Placement constraints** in Properties. **Decouples** names the
-part and pin it serves, or **Not set**, and **Distance** shows how far it is once both parts are
-placed. **Pin** lists the pins of the parts it shares a net with, other than ground pins; choosing
-one ties the capacitor to that pin and keeps its own limit. **Limit** sets the tie's own
-limit; blank uses the project default. **Clear tie** removes the tie. Each change is one undo step,
-through the same `decoupling.edit` command as the form above. A tie with several pins shows as it
-is stored until you choose one pin. Use **Layout › Modify › Decoupling…** for several capacitors
-at once, for several pins, or for the default distance.
+Select one capacitor, in the schematic or in PCB Layout, and look under **Placement constraints** in
+Properties. **Decouples** names the part and pin it serves, or **Not set**, and **Distance** shows
+how far it is once both parts are placed, and **not placed** until then. **Pin** lists the pins of
+the parts it shares a net with, other than ground pins; choosing one ties the capacitor to that pin
+and keeps its own limit. **Limit** sets the tie's own limit; blank uses the project default. **Clear
+tie** removes the tie. Each change is one undo step, through the same `decoupling.edit` command as
+the form above. A tie with several pins shows as it is stored until you choose one pin. Use **Layout
+› Modify › Decoupling…** in the PCB editor for several capacitors at once, for several pins, or for
+the default distance.
 
 Select the part instead, and **Placement constraints** lists the capacitors tied to its pins with
 their distances.
+
+Both editors change the same ties. In the schematic the section works before the project has a
+board, and shows the distance on the project's board once there is one. A tie belongs to the part,
+so any unit of a multi-unit part lists its capacitors, also those on other sheets. A copied sheet's
+capacitor gets its own tie when the part it serves is copied with it; a capacitor tied to a part
+outside the copied sheets has no tie on the copy. While Properties holds changes that are not applied, the section
+is read-only; choose **Apply changes** or **Reset changes** first.
 
 ## How the distance is measured
 
@@ -102,7 +110,9 @@ pins that the part does not have. `decoupling.edit` answers with the same list.
 ## Storage
 
 Ties are project data. `project.json` holds them in `decoupling`, one tie per line, and then has
-format [`pcbcraft-project/80`](../formats/native-project-storage.md#native-write-policy). Removing
+format [`pcbcraft-project/80`](../formats/native-project-storage.md#native-write-policy), `/81` with
+voltage rating rules, `/82` with ERC waivers, `/83` with custom placement columns, or `/84` while a net class overrides a plated drill
+or slot width limit. Removing
 the last tie and the default restores the format the rest of the project needs. The first tie in a
 project opened from older storage also adopts current project storage, in the same undo step. On
 opening, a tie must name an existing capacitor. Its part may be deleted, but a deleted part's number

@@ -1,10 +1,15 @@
 //! Physical component surfaces shared by the desktop raster and ray-traced views.
+#[cfg(not(target_arch = "wasm32"))]
 mod cache;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::model_preview::geometry;
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) use cache::Cache as MeshCache;
+#[cfg(not(target_arch = "wasm32"))]
+use pcbcraft_engine::Project;
+#[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::library::parts::ModelRecord;
 use pcbcraft_engine::{
-    Project,
     board::model_states::{ModelGroupKey, ModelPlacement, PlacedModel},
     library::sources::Catalog,
 };
@@ -18,13 +23,19 @@ const MAX_TRIANGLES: usize = 1_000_000;
 
 type Triangle = ([Vec3; 3], Option<[u8; 4]>);
 
+#[derive(Clone)]
 struct Group {
+    #[cfg(not(target_arch = "wasm32"))]
     record: Arc<ModelRecord>,
     local: Arc<Vec<Triangle>>,
+    /// The box around `local`, in the model's own frame, for culling picks and framing parts.
+    #[cfg(not(target_arch = "wasm32"))]
+    local_bounds: Bounds,
     placements: Vec<ModelPlacement>,
 }
 
-#[derive(Default)]
+/// Progressive snapshots share each group's model and triangles through `Arc`.
+#[derive(Clone, Default)]
 pub(super) struct Bodies {
     groups: BTreeMap<ModelGroupKey, Group>,
     center: Option<Vec3>,
@@ -33,6 +44,7 @@ pub(super) struct Bodies {
 }
 
 /// Read linked files even on cache hits. A removed or changed library asset must disappear.
+#[cfg(not(target_arch = "wasm32"))]
 fn local_mesh(
     model: &PlacedModel,
     catalog: &Catalog,
@@ -56,9 +68,29 @@ fn local_mesh(
     Some(Arc::new(local))
 }
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
+
 impl Bodies {
+    /// Add a model's placements, to the ones it already has if it is both assigned and a default.
+    fn place(&mut self, model: &PlacedModel, local: Arc<Vec<Triangle>>, kept: usize) {
+        let group = self.groups.entry(model.group_key()).or_insert_with(|| Group {
+            #[cfg(not(target_arch = "wasm32"))]
+            record: Arc::clone(&model.record),
+            #[cfg(not(target_arch = "wasm32"))]
+            local_bounds: local.iter().flat_map(|(points, _)| points).fold(Bounds::EMPTY, |mut bounds, &point| {
+                bounds.add(point);
+                bounds
+            }),
+            local,
+            placements: Vec::new(),
+        });
+        group.placements.extend_from_slice(&model.placements[..kept]);
+    }
+
     /// Read each pinned record once on the scene worker. A failed model never leaves
     /// partial geometry behind or prevents the rest of the board from rendering.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn build(
         project: &Project,
         catalog: Option<&Catalog>,
@@ -76,7 +108,8 @@ impl Bodies {
             Some(catalog) => catalog,
             None => {
                 models.retain(PlacedModel::is_embedded);
-                if models.len() > 32 || models.iter().fold(0_u64, |sum, m| sum.saturating_add(m.record.geometry.size_bytes)) > 8 * 1024 * 1024 {
+                let sizes: BTreeMap<_, _> = models.iter().map(|m| (m.group_key(), m.record.geometry.size_bytes)).collect();
+                if sizes.len() > 32 || sizes.values().fold(0_u64, |sum, &size| sum.saturating_add(size)) > 8 * 1024 * 1024 {
                     return result;
                 }
                 empty = Catalog::default();
@@ -95,9 +128,12 @@ impl Bodies {
         // Overlap one expensive embedded import with earlier models. Never start
         // speculative library I/O, or change placement order at the triangle limit.
         let ahead = if previous.is_none() && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            // A model used both ways is listed twice; importing it again ahead would gain nothing.
+            let mut seen = std::collections::BTreeSet::new();
             models
                 .iter()
                 .enumerate()
+                .filter(|(_, m)| seen.insert(m.group_key()))
                 .skip(1)
                 .filter(|(_, m)| (128 * 1024..=2 * 1024 * 1024).contains(&m.record.geometry.size_bytes) && m.is_embedded())
                 .max_by_key(|(_, m)| m.record.geometry.size_bytes)
@@ -124,6 +160,8 @@ impl Bodies {
                         progress(&result);
                     }
                     job.join().ok().flatten()
+                } else if let Some(group) = result.groups.get(&model.group_key()) {
+                    Some(Arc::clone(&group.local))
                 } else {
                     local_mesh(model, catalog, previous, disk, || progress(&result))
                 };
@@ -135,8 +173,7 @@ impl Bodies {
                 result.skipped += count - kept;
                 if kept > 0 {
                     remaining -= kept * local.len();
-                    let placements = model.placements[..kept].to_vec();
-                    result.groups.insert(model.group_key(), Group { record: Arc::clone(&model.record), local, placements });
+                    result.place(model, local, kept);
                 }
             }
         });
@@ -144,6 +181,7 @@ impl Bodies {
     }
 
     /// Visit one occurrence at a time in board/1, before viewport recentering.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn visit_meshes<E>(&self, mut visit: impl FnMut(&BoardMesh) -> Result<(), E>) -> Result<(), E> {
         for group in self.groups.values() {
             for &placement in &group.placements {
@@ -181,10 +219,75 @@ impl Bodies {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Bodies {
+    /// The footprints that show at least one body.
+    pub(super) fn footprints(&self) -> std::collections::BTreeSet<u64> {
+        self.groups
+            .values()
+            .filter(|group| !group.local_bounds.is_empty())
+            .flat_map(|group| group.placements.iter().map(|placement| placement.footprint))
+            .collect()
+    }
+
+    /// The scene-space box around a footprint's bodies: the box of each body's own corners as
+    /// placed, which holds every triangle drawn for it. Empty when the footprint shows no body.
+    pub(super) fn footprint_bounds(&self, footprint: u64) -> Bounds {
+        let mut bounds = Bounds::EMPTY;
+        let Some(center) = self.center else { return bounds };
+        for group in self.groups.values().filter(|group| !group.local_bounds.is_empty()) {
+            for &placement in group.placements.iter().filter(|placement| placement.footprint == footprint) {
+                let transform = pose(placement, self.thickness, center);
+                for corner in corners(&group.local_bounds) {
+                    bounds.add(transform(corner));
+                }
+            }
+        }
+        bounds
+    }
+
+    /// The footprint whose body the ray from `origin` along the unit `direction` meets first, and
+    /// how far along the ray. Both faces of a triangle count, since some models are open shells.
+    /// A placement whose box the ray misses, or meets beyond a nearer hit, is not tested further.
+    pub(super) fn pick(&self, origin: Vec3, direction: Vec3) -> Option<(u64, f64)> {
+        let center = self.center?;
+        let mut best: Option<(u64, f64)> = None;
+        for group in self.groups.values().filter(|group| !group.local_bounds.is_empty()) {
+            for &placement in &group.placements {
+                let transform = pose(placement, self.thickness, center);
+                let mut placed = Bounds::EMPTY;
+                for corner in corners(&group.local_bounds) {
+                    placed.add(transform(corner));
+                }
+                let Some((near, _)) = super::pick::ray_box(origin, direction, &placed) else { continue };
+                if best.is_some_and(|(_, distance)| near > distance) {
+                    continue;
+                }
+                for (triangle, _) in group.local.iter() {
+                    if let Some(distance) = super::pick::ray_triangle(origin, direction, triangle.map(&transform))
+                        && best.is_none_or(|(_, nearest)| distance < nearest)
+                    {
+                        best = Some((placement.footprint, distance));
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+/// The eight corners of a non-empty box.
+pub(super) fn corners(bounds: &Bounds) -> [Vec3; 8] {
+    let Bounds { min, max } = *bounds;
+    std::array::from_fn(|i| {
+        Vec3::new(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y }, if i & 4 == 0 { min.z } else { max.z })
+    })
+}
+
 /// The reader has applied the source frame. Apply T · Rz · side · alignment
 /// in board/1 millimetres, then recenter exactly as for the substrate.
 fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
-    let mut alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
+    let mut alignment = crate::model_frame::alignment_transform(p.alignment);
     if p.kicad_rotation {
         // KiCad's Rz(-z) · Ry(-y) · Rx(-x) is the transpose of the native
         // Rx(x) · Ry(y) · Rz(z). The offset stays in the footprint frame.
@@ -233,6 +336,20 @@ fn native_component_axes_follow_both_board_faces() {
     }
 }
 
+/// A record that is assigned to some packages and the default of others keeps both placements.
+#[test]
+fn a_model_used_twice_keeps_all_its_placements() {
+    let project = crate::example_projects::find("dual-led").unwrap().decode().unwrap();
+    let models = project.placed_models();
+    let (model, count) = (&models[0], models[0].placements.len());
+    let mut bodies = Bodies::default();
+    for _ in 0..2 {
+        bodies.place(model, Arc::default(), count);
+    }
+    assert_eq!(bodies.groups.len(), 1);
+    assert_eq!(bodies.groups[&model.group_key()].placements.len(), 2 * count);
+}
+
 /// Exercise the desktop STEP reader and board placement path after the source disappears.
 #[test]
 fn kicad_import_builds_component_surfaces_offline() {
@@ -248,7 +365,7 @@ fn kicad_import_builds_component_surfaces_offline() {
           (model "body.step" (rotate (xyz -90 0 0)))))"#,
     )
     .unwrap();
-    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directories: Vec::new() })).unwrap().project;
     let linked = import_with_models(&path, None, None, None).unwrap().project;
     source.close().unwrap();
     let mut placement = project.placed_models()[0].placements[0];
@@ -302,7 +419,7 @@ fn kicad_back_connector_pins_follow_the_drill_row() {
           (model "body.step" (offset (xyz 0.5 0 0)))))"#,
     )
     .unwrap();
-    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directories: Vec::new() })).unwrap().project;
     let placement = project.placed_models()[0].placements[0];
     let transform = pose(placement, 1_600_000, Vec3::new(0., 0., 0.));
     for x in [0., 2.5] {

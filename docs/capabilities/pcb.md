@@ -10,10 +10,11 @@
 - Stable rule identity, effective values/provenance, diagnostic overrides that cannot weaken
   authored limits, DRC/query integration and undo/save/reopen.
 - Project-owned scoped [design rules](../pcb/design-rules.md), each with a stable id, a kind, a
-  project, board or net-class scope, a value, a priority and separate live/full enabling, created,
-  updated, removed and inspected through shared commands with undo and save/reopen.
+  project, board, net-class or persistent-net scope, a value, a priority and separate live/full enabling.
+  Shared commands support edits with undo, save/reopen and inspection of the winning rule for one object.
 - [Rule sets](../formats/rule-sets.md): export a board's limits, the net classes and the scoped rules
   as one file through shared commands/MCP, then preview and import it into another project.
+  Net scopes require matching active net IDs in the destination.
 
 - Project-level [class definitions and dimensional resolution](../formats/net-classes.md), plus [persistent
   assignments](../formats/net-class-assignments.md), are available through shared commands/MCP.
@@ -94,6 +95,9 @@
 - V places a through via with an explicit diameter and drill and switches the routing layer.
   Place › Via (Ctrl+Shift+X, or Command+Shift+X on macOS) places a standalone via, with a native
   physical-X fallback for non-Latin keyboards.
+- MCP can place [blind and buried vias](../automation/headless-mcp.md#blind-and-buried-vias) and
+  change which layers a via runs between. The editor has no control for it yet, and fabrication
+  output refuses a board with such a via.
 - MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
   in one edit. Footprint arrays are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
@@ -607,12 +611,13 @@ retain explicit positive and negative net UUIDs and stored review intent.
 edit and remove them, with one Undo per change. A read-only review lists literal
 suffix suggestions and skipped nets without creating pairs. Route › Pair and
 `pcb.route_pair` route both nets of a saved pair along the path you give; they do not search for one.
-[Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
+[Length-matching groups](../formats/matching-groups.md) record sets of
 persistent nets, signal paths through series parts or differential pairs, with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
 named refusals, or in the PCB editor's
 [Matching groups window](../pcb/net-class-editor.md#matching-groups), which shows the
-report beside each member. They are saved in `board.json`. Groups of nets leave the format unchanged;
+report beside each member. They can be
+authored before there is a board and go over to it when it is created. A board saves them in `board.json`. Groups of nets leave the format unchanged;
 a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a pair skew
 limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each

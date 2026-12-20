@@ -16,7 +16,10 @@ const CUTOUT: [[i64; 2]; 4] = [[10_000_000, 10_000_000], [12_000_000, 10_000_000
 
 /// Shared commands generate the setup, net assignment and geometry from ordinary authored data.
 fn fixture() -> (Session, Uuid, Uuid, Uuid) {
-    let mut s = routed_fixture();
+    fixture_with_session(routed_fixture())
+}
+
+fn fixture_with_session(mut s: Session) -> (Session, Uuid, Uuid, Uuid) {
     let layer = copper_layers(&s)[0];
     let (board, setup) = (view(&s).target.board, view(&s).setup().unwrap().clone());
     let rows = s.project().unwrap().inspect_net_registry().unwrap();
@@ -941,12 +944,49 @@ fn tied_plane_move_resolves_the_profile_after_dimension_followers() {
     }
 }
 
-/// Outline-tied planes persist under board format 98 (`TIED_PLANE_BOARD_FORMAT`), keeping untied
-/// boards byte-identical on earlier formats, refusing `outline_tie` in formats < 98, refusing
-/// format 98 without any tied zone, refusing format 99 as newer, coexisting with format-94
+#[test]
+fn tied_plane_keeps_drill_limits_and_blind_vias() {
+    use crate::board::{track, zones::SET_ZONE};
+
+    let (mut s, layer, _, _) = fixture_with_session(track::tests::routed_fixture_with_layers(4));
+    let board = view(&s).target.board;
+    drawing(&mut s, &STOCK, true);
+    let mut args = params(&s, layer, Options { connection: Connection::Solid, ..Options::default() });
+    args["tie_to_outline"] = json!(true);
+    args["pullback_nm"] = json!(500_000);
+    let review = preview(&mut s, &args);
+    let zone = accept(&mut s, args, &review).zone;
+    let rules = crate::board::rules::Values { min_plated_drill_nm: 300_000, ..Default::default() };
+    s.apply(crate::SET_RULES, &json!({"board":board,"expected_revision":s.revision(),"rules":rules})).unwrap();
+    let stack = track::copper_stack(s.project().unwrap());
+    let span = json!({"start":stack[0],"end":stack[1]});
+    s.apply(crate::ADD_VIA, &json!({"expected_revision":s.revision(),"at":Point { x_nm: 0, y_nm: 0 },"span":span})).unwrap();
+
+    let reopen = |s: &mut Session, expected: &str| {
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let path = crate::persistence::test_board_path(&saved);
+        let record: Value = serde_json::from_slice(&saved[&path]).unwrap();
+        assert_eq!(record["format"], expected);
+        assert_eq!(record["rules"]["format"], "pcbcraft-rules/2");
+        s.open_snapshot(decode_documents(&saved).unwrap());
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    };
+    reopen(&mut s, "pcbcraft-board/100");
+    assert_eq!(view(&s).vias()[0].span_layers(), Some(stack[..2].to_vec()));
+    assert_eq!(view(&s).zones()[0].outline_tie, Some(OutlineTie { pullback_nm: 500_000 }));
+    s.apply(SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone,"outline_tie":null})).unwrap();
+    reopen(&mut s, "pcbcraft-board/99");
+    let via = view(&s).vias()[0].id;
+    s.apply(crate::SET_VIA_SPAN, &json!({"expected_revision":s.revision(),"vias":[via],"span":null})).unwrap();
+    reopen(&mut s, "pcbcraft-board/98");
+}
+
+/// Outline-tied planes persist under board format 100 (`TIED_PLANE_BOARD_FORMAT`), keeping untied
+/// boards byte-identical on earlier formats, refusing `outline_tie` in formats < 100, refusing
+/// format 100 without any tied zone, refusing format 101 as newer, coexisting with format-94
 /// readable text and format-88 solder mask rules, and reverting format when broken.
 #[test]
-fn tied_plane_persists_in_board_format_98_and_reverts_when_broken() {
+fn tied_plane_persists_in_board_format_100_and_reverts_when_broken() {
     use crate::board::zones::SET_ZONE;
     use crate::persistence::{READABLE_TEXT_BOARD_FORMAT, TIED_PLANE_BOARD_FORMAT, test_board_path};
 
@@ -961,7 +1001,7 @@ fn tied_plane_persists_in_board_format_98_and_reverts_when_broken() {
     let baseline_format = format_of(&untied_docs);
     assert_ne!(baseline_format, TIED_PLANE_BOARD_FORMAT);
 
-    // Create a tied plane -> saves as pcbcraft-board/98.
+    // Create a tied plane -> saves as pcbcraft-board/100.
     let mut args = params(&s, layer, Options { connection: Connection::Solid, ..Options::default() });
     args["pullback_nm"] = json!(500_000);
     args["tie_to_outline"] = json!(true);
@@ -973,20 +1013,20 @@ fn tied_plane_persists_in_board_format_98_and_reverts_when_broken() {
     let reopened = decode_documents(&tied_docs).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), tied_docs);
 
-    // Earlier formats refuse outline_tie; format 98 without a tied zone is refused; format 99 is newer.
+    // Earlier formats refuse outline_tie; format 100 without a tied zone is refused; format 101 is newer.
     let relabel = |docs: &crate::persistence::Documents, from: &str, to: &str| {
         let mut copy = docs.clone();
         let text = String::from_utf8(copy[&path].clone()).unwrap().replacen(from, to, 1);
         copy.insert(path.clone(), text.into_bytes());
         decode_documents(&copy).map(drop).unwrap_err()
     };
-    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, &baseline_format).contains("outline_tie requires board format pcbcraft-board/98"));
+    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, &baseline_format).contains("outline_tie requires board format pcbcraft-board/100"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/87").contains("relation witnesses on slanted edges"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("solder mask rules require board format pcbcraft-board/88"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT).contains("requires a non-default silkscreen text_readability"));
-    assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 98 requires a zone tied to the Board Outline"));
-    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/99");
-    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/99; this version reads formats up to pcbcraft-board/98"));
+    assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 100 requires a zone tied to the Board Outline"));
+    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/101");
+    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/101; this version reads formats up to pcbcraft-board/100"));
 
     // A tied, hatched plane can share a board with a waiver. Dropping each higher-priority
     // feature must leave the remaining records readable under their own header.
@@ -1010,7 +1050,7 @@ fn tied_plane_persists_in_board_format_98_and_reverts_when_broken() {
     assert_eq!(format_of(&hatched), "pcbcraft-board/95");
     assert_eq!(encode_documents(decode_documents(&hatched).unwrap()).unwrap(), hatched);
 
-    // Coexists with format-94 readable text under format 98, and reverts to 94 when the tie breaks.
+    // Coexists with format-94 readable text under format 100, and reverts to 94 when the tie breaks.
     let mut readable_tied = (*s.snapshot().unwrap()).clone();
     std::sync::Arc::make_mut(&mut readable_tied.board).silkscreen =
         Some(crate::board::silkscreen::Settings { text_readability: crate::board::silkscreen::TextReadability::BottomOrRight, ..Default::default() });
@@ -1018,7 +1058,7 @@ fn tied_plane_persists_in_board_format_98_and_reverts_when_broken() {
     assert_eq!(format_of(&readable_tied_docs), TIED_PLANE_BOARD_FORMAT);
     assert!(
         relabel(&readable_tied_docs, TIED_PLANE_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT)
-            .contains("outline_tie requires board format pcbcraft-board/98")
+            .contains("outline_tie requires board format pcbcraft-board/100")
     );
     let mut reopened_readable = decode_documents(&readable_tied_docs).unwrap();
     assert_eq!(encode_documents(reopened_readable.clone()).unwrap(), readable_tied_docs);
@@ -1027,13 +1067,15 @@ fn tied_plane_persists_in_board_format_98_and_reverts_when_broken() {
     assert_eq!(format_of(&readable_only_docs), READABLE_TEXT_BOARD_FORMAT);
     assert_eq!(encode_documents(decode_documents(&readable_only_docs).unwrap()).unwrap(), readable_only_docs);
 
-    // Coexists with a format-88 solder mask rule under format 98, and reverts to 88 when the tie breaks.
+    // Coexists with a format-88 solder mask rule under format 100, and reverts to 88 when the tie breaks.
     let values = json!(crate::board::rules::Values::default());
     s.apply(crate::SET_RULES, &json!({"board":board,"expected_revision":s.revision(),"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000}}))
         .unwrap();
     let masked_tied_docs = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(format_of(&masked_tied_docs), TIED_PLANE_BOARD_FORMAT);
-    assert!(relabel(&masked_tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("outline_tie requires board format pcbcraft-board/98"));
+    assert!(
+        relabel(&masked_tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("outline_tie requires board format pcbcraft-board/100")
+    );
     let reopened = decode_documents(&masked_tied_docs).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), masked_tied_docs);
 
@@ -1560,7 +1602,7 @@ fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
     .to_string();
     assert!(merge_err.contains("tied to the Board Outline"), "{merge_err}");
 
-    // Copy zone to another layer keeps the valid outline tie and round-trips in format 98.
+    // Copy zone to another layer keeps the valid outline tie and round-trips in format 100.
     let rev = s.revision();
     let copied = s
         .execute(

@@ -436,7 +436,8 @@ fn circuit_selection(project: &Project, components: &BTreeSet<u64>) -> Selection
 impl BoardFragment {
     /// Capture selected physical objects plus their exact placed packages and closed logical
     /// component scope. Circuit fragments retain source sheet identities; no flattening is implicit.
-    /// Selections containing zones and boards with unsupported copper are refused in full.
+    /// Selections containing zones or a blind or buried via, and boards with unsupported copper, are
+    /// refused in full.
     /// Cut also refuses marked test points and vias with their own protection, which no board
     /// clipboard format carries; Copy drops via protection instead. Likewise Cut refuses vias in a
     /// stitch group, whose membership no clipboard format carries; Copy leaves the group behind.
@@ -462,6 +463,7 @@ impl BoardFragment {
         {
             return Err(invalid("copy needs existing selected board objects"));
         }
+        super::via_span::require_through(&vias, "Board copy").map_err(CommandError::Unavailable)?;
         if cut && (footprints.iter().any(|footprint| !footprint.test_points.is_empty()) || vias.iter().any(|via| !via.test_points.is_empty())) {
             return Err(invalid("Cut would discard test-point marks. Use Move to relocate marked objects."));
         }
@@ -555,7 +557,8 @@ impl BoardFragment {
 
     /// Decode untrusted bounded text, using native schematic codecs and the existing physical
     /// geometry validators before any destination is addressed or any identity is allocated.
-    /// Refuse footprint lock intent and via stitch groups, which are not part of the clipboard format.
+    /// Refuse footprint lock intent, via stitch groups and via spans, which are not part of the
+    /// clipboard format.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > crate::clipboard::MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));
@@ -728,6 +731,9 @@ impl BoardFragment {
             via.validate().map_err(invalid)?;
             if via.protection.is_some() {
                 return Err(invalid("via protection is not supported by the board clipboard format"));
+            }
+            if via.span.is_some() {
+                return Err(invalid("blind and buried vias are not supported by the board clipboard format"));
             }
             if !uuids.insert(via.id) {
                 return Err(invalid("duplicate copied via"));
