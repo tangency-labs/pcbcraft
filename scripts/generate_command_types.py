@@ -88,6 +88,38 @@ class SchemaTypes:
             self.aliases[key] = name, self.render(target, root)
         return self.aliases[key][0]
 
+    def tagged_fields(self, schema, root):
+        """Collect fields introduced only by if/then on a required string enum."""
+        for tag in sorted(schema.get("required", [])):
+            prop = schema.get("properties", {}).get(tag)
+            if not isinstance(prop, dict) or "enum" not in prop:
+                continue
+            cases = {}
+            for clause in [schema, *schema.get("allOf", [])]:
+                if not isinstance(clause, dict) or "else" in clause or "then" not in clause:
+                    continue
+                condition = clause.get("if", {})
+                if not isinstance(condition, dict):
+                    continue
+                selector = condition.get("properties", {}).get(tag, {})
+                if not isinstance(selector, dict) or not isinstance(selector.get("const"), str):
+                    continue
+                value = selector["const"]
+                if condition != {"properties": {tag: {"const": value}}, "required": [tag]}:
+                    continue
+                if value in prop["enum"]:
+                    cases.setdefault(value, []).append(self.render(clause["then"], root))
+            if cases:
+                variants = []
+                for value, fields in cases.items():
+                    selector = f"{{ {literal(tag)}: {literal(value)} }}"
+                    variants.append(combine([selector, *fields], "&"))
+                # Keep the fallback disjoint so it cannot bypass required fields.
+                rest = [literal(value) for value in prop["enum"] if value not in cases]
+                if rest:
+                    variants.append(f"{{ {literal(tag)}: {combine(rest, '|')} }}")
+                yield combine(variants, "|")
+
     def record(self, schema, root):
         props = schema.get("properties", {})
         required = set(schema.get("required", []))
@@ -100,7 +132,11 @@ class SchemaTypes:
             fields.append(f"{literal(key)}{optional}: {self.render(value, root)};")
         if not fields:
             return f"Record<string, {self.render(additional, root)}>"
-        return "{\n" + indent("\n".join(fields), "  ") + "\n}"
+        variants = list(self.tagged_fields(schema, root)) if additional is True else []
+        if variants:
+            fields.append("[key: string]: unknown;")
+        record = "{\n" + indent("\n".join(fields), "  ") + "\n}"
+        return combine([record, *variants], "&")
 
     def alternatives(self, branches, root, exclusive):
         # A union of object literals alone permits mixing keys from closed
@@ -155,7 +191,7 @@ class SchemaTypes:
             if key in schema:
                 parts.append(self.alternatives(schema[key], root, key == "oneOf"))
         parts.extend(self.render(branch, root) for branch in schema.get("allOf", []))
-        # Constraints such as ranges and if/then remain server-side checks.
+        # Ranges and more general conditionals remain server-side checks.
         return combine((part for part in parts if part != "unknown"), "&")
 
 

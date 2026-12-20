@@ -12,6 +12,25 @@ const target = { part: "component-1", terminal: "A" };
 client["part_instances.set_pin_function"]({ expected_revision: 1, target, function: null });
 client["parameter.set"]({ expected_revision: 1, scope: "project", name: "A", value: null });
 client["window.set_ribbon_tab"]({ window: 1, tab: "view" });
+const edit = { document: 1, expected_revision: 1 };
+client["app.library_edit"]({ ...edit, action: { operation: "generate_courtyard", clearance_nm: 1000 } });
+client["app.library_edit"]({ ...edit, action: { operation: "edit_pins", changes: [{}] } });
+client["app.library_edit"]({ ...edit, action: { operation: "insert", item: {} } });
+client["app.library_edit"]({ ...edit, action: {
+  operation: "generate_from_pin_table",
+  pins: [{ number: "1", electrical_type: "input", unit: "A", side: "left", name: null }],
+} });
+client["app.library_edit"]({ ...edit, action: {
+  operation: "set_footprint_pad_groups", net_ties: [{ id: "a", pads: ["1", "2"] }], jumper_groups: [],
+} });
+// @ts-expect-error direct then requires clearance_nm
+client["app.library_edit"]({ ...edit, action: { operation: "generate_courtyard" } });
+// @ts-expect-error clearance is numeric
+client["app.library_edit"]({ ...edit, action: { operation: "generate_courtyard", clearance_nm: "1" } });
+// @ts-expect-error allOf then requires changes
+client["app.library_edit"]({ ...edit, action: { operation: "edit_pins" } });
+// @ts-expect-error changes must contain records
+client["app.library_edit"]({ ...edit, action: { operation: "edit_pins", changes: [1] } });
 const variant = { expected_revision: 1, variant: "27b22cbc-faea-4fb3-8cd5-2fa4a5415385" };
 client["project.set_variant_overrides"]({
   ...variant,

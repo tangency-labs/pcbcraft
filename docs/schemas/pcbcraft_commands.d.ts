@@ -93,9 +93,31 @@ export interface CommandSignatures {
   }): unknown;
   /** Window command. */
   "app.library_edit"(options: {
-    "action": {
+    "action": ({
       "operation": ("insert" | "replace" | "replace_many" | "resize_rectangle" | "edit_pins" | "delete" | "transform" | "set_origin" | "duplicate" | "paste" | "array" | "circular_array" | "metadata" | "set_simulation_parameters" | "set_user_artwork" | "set_footprint_outline" | "set_footprint_fields" | "set_footprint_process" | "set_footprint_assets" | "set_footprint_pad_groups" | "set_footprint_rule_areas" | "set_mechanical_slots" | "generate_courtyard" | "generate_from_pin_table" | "undo" | "redo");
-    };
+      [key: string]: unknown;
+    } & (({ "operation": "generate_courtyard" } & {
+      "clearance_nm": number;
+    }) | ({ "operation": "edit_pins" } & {
+      "changes": Array<Record<string, unknown>>;
+    }) | ({ "operation": "set_footprint_pad_groups" } & {
+      "jumper_groups": Array<{
+        "id": string;
+        "pads": Array<string>;
+      }>;
+      "net_ties": Array<{
+        "id": string;
+        "pads": Array<string>;
+      }>;
+    }) | ({ "operation": "generate_from_pin_table" } & {
+      "pins": Array<{
+        "electrical_type": ("passive" | "input" | "output" | "bidirectional" | "power_in" | "power_out" | "unspecified" | "tri_state" | "open_collector" | "open_emitter" | "no_connect");
+        "name"?: (string | null);
+        "number": string;
+        "side": ("left" | "right" | "top" | "bottom");
+        "unit": string;
+      }>;
+    }) | { "operation": ("insert" | "replace" | "replace_many" | "resize_rectangle" | "delete" | "transform" | "set_origin" | "duplicate" | "paste" | "array" | "circular_array" | "metadata" | "set_simulation_parameters" | "set_user_artwork" | "set_footprint_outline" | "set_footprint_fields" | "set_footprint_process" | "set_footprint_assets" | "set_footprint_rule_areas" | "set_mechanical_slots" | "undo" | "redo") }));
     "document": number;
     "dry_run"?: boolean;
     "expected_revision": number;
