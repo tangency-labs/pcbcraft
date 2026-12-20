@@ -295,6 +295,74 @@ fn unknown_ids_are_unresolved() {
     assert_eq!(review["unresolved"][0]["field"], "parallel_runs");
 }
 
+/// Either section can require a newer reader independently of the other one.
+#[test]
+fn portable_hole_formats_follow_the_exported_keys() {
+    for (board_limit, class_limit) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut session = empty();
+        if board_limit {
+            set_board(&mut session, Values { min_non_plated_drill_nm: 500_000, ..Values::default() }, json!({}));
+        }
+        let rules = if class_limit { json!({"min_plated_slot_width_nm":400_000}) } else { json!({"clearance_nm":300_000}) };
+        let id = class(&mut session, "Power", rules);
+        let document = export(&mut session);
+        let extended = board_limit || class_limit;
+        assert_eq!(document["format"], if extended { HOLE_FORMAT } else { FORMAT });
+        let wrong = with(&document, "/format", json!(if extended { FORMAT } else { HOLE_FORMAT }));
+        let mut target = empty();
+        assert!(target.execute(PREVIEW, &json!({"document":wrong})).is_err());
+        assert!(edit(&mut target, IMPORT, json!({"document":wrong,"acceptance":"0".repeat(64)})).is_err());
+        import(&mut target, &document, json!({}));
+        assert_eq!(export(&mut target), with(&document, "/source_board", json!(board(&target))));
+        if board_limit {
+            set_board(&mut session, Values::default(), json!({}));
+        }
+        if class_limit {
+            edit(&mut session, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":{"min_plated_drill_nm":0}})).unwrap();
+            assert_eq!(export(&mut session)["format"], HOLE_FORMAT);
+            edit(&mut session, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":{}})).unwrap();
+        }
+        assert_eq!(export(&mut session)["format"], FORMAT);
+    }
+    let legacy = export(&mut source());
+    for field in crate::board::rules::HOLE_DRILL_LIMIT_FIELDS {
+        let mut bad = legacy.clone();
+        bad["board"]["values"][*field] = json!(if field.starts_with("min_") { 0 } else { 100_000_000 });
+        assert!(RuleSet::from_value(&bad).is_err(), "{field}");
+    }
+}
+
+/// Importing legacy defaults must not silently remove plated or non-plated hole limits.
+#[test]
+fn rule_sets_keep_hole_limits_until_explicitly_loosened() {
+    let mut session = empty();
+    let strict = Values {
+        min_plated_drill_nm: 300_000,
+        max_plated_drill_nm: 5_000_000,
+        min_plated_slot_width_nm: 400_000,
+        max_plated_slot_width_nm: 6_000_000,
+        min_non_plated_drill_nm: 500_000,
+        max_non_plated_drill_nm: 7_000_000,
+        min_non_plated_slot_width_nm: 600_000,
+        max_non_plated_slot_width_nm: 8_000_000,
+        ..Values::default()
+    };
+    set_board(&mut session, strict, json!({}));
+    let mut document = export(&mut session);
+    let mut target = empty();
+    import(&mut target, &document, json!({}));
+    assert_eq!(saved(&target).values, strict);
+    assert_eq!(saved(&target).format, "pcbcraft-rules/2");
+    document["board"]["values"] = json!(Values::default());
+    document["format"] = json!(FORMAT);
+    let review = import(&mut target, &document, json!({}));
+    assert_eq!(rows(&review, "kept").len(), 8);
+    assert_eq!(saved(&target).values, strict);
+    import(&mut target, &document, json!({"apply_looser_limits":true}));
+    assert_eq!(saved(&target).values, Values::default());
+    assert_eq!(saved(&target).format, "pcbcraft-rules/1");
+}
+
 /// Board limits only get tighter, in either direction, unless the import asks for looser ones.
 /// Preferred sizes are not limits.
 #[test]
@@ -475,10 +543,10 @@ fn unreadable_documents_change_nothing() {
     let mut twice = document.clone();
     twice["net_classes"][1]["id"] = twice["net_classes"][0]["id"].clone();
     for (bad, named) in [
-        (with(&document, "/format", json!("pcbcraft-rule-set/2")), "pcbcraft-rule-set/2"),
+        (with(&document, "/format", json!("pcbcraft-rule-set/3")), "pcbcraft-rule-set/3"),
         (with(&document, "/source_board", json!(Uuid::nil())), "board"),
         (with(&document, "/board/values/clearance_nm", json!(-1)), "Copper clearance"),
-        (with(&document, "/board/values", json!([1, 2])), "keyed JSON object"),
+        (with(&document, "/board/values", json!([1, 2])), "map of distinct native identities"),
         (with(&document, "/net_classes", Value::Null), "null"),
         (with(&document, "/scoped_rules/0/value_nm", json!(-1)), "clearance_nm"),
         (scoped, "nets"),
