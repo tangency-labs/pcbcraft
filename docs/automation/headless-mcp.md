@@ -454,7 +454,10 @@ by tracks. Routing does not check clearance; use `pcb.check_design` for that.
 
 `pcb.plan_route` plans a route without editing: `from`, `to` and a copper `layer`, with
 optional `width_nm`, `posture` (`diagonal` or `orthogonal`), `flipped`, `previous`,
-`budget` and `expected_revision`. `execute` returns `route_plan` with the resolved
+`trace`, `budget` and `expected_revision`. A `trace` of recorded pointer samples plans in
+[trace mode](../pcb/route-planning.md#trace-mode): the generated 45° mitred guide stays
+within one track width of the samples, while obstacle walkaround detours can leave that band
+before rejoining the guide. `execute` returns `route_plan` with the resolved
 width, `points`, an `outcome` (`reached`, `blocked` with `last_legal`, `incomplete`,
 `canceled` or `stale`), any `blocker` and the `probes` charged, also with
 `inspect: false`. The points go round existing copper with the effective width,
