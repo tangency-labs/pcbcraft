@@ -469,8 +469,10 @@ mod tests {
     fn a_depth_drill_at_the_range_limit_is_refused() {
         for center in [[i64::MIN, 0], [0, i64::MIN], [i64::MAX, i64::MAX]] {
             let hole = DepthDrill { drill: RoundDrill { center: BoardPoint(center), diameter_nm: 300_000 }, top_nm: 0, bottom_nm: 200_000 };
-            let refused = super::super::display_board_with_depth_drills(&[], &[], &[], &[hole], 1_600_000, 500);
+            let refused = super::super::check_depth_drills(&[hole], 1_600_000);
             assert_eq!(refused.unwrap_err().code(), crate::ErrorCode::InvalidParams);
         }
+        let inside = DepthDrill { drill: RoundDrill { center: BoardPoint([3 * MM, 3 * MM]), diameter_nm: 300_000 }, top_nm: 0, bottom_nm: 200_000 };
+        assert!(super::super::check_depth_drills(&[inside], 1_600_000).is_ok());
     }
 }
