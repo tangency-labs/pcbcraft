@@ -90,19 +90,19 @@ fn preference_defaults_off_persists_in_storage_and_is_searchable_in_appearance()
     };
     search_for(&mut h, "scroll");
     assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").is_none(),
+        h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Hatch previews").is_none(),
         "unrelated search must filter out the hatched-preview preference"
     );
     // Search "hatch" last so the checkbox row sits alone at the top of the scroll area when clicked.
     for keyword in ["appearance", "preview", "placed", "routing", "drawing", "hatch"] {
         search_for(&mut h, keyword);
         assert!(
-            h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").is_some(),
+            h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Hatch previews").is_some(),
             "keyword {keyword:?} should find the hatched-preview preference"
         );
     }
 
-    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").click();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Hatch previews").click();
     h.run();
     assert!(h.state().preferences.hatch_unconfirmed_previews);
     click(&mut h, "OK");
@@ -122,9 +122,20 @@ fn preferences_restore_page_defaults_turns_hatched_previews_off() {
     assert!(!h.state().preferences.hatch_unconfirmed_previews);
 
     click(&mut h, "Preferences");
-    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").scroll_to_me();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Hatch previews").scroll_to_me();
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").click();
+    let checkbox = h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Hatch previews");
+    assert!(
+        h.output().shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Hatch previews" => {
+                let label = egui::Rect::from_min_size(text.pos, text.galley.size());
+                !text.galley.elided && shape.clip_rect.contains_rect(label) && label.right() <= checkbox.rect().left()
+            }
+            _ => false,
+        }),
+        "the full label must fit beside the checkbox at the default dialog width"
+    );
+    checkbox.click();
     h.run();
     assert!(h.state().preferences.hatch_unconfirmed_previews);
     click(&mut h, "Apply");

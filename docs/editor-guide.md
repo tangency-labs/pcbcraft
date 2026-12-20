@@ -255,8 +255,8 @@ theme until overridden, with separate light/dark choices. **Use theme** clears
 an override. These preferences do not change page geometry, snapping, project
 files or Undo.
 
-Under **Appearance → Canvas**, **Distinguish unconfirmed previews (hatched)**
-is off by default so existing preview styling stays unchanged. Turn it on to
+Under **Appearance → Canvas**, **Hatch previews** is off by default so existing
+preview styling stays unchanged. Hover over the checkbox for a routing example. Turn it on to
 distinguish geometry across three states in PCB Layout, the Schematic Editor,
 and the Footprint and Symbol Editors:
 

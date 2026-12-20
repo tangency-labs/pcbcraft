@@ -1367,18 +1367,12 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             grid::opacity_control(ui, &mut preferences.grid_opacity_percent);
         });
         settings::hint(ui, "Only the grid fades. Snapping still follows the grid at 0%.");
-        settings::row_with_keywords(
-            ui,
-            "Distinguish unconfirmed previews (hatched)",
-            &["preview", "hatch", "placed", "routing", "drawing", "appearance"],
-            |ui| {
-                settings::checkbox(ui, "Enabled", "Distinguish unconfirmed previews (hatched)", &mut preferences.hatch_unconfirmed_previews);
-            },
-        );
-        settings::hint(
-            ui,
-            "Solid shows already-placed geometry, hatched marks previews that place on click, and dimmed marks trailing geometry not placed on this click.",
-        );
+        settings::row_with_keywords(ui, "Hatch previews", &["preview", "hatch", "placed", "routing", "drawing", "appearance"], |ui| {
+            settings::checkbox(ui, "Enabled", "Hatch previews", &mut preferences.hatch_unconfirmed_previews).on_hover_text(
+                "Placed geometry stays solid. The next click places the hatched preview. \
+                 Hold Shift while routing to place only the first section and leave the dimmed sections for later.",
+            );
+        });
         settings::row_with_keywords(ui, "Units", &["mil", "mm", "millimetres", "millimeters", "metric", "imperial", "inch"], |ui| {
             settings::segmented(ui, &mut preferences.units, &[(Unit::Mil, "mil"), (Unit::Mm, "mm")]);
         });
