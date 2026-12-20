@@ -386,6 +386,34 @@ fn a_refusal_names_the_other_net_beside_the_tracks_own_pad() {
     assert!(error.contains(&format!("pad 1 of {reference}")), "{error}");
 }
 
+/// Pads close together with a 45° leg that would cross the next pad: the tracks run straight past the
+/// pads before they turn, at either end, and the board passes DRC.
+#[test]
+fn tracks_run_past_close_pads_before_they_turn() {
+    for reversed in [false, true] {
+        let mut f = fixture(4, 900_000, p(30 * MM, 5 * MM));
+        let middle = 6_350_000;
+        let mut params = request(&f, &[p(9 * MM, middle), p(26 * MM, middle)]);
+        params["ends"] = json!(f.ends);
+        if reversed {
+            params["centerline"] = json!([p(26 * MM, middle), p(9 * MM, middle)]);
+            (params["starts"], params["ends"]) = (json!(f.ends), json!(f.starts));
+        }
+        let reply = route(&mut f.s, params).unwrap();
+        for net in reply["route_bundle"]["nets"].as_array().unwrap() {
+            let points: Vec<Point> = serde_json::from_value(net["points"].clone()).unwrap();
+            for pair in [[points[0], points[1]], [points[points.len() - 1], points[points.len() - 2]]] {
+                assert_eq!(pair[0].y_nm, pair[1].y_nm, "{points:?}");
+                assert!(pair[0].x_nm.abs_diff(pair[1].x_nm) >= 200_000, "{points:?}");
+            }
+        }
+        let report = view(&f.s).check_design(Rules::default());
+        for kind in [Kind::Clearance, Kind::Short] {
+            assert_eq!(report.counts.get(&kind).copied().unwrap_or(0), 0, "{kind:?}");
+        }
+    }
+}
+
 /// On a 45° line rounding can give two tracks more than the asked gap. A gap below the clearance
 /// is refused all the same, and a bundle without members is refused instead of planned.
 #[test]
