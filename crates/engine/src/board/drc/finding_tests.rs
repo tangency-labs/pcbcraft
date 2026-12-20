@@ -355,8 +355,14 @@ fn every_kind_has_a_valid_serialized_fixture() {
             assert!(row.get("measured").is_none() && row.get("required").is_none());
             match finding.kind {
                 Kind::ViaDiameter | Kind::ViaDrill => {
-                    assert_eq!(row["measure"]["limit"], envelope["design_check"]["rules"][id]);
-                    via_rules.insert(id.to_owned());
+                    let effective = report.class_rules.as_ref().map_or(report.rules, |context| context.limits_for(&finding.items[0], report.rules));
+                    assert_eq!(row["measure"]["limit"], json!(effective)[id]);
+                    if row["measure"]["limit"] == envelope["design_check"]["rules"][id] {
+                        assert_eq!(row["rule_source"], "sources");
+                        via_rules.insert(id.to_owned());
+                    } else {
+                        assert_eq!(row["rule_source"], "class_rules");
+                    }
                 }
                 Kind::ThermalSpokes => {
                     assert_eq!(row["measure"]["value"], 1);
