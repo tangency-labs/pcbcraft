@@ -60,6 +60,13 @@ struct Resize {
     leading: bool,
 }
 
+/// Lay the cards out again after one changed the height it wants. The next frame shares the
+/// column with the new height; this frame is drawn as it was laid out, so a click in it lands
+/// on what it was aimed at.
+fn relayout(ctx: &egui::Context) {
+    ctx.request_repaint();
+}
+
 /// How a card takes its size from its slot and the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CardKind {
@@ -409,10 +416,7 @@ impl Panel {
             // A card squeezed out of its column can't measure itself, so it asks for an even
             // share again rather than keeping a height that would keep it hidden.
             if !floating && !collapsed && self.wanted.take().is_some() {
-                ui.ctx().request_discard("card squeezed out of its column");
-                if !ui.ctx().will_discard() {
-                    ui.ctx().request_repaint();
-                }
+                relayout(ui.ctx());
             }
             return (Rect::NOTHING, false);
         }
@@ -589,14 +593,7 @@ impl Panel {
                     // A sizing pass lays the card out invisibly at no particular height.
                     if !sizing && self.wanted != wanted {
                         self.wanted = wanted;
-                        // Lay the column out again within this frame, as a Grid does after
-                        // measuring, so the short layout is never shown and no frame is added.
-                        // The extra pass gets no new input. If egui declines another pass, the
-                        // next frame catches up.
-                        ui.ctx().request_discard("card height measured");
-                        if !ui.ctx().will_discard() {
-                            ui.ctx().request_repaint();
-                        }
+                        relayout(ui.ctx());
                     }
                 }
                 if resizable && !collapsed && (floating || !slot) {

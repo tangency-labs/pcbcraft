@@ -338,7 +338,10 @@ impl PcbApp {
         let collapsed = view.filters_collapsed;
         let enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending();
         let mut changed = false;
-        let (rect, toggle) = self.views.active.panels[crate::workspace_panels::FILTERS].show(
+        let panel = &mut self.views.active.panels[crate::workspace_panels::FILTERS];
+        // The filters dock has a fixed height at the bottom of its edge, so it never measures.
+        panel.want_full_height();
+        let (rect, toggle) = panel.show(
             ui,
             egui::Id::unique(("selection_filters", self.views.host)),
             "Selection filters",
