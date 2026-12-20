@@ -121,7 +121,6 @@ impl PcbApp {
                                 ui.label(symbol.units().iter().map(|unit| unit.unit_id()).collect::<Vec<_>>().join(", "));
                             });
                         }
-                        capacitor_polarity(ui, part, symbol.as_deref());
                         supply_ranges(ui, part, symbol.as_deref(), &mut doc.pending, &mut applied, &mut doc.error);
                         match pcbcraft_chrome::part_form::reference(
                             ui,
@@ -139,6 +138,7 @@ impl PcbApp {
                             typed_fields(ui, &category, &mut part.fixed_parameters, &mut doc.pending, &mut doc.error, "Fixed parameters");
                         }
                         map_action = package_form(ui, &scope, part, &mut doc, catalog, &mut browse, &mut applied, &mut import_step);
+                        capacitor_polarity(ui, part, symbol.as_deref());
                         properties::section(ui, "Orderable parts");
                         for orderable in catalog.manufacturers_for(&part.reference()) {
                             if controls::button(ui, format!("{} · {} · r{}", orderable.manufacturer, orderable.mpn, orderable.revision)).clicked() {
