@@ -7,7 +7,7 @@
 //! geometry the same way.
 use super::*;
 use crate::board::{
-    fabrication_profile::{FabricationProfile, OfferedStackup, ThroughViaCapability},
+    fabrication_profile::{FabricationProfile, OfferedStackup, ThroughViaCapability, ViaCapabilities, ViaLayerSpan},
     rules::HoleSpacing,
 };
 
@@ -15,7 +15,7 @@ use crate::board::{
 pub const CHECK_CAPABILITY: &str = "pcb.check_capability";
 
 /// One entry of a profile that a board is compared with, named by its path in the profile.
-/// Boards have through vias only, so a profile's blind, buried and microvia entries have none.
+/// The profile's entries for microvias, and for stacked and staggered vias, have none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Limit {
     #[serde(rename = "copper.min_trace_width_nm")]
@@ -50,6 +50,21 @@ pub enum Limit {
     ThroughRing,
     #[serde(rename = "via_capabilities.through.max_aspect_ratio")]
     ThroughAspect,
+    #[serde(rename = "via_capabilities.blind_buried.supported")]
+    BlindVias,
+    /// The pairs of copper layers that a blind or buried via may run between.
+    #[serde(rename = "via_capabilities.blind_buried.permitted_spans")]
+    BlindSpans,
+    #[serde(rename = "via_capabilities.blind_buried.min_drill_nm")]
+    BlindTool,
+    #[serde(rename = "via_capabilities.blind_buried.min_finished_hole_nm")]
+    BlindHole,
+    #[serde(rename = "via_capabilities.blind_buried.min_land_diameter_nm")]
+    BlindLand,
+    #[serde(rename = "via_capabilities.blind_buried.min_annular_ring_nm")]
+    BlindRing,
+    #[serde(rename = "via_capabilities.blind_buried.max_aspect_ratio")]
+    BlindAspect,
     #[serde(rename = "silkscreen.min_text_height_nm")]
     SilkscreenText,
     #[serde(rename = "silkscreen.min_stroke_width_nm")]
@@ -70,13 +85,13 @@ pub enum Wanted {
     /// An exact decimal ratio.
     Ratio(String),
     Supported(bool),
-    /// How many stackups are on offer.
+    /// How many stackups, or pairs of copper layers, are on offer.
     Count(usize),
 }
 
 impl Limit {
     /// Every limit, in the order reports list them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 27] = [
         Self::TraceWidth,
         Self::CopperSpacing,
         Self::CopperToEdge,
@@ -93,6 +108,13 @@ impl Limit {
         Self::ThroughLand,
         Self::ThroughRing,
         Self::ThroughAspect,
+        Self::BlindVias,
+        Self::BlindSpans,
+        Self::BlindTool,
+        Self::BlindHole,
+        Self::BlindLand,
+        Self::BlindRing,
+        Self::BlindAspect,
         Self::SilkscreenText,
         Self::SilkscreenStroke,
         Self::SilkscreenClearance,
@@ -118,6 +140,13 @@ impl Limit {
             Self::ThroughLand => "Minimum through via diameter",
             Self::ThroughRing => "Minimum through via annular ring",
             Self::ThroughAspect => "Maximum through via aspect ratio",
+            Self::BlindVias => "Blind and buried vias",
+            Self::BlindSpans => "Blind and buried via layers",
+            Self::BlindTool => "Minimum drill for blind and buried vias",
+            Self::BlindHole => "Minimum blind and buried via hole",
+            Self::BlindLand => "Minimum blind and buried via diameter",
+            Self::BlindRing => "Minimum blind and buried via annular ring",
+            Self::BlindAspect => "Maximum blind and buried via aspect ratio",
             Self::SilkscreenText => "Minimum silkscreen text height",
             Self::SilkscreenStroke => "Minimum silkscreen line width",
             Self::SilkscreenClearance => "Silkscreen to mask opening",
@@ -130,6 +159,7 @@ impl Limit {
         let constraints = &profile.constraints;
         let (copper, holes, silk) = (constraints.copper, constraints.holes, constraints.silkscreen);
         let through = constraints.via_capabilities.as_ref().and_then(|vias| vias.through.as_ref());
+        let blind = constraints.via_capabilities.as_ref().and_then(|vias| vias.blind_buried.as_ref());
         let length = match self {
             Self::TraceWidth => copper?.min_trace_width_nm,
             Self::CopperSpacing => copper?.min_copper_spacing_nm,
@@ -147,6 +177,13 @@ impl Limit {
             Self::ThroughLand => through?.min_land_diameter_nm,
             Self::ThroughRing => through?.min_annular_ring_nm,
             Self::ThroughAspect => return through?.max_aspect_ratio.clone().map(Wanted::Ratio),
+            Self::BlindVias => return Some(Wanted::Supported(blind?.supported)),
+            Self::BlindSpans => return Some(blind?.permitted_spans.len()).filter(|count| *count > 0).map(Wanted::Count),
+            Self::BlindTool => blind?.min_drill_nm,
+            Self::BlindHole => blind?.min_finished_hole_nm,
+            Self::BlindLand => blind?.min_land_diameter_nm,
+            Self::BlindRing => blind?.min_annular_ring_nm,
+            Self::BlindAspect => return blind?.max_aspect_ratio.clone().map(Wanted::Ratio),
             Self::SilkscreenText => silk?.min_text_height_nm,
             Self::SilkscreenStroke => silk?.min_stroke_width_nm,
             Self::SilkscreenClearance => silk?.min_pad_or_mask_clearance_nm,
@@ -274,6 +311,7 @@ impl BoardView<'_> {
         if let Some(through) = profile.constraints.via_capabilities.as_ref().and_then(|vias| vias.through.as_ref()) {
             self.check_through_vias(through, &mut outcome);
         }
+        self.check_spanned_vias(profile.constraints.via_capabilities.as_ref(), &mut outcome);
         self.check_offered_stackups(&profile.offered_stackups, &mut outcome);
         for limit in [Limit::SilkscreenText, Limit::SilkscreenStroke] {
             outcome.leave_open(limit, "The size of silkscreen text and lines is not measured.");
@@ -285,6 +323,8 @@ impl BoardView<'_> {
                 let value = limit.of(profile);
                 let count = outcome.counts.get(&limit).copied().unwrap_or(0);
                 let verdict = match (&value, outcome.open.get(&limit)) {
+                    // The board has such vias and the profile says nothing about them.
+                    (None, Some(reason)) if limit == Limit::BlindVias => Verdict::Incomplete { count, reason: reason.clone() },
                     (None, _) => Verdict::NotChecked,
                     (Some(_), Some(reason)) => Verdict::Incomplete { count, reason: reason.clone() },
                     (Some(_), None) if count > 0 => Verdict::Failed { count },
@@ -332,11 +372,19 @@ impl BoardView<'_> {
             min_track_width_nm: get(Limit::TraceWidth).unwrap_or(0),
             edge_clearance_nm: get(Limit::CopperToEdge).unwrap_or(0),
             min_annular_ring_nm: get(Limit::AnnularRing).unwrap_or(0),
-            // Via sizes are measured with the other holes, by `check_hole_limits`.
+            // Via and hole sizes are measured with the other holes, by `check_hole_limits`.
             min_via_diameter_nm: 0,
             max_via_diameter_nm: i64::MAX,
             min_via_drill_nm: 0,
             max_via_drill_nm: i64::MAX,
+            min_plated_drill_nm: 0,
+            max_plated_drill_nm: i64::MAX,
+            min_plated_slot_width_nm: 0,
+            max_plated_slot_width_nm: i64::MAX,
+            min_non_plated_drill_nm: 0,
+            max_non_plated_drill_nm: i64::MAX,
+            min_non_plated_slot_width_nm: 0,
+            max_non_plated_slot_width_nm: i64::MAX,
             ..Rules::default()
         };
         let mut found = Findings::new(Page::default());
@@ -463,25 +511,26 @@ impl BoardView<'_> {
         }
     }
 
-    /// Compare every via, all of which go through the whole board, with the profile's through via
-    /// limits. The aspect ratio uses the finished hole, which is never larger than the drill.
+    /// Compare the vias that go through the whole board with the profile's through via limits. The
+    /// aspect ratio uses the finished hole, which is never larger than the drill.
     fn check_through_vias(self, through: &ThroughViaCapability, outcome: &mut Outcome) {
+        let vias = || self.vias().iter().filter(|via| via.span.is_none());
         if !through.supported {
-            for via in self.vias() {
+            for via in vias() {
                 let message = "Through vias are not supported by this profile".to_owned();
                 outcome.push(Limit::ThroughVias, message, Some(via.at), vec![via.id.to_string()]);
             }
             return;
         }
         if let Some(least) = through.min_drill_nm {
-            leave_tools_open(Limit::ThroughTool, least, self.vias().iter().map(|via| via.drill_nm), outcome);
+            leave_tools_open(Limit::ThroughTool, least, vias().map(|via| via.drill_nm), outcome);
         }
         let thickness = self.setup().and_then(|setup| setup.stackup().finished_thickness_nm);
         let ratio = through.max_aspect_ratio.as_deref().and_then(|ratio| ratio.parse::<f64>().ok());
-        if ratio.is_some() && thickness.is_none() && !self.vias().is_empty() {
+        if ratio.is_some() && thickness.is_none() && vias().next().is_some() {
             outcome.leave_open(Limit::ThroughAspect, "Board Setup has no finished board thickness.");
         }
-        for via in self.vias() {
+        for via in vias() {
             let mut push = |limit, message| outcome.push(limit, message, Some(via.at), vec![via.id.to_string()]);
             for (limit, what, size, least) in [
                 (Limit::ThroughHole, "Via hole", via.drill_nm, through.min_finished_hole_nm),
@@ -500,6 +549,56 @@ impl BoardView<'_> {
                 }
             }
         }
+    }
+
+    /// Compare the blind and buried vias with the profile's limits for them. A span that the profile
+    /// offers for microvias only stays open, since a via does not say how its hole is made. So does a
+    /// board with such vias when the profile does not mention them.
+    fn check_spanned_vias(self, capabilities: Option<&ViaCapabilities>, outcome: &mut Outcome) {
+        let vias = || self.vias().iter().filter_map(|via| Some((via, via.span.as_ref()?)));
+        if vias().next().is_none() {
+            return;
+        }
+        let Some(blind) = capabilities.and_then(|vias| vias.blind_buried.as_ref()) else {
+            outcome.leave_open(Limit::BlindVias, "The board has blind or buried vias, and the profile does not say whether they are supported.");
+            return;
+        };
+        let stack: Vec<Uuid> = self.setup().map(|setup| setup.copper_stack().map(|copper| copper.layer).collect()).unwrap_or_default();
+        let index = |layer: Uuid| stack.iter().position(|other| *other == layer).map(|index| index + 1);
+        let micro = capabilities.and_then(|vias| vias.microvia.as_ref()).map_or(&[][..], |microvia| &microvia.permitted_spans);
+        for (via, span) in vias() {
+            let ends = (index(span.start()), index(span.end()));
+            let offers = |spans: &[ViaLayerSpan]| {
+                spans.iter().any(|span| (Some(usize::from(span.start_copper_index)), Some(usize::from(span.end_copper_index))) == ends)
+            };
+            if !offers(&blind.permitted_spans) && offers(micro) {
+                for limit in [Limit::BlindVias, Limit::BlindSpans, Limit::BlindHole, Limit::BlindLand, Limit::BlindRing] {
+                    outcome.leave_open(limit, "Vias between layers the profile offers for microvias only are not compared.");
+                }
+                continue;
+            }
+            let mut push = |limit, message| outcome.push(limit, message, Some(via.at), vec![via.id.to_string()]);
+            if !blind.supported {
+                push(Limit::BlindVias, "Blind and buried vias are not supported by this profile".to_owned());
+                continue;
+            }
+            if let ((Some(start), Some(end)), false) = (ends, offers(&blind.permitted_spans)) {
+                push(Limit::BlindSpans, format!("Vias between copper layers {start} and {end} are not offered by this profile"));
+            }
+            for (limit, what, size, least) in [
+                (Limit::BlindHole, "Via hole", via.drill_nm, blind.min_finished_hole_nm),
+                (Limit::BlindLand, "Via diameter", via.diameter_nm, blind.min_land_diameter_nm),
+                (Limit::BlindRing, "Via annular ring", (via.diameter_nm - via.drill_nm) / 2, blind.min_annular_ring_nm),
+            ] {
+                if let Some(least) = least.filter(|least| size < *least) {
+                    push(limit, below(what, size, least));
+                }
+            }
+        }
+        if let Some(least) = blind.min_drill_nm {
+            leave_tools_open(Limit::BlindTool, least, vias().map(|(via, _)| via.drill_nm), outcome);
+        }
+        outcome.leave_open(Limit::BlindAspect, "The depth of blind and buried vias is not measured.");
     }
 
     /// Compare the copper layer count and finished thickness with the stackups on offer. Their

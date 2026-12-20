@@ -50,6 +50,8 @@ pub(super) struct PreviewCache {
     pub(super) thickness: Thickness,
     pub(super) stock: BoardMesh,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(super) openings: Arc<super::pick::Openings>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) meshes: Option<super::components::MeshCache>,
     #[cfg(not(target_arch = "wasm32"))]
     bodies: Option<(u64, Arc<super::components::Bodies>)>,
@@ -82,6 +84,8 @@ impl PreviewCache {
             thickness,
             stock,
             #[cfg(not(target_arch = "wasm32"))]
+            openings: Arc::new(super::pick::Openings::new(board)),
+            #[cfg(not(target_arch = "wasm32"))]
             meshes: super::components::MeshCache::open(),
             #[cfg(not(target_arch = "wasm32"))]
             bodies: None,
@@ -89,6 +93,17 @@ impl PreviewCache {
             artwork: Default::default(),
             pours: None,
         })
+    }
+
+    /// The substrate's box in board/1 millimetres before centring. Its centre is the origin of
+    /// the scene frame, and its top and bottom are the board's front and back faces.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn stock_bounds(&self) -> Bounds {
+        let mut bounds = Bounds::EMPTY;
+        for &[x, y, z] in &self.stock.positions_nm {
+            bounds.add(Vec3::new(x as f64, y as f64, z as f64) * 1e-6);
+        }
+        bounds
     }
 
     /// Reject cache entries after edits, project replacement, or a different board target.

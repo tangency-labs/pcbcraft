@@ -4,6 +4,8 @@ mod components;
 mod copper;
 mod gpu;
 mod native;
+#[cfg(not(target_arch = "wasm32"))]
+mod pick;
 mod pours;
 #[cfg(not(target_arch = "wasm32"))]
 mod raytrace;

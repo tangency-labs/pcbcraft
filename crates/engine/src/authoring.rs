@@ -1482,6 +1482,14 @@ impl Item {
         Self::decode(bytes).map_err(|error| not_an_item(bytes, &error))
     }
 
+    /// Whether the two differ at most in their allocation counters, which Undo keeps counting.
+    fn same_content(&self, other: &Self) -> bool {
+        if self.allocation == other.allocation {
+            return self == other;
+        }
+        Self { allocation: other.allocation, ..self.clone() } == *other
+    }
+
     /// Encode deterministic bytes with stable object IDs and recorded provenance.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
@@ -1533,6 +1541,8 @@ impl Item {
 pub struct Session {
     item: Arc<Item>,
     saved: Option<Arc<Item>>,
+    /// What an editor created on its own when it was opened, see [`Self::starter`].
+    starter: Option<Arc<Item>>,
     undo: Vec<Arc<Item>>,
     redo: Vec<Arc<Item>>,
     revision: u64,
@@ -1552,6 +1562,7 @@ impl Session {
         let item = Arc::new(item);
         Ok(Self {
             saved: saved.then(|| item.clone()),
+            starter: None,
             item,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -1563,6 +1574,15 @@ impl Session {
             published_symbol: None,
         })
     }
+    /// Start the document that an editor shows when nothing is open yet. Nobody made it, so it
+    /// isn't dirty until an edit changes it, and Undo back to it leaves nothing to save. It has
+    /// no saved content either: `inspect` gives no saved revision, and saving works as for any new
+    /// item.
+    pub fn starter(item: Item) -> Result<Self, String> {
+        let mut session = Self::new(item, false)?;
+        session.starter = Some(session.item.clone());
+        Ok(session)
+    }
     /// Retain immutable data for rendering or an in-flight save.
     pub fn snapshot(&self) -> Arc<Item> {
         self.item.clone()
@@ -1571,9 +1591,15 @@ impl Session {
     pub fn revision(&self) -> u64 {
         self.revision
     }
-    /// A download or an older save cannot clear newer unsaved changes.
+    /// Whether this is a [`Self::starter`] that was never saved and holds what it started with, so
+    /// closing it loses nothing.
+    pub fn untouched(&self) -> bool {
+        self.saved.is_none() && self.starter.as_ref().is_some_and(|starter| self.item.same_content(starter))
+    }
+    /// A download or an older save cannot clear newer unsaved changes. A [`Self::starter`] that was
+    /// never saved is clean while its content is what it started with.
     pub fn dirty(&self) -> bool {
-        self.saved.as_ref() != Some(&self.item)
+        self.saved.as_ref().map_or_else(|| !self.untouched(), |saved| saved != &self.item)
     }
     /// Whether an authored transaction can be undone without restoring project history.
     pub fn can_undo(&self) -> bool {
@@ -2501,6 +2527,28 @@ mod tests {
         assert!(s.snapshot().objects.contains_key(&4));
         s.mark_saved(before);
         assert!(s.dirty());
+    }
+    /// A starter is clean until an edit, and clean again once Undo takes every edit back. It never
+    /// counts as saved, and after a save it is an ordinary document.
+    #[test]
+    fn a_starter_is_dirty_only_while_it_is_edited() {
+        for kind in [Kind::Symbol, Kind::Footprint] {
+            let mut s = Session::starter(Item::new(kind).unwrap()).unwrap();
+            assert!(!s.dirty());
+            assert_eq!(s.inspect()["saved_content_revision"], Value::Null);
+            let object = *s.snapshot().objects.keys().next().unwrap();
+            s.execute(0, Action::Delete { objects: vec![object] }).unwrap();
+            assert!(s.dirty());
+            let edited = s.snapshot();
+            s.execute(1, Action::Undo).unwrap();
+            assert!(!s.dirty());
+            s.execute(2, Action::Redo).unwrap();
+            assert!(s.dirty());
+            s.mark_saved(edited);
+            s.execute(3, Action::Undo).unwrap();
+            assert!(s.dirty(), "the saved item differs from the starter");
+            assert!(Session::new(Item::new(kind).unwrap(), false).unwrap().dirty(), "a new item that was asked for");
+        }
     }
     /// Native terminal checks and deterministic encoding apply to symbol authoring too.
     #[test]

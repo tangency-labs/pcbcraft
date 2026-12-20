@@ -1646,7 +1646,7 @@ mod tests {
     fn a_route_to_pads_lines_up_square_to_them_before_it_splits() {
         const MM: i64 = 1_000_000;
         let p = |x_nm, y_nm| Point { x_nm, y_nm };
-        let pad = |number: &str, center| Pad { footprint: "C".into(), number: number.into(), center };
+        let pad = |number: &str, center| Pad { footprint: "C".into(), number: number.into(), center, repeated: false, middle: center, clicked: None };
         let ends = |a, b| Ends { positive: pad("1", a), negative: pad("2", b) };
         let pitch = 400_000;
         // Stacked 4 mm apart, reached from the upper left: 1.8 mm outside the pitch, plus 0.8 mm.

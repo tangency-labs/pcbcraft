@@ -51,7 +51,8 @@ Use `pcb.inspect_model_states` to check missing records, unavailable files,
 hash mismatches or STEP reader failures. To bound memory, the viewer limits
 each model to 500,000 triangles and all placed models to 1,000,000 triangles.
 If a placement exceeds the remaining budget, the viewer skips that whole
-occurrence. Headless snapshots still show the bare board.
+occurrence. Models assigned to a package come first, so footprint defaults are
+left out before them. Headless snapshots still show the bare board.
 
 On desktop, **Recent projects** includes the primary board’s embedded STEP
 models in the thumbnail. Home skips linked models so that browsing recent files
@@ -77,8 +78,54 @@ text field owns keyboard input), unmodified keys select the matching
 | `F` | Fit board to viewport | Preserves current orientation |
 
 Live MCP clients control the same 3D render pane through
-`view.set_render_orientation`, `view.fit`, `view.set_render_card`,
-`view.set_render_visibility` and `view.set_layer`.
+`view.set_render_orientation`, `view.fit`, `view.zoom_to_selection`,
+`view.set_render_card`, `view.set_render_visibility` and `view.set_layer`.
+
+## Selection and Zoom to Selection
+
+A desktop 3D render pane shares its board's selection with PCB Layout:
+
+- Click a part to select its footprint in a PCB Layout pane of the same board.
+  Shift adds the part to the PCB Layout selection and Ctrl or Command toggles it.
+  These clicks start from the selected footprints, not the parts highlighted
+  by a schematic or report. A plain click on empty space clears the selection;
+  a modified click there leaves it unchanged. Dragging still orbits the camera.
+- PCB Layout skips filtered objects when looking for a hit. The 3D view picks
+  a part first, then checks the PCB Layout pane's selection filters. If the
+  pane rejects the pick (for example, a locked part with **Locked objects**
+  off), your previous selection stays unchanged. The 3D view doesn't look
+  for another part behind it.
+- The pane outlines the parts that PCB Layout selects on its board. A schematic
+  selection outlines its placed parts, and a report row that highlights parts in
+  PCB Layout outlines the same parts. Selections on another board are ignored.
+- **Preferences → Views → Follow selection** also applies to 3D. With **All views**,
+  selecting an off-screen part in PCB Layout or the schematic pans the 3D view
+  once, keeping zoom, orientation and focus. **Highlight only** leaves the camera
+  alone. The directional settings use the same primary pane as the other views.
+  Inspecting a pin or pad does not pan back to a previously selected part.
+- **Zoom to Selection** on the navigation bar, and `view.zoom_to_selection`
+  addressed to the pane, frame the outlined parts in the current orientation.
+  The button is disabled if there are no visible bodies or lands to frame.
+  If a preview update temporarily hides the selected parts after you request
+  a zoom, the view waits for them to appear. If the completed preview still
+  shows none of them, you get a message instead of a zoom.
+- `view.select_footprints` addressed to the pane selects in PCB Layout as a
+  click does, with the same selection checks. Reference selection
+  (`element: "reference"`) needs a PCB view.
+- `inspect_editor` reports the footprints highlighted in the pane as
+  `selected_footprints`, even before the preview has geometry to outline or
+  frame (check `status: "ready"` first). A current report highlight takes
+  precedence over the PCB Layout selection or schematic cross-probe without
+  changing the PCB Layout edit selection.
+
+Picking uses each part's 3D body. A part with no displayed body, because it has
+no model, its model could not be read or **Components** is hidden, is picked by
+its visible copper pad lands on the displayed frame (respecting pad visibility
+filters, visible copper layers, per-layer padstack overrides and drill or slot
+openings). The substrate hides parts and pads behind it unless **Substrate** is
+hidden; cut-outs in the outline don't let a click through. Selection is view
+state only: it doesn't change the project or add an undo step. To select from
+3D, open a PCB Layout pane for the same board.
 
 ## Headless CLI and MCP snapshots
 
