@@ -3,7 +3,7 @@
 
 use super::{BoardView, Contour, Findings, Kind, Point, Violation};
 use crate::board::{
-    arc::geometry::ArcGeometry,
+    arc::{Direction, geometry::ArcGeometry},
     clearance::index::Tree,
     definition::GraphicPurpose,
     drawing::DrawingArc,
@@ -12,6 +12,7 @@ use crate::board::{
     setup::{Layer, LayerPurpose, Side},
     view::FootprintView,
 };
+use crate::library_graphics::Curve;
 use std::{collections::BTreeSet, sync::Arc, vec::IntoIter};
 use uuid::Uuid;
 
@@ -43,6 +44,10 @@ pub(super) struct Ink {
 
 /// Collect the resolved openings and physical legend paths, grouped by face and object.
 pub(super) struct Capture {
+    /// Leaves out artwork drawn on any other mask layer. Pads, slots and vias open both faces.
+    /// Set only for DXF output, which also keeps the exact edge of circular mask artwork;
+    /// design checks keep the sampled chords that the Gerber plots.
+    mask_layer: Option<Uuid>,
     layers: Vec<Layer>,
     copper: [Option<Uuid>; 2],
     unresolved_pad: Option<Point>,
@@ -58,13 +63,25 @@ fn face(side: Side) -> usize {
     usize::from(side == Side::Back)
 }
 
-/// Append round-ended strokes (including circular-arc edges) and the optional filled interior.
-fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>, arcs: &[DrawingArc]) {
+/// Append the contours of one drawn path to `shapes`, never replacing what is there: the filled
+/// interior when `filled` and there are three or more points, then, for a positive `width`, a
+/// round-ended stroke along each edge. A path whose points all coincide gives one dot. An edge
+/// named in `arcs` is stroked along its circle; when that arc does not resolve, the edge is
+/// left out rather than drawn as a straight line. No width or zero width strokes nothing.
+pub(in crate::board) fn artwork_with_arcs(
+    shapes: &mut Vec<Contour>,
+    points: &[Point],
+    closed: bool,
+    filled: bool,
+    width: Option<i64>,
+    arcs: &[DrawingArc],
+) {
     if filled && points.len() >= 3 {
         shapes.push(Contour::polygon(points.into(), 0));
     }
     let Some(radius) = width.filter(|width| *width > 0).map(|width| width as f64 / 2.) else { return };
-    if let [point] = points {
+    // One point, or a tiny arc whose points all round to one place, still prints a dot.
+    if let Some(point) = points.first().filter(|first| points.iter().all(|point| point == *first)) {
         shapes.push(Contour::capsule(*point, *point, radius));
     }
     let count = if closed { points.len() } else { points.len().saturating_sub(1) };
@@ -86,6 +103,56 @@ fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, 
     }
 }
 
+/// The signed sweep of `curve` in board coordinates. The placed path shows which way it runs,
+/// also on a mirrored part. `None` when the path is too short to turn, or when rounding of its
+/// points could account for the turn, so that the direction is not known; callers then use
+/// the sampled path.
+pub(in crate::board) fn curve_sweep(curve: Curve, points: &[Point]) -> Option<f64> {
+    /// How far a placed sample can lie from the true curve: rounded once in the library and
+    /// once more when placed.
+    const ROUNDING_NM: f64 = std::f64::consts::SQRT_2;
+    let from = |point: &Point| [(point.x_nm - curve.center.x_nm) as f64, (point.y_nm - curve.center.y_nm) as f64];
+    let offsets: Vec<_> = points.iter().map(from).collect();
+    // Over the whole path, as neighboring points of a small arc can round to the same place.
+    let turn: f64 = offsets.windows(2).map(|pair| pair[0][0] * pair[1][1] - pair[0][1] * pair[1][0]).sum();
+    // Moving sample j changes the turn by its offset crossed with the step from sample j - 1 to
+    // sample j + 1, so the slack follows the path's length rather than the radius times the
+    // number of samples. Each step is measured between rounded points, hence the extra margin.
+    let none = [0.; 2];
+    let moved: f64 = (0..offsets.len())
+        .map(|index| {
+            let next = offsets.get(index + 1).unwrap_or(&none);
+            let previous = index.checked_sub(1).and_then(|previous| offsets.get(previous)).unwrap_or(&none);
+            ((next[0] - previous[0]).hypot(next[1] - previous[1]) + 2. * ROUNDING_NM) * ROUNDING_NM
+        })
+        .sum();
+    let slack = moved + offsets.len().saturating_sub(1) as f64 * ROUNDING_NM * ROUNDING_NM;
+    (turn.abs() > slack).then(|| f64::from(curve.sweep_degrees).to_radians().copysign(turn))
+}
+
+/// The ink of a printed circle or arc with its exact edge. `None` when the rounded ends of an
+/// arc do not lie on one circle; its sampled path is printed then.
+pub(in crate::board) fn curve_ink(curve: Curve, points: &[Point], filled: bool, stroke_nm: i64) -> Option<Vec<Contour>> {
+    let Curve { center, radius_nm, sweep_degrees } = curve;
+    if !filled && stroke_nm <= 0 {
+        return Some(Vec::new());
+    }
+    let half = stroke_nm as f64 / 2.;
+    if sweep_degrees >= 360 && filled {
+        return Some(vec![Contour::capsule(center, center, radius_nm as f64 + half)]);
+    }
+    let edge = |start: Point, end: Point, direction: Direction| {
+        ArcGeometry::from_edge_with_radius(ArcEdge { center, start, end, direction }, half).ok().map(Contour::from_arc)
+    };
+    if sweep_degrees >= 360 {
+        let [east, west] = [radius_nm, -radius_nm].map(|x| Point { x_nm: center.x_nm + x, ..center });
+        return Some(vec![edge(east, west, Direction::Clockwise)?, edge(west, east, Direction::Clockwise)?]);
+    }
+    // Y points down: increasing angles run clockwise on screen.
+    let direction = if curve_sweep(curve, points)? > 0. { Direction::Clockwise } else { Direction::Counterclockwise };
+    Some(vec![edge(*points.first()?, *points.last()?, direction)?])
+}
+
 /// Append round-ended strokes and the optional filled interior, as plotted by fabrication.
 fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>) {
     artwork_with_arcs(shapes, points, closed, filled, width, &[]);
@@ -97,7 +164,16 @@ impl Capture {
     pub(super) fn new(view: BoardView<'_>) -> Self {
         let layers = view.layers();
         let copper = view.setup().map_or([None; 2], aperture_copper_faces);
-        Self { layers, copper, unresolved_pad: None, openings: [Vec::new(), Vec::new()], owners: 0, ink: Vec::new(), errors: Vec::new() }
+        Self {
+            mask_layer: None,
+            layers,
+            copper,
+            unresolved_pad: None,
+            openings: [Vec::new(), Vec::new()],
+            owners: 0,
+            ink: Vec::new(),
+            errors: Vec::new(),
+        }
     }
 
     /// Allocate a fresh owner identity for the next opening-producing object.
@@ -140,13 +216,21 @@ impl Capture {
             }
         }
         for graphic in &footprint.user_graphics {
+            if self.mask_layer.is_some_and(|only| only != graphic.layer) {
+                continue;
+            }
             let Some(side) =
                 self.layers.iter().find(|layer| layer.id == graphic.layer && layer.purpose == LayerPurpose::Mask).and_then(|layer| layer.side)
             else {
                 continue;
             };
             let mut shapes = Vec::new();
-            artwork(&mut shapes, &graphic.points, graphic.closed, !graphic.triangles.is_empty(), Some(graphic.stroke_nm));
+            let filled = !graphic.triangles.is_empty();
+            let exact = graphic.curve.filter(|_| self.mask_layer.is_some());
+            match exact.and_then(|curve| curve_ink(curve, &graphic.points, filled, graphic.stroke_nm)) {
+                Some(curve) => shapes.extend(curve),
+                None => artwork(&mut shapes, &graphic.points, graphic.closed, filled, Some(graphic.stroke_nm)),
+            }
             let owner = self.owner();
             Self::openings(&mut self.openings[face(side)], &footprint.id, owner, shapes);
         }
@@ -217,6 +301,9 @@ impl Capture {
             if !matches!(layer.purpose, LayerPurpose::Silkscreen | LayerPurpose::Mask) {
                 continue;
             }
+            if layer.purpose == LayerPurpose::Mask && self.mask_layer.is_some_and(|only| only != layer.id) {
+                continue;
+            }
             let mut shapes = Vec::new();
             if drawing.text.is_some() {
                 for path in view.drawing_text_paths(&drawing) {
@@ -258,13 +345,30 @@ impl Capture {
     }
 }
 
+/// The openings of the solder mask layer `layer` on `side`: the pad apertures, mechanical slots
+/// and open vias of that face, and the artwork drawn on this layer. Returns why when an opening cannot be resolved.
+pub(in crate::board) fn mask_openings(view: BoardView<'_>, side: Side, layer: Uuid) -> Result<Vec<Contour>, String> {
+    let mut capture = Capture { mask_layer: Some(layer), ..Capture::new(view) };
+    for footprint in view.footprints() {
+        capture.footprint(view, &footprint);
+    }
+    // The clearance is for legend beside an opening, which this does not check.
+    let Openings { faces: [front, back], incomplete } = capture.finish(view, 0, &mut Findings::default()).into_openings();
+    if let Some((reason, ..)) = incomplete.into_iter().next() {
+        return Err(reason);
+    }
+    Ok(if side == Side::Front { front } else { back }.into_iter().map(|shape| shape.contour).collect())
+}
+
 fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
     Violation {
         kind: Kind::SilkscreenUnavailable,
         message: format!("Silkscreen clearance could not be checked: {reason}"),
         at,
         items,
+        clearance: None,
         nets: Vec::new(),
+        measure: None,
     }
 }
 
@@ -375,7 +479,15 @@ fn compare(opening: &Shape, clearance: f64, side: usize, ink: &str, stroke: &Con
     listed.insert(Arc::clone(&opening.item));
     let face = if side == 0 { "Front" } else { "Back" };
     let message = format!("{face} silkscreen to solder-mask opening: {:.3} mm, required {:.3} mm", gap.max(0.) * 1e-6, clearance * 1e-6);
-    Some(Violation { kind: Kind::SilkscreenClearance, message, at, items, nets: Vec::new() })
+    Some(Violation {
+        kind: Kind::SilkscreenClearance,
+        message,
+        at,
+        items,
+        clearance: None,
+        nets: Vec::new(),
+        measure: Some(super::Measure::new(gap, clearance.round() as i64)),
+    })
 }
 
 #[cfg(test)]
@@ -390,6 +502,20 @@ mod tests {
         kicad_import,
     };
     use serde_json::json;
+
+    /// A turn that rounding of the samples could produce gives no direction, so output falls
+    /// back to the sampled path; a real arc keeps the sign its points run in.
+    #[test]
+    fn curve_direction_needs_a_turn_beyond_rounding() {
+        let at = |x_nm, y_nm| Point { x_nm, y_nm };
+        let tiny = Curve { center: at(0, 0), radius_nm: 2, sweep_degrees: 30 };
+        assert_eq!(curve_sweep(tiny, &[at(-1, 2), at(-1, 1)]), None);
+        let arc = Curve { center: at(0, 0), radius_nm: 1_000_000, sweep_degrees: 90 };
+        let quarter = [at(1_000_000, 0), at(707_107, 707_107), at(0, 1_000_000)];
+        assert_eq!(curve_sweep(arc, &quarter), Some(90_f64.to_radians()));
+        let reversed: Vec<_> = quarter.into_iter().rev().collect();
+        assert_eq!(curve_sweep(arc, &reversed), Some(-90_f64.to_radians()));
+    }
 
     /// The footprint catalog offers each Basic components footprint at the newest revision the
     /// bundled library holds, and that revision, placed alone, has no silkscreen findings

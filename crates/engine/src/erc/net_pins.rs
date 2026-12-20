@@ -1,5 +1,9 @@
 //! Common logical terminal indexing and deterministic net finding order for driver checks.
 
+use super::{
+    undriven_input::{MAX_FINDINGS, MAX_PINS_PER_FINDING},
+    waivers::{self, Screen},
+};
 use crate::{
     Project, SheetTarget, no_connect,
     schematic::{ElectricalType, PartInstance},
@@ -17,6 +21,7 @@ pub struct NetPin {
 }
 
 /// One deduplicated logical terminal on a resolved net.
+#[derive(Clone, Copy)]
 pub(super) struct LogicalPin<'a> {
     part: &'a PartInstance,
     pin_number: &'a str,
@@ -24,6 +29,9 @@ pub(super) struct LogicalPin<'a> {
 }
 
 type Order = (u64, usize);
+
+/// Where each of the wanted terminals is drawn, with the sheet and symbol it is ordered by.
+type Locations = BTreeMap<Order, Vec<(SheetTarget, u64, no_connect::Appearance)>>;
 
 pub(super) struct Net {
     pub key: String,
@@ -39,17 +47,53 @@ pub(super) enum NetScope {
     WiredOrNamed,
 }
 
-/// Classify once per net, then materialize only the requested terminals.
-pub(super) fn findings<C, F>(
+/// The first listed pins that `include` takes, and how many it takes in all.
+fn select<'a>(pins: &BTreeMap<Order, LogicalPin<'a>>, include: impl Fn(ElectricalType) -> bool) -> (usize, Vec<(Order, LogicalPin<'a>)>) {
+    let (mut total, mut selected) = (0, Vec::new());
+    for (&order, &pin) in pins {
+        if include(pin.electrical_type) {
+            total += 1;
+            if selected.len() < MAX_PINS_PER_FINDING {
+                selected.push((order, pin));
+            }
+        }
+    }
+    (total, selected)
+}
+
+/// The selected pins as a finding lists them, with every place they are drawn.
+fn describe(selected: Vec<(Order, LogicalPin<'_>)>, locations: &Locations) -> Vec<NetPin> {
+    selected
+        .into_iter()
+        .map(|(order, pin)| NetPin {
+            target: no_connect::Target { part: pin.part.id(), terminal: pin.pin_number.to_owned() },
+            reference: pin.part.reference().to_owned(),
+            electrical_type: pin.electrical_type,
+            appearances: locations.get(&order).into_iter().flatten().map(|(_, _, appearance)| appearance.clone()).collect(),
+        })
+        .collect()
+}
+
+/// What a waiver of a net's finding depends on: the names of the net, and every pin on it with its
+/// type. Part references and the order of pins in a symbol are left out.
+fn circuit(names: &[String], pins: &BTreeMap<Order, LogicalPin<'_>>) -> Vec<String> {
+    let mut pins: Vec<String> = pins.values().map(|pin| format!("{}/{} {}", pin.part.id(), pin.pin_number, pin.electrical_type.as_str())).collect();
+    pins.sort();
+    waivers::counted(names, pins)
+}
+
+/// Classify once per net, then materialize only the requested terminals. `classify` also says
+/// whether the finding is an error. Findings `screen` covers are left out of the list and of both
+/// totals, which are the number of findings and the number of errors among them.
+pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
     project: &Project,
     rule: &str,
     scope: NetScope,
-    mut classify: impl FnMut(&BTreeMap<Order, LogicalPin<'_>>) -> Option<C>,
+    screen: &mut Screen,
+    classify: impl Fn(&BTreeMap<Order, LogicalPin<'_>>) -> Option<(C, bool)>,
     include: impl Fn(&C, ElectricalType) -> bool,
     build: impl Fn(C, Net) -> F,
-) -> (Vec<F>, usize) {
-    use super::undriven_input::{MAX_FINDINGS, MAX_PINS_PER_FINDING};
-
+) -> (Vec<F>, usize, usize) {
     let electrical = project.borrowed_electrical_connectivity();
     let wired = match scope {
         NetScope::All => None,
@@ -65,7 +109,25 @@ pub(super) fn findings<C, F>(
         }
     }
     let owners: BTreeMap<_, _> = project.all_symbols().map(|symbol| (symbol.ordinal, symbol.component)).collect();
-    let mut total_findings = 0;
+    let locate = |wanted: Vec<Order>| {
+        let mut locations: Locations = wanted.into_iter().map(|order| (order, Vec::new())).collect();
+        for sheet in project.sheets() {
+            let Some(view) = project.for_sheet(sheet.target) else { continue };
+            for symbol in view.symbols() {
+                for (pin, at) in symbol.unit_definition().pins().iter().zip(symbol.pins()) {
+                    let Some(&(_, index, _)) = pins.get(&(symbol.component, pin.number.as_str())) else { continue };
+                    let Some(items) = locations.get_mut(&(symbol.component, index)) else { continue };
+                    let appearance = no_connect::Appearance { sheet: sheet.target, symbol: symbol.id(), at };
+                    items.push((sheet.target, symbol.ordinal, appearance));
+                }
+            }
+        }
+        for items in locations.values_mut() {
+            items.sort_by_key(|(sheet, symbol, _)| (sheet.id(), *symbol));
+        }
+        locations
+    };
+    let (mut total_findings, mut total_errors) = (0, 0);
     let mut ranked = BTreeMap::new();
     for (index, terminals) in electrical.nets.iter().enumerate() {
         // Shared contacts alone form a net, but no_connect still treats them as unwired.
@@ -83,15 +145,25 @@ pub(super) fn findings<C, F>(
             });
         }
 
-        let Some(class) = classify(&logical_pins) else { continue };
-        let mut entries = logical_pins.iter().filter(|(_, pin)| include(&class, pin.electrical_type)).peekable();
-        let Some(&(&first_order, first_pin)) = entries.peek() else { continue };
+        let Some((class, error)) = classify(&logical_pins) else { continue };
+        let Some((&first_order, first_pin)) = logical_pins.iter().find(|(_, pin)| include(&class, pin.electrical_type)) else { continue };
         let net_id = net_ids.get(index).copied().flatten();
         let key = match net_id {
             Some(id) => format!("{rule}/net/{id}"),
             None => format!("{rule}/{}/{}", first_pin.part.id(), first_pin.pin_number),
         };
+        let names = electrical.net_names(index);
+        let waived = || -> waivers::Finding {
+            let (total, selected) = select(&logical_pins, |kind| include(&class, kind));
+            let locations = locate(selected.iter().map(|(order, _)| *order).collect());
+            let pins = describe(selected, &locations);
+            build(class.clone(), Net { key: key.clone(), id: net_id, name: electrical.net_name(index), names: names.to_vec(), pins, total }).into()
+        };
+        if screen.covers(&key, None, || circuit(names, &logical_pins), waived) {
+            continue;
+        }
         total_findings += 1;
+        total_errors += usize::from(error);
         // The net index preserves the old stable sort's tie break. Keep only borrowed
         // pin data while a later net can still displace the last candidate.
         let rank = (first_order, key, index);
@@ -101,47 +173,17 @@ pub(super) fn findings<C, F>(
             }
             ranked.pop_last();
         }
-        let total = entries.count();
-        let selected =
-            logical_pins.into_iter().filter(|(_, pin)| include(&class, pin.electrical_type)).take(MAX_PINS_PER_FINDING).collect::<Vec<_>>();
+        let (total, selected) = select(&logical_pins, |kind| include(&class, kind));
         ranked.insert(rank, (class, total, selected));
     }
 
-    let mut locations: BTreeMap<Order, Vec<(SheetTarget, u64, no_connect::Appearance)>> = BTreeMap::new();
-    for (_, _, selected) in ranked.values() {
-        for (order, _) in selected {
-            locations.entry(*order).or_default();
-        }
-    }
-    for sheet in project.sheets() {
-        let Some(view) = project.for_sheet(sheet.target) else { continue };
-        for symbol in view.symbols() {
-            for (pin, at) in symbol.unit_definition().pins().iter().zip(symbol.pins()) {
-                let Some(&(_, index, _)) = pins.get(&(symbol.component, pin.number.as_str())) else { continue };
-                let Some(items) = locations.get_mut(&(symbol.component, index)) else { continue };
-                let appearance = no_connect::Appearance { sheet: sheet.target, symbol: symbol.id(), at };
-                items.push((sheet.target, symbol.ordinal, appearance));
-            }
-        }
-    }
-    for items in locations.values_mut() {
-        items.sort_by_key(|(sheet, symbol, _)| (sheet.id(), *symbol));
-    }
-
+    let locations = locate(ranked.values().flat_map(|(_, _, selected)| selected.iter().map(|(order, _)| *order)).collect());
     let mut findings = Vec::with_capacity(ranked.len());
     for ((_, key, index), (class, total, selected)) in ranked {
-        let pins = selected
-            .into_iter()
-            .map(|(order, pin)| NetPin {
-                target: no_connect::Target { part: pin.part.id(), terminal: pin.pin_number.to_owned() },
-                reference: pin.part.reference().to_owned(),
-                electrical_type: pin.electrical_type,
-                appearances: locations.get(&order).into_iter().flatten().map(|(_, _, appearance)| appearance.clone()).collect(),
-            })
-            .collect();
+        let pins = describe(selected, &locations);
         let id = net_ids.get(index).copied().flatten();
         let net = Net { key, id, name: electrical.net_name(index), names: electrical.net_names(index).to_vec(), pins, total };
         findings.push(build(class, net));
     }
-    (findings, total_findings)
+    (findings, total_findings, total_errors)
 }

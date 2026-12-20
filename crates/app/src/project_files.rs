@@ -36,9 +36,15 @@ mod stand_in;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
-/// Check the cancellation flag immediately before starting a native import dialog.
+/// Guard only the chooser, not directory probes or loading. Acquire before checking for
+/// abandonment so a worker cannot show an unguarded dialog after its job is detached.
 #[cfg(not(target_arch = "wasm32"))]
-fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl FnOnce() -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+fn pick_if_active(
+    ctx: &egui::Context,
+    cancelled: &std::sync::atomic::AtomicBool,
+    pick: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let _picker = crate::native_picker::NativePicker::start(ctx);
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
 }
 
@@ -92,7 +98,7 @@ pub(super) fn warn_before_leaving(unsaved: bool) {
 /// Native import either selects sources interactively or receives explicit paths from live MCP.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) enum KiCadInput {
-    Picker(Option<pcbcraft_storage::kicad::ModelOptions>, Option<String>),
+    Picker(Option<pcbcraft_storage::kicad::ModelOptions>, Option<Vec<String>>),
     Paths { source: std::path::PathBuf, board: Option<std::path::PathBuf> },
 }
 
@@ -108,7 +114,7 @@ pub(super) enum Template {
 #[derive(Debug, Default)]
 pub(super) struct ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) model_directory: String,
+    pub(super) model_directories: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) recent: crate::recent_projects::RecentProjects,
     #[cfg(not(target_arch = "wasm32"))]
@@ -128,7 +134,7 @@ pub(super) struct ProjectFiles {
     /// Workers of abandoned opens that may still be running.
     stalled: abandon::Stalled,
     #[cfg(not(target_arch = "wasm32"))]
-    import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    picker_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) import_progress: Option<Arc<std::sync::Mutex<crate::kicad_import_ui::Progress>>>,
     /// In tests, saves wait here for the test to finish them instead of opening a native picker.
@@ -256,7 +262,7 @@ enum Outcome {
     Imported {
         data: pcbcraft_engine::kicad_import::Imported,
         standalone_board: bool,
-        remember_directory: Option<String>,
+        remember_directories: Option<Vec<String>>,
     },
     /// A completed desktop save and its captured snapshot. Even when the saved snapshot is
     /// unchanged, the capture lets the session adopt its saved metadata into older history.
@@ -287,7 +293,7 @@ pub(super) enum Update {
     Imported {
         report: pcbcraft_engine::kicad_import::Report,
         standalone_board: bool,
-        remember_directory: Option<String>,
+        remember_directories: Option<Vec<String>>,
     },
     Message(String),
     Error(String),
@@ -295,7 +301,6 @@ pub(super) enum Update {
 
 impl ProjectFiles {
     /// Open recovered work as a new, unsaved history root, with no previous destination.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn adopt_recovery(&mut self, session: &mut Session, prepared: pcbcraft_engine::PreparedOpen) -> bool {
         if !session.open_prepared_if_empty(prepared) {
             return false;
@@ -314,6 +319,13 @@ impl ProjectFiles {
         Some(saved.target.shown_path().display().to_string())
     }
 
+    /// Keep the saved folder excluded even while another document is current: undo can
+    /// restore its owner without going through the file job adoption boundary.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn package_excluded_folder(&self) -> Option<&std::path::Path> {
+        self.saved.as_ref().filter(|saved| saved.target.format() == "folder").map(|saved| saved.target.path())
+    }
+
     /// Return the current working folder only when it belongs to the open project.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn archive_source(&self, session: &Session) -> Option<&std::path::Path> {
@@ -321,6 +333,13 @@ impl ProjectFiles {
             .as_ref()
             .filter(|saved| saved.target.format() == "folder" && session.project().is_some_and(|project| saved.snapshot.same_document(project)))
             .map(|saved| saved.target.path())
+    }
+
+    /// The folder or archive the open project was opened from or saved to.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn saved_path(&self, session: &Session) -> Option<&std::path::Path> {
+        let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
+        Some(saved.target.path())
     }
 
     /// Supply a local-copy discriminator only after a project has a successfully adopted file.
@@ -407,7 +426,7 @@ impl ProjectFiles {
         }
         let (send, receiver) = mpsc::channel();
         let destination = Some(path.display().to_string());
-        let directory = self.model_directory.clone();
+        let directories = self.model_directories.clone();
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("pcbcraft-open-recent".to_owned())
@@ -421,7 +440,7 @@ impl ProjectFiles {
                     None => native::load(&path).map_err(|error| format!("Could not open {}: {error}", path.display())),
                 }
                 .map(Outcome::Opened)
-                .map(|out| out.with_links(&directory));
+                .map(|out| out.with_links(&directories));
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
@@ -499,9 +518,11 @@ impl ProjectFiles {
         {
             let active = self.project_directory(session).map(std::path::Path::to_owned);
             let remembered = self.open_picker_directory.clone();
-            let directory = self.model_directory.clone();
+            let directories = self.model_directories.clone();
             #[cfg(test)]
             let picked = self.open_project_source.take();
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancelled = Arc::clone(&cancel);
             std::thread::Builder::new()
                 .name("pcbcraft-open".to_owned())
                 .spawn(move || {
@@ -509,10 +530,13 @@ impl ProjectFiles {
                     let pick = native::pick_project_file;
                     #[cfg(test)]
                     let pick = |_: Option<&std::path::Path>| picked;
-                    let _ = send.send(native::open([active.as_deref(), remembered.as_deref()], pick).map(|out| out.with_links(&directory)));
+                    let result =
+                        native::open([active.as_deref(), remembered.as_deref()], |directory| pick_if_active(&ctx, &cancelled, || pick(directory)));
+                    let _ = send.send(result.map(|out| out.with_links(&directories)));
                     ctx.request_repaint();
                 })
                 .map_err(|error| format!("Could not start opening the project: {error}"))?;
+            self.picker_cancel = Some(cancel);
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -669,19 +693,24 @@ impl ProjectFiles {
         };
         #[cfg(test)]
         let picked = (self.kicad_import_source.take(), self.kicad_import_schematic.take());
+        let directories = self.model_directories.clone();
         std::thread::Builder::new()
             .name("pcbcraft-import-kicad".to_owned())
             .spawn(move || {
                 let result = (|| {
                     use pcbcraft_storage::kicad;
-                    let (path, board, root, embed, remember_directory) = match input {
-                        KiCadInput::Paths { source, board } => (source, board, None, None, None),
-                        KiCadInput::Picker(embed, remember_directory) => {
+                    let (path, board, root, embed, remember_directories) = match input {
+                        KiCadInput::Paths { source, board } => {
+                            // Remembered folders apply; copying models still needs the dialog's consent.
+                            let directories = directories.iter().map(std::path::PathBuf::from).filter(|root| root.is_absolute()).collect();
+                            (source, board, None, Some(kicad::ModelOptions { embed: false, directories }), None)
+                        }
+                        KiCadInput::Picker(embed, remember_directories) => {
                             #[cfg(not(test))]
                             let pick = native::pick_kicad_source;
                             #[cfg(test)]
                             let pick = || picked.0;
-                            let path = pick_if_import_active(&cancelled, pick);
+                            let path = pick_if_active(&ctx, &cancelled, pick);
                             let Some(path) = path.filter(|_| !cancelled.load(Ordering::Relaxed)) else {
                                 return Ok(Outcome::Cancelled);
                             };
@@ -692,7 +721,7 @@ impl ProjectFiles {
                                 let pick = || native::pick_kicad_schematic(&path);
                                 #[cfg(test)]
                                 let pick = || picked.1;
-                                let root = pick_if_import_active(&cancelled, pick);
+                                let root = pick_if_active(&ctx, &cancelled, pick);
                                 let Some(root) = root else {
                                     return Ok(Outcome::Cancelled);
                                 };
@@ -700,7 +729,7 @@ impl ProjectFiles {
                             } else {
                                 None
                             };
-                            (path, None, root, embed, remember_directory)
+                            (path, None, root, embed, remember_directories)
                         }
                     };
                     if cancelled.load(Ordering::Relaxed) {
@@ -711,7 +740,7 @@ impl ProjectFiles {
                             current.update(step);
                         }
                     })
-                    .map(|data| Outcome::Imported { data, remember_directory, standalone_board: kicad::is_board_file(&path) })
+                    .map(|data| Outcome::Imported { data, remember_directories, standalone_board: kicad::is_board_file(&path) })
                     .map_err(|error| format!("Could not import {}: {error}", path.display()))
                 })();
                 let _ = send.send(result);
@@ -719,7 +748,7 @@ impl ProjectFiles {
             })
             .map_err(|error| format!("Could not start the KiCad import: {error}"))?;
         self.import_progress = Some(progress);
-        self.import_cancel = Some(cancel);
+        self.picker_cancel = Some(cancel);
         self.job = Some(Job { receiver, revision, operation: "import_kicad", destination });
         Ok(())
     }
@@ -883,9 +912,9 @@ impl ProjectFiles {
         };
         let Job { operation, destination, .. } = self.job.take()?;
         #[cfg(not(target_arch = "wasm32"))]
-        if operation == "import_kicad" {
+        {
+            self.picker_cancel = None;
             self.import_progress = None;
-            self.import_cancel = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
         let mut archive_cleanup = None;
@@ -953,10 +982,10 @@ impl ProjectFiles {
                 "The current project changed while the new one was being made. Create it again to replace the project.".to_owned(),
             )),
             #[cfg(not(target_arch = "wasm32"))]
-            Ok(Outcome::Imported { data, remember_directory, standalone_board }) if session.revision() == revision => {
+            Ok(Outcome::Imported { data, remember_directories, standalone_board }) if session.revision() == revision => {
                 session.open_snapshot(data.project);
                 self.release_project();
-                Some(Update::Imported { report: data.report, remember_directory, standalone_board })
+                Some(Update::Imported { report: data.report, remember_directories, standalone_board })
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Imported { .. }) => {
@@ -1032,11 +1061,11 @@ impl ProjectFiles {
 #[cfg(not(target_arch = "wasm32"))]
 impl Outcome {
     /// Resolve external geometry on the file worker, after opening the native project.
-    fn with_links(mut self, directory: &str) -> Self {
+    fn with_links(mut self, directories: &[String]) -> Self {
         if let Self::Opened(saved) = &mut self {
-            let root = std::path::Path::new(directory);
+            let roots: Vec<_> = directories.iter().map(std::path::PathBuf::from).filter(|root| root.is_absolute()).collect();
             let snapshot = saved.opened.as_mut().unwrap_or(&mut saved.snapshot);
-            pcbcraft_storage::kicad::restore_links(snapshot, saved.target.path(), root.is_absolute().then_some(root));
+            pcbcraft_storage::kicad::restore_links(snapshot, saved.target.path(), &roots);
         }
         self
     }
@@ -1064,8 +1093,14 @@ mod picker_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let cancelled = AtomicBool::new(false);
         let project = std::path::PathBuf::from("Example.kicad_pro");
-        assert_eq!(super::pick_if_import_active(&cancelled, || Some(project.clone())), Some(project));
+        let ctx = egui::Context::default();
+        let picked = super::pick_if_active(&ctx, &cancelled, || {
+            assert!(crate::native_picker::NativePicker::busy(&ctx));
+            Some(project.clone())
+        });
+        assert_eq!(picked, Some(project));
+        assert!(!crate::native_picker::NativePicker::busy(&ctx));
         cancelled.store(true, Ordering::Relaxed);
-        assert_eq!(super::pick_if_import_active(&cancelled, || panic!("canceled import opened a picker")), None);
+        assert_eq!(super::pick_if_active(&ctx, &cancelled, || panic!("canceled import opened a picker")), None);
     }
 }

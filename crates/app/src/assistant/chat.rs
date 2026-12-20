@@ -110,9 +110,19 @@ impl std::fmt::Debug for Approval {
 pub(crate) enum Source {
     /// The agent asked before running something of its own; answered with one of its options.
     Agent { key: u64, options: Vec<PermissionOption> },
-    /// A request from the chat's endpoint, held until allowed or denied. `command` names it for
-    /// "always allow".
-    Tool { request: Request, command: String },
+    /// A request from the chat's endpoint, held until allowed or denied. `command` names the
+    /// command in notices and denials; `scope` is the key remembered for "always allow".
+    Tool { request: Request, command: String, scope: String },
+}
+
+/// Remembered approval scope for `part_groups.remove` when it rebinds memberships to another
+/// group, kept apart from plain removal so an older "Always allow" for `part_groups.remove`
+/// cannot silently authorize a bulk membership rewrite.
+pub(crate) const PART_GROUP_REBIND_APPROVAL: &str = "part_groups.remove#rebind";
+
+/// The remembered-approval key for an `engine.execute` command and its `params`.
+pub(crate) fn approval_scope<'a>(command: &'a str, params: &Value) -> &'a str {
+    if pcbcraft_engine::part_groups::is_rebind(command, params) { PART_GROUP_REBIND_APPROVAL } else { command }
 }
 
 /// The person's answer to an approval.
@@ -134,17 +144,18 @@ pub(crate) enum Verdict {
 
 /// Decide whether a live request from the chat runs at once or waits for the person. Reading
 /// always runs. Under Ask every command waits; under Edits project and view commands run while
-/// saving, replacing the project and closing windows wait; All runs everything. A command the
+/// saving, replacing the project and closing windows wait; All runs everything. A scope the
 /// person always allowed for this agent runs too, as does a headless-only command, which the
 /// editor refuses at once rather than after asking. The editor's own refusals still apply after.
-pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, always: impl Fn(&str) -> bool) -> Verdict {
+pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, params: &Value, always: impl Fn(&str) -> bool) -> Verdict {
     let Some(command) = command.filter(|_| method == "engine.execute") else {
         return Verdict::Run;
     };
     if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.screenshot" | "ui.cancel") {
         return Verdict::Run;
     }
-    if always(command) || pcbcraft_engine::headless_only(command) {
+    let scope = approval_scope(command, params);
+    if always(scope) || pcbcraft_engine::headless_only(command) {
         return Verdict::Run;
     }
     match mode {
@@ -502,10 +513,11 @@ impl Chat {
     }
 
     /// Hold a request until the person answers. `title` and `detail` describe it.
-    pub(super) fn hold(&mut self, request: Request, command: String, detail: String) {
+    pub(super) fn hold(&mut self, request: Request, command: String, scope: String, detail: String) {
         let id = self.next_id();
         let since = Instant::now();
-        self.approvals.push(Approval { id, title: format!("Allow `{command}`?"), detail, source: Source::Tool { request, command }, since });
+        let title = if scope == PART_GROUP_REBIND_APPROVAL { format!("Allow `{command}` (rebind members)?") } else { format!("Allow `{command}`?") };
+        self.approvals.push(Approval { id, title, detail, source: Source::Tool { request, command, scope }, since });
     }
 
     /// Take the approval answered with `id`, for the editor to act on.
@@ -535,7 +547,7 @@ impl Chat {
             .map(|approval| approval.id)
             .collect();
         for id in overdue {
-            if let Some(Approval { source: Source::Tool { request, command }, .. }) = self.take_approval(id) {
+            if let Some(Approval { source: Source::Tool { request, command, .. }, .. }) = self.take_approval(id) {
                 let minutes = APPROVAL_WAIT.as_secs() / 60;
                 request.answer(Err(pcbcraft_mcp::Failure::new(
                     pcbcraft_engine::error_codes::ErrorCode::Cancelled,
@@ -866,7 +878,7 @@ mod tests {
         let mut chat = Chat::default();
         chat.turn_open = true;
         let (request, reply) = crate::live_control::Request::local(serde_json::Value::Null, Instant::now() + APPROVAL_WAIT, 0);
-        chat.hold(request, pcbcraft_engine::SET_BOARD_SETUP.into(), String::new());
+        chat.hold(request, pcbcraft_engine::SET_BOARD_SETUP.into(), pcbcraft_engine::SET_BOARD_SETUP.into(), String::new());
         chat.event(Event::TurnEnded { reason: "end_turn".into() }, Mode::Ask, true);
         assert!(!chat.turn_open());
         assert!(chat.approvals.is_empty());
@@ -923,10 +935,11 @@ mod tests {
     #[test]
     fn the_gate_follows_the_permission_mode() {
         let never = |_: &str| false;
+        let empty = Value::Null;
         for method in ["project.inspect", "editor.inspect", "engine.commands", "project.cross_probe"] {
-            assert_eq!(gate(Mode::Ask, method, None, never), Verdict::Run, "{method}");
+            assert_eq!(gate(Mode::Ask, method, None, &empty, never), Verdict::Run, "{method}");
         }
-        let run = |mode, command| gate(mode, "engine.execute", Some(command), never);
+        let run = |mode, command| gate(mode, "engine.execute", Some(command), &empty, never);
         for command in ["schematic.delete_wire", "edit.undo", "view.split", "app.set_preferences", "project.rename"] {
             assert_eq!(run(Mode::Edits, command), Verdict::Run, "{command}");
             assert_eq!(run(Mode::Ask, command), Verdict::Ask, "{command}");
@@ -947,13 +960,61 @@ mod tests {
             assert_eq!(run(Mode::Edits, command), Verdict::Ask, "{command}");
             assert_eq!(run(Mode::All, command), Verdict::Run, "{command}");
         }
-        assert_eq!(gate(Mode::Ask, "engine.execute", Some("file.save"), |command| command == "file.save"), Verdict::Run);
+        assert_eq!(gate(Mode::Ask, "engine.execute", Some("file.save"), &empty, |scope| scope == "file.save"), Verdict::Run);
         for command in ["ui.inspect", "ui.handles", "ui.at", "ui.project", "ui.window", "ui.screenshot", "ui.cancel"] {
             assert_eq!(run(Mode::Ask, command), Verdict::Run);
         }
         // The editor refuses a headless-only command at once; asking first would be for nothing.
         for mode in [Mode::Ask, Mode::Edits] {
             assert_eq!(run(mode, pcbcraft_engine::kicad_import::IMPORT), Verdict::Run);
+        }
+    }
+
+    /// A remembered plain `part_groups.remove` grant does not authorize a bulk membership rebind
+    /// under Ask, and a remembered rebind grant does not authorize plain removal.
+    #[test]
+    fn part_group_rebind_has_its_own_approval_scope() {
+        use pcbcraft_engine::part_groups::REMOVE;
+        use serde_json::json;
+
+        let plain = json!({"group": "00000000-0000-4000-8000-000000000001", "expected_revision": 1});
+        let preview = json!({"group": "00000000-0000-4000-8000-000000000001", "dry_run": true, "expected_revision": 1});
+        let preview_rebind = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "dry_run": true,
+            "expected_revision": 1,
+        });
+        let rebind = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "expected_revision": 1,
+        });
+        let rebind_dry_false = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "dry_run": false,
+            "expected_revision": 1,
+        });
+        let rebind_null = json!({"group": "00000000-0000-4000-8000-000000000001", "rebind": null, "expected_revision": 1});
+        let rebind_bad_dry = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "dry_run": "true",
+            "expected_revision": 1,
+        });
+
+        for params in [&plain, &preview, &preview_rebind] {
+            assert_eq!(approval_scope(REMOVE, params), REMOVE);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == REMOVE), Verdict::Run);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == PART_GROUP_REBIND_APPROVAL), Verdict::Ask);
+        }
+        for params in [&rebind, &rebind_dry_false, &rebind_null, &rebind_bad_dry] {
+            assert_eq!(approval_scope(REMOVE, params), PART_GROUP_REBIND_APPROVAL);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == REMOVE), Verdict::Ask);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == PART_GROUP_REBIND_APPROVAL), Verdict::Run);
+            assert_eq!(gate(Mode::Edits, "engine.execute", Some(REMOVE), params, |_| false), Verdict::Run);
+            assert_eq!(gate(Mode::All, "engine.execute", Some(REMOVE), params, |_| false), Verdict::Run);
         }
     }
 

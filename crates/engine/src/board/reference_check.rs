@@ -172,7 +172,7 @@ fn layer_basis(view: BoardView<'_>, profile: Option<Uuid>, signal_layer: Uuid, s
     if let Some(reason) = saved_binding_blocker(view, profile, signal_layer, side) {
         LayerBasis::Unresolved(reason)
     } else {
-        physical_layer_basis(view, reference.layer)
+        physical_layer_basis(view, reference)
     }
 }
 
@@ -187,12 +187,16 @@ fn saved_binding_blocker(view: BoardView<'_>, profile: Option<Uuid>, signal_laye
 }
 
 /// A retired or ambiguous authored zone is not an empty layer, even if the fill worker
-/// omitted it. This does not determine the identity of the requested reference.
-fn physical_layer_basis(view: BoardView<'_>, layer: Uuid) -> LayerBasis {
-    let mut zones = view.zones().iter().filter(|zone| zone.layers.contains(&layer));
+/// omitted it. This does not determine the identity of the requested reference. A hatched
+/// zone of the reference net is not a solid plane, and its effect is not modelled.
+fn physical_layer_basis(view: BoardView<'_>, reference: ReferenceTarget) -> LayerBasis {
+    let mut zones = view.zones().iter().filter(|zone| zone.layers.contains(&reference.layer));
+    let hatched = zones.clone().any(|zone| zone.net == reference.net && zone.options.hatch.is_some());
     let Some(first) = zones.next() else { return LayerBasis::NoAuthoredZones };
     if std::iter::once(first).chain(zones).any(|zone| view.zone_net_state(zone.net) != "active") {
         LayerBasis::Unresolved("An authored zone on the reference layer has an unresolved net; review the zone before interpreting coverage.".into())
+    } else if hatched {
+        LayerBasis::Unresolved("The reference net has a hatched zone on this layer. The check only models solid planes.".into())
     } else if let Err(reason) = view.require_no_teardrops() {
         LayerBasis::Unresolved(reason)
     } else {

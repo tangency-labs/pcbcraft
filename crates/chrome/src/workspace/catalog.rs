@@ -43,7 +43,8 @@ impl PanelState {
 pub struct Panel {
     position: Position,
     at: Option<Pos2>,
-    dragging: Option<(Pos2, Pos2, Position)>,
+    dragging: Option<(Pos2, Pos2, PanelState)>,
+    dropped: bool,
     collapsed: bool,
 }
 
@@ -61,14 +62,22 @@ impl Panel {
         Self { position, ..Self::default() }
     }
 
+    /// Current edge or floating placement for workspace layout.
+    pub fn position(&self) -> Position {
+        self.position
+    }
+
     /// Capture presentation without preserving an in-progress drag.
     pub fn saved_state(&self) -> PanelState {
+        if let Some((_, _, before)) = &self.dragging {
+            return before.clone();
+        }
         PanelState { position: self.position, at: self.at.map(|at| [at.x, at.y]), collapsed: self.collapsed }
     }
 
     /// Restore validated placement; rendering will constrain it to the current window.
     pub fn from_state(state: &PanelState) -> Self {
-        Self { position: state.position, at: state.at.map(|[x, y]| pos2(x, y)), collapsed: state.collapsed, dragging: None }
+        Self { position: state.position, at: state.at.map(|[x, y]| pos2(x, y)), collapsed: state.collapsed, dragging: None, dropped: false }
     }
 
     /// Reveal the catalog without changing its position or the caller's search/view state.
@@ -86,10 +95,10 @@ impl Panel {
         super::floating_card_min_height() - 2.0 * FLOATING_GAP - super::FLOATING_HEADER + HEADER_HEIGHT
     }
 
-    /// Limit the Browser's height when this panel is anchored beneath it, leaving room for a
+    /// Limit Browser height when this panel shares its edge, leaving room for a
     /// compact catalog. The full canvas rectangle remains unchanged.
     pub fn browser_area(&self, canvas: Rect) -> Rect {
-        if self.position == Position::Left {
+        if self.position != Position::Floating {
             let height = if self.collapsed { Self::collapsed_height() } else { MIN_DOCK_HEIGHT };
             Rect::from_min_max(canvas.min, pos2(canvas.right(), (canvas.bottom() - height - FLOATING_GAP).max(canvas.top() + 80.0)))
         } else {
@@ -99,9 +108,9 @@ impl Panel {
 
     /// Restore the pre-drag position on Escape. Returns whether a panel drag was cancelled.
     pub fn cancel_drag(&mut self) -> bool {
-        if let Some((_, at, position)) = self.dragging.take() {
-            self.at = Some(at);
-            self.position = position;
+        if let Some((_, _, before)) = self.dragging.take() {
+            self.at = before.at.map(|[x, y]| pos2(x, y));
+            self.position = before.position;
             return true;
         }
         false
@@ -110,17 +119,17 @@ impl Panel {
     /// Calculate the card inside the current canvas. Edge anchors follow window resizing;
     /// a floating position is clamped to keep its header and controls reachable. A compact
     /// docked card meets the canvas edge instead of keeping the floating gap.
-    fn rect(&self, canvas: Rect, browser: Rect, position: Position, compact: bool) -> Rect {
+    fn rect(&self, canvas: Rect, docks: [Rect; 2], position: Position, compact: bool) -> Rect {
         let gap = if compact { 0.0 } else { FLOATING_GAP };
-        let bounds = canvas.shrink(gap);
+        let bounds = match position {
+            Position::Left => docks[0],
+            Position::Right => docks[1],
+            Position::Floating => canvas,
+        }
+        .shrink(gap);
         let width = WIDTH.min(bounds.width().max(1.0));
+        let top = bounds.top();
         let bottom = bounds.bottom();
-        let top = if position == Position::Left && browser.is_positive() {
-            let minimum = if self.collapsed { Self::collapsed_height() } else { 120.0 };
-            (browser.bottom() + gap).min((bottom - minimum).max(bounds.top()))
-        } else {
-            bounds.top()
-        };
         let height = if self.collapsed {
             Self::collapsed_height().min(bottom - top)
         } else if position == Position::Floating {
@@ -155,15 +164,20 @@ impl Panel {
         }
     }
 
+    /// Whether the compact catalog header is currently being dragged.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
     /// Drag only from the grip/title, remembering the starting anchor for Escape and snapping
     /// on release. Pointer deltas are always measured from the initial press.
     fn drag(&mut self, response: &Response, rect: Rect, canvas: Rect) {
         if response.drag_started()
             && let Some(origin) = response.ctx.input(|i| i.pointer.press_origin())
         {
-            self.dragging = Some((origin, rect.min, self.position));
+            self.dragging = Some((origin, rect.min, self.saved_state()));
         }
-        if response.dragged()
+        if (response.dragged() || response.drag_stopped())
             && let Some((origin, at, _)) = self.dragging
             && let Some(pointer) = response.interact_pointer_pos()
         {
@@ -171,23 +185,42 @@ impl Panel {
             self.at = Some(at + (pointer - origin));
             response.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
-        if response.drag_stopped()
-            && self.dragging.take().is_some()
-            && let Some(pointer) = response.interact_pointer_pos()
-        {
-            self.position = Self::snap(canvas, pointer);
+        if response.drag_stopped() && self.dragging.take().is_some() {
+            if !response.ctx.input(|i| i.modifiers.shift)
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                self.position = Self::snap(canvas, pointer);
+                self.dropped = self.position == Position::Floating;
+            }
             response.ctx.request_repaint();
         }
     }
 
-    /// Draw a floating card with drag, collapse, position and close controls. A collapsed card
+    /// Apply the shared placement rule once after an ordinary floating drop.
+    pub fn settle_drop(&mut self, canvas: Rect, rect: Rect, others: impl Iterator<Item = Rect>) {
+        if std::mem::take(&mut self.dropped)
+            && rect.is_positive()
+            && self.position == Position::Floating
+            && let Some(at) = self.at
+        {
+            self.at = Some(super::placement::floating_drop(canvas, Rect::from_min_size(at, rect.size()), others));
+        }
+    }
+
+    /// Use the left and right dock slots for placement and drag previews. Floating cards use the full canvas.
+    /// A collapsed card
     /// occupies only its header and does not call `add`; otherwise `add` receives whether the
     /// compact list is needed. Inherits the host's enabled state so a project dialog can also
     /// disable cards in another window. Returns its actual rectangle and header actions.
-    pub fn show(&mut self, ui: &Ui, canvas: Rect, browser: Rect, add: impl FnOnce(&mut Ui, bool)) -> (Rect, PanelAction) {
+    pub fn show(&mut self, ui: &Ui, canvas: Rect, docks: [Rect; 2], add: impl FnOnce(&mut Ui, bool)) -> (Rect, PanelAction) {
+        self.dropped = false;
+        let cancel = !ui.is_enabled() || ui.ctx().input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
+        if cancel && self.cancel_drag() {
+            ui.ctx().request_repaint();
+        }
         let floating = self.position == Position::Floating;
         let compact = !floating && PanelStyle::compact(ui.ctx());
-        let rect = self.rect(canvas, browser, self.position, compact);
+        let rect = self.rect(canvas, docks, self.position, compact);
         let frame = panel_frame(ui.ctx(), floating);
         let margins = frame.total_margin().sum();
         let t = Tokens::get();
@@ -277,12 +310,13 @@ impl Panel {
                 card.inner
             });
         if self.dragging.is_some()
+            && !ui.ctx().input(|i| i.modifiers.shift)
             && let Some(pointer) = ui.ctx().input(|i| i.pointer.interact_pos())
         {
             let position = Self::snap(canvas, pointer);
             if position != Position::Floating {
                 // Preview the docked frame the release will produce, not the dragged card's own.
-                let target = self.rect(canvas, browser, position, PanelStyle::compact(ui.ctx()));
+                let target = self.rect(canvas, docks, position, PanelStyle::compact(ui.ctx()));
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("parts_snap_preview")));
                 painter.rect_filled(target, super::FLOATING_RADIUS, t.accent_soft.gamma_multiply(0.7));
                 painter.rect_stroke(target, super::FLOATING_RADIUS, Stroke::new(2.0, t.accent), StrokeKind::Inside);
@@ -482,6 +516,12 @@ pub fn tile(ui: &mut Ui, view: View, width: f32, item: Item<'_>, paint: impl FnO
 /// in the middle. Candidate horizontal edges come from the canvas and obstacle boundaries;
 /// scanning their vertical gaps finds the largest empty rectangle without a pixel grid.
 pub fn uncovered(canvas: Rect, cards: &[Rect]) -> Rect {
+    uncovered_where(canvas, cards, |_| true).unwrap_or_else(|| Rect::from_min_size(canvas.center(), Vec2::ZERO))
+}
+
+/// Find the largest clear rectangle that can accommodate the caller's controls.
+/// A wider but shallower strip must not displace a smaller usable region.
+pub fn uncovered_where(canvas: Rect, cards: &[Rect], fits: impl Fn(Rect) -> bool) -> Option<Rect> {
     let cards: Vec<_> = cards.iter().map(|r| r.intersect(canvas)).filter(Rect::is_positive).collect();
     let mut xs = vec![canvas.left(), canvas.right()];
     for card in &cards {
@@ -498,14 +538,14 @@ pub fn uncovered(canvas: Rect, cards: &[Rect]) -> Rect {
             let end = Rect::from_min_max(pos2(left, canvas.bottom()), pos2(right, canvas.bottom()));
             for block in blocks.into_iter().chain(std::iter::once(&end)) {
                 let candidate = Rect::from_min_max(pos2(left, top), pos2(right, block.top()));
-                if candidate.is_positive() && candidate.area() > best.area() {
+                if candidate.is_positive() && candidate.area() > best.area() && fits(candidate) {
                     best = candidate;
                 }
                 top = top.max(block.bottom());
             }
         }
     }
-    best
+    best.is_positive().then_some(best)
 }
 
 #[cfg(test)]
