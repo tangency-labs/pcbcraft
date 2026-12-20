@@ -1695,7 +1695,7 @@ mod live {
         WindowCommand {
             id: "view.set_force_vectors",
             title: "Force Vectors",
-            summary: "Show or hide force vectors in one PCB view, as the Layers card does: an arrow from each footprint to where its connections would be shortest. Advice only; project data and undo are unchanged.",
+            summary: "Show or hide force vectors in one PCB view. Draws an arrow from each footprint to where its connections would be shortest, as the Layers card does; advice only, project data and undo are unchanged.",
             params: &[VIEW, Param { name: "visible", summary: "Draw force vectors", required: true, kind: Kind::Bool }],
         },
         WindowCommand {

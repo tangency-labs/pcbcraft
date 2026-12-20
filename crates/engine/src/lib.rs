@@ -6856,7 +6856,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::placement_forces::PLACEMENT_FORCES,
         title: "Placement Forces",
-        summary: "Suggest where to move each placed footprint, without editing. For each footprint with connections to other parts, the move that makes their total straight length shortest with rotation and side unchanged, its target origin, and the total length before and after, longest move first. Ignores courtyards and other parts.",
+        summary: "Suggest where to move each footprint without editing. For each placed footprint with connections to other parts, the move that makes their total straight length shortest with rotation and side unchanged, its target origin, and the total length before and after, longest move first. Ignores courtyards and other parts.",
         params: &[
             BOARD,
             Param {
