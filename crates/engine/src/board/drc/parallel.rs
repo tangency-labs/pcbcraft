@@ -274,6 +274,7 @@ impl ParallelCheck {
             name: view.net_membership_name(net).unwrap_or_default(),
             terminals: Vec::new(),
             pads: Vec::new(),
+            network: None,
         });
         let name = |net: &ShortNet| if net.name.is_empty() { "An unnamed net".to_owned() } else { net.name.clone() };
         let order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();

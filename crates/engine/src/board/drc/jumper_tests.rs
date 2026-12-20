@@ -284,6 +284,57 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
     }
 }
 
+/// Move the jumper from remote A to remote B, reusing A's label and accepted slot.
+/// The original approval must not follow the label, including across save and reopen.
+#[test]
+fn jumper_waiver_distinguishes_remote_networks_with_the_same_name() {
+    for accept in [false, true] {
+        let mut s = fixture(&two_pad_footprint("jumper-2", 5_000_000, true), &[["GND", "A"], ["A", ""], ["B", ""]], true, accept);
+        super::tests::outline(&mut s);
+        let board = view(&s).target.board;
+        let waive = |s: &mut Session, finding: &Value| {
+            s.apply(waivers::WAIVE_FINDING, &json!({"board":board,"finding":finding,"reason":"Reviewed","expected_revision":s.revision()}))
+        };
+        let before = s.check_design(&json!({})).unwrap();
+        let original = findings(&before)[0];
+        let mut incomplete = original.clone();
+        incomplete["nets"][0].as_object_mut().unwrap().remove("network");
+        assert!(waive(&mut s, &incomplete).is_err());
+        waive(&mut s, original).unwrap();
+        let labels = s.project().unwrap().net_labels().to_vec();
+        for (index, name) in [(1, "TEMP"), (2, "OLD"), (3, "A"), (1, "A")] {
+            let label = &labels[index];
+            s.apply(
+                net_labels::SET,
+                &json!({"id":label.object_id(),"name":name,"style":"global","x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"expected_revision":s.revision()}),
+            )
+            .unwrap();
+        }
+        if accept {
+            assert_eq!(s.check_design(&json!({})).unwrap()["waived"][0]["finding"], *original);
+            accept_update(&mut s);
+        }
+        let report = s.check_design(&json!({})).unwrap();
+        assert_eq!(report["counts"]["jumper_nets"], 1, "{report}");
+        assert_eq!(report["stale_waivers"][0]["status"], "nets_changed");
+        let changed = findings(&report)[0];
+        assert_eq!(changed["items"], original["items"]);
+        assert_eq!(changed["at"], original["at"]);
+        let named_a = |v: &Value| v["nets"].as_array().unwrap().iter().find(|n| n["name"] == "A").unwrap().clone();
+        let mut old = named_a(original);
+        let mut new = named_a(changed);
+        assert_ne!(old.as_object_mut().unwrap().remove("network"), new.as_object_mut().unwrap().remove("network"));
+        if accept {
+            assert_eq!(old, new, "same accepted slot, name, terminals and pads");
+        }
+        let mut reader = Session::default();
+        reader.open_snapshot(decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap());
+        assert_eq!(reader.check_design(&json!({})).unwrap(), report);
+        waive(&mut reader, changed).unwrap();
+        assert_eq!(reader.check_design(&json!({})).unwrap()["waived"][0]["finding"], *changed);
+    }
+}
+
 #[test]
 fn only_the_conflicting_disjoint_jumper_group_is_reported() {
     let pads = [("1", -3_000_000, 0), ("2", -1_000_000, 0), ("3", 1_000_000, 0), ("4", 3_000_000, 0)];

@@ -852,8 +852,9 @@ board format is 96 or lower report such a board as saved by a newer release, and
 waiver returns the board to the format its other records need.
 
 A `jumper_nets` waiver adds `jumper_conflict`, a 32-byte SHA-256 digest of the ordered compact
-JSON `nets` entries (index, name, terminals and pad numbers). A missing digest cannot waive a
-conflict. Earlier readers of format 97 that do not recognize `jumper_nets` reject the board.
+JSON `nets` entries (index, name, terminals, pad numbers and `network`). The `network` digest
+binds the full accepted net record, live symbol-pin membership and names, or stable board-local
+membership, tagged by source. Missing and pre-binding digests cannot waive a conflict. Earlier readers of format 97 that do not recognize `jumper_nets` reject the board.
 To downgrade, open it in a supporting build, remove all `jumper_nets` waivers (including stale
 ones) in the DRC card or with `pcb.remove_waiver`, and save before returning to the older build.
 

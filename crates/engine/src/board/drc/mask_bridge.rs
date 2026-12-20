@@ -678,7 +678,7 @@ fn bridge_violation(view: BoardView<'_>, intent: &crate::board::via_nets::Member
                 connectivity.nets.get(net).map(|_| connectivity.net_name(net))
             })?
         });
-        nets.push(ShortNet { net, name: name.unwrap_or_default(), terminals, pads: Vec::new() });
+        nets.push(ShortNet { net, name: name.unwrap_or_default(), terminals, pads: Vec::new(), network: None });
     }
     let at = match anchors.as_slice() {
         [first, second, ..] => midpoint(*first, *second),

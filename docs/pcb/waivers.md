@@ -42,8 +42,10 @@ count again. A solder-mask bridge names every opening and exposed copper item of
 in the same way, and like a courtyard overlap it has no measured value, so it is matched by position. Silkscreen clearance reports the first place where a drawing and a mask opening are too
 close, so its value is that of the first place.
 
-A jumper waiver also checks the reported net names and snapshot indices. Even renumbering a
-net can require a new review. Waiving a jumper does not allow conflicting copper to be exported.
+A jumper waiver checks the whole accepted net, not just the pins on the jumper. Before the first
+PCB update it checks live schematic membership instead; board-only pads use local net IDs.
+Changing a remote connection can require fresh approval even if the net name stays the same.
+Changing the source from live to accepted or renumbering a net can also require a new review. Waiving a jumper does not allow conflicting copper to be exported.
 Before opening the project in a build without `jumper_nets` support, use a supporting build to
 remove **both active and stale** jumper waivers and save again. Otherwise the older build can
 reject the whole board. Running DRC alone does not save a waiver.

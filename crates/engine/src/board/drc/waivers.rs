@@ -230,7 +230,7 @@ fn sorted(items: &[String]) -> Vec<String> {
 /// (which can be reused). A renumbering alone can conservatively require fresh approval.
 fn jumper_conflict(nets: &[ShortNet]) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
-    if nets.len() < 2 || nets.len() > MAX_ITEMS || nets.iter().any(|net| net.pads.is_empty()) {
+    if nets.len() < 2 || nets.len() > MAX_ITEMS || nets.iter().any(|net| net.pads.is_empty() || net.network.is_none()) {
         return None;
     }
     Some(Sha256::digest(serde_json::to_vec(nets).ok()?).into())
@@ -497,7 +497,7 @@ impl Session {
         let id = crate::fresh_id()?;
         let index = waivers.binary_search_by_key(&id, |waiver| waiver.id).unwrap_or_else(|index| index);
         let jumper_conflict = if finding.kind == Kind::JumperNets {
-            Some(jumper_conflict(&finding.nets).ok_or_else(|| invalid("a jumper waiver needs the reported nets and pads".into()))?)
+            Some(jumper_conflict(&finding.nets).ok_or_else(|| invalid("a jumper waiver needs the reported networks and pads".into()))?)
         } else {
             None
         };
