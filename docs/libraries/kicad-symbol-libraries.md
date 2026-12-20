@@ -187,13 +187,15 @@ A symbol is also refused when the KiCad library has no symbol of that name,
 when its `copy_as` isn't a valid native ID or is already used in the
 destination, and when another chosen symbol is imported under the same ID.
 
-While a symbol is `unconfirmed`, the next call verifies that symbol and imports
-nothing else, and other publications are refused until it is verified. Verifying
-can write the symbol, so a `dry_run` call is refused while one is unconfirmed.
-When the verification finds that the symbol was never written and can't be
-written now, for example because the destination changed, it releases the
-symbol: import it again. The summary is cleared when the verification starts;
-the notice reports its result.
+While a symbol is `unconfirmed`, the next call, with or without `dry_run`,
+verifies that symbol and imports nothing else, and other publications are
+refused until it is verified. Verifying never writes. When the symbol's file
+holds exactly what the import wrote, the symbol is confirmed. Otherwise, for
+example when the file is missing, was renamed or holds something else, the
+symbol is released and the destination is reloaded, so symbols saved earlier in
+the same import appear in the library. Import again to see what the library
+holds: saved symbols are reported as `available`. The summary is cleared when
+the verification starts; the notice reports its result.
 
 ## Coverage
 

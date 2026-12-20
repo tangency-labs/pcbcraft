@@ -165,6 +165,13 @@ pub(crate) enum Completion {
         refresh: Option<Result<Arc<sources::NativeSource>, String>>,
         unconfirmed: Option<(Request, String)>,
     },
+    /// An unconfirmed KiCad symbol couldn't be confirmed, for `error`, and is no longer held;
+    /// the destination reloaded, with what earlier symbols of its import saved.
+    KicadReleased {
+        request: Request,
+        error: String,
+        refresh: Result<Arc<sources::NativeSource>, String>,
+    },
 }
 
 /// Where a KiCad symbol import writes, and whether it only checks.
@@ -802,8 +809,8 @@ impl PcbApp {
     /// the library, the engine's preparation and the writes, one new symbol after the other, run
     /// on the publication worker, and the summary arrives in `publication.kicad_import`. With
     /// `params["dry_run"]` nothing is written. While a symbol of an earlier import is
-    /// unconfirmed, the call only verifies that symbol, which can write it, so a dry run then
-    /// refuses and keeps it for the next call; another uncertain publication refuses.
+    /// unconfirmed, the call, dry run or not, only verifies that symbol without writing
+    /// ([`verify_kicad_symbol`]); another uncertain publication refuses.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn import_kicad_symbols(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
         use pcbcraft_engine::kicad_import::symbol_library::import::publication;
@@ -814,13 +821,7 @@ impl PcbApp {
             if !matches!(recovery.prepared, Capture::KicadSymbol(_)) {
                 return Err("Verify the previous uncertain publication before importing KiCad symbols.".into());
             }
-            // Verifying can publish the captured symbol when its file is missing, which a dry run must not.
-            if params["dry_run"] == true {
-                return Err(
-                    "A KiCad symbol of an earlier import is unconfirmed. Import without dry_run to verify it; a dry run writes nothing.".into()
-                );
-            }
-            let result = self.library_editors.publisher.start(ctx, move |_| verify_publication(recovery));
+            let result = self.library_editors.publisher.start(ctx, move |_| Ok(verify_kicad_symbol(recovery)));
             if result.is_ok() {
                 self.message = None;
                 // The summary named this symbol as unconfirmed; the notice now reports it.
@@ -1275,6 +1276,18 @@ impl PcbApp {
                 Ok(Completion::KicadImported { target, symbols, refresh, unconfirmed }) => {
                     self.finish_kicad_symbol_import(target, symbols, refresh, unconfirmed)
                 }
+                Ok(Completion::KicadReleased { request, error, refresh }) => {
+                    self.library_editors.publisher.recovery = None;
+                    let name = match &request.prepared {
+                        Capture::KicadSymbol(prepared) => prepared.name().to_owned(),
+                        _ => "the symbol".into(),
+                    };
+                    let released = format!("KiCad symbol {name} couldn't be confirmed and is no longer held: {error}");
+                    match self.adopt_published_source(&request.source, &request.path, request.generation, refresh) {
+                        Ok(()) => format!("{released} Import KiCad symbols again to see what the library holds."),
+                        Err(error) => format!("{released} Refresh failed: {error}. Refresh the source, then import KiCad symbols again."),
+                    }
+                }
                 Ok(Completion::Created { source, path, parsed, generation, return_to }) => {
                     match self.adopt_published_source(&source, &path, generation, Ok(parsed)) {
                         Ok(()) => {
@@ -1591,18 +1604,30 @@ pub(crate) fn refresh_publication(request: Request) -> Completion {
 }
 
 /// An uncertain save retries confirmation of the same exact bytes, never publication allocation.
-/// A KiCad symbol whose record is known to be absent and stays unwritten is released as not
-/// written, since no editor draft holds it and it can simply be imported again; other captures,
-/// and any failure that leaves the record's presence unknown, stay unconfirmed.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify_publication(request: Request) -> Result<Completion, String> {
     match pcbcraft_storage::library::publishing::recover(std::path::Path::new(&request.path), &request.prepared) {
         Ok(()) => Ok(refresh_publication(request)),
         Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
-        Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) if matches!(request.prepared, Capture::KicadSymbol(_)) => {
-            Ok(Completion::NotWritten(format!("{error} The unconfirmed KiCad symbol isn't in the library; import it again.")))
-        }
         Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::Unconfirmed(request, error)),
+    }
+}
+
+/// Confirm an unconfirmed KiCad symbol without writing: when its record is at the captured path
+/// with the captured bytes, it is published and the destination reloads as after any
+/// publication. Otherwise, whether the record is missing, renamed, holds other bytes or can't
+/// be read, the capture is released and the destination reloaded. Writing it later could use
+/// a registration or revision allocation that changed since the capture, and importing again
+/// judges every symbol afresh, reporting saved ones as available.
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_kicad_symbol(request: Request) -> Completion {
+    let root = std::path::Path::new(&request.path);
+    match pcbcraft_storage::library::publishing::confirm(root, &request.prepared) {
+        Ok(()) => refresh_publication(request),
+        Err(error) => {
+            let refresh = pcbcraft_storage::library::load(root).map(Arc::new);
+            Completion::KicadReleased { request, error, refresh }
+        }
     }
 }
 

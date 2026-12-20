@@ -1349,15 +1349,15 @@ fn kicad_symbols_import_by_path_into_a_writable_library() {
     assert!(!app.library_editors.publisher.busy());
 }
 
-/// The KiCad fixture's `R_TEST`, prepared for the `workshop` library under `root` and, when
+/// The KiCad fixture's symbol `name`, prepared for the `workshop` library under `root` and, when
 /// `published`, published there, as a request an import captured before its write: what an
 /// unconfirmed symbol leaves.
 #[allow(clippy::unwrap_used, clippy::panic)]
-fn kicad_request(app: &PcbApp, root: &std::path::Path, published: bool) -> Request {
+fn kicad_request(app: &PcbApp, root: &std::path::Path, name: &str, published: bool) -> Request {
     use pcbcraft_engine::kicad_import::symbol_library::import::{KicadSymbolLibrary, publication};
     let manifest = pcbcraft_storage::library::publishing::read_manifest(root).unwrap();
     let library = KicadSymbolLibrary::packed(KICAD_SYMBOLS).unwrap();
-    let choice = publication::Choice { name: "R_TEST".into(), copy_as: None };
+    let choice = publication::Choice { name: name.into(), copy_as: None };
     let destination = pcbcraft_storage::library::load(root).unwrap();
     let outcomes = publication::prepare(&library, "bench.kicad_sym", &[choice], &destination, &Default::default(), &manifest).unwrap();
     let publication::Outcome::New(prepared) = outcomes[0].1.clone() else { panic!("not new") };
@@ -1373,15 +1373,15 @@ fn kicad_request(app: &PcbApp, root: &std::path::Path, published: bool) -> Reque
     }
 }
 
-/// While a symbol of an import is unconfirmed, another import only verifies that symbol: it
-/// confirms the visible record without writing another, and other imports and a dry run,
-/// which verifying could make write, are refused first.
+/// While a symbol of an import is unconfirmed, another import, even a dry run, only verifies
+/// that symbol: it confirms the visible record without writing another, and other imports are
+/// refused first.
 #[test]
 fn an_unconfirmed_kicad_symbol_is_verified_by_the_next_import() {
     let (mut app, temp) = fixture();
     let ctx = Context::default();
     let root = temp.path().join("workshop");
-    app.library_editors.publisher.recovery = Some(kicad_request(&app, &root, true));
+    app.library_editors.publisher.recovery = Some(kicad_request(&app, &root, "R_TEST", true));
     app.library_editors.publisher.kicad_import = Some(json!({"dry_run":false,"symbols":[{"name":"R_TEST","status":"unconfirmed"}]}));
     let files = std::fs::read_dir(root.join("symbols")).unwrap().count();
     let model = live_command(
@@ -1394,14 +1394,11 @@ fn an_unconfirmed_kicad_symbol_is_verified_by_the_next_import() {
 
     let file = temp.path().join("bench.kicad_sym");
     std::fs::write(&file, KICAD_SYMBOLS).unwrap();
-    let dry = json!({"source":"workshop-source","path":file,"symbols":[{"name":"R_TEST_1K"}],"dry_run":true});
-    assert!(live_command(&mut app, &ctx, "app.library_import_kicad_symbols", dry).unwrap_err().to_string().contains("dry_run"));
-    assert!(app.library_editors.publisher.recovery.is_some() && !app.library_editors.publisher.busy());
     live_command(
         &mut app,
         &ctx,
         "app.library_import_kicad_symbols",
-        json!({"source":"workshop-source","path":file,"symbols":[{"name":"R_TEST_1K"}]}),
+        json!({"source":"workshop-source","path":file,"symbols":[{"name":"R_TEST_1K"}],"dry_run":true}),
     )
     .unwrap();
     finish(&mut app, &ctx);
@@ -1419,7 +1416,7 @@ fn an_unconfirmed_kicad_symbol_survives_its_own_import_refresh() {
     let (mut app, temp) = fixture();
     let ctx = Context::default();
     let root = temp.path().join("workshop");
-    let request = kicad_request(&app, &root, true);
+    let request = kicad_request(&app, &root, "R_TEST", true);
     let started = app.session.libraries().generation();
     let target = KicadTarget { source: "workshop-source".into(), path: request.path.clone(), generation: started, dry_run: false };
     let refresh = pcbcraft_storage::library::load(&root).map(Arc::new);
@@ -1467,19 +1464,17 @@ fn a_kicad_import_refuses_an_id_the_catalog_remembers() {
     assert_eq!(kicad_statuses(&app), vec![("R_TEST".into(), "refused".into())]);
 }
 
-/// An unconfirmed KiCad symbol whose record never became visible, in a library that changed
-/// since, is released by the next import's verification instead of refusing every later call;
-/// the destination stays as it was (review of #1471).
+/// An unconfirmed KiCad symbol whose record never became visible is released by the next
+/// import's verification without being written, and the reloaded destination lists what its
+/// import saved before it (review of #1471).
 #[test]
-fn an_unwritten_kicad_symbol_is_released_by_verification() {
+fn an_unwritten_kicad_symbol_is_released_without_writing() {
     let (mut app, temp) = fixture();
     let ctx = Context::default();
     let root = temp.path().join("workshop");
-    app.library_editors.publisher.recovery = Some(kicad_request(&app, &root, false));
-    let manifest = root.join("library.json");
-    let mut changed = std::fs::read_to_string(&manifest).unwrap();
-    changed.push('\n');
-    std::fs::write(&manifest, changed).unwrap();
+    // The import saved R_TEST_1K, then stopped after capturing R_TEST.
+    kicad_request(&app, &root, "R_TEST_1K", true);
+    app.library_editors.publisher.recovery = Some(kicad_request(&app, &root, "R_TEST", false));
     let files = std::fs::read_dir(root.join("symbols")).unwrap().count();
 
     let file = temp.path().join("bench.kicad_sym");
@@ -1488,7 +1483,36 @@ fn an_unwritten_kicad_symbol_is_released_by_verification() {
     live_command(&mut app, &ctx, "app.library_import_kicad_symbols", import).unwrap();
     finish(&mut app, &ctx);
     let notice = app.library_editors.notice.clone().unwrap_or_default();
-    assert!(notice.contains("import it again"), "{notice}");
+    assert!(notice.contains("R_TEST couldn't be confirmed and is no longer held") && notice.contains("Import KiCad symbols again"), "{notice}");
     assert!(app.library_editors.publisher.recovery.is_none());
     assert_eq!(std::fs::read_dir(root.join("symbols")).unwrap().count(), files);
+    let found = live_command(&mut app, &ctx, sources::SEARCH, json!({"query":"R_TEST_1K","kind":"symbol"})).unwrap();
+    assert_eq!(found[0]["source"], "workshop-source", "{found}");
+}
+
+/// A captured path that holds other bytes is never confirmed or replaced: the capture is
+/// released and the file stays as it is, so later publications go ahead (review of #1471).
+#[test]
+fn a_kicad_capture_whose_path_holds_other_bytes_is_released() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let root = temp.path().join("workshop");
+    let request = kicad_request(&app, &root, "R_TEST", false);
+    let Capture::KicadSymbol(prepared) = &request.prepared else { panic!("not a KiCad capture") };
+    let (path, text) = prepared.documents().iter().next().unwrap();
+    let other = text.replace("\"R_TEST\"", "\"R_OTHER\"");
+    assert_ne!(&other, text);
+    std::fs::write(root.join(path), &other).unwrap();
+    app.library_editors.publisher.recovery = Some(request.clone());
+
+    let file = temp.path().join("bench.kicad_sym");
+    std::fs::write(&file, KICAD_SYMBOLS).unwrap();
+    let import = json!({"source":"workshop-source","path":file,"symbols":[{"name":"R_TEST"}]});
+    live_command(&mut app, &ctx, "app.library_import_kicad_symbols", import.clone()).unwrap();
+    finish(&mut app, &ctx);
+    assert!(app.library_editors.publisher.recovery.is_none());
+    assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), other);
+    live_command(&mut app, &ctx, "app.library_import_kicad_symbols", import).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(kicad_statuses(&app), vec![("R_TEST".into(), "differs".into())]);
 }
