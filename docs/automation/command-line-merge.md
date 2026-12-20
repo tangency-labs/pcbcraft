@@ -33,6 +33,8 @@ text conflict. This command matches objects by their saved numbers, gives collid
 - Objects that only one copy added, changed or deleted, including part-group memberships, matched
   by part and group, and assembly variants. Compact part-group memberships, which number their
   groups by position, merge as a whole.
+- Decoupling ties, matched by their capacitor, and the project's default longest distance. Two
+  different ties for one capacitor are a conflict.
 - Different fields of one part, symbol or footprint: one person changes the value, another moves the
   footprint. A position with its rotation and side counts as one field.
 - [Review comments](../review-comments.md), each matched by its ID. Replies that both copies wrote to

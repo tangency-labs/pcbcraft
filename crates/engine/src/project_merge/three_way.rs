@@ -27,7 +27,12 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "bus_entries",
     "assembly_variants",
     "part_group_memberships",
+    TIES,
 ];
+/// The project's decoupling record, which is omitted while it holds no tie and no default distance.
+const DECOUPLING: &str = "decoupling";
+/// The decoupling ties in that record, one per capacitor.
+const TIES: &str = "ties";
 /// The replies of a review comment, which are read in the order they were written.
 const REPLIES: &str = "replies";
 /// Fields that together say where an object is. They are taken from one side.
@@ -99,7 +104,8 @@ impl Merger {
     }
 
     /// Merge the value of `key` in the document at `path`. `None` omits the field: it is absent
-    /// after the merge, or a list in [`OMITTED_WHEN_EMPTY`] that the merge emptied.
+    /// after the merge, or a list in [`OMITTED_WHEN_EMPTY`] or a decoupling record that the merge
+    /// emptied.
     fn fields(&mut self, path: &str, key: &str, base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
         if let Some(value) = one_side(base, ours, theirs) {
             return value.cloned();
@@ -121,7 +127,14 @@ impl Merger {
                     let value = self.fields(path, name, base.and_then(|base| base.get(name)), left.get(name), right.get(name))?;
                     Some((name.clone(), value))
                 });
-                Some(Value::Object(merged.collect()))
+                let merged: Map<String, Value> = merged.collect();
+                (key != DECOUPLING || !merged.is_empty()).then_some(Value::Object(merged))
+            }
+            // A copy that removed its last tie and default distance omits the record, which is the
+            // same as an empty one: the other copy's new ties still merge one by one.
+            (None, Some(Value::Object(_))) | (Some(Value::Object(_)), None) if key == DECOUPLING => {
+                let empty = Value::Object(Map::new());
+                self.fields(path, key, base, Some(ours.unwrap_or(&empty)), Some(theirs.unwrap_or(&empty)))
             }
             (Some(Value::Array(left)), Some(Value::Array(right))) => {
                 let empty = Vec::new();
@@ -270,6 +283,7 @@ impl Merger {
             ("components", Key::Number(id)) => self.part(*id),
             ("footprints", Key::Number(id)) => with(format!("footprint-{id}")),
             ("symbols", Key::Number(id)) => with(format!("symbol-{id}")),
+            (TIES, Key::Number(id)) => format!("The decoupling tie of {}", self.part(*id)),
             (_, Key::Number(id)) => format!("object {id} in `{list}`"),
             (_, Key::Text(id)) => format!("{id} in `{list}`"),
             (_, Key::Pair(part, group)) => format!("part instance {part} in group {group} in `{list}`"),
@@ -298,8 +312,8 @@ impl std::fmt::Display for Key {
 
 /// Every record of a list with its identity, or `None` when the list is not a set of identified
 /// records: a path's points, for example, are one shape. A record is identified by its `id` or
-/// `component`, a part-group membership row by its `part_instance` and `group` together, and an
-/// item of a list in [`SELF_IDENTIFIED`] by itself.
+/// `component`, a decoupling tie by its `capacitor`, a part-group membership row by its
+/// `part_instance` and `group` together, and an item of a list in [`SELF_IDENTIFIED`] by itself.
 fn records<'v>(list: &str, items: &'v [Value]) -> Option<Vec<(Key, &'v Value)>> {
     let scalar = |id: &Value| match id {
         Value::Number(id) => id.as_u64().map(Key::Number),
@@ -307,6 +321,7 @@ fn records<'v>(list: &str, items: &'v [Value]) -> Option<Vec<(Key, &'v Value)>> 
         _ => None,
     };
     let identity = |item: &Value| match item {
+        Value::Object(fields) if list == TIES => scalar(fields.get("capacitor")?),
         Value::Object(fields) => match (fields.get("id").or_else(|| fields.get("component")), fields.get("part_instance"), fields.get("group")) {
             (Some(id), _, _) => scalar(id),
             (None, Some(part), Some(group)) => Some(Key::Pair(Box::new(scalar(part)?), Box::new(scalar(group)?))),

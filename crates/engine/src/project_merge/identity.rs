@@ -121,6 +121,16 @@ impl Renumber {
             // A `{library, id, revision}` reference pins a library item, whose `id` is a library
             // name even when it reads like `symbol-12`.
             Value::Object(fields) if is_library_reference(fields) => Ok(()),
+            // A decoupling tie names its capacitor and the part it serves by number; `part` is
+            // something else in other records, and `pins` are the part's own pin names.
+            Value::Object(fields) if key == "ties" && fields.contains_key("capacitor") => {
+                for name in ["capacitor", "part"] {
+                    if let Some(component) = fields.get_mut(name) {
+                        self.value("component", component)?;
+                    }
+                }
+                Ok(())
+            }
             Value::Object(fields) => {
                 if OBJECT_MAPS.contains(&key) {
                     *fields = self.renamed(fields);

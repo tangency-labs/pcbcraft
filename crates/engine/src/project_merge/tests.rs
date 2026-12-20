@@ -911,3 +911,65 @@ fn a_merge_keeps_and_never_adds_the_claim_on_the_comments_folder() {
     assert!(!project_owns_comments(&merged[ENTRY_POINT]));
     assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], parse(&plain).unwrap()[ENTRY_POINT]["format"]);
 }
+
+/// The component IDs of a project's parts, in order.
+fn part_ids(session: &Session) -> Vec<String> {
+    session.project().unwrap().components.keys().map(|id| format!("component-{id}")).collect()
+}
+
+/// Both copies add a capacitor with the same number and tie it to a pin. Both ties are kept, and
+/// the renumbered one still names its own capacitor. One copy's default distance is kept too.
+#[test]
+fn decoupling_ties_of_both_copies_follow_their_renumbered_capacitors() {
+    use crate::decoupling::EDIT;
+    let base = base();
+    let add = |name: &'static str, pin: &'static str, limit: Option<i64>| {
+        edited(&base, move |session| {
+            let symbol = resistor(session, 3);
+            rename(session, &symbol, name);
+            update_board(session);
+            let ids = part_ids(session);
+            apply(session, EDIT, json!({"ties":[{"capacitor":ids[2],"part":ids[0],"pins":[pin]}]}));
+            if let Some(limit) = limit {
+                apply(session, EDIT, json!({"default_max_distance_nm":limit}));
+            }
+        })
+    };
+    let merged = merge(&base, &add("R50", "1", None), &add("R60", "2", Some(3_000_000)), None).unwrap();
+    assert!(merged.renumbered > 0);
+    let project = decode_documents(&merged.documents).unwrap();
+    let first = *project.components.keys().next().unwrap();
+    let ties: Vec<_> =
+        project.decoupling().ties.iter().map(|tie| (project.components[&tie.capacitor].reference(), tie.part, tie.pins[0].as_str())).collect();
+    assert_eq!(ties, [("R50", first, "1"), ("R60", first, "2")]);
+    assert_eq!(project.decoupling().max_distance_nm, Some(3_000_000));
+}
+
+/// Two different ties for one capacitor are a conflict that names it. Removing the last tie in one
+/// copy keeps the tie that the other copy added, and removals that leave none drop the record.
+#[test]
+fn decoupling_ties_merge_one_by_one() {
+    use crate::decoupling::EDIT;
+    let empty = base();
+    let ids = part_ids(&open(&empty));
+    let tie = |capacitor: usize, pin: &str| json!({"ties":[{"capacitor":ids[capacitor],"part":ids[1 - capacitor],"pins":[pin]}]});
+    let edit = |from: &Documents, params: Value| edited(from, |session| apply(session, EDIT, params));
+
+    let (ours, theirs) = (edit(&empty, tie(0, "1")), edit(&empty, tie(0, "2")));
+    let found = conflicts(merge(&empty, &ours, &theirs, None));
+    assert!(found.len() == 1 && found[0].contains("The decoupling tie of R1"), "{found:?}");
+    let settled = merge(&empty, &ours, &theirs, Some(Side::Theirs)).unwrap();
+    assert_eq!(decode_documents(&settled.documents).unwrap().decoupling().ties[0].pins, ["2"]);
+
+    let one = edit(&empty, tie(0, "1"));
+    let (removed, added) = (edit(&one, json!({"remove":[ids[0]]})), edit(&one, tie(1, "2")));
+    for (ours, theirs) in [(&removed, &added), (&added, &removed)] {
+        let merged = merge(&one, ours, theirs, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        let left: Vec<_> = project.decoupling().ties.iter().map(|tie| format!("component-{}", tie.capacitor)).collect();
+        assert_eq!(left, [ids[1].clone()]);
+    }
+
+    let merged = merge(&added, &edit(&added, json!({"remove":[ids[0]]})), &edit(&added, json!({"remove":[ids[1]]})), None).unwrap();
+    assert!(decode_documents(&merged.documents).unwrap().decoupling().is_empty());
+}
