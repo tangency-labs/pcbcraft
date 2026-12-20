@@ -1284,7 +1284,7 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     let initial = Arc::new(NativeSource::load(&files).unwrap());
     catalog.install("personal", initial.clone()).unwrap();
     let existing_key = initial.items()[0].key.clone();
-    let existing_hex = format!("{:x}", initial.items()[0].digest);
+    let existing_hex = initial.items()[0].digest().to_owned();
 
     files.retain(|path, _| path == "library.json");
     record["revision"] = json!(MAX_FILES);
@@ -1331,7 +1331,7 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     assert_eq!(catalog.generation(), generation);
     assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
     assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
-    assert_eq!(catalog.observed["personal"].get(&existing_key), Some(&Some(initial.items()[0].digest)));
+    assert_eq!(catalog.observed["personal"].get(&existing_key), Some(&Some(*initial.items()[0].digest_bytes())));
 
     // A manifest-only Git snapshot introducing one distinct retained key exceeds MAX_FILES and
     // leaves the previous registration and generation unchanged.

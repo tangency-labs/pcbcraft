@@ -386,7 +386,7 @@ async fn prepare_project(
             let resolved = &keep_pinned_models(old, resolved);
             meter.charge(old.symbol.iter().chain(&resolved.symbol).map(|s| s.pins.len()).sum()).await;
             let symbol = redrawn_symbol(old, resolved).map_err(|reason| invalid(&reason))?;
-            let same_part = same_part_cooperative(&part, &old.definition, true, meter).await;
+            let same_part = same_part_cooperative(&resolved.definition, &old.definition, true, meter).await;
             let same_category = resolved.category == old.category;
             let mut same_footprints = resolved.footprints.len() == old.footprints.len();
             if same_footprints {
