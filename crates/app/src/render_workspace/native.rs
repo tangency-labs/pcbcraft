@@ -1912,6 +1912,30 @@ mod tests {
     }
 
     #[test]
+    fn render_follow_ignores_empty_corners_of_an_oblique_outline() {
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 600.));
+        let bounds = Bounds { min: Vec3::new(-4., -4., 0.), max: Vec3::new(4., 4., 0.) };
+        let mut away = Camera { distance: 100., ..Camera::default() };
+        away.set_view(StandardView::Iso);
+        away.pan(800., 0., 600.);
+        let mut visible = away;
+        pan_to_selection(&mut visible, canvas, &[], &bounds, &[bounds]);
+        assert_ne!(visible, away);
+        let outline = &selection_outlines(canvas, &visible, &bounds, &[bounds])[0];
+        let rect = Rect::from_points(outline);
+        // A floating control clips the top right of the enclosing rectangle, not the diamond.
+        let corner = rect.right_top() + egui::vec2(-0.1 * rect.width(), 0.1 * rect.height());
+        let card = Rect::from_min_max(egui::pos2(corner.x, canvas.top()), egui::pos2(canvas.right(), corner.y));
+        assert!(rect.intersect(card).is_positive());
+        assert!(outline.iter().all(|p| p.x < corner.x || p.y > corner.y));
+        let mut camera = visible;
+        pan_to_selection(&mut camera, canvas, &[card], &bounds, &[bounds]);
+        assert_eq!(camera, visible);
+        pan_to_selection(&mut away, canvas, &[card], &bounds, &[bounds]);
+        assert_eq!(away, visible, "no extra displacement beyond the nearest canvas edge");
+    }
+
+    #[test]
     fn render_follow_waits_for_a_restored_placement_in_the_replacement_preview() {
         use crate::{editor_view::Workspace, preferences::SelectionFollow};
         let mut h = harness();
@@ -1937,13 +1961,20 @@ mod tests {
         app.preferences.selection_follow = SelectionFollow::Both;
         let params = json!({"view":layout.0,"footprints":[pick::footprint_id(front)]});
         app.run_window_command(&ctx, "view.select_footprints", &params).unwrap();
-        assert!(!app.views.take_render_reveal(render, &app.session, SelectionFollow::Both));
-        assert_ne!(app.views.pending_reveals(), 0);
+        assert!(app.views.reveal_needs_repaint(), "wake a recipient painted before its source");
+        for _ in 0..2 {
+            assert!(!app.views.take_render_reveal(render, &app.session, SelectionFollow::Both));
+            assert_ne!(app.views.pending_reveals(), 0);
+            assert!(!app.views.reveal_needs_repaint(), "waiting for the worker must not wake unrelated hosts");
+        }
         app.views.active.render.as_mut().unwrap().camera.pan(100., 0., 600.);
         assert!(!app.views.take_render_reveal(render, &app.session, SelectionFollow::Both));
         assert_eq!(app.views.pending_reveals(), 0, "manual navigation cancels the deferred pan");
         app.views.active.render.as_mut().unwrap().camera = away;
         app.run_window_command(&ctx, "view.select_footprints", &params).unwrap();
+        assert!(app.views.reveal_needs_repaint(), "a new selection needs its own wake");
+        assert!(!app.views.take_render_reveal(render, &app.session, SelectionFollow::Both));
+        assert!(!app.views.reveal_needs_repaint());
         wait_for_preview(&mut h);
         let state = h.state_mut().views.active.render.as_mut().unwrap();
         assert_ne!(state.camera, away);

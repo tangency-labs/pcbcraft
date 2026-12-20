@@ -111,6 +111,7 @@ impl<T> Deref for PaintHighlight<T> {
 struct PendingReveal {
     // Manual navigation while a replacement preview loads supersedes the selection.
     render_camera: Option<solidcraft_viewport::Camera>,
+    waiting_for_preview: bool,
     source: ViewInput,
     target: ViewInput,
     policy: SelectionFollow,
@@ -855,7 +856,7 @@ impl EditorViews {
             {
                 let inspection = !net && self.view(source.view()).is_some_and(|view| !view.inspection.is_empty());
                 let render_camera = view.render.as_ref().map(|state| state.reveal_camera());
-                self.pending_reveal.insert(id, PendingReveal { render_camera, source, target, policy, net, inspection });
+                self.pending_reveal.insert(id, PendingReveal { render_camera, waiting_for_preview: false, source, target, policy, net, inspection });
             }
         }
     }
@@ -1217,10 +1218,15 @@ impl EditorViews {
         }
         if !state.preview_current(session) {
             // Only the preview worker needs to wake us. Revalidate the same token on its next paint.
-            self.pending_reveal.insert(id, pending);
+            self.pending_reveal.insert(id, PendingReveal { waiting_for_preview: true, ..pending });
             return false;
         }
         true
+    }
+
+    /// A preview worker wakes its own pane. Only unvisited recipients need a cross-host wake.
+    pub(super) fn reveal_needs_repaint(&self) -> bool {
+        self.pending_reveal.values().any(|pending| !pending.waiting_for_preview)
     }
 
     /// Discard a queued pan if its source, recipient, policy or inspection has changed.
@@ -1416,7 +1422,10 @@ impl EditorViews {
             && let Some(source) = self.view(source).and_then(|view| view.input(session))
             && let Some(target) = self.view(shown).and_then(|view| view.input(session))
         {
-            self.pending_reveal.insert(shown, PendingReveal { render_camera: None, source, target, policy, net: false, inspection: inspecting });
+            self.pending_reveal.insert(
+                shown,
+                PendingReveal { render_camera: None, waiting_for_preview: false, source, target, policy, net: false, inspection: inspecting },
+            );
         }
         true
     }
@@ -2553,7 +2562,7 @@ impl PcbApp {
             ui.ctx().request_repaint();
         }
         self.sync_library_focus();
-        if !self.views.pending_reveal.is_empty() {
+        if self.views.reveal_needs_repaint() {
             // A selection in the later-painted pane must wake the earlier target host.
             self.repaint_editors(ui.ctx());
         }

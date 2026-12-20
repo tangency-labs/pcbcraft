@@ -1,4 +1,4 @@
-//! Find the shortest screen drag that keeps the projected parts clear of floating controls.
+//! Reveal projected parts without moving a clear outline or changing zoom.
 use super::{Bounds, Camera, Rect};
 
 #[derive(Clone, Copy)]
@@ -19,8 +19,7 @@ impl Region {
         }
     }
 
-    /// A part overlaps a card when at least one corner reaches past each of its
-    /// four edges. These are open intervals: touching an edge is allowed.
+    /// Conservative drag obstacle for the projected bounding rectangle. Touching is allowed.
     fn include(&mut self, point: [f64; 2], scale: [f64; 2], card: Rect) {
         for i in 0..2 {
             self.min[i] = self.min[i].min((f64::from(card.min[i]) - point[i]) * scale[i]);
@@ -28,9 +27,12 @@ impl Region {
         }
     }
 
-    fn nearest(self, mut obstacles: Vec<Self>) -> [f64; 2] {
+    fn canvas_drag(self) -> [f64; 2] {
         // An oversized group cannot fit. Keep its nearest edges in view without zooming.
-        let fallback = std::array::from_fn(|i| 0.0_f64.clamp(self.min[i].min(self.max[i]), self.min[i].max(self.max[i])));
+        std::array::from_fn(|i| 0.0_f64.clamp(self.min[i].min(self.max[i]), self.min[i].max(self.max[i])))
+    }
+
+    fn nearest(self, mut obstacles: Vec<Self>, fallback: [f64; 2]) -> [f64; 2] {
         if self.min[0] > self.max[0] || self.min[1] > self.max[1] {
             return fallback;
         }
@@ -75,6 +77,18 @@ impl Region {
     }
 }
 
+/// Separating axes of the card and the painted convex hull. A card touching an edge
+/// or occupying only an empty corner of the hull's bounding rectangle is clear.
+fn overlaps(outline: &[egui::Pos2], card: Rect) -> bool {
+    let corners = [card.min, card.right_top(), card.max, card.left_bottom()];
+    Rect::from_points(outline).intersect(card).is_positive()
+        && outline.iter().zip(outline.iter().cycle().skip(1)).all(|(&a, &b)| {
+            // pick::hull keeps positive turns, so the interior is on the positive side.
+            let edge = b - a;
+            corners.iter().any(|&p| edge.x * (p.y - a.y) > edge.y * (p.x - a.x))
+        })
+}
+
 pub(super) fn pan_to_selection(camera: &mut Camera, canvas: Rect, cards: &[Rect], scene: &Bounds, boxes: &[Bounds]) {
     let (w, h) = (f64::from(canvas.width()), f64::from(canvas.height()));
     let radius = scene.diagonal().max(1.0);
@@ -100,7 +114,16 @@ pub(super) fn pan_to_selection(camera: &mut Camera, canvas: Rect, cards: &[Rect]
             }
         }
     }
-    let [dx, dy] = allowed.nearest(obstacles);
+    // Try the shortest canvas-only drag (often zero) against the actual outlines
+    // before reserving rectangular clearance around controls. Reproject for perspective.
+    let drag = allowed.canvas_drag();
+    let mut candidate = *camera;
+    if drag != [0.0; 2] {
+        candidate.pan(drag[0], drag[1], h);
+    }
+    let blocked = !cards.is_empty()
+        && super::selection_outlines(canvas, &candidate, scene, boxes).iter().any(|outline| cards.iter().any(|&card| overlaps(outline, card)));
+    let [dx, dy] = if blocked { allowed.nearest(obstacles, drag) } else { drag };
     if dx.abs() > 0.001 || dy.abs() > 0.001 {
         camera.pan(dx, dy, h);
     }
