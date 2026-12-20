@@ -294,7 +294,9 @@ pub struct CopperEditJob {
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
-    /// The zone fill an isolated browser worker calculates for a fan-out before it is planned.
+    /// The zone fills a straightening asks the browser for while it is planned.
+    host_fill: super::host_fill::HostFill,
+    /// The zone fill an isolated browser worker is calculating for this edit.
     fill_worker: Option<crate::board::fill::FillJob>,
     /// That worker's fill, or why the zones could not be filled.
     worker_fill: Option<Result<Arc<crate::board::fill::Fill>, String>>,
@@ -509,6 +511,7 @@ impl Session {
             unroute: None,
             merge: None,
             fanout: None,
+            host_fill: Default::default(),
             fill_worker: None,
             worker_fill: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
@@ -729,8 +732,14 @@ impl CopperEditJob {
                 Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Track obstacle preparation failed.".into())),
             };
             let Some(query) = query else { return Ok(false) };
-            self.merge =
-                Some(merge::Planner::straighten(source.snapshot.clone(), source.target(), query, self.params.clone(), self.canceled.clone()));
+            self.merge = Some(merge::Planner::straighten(
+                source.snapshot.clone(),
+                source.target(),
+                query,
+                self.params.clone(),
+                self.canceled.clone(),
+                self.host_fill.clone(),
+            ));
             return Ok(false);
         }
         let planner = self.merge.get_or_insert_with(|| {
@@ -808,13 +817,18 @@ impl CopperEditJob {
     }
 
     /// The zone fill a fan-out may need, as a request for an isolated browser worker, so that the
-    /// browser never calculates it on the page's own thread. `None` when this edit fills no zones:
-    /// any other command, a board without a zone on an inner layer, or a fill that is already
-    /// calculated. Call this once, before the first [`Self::step`].
+    /// browser never calculates it on the page's own thread. `None` when no fill is needed before
+    /// planning: any other command, a board without a zone on an inner layer, or a fill that is
+    /// already calculated. Call this once, before the first [`Self::step`], and then
+    /// [`Self::next_browser_fill_request`] after every unfinished step.
     ///
     /// # Errors
     /// Why the board could not be encoded for the worker.
     pub fn browser_fill_request(&mut self) -> Option<Result<String, String>> {
+        if self.command == super::straighten::STRAIGHTEN_TRACKS {
+            self.host_fill.serve();
+            return None;
+        }
         if self.command != fanout::FANOUT_PADS {
             return None;
         }
@@ -828,14 +842,47 @@ impl CopperEditJob {
         Some(request)
     }
 
-    /// Keep the worker's fill for the plane check, then [`Self::step`] as usual. Zones that could
-    /// not be filled refuse the fan-out only if a pad's plane connection depends on them.
+    /// The zone fill a straightening now waits for, as a request for an isolated browser worker.
+    /// It compares the fill of the board with the fill around the planned tracks, so it can ask
+    /// several times. A board that can't be encoded for the worker, or is too large for it, is
+    /// filled in a later step.
+    pub fn next_browser_fill_request(&mut self) -> Option<String> {
+        let mut snapshot = self.host_fill.take_wanted()?;
+        // The planned board still lists the tracks it removes in these records, which publication
+        // cleans up or refuses. The worker would not open such a board, and a fill needs no relations.
+        let board = &snapshot.board;
+        let local_nets = board.local_nets.without_deleted_objects(board);
+        if local_nets.is_some() || board.relations.is_some() {
+            let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+            board.relations = None;
+            if let Some(nets) = local_nets {
+                board.local_nets = Arc::new(nets);
+            }
+        }
+        let source = Source { fill_authority: snapshot.fill_authority(), snapshot, ..self.context.source.clone() };
+        let request = crate::board::fill::FillJob::for_source(&source).and_then(|mut job| job.worker_request().ok().map(|request| (job, request)));
+        let Some((job, request)) = request else {
+            self.host_fill.answer(None);
+            return None;
+        };
+        self.fill_worker = Some(job);
+        Some(request)
+    }
+
+    /// Keep the worker's fill for the planner, then [`Self::step`] as usual. Zones that could not
+    /// be filled refuse a fan-out only if a pad's plane connection depends on them. A straightening
+    /// leaves the tracks that reach a zone alone.
     ///
     /// # Errors
     /// A malformed, foreign or obsolete response, or no request.
     pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
-        let mut job = self.fill_worker.take().ok_or("No isolated fan-out fill was requested.")?;
-        self.worker_fill = Some(job.accept_worker_fill(response)?);
+        let mut job = self.fill_worker.take().ok_or("No isolated zone fill was requested.")?;
+        let fill = job.accept_worker_fill(response)?;
+        if self.command == super::straighten::STRAIGHTEN_TRACKS {
+            self.host_fill.answer(Some(fill));
+        } else {
+            self.worker_fill = Some(fill);
+        }
         Ok(())
     }
 

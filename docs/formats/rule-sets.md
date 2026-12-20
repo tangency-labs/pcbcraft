@@ -107,6 +107,12 @@ out `hole_spacing`, for example, means the board has no such limit.
 Lengths are whole nanometres. The values are checked as the commands above check them. A file over
 1 MiB, repeated keys, unknown fields, unknown scope terms and other format versions are refused.
 
+The [JSON Schema](../schemas/rule-set.schema.json) describes the file for other programs. The reader
+also checks what a schema cannot: IDs that repeat, limits that contradict each other, the size, and
+that numbers are written without a decimal point (`150000`, not `150000.0`).
+It covers both formats. Readers that only support `pcbcraft-rule-set/1` refuse `/2` files. IDs are
+lowercase with hyphens in the schema, as the program writes them.
+
 The file does not have:
 
 - which nets are in a class, differential pairs, matching groups, zones, keepouts, decoupling and
@@ -135,25 +141,34 @@ By default, the import keeps a limit that the file would make less strict:
   sliver;
 - a maximum the file raises, such as the largest via drill;
 - a parallel run limit, unless the file has one for the same or more nets with at least the same
-  gap and at most the same length.
+  gap and at most the same length;
+- a [design rule](../pcb/design-rules.md), where the file has a looser value, leaves out some of the
+  boards or net classes it applies to, switches off one of its checks, or changes its kind. The rest
+  of the file's version is taken, except when the kind differs: then the whole rule stays.
 
-This covers the board's saved rules and the limits of a class the project already has, with its
-spacing to other classes. A board that still uses the built-in defaults has no limits of its own to
-keep, so it takes the file's. The preview then lists each limit that gets looser than its default as
-`changed`, next to the `added` board rules. Preferred sizes and thermal settings are not limits and take the file's value. Scoped design
-rules take it too, since routing and checks do not read them yet; the preview says when that loosens
-a rule of the project.
+This covers the board's saved rules, the limits of a class the project already has, with its
+spacing to other classes, and the design rules the project already has. A board that still uses the
+built-in defaults has no limits of its own to keep, so it takes the file's. The preview then lists
+each limit that gets looser than its default as `changed`, next to the `added` board rules.
+Preferred sizes, thermal settings and design rules with both checks off are not limits and take the
+file's value.
 
-The preview lists each such limit as `kept`. Set `apply_looser_limits` to take the file's values. If
+Each design rule is compared with its own earlier version. The import does not work out which rule
+wins for each object, so a new priority, a wider scope or an added rule can still give some objects
+a looser limit. Those are listed as `changed` or `added`.
+
+The preview lists each such limit as `kept`. Set `apply_looser_limits` to take the file's values;
+they are then listed as `changed` or `removed`, and `reason` says what gets looser. If
 a kept limit contradicts another value of the file, such as a preferred width below the kept minimum,
 the import is refused with the reason.
 
 ## Remove what the file does not have
 
 Classes and design rules that only the project has stay. Set `remove_missing` to remove them, in the
-sections the file has. A class that still has nets, or that a remaining rule, class or parallel run
-limit names, is never removed: the import is refused, and the message names the class and what uses
-it. Parallel run limits do not depend on this option.
+sections the file has. A design rule that limits something is listed as `kept` and stays, unless
+`apply_looser_limits` is set too. A class that still has nets, or that a remaining rule, class or
+parallel run limit names, is never removed: the import is refused, and the message names the class
+and what uses it. Parallel run limits do not depend on this option.
 
 ## Commands
 

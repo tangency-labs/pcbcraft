@@ -462,7 +462,8 @@ impl Fragment {
     }
 
     /// Build a cancellable placement candidate and its new selection. Copied connectivity remains
-    /// separate from existing geometry except for explicitly retained named-net semantics.
+    /// separate from existing geometry except for explicitly retained named-net semantics;
+    /// the paste command connects touching pins afterwards.
     /// A newly copied locked part adopts its required storage metadata in the candidate.
     pub fn placed(&self, destination: &Project, at: Point, first_id: u64, options: &PasteOptions) -> Result<(Project, Selection), CommandError> {
         if !options.net_name_suffix.is_empty() {
@@ -828,6 +829,8 @@ impl Session {
 
     /// Validate and publish one complete paste against the captured revision; failed validation
     /// consumes neither IDs nor undo history. Native codecs check the whole resulting project.
+    /// Pasted pins that touch pins already on the sheet connect to them as `connect_pins` and
+    /// `join_nets` say.
     pub(crate) fn paste_schematic(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let fragment = Fragment::from_text(params["text"].as_str().unwrap_or_default())?;
@@ -838,8 +841,9 @@ impl Session {
             reuse_sheets: params["reuse_sheets"].as_bool().unwrap_or(false),
         };
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let (next, _) = fragment.placed(self.open_project()?, at, self.next_object_id()?, &options)?;
-        let next = validate_candidate(next)?;
+        let project = self.open_project()?;
+        let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
+        let next = validate_candidate(next.landed(project, crate::wire::Landing::from_params(params))?)?;
         self.change(next)?;
         Ok(())
     }
