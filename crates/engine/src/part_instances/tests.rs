@@ -88,7 +88,7 @@ fn apply(session: &mut Session, command: &str, mut params: Json) {
     session.apply(command, &params).unwrap();
 }
 /// A complete native part may be placed without a physical board or with one already registered.
-fn fixture(board: bool) -> Session {
+pub(crate) fn fixture(board: bool) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":board})).unwrap();
     let mut documents = documents();
@@ -101,7 +101,7 @@ fn fixture(board: bool) -> Session {
     session
 }
 /// Freeze a source-backed placement selection using the same digest exposed by library inspection.
-fn placement(session: &Session, manufacturer: bool) -> Json {
+pub(crate) fn placement(session: &Session, manufacturer: bool) -> Json {
     let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
     let resolved = session.libraries.resolve_part(&reference).unwrap();
     let mut params = json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":sources::part_digest(resolved),"x_nm":0,"y_nm":0});

@@ -228,3 +228,23 @@ fn a_created_import_reopens_and_saves_back_unchanged() {
         assert!(create(imported.project.clone(), &destination, encoding_for(&destination)).unwrap_err().contains("unused destination"));
     }
 }
+
+/// A staged folder is published under an unused name, and an existing empty folder, as another
+/// program may create after an earlier check, is refused and kept rather than replaced.
+#[test]
+fn publish_folder_refuses_an_existing_empty_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = dir.path().join("staged");
+    fs::create_dir(&staged).unwrap();
+    fs::write(staged.join("project.json"), b"new").unwrap();
+    let taken = dir.path().join("taken");
+    fs::create_dir(&taken).unwrap();
+    let error = publish_folder(&staged, &taken).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(fs::read_dir(&taken).unwrap().next().is_none());
+    assert_eq!(fs::read(staged.join("project.json")).unwrap(), b"new");
+    let unused = dir.path().join("unused");
+    publish_folder(&staged, &unused).unwrap();
+    assert_eq!(fs::read(unused.join("project.json")).unwrap(), b"new");
+    assert!(!staged.exists());
+}

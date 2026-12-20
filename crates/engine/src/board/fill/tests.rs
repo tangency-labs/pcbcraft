@@ -1723,8 +1723,8 @@ fn unconnected_island_area_limit_selects_its_board_format() {
     // on its own gate, so the newer-release probe moves above the reader ceiling at 85.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/83")).err().unwrap();
     assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"), "{error}");
-    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/96")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/96"), "{error}");
+    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/97")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/97"), "{error}");
     // Format 81 also requires a multi-layer zone, which this board lacks.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/81")).err().unwrap();
     assert!(error.contains("board format 81 requires a zone on several copper layers"), "{error}");
@@ -1772,12 +1772,12 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
         documents.insert(path.clone(), text(&both).replacen("\"format\": \"pcbcraft-board/81\"", &format!("\"format\": \"{to}\""), 1).into_bytes());
         documents
     };
-    assert!(decode_documents(&with_header("pcbcraft-board/73")).err().unwrap().contains("a zone layers list requires board format 70, 75 or 79–95"));
+    assert!(decode_documents(&with_header("pcbcraft-board/73")).err().unwrap().contains("a zone layers list requires board format 70, 75 or 79–96"));
     assert!(
         decode_documents(&with_header("pcbcraft-board/70"))
             .err()
             .unwrap()
-            .contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95")
+            .contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96")
     );
     // Format 79 refuses this board earlier, for lacking matching groups or a mask entry.
     assert!(decode_documents(&with_header("pcbcraft-board/79")).is_err());
@@ -1786,11 +1786,11 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
     let error = decode_documents(&with_header("pcbcraft-board/82")).err().unwrap();
     assert!(error.contains("board format 82 requires a zone minimum width"), "{error}");
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
-    // newer-release probe sits above the reader ceiling at 85.
+    // newer-release probe sits above the reader ceiling at 97.
     let error = decode_documents(&with_header("pcbcraft-board/83")).err().unwrap();
     assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"), "{error}");
-    let error = decode_documents(&with_header("pcbcraft-board/96")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/96; this version reads formats up to pcbcraft-board/95"), "{error}");
+    let error = decode_documents(&with_header("pcbcraft-board/97")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/97; this version reads formats up to pcbcraft-board/96"), "{error}");
 
     // Back to one layer: format 73 and its earlier bytes.
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"layers":[copper_layers(&s)[0]],"expected_revision":s.revision()})).unwrap();
@@ -1858,12 +1858,14 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     for header in ["pcbcraft-board/69", "pcbcraft-board/75"] {
         let error = with_header(&both, header);
         assert!(
-            error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"),
+            error.contains(
+                "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96"
+            ),
             "{header}: {error}"
         );
     }
     let error = with_header(&both, "pcbcraft-board/73");
-    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–95"), "{error}");
+    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–96"), "{error}");
     // Format 81 refuses this board first for lacking a multi-layer zone; it never accepts a width.
     assert!(!with_header(&both, "pcbcraft-board/81").is_empty());
     // Format 80 accepts the width but requires a driving relation and refuses the limit.
@@ -1874,11 +1876,11 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     assert!(with_header(&width_only, "pcbcraft-board/82").contains("board format 82 requires a zone with min_unconnected_island_area_nm2"));
     assert!(with_header(&limit_only, "pcbcraft-board/82").contains("board format 82 requires a zone minimum width"));
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
-    // newer-release probe sits above the reader ceiling at 85.
+    // newer-release probe sits above the reader ceiling at 97.
     let error = with_header(&both, "pcbcraft-board/83");
     assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"), "{error}");
-    let error = with_header(&both, "pcbcraft-board/96");
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/96; this version reads formats up to pcbcraft-board/95"), "{error}");
+    let error = with_header(&both, "pcbcraft-board/97");
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/97; this version reads formats up to pcbcraft-board/96"), "{error}");
 
     // A multi-layer zone keeps format 82; without the width it is format 81.
     let zone = view(&s).zones()[0].id;
@@ -1892,10 +1894,10 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     let reopened = decode_documents(&layered).unwrap();
     assert_eq!(reopened.board.zones[0].layers, layers);
     assert_eq!(encode_documents(reopened).unwrap(), layered);
-    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–95"));
+    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–96"));
     assert!(
         with_header(&layered, "pcbcraft-board/75")
-            .contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95")
+            .contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96")
     );
     set_zone_options(&mut s, limited.clone()).unwrap();
     assert_eq!(format(&save(&s)), "pcbcraft-board/81");
@@ -2761,6 +2763,44 @@ fn clearance_cuts_tangent_to_another_boundary_subtract() {
             }
         }
     }
+}
+
+/// A pair-only edit changes the actual pour, without changing either net's unary minimum.
+#[test]
+fn class_pair_spacing_refills_after_removal_undo_and_reopen() {
+    use crate::{
+        net_classes,
+        nets::{ClassTarget, SET_CLASSES},
+    };
+    let (mut s, via) = foreign_via_in_a_zone(None);
+    let foreign = s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == "Wide").unwrap().id;
+    s.apply(
+        net_classes::CREATE,
+        &json!({"name":"Plane","rules":{},"clearance_to":{(foreign.to_string()):1_200_000},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let project = s.project().unwrap();
+    let plane = project.net_classes().definitions.iter().find(|class| class.name == "Plane").unwrap().id;
+    let target = ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net: view(&s).zones()[0].net };
+    s.apply(SET_CLASSES, &json!({"target":target,"classes":[plane],"expected_revision":s.revision()})).unwrap();
+    let verify = |s: &mut Session, minimum| {
+        assert!(view(s).filled_zones().is_none());
+        s.execute(REFILL_ZONES, &json!({})).unwrap();
+        let v = view(s);
+        let fill = v.filled_zones().unwrap().unwrap();
+        let item = obstacles(v, &BoardGeometry::new(v)).unwrap().into_iter().find(|o| o.object.name == via.to_string()).unwrap();
+        let within = |gap| fill.zones[0].islands.iter().any(|island| intersects_copper(&island.region, &item.object.contour, gap).unwrap());
+        assert!(!within(minimum));
+        assert!(within(minimum + 50_000));
+    };
+    verify(&mut s, 1_200_000);
+    s.apply(net_classes::UPDATE, &json!({"class":plane,"name":"Plane","rules":{},"clearance_to":{},"expected_revision":s.revision()})).unwrap();
+    verify(&mut s, 600_000);
+    s.apply("edit.undo", &json!(null)).unwrap();
+    verify(&mut s, 1_200_000);
+    let docs = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(crate::persistence::decode_documents(&docs).unwrap());
+    verify(&mut s, 1_200_000);
 }
 
 /// Give the fixture's zone a hatch through the command, like a person would.
