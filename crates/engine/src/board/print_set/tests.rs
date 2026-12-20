@@ -14,9 +14,9 @@ const ID: Uuid = Uuid::from_u128(0x51);
 const FORMAT: &str = "pcbcraft-project/84";
 /// PDF points per board millimetre at 1:1.
 const POINTS_PER_MM: f64 = 72. / 25.4;
-/// The A4 landscape drawing area: the paper less 36 pt margins and the 84 pt title block with
+/// The A4 landscape drawing area: the paper less 36 pt margins and the 104 pt title block with
 /// its 12 pt gap.
-const AREA: [f64; 2] = [841.89 - 72., 595.28 - 72. - 96.];
+const AREA: [f64; 2] = [841.89 - 72., 595.28 - 72. - 116.];
 
 /// Keep fixture edits subject to ordinary revision checks.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
@@ -254,7 +254,7 @@ fn actual_size_survives_the_printable_clip_and_layer_order_is_visible() {
     let ink = vector_ink(&parts, page).concat();
     let clip = ink.lines().filter_map(|line| line.strip_suffix(" re W n")).nth(1).unwrap();
     let [x, y, w, h] = clip.split_whitespace().map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>()[..] else { panic!("{clip}") };
-    assert!(y > 120.);
+    assert!(y > 140.);
     for (axis, from, span, pixels) in [(0, x, w, 300), (1, y, h, 400)] {
         let dots = 10. / POINTS_PER_MM;
         let mut row = BTreeSet::new();
@@ -268,7 +268,7 @@ fn actual_size_survives_the_printable_clip_and_layer_order_is_visible() {
     }
     let runs = text_runs(&parts, page);
     assert_eq!(runs.iter().map(|(line, _)| line.matches('W').count()).sum::<usize>(), 200);
-    assert!(runs.iter().all(|(_, m)| m[5] > 36. && m[5] < 120.));
+    assert!(runs.iter().all(|(_, m)| m[5] > 36. && m[5] < 140.));
 }
 
 /// A page naming a layer the board does not have is refused with that layer's ID, and so is a
@@ -323,7 +323,7 @@ fn mixed_pages_keep_identity_and_bind_only_selected_fields() {
         assert!(painted(&parts, pages[1]).iter().all(|path| path.ink == ink([0; 3])));
         for (page, title, reference) in [(pages[0], value, "R1"), (pages[1], "Release", "R2")] {
             let runs = text_runs(&parts, page);
-            assert!(runs.iter().any(|(text, matrix)| text == title && matrix[0] > 0. && matrix[3] > 0. && matrix[5] > 36. && matrix[5] < 120.));
+            assert!(runs.iter().any(|(text, matrix)| text == title && matrix[0] > 0. && matrix[3] > 0. && matrix[5] > 36. && matrix[5] < 140.));
             assert!(runs.iter().any(|(text, _)| text == reference), "{runs:?}");
             assert!(runs.iter().any(|(text, _)| text == "Board: 30.000000 x 40.000000 mm"));
         }
@@ -444,7 +444,20 @@ fn print_set_envelope_is_required_and_checked() {
     );
     refused(replace_entry(&saved, |entry| drop(entry.as_object_mut().unwrap().remove("print_sets"))), "requires a nonempty print_sets list");
     refused(replace_entry(&saved, |entry| entry["print_sets"] = json!([])), "requires a nonempty print_sets list");
-    refused(replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["pages"][0]["board"] = json!(Uuid::from_u128(9))), "registered board");
+    refused(
+        replace_entry(&saved, |entry| {
+            let sets = entry["print_sets"].as_array_mut().unwrap();
+            sets.push(sets[0].clone());
+        }),
+        "distinct non-nil IDs",
+    );
+    refused(replace_entry(&saved, |entry| drop(entry["print_sets"][0].as_object_mut().unwrap().remove("id"))), "missing field");
+    refused(
+        replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["pages"][0]["board"] = json!(Uuid::from_u128(9))),
+        "page 1 names 00000000-0000-0000-0000-000000000009",
+    );
+    assert!(s.apply(SET_PRINT_SET, &json!({"expected_revision":0,"print_set":ID,"content":null})).is_err());
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
     refused(replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["pages"][0]["scale"] = json!("0:1")), "scale");
     refused(replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["extra"] = json!(1)), "unknown field");
 

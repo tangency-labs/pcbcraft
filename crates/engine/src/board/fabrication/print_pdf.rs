@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 const MARGIN: f64 = 36.;
 /// Height of the title block along the bottom edge of the paper.
-const TITLE_BAND: f64 = 84.;
+const TITLE_BAND: f64 = 104.;
 /// Space between the title block and the drawing area.
 const GAP: f64 = 12.;
 const TITLE_SIZE: f64 = 12.;
