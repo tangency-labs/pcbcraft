@@ -2,7 +2,11 @@
 
 ## In PCB Layout
 
-Open **Analyze → Reports → Compare** and choose an earlier copy of the project: the
+Open **Analyze → Reports → Compare** and select a source. **Outstanding schematic changes**
+needs no file. **Saved schematic** compares against a project copy. Both show category
+counts and selected details [without applying changes](#accepted-design).
+
+For **Board revision**, choose an earlier copy of the project: the
 entry file of a project folder, or a `.pc` archive. The copy is only read. The card
 lists what changed on the board since then and updates after every edit, including
 edits that are not saved yet.
@@ -84,12 +88,30 @@ compare the schematic. It cannot open a Git commit yet
 
 ## Accepted design
 
-The separate headless command [`file.compare_design`](../automation/headless-mcp.md)
+**Outstanding schematic changes** uses the same accepted input, proposed packages,
+net reconciliation and placement checks as Update PCB. After selective updates, it
+shows deferred and new changes, not a diff from the last schematic file. Missing
+packages and incompatible overrides appear as blockers. Live reference and value
+edits alone are not Update PCB actions. A new empty board can start from empty
+input; an existing populated board without a baseline cannot be compared this way.
+
+**Saved schematic** in the card or [`file.compare_design`](../automation/headless-mcp.md)
 compares what the open board last accepted (`before`) with board-eligible parts
 and package intent in a selected save of the same project (`after`). The save
 may have no board, but not a different board. Neither copy is updated.
 
-`matching` gives the component-number basis, both saved number watermarks,
+Neither source measures routed length or copper connectivity, including zones
+and via barrels. See `limitations` for gaps. Missing input is not a clean result.
+
+`matching.shared_history` requires the same accepted record in both copies:
+project and board, capture UUID and source digest, format, parts and nets after
+bundled library normalization. Only then do accepted component numbers anchor
+matches. Otherwise same-number candidates go to `uncertain` even if identical;
+one-sided numbers go to `unresolved_board_part_instances` or
+`unresolved_selected_parts`. This includes schematic-only copies and different
+accepted captures, even if related. Footprint definitions remain comparable.
+
+`matching` gives the matching basis, both saved number watermarks,
 the divergence signal (null if either watermark is missing) and whether typed
 quantities can be compared. A part, symbol or wire present only on one side at
 or below the other save's watermark, **in both directions** across the two live
@@ -106,7 +128,7 @@ allocations can hide divergence. Numbers are not permanent identities.
   two copies can independently allocate the same component number to an `R3`
   with the same resistor symbol but different values. With evidence of separate
   edits, the board report lists both candidates as `uncertain`, even if only
-  the value differs. Without that signal, the same value change is an edit in
+  the value differs. With shared history but no such signal, a value edit appears in
   `components`. This conservative check can flag genuine edits too.
 - The baseline supports reference, text value, primary quantity in newer formats,
   symbol library/ID/revision, terminal numbers, footprint and mapping. It does

@@ -1,6 +1,9 @@
 //! Schematic sources of the Compare card. Build all display strings on the comparison worker.
 use super::*;
-use pcbcraft_engine::board::diff::design::{self, PartChange};
+use pcbcraft_engine::board::{
+    diff::design::{self, PartChange},
+    update::{Blocker, NetState, TerminalKey},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Source {
@@ -53,19 +56,46 @@ fn part(row: &PartChange) -> (String, String) {
                 state.definition,
                 state.revision
             ));
+            if state.primary_quantity.is_some() {
+                text.push_str(&format!("Typed quantity · stored text: {}\n", state.value));
+            }
+            text.push_str(&format!("Terminals: {}\n", state.terminals.join(", ")));
             if let Some(package) = &state.package {
-                text.push_str(&format!("{} v{} · {}\n", package.definition, package.revision, json!(package.mapping)));
+                text.push_str(&format!(
+                    "{}:{} v{} · mapping {}\n",
+                    package.library.as_deref().unwrap_or("legacy"),
+                    package.definition,
+                    package.revision,
+                    json!(package.mapping)
+                ));
+                if !package.unconnected_pads.is_empty() {
+                    text.push_str(&format!("Unconnected pads: {}\n", package.unconnected_pads.join(", ")));
+                }
             }
         } else {
             text.push_str(&format!("{label}: absent\n"));
         }
     }
     let kind = match (&row.before, &row.after) {
-        (None, _) => "selected only".into(),
-        (_, None) => "accepted only".into(),
+        (None, _) => "added".into(),
+        (_, None) => "removed".into(),
         _ => row.fields.join(", "),
     };
     (format!("Part {} · {kind}", row.id), text)
+}
+
+fn unresolved(row: &PartChange) -> (String, String) {
+    (format!("Part {}", row.id), part(row).1)
+}
+
+fn terminals(pins: &[TerminalKey]) -> String {
+    let shown = pins.iter().take(16).map(|pin| format!("{}:{}", pin.component, pin.terminal)).collect::<Vec<_>>();
+    format!("Showing {} of {} terminals: {}", shown.len(), pins.len(), shown.join(", "))
+}
+
+fn net(row: &NetState) -> (String, String) {
+    let name = row.display_name.clone().unwrap_or_else(|| row.names.join(", "));
+    (format!("{name} · {} terminals", row.terminals.len()), terminals(&row.terminals))
 }
 
 fn group(row: &design::ConnectionGroup) -> (String, String) {
@@ -74,9 +104,14 @@ fn group(row: &design::ConnectionGroup) -> (String, String) {
 }
 
 impl Review {
-    pub(super) fn build(current: &Project, saved: Option<&Project>, board: BoardTarget) -> Result<Self, String> {
+    pub(super) fn build(
+        current: &Project,
+        saved: Option<&Project>,
+        board: BoardTarget,
+        original: Option<&design::SavedDesign>,
+    ) -> Result<Self, String> {
         let (limits, categories) = if let Some(saved) = saved {
-            let report = design::compare(current, saved, board)?;
+            let report = design::compare_saved(current, saved, board, original)?;
             let categories = vec![
                 category("Parts", report.components.total, &report.components.rows, part),
                 category("Uncertain", report.uncertain.total, &report.uncertain.rows, |row| {
@@ -91,8 +126,13 @@ impl Review {
                         ),
                     )
                 }),
-                category("Unresolved on board", report.unresolved_board_part_instances.total, &report.unresolved_board_part_instances.rows, part),
-                category("Unresolved in save", report.unresolved_selected_parts.total, &report.unresolved_selected_parts.rows, part),
+                category(
+                    "Unresolved on board",
+                    report.unresolved_board_part_instances.total,
+                    &report.unresolved_board_part_instances.rows,
+                    unresolved,
+                ),
+                category("Unresolved in save", report.unresolved_selected_parts.total, &report.unresolved_selected_parts.rows, unresolved),
                 category("Connections added", report.connections.added.total, &report.connections.added.rows, group),
                 category("Connections removed", report.connections.removed.total, &report.connections.removed.rows, group),
                 category("Footprint definitions", report.library.total, &report.library.rows, |pin| {
@@ -107,21 +147,20 @@ impl Review {
             let report = design::outstanding(current, board)?;
             let changes = &report.changes;
             let categories = vec![
-                category("Parts", report.details.total, &report.details.rows, |row| {
-                    let (_, text) = part(row);
-                    (format!("Part {}", row.id), text)
-                }),
-                category("Nets added", changes.added_nets.len(), &changes.added_nets, |net| {
-                    (format!("{} terminals", net.terminals.len()), json!(net).to_string())
-                }),
-                category("Nets removed", changes.removed_nets.len(), &changes.removed_nets, |net| {
-                    (format!("{} terminals", net.terminals.len()), json!(net).to_string())
-                }),
+                category("Parts", report.details.total, &report.details.rows, part),
+                category("Nets added", changes.added_nets.len(), &changes.added_nets, net),
+                category("Nets removed", changes.removed_nets.len(), &changes.removed_nets, net),
                 category("Net records", changes.promoted_nets.len(), &changes.promoted_nets, |net| {
-                    (format!("{} → {}", net.from, net.to), json!(net).to_string())
+                    (format!("{} → {}", net.from, net.to), terminals(&net.terminals))
                 }),
                 category("Blockers", changes.blockers.len(), &changes.blockers, |blocker| {
-                    (format!("Part {}", blocker.component()), json!(blocker).to_string())
+                    let reason = match blocker {
+                        Blocker::MissingPackage { .. } => "Missing footprint assignment".into(),
+                        Blocker::PadOverrideConflict { footprint, pads, .. } => {
+                            format!("Footprint {footprint}: conflicting pad overrides on {}", pads.join(", "))
+                        }
+                    };
+                    (format!("Part {}", blocker.component()), reason)
                 }),
             ];
             (report.limitations, categories)
@@ -155,9 +194,9 @@ impl Review {
         });
         if let Some((index, row)) = self.selected {
             let (label, detail) = &self.categories[index].rows[row];
-            ui.strong(label);
+            ui.strong(label.as_str());
             egui::ScrollArea::vertical().id_salt("design_details").max_height(140.).show(ui, |ui| {
-                ui.add(egui::Label::new(detail).wrap());
+                ui.add(egui::Label::new(detail.as_str()).wrap());
             });
         }
     }

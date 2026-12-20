@@ -159,7 +159,12 @@ pub fn outstanding(project: &Project, board: BoardTarget) -> Result<Outstanding,
         details.push(|| PartChange {
             id,
             possible_matches: Rows::default(),
-            fields: Vec::new(),
+            fields: match change {
+                crate::board::update::ComponentChange::Definition { .. } => vec!["symbol"],
+                crate::board::update::ComponentChange::Package { .. } => vec!["footprint"],
+                crate::board::update::ComponentChange::Mapping { .. } => vec!["mapping"],
+                _ => Vec::new(),
+            },
             before: accepted.components.get(&id).cloned(),
             after: proposed.components.get(&id).cloned(),
         });

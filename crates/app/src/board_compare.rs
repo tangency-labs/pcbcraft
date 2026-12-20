@@ -228,7 +228,7 @@ impl State {
     /// Take finished work and start the next comparison when the board has changed since the last
     /// one. At most one comparison runs at a time; a result for an older revision stays on screen
     /// until the next one is ready. Returns whether finished work changed what the card shows.
-    pub(crate) fn poll(&mut self, ctx: &egui::Context, session: &Session, target: Option<BoardTarget>) -> bool {
+    fn poll(&mut self, ctx: &egui::Context, session: &Session, target: Option<BoardTarget>, files: &crate::project_files::ProjectFiles) -> bool {
         let mut finished = false;
         if let Some(result) = take(&mut self.reading, "Opening the copy stopped before it finished.") {
             finished = true;
@@ -247,7 +247,7 @@ impl State {
             }
         }
         if self.open && self.source != Source::Board {
-            return self.poll_design(ctx, session, target) || finished;
+            return self.poll_design(ctx, session, target, files) || finished;
         }
         if let Some(result) = take(&mut self.comparing, "The comparison stopped before it finished.") {
             finished = true;
@@ -290,7 +290,13 @@ impl State {
     }
 
     /// Discard stale results before displaying them. Switching sources drops the receiver.
-    fn poll_design(&mut self, ctx: &egui::Context, session: &Session, target: Option<BoardTarget>) -> bool {
+    fn poll_design(
+        &mut self,
+        ctx: &egui::Context,
+        session: &Session,
+        target: Option<BoardTarget>,
+        files: &crate::project_files::ProjectFiles,
+    ) -> bool {
         let (Some(target), Some(current)) = (target, session.snapshot()) else { return false };
         let wanted = (target, session.revision());
         if let Some(result) = take(&mut self.reviewing, "The comparison stopped before it finished.")
@@ -318,8 +324,10 @@ impl State {
         self.compared = Some(wanted);
         let (send, receive) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
+        let upgrade = files.design_upgrade();
         match std::thread::Builder::new().name("design-compare".into()).spawn(move || {
-            let _ = send.send(Review::build(&current, saved.as_deref(), target));
+            let original = upgrade.and_then(|(disk, opened)| diff::design::SavedDesign::before_upgrade(&disk, &opened));
+            let _ = send.send(Review::build(&current, saved.as_deref(), target, original.as_ref()));
             ctx.request_repaint();
         }) {
             Ok(_) => self.reviewing = Some(receive),
@@ -768,7 +776,7 @@ impl PcbApp {
     /// does this too, so a live client can read the result.
     pub(super) fn poll_board_comparisons(&mut self, ctx: &egui::Context) {
         for view in self.views.all_mut() {
-            if view.board.compare.poll(ctx, &self.session, view.board.target) {
+            if view.board.compare.poll(ctx, &self.session, view.board.target, &self.files) {
                 ctx.request_repaint();
             }
         }

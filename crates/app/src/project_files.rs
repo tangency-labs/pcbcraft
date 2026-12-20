@@ -465,6 +465,12 @@ impl ProjectFiles {
         })
     }
 
+    /// Give Compare the original pin addresses and the exact opening upgrade they belong to.
+    pub(super) fn design_upgrade(&self) -> Option<(Arc<Project>, Arc<Project>)> {
+        let saved = self.saved.as_ref().filter(|saved| saved.upgrades.libraries)?;
+        Some((saved.snapshot.clone(), saved.opened.clone()?))
+    }
+
     /// Release the closed project's save baseline and location, retaining recent files and job IDs.
     pub(super) fn release_project(&mut self) {
         self.saved = None;

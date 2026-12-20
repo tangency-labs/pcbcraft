@@ -725,7 +725,21 @@ and embedded footprints in a saved copy of this project, use:
 and read without locking, recovering or changing the copy. `file.compare_design`
 returns `path`, session `revision` and a [design report](../pcb/board-object-diff.md#accepted-design)
 under `comparison`, with fixed row limits instead of a `limit` parameter.
-A missing baseline, unrelated project or conflicting board returns `unavailable`.
+`source` defaults to `saved`. A missing board baseline, unrelated project or conflicting
+board returns `unavailable`. Without a shared accepted record, matches are uncertain
+or unresolved. Inspect `limitations` even when the change counts are zero.
+
+For **outstanding changes** in the open project instead, omit `path`:
+
+```json
+{"command":"file.compare_design","params":{"source":"outstanding"}}
+```
+
+`comparison.changes` contains the same component, net and blocker rows as
+`pcb.preview_update`, with up to 64 component details under `comparison.details`.
+No plan is created or applied. An empty board without a baseline starts from empty
+input with a notice; a populated board without one returns `unavailable`.
+Neither source measures copper connectivity or routed lengths.
 
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
 `describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
