@@ -129,9 +129,8 @@ fn group_spacing_and_backspace_hatch_only_the_tentative_leg() {
     previewed(&mut h, above);
     assert_eq!(group(&h).requested().unwrap()["keep_start_spacing"], json!(true));
     let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
-    let stripes = |h: &Harness<'_, PcbApp>, a, b| {
-        super::preview_style::hatch_strokes_in(h, egui::Rect::from_two_pos(at(h, a), at(h, b)), Some(copper))
-    };
+    let stripes =
+        |h: &Harness<'_, PcbApp>, a, b| super::preview_style::hatch_strokes_in(h, egui::Rect::from_two_pos(at(h, a), at(h, b)), Some(copper));
     // Sample the straight runs away from the corner that changes as the route turns.
     let rise = |h: &Harness<'_, PcbApp>| stripes(h, p(-1_000_000, -400_000), p(1_000_000, -1_400_000));
     let run = |h: &Harness<'_, PcbApp>| stripes(h, p(PITCH / 3, -1_500_000), p(2 * PITCH / 3, -3_500_000));
