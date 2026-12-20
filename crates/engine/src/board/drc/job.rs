@@ -64,6 +64,8 @@ pub struct CheckJob {
     courtyards: Vec<super::courtyard::Courtyard>,
     silk: Option<silkscreen::Capture>,
     silk_check: Option<silkscreen::Check>,
+    mask_openings: Option<silkscreen::Openings>,
+    mask_bridge_check: Option<mask_bridge::Check>,
     completed_violations: Option<usize>,
     /// Footprint drills captured with the footprint batches, only when a hole rule is set.
     holes: Vec<super::holes::Hole>,
@@ -98,6 +100,10 @@ impl Session {
         snapshot: std::sync::Arc<crate::Project>,
         fill: super::super::fill::CheckerFill,
     ) -> CheckJob {
+        let found = match snapshot.board_view(target) {
+            Some(view) => Findings::with_waivers(page, view),
+            None => Findings::new(page),
+        };
         CheckJob {
             source: CheckSource {
                 fill_authority: fill.authority,
@@ -123,10 +129,12 @@ impl Session {
             cursor: (0, 1),
             work: 0,
             projection: Default::default(),
-            found: Findings::new(page),
+            found,
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
+            mask_openings: None,
+            mask_bridge_check: None,
             completed_violations: None,
             holes: Vec::new(),
             hole_check: None,
@@ -165,7 +173,7 @@ impl CheckJob {
     /// its report, without keeping the job or its scratch geometry. Returns `None` until
     /// every checker phase has finished.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 14)
+        (self.phase == 15)
             .then_some(self.completed_violations)
             .flatten()
             .map(|violation_count| CompletedCheck { source: self.source.clone(), violation_count })
@@ -183,6 +191,7 @@ impl CheckJob {
             "Board outline",
             "Courtyards",
             "Silkscreen",
+            "Solder-mask bridges",
             "Solder mask",
             "Hole spacing",
             "Parallel runs",
@@ -205,15 +214,17 @@ impl CheckJob {
             5 => count.saturating_mul(count.saturating_sub(1)) / 2,
             7 => count,
             8 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
-            10 => self.mask_check.as_ref().map_or(1, super::mask::SliverCheck::len),
-            11 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
-            12 => self.parallel_check.as_ref().map_or(1, super::parallel::ParallelCheck::len),
+            10 => self.mask_bridge_check.as_ref().map_or(1, mask_bridge::Check::len),
+            11 => self.mask_check.as_ref().map_or(1, super::mask::SliverCheck::len),
+            12 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
+            13 => self.parallel_check.as_ref().map_or(1, super::parallel::ParallelCheck::len),
             _ => 1,
         };
         let completed = match self.phase {
-            10 => self.mask_check.as_ref().map_or(0, super::mask::SliverCheck::done),
-            11 => self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done),
-            12 => self.parallel_check.as_ref().map_or(0, super::parallel::ParallelCheck::done),
+            10 => self.mask_bridge_check.as_ref().map_or(0, mask_bridge::Check::done),
+            11 => self.mask_check.as_ref().map_or(0, super::mask::SliverCheck::done),
+            12 => self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done),
+            13 => self.parallel_check.as_ref().map_or(0, super::parallel::ParallelCheck::done),
             _ => self.work,
         };
         CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
@@ -224,7 +235,7 @@ impl CheckJob {
     /// Zone diagnostics consume material from this check's captured slot, or the isolated
     /// worker on web. A zero budget does no work; take only a complete report, once.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == 14 {
+        if self.phase == 15 {
             return true;
         }
         if budget == 0 {
@@ -261,7 +272,7 @@ impl CheckJob {
                         let report = view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message);
                         self.completed_violations = Some(report.total);
                         self.report = Some(report);
-                        self.phase = 14;
+                        self.phase = 15;
                         return true;
                     }
                 }
@@ -356,19 +367,9 @@ impl CheckJob {
                         };
                         self.work += 1;
                         if let Some(d) = g.clearance_decision(i, j, rules.clearance_nm, self.class_rules.as_ref())
-                            && d.clearance_violation
+                            && let Some(finding) = clearance_finding(&g.items, d)
                         {
-                            let (a, b) = (&g.items[i], &g.items[j]);
-                            let message = super::clearance_message(a, b, d.gap_nm, d.clearance_nm);
-                            let mut names = vec![a.name.clone(), b.name.clone()];
-                            names.sort();
-                            self.found.push(Violation {
-                                kind: Kind::Clearance,
-                                message,
-                                at: super::clearance_marker(a, b),
-                                items: names,
-                                nets: Vec::new(),
-                            });
+                            self.found.push(finding);
                         }
                     }
                     if !done {
@@ -435,10 +436,29 @@ impl CheckJob {
                     return false;
                 }
                 if let Some(silk) = self.silk_check.take() {
-                    self.mask_check = Some(super::mask::SliverCheck::new(silk.into_openings(), &self.source.effective.solder_mask));
+                    self.mask_openings = Some(silk.into_openings());
                 }
             }
             10 => {
+                if let Some(g) = &self.geometry {
+                    let fill = self.zone_fill.as_deref();
+                    if let Some(openings) = self.mask_openings.take() {
+                        self.mask_bridge_check = Some(mask_bridge::Check::new(view, openings, g, fill, &mut self.found));
+                        return false;
+                    }
+                    if let Some(check) = &mut self.mask_bridge_check
+                        && !check.step(view, g, fill, budget, &mut self.found)
+                    {
+                        return false;
+                    }
+                }
+                if let Some(check) = self.mask_bridge_check.take() {
+                    self.mask_check = Some(super::mask::SliverCheck::new(check.into_openings(), &self.source.effective.solder_mask));
+                } else if let Some(openings) = self.mask_openings.take() {
+                    self.mask_check = Some(super::mask::SliverCheck::new(openings, &self.source.effective.solder_mask));
+                }
+            }
+            11 => {
                 if let Some(check) = &mut self.mask_check
                     && !check.step(budget, &mut self.found)
                 {
@@ -446,7 +466,7 @@ impl CheckJob {
                 }
                 self.mask_check = None;
             }
-            11 => {
+            12 => {
                 if let Some(g) = &self.geometry {
                     let holes = std::mem::take(&mut self.holes);
                     let check =
@@ -457,7 +477,7 @@ impl CheckJob {
                 }
                 self.hole_check = None;
             }
-            12 => {
+            13 => {
                 if let Some(g) = &self.geometry {
                     let rules = &self.source.effective.parallel_runs;
                     let check =
@@ -468,7 +488,8 @@ impl CheckJob {
                 }
                 self.parallel_check = None;
             }
-            13 => {
+            14 => {
+                view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = Some(report.total);
                 self.report = Some(report);
@@ -477,7 +498,7 @@ impl CheckJob {
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 14
+        self.phase == 15
     }
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {
@@ -665,7 +686,9 @@ mod tests {
                 message: format!("{x}"),
                 at: Point { x_nm: x, y_nm: 0 },
                 items: Vec::new(),
+                clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
             assert!(findings.listed.len() <= MAX_LISTED);
         }
@@ -693,7 +716,9 @@ mod tests {
                 message: format!("{index}"),
                 at: Point { x_nm: (index % 7) as i64, y_nm: 0 },
                 items: Vec::new(),
+                clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
             assert!(findings.listed.len() <= bound);
         }

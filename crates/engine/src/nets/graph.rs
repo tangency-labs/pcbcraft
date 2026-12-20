@@ -345,6 +345,11 @@ impl Graph {
         }
     }
 
+    /// Lookup an authored endpoint in its declaring sheet without reparsing a command target.
+    pub(super) fn endpoint_network(&self, sheet: SheetTarget, endpoint: WireEndpoint) -> Option<usize> {
+        self.endpoints.get(&(sheet.id(), endpoint)).and_then(|anchor| self.network(anchor))
+    }
+
     /// Resolve a validated terminal/label/port command target in its explicit sheet context.
     /// Junctions and foreign/missing endpoints are refused rather than chosen by display order.
     pub fn target(&self, sheet: SheetTarget, value: &serde_json::Value) -> Result<Anchor, CommandError> {

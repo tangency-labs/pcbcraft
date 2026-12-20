@@ -1,14 +1,17 @@
 //! Generic and orderable part documents live inside the existing Parts Library workspace.
 pub(crate) mod form;
 pub(crate) mod picker;
+pub(crate) mod pin_map;
 mod publishing;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests_pin_map;
 use crate::{Dialog, PcbApp};
 use pcbcraft_chrome::{controls, properties};
 use pcbcraft_engine::{
     library::{
-        parts::Reference,
+        parts::{PinMapEdit, Reference},
         sources::{Catalog, Key, Kind},
     },
     part_authoring::{Record, ReferenceField, Session},
@@ -116,9 +119,14 @@ pub(crate) struct Document {
     pub(crate) source: Option<String>,
     pub(crate) pending: BTreeMap<String, String>,
     pub(crate) package: Option<String>,
+    pub(crate) local: Option<crate::library_editors::ProjectDraft>,
     pub(crate) project: Option<uuid::Uuid>,
     focus_package: bool,
     selected_pad: Option<String>,
+    /// Read-only navigation: selected package and terminal, independent of a pending remap.
+    pin_map_selection: Option<(String, String)>,
+    pin_map_input: PinMapEdit,
+    pin_map_review: Option<pin_map::Review>,
     error: Option<String>,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
@@ -136,18 +144,26 @@ impl Document {
             source,
             pending: BTreeMap::new(),
             package,
+            local: None,
             project: None,
             focus_package: false,
             selected_pad: None,
+            pin_map_selection: None,
+            pin_map_input: PinMapEdit::default(),
+            pin_map_review: None,
             error: None,
             symbol_camera: Default::default(),
             footprint_camera: Default::default(),
             package_map_cache: None,
         })
     }
-    /// Invalid typed input participates in close/deletion protection even before it is applied.
+    /// Whether transient pin-map remap input or a retained preview is pending.
+    pub(crate) fn has_pending_pin_map(&self) -> bool {
+        self.pin_map_input != PinMapEdit::default() || self.pin_map_review.is_some()
+    }
+    /// Unapplied fields and remap input participate in close/deletion protection even before it is applied.
     pub(crate) fn dirty(&self) -> bool {
-        self.session.dirty() || self.has_unapplied()
+        self.session.dirty() || self.has_unapplied() || self.has_pending_pin_map()
     }
     /// Change history only after unresolved input is handled. Clear applied editing buffers
     /// after success so they cannot hide the restored record or block another history action.
@@ -181,6 +197,12 @@ impl PcbApp {
         let record = Record::new_part(symbol)?;
         let source = self.preferred_library_source();
         let id = self.library_editors.open_part(record, false, source)?;
+        if let Some(local) = self.new_import_draft()
+            && let Some(doc) = self.library_editors.parts.get_mut(&id)
+        {
+            doc.project = Some(local.owner);
+            doc.local = Some(local);
+        }
         self.place_part_document(ctx, id)?;
         Ok(id)
     }
@@ -191,7 +213,8 @@ impl PcbApp {
         if state.project_id().is_some_and(|id| self.session.project().map(|p| p.id()) != Some(id)) {
             return Err("Project selection is no longer current.".into());
         }
-        if !copy && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
+        let local = self.import_draft(state.project_id(), &key, copy)?;
+        if !copy && local.is_none() && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
             return Err("This library is read-only; use Edit copy.".into());
         }
         let project = state.project_id();
@@ -212,6 +235,9 @@ impl PcbApp {
             catalog_record(self.session.libraries(), &key)?
         };
         if !copy && let Some(id) = self.library_editors.open_part_with(&record) {
+            if self.library_editors.parts.get(&id).and_then(|d| d.local.as_ref()).map(|d| d.owner) != local.as_ref().map(|d| d.owner) {
+                return Err("Close the other library draft first.".into());
+            }
             self.note_switch_to_open_part(id, &record)?;
             return self.place_part_document(ctx, id);
         }
@@ -220,6 +246,7 @@ impl PcbApp {
         let id = self.library_editors.open_part(record, !copy, source)?;
         if let Some(doc) = self.library_editors.parts.get_mut(&id) {
             doc.project = project;
+            doc.local = local;
         }
         self.place_part_document(ctx, id)
     }
@@ -305,6 +332,17 @@ impl PcbApp {
                     let source = state.source_id().filter(|source| self.writable_libraries().iter().any(|(id, _)| id == source)).map(str::to_owned);
                     match Record::new_part(None).and_then(|record| self.library_editors.open_part(record, false, source)) {
                         Ok(id) => {
+                            if let Some(owner) = state.import_owner()
+                                && let Some(doc) = self.library_editors.parts.get_mut(&id)
+                            {
+                                doc.project = Some(owner);
+                                doc.local = Some(crate::library_editors::ProjectDraft {
+                                    owner,
+                                    revision: self.session.revision(),
+                                    base_digest: None,
+                                    base: None,
+                                });
+                            }
                             state.part_document = Some(id);
                             state.compact = 1;
                         }
@@ -367,6 +405,14 @@ impl PcbApp {
             "app.part_edit" => {
                 let record = serde_json::from_value(params["record"].clone()).map_err(|e| e.to_string())?;
                 self.replace_part_document(document()?, revision()?, record)?;
+            }
+            "app.part_pin_map" => {
+                let id = document()?;
+                let draft = self.draft_catalog(self.library_editors.parts.get(&id).and_then(|doc| doc.project));
+                let doc = self.library_editors.parts.get_mut(&id).ok_or("Unknown part document.")?;
+                let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
+                doc.pin_map_action(revision()?, catalog, pin_map::Action::from_params(params)?)?;
+                doc.error = None;
             }
             "app.part_reference" => {
                 let field: ReferenceField = serde_json::from_value(params["field"].clone()).map_err(|e| e.to_string())?;

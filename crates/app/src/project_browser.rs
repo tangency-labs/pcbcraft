@@ -118,6 +118,7 @@ pub(crate) enum Action {
         template: Option<TemplateRef>,
     },
     UpdatePcb,
+    RenumberReferences,
 }
 
 impl Action {
@@ -136,7 +137,8 @@ impl Action {
             | Self::ManageSheet { .. }
             | Self::SetPage { .. }
             | Self::SetTemplate { .. }
-            | Self::UpdatePcb => None,
+            | Self::UpdatePcb
+            | Self::RenumberReferences => None,
         }
     }
 
@@ -152,7 +154,12 @@ impl Action {
             Self::Footprint { board, .. } | Self::HighlightNet { board, .. } | Self::ActivateLayer { board, .. } => {
                 Some(DocumentTarget::Board(*board))
             }
-            Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
+            Self::CloseProject
+            | Self::ManageSheet { .. }
+            | Self::SetPage { .. }
+            | Self::SetTemplate { .. }
+            | Self::UpdatePcb
+            | Self::RenumberReferences => None,
         }
     }
 
@@ -400,7 +407,7 @@ impl ProjectBrowser {
         let mut action = None;
         let (card, toggle) =
             workspace::browser_card(ui, egui::Id::unique("project_browser"), canvas, self.collapsed, &format!("browser:{}:collapse", view.0), |ui| {
-                action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project);
+                action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project, true);
             });
         if toggle {
             self.collapsed = !self.collapsed;
@@ -424,6 +431,7 @@ impl ProjectBrowser {
         inspection: &[pcbcraft_engine::board::correspondence::Source],
         hidden: &BTreeSet<String>,
         can_close_project: bool,
+        can_renumber: bool,
     ) -> Option<Action> {
         if !self.lists.as_ref().is_some_and(|lists| Arc::ptr_eq(&lists.project, &snapshot)) {
             if self.lists.as_ref().is_some_and(|lists| lists.project.sheet_target() != snapshot.sheet_target()) {
@@ -440,6 +448,7 @@ impl ProjectBrowser {
             sheets: &lists.sheets,
             sheet_count: lists.sheets.len(),
             can_close_project,
+            can_renumber,
             folded: None,
             reset: None,
             picked: None,
@@ -640,6 +649,7 @@ struct Tree<'a> {
     sheets: &'a [SheetItems],
     sheet_count: usize,
     can_close_project: bool,
+    can_renumber: bool,
     folded: Option<(Node, bool)>,
     reset: Option<Node>,
     picked: Option<Action>,
@@ -810,6 +820,15 @@ impl Tree<'_> {
                     && MenuItem::new("Update PCB from schematic…").tool_icon(ToolIcon::Sync).named(&format!("{menu}:update_pcb")).show(ui)
                 {
                     self.picked = Some(Action::UpdatePcb);
+                }
+                if matches!(node, Node::Board(_))
+                    && MenuItem::new("Renumber by position…")
+                        .tool_icon(ToolIcon::Annotate)
+                        .named(&format!("{menu}:renumber_references"))
+                        .enabled(self.can_renumber)
+                        .show(ui)
+                {
+                    self.picked = Some(Action::RenumberReferences);
                 }
                 if matches!(node, Node::Sheets | Node::Sheet(_))
                     && MenuItem::new("New Sheet…")

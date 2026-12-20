@@ -614,3 +614,108 @@ fn simulation_sources_and_embedded_models_save_and_reopen_together() {
     assert_eq!(reopened.net_labels()[0].name, "${PROJECTNAME}");
     assert_eq!(encode_documents(reopened).unwrap(), with_expression);
 }
+
+/// One copy deletes the only part using an embedded model, which drops its bytes; the other
+/// places a second part using that model. The merged project keeps the second part with its
+/// embedded bytes. When the other copy edits something else instead, no part uses the model and
+/// the merged project carries no bytes for it.
+#[test]
+fn a_merge_keeps_embedded_bytes_for_a_surviving_part() {
+    let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed")];
+    let mut session = fixture(models, library(&[BODY]));
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    let start = session.snapshot().unwrap();
+    let base = encode_documents(start.clone()).unwrap();
+    let mut edit = |change: &dyn Fn(&mut Session)| {
+        session.open_snapshot(start.clone());
+        change(&mut session);
+        encode_documents(session.snapshot().unwrap()).unwrap()
+    };
+    let ours = edit(&|session| {
+        let symbol = session.project().unwrap().symbols()[0].id();
+        apply(session, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    });
+    let theirs = edit(&|session| place(session, models, 0));
+    let unrelated = edit(&|session| apply(session, crate::parameters::SET, json!({"scope":"project","name":"Revision","value":"B"})));
+    assert!(!ours.contains_key(&asset(BODY)) && theirs.contains_key(&asset(BODY)));
+
+    let merged = crate::project_merge::merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(merged.documents.get(&asset(BODY)).map(Vec::as_slice), Some(BODY));
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.components().count(), 1);
+    assert_eq!(project.asset_payload(&asset(BODY)), Some(BODY));
+
+    let merged = crate::project_merge::merge(&base, &ours, &unrelated, None).unwrap();
+    assert!(!merged.documents.keys().any(|path| path.starts_with("assets/")), "{:?}", merged.documents.keys().collect::<Vec<_>>());
+}
+
+/// One copy switches every model to Link, which drops the embedded bytes, and the other edits only
+/// a project parameter. The merged project links every model and carries no model bytes, which its
+/// format would refuse, instead of restoring them from the other copy.
+#[test]
+fn a_merge_after_a_switch_to_link_carries_no_model_bytes() {
+    let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed")];
+    let mut session = fixture(models, library(&[BODY]));
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    let start = session.snapshot().unwrap();
+    let base = encode_documents(start.clone()).unwrap();
+    let mut edit = |change: &dyn Fn(&mut Session)| {
+        session.open_snapshot(start.clone());
+        change(&mut session);
+        encode_documents(session.snapshot().unwrap()).unwrap()
+    };
+    let ours = edit(&|session| try_set(session, json!({"default":"link"})).unwrap());
+    let theirs = edit(&|session| apply(session, crate::parameters::SET, json!({"scope":"project","name":"Revision","value":"B"})));
+    assert!(base.contains_key(&asset(BODY)) && !ours.contains_key(&asset(BODY)) && theirs.contains_key(&asset(BODY)));
+
+    for (ours, theirs) in [(&ours, &theirs), (&theirs, &ours)] {
+        let merged = crate::project_merge::merge(&base, ours, theirs, None).unwrap();
+        assert!(!merged.documents.keys().any(|path| path.starts_with("assets/")), "{:?}", merged.documents.keys().collect::<Vec<_>>());
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.model_storage().is_default());
+        assert_eq!(project.resolve_text(None, "${REVISION}").text, "B");
+    }
+}
+
+#[test]
+fn clipboard_keeps_packaged_step_on_unassigned_variant() {
+    use crate::board::footprint_assets::{Storage, default_step};
+    const BINARY_STEP: &[u8] = b"ISO-10303-21;\n/* \xff */\nEND-ISO-10303-21;\n";
+    let mut source = super::fixture(false);
+    let params = placement(&source, true);
+    apply(&mut source, PLACE_PART, params);
+    let mut snapshot = source.snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let part = Arc::make_mut(&mut project.components).values_mut().next().unwrap().part.as_mut().unwrap();
+    let resolved = Arc::make_mut(&mut part.resolved);
+    let mut alternate = (*resolved.footprints["0603"]).clone();
+    alternate.id = "alternate".into();
+    alternate.format = crate::board::definition::CURRENT_FORMAT.into();
+    let model = record("alternate", BINARY_STEP, "allowed");
+    default_step::replace(&mut alternate.assets, &mut alternate.imported_body_models, Some((&model, None))).unwrap();
+    alternate.assets[0].storage = Storage::Packaged;
+    alternate.assets[0].path = asset(BINARY_STEP);
+    let mut package = resolved.definition.packages["0603"].clone();
+    package.footprint.id.clone_from(&alternate.id);
+    package.name = "Alternate".into();
+    Arc::make_mut(&mut resolved.definition).packages.insert("alternate".into(), package);
+    resolved.footprints.insert("alternate".into(), Arc::new(alternate));
+    Arc::make_mut(&mut project.asset_payloads).insert(asset(BINARY_STEP), Arc::from(BINARY_STEP));
+    source.open_snapshot(snapshot);
+    let symbol = source.project().unwrap().symbols()[0].id();
+    let copied = source
+        .execute(crate::clipboard::COPY, &json!({"items":{"symbols":[symbol],"wires":[],"net_labels":[]},"expected_revision":source.revision()}))
+        .unwrap();
+    let mut envelope: Json = serde_json::from_str(copied["clipboard"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["format"], "pcbcraft-clipboard/16");
+    envelope["format"] = json!("pcbcraft-clipboard/1");
+    assert!(crate::clipboard::Fragment::from_text(&envelope.to_string()).is_err());
+    envelope["format"] = json!("pcbcraft-clipboard/16");
+    envelope["documents"][asset(BINARY_STEP)] = json!("duplicate");
+    assert!(crate::clipboard::Fragment::from_text(&envelope.to_string()).is_err());
+    let mut target = Session::default();
+    target.apply("project.new", &json!({"create_board":false})).unwrap();
+    apply(&mut target, crate::clipboard::PASTE, json!({"text":copied["clipboard"],"x_nm":0,"y_nm":0}));
+    let docs = encode_documents(target.snapshot().unwrap()).unwrap();
+    assert_eq!(docs.get(&asset(BINARY_STEP)).map(Vec::as_slice), Some(BINARY_STEP));
+}
