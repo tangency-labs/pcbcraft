@@ -465,6 +465,7 @@ mod tests {
                             popup_suspended: popup,
                             connectivity: None,
                         },
+                        RoutingPreferences::default(),
                     );
                 });
                 output.textures_delta.clear();
