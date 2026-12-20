@@ -68,8 +68,10 @@ fn combine<'a>(rules: &[&'a Rule]) -> Option<&'a Rule> {
 impl Project {
     /// Resolve enabled rules for one object using its current class bindings. Without a net
     /// only board and project scopes match. Rank each kind by level then priority before
-    /// combining ties and checking related dimensions. No matching rule gives an empty result.
+    /// combining ties and checking related dimensions. A kind outside [`super::RULE_KINDS`]
+    /// returns `InvalidParams`; a supported kind with no matching rule gives an empty result.
     pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Resolution<'_>, CommandError> {
+        super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
         if !self.boards().any(|view| view.target.board == board) {
             return Err(CommandError::NotFound(format!("Unknown board {board}.")));
         }

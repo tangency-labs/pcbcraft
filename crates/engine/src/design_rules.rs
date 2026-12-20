@@ -252,14 +252,27 @@ impl<'de> Deserialize<'de> for Draft {
     }
 }
 
+fn validate_kind(kind: Property) -> Result<(), String> {
+    if !RULE_KINDS.contains(&kind) {
+        return Err(format!("{} is not a design rule kind.", kind.as_str()));
+    }
+    Ok(())
+}
+
+fn validate_value(kind: Property, value_nm: i64) -> Result<(), String> {
+    validate_kind(kind)?;
+    let (min, max) = kind.range();
+    if !(min..=max).contains(&value_nm) {
+        return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", kind.as_str()));
+    }
+    Ok(())
+}
+
 impl Draft {
     /// Validate fields that do not depend on the open project's board and class catalogs.
     pub(crate) fn validate_fields(&self) -> Result<(), String> {
         crate::named_catalog::validate_name("design rule", &self.name)?;
-        let (min, max) = self.kind.range();
-        if !(min..=max).contains(&self.value_nm) {
-            return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", self.kind.as_str()));
-        }
+        validate_value(self.kind, self.value_nm)?;
         self.scope.validate_shape()
     }
 }
@@ -338,10 +351,7 @@ impl Rule {
             return Err("A design rule needs a non-nil identity and a positive revision.".into());
         }
         crate::named_catalog::validate_name("design rule", &self.name)?;
-        let (min, max) = self.kind.range();
-        if !(min..=max).contains(&self.value_nm) {
-            return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", self.kind.as_str()));
-        }
+        validate_value(self.kind, self.value_nm)?;
         self.scope.validate(project)
     }
 }
