@@ -854,7 +854,7 @@ impl PcbApp {
         pcbcraft_chrome::install(&cc.egui_ctx);
         let preferences = cc.storage.and_then(|s| s.get_string(PREFERENCES_KEY)).map(|text| Preferences::parse(&text)).unwrap_or_default();
         #[cfg(not(target_arch = "wasm32"))]
-        let model_directory = preferences.kicad_step_directory.clone();
+        let model_directories = preferences.kicad_model_directories();
         let keymap = cc.storage.and_then(|s| s.get_string(keymap::STORAGE_KEY)).map(|text| keymap::Keymap::parse(&text)).unwrap_or_default();
         let mut views = EditorViews::default();
         views.set_grid_defaults(preferences.schematic_grid_nm, preferences.board_grid_nm);
@@ -899,7 +899,7 @@ impl PcbApp {
                     cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
                     cc.storage.and_then(|storage| storage.get_string(TEMPLATE_DIRECTORY_KEY)),
                 );
-                files.model_directory = model_directory;
+                files.model_directories = model_directories;
                 files
             },
             #[cfg(not(target_arch = "wasm32"))]
@@ -4542,10 +4542,10 @@ impl PcbApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 project_files::Update::Template(project) => self.open_template_form(project),
                 #[cfg(not(target_arch = "wasm32"))]
-                project_files::Update::Imported { report, standalone_board, remember_directory } => {
-                    if let Some(directory) = remember_directory {
-                        self.files.model_directory.clone_from(&directory);
-                        self.preferences.kicad_step_directory = directory;
+                project_files::Update::Imported { report, standalone_board, remember_directories } => {
+                    if let Some(directories) = remember_directories {
+                        self.files.model_directories.clone_from(&directories);
+                        self.preferences.set_kicad_model_directories(directories);
                     }
                     self.finish_kicad_import(report, standalone_board)
                 }
