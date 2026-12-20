@@ -239,7 +239,7 @@ fn run_parsed(
 
     // Compare scratch against its captured base outside the live lock. Commit still
     // validates the live identities and revision before returning these counts.
-    let changes = host.transaction.as_ref().filter(|_| request.dry_run).map(preview_changes);
+    let changes = host.transaction.as_ref().filter(|_| request.dry_run).and_then(preview_changes);
     match host.commit_transaction() {
         Ok(()) => {
             record_report(timings, host.report());
@@ -254,7 +254,7 @@ fn run_parsed(
 
 /// The allowlist edits project metadata, logical components and symbol placements.
 /// Count final differences by stable ID, not intermediate writes or derived caches.
-fn preview_changes(tx: &super::Transaction) -> Value {
+fn preview_changes(tx: &super::Transaction) -> Option<Value> {
     fn counts<'a, T: PartialEq + 'a>(before: impl Iterator<Item = (u64, &'a T)>, after: impl Iterator<Item = (u64, &'a T)>) -> Value {
         let mut old: std::collections::BTreeMap<_, _> = before.collect();
         let (mut created, mut changed) = (0_usize, 0_usize);
@@ -268,12 +268,13 @@ fn preview_changes(tx: &super::Transaction) -> Value {
         json!({"created": created, "changed": changed, "deleted": old.len()})
     }
     let before = &tx.base;
-    let after = tx.scratch.project().expect("batch commands preserve the open project");
-    json!({
+    // A missing candidate is rejected by adopt, never a successful preview.
+    let after = tx.scratch.project()?;
+    Some(json!({
         "project": {"created": 0, "changed": usize::from(before.name != after.name), "deleted": 0},
         "component": counts(before.components().map(|p| (p.ordinal, p)), after.components().map(|p| (p.ordinal, p))),
         "symbol": counts(before.all_symbols().map(|s| (s.ordinal, s)), after.all_symbols().map(|s| (s.ordinal, s))),
-    })
+    }))
 }
 
 /// Validate batch input before starting a transaction or running any step.
