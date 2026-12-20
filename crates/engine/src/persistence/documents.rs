@@ -92,7 +92,7 @@ pub const DECOUPLING_PROJECT_FORMAT: &str = "pcbcraft-project/80";
 /// with a maximum via count, which it requires. Written only while a class sets one, so earlier
 /// readers report a newer file instead of an unknown class field, and other projects keep their
 /// header.
-pub(crate) const CLASS_VIA_COUNT_PROJECT_FORMAT: &str = "pcbcraft-project/81";
+pub(crate) const CLASS_VIA_COUNT_PROJECT_FORMAT: &str = "pcbcraft-project/83";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 const COMMENT_FLAG_FORMATS: &[&str] = &[DECOUPLING_PROJECT_FORMAT, CLASS_VIA_COUNT_PROJECT_FORMAT];
 /// Project-relative file owned by an entry point with authored Simulation settings.
@@ -463,7 +463,7 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76`, `/78`, `/79`, `/80` and `/81`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76`, `/78`, `/79`, `/80` and `/83`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -478,7 +478,7 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/80` and `/81` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/80` and `/83` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -493,7 +493,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` and `/81` do when their `comments` field is true. In other projects that folder belongs
+/// does, and `/80` and `/83` do when their `comments` field is true. In other projects that folder belongs
 /// to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -1193,7 +1193,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // a component with alternate parts. Project/78 makes those optional as well and requires
     // `page_references`. Project/79 makes that optional too and owns the review comments. Project/80
     // takes every one of those records as optional, its `comments` field says whether it owns the
-    // review comments, and it requires `decoupling`. Project/81 takes every project/80 record as
+    // review comments, and it requires `decoupling`. Project/83 takes every project/80 record as
     // optional, decoupling included, and requires a class with a maximum via count.
     let decoupling_format = project.format == DECOUPLING_PROJECT_FORMAT;
     let class_via_count_format = project.format == CLASS_VIA_COUNT_PROJECT_FORMAT;
@@ -4009,7 +4009,7 @@ impl DocumentsEncoder {
             .iter()
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
-        // /75, /76, /78, /79, /80 and /81 own the setup document only through this flag; /74 owns it implicitly.
+        // /75, /76, /78, /79, /80 and /83 own the setup document only through this flag; /74 owns it implicitly.
         if (p.net_classes.has_thermal()
             || self.header.has_alternates
             || p.page_reference_settings.is_some()
@@ -4297,7 +4297,7 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 and /81 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    // /80 and /83 own the `comments` folder only through this flag; /79 owns it implicitly.
                     if p.owns_comments && (!p.decoupling.is_empty() || p.net_classes.has_max_via_count()) {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }

@@ -240,7 +240,7 @@ discard classes.
 
 Thermal settings and maximum via counts are versioned by the project header and the
 catalog's own. While at least one class sets `max_via_count`, the project is written as
-`pcbcraft-project/81` and its catalog as `pcbcraft-net-classes/8` (with class thermal
+`pcbcraft-project/83` and its catalog as `pcbcraft-net-classes/8` (with class thermal
 settings, class-to-class entries and page references still optional). Otherwise, while at
 least one class has thermal settings, the project is written as `pcbcraft-project/75`;
 otherwise the project keeps its earlier header. Without class-to-class entries or a
