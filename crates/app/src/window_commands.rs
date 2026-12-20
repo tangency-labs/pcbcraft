@@ -383,6 +383,8 @@ mod live {
         PinMapEdit,
         /// Model record metadata, as `library.prepare_model_import` takes it.
         ModelMetadata,
+        /// KiCad symbols chosen for import, each a name and an optional copy ID.
+        KicadSymbols,
         PlacementFilter,
         PartReference,
         PartReferenceField,
@@ -472,6 +474,7 @@ mod live {
                     json!({"type":"object","description":"A bounded native reusable or manufacturer part record; inspection returns the current draft."})
                 }
                 Self::ModelMetadata => pcbcraft_engine::library::model_import::metadata_schema(),
+                Self::KicadSymbols => pcbcraft_engine::kicad_import::symbol_library::import::publication::choices_schema(),
                 Self::LibraryAction => {
                     let pad_groups = json!({
                         "type": "array",
@@ -650,6 +653,9 @@ mod live {
             let fits = match self {
                 Self::PlacementFilter => return crate::placement_filters::filter_from_value(value).map(|_| ()),
                 Self::ModelMetadata => return pcbcraft_engine::library::model_import::Metadata::parse(value).map(|_| ()),
+                Self::KicadSymbols => {
+                    return pcbcraft_engine::kicad_import::symbol_library::import::publication::parse_choices(value).map(|_| ());
+                }
                 Self::PinMapEdit => {
                     return serde_json::from_value::<pcbcraft_engine::library::parts::PinMapEdit>(value.clone())
                         .map_err(|error| error.to_string())?
@@ -724,6 +730,7 @@ mod live {
                 Self::PartRecord => "must contain a bounded native part or manufacturer record".into(),
                 Self::PlacementFilter => "must contain valid bounded placement criteria".into(),
                 Self::ModelMetadata => "must contain valid model record metadata".into(),
+                Self::KicadSymbols => "must list 1 to 500 distinct KiCad symbol names, each with an optional copy_as ID".into(),
                 Self::LibraryAction => "must be a bounded native authoring Action".into(),
                 Self::LibraryDocument => "must be a library document ID from inspect_editor.library_editors".into(),
                 Self::LibraryRevision => "must be the library document revision from inspect_editor.library_editors".into(),
@@ -1272,6 +1279,27 @@ mod live {
             title: "Verify 3D Model Import",
             summary: "Verify the unconfirmed 3D model import in library_editors.publication: write or confirm that same captured revision, never another. Other imports are refused until it is verified.",
             params: &[],
+        },
+        WindowCommand {
+            id: "app.library_import_kicad_symbols",
+            title: "Import KiCad Symbols",
+            summary: "Import chosen symbols of a KiCad symbol library from a local path into a registered writable native source, each as revision 1 of a new native symbol that records its KiCad file, name and content revision. A symbol the destination already holds is reported as available when its content is the same and skipped as different otherwise; copy_as imports it under a new ID instead. Existing symbols never get a new revision. The library is read off the editor loop; the summary arrives in library_editors.publication.kicad_import. While a symbol of an earlier import is unconfirmed, the call, dry run or not, only verifies it without writing: it is confirmed when its record holds the captured bytes and released otherwise.",
+            params: &[
+                Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
+                Param {
+                    name: "path",
+                    summary: "Absolute path of a .kicad_sym file or .kicad_symdir folder; a .kicad_sym file inside a .kicad_symdir folder selects the whole folder",
+                    required: true,
+                    kind: Kind::Path,
+                },
+                Param {
+                    name: "symbols",
+                    summary: "The symbols to import by KiCad name, each with an optional copy_as native ID",
+                    required: true,
+                    kind: Kind::KicadSymbols,
+                },
+                Param { name: "dry_run", summary: "Only report what the import would do; write nothing", required: false, kind: Kind::Bool },
+            ],
         },
         WindowCommand {
             id: "app.library_copy",
