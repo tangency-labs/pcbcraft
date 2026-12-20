@@ -78,9 +78,9 @@ class RuleSetSchemaTests(unittest.TestCase):
                 self.assertFalse(self.accepts(changed(self.document, path, value)))
         for field, default in (("min_plated_drill_nm", 0), ("max_plated_drill_nm", 100_000_000)):
             with self.subTest(field=field):
-                # A board limit at its default belongs in neither format on its own, but may
-                # accompany another one in format 2.
-                for document in (self.document, second):
+                # A board limit at its default belongs in neither format on its own, not even
+                # beside a class limit, but may accompany another board limit in format 2.
+                for document in (self.document, second, changed(second, *limits[2])):
                     self.assertFalse(self.accepts(changed(document, [*values, field], default)))
                 self.assertTrue(self.accepts(changed(changed(second, *limits[0]), [*values, field], default)))
         self.assertFalse(self.accepts(changed(second, [*rules, "min_non_plated_drill_nm"], 0)))
