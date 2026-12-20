@@ -5,7 +5,7 @@ use super::board_tracks::{at, tracks};
 use super::*;
 use crate::board_tracks::bundle::{BundleTool, Size};
 use pcbcraft_chrome::units::Unit;
-use pcbcraft_engine::{ROUTE_BUNDLE, persistence::encode_documents, schematic::Point};
+use pcbcraft_engine::{DELETE_TRACKS, ROUTE_BUNDLE, persistence::encode_documents, schematic::Point};
 
 /// The tool's state in the active view.
 fn group<'h>(h: &'h Harness<'_, PcbApp>) -> &'h BundleTool {
@@ -616,5 +616,62 @@ fn meet_in_the_middle(pair: bool) {
         h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
         h.run();
         assert_eq!(ends(&h).len(), 2, "{case}");
+    }
+}
+
+/// With the pads' spacing kept, a group finishes on arcs that end exactly as far apart as the pads lie.
+/// An arc only takes a track that runs straight on, so nothing may be left for a fan.
+#[test]
+fn a_group_with_kept_spacing_finishes_on_matching_arc_ends() {
+    let mut h = armed();
+    let [left, right] = [0, PITCH].map(|x| footprint_at(&h, x));
+    let line = -2_540_000;
+    let [first, second] = ["1", "2"].map(|number| pad_center(&h, &left, number));
+    let gap_nm = {
+        let project = h.state().session.project().unwrap();
+        let rules = project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values;
+        (first.x_nm - second.x_nm).abs() - rules.preferred_track_width_nm
+    };
+    let half = json!({
+        "layer": h.state().views.active.board.active_layer, "centerline": [p(0, 0), p(0, line), p(PITCH / 2, line)], "gap_nm": gap_nm,
+        "corner_radius_nm": 500_000, "starts": [{"footprint":left,"pad":"1"}, {"footprint":left,"pad":"2"}],
+        "expected_revision": h.state().session.revision(),
+    });
+    h.state_mut().run(ROUTE_BUNDLE, &half);
+    assert_eq!(h.state().message, None);
+    // Without the straight runs behind the bend, the old half ends on its two arcs.
+    let level: Vec<_> = tracks(&h).iter().filter(|track| track.start.x_nm.max(track.end.x_nm) > PITCH / 4).map(|track| track.id).collect();
+    assert_eq!(level.len(), 2);
+    let delete = json!({"tracks": level, "expected_revision": h.state().session.revision()});
+    h.state_mut().run(DELETE_TRACKS, &delete);
+    assert_eq!(h.state().message, None);
+    h.run();
+    let arcs = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().to_vec();
+    let open: Vec<Point> = arcs.iter().map(|arc| if arc.start.x_nm > arc.end.x_nm { arc.start } else { arc.end }).collect();
+    assert_eq!(open.len(), 2);
+
+    let revision = h.state().session.revision();
+    let tool = &mut h.state_mut().views.active.board.tracks.bundle;
+    tool.select(Size::Gap, gap_nm).unwrap();
+    tool.select(Size::Radius, 0).unwrap();
+    for number in ["1", "2"] {
+        let pad = pad_center(&h, &right, number);
+        click_board(&mut h, pad);
+        assert_eq!(h.state().message, None);
+    }
+    let above = p(PITCH, line);
+    choose(&mut h, above, "Keep pad spacing");
+    click_board(&mut h, above);
+    settled(&mut h);
+    let beside = p((open[0].x_nm + open[1].x_nm) / 2 + 50_000, line + 40_000);
+    previewed(&mut h, beside);
+    assert_eq!(group(&h).requested().unwrap()["keep_start_spacing"], json!(true));
+    click_board(&mut h, beside);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    for end in open {
+        let near = |at: Point| (at.x_nm - end.x_nm).abs() <= 3 && (at.y_nm - end.y_nm).abs() <= 3;
+        let met = tracks(&h).iter().filter(|track| near(track.start) || near(track.end)).count();
+        assert_eq!(met, 1, "a new track ends on the arc at {end:?}");
     }
 }
