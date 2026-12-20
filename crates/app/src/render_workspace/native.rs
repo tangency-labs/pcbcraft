@@ -1802,14 +1802,15 @@ mod tests {
             assert_eq!(after != away, follows, "{policy:?}");
             assert_eq!(Camera { target: away.target, ..after }, away);
             assert_eq!(h.state().views.active.id(), layout);
+
+            set_camera(h.state_mut(), away);
+            h.step();
+            assert_eq!(camera(h.state()), away, "{policy:?}: no second pan without another selection");
+            set_camera(h.state_mut(), centered);
+            select(h.state_mut());
+            h.step();
+            assert_eq!(camera(h.state()), centered, "{policy:?}: already visible");
         }
-        set_camera(h.state_mut(), away);
-        h.step();
-        assert_eq!(camera(h.state()), away, "no second pan without another selection");
-        set_camera(h.state_mut(), centered);
-        select(h.state_mut());
-        h.step();
-        assert_eq!(camera(h.state()), centered, "already visible");
 
         let app = h.state_mut();
         set_camera(app, away);
