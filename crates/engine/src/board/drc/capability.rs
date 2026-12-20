@@ -311,9 +311,7 @@ impl BoardView<'_> {
         if let Some(through) = profile.constraints.via_capabilities.as_ref().and_then(|vias| vias.through.as_ref()) {
             self.check_through_vias(through, &mut outcome);
         }
-        if let Some(vias) = &profile.constraints.via_capabilities {
-            self.check_spanned_vias(vias, &mut outcome);
-        }
+        self.check_spanned_vias(profile.constraints.via_capabilities.as_ref(), &mut outcome);
         self.check_offered_stackups(&profile.offered_stackups, &mut outcome);
         for limit in [Limit::SilkscreenText, Limit::SilkscreenStroke] {
             outcome.leave_open(limit, "The size of silkscreen text and lines is not measured.");
@@ -325,6 +323,8 @@ impl BoardView<'_> {
                 let value = limit.of(profile);
                 let count = outcome.counts.get(&limit).copied().unwrap_or(0);
                 let verdict = match (&value, outcome.open.get(&limit)) {
+                    // The board has such vias and the profile says nothing about them.
+                    (None, Some(reason)) if limit == Limit::BlindVias => Verdict::Incomplete { count, reason: reason.clone() },
                     (None, _) => Verdict::NotChecked,
                     (Some(_), Some(reason)) => Verdict::Incomplete { count, reason: reason.clone() },
                     (Some(_), None) if count > 0 => Verdict::Failed { count },
@@ -544,16 +544,20 @@ impl BoardView<'_> {
     }
 
     /// Compare the blind and buried vias with the profile's limits for them. A span that the profile
-    /// offers for microvias only stays open, since a via does not say how its hole is made.
-    fn check_spanned_vias(self, capabilities: &ViaCapabilities, outcome: &mut Outcome) {
-        let Some(blind) = &capabilities.blind_buried else { return };
+    /// offers for microvias only stays open, since a via does not say how its hole is made. So does a
+    /// board with such vias when the profile does not mention them.
+    fn check_spanned_vias(self, capabilities: Option<&ViaCapabilities>, outcome: &mut Outcome) {
         let vias = || self.vias().iter().filter_map(|via| Some((via, via.span.as_ref()?)));
         if vias().next().is_none() {
             return;
         }
+        let Some(blind) = capabilities.and_then(|vias| vias.blind_buried.as_ref()) else {
+            outcome.leave_open(Limit::BlindVias, "The board has blind or buried vias, and the profile does not say whether they are supported.");
+            return;
+        };
         let stack: Vec<Uuid> = self.setup().map(|setup| setup.copper_stack().map(|copper| copper.layer).collect()).unwrap_or_default();
         let index = |layer: Uuid| stack.iter().position(|other| *other == layer).map(|index| index + 1);
-        let micro = capabilities.microvia.as_ref().map_or(&[][..], |microvia| &microvia.permitted_spans);
+        let micro = capabilities.and_then(|vias| vias.microvia.as_ref()).map_or(&[][..], |microvia| &microvia.permitted_spans);
         for (via, span) in vias() {
             let ends = (index(span.start()), index(span.end()));
             let offers = |spans: &[ViaLayerSpan]| {

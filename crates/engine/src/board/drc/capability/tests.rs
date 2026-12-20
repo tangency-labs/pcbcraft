@@ -303,6 +303,8 @@ fn blind_vias_are_compared_with_their_own_limits() {
 
     let through = check(json!({"through":{"supported":false}}));
     assert_eq!(verdict(&through, Limit::ThroughVias), &Verdict::Passed, "{through:?}");
+    assert!(matches!(verdict(&through, Limit::BlindVias), Verdict::Incomplete { count: 0, .. }), "the profile does not mention them");
+    assert_eq!(through.passed, None);
     let refused = check(json!({"blind_buried":{"supported":false}}));
     assert_eq!(verdict(&refused, Limit::BlindVias), &Verdict::Failed { count: 1 });
     let fits = check(json!({"blind_buried":blind(1, 2, 200_000)}));
