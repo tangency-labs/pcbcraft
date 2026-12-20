@@ -15,6 +15,7 @@ pub(super) enum Panel {
     Browser,
     Parts,
     Nets,
+    Comments,
     Properties,
     Filters,
 }
@@ -35,10 +36,20 @@ impl PcbApp {
                 }
             }
             Panel::Parts => self.parts.close(ctx),
-            Panel::Nets => self.net_inspector.open = open,
+            Panel::Nets => {
+                self.net_inspector.open = open;
+                self.comments.open &= !open;
+            }
+            Panel::Comments => {
+                self.comments.open = open;
+                self.net_inspector.open &= !open;
+            }
             Panel::Properties => {
                 if !open {
                     self.views.active.panels[crate::workspace_panels::PROPERTIES].cancel_drag();
+                    if let Some(inspector) = &mut self.views.active.schematic.properties.wire_appearance {
+                        inspector.clear_width_focus();
+                    }
                 }
                 self.properties_open = open;
             }
@@ -53,8 +64,8 @@ impl PcbApp {
     }
 
     /// Collapse or expand the bound window's card for `panel`, as its header toggle does. Browser
-    /// and Properties use the focused view's workspace card; the Net Inspector belongs to the
-    /// window. Definition views and the Parts Catalog fail without changing state.
+    /// and Properties use the focused view's workspace card; the Net Inspector and Comments belong to
+    /// the window. Definition views and the Parts Catalog fail without changing state.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_panel_collapsed(&mut self, panel: Panel, collapsed: bool) -> Result<(), String> {
         if self.views.active.auxiliary() {
@@ -67,6 +78,7 @@ impl PcbApp {
             Panel::Properties if board => self.views.active.board.properties_collapsed = collapsed,
             Panel::Properties => self.views.active.schematic.properties.collapsed = collapsed,
             Panel::Nets => self.net_inspector.collapsed = collapsed,
+            Panel::Comments => self.comments.collapsed = collapsed,
             Panel::Filters => self.views.active.filters_collapsed = collapsed,
             Panel::Parts => return Err("The Parts Catalog has no card to collapse; use window.set_catalog_mode".into()),
         }
@@ -79,6 +91,7 @@ impl PcbApp {
             Panel::Browser => self.browser.open,
             Panel::Parts => self.parts.open,
             Panel::Nets => self.net_inspector.open,
+            Panel::Comments => self.comments.open,
             Panel::Properties => self.properties_open,
             Panel::Filters => !self.views.active.auxiliary() && self.views.active.filters_open,
         }
@@ -151,7 +164,49 @@ impl PcbApp {
                 return Err("Unknown persistent net on this view's board".into());
             }
         }
-        view.board.ratsnest_nets.apply(change)
+        let show_all = matches!(change, RatsnestChange::All);
+        view.board.ratsnest_nets.apply(change)?;
+        if show_all {
+            view.board.ratsnest_classes.show_all();
+        }
+        Ok(())
+    }
+
+    /// Change one board view's per-net-class ratsnest visibility filter, as the Net Inspector's
+    /// class eye toggles do. `action` is `hide`, `show`, `only` or `all`; every action except
+    /// `all` requires `class` (a defined net-class UUID, or for `show` one still listed by the
+    /// filter). Per-class airwire colours are preserved. Project data, revisions and Undo are
+    /// never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_ratsnest_class(&mut self, id: crate::ViewId, action: &str, class: Option<uuid::Uuid>) -> Result<(), String> {
+        use crate::editor_view::RatsnestClassChange;
+        let change = match (action, class) {
+            ("all", None) => RatsnestClassChange::All,
+            ("all", Some(_)) => return Err("`all` shows every net class; omit `class`".into()),
+            ("hide" | "show" | "only", None) => return Err("Choose a net-class UUID".into()),
+            ("hide", Some(class)) => RatsnestClassChange::Hide(class),
+            ("show", Some(class)) => RatsnestClassChange::Show(class),
+            ("only", Some(class)) => RatsnestClassChange::Only(class),
+            _ => return Err("`action` must be hide, show, only or all".into()),
+        };
+        let session = &self.session;
+        let view = self.views.view_mut(id).filter(|view| view.workspace == crate::Workspace::Board).ok_or("The addressed view must show a board")?;
+        let board = view
+            .board
+            .target
+            .and_then(|target| session.project().and_then(|project| project.board_view(target)))
+            .ok_or("The view's board is unavailable")?;
+        if !board.has_accepted_connectivity() {
+            return Err("This board has no accepted connectivity".into());
+        }
+        if let RatsnestClassChange::Hide(class) | RatsnestClassChange::Show(class) | RatsnestClassChange::Only(class) = change {
+            let defined = board.net_classes().get(class).is_some();
+            let listed = matches!(change, RatsnestClassChange::Show(_)) && view.board.ratsnest_classes.classes().contains(&class);
+            if !defined && !listed {
+                return Err("Unknown net class in this project".into());
+            }
+        }
+        view.board.ratsnest_classes.apply_live(change, board.net_classes())
     }
 
     /// Fit the addressed view to the project on its next paint, clear of every visible card.
@@ -456,7 +511,7 @@ mod live {
                                 "required": ["net_ties", "jumper_groups"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. A pad with a drill or plated slot, and a non_plated_hole's hole, accept optional finished_hole {tolerance:{plus_nm,minus_nm},press_fit:true} with at least one of the two (press_fit on plated holes only). Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -720,7 +775,7 @@ mod live {
     const PAPER_BACKGROUNDS: &[&str] = &["uniform", "shaded", "custom"];
     const PANEL_PLACEMENTS: &[&str] = &["window_edges", "focused_pane"];
     const PANEL_STYLES: &[&str] = &["floating", "compact"];
-    const PANELS: &[&str] = &["browser", "parts", "nets", "properties", "selection_filters"];
+    const PANELS: &[&str] = &["browser", "parts", "nets", "comments", "properties", "selection_filters"];
     const CATALOG_MODES: &[&str] = &["expanded", "compact"];
     const TABS: &[&str] = &["capture", "layout", "sheets", "analyze", "libraries", "manage", "route", "draw", "manufacture", "view"];
     const WORKSPACES: &[&str] = &["schematic", "board"];
@@ -948,9 +1003,9 @@ mod live {
                 },
                 Param {
                     name: "type",
-                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts",
+                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts, 5 3D models",
                     required: false,
-                    kind: Kind::Integer { min: 0, max: 4, step: 1 },
+                    kind: Kind::Integer { min: 0, max: 5, step: 1 },
                 },
                 Param { name: "item", summary: "Item ID within selected source and Type", required: false, kind: Kind::Name },
                 Param {
@@ -1095,6 +1150,15 @@ mod live {
             title: "Copy Library Draft",
             summary: "Create a derivative draft under a fresh item identity using the same editor Edit copy action.",
             params: &[Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument }],
+        },
+        WindowCommand {
+            id: "app.library_apply_local_footprint",
+            title: "Apply Local Footprint Variant",
+            summary: "Apply a forked footprint draft to its part instance. Runs in one project undo step and returns to the layout.",
+            params: &[
+                Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Current authoring document revision", required: true, kind: Kind::LibraryRevision },
+            ],
         },
         WindowCommand {
             id: "app.library_fork_selected",
@@ -1341,7 +1405,17 @@ mod live {
                     name: "filter",
                     summary: "Render pane visibility filter",
                     required: true,
-                    kind: Kind::Choice(&["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating", "layout_copper_colors"]),
+                    kind: Kind::Choice(&[
+                        "substrate",
+                        "tracks",
+                        "pours",
+                        "smd",
+                        "through_hole",
+                        "vias",
+                        "components",
+                        "plating",
+                        "layout_copper_colors",
+                    ]),
                 },
                 Param { name: "visible", summary: "Whether to show the category or use layout colors", required: true, kind: Kind::Bool },
             ],
@@ -1441,6 +1515,36 @@ mod live {
                     required: false,
                     kind: Kind::Object,
                 },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_ratsnest_class",
+            title: "Net Class Ratsnest Visibility",
+            summary: "Hide or show one net class's ratsnest lines in this PCB view, show only that class's, or show every class's again while keeping per-class colors. DRC, copper and connectivity are unchanged; no project data or undo.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "action",
+                    summary: "hide, show, only (hide every other net class) or all (clear the class visibility filter)",
+                    required: true,
+                    kind: Kind::Choice(&["hide", "show", "only", "all"]),
+                },
+                Param {
+                    name: "class",
+                    summary: "Defined net-class UUID in this project; required except for all",
+                    required: false,
+                    kind: Kind::Object,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_ratsnest_class_color",
+            title: "Net Class Ratsnest Color",
+            summary: "Set or reset one net class's ratsnest color in this PCB view, stored in the view setup separate from design data. DRC, copper and undo are unchanged.",
+            params: &[
+                VIEW,
+                Param { name: "class", summary: "Defined net-class UUID in this project", required: true, kind: Kind::Object },
+                Param { name: "color", summary: "Opaque #RRGGBB or null to use the default ratsnest color", required: true, kind: Kind::Color },
             ],
         },
         WindowCommand {
@@ -1581,6 +1685,15 @@ mod live {
                 setting("graphics", "Select board graphics, or schematic lines and rectangles", Kind::Bool),
                 setting("collapsed", "Collapse the filter card", Kind::Bool),
                 setting("open", "Show the filter card", Kind::Bool),
+            ],
+        },
+        WindowCommand {
+            id: "view.go_to_part_or_pin",
+            title: "Go to Part or Pin",
+            summary: "Select and center a part or pad in a PCB Layout view without editing the board.",
+            params: &[
+                VIEW,
+                Param { name: "query", summary: "Part reference or reference-pad, e.g. U1 or U1-6", required: true, kind: Kind::Text(80) },
             ],
         },
         WindowCommand {
@@ -1876,6 +1989,42 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "file.versions",
+            title: "Version History",
+            summary: "Open Version History on its Local History tab. Local History lists the versions that earlier saves of the open project replaced, kept on this computer without Git: poll inspect_editor's `versions.local` until `busy` is false, then read `versions.local.versions` or `versions.local.error`. Git History lists the commits and tags of the Git repository that changed the saved project, newest first: poll `versions` until `busy` is false, then read `versions.versions` or `versions.error`, which explains why there is no list when Git is missing, the project is not in a repository or not saved.",
+            params: &[],
+        },
+        WindowCommand {
+            id: "file.restore_local_version",
+            title: "Restore Local Version as Copy",
+            summary: "Write a version from Local History as a separate project at an unused destination, as Restore as Copy does. The open project and its files are not changed. Version History shows its Local History tab while the copy is written; poll inspect_editor's `versions.local` until `busy` is false, then read `copied` or `error`. Each listed version's `copy_to` is the destination Restore as Copy would use.",
+            params: &[
+                Param {
+                    name: "id",
+                    summary: "The version ID, as `versions.local.versions` lists it after file.versions",
+                    required: true,
+                    kind: Kind::Text(64),
+                },
+                Param {
+                    name: "destination",
+                    summary: "Absolute path of the new project folder or .pc archive; it must not exist yet",
+                    required: true,
+                    kind: Kind::Path,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "file.restore_version",
+            title: "Restore Version",
+            summary: "Replace the open project's content with a version from its Git repository, in one undo step. The saved files stay as they are until the next save. Version History is open while the version is read. Keep `version_restore.operation.id` from this command's reply, which carries inspect_editor unless `inspect` is false, and poll until `version_restore.last.id` equals it: `last.status` is `done` with the new `revision`, or `failed` or `cancelled` with the `error`. A greater `last.id` means a later restore replaced the result.",
+            params: &[Param {
+                name: "commit",
+                summary: "The full commit ID, as inspect_editor lists it after file.versions",
+                required: true,
+                kind: Kind::Text(64),
+            }],
+        },
+        WindowCommand {
             id: "file.open",
             title: "Open",
             summary: "Open a project folder, entry point or .pc archive in place of the current project, as File › Open does without the picker. Refused while the current project has unsaved changes. Keep the reply's file.operation.id and poll inspect_editor: read file.last.status only when file.last.id equals it; a greater file.last.id means a later job replaced the result, which is then unavailable.",
@@ -1892,10 +2041,24 @@ mod live {
             summary: "Open an unsaved copy of a bundled example project in place of the current one, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
             params: &[Param {
                 name: "example",
-                summary: "The example's stable ID: sensor-node or dual-led",
+                summary: "The example's stable ID: sensor-node, dual-led or stm32-led-controller",
                 required: true,
                 kind: Kind::Choice(crate::example_projects::IDS),
             }],
+        },
+        WindowCommand {
+            id: "file.new_from_template",
+            title: "New from Template",
+            summary: "Start a new unsaved project from any saved project in place of the current one, as File › New from Template does. The copy has its own project ID, the given name and empty Revision and Date parameters; everything else is as in the template, whose files are only read. Set parameters with parameter.set and save with file.save_as. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
+            params: &[
+                Param {
+                    name: "path",
+                    summary: "Absolute path of the template's project folder, entry point or archive",
+                    required: true,
+                    kind: Kind::Path,
+                },
+                Param { name: "name", summary: "The new project's name", required: true, kind: Kind::Text(200) },
+            ],
         },
         WindowCommand {
             id: "file.import_kicad",
@@ -1989,7 +2152,7 @@ mod live {
                 .filter(|choice| choice.source != pcbcraft_chrome::canvas_scheme_picker::Source::Follow)
                 .map(|choice| json!({"id": choice.id, "name": choice.name, "dark": choice.dark, "saved": choice.source == pcbcraft_chrome::canvas_scheme_picker::Source::Saved}))
                 .collect::<Vec<_>>(),
-            "canvas_scheme_file": pcbcraft_chrome::canvas_scheme::to_value(preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark())),
+            "canvas_scheme_file": pcbcraft_chrome::canvas_scheme::to_value(&preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark())),
             "themes": pcbcraft_chrome::theme_picker::choices(&preferences.custom_themes, true)
                 .into_iter()
                 .filter(|choice| choice.source != pcbcraft_chrome::theme_picker::Source::Mode)
@@ -2204,6 +2367,7 @@ mod live {
         json!({
             "browser": if board { view.board.browser_collapsed } else { panels.browser_collapsed },
             "nets": panels.nets_collapsed,
+            "comments": panels.comments_collapsed,
             "properties": if board { view.board.properties_collapsed } else { view.schematic.properties.collapsed },
             "selection_filters": view.filters_collapsed,
         })
@@ -2238,7 +2402,7 @@ mod live {
                     "views": host.layout.views().iter().map(|view| view.0).collect::<Vec<_>>(),
                     "focused_view": host.focused.0,
                     "split": host.split(),
-                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "properties":panels.properties,
+                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "comments": panels.comments, "properties":panels.properties,
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
@@ -2302,7 +2466,7 @@ mod live {
                             .map(|board|board.layers().iter().filter(|layer|layer.purpose==pcbcraft_engine::board::setup::LayerPurpose::Copper)
                                 .map(|layer|json!({"layer":layer.id,"color":crate::board_appearance::hex(app.board_appearance.color(board,layer)),"overridden":app.board_appearance.overridden(board.target,&layer.id.to_string())})).collect::<Vec<_>>()),
                         "drawing_selection": view.board.drawing.selected,
-                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle",crate::board_drawing::Tool::Code=>"code"}),
+                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle",crate::board_drawing::Tool::Circle=>"circle",crate::board_drawing::Tool::Arc=>"arc",crate::board_drawing::Tool::Code=>"code"}),
                     })),
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
@@ -2317,9 +2481,28 @@ mod live {
                 entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    // The armed routing tool, as `drawing_tool` names the drawing one: `track`
+                    // (Route › Track), `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+                    let tracks = &view.board.tracks;
+                    entry["board"]["route_tool"] = json!(if tracks.pair.tool {
+                        Some("pair")
+                    } else if tracks.bundle.tool {
+                        Some("track_group")
+                    } else if tracks.radius.active {
+                        Some(if tracks.radius.guided { "follow_circle" } else { "radius" })
+                    } else if tracks.via_tool {
+                        Some("via")
+                    } else {
+                        tracks.tool.then_some("track")
+                    });
                     // `only` lists the nets still drawn; otherwise `nets` lists the hidden ones.
                     entry["board"]["ratsnest_nets"] =
                         json!({"only": view.board.ratsnest_nets.only(), "nets": view.board.ratsnest_nets.nets()});
+                    entry["board"]["ratsnest_classes"] = json!({
+                        "only": view.board.ratsnest_classes.only(),
+                        "classes": view.board.ratsnest_classes.classes(),
+                        "colors": view.board.ratsnest_classes.colors_hex(),
+                    });
                     entry["board"]["selected_straight_track"] = json!(view.board.target
                         .and_then(|target| app.session.project()?.board_view(target))
                         .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
@@ -2356,6 +2539,11 @@ mod live {
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
         inspection["view_presets"] = app.view_presets.inspect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            inspection["versions"] = app.inspect_versions();
+            inspection["version_restore"] = app.inspect_version_restores();
+        }
         // The dialog report is desktop-only, like live control; the browser build reports null.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2690,6 +2878,18 @@ mod live {
                         .transpose()?;
                     self.set_ratsnest_net(view, params["action"].as_str().unwrap_or_default(), net)?;
                 }
+                ("view.set_ratsnest_class", Some((view, _)), _) => {
+                    let class = params
+                        .get("class")
+                        .map(|class| uuid::Uuid::parse_str(class.as_str().unwrap_or_default()).map_err(|_| "Expected a net-class UUID"))
+                        .transpose()?;
+                    self.set_ratsnest_class(view, params["action"].as_str().unwrap_or_default(), class)?;
+                }
+                ("view.set_ratsnest_class_color", Some((view, _)), _) => {
+                    let class = uuid::Uuid::parse_str(params["class"].as_str().unwrap_or_default()).map_err(|_| "Expected a net-class UUID")?;
+                    let rgb = params["color"].as_str().map(crate::board_appearance::parse_color).transpose()?;
+                    self.set_ratsnest_class_color(view, class, rgb)?;
+                }
                 ("view.set_net_names_visibility", Some((view, _)), _) => {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
@@ -2784,6 +2984,7 @@ mod live {
                     self.views.sync(&self.session);
                 }
                 ("view.set_panel_position", Some((view, _)), _) => self.set_panel_position(view, params)?,
+                ("view.go_to_part_or_pin", Some((view, _)), _) => self.go_to_part_or_pin(view, params["query"].as_str().unwrap_or_default())?,
                 ("view.locate_track", Some((view, _)), _) => {
                     let project = self.session.project().ok_or("Open a project first.")?;
                     let board = project.resolve_board(params["board"].as_str()).map_err(|error| error.to_string())?;
@@ -2921,6 +3122,7 @@ mod live {
                         Some("parts") => Panel::Parts,
                         Some("properties") => Panel::Properties,
                         Some("selection_filters") => Panel::Filters,
+                        Some("comments") => Panel::Comments,
                         _ => Panel::Nets,
                     };
                     let open = params.get("open").and_then(Value::as_bool);
@@ -3007,6 +3209,12 @@ mod live {
                     }
                 }
                 ("file.close", _, _) => self.request_close_document(ctx)?,
+                ("file.versions", _, _) => self.show_versions(ctx)?,
+                ("file.restore_version", _, _) => self.restore_version(params["commit"].as_str().unwrap_or_default(), ctx)?,
+                ("file.restore_local_version", _, _) => {
+                    let destination = std::path::PathBuf::from(params["destination"].as_str().unwrap_or_default());
+                    self.restore_local_version(params["id"].as_str().unwrap_or_default(), destination, ctx)?
+                }
                 ("file.save", _, _) => {
                     if self.session.project().is_none() {
                         return Err("No project is open.".to_owned());
@@ -3045,6 +3253,20 @@ mod live {
                     let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
                     let board = params["board"].as_str().map(std::path::PathBuf::from);
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
+                }
+                ("file.new_from_template", _, _) => {
+                    // As with file.open, a live client saves first instead of answering the GUI's question.
+                    if self.files.dirty(&self.session) {
+                        return Err(
+                            "The open project has unsaved changes. Save them first, or discard them in the editor, before starting a new project."
+                                .to_owned(),
+                        );
+                    }
+                    let template = crate::project_files::Template::Path(params["path"].as_str().unwrap_or_default().into());
+                    let name = params["name"].as_str().unwrap_or_default().to_owned();
+                    self.files.start_from_template(template, name, None, self.session.revision(), ctx)?;
+                    self.message = None;
+                    self.file_notice = None;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 (crate::kicad_import_ui::CLOSE_REPORT, _, _) => self.close_kicad_import_report()?,

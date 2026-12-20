@@ -8,6 +8,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     SET_SYMBOL_FIELDS,
     schematic::{Point, SymbolDefinition},
+    selection::Selection,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -16,6 +17,8 @@ pub(crate) mod fields;
 #[derive(Debug)]
 pub(super) struct State {
     draft: Option<Edit>,
+    /// The active label, note or drawing inspector compares its fields with the model each pass.
+    pub(super) changed_inspector: Option<(ViewInput, Selection)>,
     pub(super) collapsed: bool,
     pub(super) net_draft: Option<crate::net_labels::Edit>,
     pub(super) text_draft: Option<crate::sheet_text::Edit>,
@@ -26,10 +29,23 @@ pub(super) struct State {
     pub(super) rect: Rect,
 }
 
+impl State {
+    /// Selection can change without advancing the input epoch or repainting a hidden panel.
+    pub(super) fn has_pending_edit(&self, source: ViewInput, selection: &Selection) -> bool {
+        self.changed_inspector.as_ref().is_some_and(|(input, owner)| *input == source && owner == selection)
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|edit| edit.source == source && selection.single_symbol() == Some(edit.symbol.as_str()) && edit.changed())
+            || self.wire_appearance.as_ref().is_some_and(|edit| edit.has_pending_edit(source, selection))
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
             draft: None,
+            changed_inspector: None,
             collapsed: false,
             net_draft: None,
             text_draft: None,
@@ -87,6 +103,7 @@ enum Tab {
 enum LibraryAction {
     EditCopy,
     EditLibrary,
+    PackageModel,
     Sources,
 }
 
@@ -259,6 +276,9 @@ impl PcbApp {
         let properties = &mut self.views.active.schematic.properties;
         if properties.graphic_draft.as_ref().is_some_and(|draft| Some(draft.graphic_id()) != selected) {
             properties.graphic_draft = None;
+            if properties.changed_inspector.as_ref().is_some_and(|(_, owner)| owner.single_graphic().is_some()) {
+                properties.changed_inspector = None;
+            }
         }
     }
 
@@ -266,9 +286,14 @@ impl PcbApp {
     /// controls with a read-only summary, preserving clearance without competing field editors.
     pub(super) fn selection_properties(&mut self, ui: &mut Ui, canvas: Rect, area: Rect) -> Rect {
         if !self.properties_open || (area.width() < 600.0 && self.parts.open) {
-            self.views.active.schematic.properties.rect = Rect::NOTHING;
+            let properties = &mut self.views.active.schematic.properties;
+            if let Some(inspector) = &mut properties.wire_appearance {
+                inspector.clear_width_focus();
+            }
+            properties.rect = Rect::NOTHING;
             return Rect::NOTHING;
         }
+        self.views.active.schematic.properties.changed_inspector = None;
         let nets_selected =
             crate::net_appearance::has_net_selection(self.session.project(), self.views.active.target(), &self.views.active.schematic.selection);
         if !nets_selected {
@@ -652,6 +677,19 @@ impl PcbApp {
                     chrome::group(ui, "Library actions", |ui| {
                         let pending = "Apply or cancel pending property changes before opening library actions.";
                         let refusal = if can_choose { library_refusal.as_deref() } else { Some(pending) };
+                        if !crate::IN_BROWSER
+                            && project
+                                .as_deref()
+                                .and_then(|p| p.component(p.symbol(&edit.symbol)?))
+                                .and_then(|c| c.part.as_ref())
+                                .is_some_and(|p| p.package.is_some())
+                            && pcbcraft_chrome::controls::named_button(ui, can_choose, "Edit package 3D model…", format!("{scope}:package_model"))
+                                .on_disabled_hover_text(pending)
+                                .on_hover_text("Open the generic part in Parts Library. Read-only parts open as copies.")
+                                .clicked()
+                        {
+                            library_action = Some(LibraryAction::PackageModel);
+                        }
                         if crate::library_editors::placed::properties_button(ui, pcbcraft_engine::authoring::Kind::Symbol, &scope, refusal) {
                             library_action = Some(LibraryAction::EditLibrary);
                         }
@@ -720,6 +758,12 @@ impl PcbApp {
                     LibraryAction::EditCopy => {
                         self.select(pcbcraft_engine::selection::Selection::one_symbol(edit.symbol.clone()));
                         if let Err(error) = self.fork_library_selection(pcbcraft_engine::authoring::Kind::Symbol) {
+                            edit.refuse(error);
+                            self.dialog = Dialog::EditFields(Box::new(edit));
+                        }
+                    }
+                    LibraryAction::PackageModel => {
+                        if let Err(error) = self.edit_placed_package(ctx, &edit.component) {
                             edit.refuse(error);
                             self.dialog = Dialog::EditFields(Box::new(edit));
                         }

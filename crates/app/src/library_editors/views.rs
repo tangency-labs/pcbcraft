@@ -233,6 +233,17 @@ impl PcbApp {
             }
         }
     }
+    /// Check the presentation of each live pane, not closed panes retained for property fields.
+    pub(crate) fn has_library_gesture(&self) -> bool {
+        self.views.hosts.values().flat_map(|host| host.layout.visible_views()).any(|view| {
+            let Some(doc) = self.views.view(view).and_then(|v| self.library_editors.documents.get(&v.definition?)) else { return false };
+            if doc.bound_view == Some(view) {
+                doc.tool.has_pending_input()
+            } else {
+                doc.presentations.get(&view).is_some_and(|state| state.tool.has_pending_input())
+            }
+        })
+    }
     /// Drop pointer previews across focus/layout transitions without discarding property fields.
     pub(crate) fn cancel_library_gestures(&mut self) {
         for doc in self.library_editors.documents.values_mut() {
@@ -435,6 +446,10 @@ impl PcbApp {
         let array = std::mem::take(&mut doc.array_requested).then(|| editing::ArrayDraft::new(id, view, doc));
         let courtyard_dialog = std::mem::take(&mut doc.courtyard_requested).then(|| courtyard::CourtyardDraft::new(id, view, doc));
         let land_pattern_dialog = std::mem::take(&mut doc.land_pattern_requested).then(|| land_pattern::Draft::new(id, doc));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(import) = doc.model_requested.take() {
+            self.message = self.begin_footprint_model(ui.ctx(), id, import).err();
+        }
         if let Some(array) = array {
             self.dialog = Dialog::LibraryArray(Box::new(array));
         } else if let Some(draft) = courtyard_dialog {

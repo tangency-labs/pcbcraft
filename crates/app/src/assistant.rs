@@ -35,6 +35,12 @@ use serde::{Deserialize, Serialize};
 use chat::{Chat, Item, State};
 use settings::Settings;
 
+/// The main workspace supplies the panel bounds and the desktop decoration policy.
+pub(super) struct Workspace {
+    pub bounds: Rect,
+    pub integrated_titlebar: bool,
+}
+
 /// Longest tool input or output shown on its card.
 const MAX_TOOL_DETAIL: usize = 2000;
 
@@ -227,7 +233,7 @@ impl Assistant {
     pub(super) fn show(
         &mut self,
         ctx: &Context,
-        workspace: Option<Rect>,
+        workspace: Option<Workspace>,
         session: &Session,
         can_edit: bool,
         has_document: bool,
@@ -247,7 +253,7 @@ impl Assistant {
             self.connect_on_first_frame = false;
             self.connect(ctx);
         }
-        let Some(workspace) = workspace else {
+        let Some(Workspace { bounds: workspace, integrated_titlebar }) = workspace else {
             self.release_focus(ctx);
             self.window_placed = false;
             return;
@@ -261,7 +267,7 @@ impl Assistant {
                 }
                 None
             }
-            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document, keymap),
+            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document, keymap, integrated_titlebar),
             Visibility::Open => {
                 let mut dock = self.dock;
                 let (action, rect) = chrome::drawer(ctx, workspace, &mut dock, self.connection_status(), |ui| {
@@ -286,9 +292,18 @@ impl Assistant {
         can_edit: bool,
         has_document: bool,
         keymap: &crate::keymap::Keymap,
+        integrated_titlebar: bool,
     ) -> Option<chrome::Action> {
         let title = session.project().map_or_else(|| "Assistant".to_owned(), |p| format!("{} — Assistant", p.name));
-        let mut builder = egui::ViewportBuilder::default().with_title(title).with_app_id(crate::APP_ID).with_min_inner_size([320.0, 320.0]);
+        let builder = egui::ViewportBuilder::default().with_title(title).with_app_id(crate::APP_ID).with_min_inner_size([320.0, 320.0]);
+        // Embedded egui windows use the default title bar as their drag handle.
+        let mut builder = if ctx.embed_viewports() {
+            builder
+        } else if integrated_titlebar {
+            crate::desktop_window_chrome(builder)
+        } else {
+            builder.with_decorations(true)
+        };
         if !self.window_placed {
             builder = match self.window_place {
                 Some((position, size)) => builder.with_position(position).with_inner_size(size),
@@ -318,7 +333,9 @@ impl Assistant {
                 self.panel_rect = Some(ui.max_rect());
             }
             let status = self.connection_status();
-            chrome::window(ui, status, |ui| self.panel(ui, session, can_edit, has_document))
+            chrome::window(ui, status, integrated_titlebar && class != egui::ViewportClass::EmbeddedWindow, |ui| {
+                self.panel(ui, session, can_edit, has_document)
+            })
         })
     }
 
@@ -558,6 +575,11 @@ impl Assistant {
     /// Whether the chat is answering a message, so its tool calls may run.
     pub(crate) fn turn_open(&self) -> bool {
         self.chat.turn_open()
+    }
+
+    /// Chat can connect even when the local endpoint fails to start.
+    pub(crate) fn connected(&self) -> bool {
+        self.chat.connected()
     }
 
     /// The chat endpoint's current request generation, if it is running.
@@ -1251,6 +1273,40 @@ mod chat_tests {
         PermissionOption { id: id.to_owned(), name: id.to_owned(), kind: kind.to_owned() }
     }
 
+    // Isolate the process-wide logger and force tempdir creation to fail before bind.
+    #[cfg(unix)]
+    #[test]
+    fn diagnostics_revoke_preview_before_assistant_workdir_failure() {
+        const CHILD: &str = "PCBCRAFT_TEST_ASSISTANT_WORKDIR_FAILURE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("TMPDIR", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let _guard = crate::diagnostics::start(None, None, None);
+        let valid = crate::diagnostics::preview_validity();
+        assert!(valid());
+        let mut chat = Chat::default();
+        chat.connect(&egui::Context::default(), entry());
+        assert!(matches!(chat.state, State::Failed(ref msg) if msg.contains("working folder")));
+        assert!(!valid());
+    }
+
+    #[test]
+    fn diagnostics_restrict_history_for_chat_without_endpoint() {
+        let mut app = PcbApp::default();
+        app.assistant.chat.attach(Box::new(Fake(Arc::default())), entry());
+        assert!(app.assistant.generation().is_none());
+        assert!(app.assistant.connected());
+        app.assistant.chat.disconnect();
+        assert!(!app.assistant.connected());
+    }
+
     /// The window, the scripted agent and the chat endpoint's port and token file.
     type Fixture = (Harness<'static, PcbApp>, Arc<Mutex<Script>>, (u16, std::path::PathBuf));
 
@@ -1299,11 +1355,20 @@ mod chat_tests {
         params: Value,
         answer: Option<&str>,
     ) -> Result<Value, pcbcraft_mcp::Failure> {
+        bridge_call(harness, endpoint, "engine.execute", json!({"command": command, "params": params, "inspect": false}), answer)
+    }
+
+    fn bridge_call(
+        harness: &mut Harness<'_, PcbApp>,
+        endpoint: &(u16, std::path::PathBuf),
+        method: &str,
+        params: Value,
+        answer: Option<&str>,
+    ) -> Result<Value, pcbcraft_mcp::Failure> {
         thread::scope(|scope| {
-            let request = json!({"command": command, "params": params, "inspect": false});
             let worker = scope.spawn(move || {
                 let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(30);
-                remote.call("engine.execute", request)
+                remote.call(method, params)
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut answered = answer.is_none();
@@ -1318,7 +1383,7 @@ mod chat_tests {
                 }
                 thread::sleep(Duration::from_millis(2));
             }
-            assert!(worker.is_finished(), "the chat endpoint did not answer {command}");
+            assert!(worker.is_finished(), "the chat endpoint did not answer {method}");
             // Draw what the answer changed, such as the edit's note.
             harness.run_steps(2);
             worker.join().unwrap_or_else(|_| Err("worker panicked".into()))
@@ -1495,6 +1560,41 @@ mod chat_tests {
         assert_eq!(reset.code(), "cancelled");
         assert!(reset.message().contains("did not run"), "{reset}");
         assert_eq!(harness.state().session.revision(), revision);
+        Ok(())
+    }
+
+    /// Ending the reply releases even an uncollected design check. A later reply may start its
+    /// own check, but cannot collect the previous reply's report.
+    #[test]
+    fn design_check_tickets_retire_when_the_assistant_turn_ends() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut harness, script, endpoint) = harness_with_agent()?;
+        let session = &mut harness.state_mut().session;
+        session.apply("pcb.create_board", &json!({"expected_revision":session.revision()}))?;
+        let revision = session.revision();
+        let snapshot = session.snapshot().ok_or("missing project")?;
+        let inspected = session.inspect();
+        let method = pcbcraft_mcp::design_check::METHOD;
+        open_turn(&mut harness);
+        for reason in ["cancelled", "end_turn"] {
+            let started = bridge_call(&mut harness, &endpoint, method, json!({"action":"start"}), None)?;
+            assert_eq!(started["state"], "running");
+            let poll = json!({"action":"poll","job":started["job"].as_str().ok_or("missing ticket")?});
+            if reason == "cancelled" {
+                harness.state_mut().assistant.chat.stop();
+                harness.run_steps(4);
+                assert!(harness.state().remote_check.idle());
+            }
+            push(&script, Event::TurnEnded { reason: reason.to_owned() });
+            harness.run_steps(4);
+            assert!(harness.state().remote_check.idle());
+            assert_eq!(bridge_call(&mut harness, &endpoint, method, poll.clone(), None).unwrap_err().code(), "cancelled");
+            open_turn(&mut harness);
+            assert_eq!(bridge_call(&mut harness, &endpoint, method, poll, None).unwrap_err().code(), "not_found");
+        }
+        let session = &harness.state().session;
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().ok_or("missing project after check")?));
+        assert_eq!(session.inspect(), inspected);
         Ok(())
     }
 

@@ -60,7 +60,7 @@ impl PcbApp {
 
     /// The focused view's selected track segments, without vias or stale ids, in board order.
     /// Lazy, so the ribbon's enable check can stop at the second match.
-    fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+    pub(super) fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
         let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target));
         let tracks = board.map_or(&[][..], |board| board.tracks());
         self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
@@ -336,6 +336,15 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
+        let straighten = RibbonTool {
+            icon: ToolIcon::Track,
+            label: "Straighten Tracks…",
+            description: "Remove detours and needless corners from the selected tracks",
+            shortcut: "",
+            enabled: idle && !editing && !self.views.active.board.tracks.committing() && self.selected_track_ids().next().is_some(),
+            active: matches!(self.dialog, Dialog::StraightenTracks(_)),
+            menu_check: None,
+        };
         let count = self.views.active.board.selection.len();
         let aligns: Vec<RibbonTool> = ALIGNMENTS
             .iter()
@@ -376,17 +385,28 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([circle, swap, tidy]).collect();
+        let copy_layout = RibbonTool {
+            icon: ToolIcon::Sheet,
+            label: "Copy Layout to Matching Blocks…",
+            description: "Place and route the copies of the selected block like the block itself",
+            shortcut: "",
+            enabled: enabled && !editing && count > 0,
+            active: matches!(self.dialog, Dialog::CopyLayout(_)),
+            menu_check: None,
+        };
+        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
             Some(2) => self.views.active.board.flip_requested = true,
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
-            Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
-            Some(index) if index == 5 + ALIGNMENTS.len() => self.begin_arrange_circle(),
-            Some(index) if index == 6 + ALIGNMENTS.len() => self.swap_footprints(),
-            Some(index) if index == 7 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(5) => self.begin_straighten_tracks(),
+            Some(index) if (6..6 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 6].1),
+            Some(index) if index == 6 + ALIGNMENTS.len() => self.begin_arrange_circle(),
+            Some(index) if index == 7 + ALIGNMENTS.len() => self.swap_footprints(),
+            Some(index) if index == 8 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(index) if index == 9 + ALIGNMENTS.len() => self.begin_copy_layout(),
             _ => {}
         }
     }
@@ -396,7 +416,9 @@ impl PcbApp {
         let project = self.session.project();
         let enabled = project.and_then(|project| project.board_target()).is_some();
         let board = project.and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)));
-        let can_pour = !self.views.active.board.editing_footprint() && board.is_some_and(|board| !board.zones().is_empty());
+        let can_pour = !self.views.active.board.editing_footprint()
+            && !crate::board_clipboard::shows_earlier(&self.views.active.board)
+            && board.is_some_and(|board| !board.zones().is_empty());
         let fill_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_POUR_COPPER);
         let unfill_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_REMOVE_POURS);
         let tools = [
@@ -438,24 +460,39 @@ impl PcbApp {
             },
             self.output_setup_tool(),
         ];
-        match workspace::ribbon_group(ui, "Board", &tools) {
+        let menu = [RibbonTool {
+            icon: ToolIcon::Annotate,
+            label: "Renumber by position…",
+            description: "Preview and apply schematic reference renumbering in board order",
+            shortcut: "",
+            enabled: enabled
+                && self.views.active.input(&self.session).is_some()
+                && !self.views.active.board.editing_footprint()
+                && crate::board_renumber::source_available(&self.views.active),
+            active: matches!(self.dialog, Dialog::BoardRenumber(_)),
+            menu_check: None,
+        }];
+        match workspace::ribbon_group_with_menu(ui, "Board", &tools, &menu) {
             Some(0) => self.message = self.begin_board_update(self.views.active.id()).err(),
             Some(1) => self.begin_board_setup(self.views.active.id()),
             Some(2) => self.refill_zones(ui.ctx()),
             Some(3) => self.unfill_zones(ui.ctx()),
             Some(4) => self.begin_output_setup(),
+            Some(5) => self.message = self.begin_board_renumber(self.views.active.id()).err(),
             _ => {}
         }
     }
 
-    /// Tracks and vias share layer and dimension controls. Unfinished differential-pair and
-    /// length-tuning tools stay disabled in the shared Route menu.
+    /// Tracks and vias share layer and dimension controls. Route › Pair arms the differential
+    /// pair tool from the group's menu; the unfinished length-tuning tool stays disabled there.
     fn board_route_tools(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
         let editing = self.views.active.board.editing_footprint();
         let planned =
             |icon, label, description| RibbonTool { icon, label, description, shortcut: "", enabled: false, active: false, menu_check: None };
         let route_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE);
+        let pair_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_PAIR);
+        let group_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_GROUP);
         let via_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_VIA);
         let tools = [
             RibbonTool {
@@ -505,7 +542,25 @@ impl PcbApp {
                 active: self.views.active.board.tracks.radius.active && !self.views.active.board.tracks.radius.guided,
                 menu_check: None,
             },
-            planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"),
+            RibbonTool {
+                icon: ToolIcon::Pair,
+                label: "Pair",
+                description: "Route differential pairs on the active copper layer",
+                shortcut: &pair_shortcut,
+                // A finished route still being applied keeps the tool as it is, as the shortcut does.
+                enabled: enabled && self.can_route() && !editing && !self.views.active.board.tracks.committing(),
+                active: self.views.active.board.tracks.pair.tool,
+                menu_check: None,
+            },
+            RibbonTool {
+                icon: ToolIcon::TrackGroup,
+                label: "Track group",
+                description: "Route several nets side by side on the active copper layer",
+                shortcut: &group_shortcut,
+                enabled: enabled && self.can_route() && !editing && !self.views.active.board.tracks.committing(),
+                active: self.views.active.board.tracks.bundle.tool,
+                menu_check: None,
+            },
             planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
         ];
         match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
@@ -520,6 +575,8 @@ impl PcbApp {
             }
             Some(3) => self.start_circle_route(),
             Some(4) => self.start_radius_route(),
+            Some(5) => self.start_route_pair(),
+            Some(6) => self.start_route_group(),
             _ => {}
         }
     }
@@ -653,11 +710,11 @@ impl PcbApp {
                     crate::board_drawing::can_draw(board, self.views.active.board.active_layer.as_deref(), &self.views.active.board.hidden_layers)
                 },
             );
-        let has_silkscreen = self
+        let can_curve = self
             .session
             .project()
-            .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
-            .is_some_and(crate::board_code::available);
+            .and_then(|p| self.views.active.board.target.and_then(|t| p.board_view(t)))
+            .is_some_and(|b| crate::board_drawing::outline_active(b, self.views.active.board.active_layer.as_deref()));
         let outline = [
             RibbonTool {
                 icon: ToolIcon::Line,
@@ -678,20 +735,32 @@ impl PcbApp {
                 menu_check: None,
             },
             RibbonTool {
-                icon: ToolIcon::Grid,
-                label: "QR code",
-                description: "Place a QR code on silkscreen",
+                icon: ToolIcon::Circle,
+                label: "Circle",
+                description: "Draw circle on Board Outline",
                 shortcut: "",
-                enabled: enabled && has_silkscreen && !editing,
-                active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Code) || matches!(self.dialog, Dialog::Code(_)),
+                enabled: enabled && can_draw && can_curve && !editing,
+                active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Circle),
+                menu_check: None,
+            },
+            RibbonTool {
+                icon: ToolIcon::Shared("arc_center"),
+                label: "Arc",
+                description: "Draw arc by center, start and end direction",
+                shortcut: "",
+                enabled: enabled && can_draw && can_curve && !editing,
+                active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Arc),
                 menu_check: None,
             },
         ];
         let picked = workspace::ribbon_group(ui, "Draw", &outline);
-        if picked == Some(2) {
-            self.begin_code();
-        } else if let Some(index) = picked {
-            let tool = if index == 0 { crate::board_drawing::Tool::Lines } else { crate::board_drawing::Tool::Rectangle };
+        if let Some(index) = picked {
+            let tool = match index {
+                0 => crate::board_drawing::Tool::Lines,
+                1 => crate::board_drawing::Tool::Rectangle,
+                2 => crate::board_drawing::Tool::Circle,
+                _ => crate::board_drawing::Tool::Arc,
+            };
             let layer = self.views.active.board.active_layer.clone();
             self.views.active.board.tracks.cancel();
             self.views.active.board.measure.cancel();
@@ -703,16 +772,27 @@ impl PcbApp {
             .project()
             .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
             .and_then(|board| crate::board_outline_corners::default_target_drawing(board, self.views.active.board.drawing.selected.as_deref()));
-        let corners = [RibbonTool {
-            icon: ToolIcon::Chamfer,
-            label: "Chamfer",
-            description: "Chamfer corners of a board outline",
+        use pcbcraft_engine::board::drawing::CornerStyle;
+        let can_round = chamfer_target.as_ref().is_some_and(|d| {
+            self.session
+                .project()
+                .and_then(|p| p.board_view(self.views.active.board.target?))
+                .is_some_and(|v| crate::board_outline_corners::can_round(v, d))
+        });
+        let corners = [
+            (CornerStyle::Chamfer, ToolIcon::Chamfer, "Chamfer", "Chamfer corners of a board outline", chamfer_target.is_some()),
+            (CornerStyle::Round, ToolIcon::Fillet, "Round", "Round corners of a board outline", can_round),
+        ]
+        .map(|(style, icon, label, description, available)| RibbonTool {
+            icon,
+            label,
+            description,
             shortcut: "",
-            enabled: enabled && !editing && chamfer_target.is_some(),
-            active: matches!(self.dialog, Dialog::OutlineCorners(_)),
+            enabled: enabled && !editing && available,
+            active: matches!(&self.dialog, Dialog::OutlineCorners(e) if e.style==style),
             menu_check: None,
-        }];
-        if workspace::ribbon_group(ui, "Corners", &corners) == Some(0)
+        });
+        if let Some(index) = workspace::ribbon_group(ui, "Corners", &corners)
             && let Some(drawing) = chamfer_target
             && let Some(source) = self.views.active.input(&self.session)
         {
@@ -721,7 +801,29 @@ impl PcbApp {
             self.views.active.board.dimension.cancel();
             self.views.active.board.drawing.cancel();
             self.views.active.board.drawing.select(Some(drawing.id.to_string()));
-            self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: None });
+            self.begin_outline_corners(crate::board_outline_corners::OpenRequest {
+                style: if index == 1 { CornerStyle::Round } else { CornerStyle::Chamfer },
+                source,
+                drawing: drawing.id,
+                corners: None,
+            });
+        }
+        let has_silkscreen = self
+            .session
+            .project()
+            .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
+            .is_some_and(crate::board_code::available);
+        let silkscreen = [RibbonTool {
+            icon: ToolIcon::Grid,
+            label: "QR code",
+            description: "Place a QR code on silkscreen",
+            shortcut: "",
+            enabled: enabled && has_silkscreen && !editing,
+            active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Code) || matches!(self.dialog, Dialog::Code(_)),
+            menu_check: None,
+        }];
+        if workspace::ribbon_group(ui, "Silkscreen", &silkscreen) == Some(0) {
+            self.begin_code();
         }
         let import = [RibbonTool {
             icon: ToolIcon::Shared("import"),
@@ -770,7 +872,8 @@ impl PcbApp {
         }
     }
 
-    /// Analysis keeps physical checks board-gated; voltage drop opens on the addressed PCB view.
+    /// Analysis keeps physical checks board-gated; Matching Groups opens on the board's project
+    /// and voltage drop on the addressed PCB view.
     fn board_analyze_tab(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
         let view = self.views.active.id();
@@ -790,6 +893,15 @@ impl PcbApp {
                 description: "Edit net classes, assignments and board defaults.",
                 shortcut: "",
                 enabled: self.session.project().is_some(),
+                active: false,
+                menu_check: None,
+            },
+            RibbonTool {
+                icon: ToolIcon::Measure,
+                label: "Matching Groups",
+                description: "Match routed lengths of nets and differential pairs",
+                shortcut: "",
+                enabled: self.matching_groups_available(),
                 active: false,
                 menu_check: None,
             },
@@ -816,9 +928,10 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
-            Some(2) => self.begin_voltage_drop(view),
+            Some(2) => self.begin_matching_groups(),
+            Some(3) => self.begin_voltage_drop(view),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(3) => {
+            Some(4) => {
                 self.views.active.board.drc.cancel();
                 self.views.active.board.drc.open = false;
                 self.views.active.board.compare.close();
@@ -862,6 +975,8 @@ impl PcbApp {
         let reports = [
             self.bom_tool(),
             self.variants_tool(),
+            self.statistics_tool(),
+            self.fabrication_check_tool(),
             #[cfg(not(target_arch = "wasm32"))]
             RibbonTool {
                 icon: ToolIcon::SplitView,
@@ -876,15 +991,17 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Reports", &reports) {
             Some(0) => self.open_bom(),
             Some(1) => self.open_variants(),
+            Some(2) => self.open_statistics(),
+            Some(3) => self.open_fabrication_check(),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(2) => {
+            Some(4) => {
                 self.message = self.compare_board(ui.ctx(), view, None).err();
             }
             _ => {}
         }
     }
 
-    /// Expose setup, package review and saved output recipes from the PCB Layout workspace.
+    /// Expose setup, DXF export, package review and saved output recipes from the PCB Layout workspace.
     fn board_manufacture_tab(&mut self, ui: &mut Ui) {
         let board = self.views.active.board.target.map(|target| target.board);
         let setup_tool = self.output_setup_tool();
@@ -936,11 +1053,22 @@ impl PcbApp {
                 )
             })
             .collect();
-        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, review], &recipe_tools) {
+        let test_points = RibbonTool {
+            icon: ToolIcon::Pad,
+            label: "Test Points",
+            description: "Choose test points for many nets from existing pads and vias",
+            shortcut: "",
+            enabled: board.is_some() && matches!(self.dialog, Dialog::None | Dialog::TestPoints(_)),
+            active: matches!(self.dialog, Dialog::TestPoints(_)),
+            menu_check: None,
+        };
+        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, self.dxf_tool(), review, test_points], &recipe_tools) {
             Some(0) => self.begin_output_setup(),
-            Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
+            Some(1) => self.begin_dxf(),
+            Some(2) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
+            Some(3) => self.begin_choose_test_points(),
             Some(index) => {
-                if let Some((recipe, _, _, _)) = recipes.get(index - 2) {
+                if let Some((recipe, _, _, _)) = recipes.get(index - 4) {
                     self.export_fabrication_recipe(ui.ctx(), *recipe);
                 }
             }
@@ -973,7 +1101,7 @@ impl PcbApp {
                     kind: crate::board_outputs::Kind::Fabrication,
                 };
                 let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-                self.fabrication_exports.start(ctx, source, name, archive, directory)
+                self.fabrication_exports.start(ctx, source, name, archive, directory, self.preferences.open_manufacturing_after_export)
             });
         self.message = result.err();
     }
@@ -1037,6 +1165,39 @@ impl PcbApp {
             .project()
             .and_then(|project| board.target.and_then(|target| project.board_view(target)))
             .is_some_and(|view| crate::board_tracks::can_route(view, board.active_layer.as_deref(), &board.hidden_layers))
+    }
+
+    /// Arm Route › Pair (KiCad: 6) in the focused board view under the same conditions as the
+    /// route tool. Drawing, zone, measure and dimension tools are dropped first; the single-track
+    /// tool and any unfinished route are replaced. A finished route that is still being applied is
+    /// left to complete, and the tool does not change.
+    pub(super) fn start_route_pair(&mut self) {
+        if self.ready_to_route() {
+            self.views.active.board.tracks.start_pair();
+        }
+    }
+
+    /// Arm Route › Track group in the focused board view, as [`Self::start_route_pair`] does.
+    pub(super) fn start_route_group(&mut self) {
+        if self.ready_to_route() {
+            self.views.active.board.tracks.start_bundle();
+        }
+    }
+
+    /// Put other canvas tools of the focused board view away for a routing tool. False, with nothing
+    /// changed, where the board cannot be routed now.
+    fn ready_to_route(&mut self) -> bool {
+        if self.views.active.board.tracks.committing() {
+            return false;
+        }
+        if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route() {
+            return false;
+        }
+        self.views.active.board.drawing.cancel();
+        self.views.active.board.zones.cancel();
+        self.views.active.board.measure.cancel();
+        self.views.active.board.dimension.cancel();
+        true
     }
 
     /// Run the design rules check for the focused board view with the default rules, opening its
@@ -1367,7 +1528,7 @@ impl PcbApp {
         let Some(project) = view.board.target.and_then(|target| project.board_view(target)) else {
             return;
         };
-        let markers = view.board.drc.markers(view.board.target);
+        let markers = view.board.drc.markers(view.board.target, &self.session);
         let overlays = crate::board_canvas::Overlays {
             drc: &markers,
             counterparts: &counterparts,
@@ -1377,10 +1538,22 @@ impl PcbApp {
                 .reference_check
                 .location(&self.session, project.target, Self::reference_check_selection(view, project))
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+            test_points: match &self.dialog {
+                Dialog::TestPoints(edit) if edit.view == id => Some(edit),
+                _ => None,
+            },
+            straighten: match &self.dialog {
+                // A proposal made from an earlier project snapshot is not drawn.
+                Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {
+                    Some(edit)
+                }
+                _ => None,
+            },
             #[cfg(not(target_arch = "wasm32"))]
             compare: view.board.compare.overlay(project.target),
             read_only: false,
         };
+        let fixed = view.board.tracks.pair.fixed_count();
         let pick = ui
             .push_id(view.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {
@@ -1413,6 +1586,10 @@ impl PcbApp {
                 })
             })
             .inner;
+        let pair = &mut view.board.tracks.pair;
+        if pair.fixed_count() > fixed && pair.notice.take().is_some_and(|notice| self.message.as_ref() == Some(&notice)) {
+            self.message = None;
+        }
         if let Some(net) = pick.net_probe
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
@@ -1420,8 +1597,15 @@ impl PcbApp {
                 self.views.set_net_probe(id, &self.session, net.map(crate::net_highlight::Source::Board), self.preferences.selection_follow).err();
             self.repaint_editors(ui.ctx());
         }
-        // A successful context-menu ratsnest change clears a stale message, as the inspector does.
-        if pick.ratsnest_applied.is_some_and(|source| self.views.active.accepts(source, &self.session)) {
+        // A successful canvas action clears a stale message, as the inspector does.
+        if pick.clears_message.is_some_and(|source| self.views.active.accepts(source, &self.session)) {
+            self.message = None;
+        }
+        // A click accepted into an unfinished route clears only the tool's own earlier refusal.
+        if let Some((source, notice)) = &pick.clears_notice
+            && self.views.active.accepts(*source, &self.session)
+            && self.message.as_ref() == Some(notice)
+        {
             self.message = None;
         }
         if (pick.properties.is_some()
@@ -1499,6 +1683,8 @@ impl PcbApp {
                     // Only this tool's accepted creation renews its chosen net; unrelated edits
                     // leave the captured authority stale and cancel before another point starts.
                     self.views.active.board.zones.zone_source = self.views.active.input(&self.session);
+                } else if self.views.active.board.zones.reshape().is_some() {
+                    self.views.active.board.zones.cancel();
                 }
             }
             if let Some(mut edit) = pick.drawing_edit
@@ -1506,9 +1692,32 @@ impl PcbApp {
                 && let Some(target) = self.views.active.board.target
             {
                 edit.params["board"] = serde_json::json!(target.board);
+                // Select the new primitive so its dimension is immediately available.
+                let primitive = edit.id == pcbcraft_engine::ADD_DRAWING
+                    && edit.params["points"].as_array().is_some_and(|p| p.len() == 2)
+                    && self
+                        .session
+                        .project()
+                        .and_then(|p| p.board_view(target))
+                        .is_some_and(|b| crate::board_drawing::outline_active(b, edit.params["layer"].as_str()));
+                let existing = primitive.then(|| {
+                    self.session
+                        .project()
+                        .and_then(|p| p.board_view(target))
+                        .into_iter()
+                        .flat_map(|b| b.drawings())
+                        .map(|d| d.id)
+                        .collect::<std::collections::BTreeSet<_>>()
+                });
                 self.run(edit.id, &edit.params);
                 if self.message.is_some() {
                     edit.restore_rejected(&mut self.views.active.board.drawing);
+                } else if let Some(ids) = existing
+                    && let Some(board) = self.session.project().and_then(|p| p.board_view(target))
+                    && let Some(new) = board.drawings().into_iter().find(|d| !ids.contains(&d.id) && d.points.len() == 2)
+                {
+                    self.views.active.board.drawing.cancel();
+                    self.views.active.board.drawing.select(Some(new.id.to_string()));
                 }
             }
             if let Some(mut edit) = pick.track_edit

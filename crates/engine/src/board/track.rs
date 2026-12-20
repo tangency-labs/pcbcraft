@@ -80,7 +80,7 @@ impl DraggedTracks {
 mod arrays;
 pub(crate) mod chains;
 pub mod fanout;
-pub use fanout::FANOUT_PADS;
+pub use fanout::{ESCAPE_PADS, FANOUT_PADS};
 mod locks;
 mod loops;
 mod merge;
@@ -94,12 +94,17 @@ pub(in crate::board) mod profile_pieces;
 mod replace_path;
 pub use replace_path::REPLACE_TRACK_PATH;
 pub mod meander;
+mod straighten;
 mod tune;
+pub use straighten::STRAIGHTEN_TRACKS;
 pub use tune::TUNE_TRACK_LENGTH;
+mod tune_pair;
+pub use tune_pair::TUNE_PAIR_LENGTH;
 mod pair_route;
-pub use pair_route::ROUTE_PAIR;
+pub use pair_route::{BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead};
+pub(crate) use pair_route::{sideways_steps_schema, validate_sideways_steps};
 pub mod bundle_route;
-pub use bundle_route::ROUTE_BUNDLE;
+pub use bundle_route::{ROUTE_BUNDLE, bundle_span_nm};
 pub mod replacements;
 pub(in crate::board) use profile_connectivity::profile_pad_connections;
 /// A directly dragged segment retains its source UUID, layer and width.
@@ -155,7 +160,7 @@ pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
 pub(crate) use locks::protect_locked;
 pub use loops::LoopRemovalReport;
 #[cfg(test)]
-mod capacity_tests;
+pub(crate) mod capacity_tests;
 #[cfg(test)]
 mod lock_tests;
 #[cfg(test)]
@@ -406,7 +411,7 @@ pub struct CopperPresentation {
     pub net_gaps: BTreeMap<Uuid, NetGap>,
     /// Intent membership index behind each routed object's entry in `names`, so a caller can
     /// look up the persistent net of the same island without re-resolving it.
-    pub(crate) routed_members: BTreeMap<Uuid, usize>,
+    pub routed_members: BTreeMap<Uuid, usize>,
     /// The membership table that indexed `routed_members` when it was the accepted persistent
     /// memberships; `None` when board intent was empty and indices are raw net indices.
     pub(crate) accepted_intent: Option<super::via_nets::Memberships>,
@@ -1908,7 +1913,7 @@ impl CarryPass {
 /// overlapped one of their pads on the track's layer keeps its place on that pad; the rest of
 /// the track stretches. An end whose pad no longer reaches the track's layer, such as an SMD
 /// pad flipped to the other side, stays where it was. Only tracks that change are returned.
-fn carry(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>) -> Result<Vec<Track>, &'static str> {
+pub(super) fn carry(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>) -> Result<Vec<Track>, &'static str> {
     let old = carrying_lands(before, moved);
     if old.is_empty() {
         return Ok(Vec::new());
@@ -1943,6 +1948,23 @@ fn carrying_lands(view: BoardView<'_>, moved: &BTreeSet<String>) -> Vec<(Land, P
 /// group translation and the attached-arc refusal share this overlap policy.
 fn carrier(old: &[(Land, PadContour)], layer: Uuid, width_nm: i64, end: Point) -> Option<&Land> {
     old.iter().find(|(land, contour)| land.layers.contains(&layer) && contour.overlaps_segment(end, end, width_nm as f64 / 2.)).map(|(land, _)| land)
+}
+
+/// The pads of the `moved` footprints that each track end lies on, by footprint and pad name.
+/// Tracks that touch none are left out.
+pub(super) fn touched_pads(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTreeMap<Uuid, [BTreeSet<(String, String)>; 2]> {
+    if view.tracks().is_empty() || moved.is_empty() {
+        return BTreeMap::new();
+    }
+    let pads = carrying_lands(view, moved);
+    let at = |track: &Track, end: Point| {
+        let on = |(land, contour): &&(Land, PadContour)| {
+            land.layers.contains(&track.layer) && contour.overlaps_segment(end, end, track.width_nm as f64 / 2.)
+        };
+        pads.iter().filter(on).map(|(land, _)| land.key.clone()).collect::<BTreeSet<_>>()
+    };
+    let ends = |track: &Track| [at(track, track.start), at(track, track.end)];
+    view.tracks().iter().map(|track| (track.id, ends(track))).filter(|(_, ends)| ends.iter().any(|pads| !pads.is_empty())).collect()
 }
 
 /// Capture which track ends follow selected pads, outside pointer-motion frames.
@@ -2057,22 +2079,23 @@ impl Session {
 
     /// Run `pcb.add_tracks` through the shared copper-preparation pipeline and return its
     /// loop-removal diff (and revision), plus the created track and via IDs when published.
-    /// On a dry run, nothing changes and undo is untouched.
+    /// On a dry run, nothing changes and undo is untouched; a route with a corner radius still
+    /// lists its `reduced_corners`.
     pub(crate) fn add_tracks_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
         let mut job = self.prepare_copper_edit(ADD_TRACKS, params)?;
         while !job.step(usize::MAX) {}
-        let mut prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
         let board = prepared.source().target().board;
         let dry_run = prepared.dry_run();
         let report = prepared.loop_removal().map(|report| report.report(board, dry_run));
-        let created = prepared.take_created();
+        let created = prepared.created_report();
         self.commit_copper_edit(prepared)?;
         let mut result = match report {
             Some(report) => json!({"revision": self.revision(), "loop_removal": report}),
             None => json!({"revision": self.revision()}),
         };
         if let (Some(created), Some(fields)) = (created, result.as_object_mut()) {
-            fields.extend(created.report());
+            fields.extend(created);
         }
         Ok(result)
     }
@@ -2089,12 +2112,15 @@ pub(crate) struct CreatedCopper {
     tracks: Vec<Uuid>,
     vias: Vec<Uuid>,
     replacement_tracks: Vec<Uuid>,
+    /// What a requested corner radius did to the route.
+    corners: Option<super::round_corners::route::RouteCorners>,
 }
 
 impl CreatedCopper {
     /// Reply fields for the creating command: `track_ids`, `via_ids` and
     /// `replacement_track_ids` (each possibly empty) for a route, or `via_id` for a standalone
-    /// via.
+    /// via. A route with a corner radius adds `arc_ids` and `reduced_corners`, the corners that
+    /// got a smaller radius than the requested one, 0 for a sharp one.
     pub(crate) fn report(&self) -> serde_json::Map<String, Value> {
         let mut fields = serde_json::Map::new();
         if self.command == ADD_VIA {
@@ -2105,8 +2131,20 @@ impl CreatedCopper {
             fields.insert("track_ids".into(), json!(self.tracks));
             fields.insert("via_ids".into(), json!(self.vias));
             fields.insert("replacement_track_ids".into(), json!(self.replacement_tracks));
+            if let Some(corners) = &self.corners {
+                fields.insert("arc_ids".into(), json!(corners.arcs.iter().map(|(arc, _)| arc).collect::<Vec<_>>()));
+            }
+            if let Some(reduced) = self.reduced_corners() {
+                fields.insert("reduced_corners".into(), reduced);
+            }
         }
         fields
+    }
+
+    /// The `reduced_corners` of the reply, or `None` for a route without a corner radius.
+    fn reduced_corners(&self) -> Option<Value> {
+        let corners = self.corners.as_ref()?;
+        Some(corners.reduced.iter().map(|(vertex, at, radius_nm)| json!({"vertex": vertex, "at": at, "radius_nm": radius_nm})).collect())
     }
 }
 
@@ -2114,6 +2152,7 @@ impl CreatedCopper {
 struct CandidateEdit {
     candidate: Option<Project>,
     added: BTreeSet<Uuid>,
+    displaced: BTreeSet<Uuid>,
     /// Where each added track and via sits on a requested `pcb.add_tracks` route.
     route: RouteIndex,
     replacements: Option<BTreeMap<Uuid, Uuid>>,
@@ -2225,8 +2264,11 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
 
 /// Return an unpublished candidate and its fragment-to-source mapping. A reshape row with
 /// bends leaves the original segment in place until `changes` supplies its replacement path.
-/// Refuse inevitable count overflow before
-/// resolving source-contact defaults (which may build connectivity) or allocating identities.
+/// Mark replacement legs and moved vias as both `added` for validation and `displaced` so
+/// loop removal protects them and excludes them from the new route. Retarget a teardrop
+/// when its via stays on a replacement leg that received a new ID.
+/// Refuse inevitable count overflow before resolving source-contact defaults (which may
+/// build connectivity) or allocating identities.
 /// Preparation validates final membership and explicit hard limits before publication.
 fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Option<&replacements::Changes>) -> Result<CandidateEdit, CommandError> {
     let route = (command == ADD_TRACKS).then(|| route_addition(project, params)).transpose()?;
@@ -2413,6 +2455,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             return Ok(CandidateEdit {
                 candidate: None,
                 added: assigned,
+                displaced: BTreeSet::new(),
                 route: RouteIndex::new(),
                 replacements: None,
                 report: None,
@@ -2427,6 +2470,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         return Ok(CandidateEdit {
             candidate: Some(next),
             added: assigned,
+            displaced: BTreeSet::new(),
             route: RouteIndex::new(),
             replacements: None,
             report: None,
@@ -2504,6 +2548,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         tracks.retain(|track| !gone_tracks.contains(&track.id));
         vias.retain(|via| !gone_vias.contains(&via.id));
     }
+    let mut displaced = BTreeSet::new();
     let replacements = if let Some(changes) = changes {
         for movement in &changes.vias {
             let index = project
@@ -2516,9 +2561,11 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             }
             vias[index].at = movement.at;
             added.insert(movement.via);
+            displaced.insert(movement.via);
         }
         let mut fresh = Vec::new();
         let origins = replacements::apply(&mut tracks, &changes.tracks, &bent_drags, &mut added, &mut fresh)?;
+        displaced.extend(origins.keys().copied());
         if let Some(created) = &mut created {
             created.replacement_tracks = fresh;
         }
@@ -2531,6 +2578,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         return Ok(CandidateEdit {
             candidate: None,
             added,
+            displaced,
             route: route_index,
             replacements,
             report,
@@ -2543,6 +2591,9 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
+    if let Some(origins) = replacements.as_ref() {
+        retarget_replacement_teardrops(board, origins);
+    }
     if let Some(origins) = replacements.as_ref().or(fragments.as_ref())
         && let Some(nets) = board.local_nets.with_track_fragments(origins)
     {
@@ -2557,7 +2608,56 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         size_from_zone_net(&mut next, via, address, params)?;
     }
     protect_locked(project, &next)?;
-    Ok(CandidateEdit { candidate: Some(next), added, route: route_index, replacements, report, first_segment_width_nm, contact_check, created })
+    Ok(CandidateEdit {
+        candidate: Some(next),
+        added,
+        displaced,
+        route: route_index,
+        replacements,
+        report,
+        first_segment_width_nm,
+        contact_check,
+        created,
+    })
+}
+
+/// Keep each authored teardrop on a replaced track attached to the replacement leg that still
+/// ends at its via's center when the original track ID stayed on another leg.
+fn retarget_replacement_teardrops(board: &mut crate::board::Board, origins: &BTreeMap<Uuid, Uuid>) {
+    if board.teardrops.is_empty() || origins.is_empty() {
+        return;
+    }
+    let mut by_origin: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    for (&fragment, &original) in origins {
+        if fragment != original {
+            by_origin.entry(original).or_default().push(fragment);
+        }
+    }
+    if by_origin.is_empty() {
+        return;
+    }
+    for td in &mut board.teardrops {
+        let Some(fragments) = by_origin.get(&td.track) else {
+            continue;
+        };
+        let Ok(via_index) = board.vias.binary_search_by_key(&td.via, |via| via.id) else {
+            continue;
+        };
+        let at = board.vias[via_index].at;
+        let current_ends_at_via = board
+            .tracks
+            .binary_search_by_key(&td.track, |track| track.id)
+            .ok()
+            .is_some_and(|i| board.tracks[i].start == at || board.tracks[i].end == at);
+        if current_ends_at_via {
+            continue;
+        }
+        if let Some(&leg) = fragments.iter().find(|&&id| {
+            board.tracks.binary_search_by_key(&id, |track| track.id).ok().is_some_and(|i| board.tracks[i].start == at || board.tracks[i].end == at)
+        }) {
+            td.track = leg;
+        }
+    }
 }
 
 /// Give a via that took a zone's net the default dimensions of that net's class policy, as an

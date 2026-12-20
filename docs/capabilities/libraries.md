@@ -89,6 +89,12 @@ selected, export stops with an error, and writes no files, when a slot's width r
 its width has both cap centres on the same point of the 1 nm board grid. A round slot, whose
 length equals its width, is written as a single drill hit.
 
+Plated pad holes and slots can have a
+[tolerance and a press-fit mark](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit),
+and round non-plated holes a tolerance. Holes of one size with different
+requirements are separate tools in the drill files and separate rows in the
+drill chart.
+
 Typed quantities accept and display engineering prefixes from atto (`a`) through
 exa (`E`), including femto (`f`) and peta (`P`), with exact canonical values and
 round-trip editing. See the [quantity contract](../libraries/part-schema.md). Generic parts can author
@@ -110,6 +116,18 @@ do not yet provide comparison or connections.
 Desktop New library, New symbol/footprint, Edit and Edit copy use the existing
 authoring workspaces; Publish writes immutable native revisions into writable
 registered folders. Browser publishing remains unavailable.
+
+For a placed footprint linked to a part instance, Layout **Edit copy** remembers
+that instance. Board-only footprints open as copies without an Apply target.
+Footprint Editor **Apply to part instance** and live `app.library_apply_local_footprint`
+apply the variant and return to the layout. The engine commands
+`library.preview_local_footprint` and `library.apply_local_footprint` preview and
+apply respectively. Apply pins a Project-only footprint (and a derived generic
+part for native parts after clearing any MPN selection) in one undoable edit
+without changing external libraries or sibling instances. See
+[Project-only footprint variants](../libraries/native-library-sources.md#project-only-footprint-variants)
+for restrictions and how to return to Layout.
+
 The symbol editor can declare [alternate pin functions](../libraries/symbol-schema.md#alternate-pin-functions)
 with an electrical type. A placed part's **Pin functions** tab and
 `part_instances.set_pin_function` select one per terminal. Inspection, drawn names,
@@ -171,10 +189,11 @@ loaded native revisions, including through live/headless MCP with `inspect: fals
 It preserves project pins and history, reports missing/conflicting/unresolved
 sources explicitly, and makes no compatibility or adoption decision; see
 [query available revisions](../libraries/native-library-sources.md#query-available-revisions).
-Reviewed [adoption](../libraries/native-library-sources.md#adopt-non-geometric-revisions)
-moves chosen instances to a newer symbol or generic-part revision whose changes
-are limited to names and default values, through `library.preview_adoption` and
-`library.apply_adoption` or the Parts Library review, as one undoable edit.
+Reviewed [adoption](../libraries/native-library-sources.md#adopt-compatible-revisions)
+moves chosen instances to a newer revision as one undoable edit: a plain symbol may
+change its drawing, name and default value while every connection stays the same, and a
+generic part may change its name. Use `library.preview_adoption` and
+`library.apply_adoption` or the Parts Library review.
 [Preview footprint pad changes](../libraries/native-library-sources.md#preview-footprint-pad-changes)
 reports altered pads and lost contact for straight and circular track ends and
 through vias on one placed instance. It does not edit the project. A separate [reviewed Apply command](../libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)

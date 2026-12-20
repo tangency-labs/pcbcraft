@@ -261,7 +261,7 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     let reopened_date = "%TF.CreationDate,1970-01-01T00:05:01Z*%\n";
     let ordinary_fill = view(&authored).capture_zone_fill();
     let ordinary_recipe =
-        view(&authored).fabrication_selection(Selection::recipe(&authored.project().unwrap().output_recipes()[0], "", &ordinary_fill)).unwrap();
+        view(&authored).fabrication_selection(Selection::recipe(&authored.project().unwrap().output_recipes()[0], "", &ordinary_fill), None).unwrap();
     let capture_header = format!("{captured_date}{project_id}");
     assert_eq!(before.files().len(), layers.len() + 1);
     assert_eq!(before.files().len(), reopened_run.files().len());
@@ -285,6 +285,10 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     }
     let ordinary = authored.export_fabrication(&json!({})).unwrap();
     assert!(ordinary.iter().all(|file| !file.contents.contains("%TF.CreationDate,") && !file.contents.contains("%TF.ProjectId,")));
+    let board = reopened.project().unwrap().board_target().unwrap().board;
+    let comment = json!({"board":board,"at":{"x_nm":0,"y_nm":0},"text":"Check","author":"Ada","expected_revision":reopened.revision()});
+    reopened.execute(crate::review_comments::ADD, &comment).unwrap();
+    assert_eq!(capture(&reopened, 2).source_revision(), second.source_revision(), "a review comment is no part of the outputs");
     content["file_stem"] = json!("new-stem");
     set_recipe(&mut reopened, &content);
     let changed = capture(&reopened, 2);
@@ -319,7 +323,7 @@ fn captured_drill_only_recipe_accepts_a_native_uuid_without_gerber_support() {
     let generated = drill.generate().unwrap();
     let expected_fill = view(&reopened).capture_zone_fill();
     let expected =
-        view(&reopened).fabrication_selection(Selection::recipe(&reopened.project().unwrap().output_recipes()[0], "", &expected_fill)).unwrap();
+        view(&reopened).fabrication_selection(Selection::recipe(&reopened.project().unwrap().output_recipes()[0], "", &expected_fill), None).unwrap();
     assert_eq!(generated.files(), expected.files.as_slice());
     assert_eq!(generated.files().len(), 1);
     assert!(generated.files()[0].name.ends_with("-PTH.drl"));

@@ -99,6 +99,24 @@ pub(super) enum Tool {
         revision: u64,
     },
 }
+impl Tool {
+    /// Focus changes discard these previews. Arming a tool without a first point is safe.
+    pub(super) fn has_pending_input(&self) -> bool {
+        match self {
+            Self::Select | Self::Draw { start: None, .. } => false,
+            Self::Polyline { points, .. } | Self::Courtyard { points, .. } => !points.is_empty(),
+            Self::Draw { start: Some(_), .. }
+            | Self::MoveGroup { .. }
+            | Self::Paste { .. }
+            | Self::Box { .. }
+            | Self::DragCourtyardVertex { .. }
+            | Self::EditPath { .. }
+            | Self::ResizeShape { .. }
+            | Self::VertexMenu { .. }
+            | Self::Move { .. } => true,
+        }
+    }
+}
 /// Grid colour for a definition kind: the canvas scheme's grid on a footprint's board canvas and
 /// the schematic grid colour on a symbol's canvas, matching the workspaces that use them.
 pub(crate) fn grid_ink(kind: Kind) -> egui::Color32 {
@@ -1592,7 +1610,9 @@ fn graphic_object(points: Vec<Point>, closed: bool, kind: Kind, purpose: Graphic
 /// remains inside the engine.
 fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primitive, String> {
     if kind == Place::NonPlatedHole {
-        return Ok(Primitive::NonPlatedHole { hole: foot::CircularNpth { center: end, diameter_nm: 1_000_000, machining: Vec::new() } });
+        return Ok(Primitive::NonPlatedHole {
+            hole: foot::CircularNpth { center: end, diameter_nm: 1_000_000, machining: Vec::new(), finished_hole: None },
+        });
     }
     // Seed "0": the allocator tries 1, 2, 3, ... and skips numbers of every unit.
     let number = pcbcraft_engine::authoring::next_number(item, "0")?;
@@ -1623,6 +1643,8 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                castellated: false,
+                finished_hole: None,
             },
         },
         Place::Arc | Place::Polyline | Place::PolygonPad | Place::NonPlatedHole | Place::Courtyard => {

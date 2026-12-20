@@ -1202,6 +1202,19 @@ fn all_of_guards_on_equivalent_composite_values_are_breaking() {
     }
 }
 
+#[test]
+fn appended_distance_form_must_exclude_both_existing_selectors() {
+    let forms = json!([{"required":["profile"]}, {"required":["references"]}]);
+    let old = json!({"oneOf":forms});
+    let mut new = old.clone();
+    new["oneOf"].as_array_mut().unwrap().push(json!({"required":["maximum_return_via_distance_nm"],"not":{"anyOf":forms}}));
+    let changes = differences(old.clone(), new.clone());
+    assert!(changes.iter().any(|change| change.starts_with("compatible:") && change.contains("params.oneOf")), "{changes:?}");
+    new["oneOf"][2]["not"]["anyOf"].as_array_mut().unwrap().pop();
+    let changes = differences(old, new);
+    assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "{changes:?}");
+}
+
 /// A top-level `oneOf` of exclusive `required` forms joins a closed schema compatibly when the
 /// old required parameters select one form and every other form needs a parameter the old
 /// schema refused, as the bulk no-connect `target`/`targets` rule does. Other shapes stay breaking.
@@ -1274,6 +1287,32 @@ fn tagged_one_of_alternatives_compare_as_ordinary_schemas() {
         ("changed tag", json!([arm("c", true, &both), arm("b", false, &both)])),
         ("removed arm", json!([arm("a", false, &both)])),
         ("new requirement", json!([arm("a", true, &["command", "params", "code"]), arm("b", false, &both)])),
+    ] {
+        let changes = differences(old.clone(), wrap(new));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
+}
+
+/// A tagged list beside one `null` arm, as an optional member reference, compares as a tagged
+/// list: an arm appended before the null arm is compatible. Dropping the null arm, removing or
+/// retagging an arm, or an untagged arm keeps the conservative rule.
+#[test]
+fn a_nullable_tagged_one_of_compares_as_a_tagged_list() {
+    let arm = |tag: &str| {
+        json!({"type": "object", "additionalProperties": false, "required": ["kind", "id"],
+            "properties": {"kind": {"const": tag}, "id": {"type": "string"}}})
+    };
+    let none = json!({"type": "null"});
+    let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"reference": {"oneOf": arms}}});
+    let old = wrap(json!([arm("net"), arm("path"), none.clone()]));
+    let changes = differences(old.clone(), wrap(json!([arm("net"), arm("path"), arm("pair"), none.clone()])));
+    assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:")), "{changes:?}");
+    for (case, new) in [
+        ("null dropped", json!([arm("net"), arm("path"), arm("pair")])),
+        ("arm removed", json!([arm("net"), none.clone()])),
+        ("arm retagged", json!([arm("net"), arm("pad"), none.clone()])),
+        ("untagged arm", json!([arm("net"), arm("path"), {"type": "string"}, none.clone()])),
+        ("second null", json!([arm("net"), arm("path"), none.clone(), none.clone()])),
     ] {
         let changes = differences(old.clone(), wrap(new));
         assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");

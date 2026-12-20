@@ -4,13 +4,26 @@ use crate::{
     editor_view::{BoardState, ViewId},
 };
 use egui::{Id, Rect, Ui};
-use pcbcraft_chrome::{board, units, workspace};
+use pcbcraft_chrome::{board, board_setup::layer_controls, units, workspace};
 use pcbcraft_engine::board::{
     correspondence::Source,
     setup::{Layer, LayerPurpose, Stratum},
 };
+pub(crate) mod pour_inspector;
 pub(super) mod properties;
 use properties::{copper_properties, footprint_transform};
+
+/// One transient flag per host, consumed at the end of its Properties pass.
+fn property_edit_key(ui: &Ui) -> Id {
+    Id::unique(("board_property_edit", ui.ctx().viewport_id()))
+}
+
+/// Immediate Properties drafts expire after a hidden pass. Collect only this host's
+/// focused numeric edits and unapplied form changes while painting the panel.
+pub(super) fn mark_property_edit(ui: &Ui) {
+    let key = property_edit_key(ui);
+    ui.data_mut(|data| data.insert_temp(key, true));
+}
 
 impl PcbApp {
     /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
@@ -18,6 +31,7 @@ impl PcbApp {
     /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
     /// Dock slots keep Layers, Properties, Router Settings and Selection filters separate on either edge.
     pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect) -> ([Rect; 4], Rect) {
+        self.views.active.board.editing_property = false;
         let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
         let Some(project) = self.session.snapshot() else {
             return ([Rect::NOTHING; 4], Rect::NOTHING);
@@ -26,6 +40,8 @@ impl PcbApp {
         let input = self.views.active.input(&self.session);
         let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
         let can_close_project = self.can_close_document();
+        let comments_enabled = self.comments_enabled();
+        let can_renumber = crate::board_renumber::source_available(&self.views.active);
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
         let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
@@ -61,6 +77,7 @@ impl PcbApp {
                         &self.views.active.inspection,
                         &state.hidden_layers,
                         can_close_project,
+                        can_renumber,
                     );
                 },
             )
@@ -70,11 +87,11 @@ impl PcbApp {
         if collapse {
             state.browser_collapsed = !state.browser_collapsed;
         }
-        // The Net Inspector takes a right-docked Properties slot while open, as in the schematic,
+        // The Net Inspector or Comments takes a right-docked Properties slot while open, as in the schematic,
         // so a floating Properties card neither gives it the whole canvas nor lets it overlap
         // the cards below. The saved Properties position is untouched and returns when it closes.
         let mut slot_panels = self.views.active.panels.clone();
-        if self.net_inspector.open {
+        if self.net_inspector.open || self.comments.open {
             slot_panels[crate::workspace_panels::PROPERTIES] = workspace::panels::Panel::new(workspace::panels::Position::Right);
         }
         let slots = crate::workspace_panels::areas(
@@ -90,58 +107,90 @@ impl PcbApp {
         let mut net_colors_visible = state.net_colors_visible();
         let mut net_names_visible = !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY);
         let mut dim_inactive = state.dim_inactive_layers();
-        let (layers, collapse) = self.views.active.panels[crate::workspace_panels::LAYERS].show_with_toolbar(
+        let current_preset = state.view_preset.as_ref().and_then(|preset| preset.current(state, filters)).map(str::to_owned);
+        let width = workspace::panels::card_width(area, false);
+        let panel = &mut self.views.active.panels[crate::workspace_panels::LAYERS];
+        let toolbar_height = pcbcraft_chrome::board_setup::layer_actions_height(ui.ctx(), width, panel.position());
+        let (layers, collapse) = panel.show_with_toolbar(
             ui,
             host.with("layers"),
             "Layers",
             area,
             slots[crate::workspace_panels::LAYERS],
             state.layers_collapsed,
-            workspace::panels::card_width(area, false),
-            pcbcraft_chrome::board_setup::layer_actions_height(),
+            width,
+            toolbar_height,
             |ui| {
-                ui.horizontal(|ui| {
-                    let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
-                    pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
-                    setup_open = setup.clicked();
-                    pcbcraft_chrome::controls::named_checkbox(
-                        ui,
-                        &mut net_names_visible,
-                        "Net names",
-                        format!("board_layers:{}:net_names", view_id.0),
-                    );
-                    pcbcraft_chrome::controls::named_checkbox(
-                        ui,
-                        &mut net_colors_visible,
-                        "Net colors",
-                        format!("board_layers:{}:net_colors", view_id.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
-                    let isolate_layer = ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
-                    pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
-                    pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
-                    show_all = show.clicked();
-                    isolate = isolate_layer.clicked();
-                    if target.has_accepted_connectivity() {
-                        let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
-                        pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
-                    }
-                });
+                layer_controls(
+                    ui,
+                    |ui| {
+                        let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
+                        pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
+                        setup_open = setup.clicked();
+                    },
+                    |ui| {
+                        preset_action = crate::board_view_presets::menu_button(
+                            ui,
+                            view_id,
+                            &self.view_presets,
+                            current_preset.as_deref(),
+                            &preset_layers,
+                            &self.keymap,
+                        );
+                    },
+                );
+                layer_controls(
+                    ui,
+                    |ui| {
+                        let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
+                        pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
+                        show_all = show.clicked();
+                    },
+                    |ui| {
+                        let isolate_layer = ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
+                        pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
+                        isolate = isolate_layer.clicked();
+                    },
+                );
             },
-            // Dimming and view presets head the scrolling list: the compact toolbar holds two rows.
             |ui| {
-                ui.horizontal(|ui| {
-                    pcbcraft_chrome::controls::named_checkbox(
-                        ui,
-                        &mut dim_inactive,
-                        "Dim inactive layers",
-                        format!("board_layers:{}:dim_inactive", view_id.0),
-                    );
-                    preset_action =
-                        crate::board_view_presets::menu_button(ui, view_id, &self.view_presets, state, filters, &preset_layers, &self.keymap);
-                });
+                layer_controls(
+                    ui,
+                    |ui| {
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut net_names_visible,
+                            "Net names",
+                            format!("board_layers:{}:net_names", view_id.0),
+                        );
+                    },
+                    |ui| {
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut net_colors_visible,
+                            "Net colors",
+                            format!("board_layers:{}:net_colors", view_id.0),
+                        );
+                    },
+                );
+                layer_controls(
+                    ui,
+                    |ui| {
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut dim_inactive,
+                            "Dim inactive layers",
+                            format!("board_layers:{}:dim_inactive", view_id.0),
+                        );
+                    },
+                    |ui| {
+                        if target.has_accepted_connectivity() {
+                            let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
+                            pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
+                        }
+                    },
+                );
+                ui.separator();
                 layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
             },
         );
@@ -163,6 +212,12 @@ impl PcbApp {
             || !state.tracks.selected.is_empty()
             || pad.is_some()
             || self.net_inspector.open;
+        let properties_dock = {
+            use crate::workspace_panels::{LAYERS, PROPERTIES, follow, on_side};
+            let side = slot_panels[PROPERTIES].position();
+            follow(slots[PROPERTIES], [on_side(&slot_panels, LAYERS, side, layers)], compact)
+        };
+        let unit = self.preferences.units;
         let net_presentation = state.copper_connectivity(target, input, with_net_ids);
         let net_presentation = match net_presentation {
             Ok(value) => value,
@@ -181,8 +236,15 @@ impl PcbApp {
                 if setup_open {
                     self.begin_board_setup(view_id);
                 }
+                // Comments need no connectivity.
+                let mut comments = Rect::NOTHING;
+                if self.comments.open && !self.net_inspector.open {
+                    let author = &mut self.preferences.comment_author;
+                    self.comments.show(ui, view_id, properties_dock, author, unit, comments_enabled);
+                    comments = self.comments.rect;
+                }
                 let router = self.router_settings_panel(ui, area, slots[crate::workspace_panels::ROUTER]);
-                return ([browser, layers, Rect::NOTHING, router], Rect::NOTHING);
+                return ([browser, layers, comments, router], Rect::NOTHING);
             }
         };
         let names_pending = net_presentation.names_pending;
@@ -194,7 +256,6 @@ impl PcbApp {
         } else {
             None
         };
-        let unit = self.preferences.units;
         let revision = self.session.revision();
         if target.vias().iter().any(|v| state.tracks.selected.contains(&v.id)) {
             state.tracks.refresh_net_choices(target, revision);
@@ -203,17 +264,13 @@ impl PcbApp {
         let ratsnest = state.ratsnest(target, input);
         let unrouted = ratsnest.as_ref().map(|ratsnest| ratsnest.lines.len());
         let mut copper_edit: Option<(&'static str, serde_json::Value)> = None;
+        let mut search = None;
         let mut reference_action = None;
         let mut reference_pick = None;
         let mut net_rules = false;
         let mut via_net_pick = None;
         let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
-        let properties_dock = {
-            use crate::workspace_panels::{LAYERS, PROPERTIES, follow, on_side};
-            let side = slot_panels[PROPERTIES].position();
-            follow(slots[PROPERTIES], [on_side(&slot_panels, LAYERS, side, layers)], compact)
-        };
-        // The Net Inspector takes the Properties slot while open, as it does in the schematic.
+        // The Net Inspector or Comments takes the Properties slot while open, as in the schematic.
         let mut inspector_action = None;
         let (properties, collapse) = if self.net_inspector.open {
             inspector_action = self.net_inspector.show_board(
@@ -223,9 +280,14 @@ impl PcbApp {
                 &net_presentation,
                 ratsnest.as_ref().filter(|_| target.has_accepted_connectivity()),
                 &state.ratsnest_nets,
+                &state.ratsnest_classes,
                 properties_dock,
             );
             (self.net_inspector.rect, false)
+        } else if self.comments.open {
+            let author = &mut self.preferences.comment_author;
+            self.comments.show(ui, view_id, properties_dock, author, unit, comments_enabled);
+            (self.comments.rect, false)
         } else {
             self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
                 ui,
@@ -266,6 +328,9 @@ impl PcbApp {
                                 let mut draft = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| text.content.clone());
                                 let submit = pcbcraft_chrome::properties::text_action(ui, "Silkscreen text", &mut draft, "Apply", Some("board-text"));
                                 ui.data_mut(|data| data.insert_temp(key, draft.clone()));
+                                if draft != text.content {
+                                    mark_property_edit(ui);
+                                }
                                 if submit && draft != text.content {
                                     text.content = draft;
                                     copper_edit = Some((
@@ -298,23 +363,36 @@ impl PcbApp {
                                     property(ui, "Layer", &layer_name);
                                     property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
                                     property(ui, "Vertices", &drawing.points.len().to_string());
+                                    if !can_open {
+                                        ui.disable();
+                                    }
+                                    copper_edit = properties::line_width(ui, &drawing, unit, view_id, revision, state.tracks.width_nm);
                                     if drawing.closed && drawing.arcs.is_empty() {
-                                        // The dimension rows come last, so disabling here leaves the read-only rows above as they are.
-                                        if !can_open {
-                                            ui.disable();
-                                        }
-                                        copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision);
+                                        copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision).or(copper_edit.take());
                                     }
                                 });
                             });
-                        ui.add_space(6.0);
-                        let button =
-                            pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));
-                        if button.clicked()
-                            && let Some(source) = input
-                        {
-                            outline_corners_pick = Some(crate::board_outline_corners::OpenRequest { source, drawing: id, corners: None });
+                        if pcbcraft_engine::board::drawing::corners::eligible_corners(&drawing).is_empty() {
+                            return;
                         }
+                        ui.add_space(6.0);
+                        use pcbcraft_engine::board::drawing::CornerStyle;
+                        ui.horizontal_wrapped(|ui| {
+                            for (style, label, key) in
+                                [(CornerStyle::Chamfer, "Chamfer corners…", "open"), (CornerStyle::Round, "Round corners…", "round")]
+                            {
+                                if style == CornerStyle::Round && !crate::board_outline_corners::can_round(target, &drawing) {
+                                    continue;
+                                }
+                                if pcbcraft_chrome::controls::named_button(ui, can_open, label, format!("outline_corners:{}:{key}", view_id.0))
+                                    .clicked()
+                                    && let Some(source) = input
+                                {
+                                    outline_corners_pick =
+                                        Some(crate::board_outline_corners::OpenRequest { style, source, drawing: id, corners: None });
+                                }
+                            }
+                        });
                         return;
                     }
                     if state.zones.selected.is_some() {
@@ -341,6 +419,7 @@ impl PcbApp {
                             .inner;
                         return;
                     }
+                    search = crate::precision::search(ui, view_id);
                     let selected: Vec<_> = target.footprints_for_ids(&state.selection).collect();
                     egui::Grid::new("board_properties").num_columns(2).show(ui, |ui| match selected.as_slice() {
                         [footprint] => {
@@ -364,6 +443,15 @@ impl PcbApp {
                                 property(ui, "Nets", &nets.into_iter().collect::<Vec<_>>().join(", "));
                             }
                             copper_edit = footprint_transform(ui, footprint, unit, view_id, revision);
+                            if settings_enabled
+                                && !state.editing_footprint()
+                                && input.is_some()
+                                && copper_edit.is_none()
+                                && crate::board_clipboard::single_footprint(state).is_some()
+                            {
+                                let stamp = (self.session.history_root_revision(), revision);
+                                copper_edit = crate::precision::polar(ui, target, footprint, unit, view_id, stamp);
+                            }
                             property(
                                 ui,
                                 if footprint.pads.iter().any(|pad| pad.copper.is_some()) { "Pads" } else { "Pad centers" },
@@ -453,6 +541,8 @@ impl PcbApp {
                 },
             )
         };
+        let key = property_edit_key(ui);
+        state.editing_property = ui.data_mut(|data| data.remove_temp::<bool>(key)).unwrap_or_default();
         if collapse {
             state.properties_collapsed = !state.properties_collapsed;
         }
@@ -460,7 +550,19 @@ impl PcbApp {
             Some(crate::net_inspector::BoardAction::Ratsnest(change)) => {
                 // The same view-local handler as the board context menu and `view.set_ratsnest_net`.
                 // Success clears an earlier filter error, such as the cap that Show all resolves.
+                let show_all = matches!(change, crate::editor_view::RatsnestChange::All);
                 self.message = state.ratsnest_nets.apply(change).err();
+                if self.message.is_none() && show_all {
+                    state.ratsnest_classes.show_all();
+                }
+                self.repaint_editors(ui.ctx());
+            }
+            Some(crate::net_inspector::BoardAction::RatsnestClass(change)) => {
+                self.message = state.ratsnest_classes.apply_live(change, target.net_classes()).err();
+                self.repaint_editors(ui.ctx());
+            }
+            Some(crate::net_inspector::BoardAction::RatsnestClassColor(class)) => {
+                self.begin_ratsnest_class_color(view_id, class);
                 self.repaint_editors(ui.ctx());
             }
             Some(crate::net_inspector::BoardAction::Highlight(membership)) => {
@@ -469,6 +571,10 @@ impl PcbApp {
                 self.repaint_editors(ui.ctx());
             }
             None => {}
+        }
+        if let Some(query) = search {
+            self.message = self.go_to_part_or_pin(view_id, &query).err();
+            self.repaint_editors(ui.ctx());
         }
         if let Some(action) = reference_action {
             self.apply_reference_action(action);

@@ -1,16 +1,21 @@
 //! Project-owned dimensional classes. Explicit sets resolve without assigning nets or editing copper.
 
 mod commands;
+#[cfg(test)]
+mod pair_tests;
 mod resolve;
 #[cfg(test)]
 mod tests;
 
 use crate::{Project, board::track};
-pub(crate) use commands::{max_via_count_schema, parse_max_via_count, parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
+pub(crate) use commands::{
+    clearances_schema, max_via_count_schema, parse_clearances, parse_max_via_count, parse_set, parse_thermal, rules_schema, set_schema,
+    thermal_schema,
+};
 pub(crate) use resolve::pair_clearance;
 pub use resolve::{
-    Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution, ThermalSetting,
-    ViaCountContribution, ViaCountResolution,
+    ClassPairContribution, Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution,
+    ThermalSetting, ViaCountContribution, ViaCountResolution,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,11 +25,16 @@ use uuid::Uuid;
 pub const MAX_CLASSES: usize = 256;
 /// Largest per-net maximum via count a class may author; 0 forbids vias on the net.
 pub const MAX_VIA_COUNT: u32 = 1000;
+/// Catalog record carrying at least one class-to-class clearance. Written only when some class
+/// has a `clearance_to` entry, so other catalogs keep their existing bytes.
+pub const PAIR_FORMAT: &str = "pcbcraft-net-classes/6";
 /// Create a class with a fresh stable identity.
 pub const CREATE: &str = "net_classes.create";
 /// Replace a class's name and sparse dimensional rules, retaining its identity.
+/// If supplied, `clearance_to` replaces its entries (`{}` clears them); omission keeps them.
 pub const UPDATE: &str = "net_classes.update";
-/// Remove an unbound class, or explicitly rebind its saved intent atomically.
+/// Remove a class, optionally rebinding its current and retained net assignments atomically.
+/// Refuse removal if another class's `clearance_to` names it, even with `rebind`.
 pub const REMOVE: &str = "net_classes.remove";
 /// Inspect the catalog without preparing schematic connectivity.
 pub const INSPECT: &str = "net_classes.inspect";
@@ -143,16 +153,16 @@ impl Property {
 /// Sparse authored intent. Omission means no opinion; zero is an explicit supported value.
 pub type Rules = BTreeMap<Property, i64>;
 
-/// Catalog format written when no class carries thermal settings.
+/// Catalog format written when no class carries thermal settings or class-to-class clearances.
 pub const FORMAT: &str = "pcbcraft-net-classes/1";
-/// Catalog format written only when at least one class carries thermal settings. It is
+/// Catalog format for thermal settings without class-to-class clearances. It is
 /// [`FORMAT`] plus the optional `thermal` object on a definition, so builds that know only
 /// format 1 refuse the settings by version instead of dropping them.
 pub const THERMAL_FORMAT: &str = "pcbcraft-net-classes/2";
 /// Catalog format written only when at least one class sets a maximum via count. It is
-/// [`THERMAL_FORMAT`] plus the optional `max_via_count` field on a definition, so earlier
+/// [`PAIR_FORMAT`] plus the optional `max_via_count` field on a definition, so earlier
 /// builds refuse the limit by version instead of dropping it.
-pub const VIA_COUNT_FORMAT: &str = "pcbcraft-net-classes/3";
+pub const VIA_COUNT_FORMAT: &str = "pcbcraft-net-classes/8";
 
 /// Sparse class thermal intent for pads that join a zone of a net in the class. It mirrors the
 /// zone's own `connection`, `thermal_gap_nm` and `spoke_width_nm` settings, which it replaces for
@@ -208,7 +218,11 @@ pub struct Definition {
     /// Electrical values authored on this class, independent of dimensional routing rules.
     #[serde(default, skip_serializing_if = "crate::nets::intent::IntentV1::is_empty", deserialize_with = "crate::nets::intent::stored")]
     pub(crate) authored_intent: crate::nets::intent::IntentV1,
-    /// Zone connection intent for pads of this class's nets; stored in [`THERMAL_FORMAT`] and newer.
+    /// Sparse minimum copper spacing from this class to other classes. It only tightens: a pair
+    /// of objects keeps at least the larger of their own clearances.
+    #[serde(default, skip_serializing_if = "Clearances::is_empty", deserialize_with = "unique_clearances")]
+    pub clearance_to: Clearances,
+    /// Zone connection intent for pads of this class's nets; stored in [`THERMAL_FORMAT`], [`PAIR_FORMAT`] or [`VIA_COUNT_FORMAT`].
     #[serde(default, skip_serializing_if = "Thermal::is_empty")]
     pub thermal: Thermal,
     /// Optional maximum number of vias allowed on each net in this class; stored only in [`VIA_COUNT_FORMAT`].
@@ -216,28 +230,49 @@ pub struct Definition {
     pub max_via_count: Option<u32>,
 }
 
-/// Reject repeated dimensional keys before JSON decoding can silently replace authored intent.
-fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rules, D::Error> {
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = Rules;
-        /// Describe the sparse dimensional object in malformed-input diagnostics.
+/// Class-to-class minimum clearances in integer nanometres, keyed by the other class's UUID.
+pub type Clearances = BTreeMap<Uuid, i64>;
+
+/// Read a sparse map, refusing a repeated key rather than selecting the last value.
+fn unique_map<'de, K, D>(deserializer: D, expecting: &'static str, duplicate: &'static str) -> Result<BTreeMap<K, i64>, D::Error>
+where
+    K: Ord + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor<K> {
+        expecting: &'static str,
+        duplicate: &'static str,
+        key: std::marker::PhantomData<K>,
+    }
+    impl<'de, K: Ord + Deserialize<'de>> serde::de::Visitor<'de> for Visitor<K> {
+        type Value = BTreeMap<K, i64>;
+        /// Describe the sparse object in malformed-input diagnostics.
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("distinct supported dimensional properties")
+            formatter.write_str(self.expecting)
         }
-        /// Bound input and refuse duplicate properties rather than selecting the last value.
-        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Rules, M::Error> {
-            let mut result = Rules::new();
-            while let Some(property) = map.next_key::<Property>()? {
-                if result.contains_key(&property) {
-                    return Err(serde::de::Error::custom("Duplicate class property."));
+        /// Refuse duplicate keys rather than selecting the last value.
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut result = BTreeMap::new();
+            while let Some(key) = map.next_key::<K>()? {
+                if result.contains_key(&key) {
+                    return Err(serde::de::Error::custom(self.duplicate));
                 }
-                result.insert(property, map.next_value()?);
+                result.insert(key, map.next_value()?);
             }
             Ok(result)
         }
     }
-    deserializer.deserialize_map(Visitor)
+    deserializer.deserialize_map(Visitor { expecting, duplicate, key: std::marker::PhantomData })
+}
+
+/// Reject repeated dimensional keys before JSON decoding can silently replace authored intent.
+fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rules, D::Error> {
+    unique_map(deserializer, "distinct supported dimensional properties", "Duplicate class property.")
+}
+
+/// Reject a repeated other-class key in a class-to-class clearance map.
+fn unique_clearances<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Clearances, D::Error> {
+    unique_map(deserializer, "distinct other-class UUIDs", "Duplicate class-to-class clearance.")
 }
 
 /// Versioned project catalog; a project with no classes omits this record entirely.
@@ -293,12 +328,12 @@ pub fn validate_draft(name: &str, rules: &Rules) -> Result<(), String> {
 }
 
 impl Catalog {
-    /// Authored values are optional class fields of the one current catalog vocabulary.
+    /// Report whether any class carries authored electrical intent.
     pub(crate) fn has_authored_intent(&self) -> bool {
         self.definitions.iter().any(|class| !class.authored_intent.is_empty())
     }
 
-    /// Whether any class carries thermal settings, which select [`THERMAL_FORMAT`].
+    /// Whether any class carries thermal settings.
     pub fn has_thermal(&self) -> bool {
         self.definitions.iter().any(|class| !class.thermal.is_empty())
     }
@@ -309,11 +344,14 @@ impl Catalog {
     }
 
     /// The oldest catalog format that expresses the content: [`VIA_COUNT_FORMAT`] when any class
-    /// carries a maximum via count, else [`THERMAL_FORMAT`] when any carries thermal settings,
-    /// otherwise [`FORMAT`], so catalogs without newer settings keep their bytes.
+    /// carries a maximum via count, else [`PAIR_FORMAT`] when any carries class-to-class
+    /// entries, else [`THERMAL_FORMAT`] when any carries thermal settings, otherwise [`FORMAT`],
+    /// so catalogs without newer settings keep their bytes.
     pub fn content_format(&self) -> &'static str {
         if self.has_max_via_count() {
             VIA_COUNT_FORMAT
+        } else if self.definitions.iter().any(|class| !class.clearance_to.is_empty()) {
+            PAIR_FORMAT
         } else if self.has_thermal() {
             THERMAL_FORMAT
         } else {
@@ -321,14 +359,19 @@ impl Catalog {
         }
     }
 
-    /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite
-    /// records. The stored format must be the one its content selects, so each catalog has one encoding.
+    /// The stored catalog format must match its content.
+    pub fn required_format(&self) -> &'static str {
+        self.content_format()
+    }
+
+    /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite records.
+    /// Class-to-class entries must name another existing class with a supported clearance.
     pub fn validate(&self) -> Result<(), String> {
-        if matches!(self.format.as_str(), FORMAT | THERMAL_FORMAT) && self.has_max_via_count() {
+        if matches!(self.format.as_str(), FORMAT | THERMAL_FORMAT | PAIR_FORMAT) && self.has_max_via_count() {
             return Err(format!("Class maximum via count requires {VIA_COUNT_FORMAT}."));
         }
         if self.format == FORMAT && self.has_thermal() {
-            return Err(format!("Class thermal settings require {THERMAL_FORMAT}."));
+            return Err(format!("Class thermal settings require {}.", self.content_format()));
         }
         if self.format == THERMAL_FORMAT && !self.has_thermal() {
             return Err(format!("Unsupported net-class format: {THERMAL_FORMAT} requires class thermal settings."));
@@ -336,10 +379,28 @@ impl Catalog {
         if self.format == VIA_COUNT_FORMAT && !self.has_max_via_count() {
             return Err(format!("Unsupported net-class format: {VIA_COUNT_FORMAT} requires a class maximum via count."));
         }
-        crate::named_catalog::validate(&self.format, self.content_format(), "net-class", "class", &self.definitions)?;
-        self.definitions.iter().try_for_each(|class| {
-            validate_rules(&class.rules).and_then(|()| validate_thermal(&class.thermal)).and_then(|()| validate_max_via_count(class.max_via_count))
-        })
+        crate::named_catalog::validate(&self.format, self.required_format(), "net-class", "class", &self.definitions)?;
+        let ids: BTreeSet<Uuid> = self.definitions.iter().map(|class| class.id).collect();
+        let (min, max) = Property::ClearanceNm.range();
+        for class in &self.definitions {
+            validate_rules(&class.rules)?;
+            validate_thermal(&class.thermal)?;
+            validate_max_via_count(class.max_via_count)?;
+            for (&other, &value) in &class.clearance_to {
+                if other == class.id || !ids.contains(&other) {
+                    return Err("Class-to-class clearances must name a different existing class.".into());
+                }
+                if !(min..=max).contains(&value) {
+                    return Err(format!("Class-to-class clearance must be integer nanometres from {min} to {max}."));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Classes whose class-to-class entries name `id`, in UUID order.
+    pub fn clearance_referrers(&self, id: Uuid) -> Vec<Uuid> {
+        self.definitions.iter().filter(|class| class.clearance_to.contains_key(&id)).map(|class| class.id).collect()
     }
 
     /// Resolve an exact class identity. Names and vector positions are never lookup authority.

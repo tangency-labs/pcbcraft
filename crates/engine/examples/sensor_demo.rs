@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut demo = schematic::build()?;
     board::build(&mut demo)?;
+
     routing::build(&mut demo)?;
-    demo_support::publish(demo.session, destination, "sensor-node", 10, 43)
+    demo_support::publish(demo.session, destination, "sensor-node", 21, 84)
 }

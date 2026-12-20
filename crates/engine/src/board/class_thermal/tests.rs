@@ -146,10 +146,10 @@ fn thermal_settings_select_catalog_format_two_and_round_trip() {
     refused(&plain, |v| v["format"] = json!("pcbcraft-project/75"), "that format requires them");
     // How a reader that knows neither the project format nor the class field reports the file.
     let unknown = |v: &mut Value| {
-        v["format"] = json!("pcbcraft-project/81");
+        v["format"] = json!("pcbcraft-project/82");
         v["net_classes"]["definitions"][0]["thermal_of_the_future"] = json!({});
     };
-    refused(&thermal, unknown, "saved by a newer PCBCraft in format pcbcraft-project/81; this version reads formats up to pcbcraft-project/80");
+    refused(&thermal, unknown, "saved by a newer PCBCraft in format pcbcraft-project/82; this version reads formats up to pcbcraft-project/81");
 
     // Clearing returns to format 1; the definition differs from `plain` only in its revision.
     apply(&mut s, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":{},"thermal":{}})).unwrap();
