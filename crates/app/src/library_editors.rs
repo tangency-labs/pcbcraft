@@ -575,9 +575,10 @@ impl Document {
     fn pending(&self) -> bool {
         self.draft.as_ref().is_some_and(form::Draft::dirty)
     }
-    /// Both committed definition changes and retained form input require a close decision.
+    /// Both committed definition changes and retained form input require a close decision. So does a pin
+    /// table staged on a starter that has no edits yet: nothing else holds it, and the starter is clean.
     fn unsaved(&self) -> bool {
-        self.session.dirty() || self.pending_any()
+        self.session.dirty() || self.pending_any() || self.session.untouched() && self.staged_pin_table.is_some()
     }
     /// Selection cannot discard unfinished fields. Multiple objects retain their stable IDs,
     /// while a single object remains the scalar inspector's target.
