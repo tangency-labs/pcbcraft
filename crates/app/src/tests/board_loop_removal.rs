@@ -794,7 +794,19 @@ fn check_circle_approach(manual: bool, held: bool, cancel: bool, closed_off: boo
     if manual && (!held || closed_off) {
         click_route_with_modifiers(&mut h, aim, if held { chord } else { Modifiers::NONE });
         assert_eq!(h.state().session.revision(), revision + 1);
-        assert!(original.iter().all(|old| tracks(&h).iter().any(|t| t.id == old.id)));
+        // The approach can overlap the trunk beyond B, splitting the original ID.
+        // Check the entire protected A-B interval rather than the identity of its tails.
+        let after = tracks(&h);
+        let mut spans: Vec<_> = after
+            .iter()
+            .filter(|t| t.start.y_nm == a.y_nm && t.end.y_nm == a.y_nm)
+            .map(|t| (t.start.x_nm.min(t.end.x_nm), t.start.x_nm.max(t.end.x_nm)))
+            .collect();
+        spans.sort_unstable();
+        let covered = spans.into_iter().fold(a.x_nm, |end, (lo, hi)| if lo <= end { end.max(hi) } else { end });
+        assert!(covered >= b.x_nm, "held={held} closed_off={closed_off}: {after:?}");
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
         return;
     }
     h.hover_at(at(&h, aim));
