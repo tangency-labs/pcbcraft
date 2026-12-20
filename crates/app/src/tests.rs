@@ -20,6 +20,7 @@ mod autosave;
 mod board_mass;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_statistics;
+mod decoupling_ties;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
@@ -36,7 +37,7 @@ mod board_layers;
 mod board_nudge;
 mod board_outline_corners;
 mod board_outline_dimensions;
-mod board_pair_route;
+pub(crate) mod board_pair_route;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
@@ -89,6 +90,7 @@ mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
+mod preview_style;
 mod project_template;
 mod rating_rules;
 #[cfg(not(target_arch = "wasm32"))]

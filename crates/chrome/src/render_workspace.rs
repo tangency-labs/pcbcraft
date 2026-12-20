@@ -7,6 +7,87 @@ use crate::workspace::{self, TreeIcon, TreeRow, tree_row};
 
 pub use view_compass::{Drag, ViewAction};
 
+/// View-local percentages shared by the filter rows and preview materials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Opacity {
+    pub substrate: u8,
+    pub tracks: u8,
+    pub pours: u8,
+    pub smd: u8,
+    pub through_hole: u8,
+    pub vias: u8,
+    pub plating: u8,
+    pub components: u8,
+}
+impl Default for Opacity {
+    fn default() -> Self {
+        Self { substrate: 100, tracks: 100, pours: 100, smd: 100, through_hole: 100, vias: 100, plating: 100, components: 100 }
+    }
+}
+
+/// Both cards affect the same view. A reset leaves the active net and visibility alone.
+#[derive(Default)]
+pub struct OpacityMenu {
+    pub modified: bool,
+    pub reset: bool,
+}
+impl OpacityMenu {
+    /// Request a reset across both cards without changing visibility.
+    fn show(&mut self, ui: &mut Ui) {
+        ui.set_width(crate::Tokens::get().control_height * 7.0);
+        if crate::MenuItem::new("Reset all opacity").enabled(self.modified).show(ui) {
+            self.reset = true;
+            ui.close();
+        }
+    }
+}
+
+/// Edit or reset a visible row’s percentage. Hidden rows keep their value.
+fn opacity_field(ui: &mut Ui, name: &str, visible: bool, value: &mut u8) {
+    let t = crate::Tokens::get();
+    let label = format!("{name} opacity");
+    let size = egui::vec2(36., t.control_height);
+    let caption = if *value == 100 { String::new() } else { format!("{value}%") };
+    let response = ui
+        .add_enabled(
+            visible,
+            egui::Button::new(egui::RichText::new(caption).color(t.accent).size(t.font_label)).frame_when_inactive(false).min_size(size),
+        )
+        .accessible_name(&label)
+        .on_hover_text(format!("{label} · {value}%"));
+    crate::automation::publish(ui, &response, format!("button:{label}"));
+    if *value == 100 {
+        // The shared transparent-background artwork includes a model. A split disk
+        // keeps the two tones legible at the size of a tree-row status glyph.
+        let center = response.rect.center();
+        let ink = if response.hovered() { t.text } else { t.text_dim.gamma_multiply(if visible { 0.72 } else { 0.34 }) };
+        let painter = ui.painter();
+        painter.circle_stroke(center, 5., egui::Stroke::new(1., ink));
+        let mut left = response.rect;
+        left.max.x = center.x;
+        painter.with_clip_rect(left).circle_filled(center, 5., ink);
+    }
+    if !visible {
+        return;
+    }
+    egui::Popup::menu(&response)
+        .frame(crate::menu::frame())
+        .align(egui::RectAlign::BOTTOM_END)
+        .align_alternatives(&[egui::RectAlign::TOP_END])
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(t.control_height * 9.);
+            ui.label(&label);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().slider_width = t.control_height * 4.5;
+                ui.add(egui::Slider::new(value, 0..=100).suffix("%")).accessible_name(&label);
+                if crate::controls::enabled_button(ui, *value != 100, "Reset").clicked() {
+                    *value = 100;
+                }
+            });
+        });
+}
+
 /// The independent controls on a render-layer row.
 pub enum LayerAction<K> {
     /// The substrate has no layer key.
@@ -14,41 +95,67 @@ pub enum LayerAction<K> {
     EditColor(K),
 }
 
+/// Borrow this pane’s visibility and opacity settings for the layer card.
+pub struct LayerSettings<'a, K> {
+    pub menu: &'a mut OpacityMenu,
+    pub visible: &'a BTreeSet<K>,
+    pub substrate_visible: bool,
+    pub substrate_opacity: &'a mut u8,
+    pub opacity: &'a mut std::collections::BTreeMap<K, u8>,
+}
+
 /// Show independent substrate and layer visibility in a right-anchored workspace card.
 /// Returns the bounds, collapse toggle, and action selected on a row.
+/// Row edits update opacity in place. The menu can request a reset across both cards.
 pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     ui: &Ui,
     id: Id,
     area: Rect,
     collapsed: bool,
-    visible_layers: &BTreeSet<K>,
+    settings: LayerSettings<'_, K>,
     layers: &[(K, &str, Color32)],
-    substrate_visible: bool,
 ) -> (Rect, bool, Option<LayerAction<K>>) {
     let mut choice = None;
-    let (rect, toggle) = workspace::floating_card_aligned(ui, id, "Layers", area, collapsed, true, |ui| {
-        if layer_row(ui, id.with("substrate"), "Board substrate", TreeIcon::Board, substrate_visible).0 {
-            choice = Some(LayerAction::Toggle(None));
-        }
-        for &(key, name, color) in layers {
-            let visible = visible_layers.contains(&key);
-            let (toggle_layer, edit_color) = layer_row(ui, id.with(key), name, TreeIcon::Layer { color, active: false, editable: true }, visible);
-            if edit_color {
-                choice = Some(LayerAction::EditColor(key));
-            } else if toggle_layer {
-                choice = Some(LayerAction::Toggle(Some(key)));
+    let (rect, toggle) = workspace::floating_card_menu(
+        ui,
+        id,
+        "Layers",
+        area,
+        collapsed,
+        |ui| settings.menu.show(ui),
+        |ui| {
+            if layer_row(ui, id.with("substrate"), "Board substrate", TreeIcon::Board, settings.substrate_visible, settings.substrate_opacity).0 {
+                choice = Some(LayerAction::Toggle(None));
             }
-        }
-    });
+
+            for &(key, name, color) in layers {
+                let mut value = settings.opacity.get(&key).copied().unwrap_or(100);
+                let visible = settings.visible.contains(&key);
+                let (toggle_layer, edit_color) =
+                    layer_row(ui, id.with(key), name, TreeIcon::Layer { color, active: false, editable: true }, visible, &mut value);
+                if value == 100 {
+                    settings.opacity.remove(&key);
+                } else {
+                    settings.opacity.insert(key, value);
+                }
+                if edit_color {
+                    choice = Some(LayerAction::EditColor(key));
+                } else if toggle_layer {
+                    choice = Some(LayerAction::Toggle(Some(key)));
+                }
+            }
+        },
+    );
     (rect, toggle, choice)
 }
 
 /// Toggle from the eye or row body. The swatch opens the color picker independently.
-fn layer_row(ui: &mut Ui, id: Id, name: &str, icon: TreeIcon, visible: bool) -> (bool, bool) {
+fn layer_row(ui: &mut Ui, id: Id, name: &str, icon: TreeIcon, visible: bool, value: &mut u8) -> (bool, bool) {
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let eye = crate::board::layer_visibility(ui, name, visible).clicked();
+                opacity_field(ui, name, visible, value);
                 let row = tree_row(
                     ui,
                     id,
@@ -64,7 +171,7 @@ fn layer_row(ui: &mut Ui, id: Id, name: &str, icon: TreeIcon, visible: bool) -> 
 }
 
 /// Geometry categories controlled by the 3D workspace's visibility filters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Visibility {
     pub substrate: bool,
     pub tracks: bool,
@@ -88,26 +195,49 @@ impl Default for Visibility {
     }
 }
 
+/// Edit category opacity in place and forward reset requests to the pane.
 /// Render the view's category toggles in the same collapsible card as the workspace layers.
-pub fn visibility_card(ui: &Ui, id: Id, area: Rect, collapsed: bool, visibility: &mut Visibility, use_layout_copper: &mut bool) -> (Rect, bool) {
-    workspace::floating_card_aligned(ui, id, "Visibility filters", area, collapsed, true, |ui| {
-        for (value, label) in [
-            (&mut visibility.tracks, "Tracks"),
-            (&mut visibility.pours, "Copper pours"),
-            (&mut visibility.smd, "Surface-mount pads"),
-            (&mut visibility.through_hole, "Through-hole pads"),
-            (&mut visibility.vias, "Vias"),
-            (&mut visibility.plating, "Plating"),
-            (&mut visibility.components, "Components"),
-        ] {
-            crate::controls::checkbox(ui, value, label);
-        }
-        ui.separator();
-        crate::controls::checkbox(ui, use_layout_copper, "Use layout colors for copper");
-    })
+#[allow(clippy::too_many_arguments)]
+pub fn visibility_card(
+    ui: &Ui,
+    id: Id,
+    area: Rect,
+    collapsed: bool,
+    visibility: &mut Visibility,
+    use_layout_copper: &mut bool,
+    opacity: &mut Opacity,
+    menu: &mut OpacityMenu,
+) -> (Rect, bool) {
+    workspace::floating_card_menu(
+        ui,
+        id,
+        "Visibility filters",
+        area,
+        collapsed,
+        |ui| menu.show(ui),
+        |ui| {
+            for (value, percent, label) in [
+                (&mut visibility.tracks, &mut opacity.tracks, "Tracks"),
+                (&mut visibility.pours, &mut opacity.pours, "Copper pours"),
+                (&mut visibility.smd, &mut opacity.smd, "Surface-mount pads"),
+                (&mut visibility.through_hole, &mut opacity.through_hole, "Through-hole pads"),
+                (&mut visibility.vias, &mut opacity.vias, "Vias"),
+                (&mut visibility.plating, &mut opacity.plating, "Plating"),
+                (&mut visibility.components, &mut opacity.components, "Components"),
+            ] {
+                ui.horizontal(|ui| {
+                    crate::controls::checkbox(ui, value, label);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| opacity_field(ui, label, *value, percent));
+                });
+            }
+            ui.separator();
+            crate::controls::checkbox(ui, use_layout_copper, "Use layout colors for copper");
+        },
+    )
 }
 
 /// Show a left-anchored Browser whenever a project has a board.
+/// Invoke the inspector callback inside the expanded card for the active board.
 pub fn boards_card<K: Copy + Eq + Hash + Debug>(
     ui: &Ui,
     id: Id,
@@ -115,6 +245,7 @@ pub fn boards_card<K: Copy + Eq + Hash + Debug>(
     collapsed: bool,
     boards: &[(K, &str)],
     selected: Option<K>,
+    inspector: impl FnOnce(&mut Ui),
 ) -> (Rect, bool, Option<K>) {
     if boards.is_empty() {
         return (Rect::NOTHING, false, None);
@@ -122,6 +253,7 @@ pub fn boards_card<K: Copy + Eq + Hash + Debug>(
     let mut choice = None;
     let (rect, toggle) = workspace::floating_card_with_id(ui, id, "Browser", area, collapsed, |ui| {
         choice = board_rows(ui, boards, selected);
+        inspector(ui);
     });
     (rect, toggle, choice)
 }

@@ -325,6 +325,53 @@ fn quanta_are_exact() {
     assert_eq!(quanta(&"9".repeat(36)), None);
 }
 
+/// Class hole overrides take precedence over ratings and ERC waivers without replacing either.
+#[test]
+fn class_hole_limits_preserve_ratings_and_erc_waivers() {
+    let mut session = session();
+    place(&mut session, "rated", 0, ["VCC", "GND"]);
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
+    apply(&mut session, SET, rules(50)).unwrap();
+    let check = |session: &Session, format: &str, ratings: bool, waivers: bool| {
+        let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Json = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], format);
+        assert_eq!(entry.get("rating_rules").is_some(), ratings);
+        assert_eq!(entry.get("erc_waivers").is_some(), waivers);
+        let opened = decode_documents(&saved).unwrap();
+        assert!(crate::persistence::has_current_write_formats(&saved, &opened));
+        assert_eq!(encode_documents(opened).unwrap(), saved);
+        if format == "pcbcraft-project/84" && ratings {
+            let mut older = entry;
+            older["format"] = json!(if waivers { "pcbcraft-project/82" } else { "pcbcraft-project/81" });
+            let mut invalid = saved;
+            invalid.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&older).unwrap());
+            assert!(decode_documents(&invalid).unwrap_err().contains("Class drill and slot limits require"));
+        }
+    };
+    check(&session, "pcbcraft-project/81", true, false);
+    let holes = json!({"min_plated_drill_nm":500_000});
+    apply(&mut session, net_classes::CREATE, json!({"name":"Power","rules":holes})).unwrap();
+    let id = session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == "Power").unwrap().id;
+    let update = |session: &mut Session, limits: Json| {
+        apply(session, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":limits})).unwrap();
+    };
+    check(&session, "pcbcraft-project/84", true, false);
+    update(&mut session, json!({}));
+    check(&session, "pcbcraft-project/81", true, false);
+    update(&mut session, holes);
+    apply(&mut session, SET, json!({"rules":[]})).unwrap();
+    check(&session, "pcbcraft-project/84", false, false);
+    apply(&mut session, SET, rules(50)).unwrap();
+    let key = report(&session).findings[0].key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Short pulses only"})).unwrap();
+    check(&session, "pcbcraft-project/84", true, true);
+    apply(&mut session, SET, json!({"rules":[]})).unwrap();
+    check(&session, "pcbcraft-project/84", false, true);
+    update(&mut session, json!({}));
+    check(&session, "pcbcraft-project/82", false, true);
+}
+
 /// A waived part is neither over nor within its limit. A higher voltage counts it again.
 #[test]
 fn a_waiver_accepts_the_compared_voltages() {

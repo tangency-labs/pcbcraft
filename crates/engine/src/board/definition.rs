@@ -820,6 +820,18 @@ pub struct ResolvedAssemblyLabel {
     pub size: super::reference::Size,
 }
 
+/// Where a footprint's body comes from, in order of preference: the first one with geometry
+/// bounds the body, centres the default assembly label and outlines the part on assembly drawings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodySource {
+    /// Fabrication graphics and artwork, including shapes on the mounting-side fabrication layer.
+    Fabrication,
+    /// Courtyard graphics and artwork, for a footprint without mounting-side fabrication geometry.
+    Courtyard,
+    /// The bounding box of the pads, holes and non-plated slots, for a footprint with neither.
+    Bounds,
+}
+
 impl AssemblyLabel {
     /// The default size matches the default silkscreen reference.
     pub const DEFAULT_SIZE: super::reference::Size = super::reference::Size { height_nm: 1_000_000, stroke_width_nm: 150_000 };
@@ -1341,14 +1353,44 @@ impl FootprintDefinition {
         super::valid_reference_offset(offset).then_some(offset)
     }
 
-    /// The centre of the footprint body: the bounding box of its fabrication graphics and artwork,
-    /// including shapes on either fabrication layer, or of its pads, holes and non-plated slots
-    /// when it has none, or the origin of an empty draft. Pads are bounded
-    /// by the copper contour they have on the mounting face (a mounting-face override when they
-    /// have one, the base land otherwise, nothing when that copper is omitted), so rounded ends
-    /// and corners of rotated pads are taken into account.
-    /// The result is clamped to the definition offset limit so defaults stay valid explicit values.
+    /// The centre of the footprint body: the middle of the [`body`](Self::body) bounds, or the
+    /// origin of an empty draft. The result is clamped to the definition offset limit so defaults
+    /// stay valid explicit values.
     pub fn body_centre(&self) -> Point {
+        Self::body_centre_from(self.body())
+    }
+
+    /// The clamped midpoint of a resolved [`body`](Self::body), or the origin when there is none.
+    pub(crate) fn body_centre_from(body: Option<(BodySource, [Point; 2])>) -> Point {
+        let Some((_, [min, max])) = body else { return Point { x_nm: 0, y_nm: 0 } };
+        Point {
+            x_nm: (min.x_nm + (max.x_nm - min.x_nm) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
+            y_nm: (min.y_nm + (max.y_nm - min.y_nm) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
+        }
+    }
+
+    /// The footprint body as the first [`BodySource`] that has geometry, with the local bounding
+    /// box of that geometry as its least and greatest corners: the mounting-side fabrication
+    /// graphics and artwork, including shapes on the mounting-side fabrication layer; else the
+    /// courtyard graphics and artwork; else the pads, holes and non-plated slots. Opposite-side
+    /// fabrication layer artwork does not bound the body or suppress the fallbacks. An empty draft
+    /// has no body. Pads are bounded by the copper contour they have on the mounting face (a
+    /// mounting-face override when they have one, the base land otherwise, nothing when that
+    /// copper is omitted), plus mounting-side copper artwork owned by pads. Rounded ends and
+    /// corners of rotated pads are taken into account.
+    pub fn body(&self) -> Option<(BodySource, [Point; 2])> {
+        self.body_with_fabrication_layer(true, self.pads.iter())
+    }
+
+    /// Like [`body`](Self::body), including mounting-side fabrication layer artwork only when the
+    /// board stackup has a Fabrication layer on the part's side to draw it on, and bounding the
+    /// fallback from `pads` so board-local pad overrides are reflected.
+    pub(crate) fn body_with_fabrication_layer<'a>(
+        &self,
+        has_fabrication_layer: bool,
+        pads: impl Iterator<Item = &'a RectPad>,
+    ) -> Option<(BodySource, [Point; 2])> {
+        use super::user_artwork::{Artwork as LayerArtwork, CopperOwner, LayerRef, LocalSide, TechnicalPurpose, copper_outline};
         let corners = |center: Point, width: i64, height: i64, rotation: u16| {
             let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
             [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(rx, ry)| {
@@ -1370,9 +1412,10 @@ impl FootprintDefinition {
             .chain(
                 self.layer_artwork
                     .iter()
+                    .filter(|_| has_fabrication_layer)
                     .filter_map(|artwork| match artwork {
-                        super::user_artwork::Artwork::Shape {
-                            layer: super::user_artwork::LayerRef::Technical { purpose: super::user_artwork::TechnicalPurpose::Fabrication, .. },
+                        LayerArtwork::Shape {
+                            layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
                             shape,
                         } => Some(shape),
                         _ => None,
@@ -1380,14 +1423,36 @@ impl FootprintDefinition {
                     .flat_map(|shape| shape.paths().into_iter().flatten()),
             )
             .collect();
-        let body = if body.is_empty() {
-            self.pads
+        let courtyard = || -> Vec<Point> {
+            self.graphics
                 .iter()
-                .filter_map(|pad| pad.mounting_land()?.place(pad.center, &|point| point))
+                .filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard)
+                .flat_map(|graphic| corners(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation))
+                .chain(
+                    self.artwork
+                        .iter()
+                        .filter(|artwork| artwork.purpose == GraphicPurpose::Courtyard)
+                        .flat_map(|artwork| artwork.graphic.paths().into_iter().flatten()),
+                )
+                .collect()
+        };
+        let bounds = || -> Vec<Point> {
+            pads.filter_map(|pad| pad.mounting_land()?.place(pad.center, &|point| point))
                 .flat_map(|land| {
                     let [left, top, right, bottom] = land.contour().bounds().map(|bound| bound.round() as i64);
                     [Point { x_nm: left, y_nm: top }, Point { x_nm: right, y_nm: bottom }]
                 })
+                .chain(
+                    self.layer_artwork
+                        .iter()
+                        .filter_map(|artwork| match artwork {
+                            LayerArtwork::Shape { layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { .. } }, shape } => {
+                                copper_outline(shape)
+                            }
+                            _ => None,
+                        })
+                        .flatten(),
+                )
                 .chain(self.non_plated_holes.iter().flat_map(|hole| corners(hole.center, hole.diameter_nm, hole.diameter_nm, 0)))
                 .chain(self.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)).flat_map(|slot| {
                     let radius = (slot.width_nm() + 1) / 2;
@@ -1396,19 +1461,16 @@ impl FootprintDefinition {
                     })
                 }))
                 .collect()
+        };
+        let (source, body) = if !body.is_empty() {
+            (BodySource::Fabrication, body)
         } else {
-            body
+            let courtyard = courtyard();
+            if courtyard.is_empty() { (BodySource::Bounds, bounds()) } else { (BodySource::Courtyard, courtyard) }
         };
-        let (Some(left), Some(right)) = (body.iter().map(|p| p.x_nm).min(), body.iter().map(|p| p.x_nm).max()) else {
-            return Point { x_nm: 0, y_nm: 0 };
-        };
-        let (Some(top), Some(bottom)) = (body.iter().map(|p| p.y_nm).min(), body.iter().map(|p| p.y_nm).max()) else {
-            return Point { x_nm: 0, y_nm: 0 };
-        };
-        Point {
-            x_nm: (left + (right - left) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
-            y_nm: (top + (bottom - top) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
-        }
+        let (left, right) = (body.iter().map(|p| p.x_nm).min()?, body.iter().map(|p| p.x_nm).max()?);
+        let (top, bottom) = (body.iter().map(|p| p.y_nm).min()?, body.iter().map(|p| p.y_nm).max()?);
+        Some((source, [Point { x_nm: left, y_nm: top }, Point { x_nm: right, y_nm: bottom }]))
     }
 
     /// Apply the defaults to the stored assembly label settings.
