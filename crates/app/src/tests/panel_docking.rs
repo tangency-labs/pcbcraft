@@ -139,7 +139,7 @@ fn contextual_card_menus_and_live_docking_preserve_document_state() {
         &h.state().views.active.panels,
         [true, true, true, false, false, false, false],
         false,
-        0.,
+        [0.; 2],
         None,
     );
     assert!(slots[LAYERS].bottom() <= slots[PROPERTIES].top());
@@ -186,6 +186,28 @@ fn compact_drc_card_stacks_below_right_docked_selection_filters() {
     assert!((filters.top() - properties.bottom()).abs() < 1.0, "filters stay under Properties: {properties:?} {filters:?}");
     assert!(!drc.intersects(filters.shrink(0.5)), "DRC must not cover Selection filters: {filters:?} {drc:?}");
     assert!((drc.top() - filters.bottom()).abs() < 1.0, "DRC starts right under the filters: {filters:?} {drc:?}");
+}
+
+#[test]
+fn drc_left_shares_the_column_with_full_height_layers() {
+    let mut h = fixture(true);
+    h.state_mut().preferences.panel_style = PanelStyle::Compact;
+    h.state_mut().views.active.board.drc.open = true;
+    h.state_mut().views.active.panels[LAYERS].want_full_height();
+    h.run();
+    click(&mut h, "DRC position");
+    click(&mut h, "Dock left");
+    for height in [900., 640., 820.] {
+        h.set_size(egui::vec2(1200., height));
+        h.run();
+        let layers = card_rect(&h, "Move Layers");
+        let drc = card_rect(&h, "Collapse DRC");
+        assert!((layers.left() - drc.left()).abs() < 1.);
+        assert!(layers.height() > 100. && drc.height() > 100.);
+        assert!(layers.bottom() <= drc.top() + 0.5, "{layers:?} {drc:?}");
+        assert!(drc.contains_rect(h.get_by_label("Run again").rect()));
+        assert!(drc.contains_rect(h.get_by_label("DRC position").rect()));
+    }
 }
 
 /// The same per-view inspector follows the available pane, not the monitor.

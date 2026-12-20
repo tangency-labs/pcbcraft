@@ -492,6 +492,7 @@ impl Panel {
         collapsed: bool,
         width: f32,
         alias: &str,
+        summary: Option<String>,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
         let strip = self.lower_strip(canvas, width, collapsed);
@@ -499,7 +500,23 @@ impl Panel {
         if let Some(height) = strip {
             dock.min.y = dock.bottom() - height;
         }
-        self.show_resizable_with_alias(ui, id, title, canvas, dock, collapsed, width, Some(alias), add)
+        self.show_card(
+            ui,
+            id,
+            title,
+            canvas,
+            dock,
+            collapsed,
+            width,
+            0.0,
+            CardKind::Resizable(Some(alias)),
+            |ui| {
+                if let Some(summary) = summary {
+                    ui.label(summary);
+                }
+            },
+            add,
+        )
     }
 
     /// Browser keeps its view-specific collapse handle alongside the standard panel controls.
@@ -881,7 +898,7 @@ mod tests {
             for _ in 0..3 {
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     PanelStyle::Compact.publish(ui.ctx());
-                    rect = panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", |_| {}).0;
+                    rect = panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", None, |_| {}).0;
                 });
                 output.textures_delta.clear();
             }

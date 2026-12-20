@@ -229,9 +229,13 @@ impl Drc {
         self.panel.lower_strip(area, 344., self.collapsed).filter(|_| self.open)
     }
 
+    fn valid_net(&self) -> bool {
+        !self.net.trim().is_empty() && !self.net.chars().any(char::is_control)
+    }
+
     fn criteria(&self) -> Filter {
         let mut filter = self.draft.clone();
-        if !self.net.is_empty() {
+        if self.valid_net() {
             filter.nets.insert(self.net.clone());
         }
         filter
@@ -305,7 +309,9 @@ impl Drc {
             self.net.clear();
         }
         ui.horizontal_wrapped(|ui| {
-            if !self.net.is_empty() && pcbcraft_chrome::controls::button(ui, "Add net").clicked() {
+            if !self.net.is_empty() && !self.valid_net() {
+                ui.label("Enter a nonblank net without control characters");
+            } else if self.valid_net() && pcbcraft_chrome::controls::button(ui, "Add net").clicked() {
                 self.draft.nets.insert(std::mem::take(&mut self.net));
             }
             self.draft.nets.retain(|name| !ui.button(format!("{name} ×")).clicked());
@@ -334,6 +340,9 @@ impl Drc {
     /// interactive path.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
         self.destination = None;
+        if !self.valid_net() {
+            self.net.clear();
+        }
         let filter = self.criteria();
         self.opening = session.history_root_revision();
         self.restoring = self.bookmark.as_ref().is_some_and(|b| b.board == target && b.opening == self.opening && b.filter == filter);
@@ -694,8 +703,18 @@ impl Drc {
         let mut cancel_deferred_frame = false;
         let short = area.height() < 300. && self.lower_strip(self.canvas).is_none();
         let mut panel = std::mem::take(&mut self.panel);
+        let summary = self.result.as_ref().filter(|ran| ran.current(session, board)).map(|ran| {
+            let overall = &ran.report.overall;
+            let status = if overall.passed { "Clean" } else { "Not passed" };
+            let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
+            format!(
+                "{status}{incomplete} · {} matches · {} total · {} errors · {} warnings",
+                ran.report.total, overall.total, overall.errors, overall.warnings
+            )
+        });
+        let id = ui.scope_id().with("board_drc");
         let (rect, collapse, header_close) =
-            panel.show_responsive(ui, ui.scope_id().with("board_drc"), "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", |ui| {
+            panel.show_responsive(ui, id, "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", summary, |ui| {
                 ui.horizontal(|ui| {
                     if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
                         cancel_deferred_frame |= self.cancel();
@@ -720,13 +739,12 @@ impl Drc {
                     if !self.waiting && self.notice.is_none() {
                         ui.label(shell::dim("Not run"));
                     }
+                    if self.filter_section(ui, "Finding filters", view) {
+                        action = Action::Rerun;
+                    }
                     return;
                 };
                 let report = &ran.report;
-                let overall = &report.overall;
-                let status = if overall.passed { "Clean" } else { "Not passed" };
-                let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
-                ui.label(format!("{status} · {} errors · {} warnings{incomplete}", overall.errors, overall.warnings));
                 let count = report.filter.kinds.len() + report.filter.nets.len() + report.filter.severities.len();
                 let header = if count == 0 { "Finding filters".to_owned() } else { format!("Finding filters ({count})") };
                 // Keep the first row reachable even when a split pane only has room for
@@ -909,6 +927,9 @@ impl Drc {
             self.collapsed = !self.collapsed;
         }
         if close || header_close {
+            if !self.valid_net() {
+                self.net.clear();
+            }
             self.bookmark = None;
             self.restoring = false;
             cancel_deferred_frame |= self.deferred_frame_hint;

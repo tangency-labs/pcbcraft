@@ -217,7 +217,7 @@ pub(super) fn areas(
     panels: &[Panel; PANEL_COUNT],
     visible: [bool; PANEL_COUNT - 1],
     schematic: bool,
-    reserve_right: f32,
+    [reserve_left, reserve_right]: [f32; 2],
     catalog: Option<(Position, Rect)>,
 ) -> [Rect; PANEL_COUNT] {
     let mut result = [canvas; PANEL_COUNT];
@@ -227,7 +227,14 @@ pub(super) fn areas(
         if shared && side == Position::Right {
             break;
         }
-        let bottom = if side == Position::Right { canvas.bottom() - reserve_right } else { canvas.bottom() };
+        let reserve = if shared {
+            reserve_left.max(reserve_right)
+        } else if side == Position::Right {
+            reserve_right
+        } else {
+            reserve_left
+        };
+        let bottom = canvas.bottom() - reserve;
         let members: Vec<_> = order(panels)
             .into_iter()
             .filter(|&i| {
@@ -468,13 +475,13 @@ mod tests {
     #[test]
     fn filters_leave_room_for_inspector_bodies_in_a_crowded_column() {
         let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1280., 600.));
-        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, true, true, false, true, true, true], false, 0., None);
+        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, true, true, false, true, true, true], false, [0.; 2], None);
         for id in [PROPERTIES, NETS, COMMENTS, POURS, FILTERS] {
             assert_eq!(slots[id].height(), 120.);
         }
         assert_eq!(slots[POURS].bottom(), slots[FILTERS].top());
         assert_eq!(slots[FILTERS].bottom(), canvas.bottom());
-        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, false, true, false, false, false, false], false, 0., None);
+        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, false, true, false, false, false, false], false, [0.; 2], None);
         assert_eq!(slots[FILTERS].height(), pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT);
     }
 
@@ -486,7 +493,7 @@ mod tests {
         panels[BROWSER].set_position(Position::Left, None);
         for width in [420., 1200.] {
             let canvas = Rect::from_min_max(pos2(0., 0.), pos2(width, 800.));
-            let slots = areas(canvas, canvas, &panels, [false, false, false, false, true, false, false], true, 0., None);
+            let slots = areas(canvas, canvas, &panels, [false, false, false, false, true, false, false], true, [0.; 2], None);
             if width < 600. {
                 assert!(slots[NETS].is_positive() && slots[BROWSER].is_positive());
                 assert_eq!(slots[NETS].bottom(), slots[BROWSER].top());

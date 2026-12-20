@@ -3633,6 +3633,33 @@ fn drc_rerun_relocates_and_replaces_stale_selection() {
     assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
 }
 
+#[test]
+fn drc_blank_net_does_not_block_recovery_after_edit_and_close() {
+    use egui::accesskit::Role;
+    let mut h = routable();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.get_by_role_and_label(Role::TextInput, "Net").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Net").type_text("   ");
+    h.run();
+    assert!(h.query_by_label_contains("Enter a nonblank net").is_some());
+    assert!(h.query_by_label("Add net").is_none());
+    let layer = layer_named(&h, "Top");
+    let revision = h.state().session.revision();
+    let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm: 40_000_000, y_nm });
+    h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    h.run();
+    assert!(h.state().views.active.board.drc.report().is_none());
+    assert!(h.query_by_label("Clear filters").is_some());
+    assert!(h.query_by_label_contains("Enter a nonblank net").is_some());
+    click(&mut h, "Close");
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert!(!h.state().views.active.board.drc.report().unwrap().filter.active());
+    assert!(h.query_by_label_contains("Enter a nonblank net").is_none());
+}
+
 /// The same two clearances survive the command and card filters, in both directions.
 #[test]
 fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
@@ -3707,6 +3734,30 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     assert_eq!(report(&h)["overall"], expected["overall"]);
     assert!(h.query_by_label_contains("0 matching of").is_some());
     assert!(h.query_by_label_contains("Not passed ·").is_some());
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
+    let view = h.state().views.active.id();
+    h.state_mut().views.open_at(view, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
+    h.state_mut().views.bind(view);
+    h.set_size(egui::vec2(1160., 580.));
+    h.run();
+    let lower = h.state().views.active.board.drc.rect;
+    assert!(lower.width() > 400. && lower.height() < 320.);
+    h.get_by_label("Details").scroll_to_me();
+    h.run();
+    click(&mut h, "Details");
+    assert!(h.query_by_label_contains("Overall: ").is_some());
+    h.get_by_label_contains("0 matching of").scroll_to_me();
+    h.run();
+    let summary = format!("Not passed · incomplete · 0 matches · {} total", expected["overall"]["total"]);
+    assert!(h.output().shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text().starts_with(&summary) => {
+            let label = egui::Rect::from_min_size(text.pos, text.galley.size());
+            !text.galley.elided && shape.clip_rect.contains_rect(label) && lower.contains_rect(label)
+        }
+        _ => false,
+    }));
+    h.get_by_label("Clear filters").scroll_to_me();
+    h.run();
     click(&mut h, "Clear filters");
     finish_drc(&mut h);
     assert_eq!(report(&h)["total"], expected["overall"]["total"]);

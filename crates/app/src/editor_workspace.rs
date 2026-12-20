@@ -1941,7 +1941,7 @@ impl PcbApp {
                     &slot_panels,
                     [false, self.properties_open, self.views.active.filters_open, false, self.net_inspector.open, self.comments.open, false],
                     true,
-                    0.,
+                    [0.; 2],
                     catalog,
                 )
             },
