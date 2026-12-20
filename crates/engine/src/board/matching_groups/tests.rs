@@ -349,7 +349,11 @@ fn matching_groups_and_multi_layer_zones_share_the_newest_header() {
     let mut layers = crate::board::track::tests::copper_layers(&session);
     layers.sort();
     let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
-    apply(&mut session, crate::board::zones::ADD_ZONE, json!({"layers":layers,"net":nets[0],"points":points}));
+    apply(
+        &mut session,
+        crate::board::zones::ADD_ZONE,
+        json!({"layers":layers,"net":nets[0],"points":points,"options":crate::board::zones::Options::default()}),
+    );
     let layered = save(&session);
     assert!(board_text(&layered).contains("pcbcraft-board/70"));
 
@@ -403,7 +407,11 @@ fn multi_layer_zone_and_solder_mask_entry_write_format_79() {
     let mut layers = crate::board::track::tests::copper_layers(&session);
     layers.sort();
     let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
-    apply(&mut session, crate::board::zones::ADD_ZONE, json!({"layers":layers,"net":nets[0],"points":points}));
+    apply(
+        &mut session,
+        crate::board::zones::ADD_ZONE,
+        json!({"layers":layers,"net":nets[0],"points":points,"options":crate::board::zones::Options::default()}),
+    );
     let layered = save(&session);
     assert!(board_text(&layered).contains("pcbcraft-board/70"));
 
