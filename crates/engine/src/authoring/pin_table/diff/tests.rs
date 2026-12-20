@@ -47,6 +47,36 @@ fn generate_symbol(csv: &str) -> Item {
     (*editor.snapshot()).clone()
 }
 
+#[test]
+fn same_table_reports_lost_alternates_on_the_affected_terminal() {
+    let csv = synthetic_csv(1, [2, 0, 0, 0], &[]);
+    let mut symbol = generate_symbol(&csv);
+    let alternate = AlternatePinFunction { name: "UART_TX".into(), electrical_type: ElectricalType::Output };
+    let (id, alternates) = symbol
+        .objects
+        .iter_mut()
+        .find_map(|(&id, pin)| match pin {
+            Primitive::Pin { number, alternates, .. } if number == "2" => Some((id, alternates)),
+            _ => None,
+        })
+        .unwrap();
+    alternates.push(alternate.clone());
+
+    let mut session = Session::default();
+    let reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": csv, "item": symbol})).unwrap();
+    let diff = &reply["diff"];
+    assert_eq!(diff["modified_count"], 1);
+    assert_eq!(diff["unchanged_count"], 1);
+    assert_eq!(diff["has_terminal_number_changes"], false);
+    let change = &diff["changes"][0];
+    assert_eq!(change["number"], "2");
+    assert_eq!(change["kind"], "modified");
+    assert_eq!(change["changed_fields"], json!(["alternates"]));
+    assert_eq!(change["before"]["alternates"], json!([alternate]));
+    assert_eq!(change["after"]["alternates"], json!([]));
+    assert_eq!(change["existing_objects"][0]["object"], id.to_string());
+}
+
 /// Done test: changing 3 pin names in the CSV previews exactly 3 changes against the generated
 /// symbol through the shared `library.preview_pin_table` command, without mutating session state.
 #[test]

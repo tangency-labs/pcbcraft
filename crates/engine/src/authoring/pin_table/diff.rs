@@ -9,7 +9,7 @@
 use super::{PinSide, PlannedPin, Preview};
 use crate::{
     authoring::{Item, Kind, Primitive},
-    schematic::ElectricalType,
+    schematic::{AlternatePinFunction, ElectricalType},
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +45,7 @@ pub enum PinFieldChange {
     ElectricalType,
     Unit,
     Side,
+    Alternates,
 }
 
 /// Stable primitive reference for an existing pin on the symbol, using a canonical decimal
@@ -63,6 +64,7 @@ pub struct PinState {
     pub electrical_type: ElectricalType,
     pub unit: String,
     pub side: Option<PinSide>,
+    pub alternates: Vec<AlternatePinFunction>,
 }
 
 /// One pin-level difference reported when re-importing a pin table against an existing symbol.
@@ -121,6 +123,7 @@ struct ExistingPin {
     electrical_type: ElectricalType,
     unit: String,
     side: Option<PinSide>,
+    alternates: Vec<AlternatePinFunction>,
     objects: Vec<ExistingPinRef>,
     distinct_units: BTreeSet<String>,
 }
@@ -133,6 +136,7 @@ impl ExistingPin {
             electrical_type: self.electrical_type,
             unit: self.unit.clone(),
             side: self.side,
+            alternates: self.alternates.clone(),
         }
     }
 }
@@ -179,11 +183,14 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
         };
         existing_unit_set.insert(unit);
         for (&object_id, primitive) in objects {
-            if let Primitive::Pin { number, name, electrical_type, appearance, .. } = primitive {
+            if let Primitive::Pin { number, name, electrical_type, appearance, alternates, .. } = primitive {
                 let side = appearance.as_ref().map(|a| PinSide::from_lead_orientation(a.orientation));
                 let reference = ExistingPinRef { unit: unit.to_owned(), object: object_id.to_string() };
                 if let Some(entry) = existing_by_number.get_mut(number.as_str()) {
                     entry.objects.push(reference);
+                    if entry.alternates.is_empty() && !alternates.is_empty() {
+                        entry.alternates.clone_from(alternates);
+                    }
                     // Shared terminals may face different sides. Keep the surviving unit's
                     // appearance for both the comparison and the reported before state.
                     if entry.distinct_units.insert(unit.to_owned()) && incoming_unit_by_number.get(number.as_str()) == Some(&unit) {
@@ -202,6 +209,7 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
                             electrical_type: *electrical_type,
                             unit: unit.to_owned(),
                             side,
+                            alternates: alternates.clone(),
                             objects: vec![reference],
                             distinct_units,
                         },
@@ -228,6 +236,8 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
             electrical_type: pin.electrical_type,
             unit: pin.unit.clone(),
             side: Some(pin.side),
+            // Generation replaces the symbol's pins with primary functions only.
+            alternates: Vec::new(),
         };
         match existing_by_number.get(pin.number.as_str()) {
             None => {
@@ -254,6 +264,9 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
                 }
                 if existing.side != Some(pin.side) {
                     changed_fields.push(PinFieldChange::Side);
+                }
+                if existing.alternates != after.alternates {
+                    changed_fields.push(PinFieldChange::Alternates);
                 }
                 if changed_fields.is_empty() {
                     unchanged_count += 1;

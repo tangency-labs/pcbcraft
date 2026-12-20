@@ -443,6 +443,7 @@ fn format_pin_change_details(change: &PinChange) -> String {
                         pin_table::electrical_type_label(before.electrical_type),
                         pin_table::electrical_type_label(after.electrical_type),
                     ),
+                    PinFieldChange::Alternates => "alternate functions removed".to_owned(),
                     PinFieldChange::Unit => format!("unit: {} → {}", existing_units_label(change, &before.unit), after.unit),
                     PinFieldChange::Side => {
                         format!("side: {} → {}", before.side.map_or("unspecified", PinSide::label), after.side.map_or("unspecified", PinSide::label))
@@ -877,6 +878,17 @@ impl PcbApp {
                                 unit_parts.push(format!("Removed units: {}", diff.removed_units.join(", ")));
                             }
                             ui.label(shell::dim(unit_parts.join(" · ")));
+                        }
+                        // Losses can fall outside the limited table, including pins removed outright.
+                        let losing_alternates: Vec<_> = diff
+                            .changes
+                            .iter()
+                            .filter(|change| change.before.as_ref().is_some_and(|pin| !pin.alternates.is_empty()))
+                            .map(|change| change.number.as_str())
+                            .collect();
+                        if !losing_alternates.is_empty() {
+                            let warning = format!("Generate symbol will remove alternate functions from pins: {}", losing_alternates.join(", "));
+                            ui.colored_label(ui.visuals().warn_fg_color, warning);
                         }
                         if diff.has_terminal_number_changes {
                             ui.label(shell::dim(
@@ -2319,6 +2331,31 @@ mod tests {
         assert_eq!(after_undo.get("6").and_then(Option::as_deref), Some("RXD"));
     }
 
+    #[test]
+    fn reimport_warns_about_alternates_beyond_the_visible_diff_rows() {
+        use pcbcraft_engine::schematic::{AlternatePinFunction, ElectricalType};
+
+        let (mut h, _) = symbol_harness(egui::vec2(1024.0, 820.0));
+        let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
+            panic!("expected pin table dialog");
+        };
+        // Added pins fill the inline table before the removed pin is listed.
+        draft.raw_text = "Number,Name,Type,Unit,Side\n".into();
+        for i in 1..=DIFF_PREVIEW_LIMIT {
+            draft.raw_text.push_str(&format!("B{i},IN{i},input,main,left\n"));
+        }
+        let item = Arc::make_mut(&mut draft.symbol);
+        let Some(pcbcraft_engine::authoring::Primitive::Pin { alternates, .. }) = item.objects.get_mut(&1) else {
+            panic!("expected default pin 1");
+        };
+        alternates.push(AlternatePinFunction { name: "UART_TX".into(), electrical_type: ElectricalType::Output });
+        draft.recompute();
+        h.run();
+        h.get_by_label("Changes against current symbol").scroll_to_me();
+        h.run();
+        h.get_by_label("Generate symbol will remove alternate functions from pins: 1");
+    }
+
     /// Snapshot state: dialog reopened on a generated symbol with the unchanged staged table,
     /// showing zero pin changes against the current symbol.
     #[test]
@@ -2468,6 +2505,7 @@ mod tests {
             number: "1".into(),
             name: Some("VCC".into()),
             electrical_type: pcbcraft_engine::schematic::ElectricalType::PowerIn,
+            alternates: Vec::new(),
             unit: "main".into(),
             side: Some(PinSide::Left),
         };
