@@ -859,6 +859,9 @@ enum Loaded {
 /// saved project, opened read-only into `projects`; any other file is a netlist export, read
 /// up to one byte past the size limit and refused before parsing if it exceeds that limit.
 fn load_input(path: &Path, projects: &mut Vec<(Arc<Project>, String)>) -> Result<Loaded, String> {
+    // Unix already checks each component during lookup. Canonicalizing a relative
+    // path there can require access above the process's working directory.
+    #[cfg(windows)]
     check_parent_traversals(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
     let saved = path.is_dir()
         || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"))
@@ -891,7 +894,12 @@ fn read_netlist(path: &Path) -> Result<Netlist, String> {
     Netlist::parse(&read_limited(path)?).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Validate all three file paths before Windows can normalize a missing directory away.
 fn twin_report(map: &Path, reference: &Path, twin: &Path) -> Result<Value, String> {
+    #[cfg(windows)]
+    for path in [map, reference, twin] {
+        check_parent_traversals(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    }
     let pins: Vec<TwinPin> = serde_json::from_str(&read_limited(map)?).map_err(|error| format!("{}: {error}", map.display()))?;
     compare_twins(&read_netlist(reference)?, &read_netlist(twin)?, &pins).map_err(|error| error.to_string())
 }

@@ -77,6 +77,16 @@ fn cli_compare_mapped_twins() -> Result<(), Box<dyn std::error::Error>> {
         row["twin_net"] = json!("N2");
         assert_eq!(report["differences"], if moved { json!([row]) } else { json!([]) });
     }
+    // Each original file exists, so silently collapsing absent/.. would produce a report.
+    for index in 0..3 {
+        let mut inputs = ["map.json", "reference.json", "twin.json"];
+        let invalid = format!("absent/../{}", inputs[index]);
+        inputs[index] = &invalid;
+        let result = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).current_dir(dir.path()).args(["compare", "--pin-map"]).args(inputs).output()?;
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr)?.contains(&invalid));
+    }
     for invalid in [json!([]), json!([pair("1", "2"), pair("2", "2")]), json!([pair("1", "2"), pair("1", "1")]), json!([pair("9", "1")])] {
         fs::write(&map, invalid.to_string())?;
         let result = run()?;
