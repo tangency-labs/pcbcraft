@@ -51,10 +51,11 @@ pub(super) fn joins(error: &CommandError) -> Option<Vec<String>> {
 }
 
 impl PcbApp {
-    /// Open the review when `error` refused `command` because it would join nets. Any other error,
-    /// and an error while another dialog is open, stays a message.
+    /// Open the review when `error` refused `command` because it would join nets and the command can
+    /// accept that. Any other error, and an error while another dialog is open, stays a message.
     pub(super) fn review_net_joins(&mut self, command: &str, params: &Value, error: &CommandError) {
-        let Some(joins) = joins(error).filter(|_| matches!(self.dialog, Dialog::None)) else { return };
+        let accepts = pcbcraft_engine::command(command).is_some_and(|command| command.params.iter().any(|param| param.name == "join_nets"));
+        let Some(joins) = joins(error).filter(|_| accepts && matches!(self.dialog, Dialog::None)) else { return };
         let Some(source) = self.views.active.input(&self.session) else { return };
         let mut params = params.clone();
         self.window_defaults(command, &mut params);
