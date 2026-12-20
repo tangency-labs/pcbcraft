@@ -43454,7 +43454,8 @@
         },
         "required": ["view", "target", "expected_revision", "history_root_revision"],
         "type": "object"
-      }
+      },
+      "scope": "window"
     },
     "view.select_footprints": {
       "params": {
