@@ -9,6 +9,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+mod candidates;
+
 /// Apply a revision-checked command exactly as GUI and MCP callers do.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     if !matches!(command, "project.new" | "edit.undo" | "edit.redo") {
@@ -29,6 +31,17 @@ fn refuse(session: &mut Session, command: &str, mut params: Value, kind: fn(Stri
     refusal
 }
 
+/// Keep the expected structured error variant and its intended diagnostic independent.
+#[track_caller]
+fn refuse_as(session: &mut Session, command: &str, mut params: Value, expected: CommandError, reason: &str) -> String {
+    params["expected_revision"] = json!(session.revision());
+    let error = session.apply(command, &params).unwrap_err();
+    assert_eq!(std::mem::discriminant(&error), std::mem::discriminant(&expected), "{command} {params}: {error}");
+    let refusal = error.to_string();
+    assert!(refusal.contains(reason), "{command} {params}: expected {reason:?}, got {refusal:?}");
+    refusal
+}
+
 /// Decoding must fail for `reason`; any other failure or a success fails the test.
 #[track_caller]
 fn refused_on_read(documents: &crate::persistence::Documents, reason: &str) {
@@ -41,7 +54,8 @@ fn parts(count: usize, board: bool) -> (Session, Vec<String>) {
     let mut session = Session::default();
     apply(&mut session, "project.new", json!({"create_board":board}));
     for index in 0..count {
-        apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":index as i64*25_400_000,"y_nm":0}));
+        let (col, row) = (index % 32, index / 32);
+        apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":col as i64*25_400_000,"y_nm":row as i64*25_400_000}));
     }
     let part_instances = session.project().unwrap().part_instance_addresses().collect();
     (session, part_instances)
@@ -171,19 +185,25 @@ fn legacy_memberships_keep_their_bytes_above_four_thousand_records() {
     }
 }
 
+/// Place a full sheet, discarding placement history one row at a time.
+fn maximum_parts(board: bool) -> Session {
+    let (mut s, _) = parts(0, board);
+    for index in 0..crate::schematic::MAX_SYMBOLS {
+        let spacing = 12 * crate::schematic::GRID_NM;
+        apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64*spacing,"y_nm":(index / 64) as i64*spacing}));
+        if index % 64 == 63 {
+            s.open_snapshot(s.snapshot().unwrap());
+        }
+    }
+    s
+}
+
 /// Dense accepted membership, including the full 4096-by-256 space, saves through both native
 /// homes under the existing byte limits. Canonical compact output is byte-identical after reopen.
 #[test]
 fn maximum_memberships_save_and_reload_in_both_storage_homes() {
     for board in [false, true] {
-        let (mut s, _) = parts(0, board);
-        for index in 0..crate::schematic::MAX_SYMBOLS {
-            let spacing = 12 * crate::schematic::GRID_NM;
-            apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64*spacing,"y_nm":(index / 64) as i64*spacing}));
-            if index % 64 == 63 {
-                s.open_snapshot(s.snapshot().unwrap());
-            }
-        }
+        let mut s = maximum_parts(board);
         let ids: Vec<_> = s.project().unwrap().part_instance_addresses().collect();
         let groups: Vec<_> = (0..MAX_GROUPS).map(|index| create(&mut s, &format!("Group {index}"))).collect();
         s.open_snapshot(s.snapshot().unwrap());
@@ -263,6 +283,29 @@ fn maximum_memberships_save_and_reload_in_both_storage_homes() {
         assert_eq!(s.project().unwrap().part_group_memberships().len(), MAX_MEMBERSHIPS);
         let snapshot = s.snapshot().unwrap();
         refuse(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}), CapExceeded, "already has 4096 symbols");
+        assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+
+        // The live worker takes an immutable job, even on a schematic without a board.
+        let params = json!({"group": groups[0], "rebind": groups[1], "expected_revision": s.revision()});
+        let calls = std::cell::Cell::new(0);
+        let interrupted = snapshot
+            .removed_group(groups[0], Some(groups[1]), || {
+                calls.set(calls.get() + 1);
+                calls.get() == 2048
+            })
+            .unwrap();
+        assert!(interrupted.is_none());
+        assert_eq!(calls.get(), 2048);
+        assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+        let job = s.prepare_group_rebind(&params).unwrap();
+        let prepared = std::thread::spawn(move || job.finish()).join().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+        s.commit_group_rebind(prepared).unwrap();
+        let rebound = s.snapshot().unwrap();
+        assert_eq!(rebound.part_group_memberships().len(), MAX_MEMBERSHIPS - ids.len());
+        assert_eq!(rebound.part_group_memberships().referencing_parts(groups[0]).count(), 0);
+        assert_eq!(rebound.part_group_memberships().referencing_parts(groups[1]).count(), ids.len());
+        apply(&mut s, "edit.undo", json!({}));
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
     }
 }
@@ -381,7 +424,13 @@ fn catalog_and_membership_edits_are_atomic_and_undoable() {
     expected.sort();
     assert_eq!(s.project().unwrap().groups_of_part_instance(part_instance_key(&part_instances[0]).unwrap()).collect::<Vec<_>>(), expected);
 
-    let refusal = refuse(&mut s, REMOVE, json!({"group":power}), InvalidParams, "still has members");
+    let refusal = refuse_as(
+        &mut s,
+        REMOVE,
+        json!({"group":power}),
+        CommandError::ClassReferenced { message: String::new(), references: Vec::new() },
+        "still has members",
+    );
     assert!(refusal.contains(&part_instances[0]) && refusal.contains(&part_instances[2]) && !refusal.contains(&part_instances[1]), "{refusal}");
     for (command, params, reason) in [
         (SET_GROUPS, json!({"part_instance":part_instance_address(999),"groups":[power]}), "Unknown part instance."),
@@ -631,7 +680,7 @@ fn command_parameter_edges_are_refused() {
         (json!({"part_instance":part_instance_address(999)}), "Unknown part instance."),
     ] {
         let error = s.execute(INSPECT_GROUPS, &params).unwrap_err();
-        assert!(matches!(error, InvalidParams(_)), "{error:?}");
+        assert!(matches!(&error, InvalidParams(_)), "{error:?}");
         let refusal = error.to_string();
         assert!(refusal.contains(reason), "{params}: expected {reason:?}, got {refusal:?}");
     }
@@ -724,6 +773,7 @@ fn part_groups_round_trip_with_every_project_23_record() {
                 assert!(records.get("compact_part_group_memberships").is_none());
                 assert_eq!(records["net_registry"], home["net_registry"]);
             }
+            crate::design_rules::tests::rules_ride_along(&mut s);
         }
     }
 }
@@ -848,4 +898,292 @@ fn membership_edits_share_untouched_sets_with_history() {
         assert!(Arc::ptr_eq(&set(&before, *key), &set(&undone, *key)));
     }
     assert_eq!(memberships(&undone), memberships(&before));
+}
+
+/// Ground truth for the history budget: every distinct membership index and per-instance set
+/// allocation that Undo or Redo keeps and the current state does not, counted once by address.
+fn history_only_membership_bytes(s: &Session) -> usize {
+    let current = s.snapshot().unwrap();
+    let current_sets: BTreeSet<*const Uuid> = current.part_group_memberships.by_part_instance.iter().map(|(_, set)| set.as_ptr()).collect();
+    let mut indexes = std::collections::BTreeMap::new();
+    let mut sets = std::collections::BTreeMap::new();
+    for project in s.undo.iter().chain(&s.redo).filter_map(crate::HistoryEntry::project) {
+        let index = &project.part_group_memberships;
+        if !Arc::ptr_eq(index, &current.part_group_memberships) {
+            indexes.insert(Arc::as_ptr(index), index.by_part_instance.capacity() * size_of::<(PartInstanceKey, Arc<[Uuid]>)>());
+        }
+        for (_, set) in &index.by_part_instance {
+            if !current_sets.contains(&set.as_ptr()) {
+                sets.insert(set.as_ptr(), set.len() * size_of::<Uuid>());
+            }
+        }
+    }
+    indexes.values().sum::<usize>() + sets.values().sum::<usize>()
+}
+
+/// The bytes each Undo and Redo entry records, summed as the history budget sees them.
+fn recorded_membership_bytes(s: &Session) -> usize {
+    s.undo.iter().chain(&s.redo).map(crate::HistoryEntry::retained_bytes).sum()
+}
+
+/// Repeated rebinds each allocate a new set for every grouped part instance, even into an empty
+/// destination. Undo records exactly the membership bytes that only history keeps, through
+/// catalog edits, local entries, Undo and Redo, and drops its oldest steps once a new edit takes
+/// that sum over the byte budget (here two and a half rebinds); the newest rebinds stay
+/// undoable. The default budget drops nothing for the same small workflow, so only the byte
+/// limit changed the step count.
+#[test]
+fn rebind_history_is_bounded_by_retained_membership_bytes() {
+    for limited in [false, true] {
+        crate::HISTORY_MEMBERSHIP_BUDGET.set(None);
+        let (mut s, addresses) = parts(16, false);
+        let keep: Vec<_> = (0..3).map(|index| create(&mut s, &format!("Keep {index}"))).collect();
+        let mut current = create(&mut s, "Generation 0");
+        for address in &addresses {
+            apply(&mut s, SET_GROUPS, json!({"part_instance":address,"groups":[keep[0], keep[1], keep[2], current]}));
+        }
+        let mut edits = s.undo.len();
+        let mut last = None;
+        for generation in 1..=12 {
+            let next = create(&mut s, &format!("Generation {generation}"));
+            if generation == 6 {
+                s.record_local_edit(generation);
+                edits += 1;
+            }
+            let before = s.snapshot().unwrap();
+            apply(&mut s, REMOVE, json!({"group":current,"rebind":next}));
+            edits += 2;
+            let after = s.snapshot().unwrap();
+            let mut expected = vec![keep[0], keep[1], keep[2], next];
+            expected.sort();
+            for address in &addresses {
+                assert_eq!(after.groups_of_part_instance(part_instance_key(address).unwrap()).collect::<Vec<_>>(), expected, "{address}");
+            }
+            // From the second rebind on, each step holds one rebind's copied index and sets.
+            if generation == 2 {
+                let rebind = s.undo.last().unwrap().retained_bytes();
+                assert!(rebind >= addresses.len() * expected.len() * size_of::<Uuid>(), "every rewritten set counts: {rebind}");
+                if limited {
+                    crate::HISTORY_MEMBERSHIP_BUDGET.set(Some(rebind * 5 / 2));
+                }
+            }
+            assert_eq!(recorded_membership_bytes(&s), history_only_membership_bytes(&s), "generation {generation}");
+            if generation > 2 {
+                assert!(recorded_membership_bytes(&s) <= crate::history_membership_budget(), "generation {generation}");
+            }
+            last = Some((before, after));
+            current = next;
+        }
+        if limited {
+            assert!(s.undo.len() < edits, "the byte budget dropped the oldest steps");
+            assert_eq!(s.undo.len(), 4, "two rebinds and their catalog edits fit the budget");
+        } else {
+            assert_eq!(s.undo.len(), edits, "the default budget keeps this small history");
+        }
+        let (before, after) = last.unwrap();
+        apply(&mut s, "edit.undo", json!({}));
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap().part_group_memberships, &before.part_group_memberships));
+        assert_eq!(memberships(&s.snapshot().unwrap()), memberships(&before));
+        for _ in 0..3 {
+            apply(&mut s, "edit.undo", json!({}));
+            assert_eq!(recorded_membership_bytes(&s), history_only_membership_bytes(&s));
+        }
+        for _ in 0..4 {
+            apply(&mut s, "edit.redo", json!({}));
+            assert_eq!(recorded_membership_bytes(&s), history_only_membership_bytes(&s));
+        }
+        assert!(s.redo.is_empty());
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap().part_group_memberships, &after.part_group_memberships));
+    }
+    crate::HISTORY_MEMBERSHIP_BUDGET.set(None);
+}
+
+/// Removal restores expanded/compact membership in both homes, with and without a pinned
+/// assembly profile on a physical board.
+#[test]
+fn removal_rebinds_memberships_and_undo_restores_the_exact_catalog_and_sets() {
+    for flags in 0..8 {
+        let board = flags & 1 != 0;
+        let compact = flags & 2 != 0;
+        let profile = flags & 4 != 0;
+        // The released profile-authoring command requires a physical board.
+        if profile && !board {
+            continue;
+        }
+        let (mut s, addresses) = parts(3, board);
+        let old = create(&mut s, "Old");
+        let replacement = create(&mut s, "Replacement");
+        let unrelated = create(&mut s, "Signal");
+        apply(&mut s, SET_GROUPS, json!({"part_instance":addresses[0],"groups":[old, replacement, unrelated]}));
+        apply(&mut s, SET_GROUPS, json!({"part_instance":addresses[1],"groups":[old]}));
+        apply(&mut s, SET_GROUPS, json!({"part_instance":addresses[2],"groups":[replacement]}));
+        if profile {
+            apply(
+                &mut s,
+                crate::SET_ASSEMBLY_PROFILE,
+                json!({"content":{
+                    "name":"Pinned output","revision":1,"provenance":{"kind":"authored"}
+                }}),
+            );
+            assert_eq!(s.project().unwrap().assembly_profiles.heads.len(), 1);
+        }
+        if compact {
+            let mut project = (*s.snapshot().unwrap()).clone();
+            project.prefer_compact_part_groups = true;
+            s.open_snapshot(Arc::new(project));
+        }
+        // Reopen the actual production encoding BEFORE testing removal, not merely a preference
+        // bit on an in-memory snapshot. The decoder must restore the membership representation.
+        let authored = round_trip(&s);
+        s.open_snapshot(decode_documents(&authored).unwrap());
+        let before = s.snapshot().unwrap();
+        let bytes = encode_documents(before.clone()).unwrap();
+        assert_eq!(bytes, authored);
+        let home_path = before.instances_document_path();
+        let check_storage = |docs: &crate::persistence::Documents| {
+            let project = document(docs, ENTRY_POINT);
+            assert_eq!(project["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+            let home = if let Some(path) = &home_path {
+                assert!(board);
+                assert!(project.get("schematic_instances").is_none());
+                let home = document(docs, path);
+                assert_eq!(home["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
+                home
+            } else {
+                assert!(!board);
+                project["schematic_instances"].clone()
+            };
+            assert!(home.get(if compact { "compact_part_group_memberships" } else { "part_group_memberships" }).is_some());
+            assert!(home.get(if compact { "part_group_memberships" } else { "compact_part_group_memberships" }).is_none());
+        };
+        check_storage(&bytes);
+        let revision = s.revision();
+        let inspection = s.inspect();
+        let unchanged = |s: &Session| {
+            assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+            assert_eq!(s.inspect(), inspection);
+            assert_eq!(s.revision(), revision);
+            assert!(s.undo.is_empty() && s.redo.is_empty());
+        };
+        let error = s.apply(REMOVE, &json!({"group":old,"expected_revision":revision})).unwrap_err();
+        assert!(error.to_string().contains("still has members"));
+        for address in &addresses[..2] {
+            assert!(error.to_string().contains(address));
+        }
+        let crate::CommandError::ClassReferenced { references, .. } = error else { panic!("expected structured removal refusal") };
+        let expected_refs: Vec<_> =
+            addresses[..2].iter().map(|address| crate::class_references::ClassReference::PartMembership { part_instance: address.clone() }).collect();
+        assert_eq!(references, expected_refs);
+        unchanged(&s);
+        for rebind in [None, Some(replacement)] {
+            let mut params = json!({"group":old,"dry_run":true,"expected_revision":revision});
+            if let Some(rebind) = rebind {
+                params["rebind"] = json!(rebind);
+            }
+            assert_eq!(s.execute(REMOVE, &params).unwrap(), json!({"revision":revision,"references":expected_refs}));
+            unchanged(&s);
+            assert_eq!(s.apply(REMOVE, &params).unwrap(), revision);
+            unchanged(&s);
+        }
+        for preview in [false, true] {
+            for (overrides, reason) in [
+                (json!({"rebind":old}), "Choose a different existing replacement group."),
+                (json!({"rebind":Uuid::from_u128(99)}), "Choose a different existing replacement group."),
+                (json!({"rebind":null}), "`rebind` must identify a class by non-nil UUID"),
+                (json!({"rebind":"not-a-uuid"}), "`rebind` must identify a class by non-nil UUID"),
+                (json!({"group":Uuid::nil()}), "`group` must identify a class by non-nil UUID"),
+                (json!({"group":Uuid::from_u128(99)}), "Unknown part group."),
+                (json!({"dry_run":"true"}), "`dry_run` must be a boolean"),
+                (json!({"expected_revision":null}), "`expected_revision` must be a nonnegative integer revision"),
+                (json!({"cascade":true}), "has no parameter `cascade`"),
+                (json!({"extra":true}), "has no parameter `extra`"),
+            ] {
+                let mut params = json!({"group":old,"expected_revision":revision,"dry_run":preview});
+                params.as_object_mut().unwrap().extend(overrides.as_object().unwrap().clone());
+                for execute in [false, true] {
+                    let error = if execute { s.execute(REMOVE, &params).unwrap_err() } else { s.apply(REMOVE, &params).unwrap_err() };
+                    assert!(matches!(error, InvalidParams(_)), "{error}");
+                    assert!(error.to_string().contains(reason), "expected {reason:?}, got {error}");
+                    unchanged(&s);
+                }
+            }
+            for expected_revision in [None, Some(revision + 1)] {
+                let mut params = json!({"group":old,"dry_run":preview});
+                if let Some(revision) = expected_revision {
+                    params["expected_revision"] = json!(revision);
+                }
+                for execute in [false, true] {
+                    let error = if execute { s.execute(REMOVE, &params).unwrap_err() } else { s.apply(REMOVE, &params).unwrap_err() };
+                    if expected_revision.is_some() {
+                        assert_eq!(error, StaleRevision { current: revision });
+                    } else {
+                        assert_eq!(error, InvalidParams("`part_groups.remove` needs `expected_revision`".into()));
+                    }
+                    unchanged(&s);
+                }
+            }
+        }
+        apply(&mut s, REMOVE, json!({"group":old,"rebind":replacement}));
+        assert_eq!(s.revision(), revision + 1);
+        let after = s.snapshot().unwrap();
+        assert_eq!(s.undo.len(), 1);
+        assert!(s.redo.is_empty());
+        assert!(after.part_groups().get(old).is_none());
+        let expected_catalog: Vec<_> = before.part_groups().groups.iter().filter(|group| group.id != old).cloned().collect();
+        assert_eq!(after.part_groups().groups, expected_catalog);
+        let mut expected_rows = Vec::new();
+        for (index, address) in addresses.iter().enumerate() {
+            let mut expected = if index == 0 { vec![replacement, unrelated] } else { vec![replacement] };
+            expected.sort();
+            assert_eq!(after.groups_of_part_instance(part_instance_key(address).unwrap()).collect::<Vec<_>>(), expected);
+            expected_rows.extend(expected.into_iter().map(|group| (address.clone(), group)));
+        }
+        assert_eq!(memberships(&after), expected_rows);
+        let untouched = part_instance_key(&addresses[2]).unwrap();
+        assert!(Arc::ptr_eq(
+            before.part_group_memberships.shared_set(untouched).unwrap(),
+            after.part_group_memberships.shared_set(untouched).unwrap()
+        ));
+        let rebound = round_trip(&s);
+        check_storage(&rebound);
+        let reopened = decode_documents(&rebound).unwrap();
+        assert_eq!(memberships(&reopened), expected_rows);
+        // Independently predict every saved field allowed to change, not just the first set.
+        let dictionary: Vec<_> = expected_rows.iter().map(|(_, group)| *group).collect::<BTreeSet<_>>().into_iter().collect();
+        let mut sets = std::collections::BTreeMap::<u64, Vec<usize>>::new();
+        for (part, group) in &expected_rows {
+            sets.entry(part_instance_key(part).unwrap()).or_default().push(dictionary.iter().position(|id| id == group).unwrap());
+        }
+        let expected_memberships = if compact {
+            json!({"groups":dictionary,"part_instances":sets.iter().map(|(part, groups)| json!({"part_instance":part,"groups":groups})).collect::<Vec<_>>()})
+        } else {
+            json!(
+                expected_rows.iter().map(|(part, group)| json!({"part_instance":part_instance_key(part).unwrap(),"group":group})).collect::<Vec<_>>()
+            )
+        };
+        assert_eq!(rebound.keys().collect::<Vec<_>>(), bytes.keys().collect::<Vec<_>>());
+        for (path, original) in &bytes {
+            if path != ENTRY_POINT && Some(path) != home_path.as_ref() {
+                assert_eq!(&rebound[path], original);
+                continue;
+            }
+            let mut expected = document(&bytes, path);
+            if path == ENTRY_POINT {
+                expected["part_groups"]["groups"].as_array_mut().unwrap().retain(|group| group["id"] != json!(old));
+            }
+            if Some(path) == home_path.as_ref() || (!board && path == ENTRY_POINT) {
+                let home = if board { &mut expected } else { &mut expected["schematic_instances"] };
+                home[if compact { "compact_part_group_memberships" } else { "part_group_memberships" }] = expected_memberships.clone();
+            }
+            assert_eq!(document(&rebound, path), expected, "unexpected saved change in {path}");
+        }
+        apply(&mut s, "edit.undo", json!({}));
+        assert_eq!(bytes, encode_documents(s.snapshot().unwrap()).unwrap());
+        assert!(s.undo.is_empty());
+        assert_eq!(s.redo.len(), 1);
+        apply(&mut s, "edit.redo", json!({}));
+        assert_eq!(rebound, encode_documents(s.snapshot().unwrap()).unwrap());
+        check_storage(&encode_documents(s.snapshot().unwrap()).unwrap());
+    }
 }

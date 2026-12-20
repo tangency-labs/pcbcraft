@@ -88,12 +88,14 @@ struct Draft {
     /// Via pairs so far: the fixed vertex each sits at and the layer the route continues on,
     /// in increasing vertex order.
     changes: Vec<(usize, String)>,
-    /// Grid target before a sideways step extended the last via beyond the pointer.
+    /// The pointer's point the last via pair was placed for. The via vertex may stop short of it,
+    /// on the route's line, where a sideways step had no room; V again there keeps that vertex.
     via_target: Option<Point>,
     pair: BoardPair,
     start: Ends,
     /// The midpoint of the start pads, then where the pair joins, the end of the coupled stub that
-    /// leaves the join (see [`join_stub`]) and the fixed centerline vertices.
+    /// leaves the join, where the join was clicked (see [`join_stub`]), and the fixed centerline
+    /// vertices.
     points: Vec<Point>,
     /// Segments between fixed vertices that step sideways, by the index of their first vertex.
     steps: Vec<SidewaysStep>,
@@ -111,12 +113,12 @@ struct Draft {
 impl Draft {
     /// The course from the join on, with the steps counted from it, as the command gets
     /// it. The whole draft before the join is fixed.
-    fn course_after_join(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    fn course_after_join(&self, to: Point, style: Style, free: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
         let at_via = self.changes.last().is_some_and(|(vertex, _)| vertex + 1 == self.points.len());
         let course = if at_via { course_from_via } else { course_to };
         match self.points.split_first() {
-            Some((_, from_join)) if !from_join.is_empty() => course(from_join, &shifted(&self.steps, -1), to, style, extend),
-            _ => course(&self.points, &self.steps, to, style, extend),
+            Some((_, from_join)) if !from_join.is_empty() => course(from_join, &shifted(&self.steps, -1), to, style, free),
+            _ => course(&self.points, &self.steps, to, style, free),
         }
     }
 
@@ -365,6 +367,10 @@ pub(crate) struct PairTool {
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
+    /// Last validated click, not the newer pointer request.
+    fixed_ink: Option<Shown>,
+    /// Undo can stop inside a multi-vertex click; validate the shortened course before comparing ink.
+    refresh_fixed: bool,
     /// Leave each vertex on a 45° diagonal, or with 90° corners vertically, first. Toggled with
     /// `/` once the join is fixed.
     diagonal_first: bool,
@@ -418,6 +424,8 @@ impl PairTool {
         self.off_route = None;
         self.requested = None;
         self.shown = None;
+        self.fixed_ink = None;
+        self.refresh_fixed = false;
         self.radius.forget_steps();
         self.note = Note::default();
         self.converge = None;
@@ -567,6 +575,12 @@ impl PairTool {
         self.draft.is_some()
     }
 
+    /// A changed ribbon field needs its focus-loss pass, even before pickup. Disarming
+    /// hides both fields without that pass, so their old flags no longer own input.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.routing() || (self.tool && self.editing.into_iter().zip(self.edited).any(|(editing, edited)| editing && edited))
+    }
+
     /// Forget explicit width and gap choices, after a board or rule change.
     pub(super) fn reset_sizes(&mut self) {
         self.width_override = None;
@@ -681,6 +695,11 @@ impl PairTool {
             .map(|shown| [shown.positive.as_slice(), shown.negative.as_slice()])
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixed_tracks(&self) -> Option<[&[Point]; 2]> {
+        self.fixed_ink.as_ref().map(|shown| [shown.positive.as_slice(), shown.negative.as_slice()])
+    }
+
     /// The latest dry-run request's parameters.
     #[cfg(test)]
     pub(crate) fn requested(&self) -> Option<&Value> {
@@ -731,7 +750,7 @@ fn converges_at_pads(track: &[Point]) -> bool {
 /// The gap a pair starts with where no choice was made: the copper clearance, or
 /// [`FALLBACK_GAP_NM`] where the rules allow zero, a gap `pcb.route_pair` refuses. The clearance
 /// itself, zero included, still sets the halo and the checks.
-fn default_gap(clearance_nm: i64) -> i64 {
+pub(super) fn default_gap(clearance_nm: i64) -> i64 {
     if clearance_nm > 0 { clearance_nm } else { FALLBACK_GAP_NM }
 }
 
@@ -747,26 +766,39 @@ fn stub_nm(Sizes { pitch_nm, radius_nm, .. }: Sizes) -> i64 {
     pitch_nm + 2 * radius_nm
 }
 
-/// Where the pair joins, at `join`, while that is still chosen: a coupled stub `length_nm` long
-/// (see [`stub_nm`]) that runs on away from `middle`, the start pads' midpoint, in the nearest of
-/// the eight directions. `None` when the join is the midpoint itself.
-fn join_stub(middle: Point, join: Point, length_nm: i64) -> Option<Vec<Point>> {
-    let (dx, dy) = ((join.x_nm - middle.x_nm) as f64, (join.y_nm - middle.y_nm) as f64);
+/// Where the pair joins for a click at `end`, while that is still chosen, as `[join, end]`: a
+/// coupled stub `length_nm` long (see [`stub_nm`]) that ends at `end`, in the nearest of the eight
+/// directions from `middle`, the start pads' midpoint, so the join lies that far before the click,
+/// towards the start pads. The pair never runs past the click.
+///
+/// With less room than that between `middle` and `end` along the stub's direction, the stub takes
+/// half of it and leaves the rest for the tracks to come together; the command refuses what still
+/// does not fit. `None` when there is no room at all, as for a click on the midpoint itself.
+fn join_stub(middle: Point, end: Point, length_nm: i64) -> Option<Vec<Point>> {
+    let (dx, dy) = ((end.x_nm - middle.x_nm) as f64, (end.y_nm - middle.y_nm) as f64);
     if dx == 0. && dy == 0. {
         return None;
     }
     let octant = (dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round();
     let (sx, sy) = ((octant * std::f64::consts::FRAC_PI_4).cos().round() as i64, (octant * std::f64::consts::FRAC_PI_4).sin().round() as i64);
     // A diagonal step of `length_nm / √2` on each axis keeps the stub at 45°.
-    let step = if sx != 0 && sy != 0 { (length_nm as f64 / std::f64::consts::SQRT_2).ceil() as i64 } else { length_nm };
-    Some(vec![join, Point { x_nm: join.x_nm + sx * step, y_nm: join.y_nm + sy * step }])
+    let diagonal = sx != 0 && sy != 0;
+    let wanted = if diagonal { (length_nm as f64 / std::f64::consts::SQRT_2).ceil() as i64 } else { length_nm };
+    // How far `end` lies from `middle` along the stub's direction, per axis moved.
+    let along = ((end.x_nm - middle.x_nm) * sx + (end.y_nm - middle.y_nm) * sy) / if diagonal { 2 } else { 1 };
+    let step = if along > wanted { wanted } else { along / 2 };
+    if step <= 0 {
+        return None;
+    }
+    Some(vec![Point { x_nm: end.x_nm - sx * step, y_nm: end.y_nm - sy * step }, end])
 }
 
-/// Rebuild the stub of `points`, the draft's start midpoint, join and stub end, `length_nm` long;
-/// unchanged once later vertices follow the stub.
+/// Rebuild the stub of `points`, the draft's start midpoint, join and stub end, `length_nm` long:
+/// the stub end, where the join was clicked, stays and the join moves. Unchanged once later
+/// vertices follow the stub.
 fn refit_stub(points: &mut Vec<Point>, length_nm: i64) {
-    if let [middle, join, _] = points[..]
-        && let Some(stub) = join_stub(middle, join, length_nm)
+    if let [middle, _, end] = points[..]
+        && let Some(stub) = join_stub(middle, end, length_nm)
     {
         points.truncate(1);
         points.extend(stub);
@@ -774,7 +806,7 @@ fn refit_stub(points: &mut Vec<Point>, length_nm: i64) {
 }
 
 /// The centerline and sideways steps that the command gets for the draft extended to `target`.
-/// Before the join is fixed it is [`join_stub`] at a free target, and the whole route from the
+/// Before the join is fixed it is [`join_stub`] ending at a free target, and the whole route from the
 /// start pads' midpoint to end pads or open tracks. After it, [`Draft::course`].
 fn centerline(draft: &Draft, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
     match (draft.points.as_slice(), target) {
@@ -923,12 +955,12 @@ fn target_at(
 /// The pointer's free centerline point: the grid point (see [`grid_from`]) moved onto the middle of
 /// a pair of end pads, or onto the horizontal or vertical line through one or through the middle of
 /// the start pads, when the pointer is within [`SNAP_PX`] of it on screen, so the pair leaves its
-/// start pads and runs into its end pads straight. With `snap_to_grid` false (Ctrl held) the exact
+/// start pads and runs into its end pads straight. With `snap_to_grid` false (Ctrl held) or snapping off in the pane the exact
 /// pointer position is used.
 fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> (Point, (bool, bool)) {
     let start = draft.start.midpoint();
     let at = grid_from(pointer, camera, rect, start, snap_to_grid);
-    if !snap_to_grid {
+    if !snap_to_grid || !camera.snap_enabled() {
         return (at, (false, false));
     }
     let (aligned, axes) = to_middles(pointer, camera, rect, at, (&draft.middles, &[start]));
@@ -940,7 +972,7 @@ fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to
 /// keeping its other coordinate; unchanged when none is that near. A point of `lines` is never
 /// snapped onto, only lined up with. Distances are measured on screen from the pointer, so a
 /// rotated or mirrored view aligns the same way.
-fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> (Point, (bool, bool)) {
+pub(super) fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> (Point, (bool, bool)) {
     let near = |point: Point| camera.screen(point, rect).distance(pointer);
     if let Some(middle) = middles.iter().copied().filter(|middle| near(*middle) <= SNAP_PX).min_by(|a, b| near(*a).total_cmp(&near(*b))) {
         return (middle, (true, true));
@@ -1208,6 +1240,8 @@ pub(super) fn interact(
         if draft.back_vertex() {
             out.switch_layer = Some(draft.current_layer().to_owned());
         }
+        state.pair.fixed_ink = None;
+        state.pair.refresh_fixed = draft.points.len() > 1;
         if draft.points.is_empty() {
             state.pair.drop_draft();
         }
@@ -1346,6 +1380,10 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     let target = Target::Free(at, axes);
     let Some(request) = params(draft, &target, (style, pair.converge), (pair.width_nm, pair.gap_nm), board, true) else {
         pair.pending = None;
+        // The join and its stub end at the click, so a click with no room for them places nothing.
+        if draft.points.len() == 1 {
+            out.error = Some("Click farther from the start pads: the pair joins and runs together before the pointer.".into());
+        }
         return;
     };
     if pair.requested.as_ref() != Some(&request) {
@@ -1356,15 +1394,15 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         out.error = Some(reason.to_owned());
         return;
     }
-    if state.preparation.ready_report().is_none() {
-        return;
-    }
+    let Some(report) = state.preparation.ready_report() else { return };
     pair.pending = None;
     let (points, steps) = centerline(draft, &target, style);
     if points.len() > MAX_CENTERLINE_POINTS {
         out.error = Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
         return;
     }
+    pair.fixed_ink = Shown::from_report(request, &report["route_pair"]);
+    pair.refresh_fixed = false;
     draft.points = draft.points.first().copied().into_iter().chain(points).collect();
     // The checked steps count from the join; the draft's count from the start pads' midpoint.
     draft.steps = shifted(&steps, 1);
@@ -1398,8 +1436,10 @@ fn settle_via(state: &mut State, board: Uuid, out: &mut Interaction) {
     if let Some(reason) = state.preparation.refusal() {
         pair.pending_via = None;
         out.error = Some(reason.to_owned());
-    } else if state.preparation.ready_report().is_some() {
+    } else if let Some(report) = state.preparation.ready_report() {
         out.switch_layer = Some(proposed.current_layer().to_owned());
+        pair.fixed_ink = Shown::from_report(request, &report["route_pair"]);
+        pair.refresh_fixed = false;
         pair.draft = pair.pending_via.take();
         pair.target = None;
         pair.off_route = None;
@@ -1410,7 +1450,7 @@ fn settle_via(state: &mut State, board: Uuid, out: &mut Interaction) {
 /// its validated tracks once they answer the latest request. A pointer outside the canvas keeps
 /// the last target. Nothing is requested while a commit is pending or before a second
 /// centerline point exists; a refusal stays in the worker's status for the status bar.
-pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
+pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>, hatch: bool) {
     let rect = response.rect;
     let Some(draft) = &state.pair.draft else { return };
     if state.preparation.committing() || Some(draft.current_layer()) != active {
@@ -1430,7 +1470,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         };
     }
     let pair = &state.pair;
+    let refresh = hatch && pair.refresh_fixed && pair.pending_via.is_none() && pair.pending.is_none();
     let request = match &pair.pending_via {
+        None if refresh => via_preview(pair, draft, state.corners, view.target.board),
         Some(proposed) => via_preview(pair, proposed, state.corners, view.target.board),
         None => pair.target.as_ref().and_then(|target| {
             params(draft, target, (pair.style(state.corners), pair.converge), (pair.width_nm, pair.gap_nm), view.target.board, true)
@@ -1447,6 +1489,15 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     let shown = state.preparation.ready_report().and_then(|report| Shown::from_report(params.clone(), &report["route_pair"]));
     let pair = &mut state.pair;
+    if refresh {
+        pair.requested = None;
+        if state.preparation.ready() || state.preparation.refusal().is_some() {
+            pair.fixed_ink = shown;
+            pair.refresh_fixed = false;
+            response.ctx.request_repaint();
+        }
+        return;
+    }
     pair.requested = Some(params);
     if shown.is_some() {
         pair.shown = shown;
@@ -1459,7 +1510,15 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 /// crosshair at the target. Before a route starts, only the crosshair follows the pointer. A corner
 /// radius that was just stepped shows beside the pointer for a moment, and so does the reason why the
 /// pad there cannot end the route, for as long as the pointer is on it.
-pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
+pub(super) fn paint(
+    painter: &egui::Painter,
+    response: &Response,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &State,
+    appearance: &Appearance,
+    hatch: bool,
+) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
     let pointer = anchor.or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
@@ -1477,12 +1536,23 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             let clearance = width_px(camera, rect, draft.clearance_nm);
             for clearance in [Some(clearance), None] {
                 for (layer, track) in &shown.sections {
-                    let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
-                    pcbcraft_chrome::board::routing_path(p, path, width, clearance, layer_color(view, appearance, layer));
+                    if hatch && current && clearance.is_none() && state.preparation.committing_params().is_none() {
+                        let fixed = pair
+                            .fixed_ink
+                            .as_ref()
+                            .and_then(|old| {
+                                old.sections.iter().find(|(old_layer, old_track)| old_layer == layer && old_track.first() == track.first())
+                            })
+                            .map_or(&[][..], |(_, points)| points.as_slice());
+                        super::paint_member(p, track, fixed, |pt| camera.screen(pt, rect), width, layer_color(view, appearance, layer));
+                    } else {
+                        let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
+                        pcbcraft_chrome::board::routing_path(p, path, width, clearance, layer_color(view, appearance, layer));
+                    }
                 }
             }
             for at in &shown.vias {
-                pcbcraft_chrome::board::via(
+                pcbcraft_chrome::board::via_with_state(
                     p,
                     camera.screen(*at, rect),
                     width_px(camera, rect, shown.via_diameter_nm) / 2.,
@@ -1490,6 +1560,12 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
                     false,
                     true,
                     None,
+                    pcbcraft_chrome::board::PreviewState::commit(
+                        hatch
+                            && current
+                            && state.preparation.committing_params().is_none()
+                            && !pair.fixed_ink.as_ref().is_some_and(|old| old.vias.contains(at)),
+                    ),
                 );
             }
         }
@@ -1530,8 +1606,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             for middle in draft.middles.iter().chain([&start]).filter(|middle| {
                 *middle != aim && ((middle.x_nm == at.x_nm && aim.x_nm == at.x_nm) || (middle.y_nm == at.y_nm && aim.y_nm == at.y_nm))
             }) {
-                pcbcraft_chrome::board::airwire(painter, camera.screen(*aim, rect), camera.screen(*middle, rect));
-                pcbcraft_chrome::board::drawing_target(painter, camera.screen(*middle, rect));
+                pcbcraft_chrome::board::drawing_alignment(painter, [camera.screen(*middle, rect), camera.screen(*aim, rect)]);
             }
         }
         for pad in [&draft.start.positive, &draft.start.negative].into_iter().chain(end.into_iter().flat_map(|end| [&end.positive, &end.negative])) {
@@ -1664,6 +1739,28 @@ mod tests {
         assert!(!on_stub(&[points[0], points[1], points[2], p(500_000, -1_450_000)], p(0, -1_200_000)), "only while nothing follows the stub");
     }
 
+    /// User report on 0.3.0: the first click fixed the join there and added the coupled stub past
+    /// it, so the pair ran one stub beyond the click. The stub now ends at the click, with the join
+    /// before it towards the start pads, straight or at 45°; with less room the stub takes half of
+    /// it, and with none the click places nothing.
+    #[test]
+    fn the_join_stub_ends_at_the_click() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let middle = p(0, 0);
+        assert_eq!(join_stub(middle, p(0, -2_000_000), 450_000), Some(vec![p(0, -1_550_000), p(0, -2_000_000)]));
+        assert_eq!(join_stub(middle, p(30_000, -2_000_000), 450_000), Some(vec![p(30_000, -1_550_000), p(30_000, -2_000_000)]));
+        let step = (450_000_f64 / std::f64::consts::SQRT_2).ceil() as i64;
+        assert_eq!(join_stub(middle, p(2_000_000, 2_000_000), 450_000), Some(vec![p(2_000_000 - step, 2_000_000 - step), p(2_000_000, 2_000_000)]));
+        assert_eq!(join_stub(middle, p(300_000, 0), 450_000), Some(vec![p(150_000, 0), p(300_000, 0)]), "half the room when the stub does not fit");
+        assert_eq!(join_stub(middle, middle, 450_000), None);
+        assert_eq!(join_stub(middle, p(1, 0), 450_000), None, "no room for a join before the click");
+        for end in [p(0, -2_000_000), p(700_000, 3_000_000), p(-200_000, 100_000)] {
+            let stub = join_stub(middle, end, 450_000).unwrap();
+            assert_eq!(stub.last(), Some(&end), "the pair ends at the click");
+            assert!(distance2(middle, stub[0]) < distance2(middle, end), "the join lies before the click: {stub:?}");
+        }
+    }
+
     /// A zero board clearance does not start the pair with a gap the command refuses, and a gap
     /// beyond the board coordinate range is refused at the ribbon with the previous one kept.
     #[test]
@@ -1678,16 +1775,16 @@ mod tests {
     }
 
     /// A new width, gap or radius rebuilds the stub fixed with the join; a radius lengthens it by
-    /// room for a corner at each end.
+    /// room for a corner at each end. The stub's end, where the join was clicked, stays.
     #[test]
     fn a_size_change_refits_the_join_stub() {
         let p = |x_nm, y_nm| Point { x_nm, y_nm };
         let mut points = vec![p(0, 0), p(0, -1_000_000), p(0, -1_450_000)];
         refit_stub(&mut points, 1_050_000);
-        assert_eq!(points, [p(0, 0), p(0, -1_000_000), p(0, -2_050_000)]);
-        points.push(p(1_000_000, -2_050_000));
+        assert_eq!(points, [p(0, 0), p(0, -400_000), p(0, -1_450_000)]);
+        points.push(p(1_000_000, -1_450_000));
         refit_stub(&mut points, 450_000);
-        assert_eq!(points[2], p(0, -2_050_000), "a stub with vertices after it stays");
+        assert_eq!(points[1..3], [p(0, -400_000), p(0, -1_450_000)], "a stub with vertices after it stays");
         let mut tool = PairTool::default();
         tool.defaults(250_000, 200_000);
         assert_eq!(stub_nm(tool.sizes()), 450_000);

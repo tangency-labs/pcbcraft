@@ -15,8 +15,11 @@ use super::{
 use crate::{
     CommandError, Project, Session,
     board::{
+        geometry::segment_distance,
         materials::{Construction, MaterialRef},
         setup::{BoardSetup, LayerPurpose, Side, Stratum},
+        track::Track,
+        view::BoardView,
     },
 };
 
@@ -192,6 +195,27 @@ fn outer(setup: &BoardSetup, side: Side) -> Result<Outer<'_>, CommandError> {
     }
 }
 
+/// Whether the copper layer below the trace is [hatched](crate::board::zones::Options::hatch)
+/// there, so that the method's unbroken reference plane does not exist. A drawn track is
+/// compared with the hatched zones its copper lies over: its start lies in the zone, or its
+/// copper reaches the outline or a cutout's edge, so a track running from one cutout to another
+/// across hatched copper counts. A trace without a place counts only when every zone on that
+/// layer is hatched, because it may still be drawn over a solid one.
+fn reference_is_hatched(view: BoardView<'_>, setup: &BoardSetup, side: Side, track: Option<&Track>) -> bool {
+    let strata = &setup.stackup().strata;
+    let below = match side {
+        Side::Front => strata.get(2),
+        Side::Back => strata.len().checked_sub(3).and_then(|index| strata.get(index)),
+    };
+    let Some(Stratum::Copper { layer, .. }) = below else { return false };
+    let mut zones = view.zones().iter().filter(|zone| zone.on_layer(*layer)).peekable();
+    let Some(track) = track else { return zones.peek().is_some() && zones.all(|zone| zone.options.hatch.is_some()) };
+    zones.filter(|zone| zone.options.hatch.is_some()).any(|zone| {
+        let mut edges = std::iter::once(&zone.points).chain(&zone.holes).flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)));
+        zone.contains(track.start) || edges.any(|(a, b)| 2. * segment_distance(track.start, track.end, *a, *b) < track.width_nm as f64)
+    })
+}
+
 /// The side name used in reports and requests.
 fn side_name(side: Side) -> &'static str {
     match side {
@@ -312,7 +336,8 @@ fn method(covered: Option<bool>) -> Value {
         "sources": [
             "E. Hammerstad and O. Jensen, Accurate Models for Microstrip Computer-Aided Design, IEEE MTT-S International Microwave Symposium Digest, 1980, pp. 407-409, doi:10.1109/MWSYM.1980.1124303",
             "IPC-2141 embedded-microstrip permittivity factor 1 - exp(-1.55 b/h), the cover decay rate",
-            "Coated-microstrip interpolation and 2-D FEM comparison grid, tangency-labs/pcbcraft#257 (Warmbird/pcbcraft data branch, commit 878bb70f)"
+            "Coated-microstrip interpolation and 2-D FEM comparison grid, tangency-labs/pcbcraft#257 (Warmbird/pcbcraft data branch, commit 878bb70f)",
+            "Thick-copper 2-D FEM comparison grid at t/h 0.2 to 0.4, tangency-labs/pcbcraft#1657 (ed1pl1/pcbcraft data branch, commit 823ef5a9)"
         ],
         "scope": {
             "width_to_height": ratio(SCOPE.width_to_height),
@@ -321,7 +346,7 @@ fn method(covered: Option<bool>) -> Value {
             "substrate_dk": dk(SCOPE.substrate_dk_millionths),
             "cover_dk": dk(SCOPE.cover_dk_millionths)
         },
-        "sampled_deviation": "Over the 324 in-scope points of the #257 grid, the largest deviation from the 2-D FEM reference was +2.0% coated and 0.14% uncoated. This is a sample, not a bound; no error bound is applied by default.",
+        "sampled_deviation": "Over the 648 in-scope points of the #257 and #1657 grids, the largest deviation from the 2-D FEM reference was +2.45% coated and 0.22% uncoated. This is a sample, not a bound; no error bound is applied by default.",
         "assumptions": [
             "quasi-static: frequency-independent, without dispersion or loss",
             "a single rectangular trace of the drawn width over an unbroken reference plane, without nearby copper",
@@ -361,7 +386,7 @@ impl Session {
 /// The trace is a `track` (its layer and width), or a `side` with `width_nm`; mixing the two,
 /// or giving only one of `side` and `width_nm`, is refused. A board without a setup is
 /// unavailable and an unknown track is not found. Every other problem is a report status:
-/// `unsupported` for an inner layer or a section outside the method's scope, `missing_input`
+/// `unsupported` for an inner layer, a hatched reference plane or a section outside the method's scope, `missing_input`
 /// for an unknown stackup value, each with reasons and without an impedance. With a `target`,
 /// each of these statuses carries a `band` whose decision is null with a reason.
 ///
@@ -391,7 +416,7 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
                 .iter()
                 .find(|track| track.id == id)
                 .ok_or_else(|| CommandError::NotFound("No straight track with that ID on this board.".into()))?;
-            (track.layer, track.width_nm, Some(id))
+            (track.layer, track.width_nm, Some(track))
         }
         (None, Some(side), Some(width)) => {
             let side: Side = serde_json::from_value(side.clone()).map_err(|_| invalid("side must be front or back."))?;
@@ -404,7 +429,7 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
     let mut report = json!({
         "version": REPORT_VERSION,
         "board": board,
-        "track": track,
+        "track": track.map(|track| track.id),
         "copper_layer": layer,
         "width_nm": {"value": width_nm, "source": width_source},
     });
@@ -456,6 +481,12 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
     report["method"] = method(cover.as_ref().ok().map(Option::is_some));
     report["error_bound_millionths"] = json!(error_bound);
 
+    if reference_is_hatched(view, setup, side, track) {
+        report["status"] = json!("unsupported");
+        report["reasons"] = json!(["the copper layer below the trace has a hatched zone; this method needs an unbroken reference plane"]);
+        report["band"] = json!(undecided(OUT_OF_SCOPE));
+        return Ok(report);
+    }
     let missing: Vec<String> = [height.missing, copper.missing, dk_missing, cover.as_ref().err().cloned()].into_iter().flatten().collect();
     let (Some(height_nm), Some(copper_thickness_nm), Some(substrate_dk_millionths), Ok(cover)) = (height.value, copper.value, dk, cover) else {
         report["status"] = json!("missing_input");

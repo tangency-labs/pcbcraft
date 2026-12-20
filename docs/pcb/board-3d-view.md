@@ -1,14 +1,28 @@
 # 3D board views and headless snapshots
 
-The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
-renders the substrate, copper, solder mask, silkscreen and bound STEP components on
-`solidcraft_viewport::{Camera, StandardView}`. `pcbcraft-cli snapshot` and
+The [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
+renders the substrate, copper, solder mask and silkscreen in the browser and on
+desktop. Both viewers render embedded STEP components. `pcbcraft-cli snapshot` and
 headless MCP `pcb.render_snapshot` use the bare board surfaces and CPU software
 rasterizer (`crates/app/src/render_workspace/`) without a window or GPU. They
 read the project without editing its native files, adding undo steps or changing
 its revision.
 
 ## Component models
+
+The browser shows the board first, then adds components. When you change
+layer visibility, a worker reuses unchanged board geometry from the current
+project snapshot. It releases that snapshot after a minute of inactivity.
+
+PCBcraft stores up to 64 MiB of component triangles in the browser's
+IndexedDB for repeat visits. The cache uses the embedded file's content
+hash, so a changed model gets a new mesh. Clearing site data removes the
+cache. If browser storage is unavailable, the viewer still builds meshes
+from embedded files. Up to two workers process missing meshes in parallel.
+
+The browser skips external links, individual files over 16 MiB and models
+exceeding the preview triangle budget. If the STEP worker fails, the bare
+board remains available.
 
 The desktop preview and ray tracer use the same neutral-shaded component
 geometry. **Visibility filters → Components** starts enabled. Each occurrence
@@ -144,3 +158,40 @@ views (`top`, `bottom`, `front`, `back`, `left`, `right`, `iso`). A snapshot
 matches its golden when no channel differs by more than 8 of 255 and at most
 0.5% of pixels differ at all. Run the tests with `UPDATE_SNAPSHOTS=1` to
 regenerate the goldens after an intended change to the renderer.
+
+## Measuring and sectioning meshes
+
+In `pcbcraft-cli mcp --read-only --project PROJECT`, use `execute` with either
+command below. Both accept an optional `board` UUID and use board/1 coordinates
+(+Y opposite layout Y, finished top at Z = 0). Neither edits the project.
+
+- `pcb.measure_drills` with `{}` lists sorted `centres_nm`. Pass, for example,
+  `{"indices":[0,1,2]}` to measure from the first centre through the second to
+  the third. Indices are zero-based in this snapshot; list them again after
+  edits. The result includes the chosen points, leg lengths and total in nm
+  and six-decimal mm labels. Paths accept 2–4096 indices; the listing limit
+  is 100,000 centres.
+- `pcb.section_board` with `{"axis":"z","offset_nm":-800000,"keep":"negative","tilt_deg":0}`
+  cuts halfway through a 1.6 mm board. Axis is `x`, `y` or `z`; tilt defaults
+  to zero. `bodies[0]` is the substrate; subsequent bodies are available model
+  occurrences numbered within this reply, rounded to nm after placement.
+  Each reports unordered `segments_nm` and `has_kept_vertices`: whether any
+  vertex is on the plane or on the chosen `positive` or `negative` side.
+  Changing sides does not change the intersection. The reply includes thickness
+  and whether it is nominal. More than 32,768 segments or 8,192 bodies is refused.
+  Headless inspection uses the model bytes available in the snapshot, not
+  external libraries. Missing or unbound models may be absent; `skipped_models`
+  counts attempted placements skipped by the renderer, not all missing bindings.
+
+The read-only `pcbcraft_board_solid` library exposes `round_drills` for via,
+circular pad and non-plated hole centres before tessellation. Use the returned
+board/1 XY coordinates with Z = 0 for the top face. `measure::Distance` reports
+the length between two points in nanometres or formatted millimetres (for
+example `20.000000 mm`). `measure::Path` reports individual legs and the total.
+
+Pass the mesh from `display_board` or a component mesh already placed in the
+same frame to `section::segments`. A `section::Plane` crosses X, Y or Z at a
+specified offset in nanometres. Tilt it up to ±89° about the next axis (X about
+Y, Y about Z, Z about X). `Plane::keeps` tests the selected half-space. The cut
+segments approximate the mesh intersection, not exact solid edges. These are
+inspection commands, not viewport controls or collision or clearance checks.
