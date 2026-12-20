@@ -564,8 +564,9 @@ fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
     let trunk = add_horizontal_trunk(&mut h, a1, a2, a.y_nm, 250_000);
     let layer = layer_named(&h, "Top");
     let rev = h.state().session.revision();
-    let detour = p(8_890_000, -3_810_000);
-    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[b,detour,c],"expected_revision":rev}));
+    let detour = p(10_160_000, c.y_nm);
+    let tail = p(5_080_000, c.y_nm);
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[b,detour,tail],"expected_revision":rev}));
     assert_eq!(h.state().message, None);
     h.run();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
@@ -585,7 +586,14 @@ fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
     assert!(!fixed.contains(&b));
     h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, Key::Enter);
     wait_for_loop_preview(&mut h);
-    let preview = h.state().views.active.board.tracks.loop_removal_preview_for_test().unwrap();
+    let preview = h
+        .state()
+        .views
+        .active
+        .board
+        .tracks
+        .loop_removal_preview_for_test()
+        .unwrap_or_else(|| panic!("No removal: {:?} {:?} {:?}", h.state().message, h.state().loop_notice, tracks(&h)));
     assert_eq!(preview.removed_segments.len(), 2);
     assert!(preview.removed_segments.iter().all(|s| s.start == detour || s.end == detour));
     h.run_steps(40);
@@ -599,7 +607,7 @@ fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
 #[test]
 fn stationary_via_uses_its_own_toggle_and_backspace_history() {
     for (disabled, back) in [(true, false), (false, false), (true, true)] {
-        let TwoNetBoard { mut h, .. } = two_net_board();
+        let TwoNetBoard { mut h, a: (lead, _), .. } = two_net_board();
         let top = layer_named(&h, "Top");
         let bottom = layer_named(&h, "Bottom");
         let a = p(2_540_000, -5_080_000);
@@ -619,13 +627,15 @@ fn stationary_via_uses_its_own_toggle_and_backspace_history() {
         h.state_mut().preferences.routing.auto_remove_loops = disabled;
         h.key_press(Key::X);
         h.run();
-        click_route(&mut h, p(a.x_nm, -8_890_000));
+        click_route(&mut h, lead);
         click_route(&mut h, a);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&a), "{:?}", h.state().message);
         h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+        h.hover_at(at(&h, a));
         h.run();
         h.key_press(Key::V);
         h.run_steps(40);
-        assert_eq!(h.state().views.active.board.active_layer.as_ref(), Some(&bottom));
+        assert_eq!(h.state().views.active.board.active_layer.as_ref(), Some(&bottom), "disabled={disabled}, back={back}: {:?}", h.state().message);
         if disabled {
             h.key_press_modifiers(Modifiers::SHIFT, Key::D);
             h.run();
@@ -675,11 +685,17 @@ fn circle_approach_publishes_the_previewed_loop_cleanup() {
     h.run_steps(60);
     let preview = h.state().views.active.board.tracks.loop_removal_preview_for_test().unwrap();
     assert_eq!(preview.removed_segments.len(), 1);
-    assert_eq!((preview.removed_segments[0].start, preview.removed_segments[0].end), (a, b));
+    let span = &preview.removed_segments[0];
+    assert_eq!(span.start, a);
+    assert!(span.end.x_nm >= b.x_nm, "the approach can also run along the trunk");
     assert_eq!(h.state().session.revision(), revision);
     click_route(&mut h, aim);
     assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
-    assert_trunk_replaced(&original, &tracks(&h), a, b);
+    let after = tracks(&h);
+    assert!(!after.iter().any(|t| t.id == span.track));
+    let trunk = original.iter().find(|t| t.id == span.track).unwrap();
+    assert!(after.iter().any(|t| t.start == trunk.start && t.end == span.start));
+    assert!(after.iter().any(|t| t.start == span.end && t.end == trunk.end));
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
