@@ -1000,19 +1000,25 @@ struct PendingNetlistComparison {
 #[derive(Default)]
 pub(super) struct RemoteNetlistComparison {
     pending: Option<PendingNetlistComparison>,
+    // Cancellation drops the request before the worker reaches its next checkpoint.
+    worker: Option<thread::JoinHandle<()>>,
     #[cfg(test)]
     reply_limit: Option<usize>,
 }
 
 impl std::fmt::Debug for RemoteNetlistComparison {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteNetlistComparison").field("busy", &self.pending.is_some()).finish()
+        f.debug_struct("RemoteNetlistComparison").field("busy", &self.busy()).finish()
     }
 }
 
 impl RemoteNetlistComparison {
+    fn worker_running(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+
     fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.worker_running()
     }
 
     fn reply_limit(&self) -> usize {
@@ -1802,7 +1808,8 @@ impl PcbApp {
                     let _ = tx.try_send(outcome);
                     worker_ctx.request_repaint();
                 }) {
-                    Ok(_) => {
+                    Ok(worker) => {
+                        self.remote_netlist_comparison.worker = Some(worker);
                         let port = self.live_control.as_ref().map_or(0, LiveControl::port);
                         self.remote_netlist_comparison.pending =
                             Some(PendingNetlistComparison { source, _cancel: CancelOnDrop(cancel), result, request, chat, port });
@@ -1836,6 +1843,11 @@ impl PcbApp {
                 let PendingNetlistComparison { request, .. } = pending;
                 request.answer(Err(obsolete(valid, "Netlist comparison canceled, disconnected or stale", self.session.revision())));
             }
+            return;
+        }
+        // The worker sends before it repaints and exits. Deliver normal replies with the slot free.
+        if self.remote_netlist_comparison.worker_running() {
+            ctx.request_repaint_after(Duration::from_millis(8));
             return;
         }
         let outcome = match self.remote_netlist_comparison.pending.as_ref().map(|pending| pending.result.try_recv()) {
@@ -4866,6 +4878,38 @@ mod netlist_comparison_tests {
         }
     }
 
+    #[test]
+    fn cancelled_comparison_keeps_slot_until_worker_exits() {
+        let (mut app, ctx) = fixture();
+        let body = json!({"method":"engine.execute","params":{"command":COMPARE_NETLIST,"inspect":false,"params":{"inputs":["open","open"]}}});
+        let (req, reply, authority) = request(&app, body.clone());
+        app.start_remote_netlist_comparison(&ctx, req, false);
+        // Hold the worker lifetime open deterministically, even if the tiny comparison finished.
+        let worker = app.remote_netlist_comparison.worker.take().unwrap();
+        let (release, wait) = mpsc::channel();
+        app.remote_netlist_comparison.worker = Some(thread::spawn(move || {
+            worker.join().unwrap();
+            let _ = wait.recv();
+        }));
+        authority.cancel();
+        app.poll_remote_netlist_comparison(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["code"], "cancelled");
+        assert!(app.remote_netlist_comparison.pending.is_none());
+        let (retry, refused, _) = request(&app, body);
+        app.start_remote_netlist_comparison(&ctx, retry, false);
+        assert_eq!(refused.try_recv().unwrap()["code"], "busy");
+        release.send(()).unwrap();
+        wait_for_idle(&app);
+    }
+
+    fn wait_for_idle(app: &PcbApp) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.remote_netlist_comparison.busy() {
+            assert!(Instant::now() < deadline, "netlist comparison slot stayed busy");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Live `project.compare_netlist` runs off the editor thread for both `inputs`+`full` and
     /// `netlist`, preserves revision/snapshot/Undo history, honours stale/cancel/modal/busy/size
     /// guards, and supports file-only `inputs` with no open project.
@@ -4972,7 +5016,7 @@ mod netlist_comparison_tests {
                 assert_eq!(app.session.revision(), revision);
                 assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
             }
-            assert!(!app.remote_netlist_comparison.busy());
+            wait_for_idle(&app);
         }
 
         // File-only `inputs` (both batch and `pin_map`) run off the editor thread even when no project is open.

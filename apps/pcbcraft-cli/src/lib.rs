@@ -825,7 +825,7 @@ fn compare(args: &[OsString]) -> ExitCode {
     let detail = if args.iter().any(|arg| arg == "--full") { Detail::Full } else { Detail::Summary };
     let paths: Vec<&OsString> = args.iter().filter(|arg| *arg != "--full").collect();
     if !(MIN_INPUTS..=MAX_INPUTS).contains(&paths.len()) {
-        eprintln!("pcbcraft-cli: a comparison reads {MIN_INPUTS} to {MAX_INPUTS} inputs, not {}", paths.len());
+        let _ = writeln!(io::stderr(), "pcbcraft-cli: a comparison reads {MIN_INPUTS} to {MAX_INPUTS} inputs, not {}", paths.len());
         return ExitCode::from(2);
     }
     let mut projects = Vec::new();
@@ -848,11 +848,11 @@ fn compare(args: &[OsString]) -> ExitCode {
 fn print_comparison(report: Result<Value, String>, success: &str) -> ExitCode {
     match report {
         Ok(report) => {
-            println!("{report}");
+            let _ = writeln!(io::stdout(), "{report}");
             if report[success] == true { ExitCode::SUCCESS } else { ExitCode::from(1) }
         }
         Err(error) => {
-            eprintln!("pcbcraft-cli: {error}");
+            let _ = writeln!(io::stderr(), "pcbcraft-cli: {error}");
             ExitCode::from(2)
         }
     }

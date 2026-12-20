@@ -29,6 +29,29 @@ fn compare<P: AsRef<OsStr>>(args: &[P]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("compare").args(args).output()
 }
 
+#[test]
+fn cli_compare_keeps_exit_status_on_closed_pipes() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let reference = dir.path().join("reference.json");
+    let moved = dir.path().join("moved.json");
+    let missing = dir.path().join("missing.json");
+    fs::write(&reference, netlist(false))?;
+    fs::write(&moved, netlist(true))?;
+    for (other, expected) in [(Some(&reference), 0), (Some(&moved), 1), (Some(&missing), 2), (None, 2)] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let status = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+            .arg("compare")
+            .arg(&reference)
+            .args(other)
+            .stdout(writer.try_clone()?)
+            .stderr(writer)
+            .status()?;
+        assert_eq!(status.code(), Some(expected));
+    }
+    Ok(())
+}
+
 /// On the mirror, U1 has a different ID and pins 1 and 2 trade places. Only pin 3 changes net.
 #[test]
 fn cli_compare_mapped_twins() -> Result<(), Box<dyn std::error::Error>> {
