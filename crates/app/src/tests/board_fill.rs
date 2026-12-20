@@ -78,7 +78,7 @@ fn connectivity_selection_includes_pad_two_tracks_via_and_pour() {
     assert_eq!(result["zones"], json!([zone.id]));
     let net = json!({"kind":"net","index":result["membership"]});
     for target in [
-        net.clone(),
+        net,
         json!({"kind":"copper","id":zone.id}),
         json!({"kind":"copper","id":result["vias"][0]}),
         json!({"kind":"copper","id":result["tracks"][0]}),
@@ -96,7 +96,8 @@ fn connectivity_selection_includes_pad_two_tracks_via_and_pour() {
             |shape| matches!(&shape.shape, egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == ink))
         )
     );
-    h.state_mut().run_window_command(&ctx, "view.select_connectivity", &command(net)).unwrap();
+    h.state_mut().views.active.filters.pads = true;
+    h.state_mut().run_window_command(&ctx, "view.select_connectivity", &command(pad.clone())).unwrap();
     h.run();
     let app = h.state_mut();
     let items = crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap());
@@ -110,11 +111,77 @@ fn connectivity_selection_includes_pad_two_tracks_via_and_pour() {
     assert!(app.run_window_command(&ctx, "view.select_connectivity", &stale).is_err());
     assert_eq!(items, crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()));
     let isolated = json!({"kind":"pad","footprint":footprint.id,"pad":"1"});
+    let inspected = app.views.active.inspection.clone();
+    let front = zone.layers[0].to_string();
+    for filtered in [true, false] {
+        app.views.active.filters.pads = !filtered;
+        if !filtered {
+            app.views.active.board.hidden_layers.insert(front.clone());
+        }
+        let error = app.run_window_command(&ctx, "view.select_connectivity", &command(isolated.clone())).unwrap_err();
+        assert!(error.contains("Pads"), "{error}");
+        app.views.active.board.hidden_layers.remove(&front);
+        assert_eq!(app.views.active.inspection, inspected);
+        assert_eq!(items, crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()));
+    }
     app.run_window_command(&ctx, "view.select_connectivity", &command(isolated)).unwrap();
     assert_eq!(app.views.active.inspection.len(), 1);
     assert!(crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()).is_empty());
     assert_eq!(app.session.revision(), revision);
     assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Two rails on the same resistor bank straddle the live inspection limit.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connectivity_selection_refuses_oversized_net_without_disabling_toggle() {
+    use pcbcraft_engine::{CONNECT_PINS, PLACE_FOOTPRINT, PLACE_SYMBOL, board::update::INITIALIZE_BASELINE};
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    let app = h.state_mut();
+    app.run("project.new", &json!({"create_board":true}));
+    let mut edit = |id: &str, mut params: Value| {
+        params["expected_revision"] = json!(app.session.revision());
+        app.session.execute_with_inspector(id, &params, |_| json!({})).unwrap();
+        app.session.project().unwrap().symbols().last().unwrap().id()
+    };
+    let mut previous = None;
+    for i in 0..257 {
+        let y = i * 3_000_000;
+        let symbol = edit(PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":y}));
+        edit(PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":y}));
+        if let Some(from) = previous {
+            for terminal in ["1", "2"] {
+                if i < 256 || terminal == "2" {
+                    edit(CONNECT_PINS, json!({"from":{"symbol":from,"terminal":terminal},"to":{"symbol":symbol,"terminal":terminal}}));
+                }
+            }
+        }
+        previous = Some(symbol);
+    }
+    edit(INITIALIZE_BASELINE, json!({}));
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.run();
+    let app = h.state_mut();
+    app.views.active.filters.pads = true;
+    let id = app.views.active.id();
+    let board = app.views.active.board.target.unwrap();
+    let view = app.session.project().unwrap().board_view(board).unwrap();
+    let footprint = view.footprints().find(|fp| fp.pads.iter().all(|pad| pad.net_membership.is_some())).unwrap().id;
+    let target = |pad: &str| json!({"kind":"pad","footprint":footprint,"pad":pad});
+    let parse = |pad| pcbcraft_engine::board::connectivity_selection::Target::parse(&target(pad)).unwrap();
+    app.select_connectivity(id, parse("1")).unwrap();
+    let before = app.views.active.inspection.clone();
+    assert_eq!(before.len(), 256);
+    let params = json!({"board":board.board,"target":target("2"),"expected_revision":app.session.revision()});
+    let result = app.session.execute(pcbcraft_engine::board::connectivity_selection::RESOLVE, &params).unwrap();
+    assert_eq!(result["pads"].as_array().unwrap().len(), 257);
+    assert!(app.select_connectivity(id, parse("2")).unwrap_err().contains("pcb.resolve_connectivity"));
+    assert_eq!(app.views.active.inspection, before);
+    app.select_inspection(id, vec![before[0]], "toggle").unwrap();
+    assert_eq!(app.views.active.inspection, before[1..]);
 }
 
 #[test]

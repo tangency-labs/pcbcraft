@@ -546,8 +546,10 @@ To replace a live PCB pane's selection instead, use `view.select_connectivity`
 with `view`, `target`, `expected_revision` and `history_root_revision`. Pads are
 inspection targets, not whole-footprint edit selections. `inspect_editor` reports
 `inspection_selection` and `board.edit_selection` per view. Show the required
-copper layers and enable the corresponding edit filters, including locked items
-when needed, or the action refuses rather than selecting a partial set.
+copper layers and enable the corresponding selection filters, including **Pads**
+for pad inspection and locked items when needed. Hidden or filtered targets and
+nets over the 256-pad inspection limit leave the selection unchanged. The read
+command `pcb.resolve_connectivity` has no such inspection limit.
 
 Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason. The exceptions are

@@ -180,13 +180,22 @@ impl crate::PcbApp {
         {
             return Err("Show the net's copper layers and enable its edit selection filters first.".into());
         }
+        if selection.pads.len() > crate::inspection_selection::MAX_TARGETS {
+            return Err("This net exceeds the 256-pad inspection limit. Use pcb.resolve_connectivity for the complete set.".into());
+        }
+        let count = selection.pads.len();
+        let sources = selection.pads.into_iter().map(|pad| Source::Pad(PadTarget { board: board.target, pad }));
+        let pads = crate::inspection_selection::shown_among(view, &self.session, sources);
+        if count != 0 && (!view.filters.pads || pads.len() != count) {
+            return Err("Enable the Pads selection filter and show the net's pad layers first.".into());
+        }
         let copper = crate::board_clipboard::copper(items);
         view.board.selection.clear();
         view.board.reference = Default::default();
         view.board.drawing.select(None);
         view.board.zones.select_many(selection.items.zones);
         view.board.tracks.selected = copper;
-        view.inspection = selection.pads.into_iter().map(|pad| Source::Pad(PadTarget { board: board.target, pad })).collect();
+        view.inspection = pads;
         self.views.inspection_changed(id, &self.session, self.preferences.selection_follow);
         Ok(())
     }

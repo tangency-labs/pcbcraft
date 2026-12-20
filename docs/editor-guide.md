@@ -1630,8 +1630,10 @@ edge in PCB Layout and choose **Select Connected Copper**. With a net highlighte
 you can also right-click empty canvas to select that net. This replaces the pane's
 selection across visible layers, including unfilled zones, and inspects the pads without
 selecting their entire footprints. An isolated pad selects just that pad. Selection
-alone never edits the board. Show hidden copper and enable excluded edit categories
-if prompted. Check the selected zones before deleting anything.
+alone never edits the board. Enable **Pads** and show the pads' copper layers when
+selecting a net with pads. If a target is hidden or filtered, or the net has more
+than 256 pads, the previous selection stays in place. For larger nets, use
+`pcb.resolve_connectivity` to list the full set. Check selected zones before deleting.
 
 If a schematic wiring change leaves the board with a different accepted connection,
 the source stays highlighted and the status bar indicates that the counterpart is
