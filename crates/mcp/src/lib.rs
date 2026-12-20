@@ -9,6 +9,8 @@
 
 mod backend;
 mod compact;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod design_check;
 mod failure;
 mod guide;
 pub mod live;
@@ -17,8 +19,8 @@ pub mod timing;
 mod tools;
 
 pub use backend::{
-    Backend, COMPARE_BOARD, COMPARE_DESIGN, Catalog, Headless, ReadCopy, SAVE, SAVE_AS, Save, SaveAs, SavedProject, WINDOW_NAMESPACES,
-    is_window_command,
+    Backend, COMPARE_BOARD, COMPARE_DESIGN, Catalog, Headless, ProjectVersions, RESTORE_VERSION, ReadCopy, SAVE, SAVE_AS, Save, SaveAs, SavedProject,
+    VERSIONS, WINDOW_NAMESPACES, is_window_command,
 };
 pub use compact::{COMPACT_LIST_BUDGET, compact_list_commands};
 pub use failure::Failure;

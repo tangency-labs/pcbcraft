@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 pub mod design;
 
+pub mod electrical;
+
 /// Maximum number of detailed changes returned by one comparison. Totals are always complete.
 pub const MAX_REPORTED_CHANGES: usize = 256;
 
