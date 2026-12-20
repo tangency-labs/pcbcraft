@@ -5,8 +5,9 @@ replies and an open or resolved state.
 
 ## In the editor
 
-**View → Panels → Comments** opens the Comments card in the place of Properties, on sheets
-and in PCB Layout. The Net Inspector uses the same place, so opening one closes the other.
+**View → Panels → Comments** opens the Comments panel on sheets and in PCB Layout. It has its
+own place below Properties and the Net Inspector, so all three can be open together. Like the
+other side panels it can dock left or right, or float, and you can drag its edge to resize it.
 
 - The list shows open, resolved or all comments. Click one to center its object and read the
   thread. A comment on another sheet or on the board opens that document.
@@ -90,7 +91,7 @@ and add two different files, so Git merges them. Two branches that reply to the 
 can still conflict in that comment's file. Deleting the last comment keeps the format, so a
 comment that another branch adds is still there after a merge.
 
-A project that needs a newer format, `pcbcraft-project/80`, `/81` or `/82`, has `"comments": true` in
+A project that needs a newer format, `pcbcraft-project/80`, `/81`, `/82` or `/83`, has `"comments": true` in
 `project.json` from its first saved comment on, also after the last one is deleted. The field is
 omitted while the project does not own the `comments` folder; `false` is refused, and so is the
 field in `/79` and earlier formats.

@@ -50,12 +50,12 @@ struct Ink {
 /// Connected anchors omit their open-pin ring; callers resolve actual local contact.
 #[allow(clippy::too_many_arguments)]
 pub fn paint(painter: &Painter, at: Pos2, name: &str, style: Style, rotation: u16, step: f32, color: Color32, connected: bool) -> Rect {
-    draw(painter, at, name, style, rotation, step, color, true, connected, None).bounds
+    draw(painter, at, name, style, rotation, step, color, true, connected, None, false).bounds
 }
 
 /// Measure the same glyph and text without adding shapes to the scene.
 pub fn bounds(painter: &Painter, at: Pos2, name: &str, style: Style, rotation: u16, step: f32) -> Rect {
-    draw(painter, at, name, style, rotation, step, Tokens::get().text, false, false, None).bounds
+    draw(painter, at, name, style, rotation, step, Tokens::get().text, false, false, None, false).bounds
 }
 
 /// Paint an anchor and its independently configured name without changing contact geometry.
@@ -71,20 +71,45 @@ pub fn paint_with_text(
     connected: bool,
     text: Option<&Text>,
 ) -> Rect {
-    draw(painter, at, name, style, rotation, step, color, true, connected, text).bounds
+    paint_with_text_state(painter, at, name, style, rotation, step, color, connected, text, crate::preview_style::PreviewState::Solid)
+}
+
+/// Paint an anchor and its name with an explicit [`crate::preview_style::PreviewState`].
+#[allow(clippy::too_many_arguments)]
+pub fn paint_with_text_state(
+    painter: &Painter,
+    at: Pos2,
+    name: &str,
+    style: Style,
+    rotation: u16,
+    step: f32,
+    color: Color32,
+    connected: bool,
+    text: Option<&Text>,
+    state: crate::preview_style::PreviewState,
+) -> Rect {
+    match state {
+        crate::preview_style::PreviewState::Solid => draw(painter, at, name, style, rotation, step, color, true, connected, text, false).bounds,
+        crate::preview_style::PreviewState::CommitHatched => {
+            draw(painter, at, name, style, rotation, step, color, true, connected, text, true).bounds
+        }
+        crate::preview_style::PreviewState::DeferredDimmed => {
+            draw(&crate::preview_style::deferred_painter(painter), at, name, style, rotation, step, color, true, connected, text, false).bounds
+        }
+    }
 }
 
 /// Measure exactly the text/glyph ink painted by `paint_with_text` for picking and selection.
 #[allow(clippy::too_many_arguments)]
 pub fn bounds_with_text(painter: &Painter, at: Pos2, name: &str, style: Style, rotation: u16, step: f32, text: Option<&Text>) -> Rect {
-    draw(painter, at, name, style, rotation, step, Tokens::get().text, false, false, text).bounds
+    draw(painter, at, name, style, rotation, step, Tokens::get().text, false, false, text, false).bounds
 }
 
 /// Measure only the visible net name using the exact painter layout, including manual offsets,
 /// alignment and rotation. Hidden names return None and cannot acquire independent text input.
 #[allow(clippy::too_many_arguments)]
 pub fn name_ink(painter: &Painter, at: Pos2, name: &str, style: Style, rotation: u16, step: f32, text: Option<&Text>) -> Option<NameInk> {
-    draw(painter, at, name, style, rotation, step, Tokens::get().text, false, false, text).name
+    draw(painter, at, name, style, rotation, step, Tokens::get().text, false, false, text, false).name
 }
 
 /// The middle of a global tag's far end, where text that follows the label starts.
@@ -126,6 +151,7 @@ fn draw(
     paint: bool,
     connected: bool,
     text: Option<&Text>,
+    hatched: bool,
 ) -> Ink {
     let mut name_ink = None;
     let scale = tag_scale(step);
@@ -148,7 +174,11 @@ fn draw(
             let heavy = Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE * 3., color);
             let (a, b) = (transform(vec2(0., 0.)), transform(vec2(20., 0.)));
             if paint {
-                painter.line_segment([a, b], heavy);
+                if hatched {
+                    crate::preview_style::hatched_segment(painter, [a, b], heavy.width, color);
+                } else {
+                    painter.line_segment([a, b], heavy);
+                }
             }
             bounds = bounds.union(Rect::from_two_pos(a, b).expand(heavy.width / 2.));
             vec2(4., -10.)
@@ -156,11 +186,30 @@ fn draw(
         Style::Global(shape) => {
             let width = tag_width(painter, name, scale, color);
             let tag = global_tag(shape, width);
-            for pair in tag.outline.windows(2) {
-                line(pair[0], pair[1]);
-            }
-            if let Some([a, b]) = tag.bar {
-                line(a, b);
+            if paint && hatched {
+                let n = tag.outline.len();
+                let ring = if n >= 2 && tag.outline.first() == tag.outline.last() { &tag.outline[..n - 1] } else { &tag.outline[..] };
+                let poly: Vec<Pos2> = ring.iter().copied().map(transform).collect();
+                if matches!(shape, Some(Shape::Input)) {
+                    crate::preview_style::hatched_polygon(painter, &poly, &[], None, color);
+                } else {
+                    crate::preview_style::hatched_convex_polygon(painter, &poly, color);
+                }
+                for &pt in &poly {
+                    bounds = bounds.union(Rect::from_pos(pt));
+                }
+                if let Some([a, b]) = tag.bar {
+                    let (a, b) = (transform(a), transform(b));
+                    painter.line_segment([a, b], stroke);
+                    bounds = bounds.union(Rect::from_two_pos(a, b));
+                }
+            } else {
+                for pair in tag.outline.windows(2) {
+                    line(pair[0], pair[1]);
+                }
+                if let Some([a, b]) = tag.bar {
+                    line(a, b);
+                }
             }
             vec2(tag.middle, 0.)
         }
@@ -192,12 +241,19 @@ fn draw(
         bounds = bounds.union(name_bounds);
         name_ink = Some(NameInk { anchor: label_at, bounds: name_bounds });
         if paint {
+            if hatched && matches!(style, Style::Local) {
+                crate::preview_style::hatched_rect(painter, name_bounds.expand(2.0), color, false);
+            }
             painter.add(shape);
         }
     }
     // A small anchor marks the exact electrical contact, independent of glyph orientation.
     if paint && !connected && !matches!(style, Style::Bus) {
-        painter.circle_stroke(at, 2.0, stroke);
+        if hatched {
+            crate::preview_style::hatched_circle(painter, at, 3.0, 0.0, color, None);
+        } else {
+            painter.circle_stroke(at, 2.0, stroke);
+        }
     }
     Ink { bounds: bounds.expand(3.), name: name_ink }
 }
@@ -240,4 +296,32 @@ fn global_tag(shape: Option<Shape>, width: f32) -> GlobalTag {
         Some(Shape::Passive) => (vec![vec2(0., -h), vec2(width, -h), vec2(width, h), vec2(0., h), vec2(0., -h)], None, width / 2.),
     };
     GlobalTag { outline, bar, middle }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preview_style::{HATCH_STROKE_WIDTH, MAX_HATCH_STROKES_PER_PRIMITIVE, PreviewState};
+
+    #[test]
+    fn global_label_shapes_hatch_when_commit_hatched() {
+        for shape in [None, Some(Shape::Input), Some(Shape::Output), Some(Shape::Bidirectional), Some(Shape::TriState), Some(Shape::Passive)] {
+            let at = egui::pos2(120., 120.);
+            let count = |state: PreviewState| {
+                let ctx = egui::Context::default();
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    paint_with_text_state(ui.painter(), at, "CLK", Style::Global(shape), 0, 16.0, Color32::WHITE, true, None, state);
+                });
+                output.textures_delta.clear();
+                let is_hatch = |shape: &egui::Shape| matches!(shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05);
+                output.shapes.iter().filter(|clipped| is_hatch(&clipped.shape)).count()
+            };
+            assert_eq!(count(PreviewState::Solid), 0, "Solid global label {shape:?} must not hatch");
+            let hatched = count(PreviewState::CommitHatched);
+            assert!(
+                (1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatched),
+                "CommitHatched global label {shape:?} must emit bounded hatch strokes, got {hatched}"
+            );
+        }
+    }
 }

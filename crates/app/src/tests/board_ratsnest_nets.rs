@@ -1383,6 +1383,8 @@ fn net_inspector_visibility_controls_fit_at_default_panel_width() {
         click(&mut h, "Choose workspace");
         click(&mut h, "PCB Layout");
     }
+    // Properties shares the column; folded, it leaves the Net Inspector room for every row.
+    h.state_mut().views.active.board.properties_collapsed = true;
     click(&mut h, "View");
     click(&mut h, "Toggle Net Inspector");
     h.run_steps(2);
