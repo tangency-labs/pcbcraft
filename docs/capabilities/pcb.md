@@ -188,8 +188,12 @@
   embedded microstrip (which needs the other side's dielectric model) return `unsupported` with
   `reasons`, no `estimate` or `cross_section`, and never reach a solver. For single-ended
   [`symmetric_stripline` and `asymmetric_stripline`](../pcb/board-materials.md#single-ended-stripline),
-  use `forward` with `width_nm` or `inverse_width` with `target_z0_milliohm`. Other complete
-  structures return `unsupported`. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
+  use `forward` with `width_nm` or `inverse_width` with `target_z0_milliohm`. For
+  [`edge_coupled_stripline`](../pcb/board-materials.md#edge-coupled-stripline), use `forward` with
+  `width_nm` and `gap_nm` or `inverse_gap` with `width_nm` and `target_zdiff_milliohm` to obtain
+  `estimate.zdiff_ohms`, `estimate.even_ohms`, `estimate.odd_ohms` and `estimate.gap_nm`. Other
+  complete structures—including `edge_coupled_microstrip` (unsupported until follow-up work builds
+  on #1235's single-ended microstrip model)—return `unsupported`. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
   dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
   back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
   replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs.

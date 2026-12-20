@@ -6,6 +6,7 @@ use pcbcraft_engine::{
     Project,
     erc::{
         self,
+        pin_conflict::Endpoint,
         waivers::{Finding, FindingId, REMOVE, Stale, StaleWaiver, Waived},
     },
     no_connect::{self, Appearance, Attachment, WireAppearance, WireTarget},
@@ -301,6 +302,7 @@ fn rule_label(rule: &str) -> &'static str {
         erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL => "Hierarchical label has no parent sheet placement",
         erc::undriven_input::RULE_ID => "Net with inputs has no driver",
         erc::multiply_driven::RULE_ID => "Net has conflicting drivers",
+        erc::pin_conflict::RULE_ID => "Connection types conflict",
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
@@ -388,6 +390,19 @@ impl<'a> Rows<'a> {
                 let positions = finding.drivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
                 row(label, summary, positions, finding.rule)
             }
+            Finding::PinConflict(finding) => {
+                // Show jumps to the first located member, without copying a multi-unit pin's whole list of places.
+                let position = finding.members.iter().find_map(|member| match &member.endpoint {
+                    Endpoint::Pin { appearances, .. } => appearances.first().map(Navigation::from),
+                    Endpoint::SheetPin { sheet, at, .. } | Endpoint::HierarchicalLabel { sheet, at, .. } => {
+                        Some(Navigation { sheet: *sheet, selection: Selection::default(), at: *at })
+                    }
+                });
+                let reason = finding.reason.unwrap_or("Conflicting connection types");
+                let severity = finding.severity.as_str();
+                let summary = format!("{severity} · {} · {} · {} endpoints · {reason}", finding.cell, finding.net, finding.total_members);
+                row("pin conflict".into(), summary, position.into_iter().collect(), finding.rule)
+            }
             Finding::VoltageRating(finding) => {
                 let positions = finding.appearances.iter().map(Navigation::from).collect();
                 row(finding.reference.clone(), finding.message.clone(), positions, finding.rule)
@@ -429,6 +444,12 @@ impl<'a> Rows<'a> {
     /// be compared, then the waived findings and the waivers that do not apply.
     fn of(&self, report: &erc::Report) -> Vec<Row> {
         let mut rows = Vec::new();
+        if let Some(conflicts) = report.pin_conflict() {
+            rows.extend(conflicts.findings.iter().enumerate().map(|(index, found)| Row {
+                label: format!("pin conflict {}", index + 1),
+                ..self.open(&found.key, None, &Finding::PinConflict(found.clone()))
+            }));
+        }
         if let Some(buses) = report.bus() {
             rows.extend(buses.findings.iter().map(|found| self.open(&found.key, Some(found.sheet.id()), &Finding::Bus(found.clone()))));
         }
@@ -538,6 +559,7 @@ impl PcbApp {
         let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
         let no_connect = current_report.and_then(|report| report.no_connect());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
+        let conflicts = current_report.and_then(|report| report.pin_conflict());
         // Without a part to compare, the dialog does not claim that ratings were checked.
         let ratings = current_report
             .and_then(|report| report.voltage_rating())
@@ -584,6 +606,12 @@ impl PcbApp {
                     ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
                     let total_markers = no_connect.map_or(0, |report| report.total_markers);
                     ui.label(format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings));
+                    if let Some(conflicts) = conflicts {
+                        ui.label(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));
+                        if conflicts.findings.len() < conflicts.total_findings {
+                            ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
+                        }
+                    }
                     let not_checked = ratings.map_or(0, |report| report.total_not_checked);
                     if let Some(ratings) = ratings {
                         let (within, over) = (ratings.total_within_limit, ratings.total_findings);
@@ -592,7 +620,8 @@ impl PcbApp {
                     // Accepted findings and waivers that no longer apply are not "no problems".
                     let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
                     if waived + stale > 0 {
-                        ui.label(format!("Waived: {waived} · Stale waivers: {stale}"));
+                        let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
+                        ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
                     }
                     if ran.total_findings + total_markers + not_checked + waived + stale == 0 {
                         ui.label("No problems found.");
@@ -616,6 +645,7 @@ impl PcbApp {
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ran.bus().map_or(0, |report| report.findings.len())
                     + pairing.map_or(0, |report| report.findings.len())
+                    + conflicts.map_or(0, |report| report.findings.len())
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())
                     + ran.undriven_input().map_or(0, |report| report.findings.len())
                     + ratings.map_or(0, |report| report.findings.len());

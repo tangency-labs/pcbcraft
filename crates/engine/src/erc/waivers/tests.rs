@@ -119,6 +119,59 @@ fn waivers_reach_findings_beyond_the_list() {
     assert!(matches!(&after.waived[0].finding, Finding::Pin(finding) if finding.appearances.len() == 1));
 }
 
+/// A pin conflict can be waived until another pin joins its net. The driver rule reports the same
+/// two outputs under its own key, so its finding still counts.
+#[test]
+fn a_pin_conflict_can_be_waived_until_its_net_changes() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for x_nm in [0, 50_800_000] {
+        apply(&mut session, PLACE_SYMBOL, json!({"definition":"op-amp","x_nm":x_nm,"y_nm":0})).unwrap();
+    }
+    let output = |session: &Session, symbol: usize| {
+        let terminals = session.project().unwrap().symbols()[symbol].terminals().to_vec();
+        terminals.into_iter().find(|terminal| terminal.number() == "OUT").unwrap()
+    };
+    let (first, second) = (output(&session, 0), output(&session, 1));
+    apply(&mut session, crate::CONNECT_PINS, json!({"from":first.inspect(),"to":second.inspect()})).unwrap();
+    let before = report(&session);
+    let conflicts = before.pin_conflict().unwrap();
+    assert_eq!((conflicts.total_findings, conflicts.error_count), (1, 1));
+    let key = conflicts.findings[0].key.clone();
+
+    waive(&mut session, &key, "Outputs share the load").unwrap();
+    let waived = report(&session);
+    let conflicts = waived.pin_conflict().unwrap();
+    assert_eq!((conflicts.total_findings, conflicts.error_count, conflicts.findings.len()), (0, 0, 0));
+    assert!(matches!(&waived.waived[0].finding, Finding::PinConflict(finding) if finding.key == key && finding.members.len() == 2));
+    assert_eq!(waived.multiply_driven().unwrap().total_findings, 1);
+    assert_eq!(session.project().unwrap().check_pin_conflicts(0).total_findings, 1, "the focused check ignores waivers");
+
+    resistor(&mut session, 50_800_000);
+    let other = session.project().unwrap().symbols()[2].terminals()[0];
+    apply(&mut session, crate::CONNECT_PINS, json!({"from":first.inspect(),"to":other.inspect()})).unwrap();
+    let changed = report(&session);
+    assert!(changed.pin_conflict().unwrap().findings.iter().any(|finding| finding.key == key));
+    assert_eq!(changed.stale_waivers[0].status, Stale::Changed);
+}
+
+/// A report too large for one reply drops waived findings last and says so.
+#[test]
+fn a_report_too_large_for_a_reply_shortens_the_waived_list() {
+    let mut session = stub();
+    let [_, wire] = keys(&session);
+    waive(&mut session, &wire, "Open on purpose").unwrap();
+    let mut large = report(&session);
+    let total = large.total_findings;
+    let Finding::WireEnd(finding) = &mut large.waived[0].finding else { panic!("another finding") };
+    finding.key = "\n".repeat(erc::budget::MAX_FRAME_BYTES / 2);
+    erc::budget::fit(&mut large, erc::budget::MAX_FRAME_BYTES);
+    assert!(large.waived_truncated && large.waived.is_empty());
+    assert_eq!(large.total_findings, total);
+    let frame = json!({"result": erc::budget::current(&large)});
+    assert!(serde_json::to_vec(&frame).unwrap().len() <= erc::budget::MAX_FRAME_BYTES);
+}
+
 /// Refused edits leave the project as it was.
 #[test]
 fn invalid_waivers_are_refused() {
