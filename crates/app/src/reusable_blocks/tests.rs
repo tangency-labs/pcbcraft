@@ -17,7 +17,13 @@ fn harness_with_project(name: &str) -> Harness<'static, PcbApp> {
     app.home = false;
     let mut harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
         |ui, app: &mut PcbApp| {
-            app.frame(ui);
+            if app.views.host == app.views.main {
+                app.frame(ui);
+            } else {
+                // Exercise one detached viewport without the outer frame rebinding to main.
+                app.poll_reusable_block_files(ui.ctx());
+                app.editor_host_frame(ui, false);
+            }
         },
         app,
     );
