@@ -1858,11 +1858,13 @@ mod tests {
         let filters = Rect::from_min_max(egui::pos2(700.0, 150.0), screen.max);
         let message = "Cannot zoom: selection no longer visible";
         let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-        let output = Context::default().run_ui(input, |ui| {
+        let mut output = Context::default().run_ui(input, |ui| {
             paint_zoom_notice(ui, pane, &[layers, filters], message);
             let layer = egui::LayerId::new(egui::Order::Middle, ui.make_persistent_id("filters"));
             ui.ctx().layer_painter(layer).rect_filled(filters, 0.0, egui::Color32::RED);
         });
+        // This shape-only pass has no renderer to consume the font atlas update.
+        output.textures_delta.clear();
         let mut saw_card = false;
         for shape in &output.shapes {
             match &shape.shape {
