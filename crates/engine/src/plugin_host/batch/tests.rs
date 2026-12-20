@@ -123,7 +123,9 @@ fn preview_matches_real_steps_and_discards_changes_and_tokens() {
             "symbol":{"created":1,"changed":0,"deleted":0},
             "wire":{"created":0,"changed":0,"deleted":0},
             "junction":{"created":0,"changed":0,"deleted":0},
-            "no_connect_end":{"created":0,"changed":0,"deleted":0}
+            "no_connect_end":{"created":0,"changed":0,"deleted":0},
+            "net":{"created":0,"changed":0,"deleted":0},
+            "pair":{"created":0,"changed":0,"deleted":0}
         })
     );
     let token = execute_batch(&mut session, &json!({"dry_run":true,"steps":[{"command":crate::annotation::PREVIEW}]})).unwrap();
@@ -135,6 +137,29 @@ fn preview_matches_real_steps_and_discards_changes_and_tokens() {
     assert_eq!(preview.steps, applied.steps);
     assert!(applied.committed);
     assert_eq!((session.undo.len(), session.redo.len()), (2, 0));
+}
+
+#[test]
+fn preview_counts_persistent_power_net_created_by_placement() {
+    let mut session = with_history();
+    let before = SnapshotState::capture(&session);
+    assert!(before.project.net_registry.records.is_empty());
+    let definition = session.libraries.symbol("power", "gnd", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    let mut params = json!({"dry_run":true,"expected_revision":before.revision,"steps":[
+        {"command":PLACE_SYMBOL,"args":{"library":"power","definition":"gnd","definition_revision":1,
+            "definition_digest":digest,"value":"RETURN","x_nm":0,"y_nm":0}}
+    ]});
+    let preview = execute_batch(&mut session, &params).unwrap();
+    before.assert_unchanged(&session);
+    let changes = preview.changes.unwrap();
+    assert_eq!(changes["net"], json!({"created":1,"changed":0,"deleted":0}));
+    assert_eq!(changes["pair"], json!({"created":0,"changed":0,"deleted":0}));
+    params["dry_run"] = json!(false);
+    assert!(execute_batch(&mut session, &params).unwrap().committed);
+    let after = session.project().unwrap();
+    assert_eq!(changes["net"]["created"], after.net_registry.records.len());
+    assert_eq!(after.net_registry.records[0].primary.object, after.symbols()[0].component);
 }
 
 #[test]

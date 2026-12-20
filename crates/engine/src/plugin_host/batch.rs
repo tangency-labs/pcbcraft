@@ -255,7 +255,7 @@ fn run_parsed(
 /// Placement can heal wiring on the addressed sheet. Compare authored objects
 /// across all sheets by stable ID, not intermediate writes or derived caches.
 fn preview_changes(tx: &super::Transaction) -> Option<Value> {
-    fn counts<'a, T: PartialEq + 'a>(before: impl Iterator<Item = (u64, &'a T)>, after: impl Iterator<Item = (u64, &'a T)>) -> Value {
+    fn counts<'a, K: Ord, T: PartialEq + 'a>(before: impl Iterator<Item = (K, &'a T)>, after: impl Iterator<Item = (K, &'a T)>) -> Value {
         let mut old: std::collections::BTreeMap<_, _> = before.collect();
         let (mut created, mut changed) = (0_usize, 0_usize);
         for (id, value) in after {
@@ -286,6 +286,8 @@ fn preview_changes(tx: &super::Transaction) -> Option<Value> {
         "wire": counts(wires(before), wires(after)),
         "junction": counts(junctions(before), junctions(after)),
         "no_connect_end": counts(no_connect_ends(before), no_connect_ends(after)),
+        "net": counts(before.net_registry.records.iter().map(|n| (n.id, n)), after.net_registry.records.iter().map(|n| (n.id, n))),
+        "pair": counts(before.net_registry.pairs.iter().map(|p| (p.id, p)), after.net_registry.pairs.iter().map(|p| (p.id, p))),
     }))
 }
 

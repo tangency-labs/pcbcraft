@@ -1036,9 +1036,12 @@ this release; live editor sessions do not list it and return `unavailable`).
   final revision checks run, but scratch edits and review tokens are discarded.
   The reply adds `dry_run: true` and `changes` with `{created, changed, deleted}`
   counts for `project` (name), `component` (logical part), `symbol` (placed
-  unit), `wire`, `junction` (including free ends) and `no_connect_end`. These
-  are net differences by ID from the starting snapshot, including wire healing
-  during placement. `committed` is false; revision, Undo and Redo stay intact.
+  unit), `wire`, `junction` (including free ends), `no_connect_end`, `net`
+  (persistent registry record) and `pair` (differential pair). Counts compare
+  the final scratch state with the starting snapshot by stable ID, including
+  wire healing and net reconciliation during placement. A retained net that
+  becomes retired or a pair flagged for review counts as changed, not deleted.
+  `committed` is false; revision, Undo and Redo stay intact.
 - **Cancellation:** Send `notifications/cancelled` on CLI stdio with
   `params.requestId` matching the call ID. Cancellation is cooperative: the
   current command can finish, but cancellation observed before publication
