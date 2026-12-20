@@ -26,6 +26,7 @@ pub mod hierarchy;
 pub mod id_entropy;
 #[cfg(test)]
 mod identity_tests;
+pub mod inspection_page;
 pub mod instances;
 pub mod kicad_import;
 pub mod library;
@@ -47,6 +48,7 @@ pub mod phase_timing;
 pub mod pin_functions;
 #[cfg(feature = "plugins")]
 pub mod plugin_host;
+pub mod project_merge;
 pub mod query;
 pub mod review_comments;
 pub mod schematic;
@@ -2641,6 +2643,14 @@ pub const PLACE_RESISTOR: &str = "schematic.place_resistor";
 pub const PLACE_UNIT: &str = "schematic.place_unit";
 /// Complete equivalent loose units into packages only with an explicit sheet or project scope.
 pub const COMPLETE_PACKAGES: &str = "schematic.complete_packages";
+
+/// The assembly variant an export draws or lists.
+const VARIANT: Param = Param {
+    name: "variant",
+    required: false,
+    summary: "Assembly variant UUID from project.inspect_variants; absent or null exports Base",
+    kind: ParamKind::VariantSelection,
+};
 
 /// Place a new part from a native symbol and select its initial schematic unit.
 pub const PLACE_SYMBOL: &str = "schematic.place_symbol";
@@ -6932,12 +6942,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply, for an unknown variant or one with choices for deleted parts, and when the selected output contains duplicate references. Returns each file's name and text without editing the project.",
         params: &[
             BOARD,
-            Param {
-                name: "variant",
-                required: false,
-                summary: "Assembly variant UUID from project.inspect_variants; absent or null exports Base",
-                kind: ParamKind::VariantSelection,
-            },
+            VARIANT,
             Param {
                 name: "configuration",
                 required: false,
@@ -8574,6 +8579,10 @@ pub struct Session {
     /// Revision at the latest file adoption. View bindings use it to distinguish reopening the
     /// same persistent project from an edit or undo within the current history.
     history_root_revision: u64,
+    /// Lazily allocated cursor authority, renewed at file opens, closes and save metadata adoption.
+    inspection_opening: OnceLock<Result<uuid::Uuid, CommandError>>,
+    /// One disposable serialized project summary for paged `kind: "summary"` reads; never retained by history snapshots.
+    inspection_summary_cache: std::sync::Mutex<Option<inspection_page::CachedSummary>>,
     /// One runtime-only review capability; never serialized or counted as an authored edit.
     update_plan: Option<board::relations::ReviewSlot>,
     relation_stage: board::relations::RelationStage,
@@ -8614,18 +8623,27 @@ pub struct Session {
 impl Default for Session {
     /// Start with the bundled native sources; no project or authored history exists yet.
     fn default() -> Self {
+        Self::empty_with_libraries(Arc::new(library::sources::Catalog::bundled()))
+    }
+}
+
+impl Session {
+    /// A scratch session sharing an existing catalog need not parse the bundled sources again.
+    fn empty_with_libraries(libraries: Arc<library::sources::Catalog>) -> Self {
         Self {
             scope: SessionScope::Edit,
             clearance_identity: Arc::new(()),
             clearance_cache: std::sync::Mutex::new(None),
             pair_document_budget: std::sync::Mutex::new(None),
-            libraries: Arc::new(library::sources::Catalog::bundled()),
+            libraries,
             project: None,
             undo: Vec::new(),
             redo: Vec::new(),
             local_history_step: None,
             revision: 0,
             history_root_revision: 0,
+            inspection_opening: OnceLock::new(),
+            inspection_summary_cache: std::sync::Mutex::new(None),
             update_plan: None,
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
@@ -8643,9 +8661,7 @@ impl Default for Session {
             model_reads: Default::default(),
         }
     }
-}
 
-impl Session {
     pub fn project(&self) -> Option<&Project> {
         self.project.as_deref()
     }
@@ -8699,6 +8715,8 @@ impl Session {
         self.erc = None;
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
+        self.inspection_opening = OnceLock::new();
+        self.inspection_summary_cache = std::sync::Mutex::new(None);
         self.project = Some(project);
         self.undo.clear();
         self.redo.clear();
@@ -8730,6 +8748,8 @@ impl Session {
         self.redo.clear();
         self.local_history_step = None;
         self.clearance_cache = std::sync::Mutex::new(None);
+        self.inspection_opening = OnceLock::new();
+        self.inspection_summary_cache = std::sync::Mutex::new(None);
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
@@ -8802,6 +8822,8 @@ impl Session {
             }
         }
         if changed {
+            self.inspection_opening = OnceLock::new();
+            self.inspection_summary_cache = std::sync::Mutex::new(None);
             if prior
                 .as_ref()
                 .zip(self.project.as_ref())
@@ -12424,6 +12446,7 @@ impl Session {
     fn publish_change_checked<E>(&mut self, project: Arc<Project>, highest: u64, check: impl FnOnce(&Self) -> Result<(), E>) -> Result<(), E> {
         let update_plan = self.update_plan.take();
         let setup_preview = self.setup_preview.take();
+        let inspection_summary_cache = self.inspection_summary_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let redo = std::mem::take(&mut self.redo);
         let revision = self.revision;
         let previous = self.project.replace(project);
@@ -12437,6 +12460,7 @@ impl Session {
             self.redo = redo;
             self.update_plan = update_plan;
             self.setup_preview = setup_preview;
+            *self.inspection_summary_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = inspection_summary_cache;
             return Err(error);
         }
         let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
@@ -12487,6 +12511,7 @@ impl Session {
             Some(HistoryEntry::Project(state)) => {
                 self.update_plan = None;
                 self.setup_preview = None;
+                self.inspection_summary_cache = std::sync::Mutex::new(None);
                 let prior = std::mem::replace(&mut self.project, state);
                 if let (Some(project), Some(previous)) = (&self.project, &prior)
                     && previous.same_document(project)

@@ -503,11 +503,16 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
+undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
 and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
 against the declared net voltages. Parts it cannot compare are listed as not checked.
 A finding can be [accepted with a reason](schematic/erc-waivers.md), which takes it out of the count.
-Choose **Show** to navigate to an unmatched label finding. Parent sheet-pin mismatch,
-boundary direction, type-conflict and power-driver checks are not part of this report.
+Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
+**Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
+or hierarchical label. For a component pin it also selects the symbol. The row summarizes
+the severity, conflicting types, net, endpoint count and reason; hover over it for the full text.
+The report also includes the participating pins or interfaces. Parent sheet-pin
+mismatch, boundary direction and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
@@ -1724,6 +1729,8 @@ Desktop projects default to a folder containing separate project, schematic,
 board and saved symbol documents. **Save** keeps the opened form, and
 **File → Save As…** offers **Project folder…** and **Packed project (.pc)…**.
 Commit the folder to Git; use the archive to share the complete project.
+To combine two edited copies, such as two branches, use
+[`pcbcraft-cli merge`](automation/command-line-merge.md) instead of a text merge.
 
 [![Save Project As offers Project folder and Packed project (.pc).](book/images/save-as.png)](book/images/save-as.png)
 

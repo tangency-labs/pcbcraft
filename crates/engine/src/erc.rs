@@ -10,8 +10,9 @@
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 //! The fourth reports nets with input pins but no driver ([`undriven_input::check`]), and the fifth
-//! nets whose drivers conflict ([`multiply_driven::check`]). The sixth compares part voltage ratings
-//! with declared net voltages ([`voltage_rating::check`]).
+//! nets whose drivers conflict ([`multiply_driven::check`]). The sixth checks per-net pin-type and
+//! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
+//! voltage ratings with declared net voltages ([`voltage_rating::check`]).
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
 
@@ -21,10 +22,12 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use waivers::{Screen, StaleWaiver, Waived};
 
+mod budget;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
 pub mod multiply_driven;
 mod net_pins;
+pub mod pin_conflict;
 pub mod undriven_input;
 pub mod voltage_rating;
 pub mod waivers;
@@ -67,6 +70,9 @@ pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate
 /// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
 pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
 
+/// The per-net pin-type and hierarchical-interface conflict rule.
+pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", evaluate: pin_conflict_rule };
+
 /// Warn once per resolved net containing inputs but no driver.
 pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", evaluate: undriven_input_rule };
 
@@ -77,7 +83,7 @@ pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "C
 pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ratings", evaluate: voltage_rating_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, VOLTAGE_RATING];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -109,6 +115,11 @@ fn multiply_driven_rule(project: &Project, revision: u64, screen: &mut Screen) -
     RuleResult::MultiplyDrivenCheck(multiply_driven::screen(project, revision, screen))
 }
 
+/// Evaluate per-net pin-type and hierarchical-interface conflicts against the default table.
+fn pin_conflict_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::PinConflictCheck(project.screen_pin_conflicts(revision, &ConflictTable::defaults(), screen))
+}
+
 /// Compare the parts of every category with a rating rule.
 fn voltage_rating_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
     RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen))
@@ -128,6 +139,8 @@ pub enum RuleResult {
     UndrivenInputCheck(undriven_input::Report),
     /// Conflicting physical drivers.
     MultiplyDrivenCheck(multiply_driven::Report),
+    /// The per-net pin-type and hierarchical-interface conflict report.
+    PinConflictCheck(pin_conflict::Report),
     /// Parts over their voltage limit, and parts that could not be compared.
     VoltageRating(voltage_rating::Report),
 }
@@ -141,6 +154,7 @@ impl RuleResult {
             Self::HierarchyPairing(report) => report.total_findings,
             Self::UndrivenInputCheck(report) => report.total_findings,
             Self::MultiplyDrivenCheck(report) => report.total_findings,
+            Self::PinConflictCheck(report) => report.total_findings,
             Self::VoltageRating(report) => report.total_findings,
         }
     }
@@ -154,6 +168,7 @@ impl RuleResult {
             Self::HierarchyPairing(report) => report.total_findings,
             Self::UndrivenInputCheck(_) => 0,
             Self::MultiplyDrivenCheck(report) => report.total_errors,
+            Self::PinConflictCheck(report) => report.error_count,
             Self::VoltageRating(report) => report.total_errors,
         }
     }
@@ -166,6 +181,7 @@ impl RuleResult {
             Self::HierarchyPairing(report) => report.truncated,
             Self::UndrivenInputCheck(report) => report.truncated,
             Self::MultiplyDrivenCheck(report) => report.truncated,
+            Self::PinConflictCheck(report) => report.truncated,
             Self::VoltageRating(report) => report.truncated,
         }
     }
@@ -174,9 +190,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) | Self::VoltageRating(_) => {
-                None
-            }
+            _ => None,
         }
     }
 
@@ -184,11 +198,7 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_)
-            | Self::HierarchyPairing(_)
-            | Self::UndrivenInputCheck(_)
-            | Self::MultiplyDrivenCheck(_)
-            | Self::VoltageRating(_) => None,
+            _ => None,
         }
     }
 
@@ -196,7 +206,7 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) | Self::VoltageRating(_) => None,
+            _ => None,
         }
     }
 
@@ -204,7 +214,7 @@ impl RuleResult {
     pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
         match self {
             Self::MultiplyDrivenCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::VoltageRating(_) => None,
+            _ => None,
         }
     }
 
@@ -212,7 +222,15 @@ impl RuleResult {
     pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
         match self {
             Self::UndrivenInputCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::MultiplyDrivenCheck(_) | Self::VoltageRating(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Return the pin-conflict report for this rule only.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        match self {
+            Self::PinConflictCheck(report) => Some(report),
+            _ => None,
         }
     }
 
@@ -220,9 +238,7 @@ impl RuleResult {
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         match self {
             Self::VoltageRating(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) => {
-                None
-            }
+            _ => None,
         }
     }
 }
@@ -249,6 +265,9 @@ pub struct Report {
     /// Accepted findings with their reasons, in rule order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waived: Vec<Waived>,
+    /// Whether `waived` leaves out entries, or places of a pin, to keep the report within one reply.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waived_truncated: bool,
     /// Waivers whose finding changed or is gone.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale_waivers: Vec<StaleWaiver>,
@@ -301,6 +320,11 @@ impl Report {
         self.rules.iter().find_map(|run| run.result.undriven_input())
     }
 
+    /// The pin-conflict rule's report.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        self.rules.iter().find_map(|run| run.result.pin_conflict())
+    }
+
     /// The voltage rating rule's report, which the schematic findings list navigates.
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         self.rules.iter().find_map(|run| run.result.voltage_rating())
@@ -320,7 +344,9 @@ pub fn run(project: &Project, revision: u64) -> Report {
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
     let (waived, stale_waivers) = screen.finish();
-    Report { project: project.id(), revision, rules, total_findings, waived, stale_waivers }
+    let mut report = Report { project: project.id(), revision, rules, total_findings, waived, waived_truncated: false, stale_waivers };
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    report
 }
 
 impl Session {
@@ -354,7 +380,7 @@ impl Session {
             Some((report, Status::Stale)) => {
                 json!({"revision": self.revision(), "status": Status::Stale, "report_revision": report.revision, "rerun": RUN})
             }
-            Some((report, Status::Current)) => json!({"revision": self.revision(), "status": Status::Current, "erc_report": report}),
+            Some((report, Status::Current)) => json!(budget::current(&report)),
         })
     }
 }

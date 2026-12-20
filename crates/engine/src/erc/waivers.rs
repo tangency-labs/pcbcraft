@@ -85,6 +85,7 @@ pub enum Finding {
     HierarchyPairing(super::hierarchy_pairing::Finding),
     UndrivenInput(super::undriven_input::Finding),
     MultiplyDriven(super::multiply_driven::Finding),
+    PinConflict(super::pin_conflict::Finding),
     VoltageRating(super::voltage_rating::Finding),
 }
 
