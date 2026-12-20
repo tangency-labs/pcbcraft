@@ -733,10 +733,17 @@ Browser, the inspectors, Selection filters, Layers and Properties have draggable
 menu with **Float**, **Dock left** and **Dock right**. Drag a title away from its
 edge to float the card, or release near either edge to dock it; **Esc** restores
 the position from before the drag. Cards docked on the same edge stack beneath
-one another, with Browser at the top of its chosen edge. Short cards use the space their
+one another. Drag a title between two panels and release when the blue line
+marks the gap where the panel should go. Short cards use the space their
 content needs, and taller cards share the rest. Collapse a card with its chevron
 to give the others more room. Positions belong to the view,
 survive split and detached layouts, and are kept in local project arrangements.
+Drag a panel by its title until the blue line marks the desired position in the column.
+Selection filters sits just below the preceding panel on its edge. When you release
+a floating panel near another, their edges align. If they overlap, the panel you moved
+settles in the nearest clear space available. Hold **Shift** when releasing to keep
+the exact placement, including overlap, and bypass edge docking.
+
 Floating panels leave the canvas heading, count and zoom toolbar in place.
 Fit still accounts for floating panels when framing the design.
 

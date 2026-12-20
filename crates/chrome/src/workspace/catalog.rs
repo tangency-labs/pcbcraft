@@ -44,6 +44,7 @@ pub struct Panel {
     position: Position,
     at: Option<Pos2>,
     dragging: Option<(Pos2, Pos2, Position)>,
+    dropped: bool,
     collapsed: bool,
 }
 
@@ -73,7 +74,7 @@ impl Panel {
 
     /// Restore validated placement; rendering will constrain it to the current window.
     pub fn from_state(state: &PanelState) -> Self {
-        Self { position: state.position, at: state.at.map(|[x, y]| pos2(x, y)), collapsed: state.collapsed, dragging: None }
+        Self { position: state.position, at: state.at.map(|[x, y]| pos2(x, y)), collapsed: state.collapsed, dragging: None, dropped: false }
     }
 
     /// Reveal the catalog without changing its position or the caller's search/view state.
@@ -173,7 +174,7 @@ impl Panel {
         {
             self.dragging = Some((origin, rect.min, self.position));
         }
-        if response.dragged()
+        if (response.dragged() || response.drag_stopped())
             && let Some((origin, at, _)) = self.dragging
             && let Some(pointer) = response.interact_pointer_pos()
         {
@@ -182,10 +183,24 @@ impl Panel {
             response.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         if response.drag_stopped() && self.dragging.take().is_some() {
-            if let Some(pointer) = response.interact_pointer_pos() {
+            if !response.ctx.input(|i| i.modifiers.shift)
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
                 self.position = Self::snap(canvas, pointer);
+                self.dropped = self.position == Position::Floating;
             }
             response.ctx.request_repaint();
+        }
+    }
+
+    /// Apply the shared placement rule once after an ordinary floating drop.
+    pub fn settle_drop(&mut self, canvas: Rect, rect: Rect, others: &[Rect]) {
+        if std::mem::take(&mut self.dropped)
+            && rect.is_positive()
+            && self.position == Position::Floating
+            && let Some(at) = self.at
+        {
+            self.at = Some(super::placement::floating_drop(canvas, Rect::from_min_size(at, rect.size()), others.iter().copied()));
         }
     }
 
@@ -195,6 +210,7 @@ impl Panel {
     /// compact list is needed. Inherits the host's enabled state so a project dialog can also
     /// disable cards in another window. Returns its actual rectangle and header actions.
     pub fn show(&mut self, ui: &Ui, canvas: Rect, docks: [Rect; 2], add: impl FnOnce(&mut Ui, bool)) -> (Rect, PanelAction) {
+        self.dropped = false;
         let cancel = !ui.is_enabled() || ui.ctx().input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
         if cancel && self.cancel_drag() {
             ui.ctx().request_repaint();
@@ -291,6 +307,7 @@ impl Panel {
                 card.inner
             });
         if self.dragging.is_some()
+            && !ui.ctx().input(|i| i.modifiers.shift)
             && let Some(pointer) = ui.ctx().input(|i| i.pointer.interact_pos())
         {
             let position = Self::snap(canvas, pointer);

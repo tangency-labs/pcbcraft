@@ -104,16 +104,77 @@ impl SavedPanels {
     }
 }
 
-/// Top-to-bottom order of the cards that share an edge, which is also the order they are drawn
-/// in, so a Compact card can start below the cards drawn above it. Selection filters always
-/// take the bottom of its edge.
-pub(super) const STACK: [usize; PANEL_COUNT - 2] = [LAYERS, PROPERTIES, NETS, COMMENTS, ROUTER, POURS];
+/// Default order also breaks ties when a card is reopened or a layout predates reordering.
+const STACK: [usize; PANEL_COUNT] = [BROWSER, LAYERS, PROPERTIES, NETS, COMMENTS, ROUTER, POURS, FILTERS];
 
-/// The shown rectangles of the cards stacked above `index` on its edge, for [`follow`].
+/// Use the saved column order, falling back to the default paint sequence.
+pub(super) fn order(panels: &[Panel; PANEL_COUNT]) -> [usize; PANEL_COUNT] {
+    let mut indices = STACK;
+    indices.sort_by_key(|&i| {
+        let state = panels[i].saved_state();
+        if i == BROWSER && state.dock_last && state.dock_index.is_none() {
+            return usize::MAX;
+        }
+        state.dock_index.map_or_else(|| STACK.iter().position(|&id| id == i).unwrap_or(STACK.len()), usize::from)
+    });
+    indices
+}
+
+/// A leading Browser measures its tree first. Elsewhere it shares the column allocation.
+pub(super) fn deferred_browser(panels: &[Panel; PANEL_COUNT]) -> bool {
+    panels[BROWSER].position() != Position::Floating && order(panels)[0] != BROWSER
+}
+
+/// Only pull a card up to an already painted neighbour. A reordered card above it may
+/// still be waiting for its paint pass, in which case its measured slot must stay reserved.
 pub(super) fn above(panels: &[Panel; PANEL_COUNT], index: usize, drawn: &[Rect; PANEL_COUNT]) -> Vec<Rect> {
     let side = panels[index].position();
-    let before: Vec<usize> = if index == FILTERS { STACK.to_vec() } else { STACK.iter().copied().take_while(|i| *i != index).collect() };
-    before.into_iter().map(|i| on_side(panels, i, side, drawn[i])).collect()
+    let mut out = Vec::new();
+    for id in order(panels).into_iter().take_while(|i| *i != index) {
+        if panels[id].position() == side {
+            if id == BROWSER && deferred_browser(panels) {
+                return Vec::new();
+            }
+            if !drawn[id].is_positive() && STACK.iter().position(|&i| i == id) > STACK.iter().position(|&i| i == index) {
+                return Vec::new();
+            }
+            out.push(drawn[id]);
+        }
+    }
+    out
+}
+
+/// Preview and commit the same insertion boundary for every draggable card.
+pub(super) fn insert_card(
+    ui: &egui::Ui,
+    area: Rect,
+    panels: &mut [Panel; PANEL_COUNT],
+    cards: &[Rect; PANEL_COUNT],
+    catalog: Option<(Position, Rect)>,
+) {
+    let Some((moving, (side, y, released))) = panels.iter().enumerate().find_map(|(i, p)| p.insertion().map(|request| (i, request))) else { return };
+    let mut members: Vec<_> = order(panels).into_iter().filter(|&i| i != moving && on_side(panels, i, side, cards[i]).is_positive()).collect();
+    let mut top = area.top();
+    if let Some((edge, rect)) = catalog
+        && edge == side
+    {
+        top = top.max(rect.bottom());
+    }
+    let at = members.partition_point(|&i| cards[i].center().y < y);
+    if !released {
+        let bottom = if at == 0 { top } else { cards[members[at - 1]].bottom() };
+        let line = members.get(at).map_or(bottom + 6., |&i| (bottom + cards[i].top()) * 0.5);
+        Panel::insertion_marker(ui, area, side, line, cards[moving].width());
+        return;
+    }
+    panels[moving].set_position(side, None);
+    members.insert(at, moving);
+    // Keep the slots of hidden cards and the other column while normalizing older layouts.
+    let mut replacement = members.iter().copied();
+    for (rank, id) in order(panels).into_iter().enumerate() {
+        let id = if members.contains(&id) { replacement.next().unwrap_or(id) } else { id };
+        panels[id].set_dock_index(rank as u8);
+    }
 }
 
 /// On wide boards the verification results can sit beside the dock without squeezing Properties.
@@ -134,8 +195,8 @@ pub(super) fn verification_area(canvas: Rect, dock: Rect, covered: &[Rect]) -> R
     if fits(dock) { dock } else { canvas }
 }
 
-/// Split edge slots between visible cards, keeping filters at the bottom and Browser above
-/// cards docked on its edge. Floating cards consume no dock slot and clamp against the full host instead.
+/// Allocate slots in the saved order.
+/// Floating panels consume no dock space.
 pub(super) fn areas(
     canvas: Rect,
     browser: Rect,
@@ -147,11 +208,15 @@ pub(super) fn areas(
 ) -> [Rect; PANEL_COUNT] {
     let mut result = [canvas; PANEL_COUNT];
     for side in [Position::Left, Position::Right] {
-        let members: Vec<_> = STACK.iter().copied().chain([FILTERS]).filter(|i| visible[*i] && panels[*i].position() == side).collect();
+        let deferred = browser.is_positive() && deferred_browser(panels);
+        let bottom = if side == Position::Right { canvas.bottom() - reserve_right } else { canvas.bottom() };
+        let members: Vec<_> =
+            order(panels).into_iter().filter(|&i| panels[i].position() == side && if i == BROWSER { deferred } else { visible[i] }).collect();
         if members.is_empty() {
             continue;
         }
         let top = if browser.is_positive()
+            && !deferred
             && panels[BROWSER].position() != Position::Floating
             && (side == panels[BROWSER].position() || (schematic && canvas.width() < pcbcraft_chrome::workspace::panels::COMPACT_HOST_WIDTH))
         {
@@ -160,28 +225,28 @@ pub(super) fn areas(
             canvas.top()
         };
         let top = catalog.filter(|(edge, rect)| *edge == side && rect.is_positive()).map_or(top, |(_, rect)| top.max(rect.bottom()));
-        let bottom = if side == Position::Right { canvas.bottom() - reserve_right } else { canvas.bottom() };
         let height = (bottom - top).max(0.0);
-        let filters = members.contains(&FILTERS);
-        // Budget the bottom dock first so unused space goes to the final auto-sizing
-        // card above it. In a crowded column filters scroll along with the other cards.
-        let mut wanted = Vec::with_capacity(members.len());
-        if filters {
-            let cap = if members.len() == 1 { height } else { height * 0.45 };
-            let preferred = panels[FILTERS].wanted_height().unwrap_or(pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT);
-            wanted.push(Some(preferred.min(cap)));
-        }
-        let ordinary = members.into_iter().filter(|i| *i != FILTERS);
-        wanted.extend(ordinary.clone().map(|i| panels[i].wanted_height()));
-        let mut heights = share(height, &wanted).into_iter();
-        let filter_height = if filters { heights.next().unwrap_or_default().min(wanted[0].unwrap_or_default()) } else { 0.0 };
+        let filter_limit = if members.len() == 1 { height } else { height * 0.45 };
+        let wanted: Vec<_> = members
+            .iter()
+            .map(|&i| {
+                let preferred = panels[i].wanted_height();
+                if i == FILTERS {
+                    Some(preferred.unwrap_or(pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT).min(filter_limit))
+                } else {
+                    preferred
+                }
+            })
+            .collect();
         let mut y = top;
-        for (id, each) in ordinary.zip(heights) {
-            result[id] = Rect::from_min_max(egui::pos2(canvas.left(), y), egui::pos2(canvas.right(), y + each));
-            y += each;
-        }
-        if filters {
-            result[FILTERS] = Rect::from_min_max(egui::pos2(canvas.left(), bottom - filter_height), egui::pos2(canvas.right(), bottom));
+        for (id, each) in members.into_iter().zip(share(height, &wanted)) {
+            let height = if id == FILTERS {
+                each.min(panels[id].wanted_height().unwrap_or(pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT))
+            } else {
+                each
+            };
+            result[id] = Rect::from_min_max(egui::pos2(canvas.left(), y), egui::pos2(canvas.right(), y + height));
+            y += height;
         }
     }
     result
@@ -303,7 +368,7 @@ impl PcbApp {
             }
             _ => return Err("Dimensions require both width and height, for a floating Library Preview or inspector".into()),
         };
-        let state = PanelState { position, at, size };
+        let state = PanelState { position, at, size, dock_last: false, dock_index: view.panels[panel].saved_state().dock_index };
         if !state.valid() {
             return Err("Panel coordinates are out of range".into());
         }

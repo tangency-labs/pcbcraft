@@ -1919,8 +1919,13 @@ impl PcbApp {
         let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
         let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
         self.refresh_comments();
-        let board_panel = board.then(|| self.board_panels(ui, area));
-        let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
+        use crate::workspace_panels::BROWSER;
+        for panel in &mut self.views.active.panels {
+            panel.begin_column(project_focus);
+        }
+        let defer_browser = project_focus && self.browser.open && crate::workspace_panels::deferred_browser(&self.views.active.panels);
+        let board_panel = board.then(|| self.board_panels(ui, area, defer_browser));
+        let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area, defer_browser) };
         // Every side card has its own dock slot. The board's were laid out by `board_panels`.
         let slot_panels = self.views.active.panels.clone();
         let catalog = if project_focus && !board { self.parts.dock_side().map(|side| (side, self.parts.rect())) } else { None };
@@ -1928,7 +1933,7 @@ impl PcbApp {
             || {
                 crate::workspace_panels::areas(
                     area,
-                    self.browser.rect(),
+                    if defer_browser { area } else { self.browser.rect() },
                     &slot_panels,
                     [false, self.properties_open, self.views.active.filters_open, false, self.net_inspector.open, self.comments.open, false],
                     true,
@@ -2002,8 +2007,9 @@ impl PcbApp {
             cards[POURS] = self.pour_inspector_panel(ui, area, dock(POURS, &cards));
             covered.push(cards[POURS]);
         }
-        // Compact columns close up beneath every card drawn above Selection filters.
-        let filters_area = dock(crate::workspace_panels::FILTERS, &cards);
+        // Filters always follow the last visible card. The panel frame adds the style's gap.
+        let filters = crate::workspace_panels::FILTERS;
+        let filters_area = crate::workspace_panels::follow(slots[filters], crate::workspace_panels::above(&slot_panels, filters, &cards), true);
         // Filters are drawn before DRC so a Compact DRC card can start below a right-docked
         // Selection filters card, which stacks directly under Properties.
         let filters_rect = if project_focus && self.views.active.filters_open {
@@ -2013,8 +2019,31 @@ impl PcbApp {
         } else {
             Rect::NOTHING
         };
-        cards[crate::workspace_panels::BROWSER] = covered[0];
         cards[crate::workspace_panels::FILTERS] = filters_rect;
+        if defer_browser {
+            let side = slot_panels[BROWSER].position();
+            let mut slot = slots[BROWSER];
+            slot.min.y = area.top();
+            for i in crate::workspace_panels::order(&slot_panels).into_iter().take_while(|&i| i != BROWSER) {
+                if slot_panels[i].position() == side && cards[i].is_positive() {
+                    slot.min.y = slot.top().max(cards[i].bottom());
+                }
+            }
+            if let Some((edge, rect)) = catalog
+                && side == edge
+            {
+                slot.min.y = slot.top().max(rect.bottom());
+            }
+            covered[0] = if board {
+                self.board_browser(ui, area, slot)
+            } else {
+                if let Some(action) = self.schematic_browser(ui, area, slot) {
+                    pick = Some(action);
+                }
+                self.browser.rect()
+            };
+        }
+        cards[BROWSER] = covered[0];
 
         #[cfg(not(target_arch = "wasm32"))]
         let mut reference_focus = None;
@@ -2116,6 +2145,17 @@ impl PcbApp {
                 simulation_area = Rect::from_min_max(egui::pos2(beside.min(area.right()), area.top()), area.max);
             }
             covered.push(self.simulation_controls(ui, simulation_area));
+        }
+        if project_focus {
+            crate::workspace_panels::insert_card(ui, area, &mut self.views.active.panels, &cards, catalog);
+            let parts = if board { Rect::NOTHING } else { self.parts.rect() };
+            for (i, panel) in self.views.active.panels.iter_mut().enumerate() {
+                let others = cards.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, r)| *r).chain([parts]);
+                panel.settle_drop(area, cards[i], others);
+            }
+            if !board {
+                self.parts.settle_drop(area, &cards);
+            }
         }
         // Floating cards still block canvas input and Fit, but never anchor canvas controls.
         let mut docked = crate::workspace_panels::docked_cards(&slot_panels, &cards).to_vec();
@@ -2461,30 +2501,12 @@ impl PcbApp {
         }
     }
 
-    /// Draw shared floating panels inside the host's header-free area. Return a Browser pick
-    /// with its originating view address so centering can use that pane's actual uncovered canvas.
-    fn editor_panels(&mut self, ui: &mut Ui, area: Rect) -> Option<(crate::ViewInput, crate::project_browser::Action)> {
+    /// Keep Browser navigation attached to the originating sheet at either end of its dock.
+    fn schematic_browser(&mut self, ui: &mut Ui, area: Rect, browser_area: Rect) -> Option<(crate::ViewInput, crate::project_browser::Action)> {
         let source = self.views.active.input(&self.session)?;
-        use pcbcraft_chrome::workspace::panels::Position;
-        let side = self.views.active.panels[crate::workspace_panels::BROWSER].position();
-        let browser_area = if self.parts.dock_side() == Some(side) { self.parts.browser_area(area).intersect(area) } else { area };
-        let mut browser_area =
-            if self.properties_open && !self.parts.open { pcbcraft_chrome::properties::browser_area(browser_area) } else { browser_area };
         let can_close_project = self.can_close_document();
         let target = self.views.active.target()?;
-        use crate::workspace_panels::{BROWSER, COMMENTS, FILTERS, NETS, PROPERTIES};
-
-        let adjacent = [
-            (PROPERTIES, self.properties_open),
-            (COMMENTS, self.comments.open),
-            (NETS, self.net_inspector.open),
-            (FILTERS, self.views.active.filters_open),
-        ];
-        let shared = adjacent.iter().any(|&(i, open)| open && self.views.active.panels[i].position() == side);
-        let browser = &mut self.views.active.panels[BROWSER];
-        if shared && side != pcbcraft_chrome::workspace::panels::Position::Floating {
-            browser_area.max.y = pcbcraft_chrome::board::browser_bottom(browser_area);
-        }
+        let browser = &mut self.views.active.panels[crate::workspace_panels::BROWSER];
         let pick = self.browser.show(
             ui,
             browser,
@@ -2500,15 +2522,40 @@ impl PcbApp {
             &self.views.active.board.hidden_layers,
             can_close_project,
         );
+        pick.map(|action| (source, action))
+    }
+
+    /// Draw shared floating panels inside the host's header-free area. Return a Browser pick
+    /// with its originating view address so centering can use that pane's actual uncovered canvas.
+    fn editor_panels(&mut self, ui: &mut Ui, area: Rect, defer_browser: bool) -> Option<(crate::ViewInput, crate::project_browser::Action)> {
+        let source = self.views.active.input(&self.session)?;
+        use pcbcraft_chrome::workspace::panels::Position;
+        let side = self.views.active.panels[crate::workspace_panels::BROWSER].position();
+        let browser_area = if self.parts.dock_side() == Some(side) { self.parts.browser_area(area).intersect(area) } else { area };
+        let mut browser_area =
+            if self.properties_open && !self.parts.open { pcbcraft_chrome::properties::browser_area(browser_area) } else { browser_area };
+        use crate::workspace_panels::{COMMENTS, FILTERS, NETS, PROPERTIES};
+
+        let adjacent = [
+            (PROPERTIES, self.properties_open),
+            (COMMENTS, self.comments.open),
+            (NETS, self.net_inspector.open),
+            (FILTERS, self.views.active.filters_open),
+        ];
+        let shared = adjacent.iter().any(|&(i, open)| open && self.views.active.panels[i].position() == side);
+        if shared && side != pcbcraft_chrome::workspace::panels::Position::Floating {
+            browser_area.max.y = pcbcraft_chrome::board::browser_bottom(browser_area);
+        }
+        let pick = if defer_browser { None } else { self.schematic_browser(ui, area, browser_area).map(|(_, action)| action) };
         // Panels belong to individual hosts; apply personal criteria to each bound chooser.
         self.parts.set_filter(self.library_preferences.filter.clone());
         // Leave half the space below Browser for the inspectors sharing each dock.
         let docks = [Position::Left, Position::Right].map(|edge| {
             let mut slot = area;
-            if side == edge && self.browser.rect().is_positive() {
+            if !defer_browser && side == edge && self.browser.rect().is_positive() {
                 slot.min.y = self.browser.rect().bottom();
             }
-            if adjacent.iter().any(|&(i, open)| open && self.views.active.panels[i].position() == edge) {
+            if (defer_browser && side == edge) || adjacent.iter().any(|&(i, open)| open && self.views.active.panels[i].position() == edge) {
                 slot.max.y = slot.center().y;
             }
             slot

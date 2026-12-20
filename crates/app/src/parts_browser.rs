@@ -343,6 +343,11 @@ impl PartsBrowser {
     pub(crate) fn rect(&self) -> Rect {
         if self.open && self.mode == Mode::Compact { self.rect } else { Rect::NOTHING }
     }
+    /// Finish a catalog header drop against this view's visible cards.
+    pub(super) fn settle_drop(&mut self, canvas: Rect, cards: &[Rect]) {
+        self.panel.settle_drop(canvas, self.rect(), cards);
+    }
+
     /// Only the compact dock reserves a column. The expanded chooser and floating catalog overlay it.
     pub(super) fn dock_side(&self) -> Option<pcbcraft_chrome::workspace::panels::Position> {
         use pcbcraft_chrome::workspace::panels::Position;

@@ -47,38 +47,16 @@ impl Drawn {
 }
 
 impl PcbApp {
-    /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
-    /// Browsing explicitly selects and centers a placement; layer and collapse changes are local.
-    /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
-    /// Dock slots keep Layers, Properties, Router Settings, Net Inspector, Comments, Pour Inspector
-    /// and Selection filters separate on either edge, so opening one never replaces another.
-    pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect) -> Drawn {
-        self.views.active.board.editing_property = false;
-        let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
-        let Some(project) = self.session.snapshot() else {
-            return Drawn::nothing();
-        };
+    /// Render the same board tree at either end of a dock, preserving its identity and selection.
+    pub(super) fn board_browser(&mut self, ui: &Ui, area: Rect, browser_area: Rect) -> Rect {
+        let Some(project) = self.session.snapshot() else { return Rect::NOTHING };
+        let Some(target) = self.views.active.board.target else { return Rect::NOTHING };
         let view_id = self.views.active.id();
-        let input = self.views.active.input(&self.session);
-        let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
+        let host = Id::unique(("board_panels", self.views.host));
         let can_close_project = self.can_close_document();
-        let comments_enabled = self.comments_enabled();
         let can_renumber = crate::board_renumber::source_available(&self.views.active);
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
-        let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
-            return Drawn::nothing();
-        };
-        let host = Id::unique(("board_panels", self.views.host));
-        let mut browser_area = area;
-        browser_area.max.y = board::browser_bottom(area);
-        let mut color_pick = None;
-        let mut net_color_pick = None;
-        let mut setup_open = false;
-        let mut preset_action = None;
-        let filters = self.views.active.filters;
-        let preset_layers = ordered_layers(target);
-        let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
         let (browser, collapse, close) = if self.browser.open {
             self.views.active.panels[crate::workspace_panels::BROWSER].show_browser(
@@ -91,9 +69,9 @@ impl PcbApp {
                 |ui| {
                     pick = self.browser.tree(
                         ui,
-                        project.clone(),
+                        project,
                         view_id,
-                        crate::editor_view::DocumentTarget::Board(target.target),
+                        crate::editor_view::DocumentTarget::Board(target),
                         &self.views.active.schematic.selection,
                         &browser_selection,
                         self.views.active.filters,
@@ -113,6 +91,42 @@ impl PcbApp {
         if collapse {
             state.browser_collapsed = !state.browser_collapsed;
         }
+        if let Some(action) = pick {
+            self.queue_view_action(ui.ctx(), view_id, crate::editor_windows::ViewAction::Browse(action));
+        }
+        browser
+    }
+
+    /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
+    /// Browsing explicitly selects and centers a placement; layer and collapse changes are local.
+    /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
+    /// Dock slots keep Layers, Properties, Router Settings, Net Inspector, Comments, Pour Inspector
+    /// and Selection filters separate on either edge, so opening one never replaces another.
+    pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect, defer_browser: bool) -> Drawn {
+        self.views.active.board.editing_property = false;
+        let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
+        let Some(project) = self.session.snapshot() else {
+            return Drawn::nothing();
+        };
+        let view_id = self.views.active.id();
+        let input = self.views.active.input(&self.session);
+        let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
+        let comments_enabled = self.comments_enabled();
+        let mut browser_area = area;
+        browser_area.max.y = board::browser_bottom(area);
+        let browser = if defer_browser { Rect::NOTHING } else { self.board_browser(ui, area, browser_area) };
+        let state = &mut self.views.active.board;
+        let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
+            return Drawn::nothing();
+        };
+        let host = Id::unique(("board_panels", self.views.host));
+        let mut color_pick = None;
+        let mut net_color_pick = None;
+        let mut setup_open = false;
+        let mut preset_action = None;
+        let filters = self.views.active.filters;
+        let preset_layers = ordered_layers(target);
+        let (mut show_all, mut isolate) = (false, false);
         let slot_panels = self.views.active.panels.clone();
         // DRC, Reference Copper and Compare Boards share the space below the right dock.
         let reserve = if state.drc.open { (area.height() / 3.).min(280.) } else { 0. };
@@ -125,7 +139,7 @@ impl PcbApp {
         };
         let slots = crate::workspace_panels::areas(
             area,
-            browser,
+            if defer_browser { area } else { browser },
             &slot_panels,
             [
                 !state.layers_panel_hidden,
@@ -271,9 +285,6 @@ impl PcbApp {
             Ok(value) => value,
             Err(error) => {
                 ui.label(error);
-                if let Some(action) = pick {
-                    self.queue_view_action(ui.ctx(), view_id, crate::editor_windows::ViewAction::Browse(action));
-                }
                 if let Some(layer) = color_pick {
                     self.begin_layer_color(view_id, layer);
                     self.repaint_editors(ui.ctx());
@@ -686,9 +697,6 @@ impl PcbApp {
                 self.run(command, &params);
             }
             self.repaint_editors(ui.ctx());
-        }
-        if let Some(action) = pick {
-            self.queue_view_action(ui.ctx(), view_id, crate::editor_windows::ViewAction::Browse(action));
         }
         if let Some(layer) = color_pick {
             self.begin_layer_color(view_id, layer);

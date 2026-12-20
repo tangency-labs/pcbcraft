@@ -12,6 +12,7 @@ use crate::{Tokens, fonts, menu::CheckKind};
 pub mod catalog;
 mod fitting;
 pub mod panels;
+mod placement;
 
 pub use fitting::MORE_TARGET as RIBBON_MORE_TARGET;
 
