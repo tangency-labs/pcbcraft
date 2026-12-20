@@ -344,20 +344,35 @@ impl Comments {
         id
     }
 
-    /// Draw the card in `area`. `author` is the name kept between comments. Without `enabled`
-    /// the comments can be read and shown on the canvas, but not changed.
-    pub(super) fn show(&mut self, ui: &Ui, view: ViewId, area: Rect, author: &mut String, unit: Unit, enabled: bool) {
+    /// Draw the card through its own panel, docked in `dock` or floating over `canvas`. `author`
+    /// is the name kept between comments. Without `enabled` the comments can be read and shown
+    /// on the canvas, but not changed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show(
+        &mut self,
+        ui: &Ui,
+        view: ViewId,
+        panel: &mut workspace::panels::Panel,
+        canvas: Rect,
+        dock: Rect,
+        author: &mut String,
+        unit: Unit,
+        enabled: bool,
+    ) {
         if !self.open {
             self.rect = Rect::NOTHING;
             return;
         }
-        let width = if area.width() < 600. { area.width() } else { 280. };
-        let (rect, collapse) =
-            workspace::floating_card_width(ui, ui.scope_id().with("comments"), "Comments", area, self.collapsed, true, width, |ui| {
+        let width = if canvas.width() < workspace::panels::COMPACT_HOST_WIDTH { canvas.width() } else { 280. };
+        let (rect, collapse, close) =
+            panel.show_resizable(ui, ui.scope_id().with("comments"), "Comments", canvas, dock, self.collapsed, width, |ui| {
                 properties::inspector_body(ui);
                 self.body(ui, view, author, unit, enabled);
             });
         self.rect = rect;
+        if close {
+            self.open = false;
+        }
         if collapse {
             self.collapsed = !self.collapsed;
         }
@@ -564,7 +579,6 @@ impl PcbApp {
         self.comments.draft_waits = self.comments.draft.is_some();
         self.comments.open = true;
         self.comments.collapsed = false;
-        self.net_inspector.open = false;
         if view_place(&self.views.active) == Some(place) {
             self.views.active.camera.center_on(at);
             return;

@@ -609,3 +609,77 @@ fn drive_rounded_corner_from_canvas() {
     h.run();
     assert_eq!(outline(&h, id), before);
 }
+
+/// An 80 x 50 board with all corners rounded keeps its Width and Height on the canvas and in
+/// Properties, and its edges can be dragged. The opposite side and every radius stay.
+#[test]
+fn a_rounded_board_keeps_its_size_controls() {
+    let (mut h, id) = selected_outline(&[(0, 0), (40, 0), (40, 30), (0, 30)]);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::EDIT_OUTLINE_CORNERS, &json!({"drawing": id, "style": "round", "size_nm": 2 * MM, "expected_revision": revision}));
+    h.run();
+    let drawing = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].clone();
+    let size = |h: &Harness<'_, PcbApp>| [0, 1].map(|axis| drawing(h).extent(axis).map(|(low, high)| (low / MM, high / MM)).unwrap());
+    assert_eq!(drawing(&h).arcs.len(), 4);
+    h.get_by_label("Edit Outline height");
+    h.get_by_label("Edit Outline width").click();
+    h.run();
+    h.get_by_label("Canvas width").type_text("45");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(size(&h), [(0, 45), (0, 30)]);
+    enter(&mut h, "Outline height", "35");
+    assert_eq!(size(&h), [(0, 45), (0, 35)]);
+
+    // Drag the left edge out by 5 mm, with the new width shown on the way.
+    let before = drawing(&h);
+    let end = drag_preview(&mut h, (0, 15), (-5, 15));
+    assert_eq!(drawing(&h), before, "nothing is committed before the drop");
+    assert!(painted_text(&h).iter().any(|text| text.contains("50")), "{:?}", painted_text(&h));
+    h.drop_at(end);
+    h.run();
+    assert_eq!(size(&h), [(-5, 45), (0, 35)]);
+    for arc in &drawing(&h).arcs {
+        assert_eq!(drawing(&h).arc_geometry(arc).unwrap().radius().round() as i64, 2 * MM);
+    }
+
+    // Dragged to where the corners no longer fit, the outline stays and the status says why.
+    let before = drawing(&h);
+    let end = drag_preview(&mut h, (45, 15), (-3, 15));
+    h.drop_at(end);
+    h.run();
+    assert_eq!(drawing(&h), before);
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("to fit the corners")), "{:?}", h.state().message);
+}
+
+/// The embedded canvas borrows Properties only while the outline is selected. Other dock cards
+/// stay hidden without changing the standalone layout or leaving an unfinished property edit.
+#[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+#[test]
+fn embedded_outline_keeps_only_its_numeric_properties() {
+    let (mut h, id) = selected_outline(&[(0, 0), (40, 0), (40, 30), (0, 30)]);
+    h.state_mut().embedded_example = true;
+    h.state_mut().use_embedded_canvas();
+    h.state_mut().views.active.filters_open = true;
+    h.run();
+    assert_eq!(h.get_by_label("Outline width").value().as_deref(), Some("40 mm"));
+    assert!(h.query_by_label("Move Layers").is_none());
+    assert!(h.query_by_label("Move Selection filters").is_none());
+
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::EDIT_OUTLINE_CORNERS, &json!({"drawing": id, "style": "round", "size_nm": 2 * MM, "expected_revision": revision}));
+    h.run();
+    enter(&mut h, "Outline height", "35");
+    assert_eq!(h.get_by_label("Outline height").value().as_deref(), Some("35 mm"));
+
+    h.state_mut().views.active.board.editing_property = true;
+    h.state_mut().views.active.board.drawing.select(None);
+    h.run();
+    assert!(h.query_by_label("Move Properties").is_none());
+    assert!(!h.state().views.active.board.editing_property);
+    assert!(!h.state().views.active.board.layers_panel_hidden);
+    assert!(h.state().views.active.filters_open);
+}

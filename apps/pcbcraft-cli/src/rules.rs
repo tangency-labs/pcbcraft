@@ -129,7 +129,8 @@ fn list_values(text: &mut String, path: &str, value: &Value) {
 }
 
 /// The preview as text: each difference, with all values of an added or removed record, the records
-/// matched under another ID, then what stops the import.
+/// matched under another ID, then what stops the import. A `kept` row whose value still changes,
+/// because the file adds a check, shows both values like a change does.
 fn describe(review: &Value) -> String {
     let mut text = String::new();
     let rows = review["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -146,7 +147,7 @@ fn describe(review: &Value) -> String {
         let _ = write!(text, "{change}: {holder}");
         if let Some(field) = row["field"].as_str() {
             let _ = match change {
-                "kept" => write!(text, ", {field} stays {}", row["before"]),
+                "kept" if row["before"] == row["after"] => write!(text, ", {field} stays {}", row["before"]),
                 _ => write!(text, ", {field}: {} -> {}", row["before"], row["after"]),
             };
         }

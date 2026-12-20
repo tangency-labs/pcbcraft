@@ -508,7 +508,8 @@ impl<'a> AddedCopper<'a> {
             let copper: Vec<_> =
                 view.layers().into_iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
             for via in vias {
-                self.refuse_contour(&keepouts, via.id, &Contour::segment(via.at, via.at, via.diameter_nm)?, &copper, Restriction::Vias, "via")?;
+                let reached = via.span_layers().unwrap_or_else(|| copper.clone());
+                self.refuse_contour(&keepouts, via.id, &Contour::segment(via.at, via.at, via.diameter_nm)?, &reached, Restriction::Vias, "via")?;
             }
         }
         Ok(())
