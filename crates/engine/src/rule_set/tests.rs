@@ -210,6 +210,23 @@ fn a_repeated_import_changes_nothing() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// The shared fixture, which the published schema is checked against too, is in canonical form. In
+/// another project its source board stands for that project's board, and only those IDs change.
+#[test]
+fn the_published_fixture_round_trips() {
+    let bytes = include_bytes!("fixtures/five-rules.json");
+    let set = RuleSet::decode(bytes).unwrap();
+    assert_eq!(String::from_utf8(set.encode().unwrap()).unwrap(), String::from_utf8(bytes.to_vec()).unwrap());
+
+    let document: Value = serde_json::from_slice(bytes).unwrap();
+    let mut session = empty();
+    import(&mut session, &document, json!({}));
+    let exported = session.execute(EXPORT, &json!({"name":set.name})).unwrap()["rule_set"].to_string();
+    let here = board(&session).to_string();
+    assert!(!exported.contains(&set.source_board.to_string()));
+    assert_eq!(serde_json::from_str::<Value>(&exported.replace(&here, &set.source_board.to_string())).unwrap(), document);
+}
+
 /// A class with another ID matches by its name, and every reference to it follows.
 #[test]
 fn a_unique_name_matches_and_carries_its_references() {
