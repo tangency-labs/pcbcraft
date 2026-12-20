@@ -416,6 +416,9 @@ impl BoardView<'_> {
                 None => format!("Layer {id} is not on this board."),
             });
         }
+        if options.holes {
+            self.require_through_vias("DXF export of holes")?;
+        }
         if options.layers.is_empty() && !options.holes {
             return Err("Choose at least one layer or the holes to export.".into());
         }

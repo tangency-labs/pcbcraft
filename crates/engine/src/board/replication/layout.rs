@@ -296,6 +296,7 @@ impl Session {
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        view.require_through_vias("Copying a block layout").map_err(CommandError::Unavailable)?;
         let items = BoardSelection::parse(&params["items"]).ok_or_else(|| invalid("items must name placed objects of the board"))?;
         let source: BTreeSet<u64> = items.footprints.iter().filter_map(|id| parse_id(id, "footprint-")).collect();
         if source.iter().any(|&id| project.board.placement(id).is_none())

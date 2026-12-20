@@ -308,6 +308,7 @@ impl BoardView<'_> {
     /// file leaves out (routed copper, zones, holes, rule areas, further outline contours,
     /// unsupported pad shapes) or renames is reported in the findings.
     pub fn specctra_dsn(self) -> Result<Export, String> {
+        self.require_through_vias("Specctra export")?;
         let project = self.project();
         let setup = self.setup().ok_or("Initialize the board setup before exporting a Specctra design.")?;
         let mut findings = Vec::new();

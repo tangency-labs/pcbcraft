@@ -272,7 +272,9 @@ impl Graph {
     /// on that layer. Both contacts use the copper connectivity test.
     fn end_node(&mut self, net: &NetCopper<'_>, layer: Uuid, at: Point, half_width_nm: f64) -> usize {
         let cap = round_end(at, half_width_nm);
-        if let Some(index) = net.vias.iter().position(|via| linear_copper_touches(&round_end(via.at, via.diameter_nm as f64 / 2.), &cap)) {
+        if let Some(index) =
+            net.vias.iter().position(|via| via.reaches(layer) && linear_copper_touches(&round_end(via.at, via.diameter_nm as f64 / 2.), &cap))
+        {
             return index + net.pads.len();
         }
         if let Some(index) = net.pads.iter().position(|pad| pad.touches(layer, &cap)) {

@@ -462,6 +462,7 @@ impl BoardFragment {
         {
             return Err(invalid("copy needs existing selected board objects"));
         }
+        super::via_span::require_through(&vias, "Board copy").map_err(CommandError::Unavailable)?;
         if cut && (footprints.iter().any(|footprint| !footprint.test_points.is_empty()) || vias.iter().any(|via| !via.test_points.is_empty())) {
             return Err(invalid("Cut would discard test-point marks. Use Move to relocate marked objects."));
         }

@@ -375,7 +375,13 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
         return Ok(None);
     };
     let at = placed.at;
-    let nets: BTreeSet<Uuid> = next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| zone.net).collect();
+    let nets: BTreeSet<Uuid> = next
+        .board
+        .zones
+        .iter()
+        .filter(|zone| zone.contains(at) && zone.layers.iter().any(|&layer| placed.reaches(layer)))
+        .map(|zone| zone.net)
+        .collect();
     if nets.is_empty() {
         return Ok(None);
     }
