@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:pcbcraft:schema:rule-set",
   "title": "PCBcraft rule set, formats 1 and 2",
-  "description": "Format 2 adds drill and slot limits and is used only when the board has one that differs from its default, or a net class sets one. Unique record IDs, trimmed names, limits that contradict each other, references between records and the 1 MiB size limit are checked by the reader. IDs are lowercase with hyphens, as the program writes them; the reader also takes other spellings.",
+  "description": "Format 2 adds drill and slot limits and is used only when the board has one that differs from its default, or a net class sets one. Unique record IDs, trimmed names, limits that contradict each other, references between records, the 1 MiB size limit and numbers written without a decimal point are checked by the reader. IDs are lowercase with hyphens, as the program writes them; the reader also takes other spellings.",
   "type": "object",
   "additionalProperties": false,
   "required": [
