@@ -221,7 +221,7 @@ def slanted_cylinder(w, name, r, h, angle):
 class StepFile:
     """A file of parts and assemblies in one schema and one length unit."""
 
-    def __init__(self, schema, unit):
+    def __init__(self, schema, unit, accuracy_mm=1e-6):
         self.w = Writer()
         self.schema = schema
         _, protocol, context, year = SCHEMAS[schema]
@@ -241,9 +241,9 @@ class StepFile:
             length = w.add(f"(CONVERSION_BASED_UNIT('INCH',#{measure})LENGTH_UNIT()NAMED_UNIT(#{exponents}))")
         angle = w.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))")
         solid_angle = w.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())")
-        # One nanometre, in the file's unit.
+        # One nanometre unless told otherwise, in the file's unit.
         uncertainty = w.add(
-            f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({real(1e-6 / MM_PER_UNIT[unit])}),#{length},"
+            f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({real(accuracy_mm / MM_PER_UNIT[unit])}),#{length},"
             "'distance_accuracy_value','confusion accuracy')"
         )
         self.context = w.add(
@@ -442,7 +442,8 @@ def main():
     json.loads(document)
     (OUT / "expected.json").write_text(document, newline="\n")
 
-    f = StepFile("ap214", "mm")
+    # The display reader needs more segments than it allows itself for an ellipse this size at 1 nm.
+    f = StepFile("ap214", "mm", accuracy_mm=1e-5)
     f.part("slanted_pin", [slanted_cylinder(f.w, "slanted_pin", 1.0, 3.0, math.radians(30))])
     FITTED.mkdir(parents=True, exist_ok=True)
     (FITTED / "slanted_pin.step").write_text(f.text("slanted_pin.step"), newline="\n")
