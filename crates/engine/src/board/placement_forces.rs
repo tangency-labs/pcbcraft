@@ -31,17 +31,15 @@ pub const REPORT_VERSION: u32 = 1;
 /// distance of, a position where its airwires are shortest.
 pub const MIN_VECTOR_NM: i64 = 1_000;
 
-/// Most iterations of the median search for one footprint; it normally stops far sooner.
-const MAX_ITERATIONS: usize = 5_000;
+/// A span of offsets of i64 coordinates is below 2^65 nm. Eighty halvings resolve it
+/// to less than 0.001 nm unless the endpoints already round to adjacent floats.
+const BISECTIONS: usize = 80;
 
-/// The median search stops once one iteration moves its estimate less than this.
-const STEP_TOLERANCE_NM: f64 = 0.5;
+/// Allow for rounding in the unit pulls, not a geometric tolerance: a nearly balanced
+/// anchor can still be far from the minimum on a shallow slope.
+const OPTIMALITY_SLACK: f64 = 16. * f64::EPSILON;
 
-/// An estimate closer than this to an anchor is treated as lying on it.
-const COINCIDENT_NM: f64 = 1e-6;
-
-/// Relative slack, of the total anchor weight, in the test that an anchor is a minimum.
-const OPTIMALITY_SLACK: f64 = 1e-9;
+type WeightedPoint = ((f64, f64), f64);
 
 /// A translation in nanometres.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -103,11 +101,12 @@ fn anchors(pairs: &[(Point, Point)]) -> BTreeMap<(i128, i128), u32> {
 /// stronger than its own weight. When several anchors are minima the anchors are collinear and
 /// every point between the outermost two is a minimum; the one nearest the current position (the
 /// zero translation) is returned, so a footprint already on that segment gets a zero vector.
-/// Otherwise the minimum is unique and lies off the anchors, and the Weiszfeld iteration finds it
-/// from the weighted centroid, with the Vardi–Zhang step if an estimate lands on an anchor. No
-/// anchors give the zero translation.
+/// Otherwise the minimum is unique and lies off the anchors. Bisect the convex function
+/// g(x) = min_y f(x,y). At the best y the vertical pull vanishes, so the horizontal pull
+/// tells which side contains the minimum even when the slope is very shallow. No anchors
+/// give the zero translation.
 fn optimal_offset(anchors: &BTreeMap<(i128, i128), u32>) -> (f64, f64) {
-    let points: Vec<((f64, f64), f64)> = anchors.iter().map(|(&(x, y), &weight)| ((x as f64, y as f64), f64::from(weight))).collect();
+    let points: Vec<WeightedPoint> = anchors.iter().map(|(&(x, y), &weight)| ((x as f64, y as f64), f64::from(weight))).collect();
     match points.as_slice() {
         [] => return (0., 0.),
         [(only, _)] => return *only,
@@ -144,47 +143,58 @@ fn optimal_offset(anchors: &BTreeMap<(i128, i128), u32>) -> (f64, f64) {
         return nearest_to_origin(start, end);
     }
 
-    let mut estimate = points.iter().fold((0_f64, 0_f64), |sum, &((x, y), weight)| (sum.0 + weight * x, sum.1 + weight * y));
-    estimate = (estimate.0 / total, estimate.1 / total);
-    for _ in 0..MAX_ITERATIONS {
-        let (mut sum_x, mut sum_y, mut sum_weight, mut pull_x, mut pull_y, mut here) = (0_f64, 0_f64, 0_f64, 0_f64, 0_f64, 0_f64);
-        for &((x, y), weight) in &points {
-            let (dx, dy) = (x - estimate.0, y - estimate.1);
-            let distance = dx.hypot(dy);
-            if distance < COINCIDENT_NM {
-                here += weight;
-                continue;
-            }
-            let share = weight / distance;
-            sum_x += share * x;
-            sum_y += share * y;
-            sum_weight += share;
-            pull_x += share * dx;
-            pull_y += share * dy;
+    let (mut left, mut right) = (f64::MAX, f64::MIN);
+    let (mut bottom, mut top) = (f64::MAX, f64::MIN);
+    for &((x, y), _) in &points {
+        left = left.min(x);
+        right = right.max(x);
+        bottom = bottom.min(y);
+        top = top.max(y);
+    }
+    for _ in 0..BISECTIONS {
+        let x = left.midpoint(right);
+        let (y, pull) = vertical_minimum(&points, x, bottom, top);
+        if pull == 0. || x == left || x == right {
+            return (x, y);
         }
-        if sum_weight == 0. {
-            break;
-        }
-        let step = (sum_x / sum_weight, sum_y / sum_weight);
-        let next = if here > 0. {
-            // On an anchor: stay when its weight outweighs the others' pull, otherwise move
-            // towards the Weiszfeld step in proportion to how much the pull wins.
-            let pull = pull_x.hypot(pull_y);
-            if pull <= here {
-                break;
-            }
-            let stay = here / pull;
-            ((1. - stay) * step.0 + stay * estimate.0, (1. - stay) * step.1 + stay * estimate.1)
+        if pull > 0. {
+            left = x;
         } else {
-            step
-        };
-        let moved = (next.0 - estimate.0).hypot(next.1 - estimate.1);
-        estimate = next;
-        if moved < STEP_TOLERANCE_NM {
-            break;
+            right = x;
         }
     }
-    estimate
+    let x = left.midpoint(right);
+    (x, vertical_minimum(&points, x, bottom, top).0)
+}
+
+/// Minimise along a vertical line and return (y, horizontal pull). At an anchor its
+/// weight can cancel a vertical pull of up to that weight with zero horizontal component.
+fn vertical_minimum(points: &[WeightedPoint], x: f64, mut bottom: f64, mut top: f64) -> (f64, f64) {
+    let mut remaining = BISECTIONS;
+    loop {
+        let y = bottom.midpoint(top);
+        let (mut horizontal, mut vertical, mut here) = (0., 0., 0.);
+        for &((ax, ay), weight) in points {
+            let (dx, dy) = (ax - x, ay - y);
+            // Squared differences of i64-derived offsets fit comfortably in f64.
+            let distance = (dx * dx + dy * dy).sqrt();
+            if distance == 0. {
+                here += weight;
+            } else {
+                horizontal += weight * dx / distance;
+                vertical += weight * dy / distance;
+            }
+        }
+        if vertical.abs() <= here || y == bottom || y == top || remaining == 0 {
+            return (y, horizontal);
+        }
+        remaining -= 1;
+        if vertical > 0. {
+            bottom = y;
+        } else {
+            top = y;
+        }
+    }
 }
 
 /// The point of the segment `start`–`end` nearest the origin.

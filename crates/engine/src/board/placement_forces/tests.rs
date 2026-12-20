@@ -206,6 +206,19 @@ fn collinear_anchor_sets() {
     assert!((x - 5_000_000.).abs() < 1. && (y - 5_000_000.).abs() < 1., "{x}, {y}");
 }
 
+/// Equal horizontal pulls require (x - 10) / 0.1 = (110 - x) / 0.2 in mm.
+/// The slope near the centroid is tiny even though it is over 16 mm from this solution.
+#[test]
+fn shallow_minimum_is_located_in_position_not_just_cost() {
+    let offsets = [(10_000_000_i128, 100_000_i128), (10_000_000, -100_000), (110_000_000, 200_000), (110_000_000, -200_000)];
+    for (a, b) in [(1_i128, 0_i128), (0, 1), (3, 4)] {
+        let anchors = offsets.map(|(x, y)| ((a * x - b * y, b * x + a * y), 1));
+        let (x, y) = optimal_offset(&weighted(&anchors));
+        let expected = 130_000_000. / 3.;
+        assert!((x - a as f64 * expected).hypot(y - b as f64 * expected) < 100_000., "{x}, {y}");
+    }
+}
+
 /// Three anchors at the corners of an equilateral triangle meet at its centre.
 #[test]
 fn equilateral_triangle_meets_at_its_centre() {
