@@ -975,6 +975,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::page_references::LIST
                 | pcbcraft_engine::nets::INSPECT_APPEARANCE
                 | pcbcraft_engine::board::class_rules::ROUTE_RULES
+                | pcbcraft_engine::board::preroute::PREROUTE_CHECK
                 | pcbcraft_engine::board::replication::MATCH_BLOCK_TARGETS
                 | pcbcraft_engine::board::power::TRACK_CAPACITY
                 | pcbcraft_engine::board::region::INSPECT_REGION
@@ -1022,6 +1023,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::pin_functions::SET
                 | pcbcraft_engine::decoupling::EDIT
                 | pcbcraft_engine::decoupling::INSPECT
+                | pcbcraft_engine::erc::voltage_rating::SET
+                | pcbcraft_engine::erc::voltage_rating::INSPECT
                 | pcbcraft_engine::CHECK_DESIGN
                 | pcbcraft_engine::CHECK_ASSEMBLY
                 | pcbcraft_engine::CHECK_HEIGHTS
@@ -1074,6 +1077,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::RESOLVE_PART
+                | pcbcraft_engine::library::sources::PART_PIN_MAP
                 | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY
                 | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION

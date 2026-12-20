@@ -990,6 +990,7 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
+            ("pcb.preroute_check", Payload("preroute_check"), json!({"board":board})),
             ("pcb.find_matching_objects", Payload("matching_objects"), json!({"object":track,"properties":["layer","width"]})),
             (
                 "pcb.route_radius", Payload("radius_route"),
@@ -1438,6 +1439,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         &[
             "library.compare_parts",
             "library.load_source",
+            "library.part_pin_map",
             "library.prepare_model_import",
             "library.prepare_part_publication",
             "library.prepare_publication",
@@ -1483,6 +1485,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("requires each adapter's own reviewed annotation plan", &["annotate.apply"]),
     ("no paired pin-table input and diagnostic expectations", &["library.preview_pin_table"]),
     ("no paired fixture with a net spanning sheets", &["nets.sheet_overview", "project.page_references"]),
+    ("no paired board fixture with suffix-named differential pair candidates", &["nets.propose_pairs"]),
     ("no paired multi-component field update with per-component readback", &["part.set_fields"]),
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
     (
@@ -1548,12 +1551,14 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.delete_text",
             "schematic.erc_report",
             "schematic.inspect_bus_members",
+            "schematic.inspect_rating_rules",
             "schematic.join_wires",
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
             "schematic.route_wire",
             "schematic.run_erc",
+            "schematic.set_rating_rules",
             "schematic.set_text",
             "schematic.split_sheet",
         ],

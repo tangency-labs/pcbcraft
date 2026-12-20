@@ -153,6 +153,7 @@ pub(super) struct Interaction {
     pub(super) properties: Option<PropertiesTarget>,
     /// The placed footprint whose library item the context menu asked to edit.
     pub(super) library_footprint: Option<String>,
+    pub(super) fanout: Option<serde_json::Value>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
     pub(super) zone_edit: Option<crate::board_drawing::Command>,
     pub(super) outline_corners: Option<crate::board_outline_corners::OpenRequest>,
@@ -215,6 +216,7 @@ pub(super) struct Overlays<'a> {
     pub(super) test_points: Option<&'a crate::board_test_points::Edit>,
     /// The new routes of an open Straighten Tracks review.
     pub(super) straighten: Option<&'a crate::board_straighten::Edit>,
+    pub(super) fanout: Option<&'a crate::board_fanout::Edit>,
     /// Changes since an earlier version of the board.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) compare: Option<crate::board_compare::Overlay>,
@@ -1318,6 +1320,9 @@ pub(super) fn show(
     if let Some(edit) = overlays.test_points {
         edit.paint_canvas(&p, rect, camera);
     }
+    if let Some(review) = overlays.fanout {
+        review.paint_canvas(&p, rect, camera, &state.hidden_layers);
+    }
     if let Some(review) = overlays.straighten {
         review.paint_canvas(&p, rect, camera, &state.hidden_layers);
     }
@@ -1462,6 +1467,12 @@ pub(super) fn show(
                     }
                 }
                 pcbcraft_chrome::menu::separator(ui);
+            }
+            if let Some(params) = crate::board_fanout::selection(state, project.target, inspection)
+                && MenuItem::new("Fan out to planes").show(ui)
+            {
+                out.fanout = Some(params);
+                return;
             }
             if let Some((owner, object)) = &state.test_point_menu
                 && *owner == source

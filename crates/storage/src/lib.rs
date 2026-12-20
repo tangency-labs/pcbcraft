@@ -623,6 +623,13 @@ mod tests {
         assert_eq!(open(&root).unwrap().review_comments().len(), 1);
     }
 
+    /// A project with voltage rating rules owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_rating_rules_project_owns_comments_from_the_first_one() {
+        let rule = serde_json::json!({"category":{"library":"rating-test","id":"capacitor"},"field":"fixture:voltage-rating","percent":50});
+        check_comments_folder_ownership("pcbcraft-project/81", "rating_rules", serde_json::json!([rule]));
+    }
+
     /// Capture every name and file byte so previews cannot silently create locks or recover data.
     fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut output = BTreeMap::new();

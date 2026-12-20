@@ -223,18 +223,18 @@ fn routable_with<'a>(definition: &str) -> Harness<'a, PcbApp> {
 
 /// Resolve the same command-created board at a chosen footprint pitch for routing channels.
 fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
-    routable_connected(definition, pitch_nm, &["1"])
+    routable_connected(definition, pitch_nm, &["1"], 2)
 }
 
 /// Two 0402 resistors on the routable board with two accepted nets: terminal 1 to terminal 1
 /// and terminal 2 to terminal 2, so copper can be refused for joining them.
 pub(super) fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
-    routable_connected("resistor-0402", 10_160_000, &["1", "2"])
+    routable_connected("resistor-0402", 10_160_000, &["1", "2"], 2)
 }
 
 /// The routable board, connecting each listed terminal of the first resistor to the same
 /// terminal of the second before board setup and the accepted baseline.
-fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -> Harness<'a, PcbApp> {
+fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str], layers: usize) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -259,7 +259,7 @@ fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -
         assert_eq!(h.state().message, None, "connect terminal {terminal}");
     }
     let revision = h.state().session.revision();
-    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":layers,"resolve_existing_footprints":true,"expected_revision":revision}));
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
     assert_eq!(h.state().message, None);
@@ -6023,6 +6023,104 @@ fn modify_menu_merges_selected_straight_run_in_one_undo_step() {
     h.run();
     assert_eq!(h.state().message, None);
     assert_eq!(tracks(&h), segments, "one Undo restores the original segments");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Both selection forms preview the command's proposal. Only accepting publishes copper.
+#[test]
+fn fanout_canvas_reviews_pads_and_footprint_before_one_undoable_edit() {
+    use engine::board::{
+        Pad,
+        correspondence::{PadTarget, Source},
+    };
+    let mut h = routable_connected("resistor-0402", 4_000_000, &["1", "2"], 4);
+    let project = h.state().session.project().unwrap();
+    let board = project.board_target().unwrap();
+    let id = project.board_view(board).unwrap().footprints().next().unwrap().id.to_string();
+    let nets = project.inspect_net_registry().unwrap();
+    let corners = |r: i64| [(-r, -r), (r, -r), (r, r), (-r, r)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let outline = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_DRAWING, &json!({"layer":outline,"points":corners(10_000_000),"closed":true,"expected_revision":revision}));
+    for (index, name) in ["Inner 1", "Inner 2"].into_iter().enumerate() {
+        let layer = layer_named(&h, name);
+        let revision = h.state().session.revision();
+        let target = json!({"kind":"derived","anchor":nets["nets"][index]["anchor"]});
+        h.state_mut().run("pcb.add_zone", &json!({"layer":layer,"target":target,"points":corners(9_000_000),"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    // Selected reference text beside pads or the footprint hides the action; pads alone keep it.
+    {
+        let view = &mut h.state_mut().views.active;
+        view.inspection = vec![Source::Pad(PadTarget { board, pad: Pad::parse(&id, "1").unwrap().on_board(board.board) })];
+        view.board.reference.selected = Some(id.clone());
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_none());
+    }
+    h.run();
+    right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+    assert_eq!(h.state().views.active.board.reference.selected.as_deref(), Some(id.as_str()));
+    assert_eq!(h.state().views.active.inspection.len(), 1);
+    assert!(h.query_by_label("Select all").is_some());
+    assert!(h.query_by_label("Fan out to planes").is_none());
+    h.key_press(Key::Escape);
+    h.run();
+    {
+        let view = &mut h.state_mut().views.active;
+        view.inspection.clear();
+        view.board.reference.selected = Some(id.clone());
+        view.board.selection.insert(id.clone());
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_none());
+    }
+    h.run();
+    right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+    assert_eq!(h.state().views.active.board.reference.selected.as_deref(), Some(id.as_str()));
+    assert!(h.query_by_label("Select all").is_some());
+    assert!(h.query_by_label("Fan out to planes").is_none());
+    h.key_press(Key::Escape);
+    h.run();
+    {
+        let view = &mut h.state_mut().views.active;
+        view.board.reference.selected = None;
+        view.board.selection.clear();
+        view.inspection = vec![Source::Pad(PadTarget { board, pad: Pad::parse(&id, "1").unwrap().on_board(board.board) })];
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_some());
+        view.inspection.clear();
+    }
+    for button in ["Cancel", "Apply"] {
+        let view = &mut h.state_mut().views.active;
+        let mut params = json!({"board":board.board,"expected_revision":revision,"dry_run":true});
+        if button == "Cancel" {
+            view.inspection =
+                ["2", "1"].map(|number| Source::Pad(PadTarget { board, pad: Pad::parse(&id, number).unwrap().on_board(board.board) })).to_vec();
+            params["pads"] = json!([{"footprint":id,"pad":"2"},{"footprint":id,"pad":"1"}]);
+        } else {
+            view.inspection.clear();
+            view.board.selection.insert(id.clone());
+            params["footprint"] = json!(id);
+        }
+        let result = h.state_mut().session.execute(engine::FANOUT_PADS, &params).unwrap();
+        let hash = result["fanout"]["proposal_hash"].as_str().unwrap();
+        assert_eq!(result["fanout"]["fanned"].as_array().unwrap().len(), 2, "{result}");
+        h.run();
+        right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+        click(&mut h, "Fan out to planes");
+        h.run_steps(100);
+        assert!(h.query_by_label(&format!("Proposal: {hash}")).is_some());
+        assert_eq!(h.state().session.revision(), revision);
+        click(&mut h, button);
+        h.run_steps(100);
+        assert!(matches!(h.state().dialog, Dialog::None));
+        if button == "Cancel" {
+            assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        }
+    }
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(tracks(&h).len(), 2);
+    assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().vias().len(), 2);
+    h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 

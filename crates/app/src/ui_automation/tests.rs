@@ -360,6 +360,12 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("variants", |h| h.state_mut().open_variants()),
     ("bom", |h| h.state_mut().open_bom()),
     ("no_connect_check", |h| h.state_mut().run_erc()),
+    ("rating_rules", |h| {
+        let app = h.state_mut();
+        if let Some(source) = app.views.active.input(&app.session) {
+            app.begin_rating_rules(source);
+        }
+    }),
     ("sheet", |h| {
         let app = h.state_mut();
         app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
@@ -439,6 +445,12 @@ fn each_opened_dialog_reports_a_unique_dismiss_target_that_closes_it_without_edi
         assert_eq!(named, 1, "{kind}: {handles}");
         let before = document_state(&h);
         click_handle(&mut h, &dismiss);
+        // The rating rules open from the ERC dialog and go back to it.
+        if *kind == "rating_rules" {
+            assert_eq!(inspected_dialog(&h)["kind"], "no_connect_check");
+            h.state_mut().dialog = crate::Dialog::None;
+            h.run();
+        }
         assert!(inspected_dialog(&h).is_null(), "{kind} stayed open: {}", inspected_dialog(&h));
         assert_eq!(document_state(&h), before, "{kind}");
     }
@@ -3995,6 +4007,81 @@ fn named_differential_pairs_create_and_remove_through_live_targets() {
     assert!(h.state().session.project().unwrap().differential_pairs().is_empty());
 }
 
+/// Differential pair suggestion review exposes stable named targets for opening, custom suffixes,
+/// paging, and returning to the pair form without changing revision or project state.
+#[test]
+fn named_differential_pair_review_through_live_targets() {
+    let mut h = ready();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    for (index, name) in
+        ["CLK_P", "CLK_N", "MISS_P", "S0.POS", "S1.POS", "S2.POS", "S3.POS", "S4.POS", "S5.POS", "S6.POS", "S7.POS", "S8.POS"].into_iter().enumerate()
+    {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"sheet":sheet,"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":25_400_000,"expected_revision":rev}),
+        );
+        assert!(h.state().message.is_none());
+        if index < 3 {
+            let label = h.state().session.project().unwrap().net_labels().last().unwrap().object_id();
+            let rev = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::nets::PROMOTE, &json!({"sheet":sheet,"anchor":{"net_label":label},"expected_revision":rev}));
+            assert!(h.state().message.is_none());
+        }
+    }
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let view = h.state().views.active.id().0;
+    let scope = format!("differential_pairs:{view}");
+    let review_scope = format!("{scope}:review");
+    let wait_review = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..128 {
+            if h.query_by_label("Building pair review list…").is_none() {
+                break;
+            }
+            h.step();
+        }
+        h.run();
+        assert!(h.query_by_label("Building pair review list…").is_none());
+    };
+
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:Rules");
+    click_handle(&mut h, &format!("net_classes:{view}:pairs"));
+    let pair_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:")})).unwrap();
+    assert!(pair_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == review_scope && row["enabled"] == true));
+    click_handle(&mut h, &review_scope);
+
+    let review_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{review_scope}:")})).unwrap();
+    for suffix in ["back", "custom"] {
+        let handle = format!("{review_scope}:{suffix}");
+        assert!(review_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == handle && row["enabled"] == true), "{handle}");
+    }
+    click_handle(&mut h, "button:Build review list");
+    wait_review(&mut h);
+    h.get_by_label("Suggested pairs: 1 · Skipped nets: 1");
+
+    click_handle(&mut h, &format!("{review_scope}:custom"));
+    replace_named_text(&mut h, &format!("{review_scope}:positive_suffix"), ".POS");
+    replace_named_text(&mut h, &format!("{review_scope}:negative_suffix"), ".NEG");
+    click_handle(&mut h, "button:Build review list");
+    wait_review(&mut h);
+    h.get_by_label("Page 1 of 2");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{review_scope}:previous_page")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{review_scope}:next_page"));
+    h.get_by_label("Page 2 of 2");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{review_scope}:next_page")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{review_scope}:previous_page"));
+    h.get_by_label("Page 1 of 2");
+
+    click_handle(&mut h, &format!("{review_scope}:back"));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":review_scope})).is_ok());
+    click_handle(&mut h, "button:Cancel");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
 /// The Item tab's Edit action is a named target; pressing it twice for the same published
 /// symbol shows the open document the second time instead of failing.
 #[test]
@@ -4337,6 +4424,94 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
     assert!(!names(&mut h, &format!("{model}:")).contains(&format!("{model}:rotation_z")));
     click_handle(&mut h, &format!("{model}:clear"));
     assert_eq!(binding(&h), None);
+}
+
+/// Terminal pin-map rows, Released pad choice options, and remap controls publish stable live
+/// targets under the part document's package scope while keeping row accessibility metadata.
+#[test]
+fn named_pin_map_terminal_rows_and_released_pad_controls_work_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let pin_map = format!("part_document:{id}:package:header:pin_map");
+    let released = format!("{pin_map}:released");
+    click_handle(&mut h, &pin_map);
+    let shown = names(&mut h, &format!("{pin_map}:"));
+    for handle in [
+        format!("{pin_map}:terminal:1"),
+        format!("{pin_map}:terminal:2"),
+        format!("{pin_map}:terminal_id"),
+        format!("{pin_map}:old_pad"),
+        format!("{pin_map}:new_pad"),
+        released.clone(),
+        format!("{pin_map}:preview"),
+    ] {
+        assert!(shown.contains(&handle), "missing {handle} in {shown:?}");
+    }
+    h.get_by_label("Select terminal 1");
+    h.get_by_label("Select terminal 2");
+
+    click_handle(&mut h, &format!("{pin_map}:terminal:2"));
+    assert!(h.query_all_by_label("Pads for terminal 2: 2").next().is_some());
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+
+    click_handle(&mut h, &format!("{pin_map}:terminal:1"));
+    assert!(h.query_all_by_label("Pads for terminal 1: 1").next().is_some());
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+
+    click_handle(&mut h, &released);
+    let choices = names(&mut h, &format!("{released}:"));
+    for choice in [format!("{released}:swap"), format!("{released}:unconnected")] {
+        assert!(choices.contains(&choice), "missing {choice} in {choices:?}");
+    }
+    click_handle(&mut h, &format!("{released}:unconnected"));
+    assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
+    assert!(names(&mut h, &format!("{pin_map}:")).contains(&format!("{pin_map}:cancel")));
+
+    click_handle(&mut h, &released);
+    click_handle(&mut h, &format!("{released}:swap"));
+    replace_named_text(&mut h, &format!("{pin_map}:new_pad"), "2");
+    click_handle(&mut h, &format!("{pin_map}:preview"));
+    assert!(h.state().library_editors.parts[&id].pin_map_review().is_some());
+    assert!(h.query_all_by_label("Terminal 1: 1 → 2").next().is_some());
+    assert!(names(&mut h, &format!("{pin_map}:")).contains(&format!("{pin_map}:apply")));
+
+    click_handle(&mut h, &format!("{pin_map}:apply"));
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+    let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!(part.packages["header"].mapping["1"], ["2"]);
+    assert_eq!(part.packages["header"].mapping["2"], ["1"]);
+
+    click_handle(&mut h, &released);
+    click_handle(&mut h, &format!("{released}:unconnected"));
+    assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
+    click_handle(&mut h, &format!("{pin_map}:cancel"));
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
 }
 
 /// Route › Pair is a live target: the Route menu row arms the tool, its width and gap are named

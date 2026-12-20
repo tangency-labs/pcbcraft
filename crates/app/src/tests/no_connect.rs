@@ -1177,7 +1177,9 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
+    // The dialog leaves out voltage ratings while no part was compared.
+    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().filter(|rule| rule["rule"] != "voltage_rating");
+    let titles = titles.map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
     h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
@@ -1283,7 +1285,7 @@ fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
 }
 
-/// Tab moves through the finding rows in order, then Run again and Close; Escape closes the
+/// Tab moves through the finding rows in order, then Run again, Voltage ratings and Close; Escape closes the
 /// dialog and keeps the session's report.
 #[test]
 fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
@@ -1293,7 +1295,7 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     h.get_by_label("Show J1 pin 2").focus();
     h.run();
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
-    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Run again", "Close"] {
+    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Run again", "Voltage ratings…", "Close"] {
         h.key_press(Key::Tab);
         h.run();
         assert!(h.get_by_label(next).is_focused(), "Tab reaches {next}");

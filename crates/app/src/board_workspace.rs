@@ -1586,6 +1586,10 @@ impl PcbApp {
                 Dialog::TestPoints(edit) if edit.view == id => Some(edit),
                 _ => None,
             },
+            fanout: match &self.dialog {
+                Dialog::Fanout(edit) if source == Some(edit.source) && edit.current(&self.session) => Some(edit),
+                _ => None,
+            },
             straighten: match &self.dialog {
                 // A proposal made from an earlier project snapshot is not drawn.
                 Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {
@@ -1652,7 +1656,8 @@ impl PcbApp {
         {
             self.message = None;
         }
-        if (pick.properties.is_some()
+        if (pick.fanout.is_some()
+            || pick.properties.is_some()
             || pick.library_footprint.is_some()
             || pick.inspection.is_some()
             || pick.clipboard.is_some()
@@ -1670,7 +1675,8 @@ impl PcbApp {
             || pick.placement.is_some())
             && (enabled
                 || owner_enabled
-                    && (pick.properties.is_some()
+                    && (pick.fanout.is_some()
+                        || pick.properties.is_some()
                         || pick.library_footprint.is_some()
                         || pick.clipboard.is_some()
                         || pick.track_edit.is_some()
@@ -1685,6 +1691,10 @@ impl PcbApp {
             }
             if let Some(request) = pick.outline_corners {
                 self.begin_outline_corners(request);
+                self.repaint_editors(ui.ctx());
+            }
+            if let Some(params) = pick.fanout {
+                self.begin_fanout(params);
                 self.repaint_editors(ui.ctx());
             }
             if let Some(target) = pick.properties {

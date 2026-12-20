@@ -37,7 +37,8 @@ Without either option, a project without a board is checked by ERC alone, and
 the summary says so. Asking for `--drc` on such a project fails with status 1,
 alone or with `--erc`.
 
-The summary prints the first 50 findings of each check. The JSON report has:
+The summary prints the first 50 findings of each check, and counts on a line of
+its own the ERC findings that the JSON report leaves out too. The JSON report has:
 
 - `format` (`pcbcraft-check/1`), `pcbcraft` (the program's version) and `project`;
 - `fail_on`, `failed`, and the total number of `errors` and `warnings`;
@@ -71,7 +72,12 @@ the recipe includes copper.
 ## GitHub Actions
 
 This workflow checks a board on every pull request and keeps the report. It
-needs a release that has the `check` command.
+needs a release that has the `check` command and reads the project's format.
+A project saved with a feature that changed the format, such as voltage rating
+rules, needs a release that has that feature: an older one refuses the project
+with status 1 rather than ignoring the new settings. Update the release the
+workflow installs before you save such a project, and keep a copy saved by the
+older release if you may need to go back to it.
 
 ```yaml
 name: Board checks
