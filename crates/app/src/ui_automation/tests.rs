@@ -3044,6 +3044,41 @@ fn named_pin_types_toggle_switches_the_labels() {
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
 }
 
+/// Pin-table symbol generation publishes a named target that starts disabled and creates units on click.
+#[test]
+fn named_pin_table_generate_creates_symbol_units_and_reports_disabled_when_blocked() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    let doc_id = h.state().library_editors.active.unwrap();
+    let revision_before = h.state().library_editors.document_revision(doc_id).unwrap();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_table");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"pin_table:"})).unwrap();
+    let text = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).find(|name| name.ends_with(":text")).unwrap();
+    let scope = text.strip_suffix(":text").unwrap();
+    let generate = format!("{scope}:generate");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":generate})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, text);
+    for (idx, line) in ["Number,Name,Type,Unit,Side", "1,VCC,power_in,power,top", "2,SDA,bidirectional,io,left"].into_iter().enumerate() {
+        if idx > 0 {
+            command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+        }
+        command(&mut h, "ui.text", json!({"window":0,"text":line})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":generate})).is_ok());
+    click_handle(&mut h, &generate);
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().library_editors.document_revision(doc_id), Some(revision_before + 1));
+    let inspected = h.state().library_editors.inspect();
+    let doc = inspected["documents"].as_array().unwrap().iter().find(|row| row["document"].as_u64() == Some(doc_id)).unwrap();
+    assert_eq!(doc["state"]["item"]["unit_order"], json!(["power", "io"]));
+}
+
 /// The pin table's row menu opens from a named secondary click on a cell, and its named items
 /// insert a pin below and above the row and delete one, through named input only.
 #[test]
@@ -3431,6 +3466,80 @@ fn named_via_protection_choice_sets_and_restores_the_board_default() {
         assert_eq!(h.state().session.revision(), revision + 3);
         h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
+    }
+}
+
+/// The Test point field of a selected via and pad sets and clears one purpose per undo step
+/// through named targets. Marking a pad keeps it selected and keeps its unapplied fields, and the
+/// field never widens the Properties panel.
+#[test]
+fn named_test_point_choices_edit_the_selected_via_and_pad() {
+    use pcbcraft_engine::{
+        ADD_VIA,
+        board::{
+            Pad,
+            correspondence::{PadTarget, Source},
+            test_points::{Flags, Sides},
+        },
+    };
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 1050.));
+        h.state_mut().preferences.theme = theme;
+        h.state_mut().browser.open = false;
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        let session = &mut h.state_mut().session;
+        session.apply(ADD_VIA, &json!({"at":{"x_nm":2_540_000,"y_nm":20_000_000},"expected_revision":session.revision()})).unwrap();
+        let board = session.project().unwrap().boards().next().unwrap();
+        let (target, via) = (board.target, board.vias()[0].id);
+        let footprint = board.footprints().next().unwrap();
+        let (part, number) = (footprint.id.clone(), footprint.pads[0].number.clone());
+        let view = h.state().views.active.id();
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.state_mut().views.active.board.layers_collapsed = true;
+        h.state_mut().views.active.board.tracks.selected = [via].into();
+        h.run();
+        let via_marks = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().vias()[0].test_points;
+        let scope = format!("test_point:{}:{via}", view.0);
+        let revision = h.state().session.revision();
+        click_handle(&mut h, &format!("{scope}:assembly"));
+        click_handle(&mut h, &format!("{scope}:assembly:bottom"));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: None });
+        // The via has no protection value, so the solder mask covers it.
+        h.get_by_label("A marked side has no open copper.");
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:both"));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: Some(Sides::Both) });
+        assert_eq!(h.state().session.revision(), revision + 2);
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: None });
+
+        h.state_mut().views.active.filters.pads = true;
+        let pad = Source::Pad(PadTarget { board: target, pad: Pad::parse(&part, &number).unwrap().on_board(target.board) });
+        h.state_mut().select_inspection(view, vec![pad], "replace").unwrap();
+        h.run();
+        let pad_mark = |h: &Harness<'_, PcbApp>| {
+            let board = h.state().session.project().unwrap().boards().next().unwrap();
+            board.pad_test_points(&part).and_then(|marks| marks.get(&number).copied())
+        };
+        let scope = format!("test_point:{}:{part}:{number}", view.0);
+        // The pad's own fields can leave the second choice below the card's visible body.
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Test point, bare board").scroll_to_me();
+        h.run();
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:top"));
+        assert_eq!(pad_mark(&h), Some(Flags { assembly: None, fabrication: Some(Sides::Top) }));
+        assert_eq!(h.state().views.active.inspection, [pad], "the pad stays selected");
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:none"));
+        assert_eq!((pad_mark(&h), h.state().message.clone()), (None, None));
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:")})).unwrap();
+        let limit = pcbcraft_chrome::workspace::panels::card_width(h.ctx.content_rect(), false);
+        for handle in handles["handles"].as_array().unwrap() {
+            assert!(handle["rect"][2].as_f64().unwrap() as f32 <= limit, "{handle}");
+        }
     }
 }
 
@@ -4228,6 +4337,94 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
     assert!(!names(&mut h, &format!("{model}:")).contains(&format!("{model}:rotation_z")));
     click_handle(&mut h, &format!("{model}:clear"));
     assert_eq!(binding(&h), None);
+}
+
+/// Terminal pin-map rows, Released pad choice options, and remap controls publish stable live
+/// targets under the part document's package scope while keeping row accessibility metadata.
+#[test]
+fn named_pin_map_terminal_rows_and_released_pad_controls_work_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let pin_map = format!("part_document:{id}:package:header:pin_map");
+    let released = format!("{pin_map}:released");
+    click_handle(&mut h, &pin_map);
+    let shown = names(&mut h, &format!("{pin_map}:"));
+    for handle in [
+        format!("{pin_map}:terminal:1"),
+        format!("{pin_map}:terminal:2"),
+        format!("{pin_map}:terminal_id"),
+        format!("{pin_map}:old_pad"),
+        format!("{pin_map}:new_pad"),
+        released.clone(),
+        format!("{pin_map}:preview"),
+    ] {
+        assert!(shown.contains(&handle), "missing {handle} in {shown:?}");
+    }
+    h.get_by_label("Select terminal 1");
+    h.get_by_label("Select terminal 2");
+
+    click_handle(&mut h, &format!("{pin_map}:terminal:2"));
+    assert!(h.query_all_by_label("Pads for terminal 2: 2").next().is_some());
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+
+    click_handle(&mut h, &format!("{pin_map}:terminal:1"));
+    assert!(h.query_all_by_label("Pads for terminal 1: 1").next().is_some());
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+
+    click_handle(&mut h, &released);
+    let choices = names(&mut h, &format!("{released}:"));
+    for choice in [format!("{released}:swap"), format!("{released}:unconnected")] {
+        assert!(choices.contains(&choice), "missing {choice} in {choices:?}");
+    }
+    click_handle(&mut h, &format!("{released}:unconnected"));
+    assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
+    assert!(names(&mut h, &format!("{pin_map}:")).contains(&format!("{pin_map}:cancel")));
+
+    click_handle(&mut h, &released);
+    click_handle(&mut h, &format!("{released}:swap"));
+    replace_named_text(&mut h, &format!("{pin_map}:new_pad"), "2");
+    click_handle(&mut h, &format!("{pin_map}:preview"));
+    assert!(h.state().library_editors.parts[&id].pin_map_review().is_some());
+    assert!(h.query_all_by_label("Terminal 1: 1 → 2").next().is_some());
+    assert!(names(&mut h, &format!("{pin_map}:")).contains(&format!("{pin_map}:apply")));
+
+    click_handle(&mut h, &format!("{pin_map}:apply"));
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+    let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!(part.packages["header"].mapping["1"], ["2"]);
+    assert_eq!(part.packages["header"].mapping["2"], ["1"]);
+
+    click_handle(&mut h, &released);
+    click_handle(&mut h, &format!("{released}:unconnected"));
+    assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
+    click_handle(&mut h, &format!("{pin_map}:cancel"));
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
 }
 
 /// Route › Pair is a live target: the Route menu row arms the tool, its width and gap are named

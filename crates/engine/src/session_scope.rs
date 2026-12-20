@@ -109,6 +109,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::impedance::CALCULATE_IMPEDANCE
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::preroute::PREROUTE_CHECK
             | board::census::CENSUS
             | board::circular_guide::INSPECT_GUIDES
             | board::replication::MATCH_BLOCK_TARGETS
@@ -121,6 +122,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
+            | board::mass::BOARD_MASS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
@@ -174,12 +176,14 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_ADOPTION
             | sources::WHERE_USED
             | sources::RESOLVE_PART
+            | sources::PART_PIN_MAP
             | sources::REVIEW_PACKAGE_MAP
             | sources::READ_SYMBOL
             | sources::PARSE_QUANTITY
             | sources::COMPARE_PARTS
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
+            | sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | sources::PREVIEW_FOOTPRINT_REVISION

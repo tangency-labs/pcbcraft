@@ -30,6 +30,30 @@
 
 ### Available
 
+- `pcb.preroute_check` and `pcbcraft-cli preroute-check` run a read-only pre-route check catalogue
+  (`pad.unreachable`, `pad.layer_enclosed`, `board.no_outline`, and `pad.off_grid` when `grid_nm` is supplied) with
+  per-severity counts and nanometre measurements where applicable, without editing or blocking routing.
+  The CLI exits 0 when clean, 1 for findings and 2 on failure, including report write errors.
+  A grid of 1–987300000 nm checks physical pad centres even before stackup setup, excluding legacy
+  centre-only markers. Omit command parameters to run without a grid on the sole board. The sorted list
+  stops at 1000 findings; `truncated` indicates omissions and counts include all findings.
+  A closed barrier of foreign pads (including plated barrels where a through-hole land is omitted)
+  on every occupied copper layer is evaluated using minimum legal trace width, not preferred width.
+  On a multi-layer board, this is a `pad.layer_enclosed` warning unless foreign copper excludes
+  even the minimum legal via inside the barrier on every occupied layer (including for pads on
+  all copper layers, whose per-layer barriers can differ). The check splits each barrier bounding
+  box into eight triangles and requires each tile to lie strictly inside one via exclusion disk.
+  It does not validate via escapes inside the barrier (including dog-bones or vias in pads). On a
+  single-copper-layer board, or when via exclusion is proven on every occupied layer, it yields a
+  `pad.unreachable` error. The reported gap is one link in the barrier. Failed pad copper
+  projection aborts the report.
+  This local check searches within twice the width-plus-two-clearances distance
+  (using the largest pad clearance). It considers only convex, non-analytic lands and cannot
+  certify routability. `blocked_checks` lists limitations. Above 32768 lands (counting an
+  unconfigured physical pad as one), 64 nearby
+  foreign candidates per land or 2000000 index and pair steps, the command returns an error
+  rather than a partial result.
+
 - The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
   shows the board substrate, cutouts, round through holes, copper, solder mask, silkscreen and
   placed parts from their pinned STEP models with a navigable camera and GPU ray tracing.
@@ -173,6 +197,7 @@
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
   the distance from [decoupling capacitors](../pcb/decoupling.md) to the pins they are tied to,
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+  A reviewed finding can be [waived](../pcb/waivers.md) with a reason.
 - `pcb.census` counts footprints, pads, tracks, vias, drawings and zones without editing the board.
   Layer counts cover pads, tracks, vias, drawings and zones; net counts cover pads, tracks, vias
   and zones. `by_net` contains only resolved names, including a literal `no net`; `unresolved`
@@ -350,7 +375,7 @@
   also from Modify › **Copy Layout to Matching Blocks…**.
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
-- The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
+- The view-only ruler (Analyze › Measure, Ctrl+Shift+M on desktop) snaps to pads, track ends and vias.
   Design › Flip view and `view.set_board_flipped` give a mirrored bottom view.
 - Place › Dimension picks the board origin or a feature of a part, then a feature of another part,
   and adds a [placement dimension](../pcb/placement-dimensions.md#dimension-tool) through
@@ -431,11 +456,15 @@
   save/reopen.
 - [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias
   (Manufacture › **Test Points** or `pcb.choose_test_points`),
-  with limits for probe spacing, land size, parts and the board edge.
+  with limits for probe spacing, land size, parts and the board edge, and the kept and new points
+  of each net.
+- [Rings round marked pads and vias](../pcb/test-points.md#see-the-marked-points) in PCB Layout,
+  shown or hidden per view, and [manual marks](../pcb/test-points.md#mark-a-single-pad-or-via)
+  from Properties and the canvas context menu.
 
 ### Remaining scope
 
-- No fixture report, check of hand-marked points, variant filtering, or editor controls to mark or clear a single pad or via yet.
+- No fixture report, check of hand-marked points against the probe limits, or variant filtering yet.
 
 ## Footprint locks
 

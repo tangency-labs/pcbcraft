@@ -164,6 +164,8 @@ includes `test_point` on marked pads and vias, and native save/reopen preserves
 it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
 or generate a fixture report. On a board with relations, changing test-point marks
 is a metadata-only edit and is never refused as `affected_short`.
+In the editor, [Properties and the canvas context menu](../pcb/test-points.md#mark-a-single-pad-or-via)
+use this command.
 [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
 

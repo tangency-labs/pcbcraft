@@ -50,6 +50,7 @@ pub mod pin_functions;
 pub mod plugin_host;
 pub mod project_merge;
 pub mod query;
+pub mod recovery_journal;
 pub mod review_comments;
 pub mod schematic;
 pub mod schematic_pdf;
@@ -72,7 +73,7 @@ pub use board::assembly::variants::{
     CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, SET_VARIANT_SUBSTITUTION,
 };
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
-pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION};
+pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION, SET_OUTLINE_FROM_DRAWINGS};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
@@ -436,6 +437,10 @@ enum ParamKind {
     FillPointLimit,
     /// The most findings and net rows one route-quality report lists.
     RouteQualityLimit,
+    /// 1 to [`board::drawing::MAX_ITEMS`] distinct non-nil drawing UUIDs.
+    DrawingIds,
+    /// A non-nil Board Outline layer UUID.
+    OutlineLayerId,
     DrawingPoints,
     /// The 2 to [`board::zones::reshape::MAX_LINE_POINTS`] vertices of a zone's dividing line.
     SplitLine,
@@ -488,6 +493,8 @@ enum ParamKind {
     MatchingPairMember,
     /// A matching-group length tolerance; its sign and bound are checked by the command.
     MatchingTolerance,
+    /// One finding of a design check report, passed back unchanged.
+    Finding,
     /// An optional matching-group intra-pair skew limit, or null; its sign and bound are checked by the command.
     MatchingPairSkew,
     TrackReplacements,
@@ -593,6 +600,8 @@ enum ParamKind {
     BomFormat,
     /// A board statistics file format: csv or json.
     StatisticsFormat,
+    /// The density of the board's laminate in kg/m³.
+    LaminateDensity,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
     VariantPopulation,
     /// Field overrides by component ID: an object of field ID to text or null, or null to clear.
@@ -889,6 +898,10 @@ impl ParamKind {
             }
             Self::FillPointLimit => json!({"type":"integer","minimum":1,"maximum":board::fill::inspect::MAX_POINTS}),
             Self::RouteQualityLimit => json!({"type":"integer","minimum":1,"maximum":board::route_quality::MAX_LIMIT}),
+            Self::DrawingIds => {
+                json!({"type":"array","minItems":1,"maxItems":board::drawing::MAX_ITEMS,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
+            Self::OutlineLayerId => non_nil_uuid_schema(),
             Self::DrawingPoints => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS);
                 schema["minItems"] = json!(1);
@@ -948,6 +961,7 @@ impl ParamKind {
             Self::MatchingMember => board::matching_groups::member_schema(),
             Self::MatchingPairMember => board::matching_groups::pair_member_schema(),
             Self::MatchingTolerance => board::matching_groups::tolerance_schema(),
+            Self::Finding => board::drc::waivers::finding_schema(),
             Self::MatchingPairSkew => board::matching_groups::pair_skew_schema(),
             Self::PreviousRoute => {
                 let mut schema = board::track::path_schema();
@@ -1039,6 +1053,9 @@ impl ParamKind {
             Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
             Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
             Self::StatisticsFormat => json!({"type":"string","enum":board::statistics::FORMATS}),
+            Self::LaminateDensity => {
+                json!({"type":"integer","minimum":board::mass::LAMINATE_DENSITIES.start(),"maximum":board::mass::LAMINATE_DENSITIES.end()})
+            }
             Self::ModelStorageMode => json!({"type":"string","enum":["link","embed"]}),
             Self::ModelStorageChoices => json!({"type":"array","minItems":1,"maxItems":part_instances::model_storage::MAX_MODEL_CHOICES,
                 "items":{"type":"object","additionalProperties":false,"required":["model","mode"],"properties":{
@@ -1787,6 +1804,18 @@ impl ParamKind {
             Self::PrintStyle => Err("must be monochrome or color"),
             Self::RouteQualityLimit if value.as_u64().is_some_and(|n| (1..=board::route_quality::MAX_LIMIT as u64).contains(&n)) => Ok(()),
             Self::RouteQualityLimit => Err("must be a whole number from 1 to 500"),
+            Self::DrawingIds => value
+                .as_array()
+                .filter(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= board::drawing::MAX_ITEMS
+                        && ids.iter().all(|id| Self::DrawingId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                })
+                .map(|_| ())
+                .ok_or("must contain 1–512 unique non-nil drawing UUIDs"),
+            Self::OutlineLayerId if Self::DrawingId.validate(value).is_ok() => Ok(()),
+            Self::OutlineLayerId => Err("must identify a Board Outline layer by non-nil UUID"),
             Self::ArcTracks => {
                 if !value.as_array().is_some_and(|arcs| arcs.len() <= board::arc::MAX_ARCS) {
                     return Err("must contain at most 4096 exact circular arc records");
@@ -1804,6 +1833,8 @@ impl ParamKind {
             Self::MatchingMember => board::matching_groups::validate_member_param(value),
             Self::MatchingPairMember => board::matching_groups::validate_pair_member_param(value),
             Self::MatchingTolerance => board::matching_groups::validate_tolerance_param(value),
+            Self::Finding if board::drc::waivers::valid_finding(value) => Ok(()),
+            Self::Finding => Err("must be one waivable entry of a report's violations"),
             Self::MatchingPairSkew => board::matching_groups::validate_pair_skew_param(value),
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
                 .map_err(|_| "must contain complete zone options")
@@ -1947,6 +1978,8 @@ impl ParamKind {
             Self::BomFormat => Err("must be csv, tsv, xlsx or html"),
             Self::StatisticsFormat if value.as_str().is_some_and(|format| board::statistics::FORMATS.contains(&format)) => Ok(()),
             Self::StatisticsFormat => Err("must be csv or json"),
+            Self::LaminateDensity if value.as_i64().is_some_and(|density| board::mass::LAMINATE_DENSITIES.contains(&density)) => Ok(()),
+            Self::LaminateDensity => Err("must be a density from 100 to 10000 kg/m³"),
             Self::VariantPopulation
                 if value.as_object().is_some_and(|choices| {
                     !choices.is_empty()
@@ -4772,6 +4805,8 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[22],
     library::sources::COMMANDS[23],
     library::sources::COMMANDS[24],
+    library::sources::COMMANDS[25],
+    library::sources::COMMANDS[26],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -4985,6 +5020,33 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             BOARD,
             EXPECTED_REVISION,
             Param { name: "drawing", required: true, summary: "Drawing UUID from inspection", kind: ParamKind::DrawingId },
+        ],
+    },
+    Command {
+        id: SET_OUTLINE_FROM_DRAWINGS,
+        title: "Set Board Outline from Selection",
+        summary: "Set the board outline from selected drawings. Join selected non-copper graphics at exact endpoints into one outer outline with optional cut-outs. Keep true arcs and the source graphics. Invalid topology is refused, with gap ends or branch points named. One undo step; dry_run validates and reports the loops without changes.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "drawings",
+                required: true,
+                summary: "Unique drawing UUIDs on non-copper layers other than Board Outline",
+                kind: ParamKind::DrawingIds,
+            },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Board Outline layer UUID; defaults to the existing closed outline's layer, required if closed contours span layers",
+                kind: ParamKind::OutlineLayerId,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Report the loops and replaced graphics without changing revision or history",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -6304,6 +6366,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::preroute::PREROUTE_CHECK,
+        title: "Pre-Route Check",
+        summary: "Report pre-route obstacles without editing the board. Check for local pad enclosures, missing outline and optional grid offsets. Counts cover all findings; at most 1000 are listed.",
+        params: &[
+            BOARD,
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Optional revision guard verified against the current session",
+                kind: ParamKind::Revision,
+            },
+            Param {
+                name: "grid_nm",
+                required: false,
+                summary: "Optional positive routing grid in nanometers for pad.off_grid checks",
+                kind: ParamKind::CopperGap,
+            },
+        ],
+    },
+    Command {
         id: board::via_nets::INSPECT_VIA_CONTACTS,
         title: "Inspect Physical Via Contacts",
         summary: "Report pad contact for selected vias using copper clipped to the Board Outline and the current Ready zone fill, without editing or refilling.",
@@ -6432,7 +6514,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::power::VOLTAGE_DROP,
         title: "Analyze Voltage Drop",
-        summary: "Report DC voltage drop from a source pad to load pads. Uses the net's routed tree with true straight and arc track lengths and via barrels bounded by the published plating range. Edits nothing. Unknown inputs, parallel copper and zone crossings are explicit statuses with reasons.",
+        summary: "Report DC voltage drop from a source pad to load pads and a via current table for layer transitions. Solves trees and parallel via arrays with true straight and arc track lengths and via barrels bounded by the published plating range, flagging vias over their barrel current limit. Edits nothing. Unknown inputs, copper loops without via barrels and zone crossings are explicit statuses with reasons.",
         params: &[
             BOARD,
             Param {
@@ -6505,6 +6587,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[
             BOARD,
             Param { name: "format", required: false, summary: "Also return the report as a file: csv or json", kind: ParamKind::StatisticsFormat },
+        ],
+    },
+    Command {
+        id: board::mass::BOARD_MASS,
+        title: "Board Mass",
+        summary: "Estimate the mass of the bare board, the parts and the assembled board in mg, without editing, for Base or one assembly variant. The bare board is the laminate and the copper on each layer. A part's mass is its component field named Mass, such as 12 mg or 0.5 g. Parts without one are listed in missing, and complete is false then. Solder and coating are left out.",
+        params: &[
+            BOARD,
+            Param {
+                name: "variant",
+                required: false,
+                summary: "Assembly variant UUID from project.inspect_variants; absent or null estimates Base",
+                kind: ParamKind::VariantSelection,
+            },
+            Param {
+                name: "laminate_density_kg_m3",
+                required: false,
+                summary: "Density of the laminate in kg/m³; default 1850, common for glass-epoxy",
+                kind: ParamKind::LaminateDensity,
+            },
         ],
     },
     Command {
@@ -6623,6 +6725,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "previous",
                 required: false,
                 summary: "The last plan's points for this gesture; kept while still legal, and its side is preferred",
+                kind: ParamKind::PreviousRoute,
+            },
+            Param {
+                name: "trace",
+                required: false,
+                summary: "Trace mode: recorded pointer samples between from and to; builds a 45° mitred guide within one track width of the samples, while obstacle detours can leave that band before rejoining. Walkaround mode and the diagonal posture only; not with previous",
                 kind: ParamKind::PreviousRoute,
             },
             Param {
@@ -6761,6 +6869,38 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Complete ordinary zone settings; omitted uses defaults",
                 kind: ParamKind::ZoneOptions,
             },
+        ],
+    },
+    Command {
+        id: board::drc::waivers::WAIVE_FINDING,
+        title: "Waive Finding",
+        summary: "Accept one finding of the design check with a reason, in one undo step. It leaves the counts and is listed under waived. It counts again when it gets worse, its limit changes or one of its objects is gone, and the waiver is then listed under stale_waivers.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                required: true,
+                summary: "One entry of the violations list of pcb.check_design, unchanged",
+                kind: ParamKind::Finding,
+            },
+            Param { name: "reason", required: true, summary: "Why the finding is accepted, 1 to 500 characters on one line", kind: ParamKind::Text },
+            Param {
+                name: "replaces",
+                required: false,
+                summary: "Waiver UUID to remove in the same step, to change its reason or accept its finding again",
+                kind: ParamKind::ClassId,
+            },
+        ],
+    },
+    Command {
+        id: board::drc::waivers::REMOVE_WAIVER,
+        title: "Remove Waiver",
+        summary: "Remove one waiver in one undo step, so its finding counts again.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "waiver", required: true, summary: "Waiver UUID from the waived or stale_waivers list", kind: ParamKind::ClassId },
         ],
     },
     Command {
@@ -8846,6 +8986,7 @@ impl Session {
             | library::sources::LIST
             | library::sources::SEARCH
             | library::sources::RESOLVE_PART
+            | library::sources::PART_PIN_MAP
             | library::sources::REVIEW_PACKAGE_MAP
             | library::sources::READ_SYMBOL
             | library::sources::PARSE_QUANTITY
@@ -8855,6 +8996,7 @@ impl Session {
             | library::sources::PREPARE_MODEL_IMPORT
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
+            | library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | library::sources::CHECK_LAND_PATTERN_DEVIATION
             | library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | library::check::CHECK
@@ -9036,6 +9178,7 @@ impl Session {
             | EDIT_OUTLINE_CORNERS
             | board::artwork_import::IMPORT_ARTWORK
             | SET_OUTLINE_DIMENSION
+            | SET_OUTLINE_FROM_DRAWINGS
             | ALIGN_FOOTPRINTS
             | SWAP_FOOTPRINTS
             | COPY_BLOCK_LAYOUT
@@ -9051,6 +9194,7 @@ impl Session {
             | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
+            | board::preroute::PREROUTE_CHECK
             | board::impedance::CALCULATE_IMPEDANCE
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::circular_guide::INSPECT_GUIDES
@@ -9062,6 +9206,7 @@ impl Session {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
+            | board::mass::BOARD_MASS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
@@ -9105,6 +9250,8 @@ impl Session {
             | SET_VIA_STITCH_GROUP
             | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
+            | board::drc::waivers::WAIVE_FINDING
+            | board::drc::waivers::REMOVE_WAIVER
             | DRAW_WIRE
             | DELETE_WIRE
             | SLICE_WIRE
@@ -9633,6 +9780,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
         }
+        if id == board::preroute::PREROUTE_CHECK {
+            self.validate_project_command(id, params)?;
+            return self.board_preroute_check(params);
+        }
         if id == board::replication::MATCH_BLOCK_TARGETS {
             self.validate_project_command(id, params)?;
             return self.match_block_targets(params);
@@ -9672,6 +9823,10 @@ impl Session {
         if id == board::statistics::STATISTICS {
             self.validate_project_command(id, params)?;
             return self.statistics_query(params);
+        }
+        if id == board::mass::BOARD_MASS {
+            self.validate_project_command(id, params)?;
+            return self.board_mass_query(params);
         }
         // Returns its own report; running it through apply too would read every model twice.
         if id == board::model_states::INSPECT_MODEL_STATES {
@@ -9915,6 +10070,15 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(reply);
+        }
+        if id == SET_OUTLINE_FROM_DRAWINGS {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let result = self.set_outline_from_drawings(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(result);
         }
         if id == APPLY_UPDATE {
             let outcome = self.board_update_apply_outcome(params);
@@ -10456,8 +10620,13 @@ impl Session {
                     | board::impedance::CALCULATE_IMPEDANCE
                     // Reads the stackup and one track record only, never arc or teardrop copper.
                     | board::impedance::ESTIMATE_IMPEDANCE
+                    // Reads board outlines, pad contours and net classes only, never arc or teardrop copper.
+                    | board::preroute::PREROUTE_CHECK
                     // Adds board drawings only, and refuses outlines on teardrop boards itself.
                     | board::artwork_import::IMPORT_ARTWORK
+                    // Edit only the waiver list, which never changes copper, so teardrops never block them.
+                    | board::drc::waivers::WAIVE_FINDING
+                    | board::drc::waivers::REMOVE_WAIVER
             );
         if board::arc::lacks_support(id)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -10475,8 +10644,14 @@ impl Session {
             // referenced by an intent without reporting its loss in preview. Refuse them before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
             // edits no copper and stays available, while creation refuses in its own branch.
-            // Statistics edits nothing and gives a reason for each figure teardrops rule out.
-            && !matches!(id, board::plane_zone::PREVIEW_PLANE_ZONE | board::plane_zone::APPLY_PLANE_ZONE | board::statistics::STATISTICS)
+            // The reports edit nothing and give a reason for each figure teardrops rule out.
+            && !matches!(
+                id,
+                board::plane_zone::PREVIEW_PLANE_ZONE
+                    | board::plane_zone::APPLY_PLANE_ZONE
+                    | board::statistics::STATISTICS
+                    | board::mass::BOARD_MASS
+            )
             && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
@@ -10530,6 +10705,7 @@ impl Session {
                 | EDIT_OUTLINE_CORNERS
                 | board::artwork_import::IMPORT_ARTWORK
                 | SET_OUTLINE_DIMENSION
+                | SET_OUTLINE_FROM_DRAWINGS
                 | ALIGN_FOOTPRINTS
                 | SWAP_FOOTPRINTS
                 | COPY_BLOCK_LAYOUT
@@ -10545,6 +10721,7 @@ impl Session {
                 | board::plane_zone::APPLY_PLANE_ZONE
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
+                | board::preroute::PREROUTE_CHECK
                 | board::via_nets::INSPECT_VIA_CONTACTS
                 | board::circular_guide::INSPECT_GUIDES
                 | board::region::INSPECT_REGION
@@ -10555,6 +10732,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
                 | board::statistics::STATISTICS
+                | board::mass::BOARD_MASS
                 | board::model_states::INSPECT_MODEL_STATES
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
@@ -10598,6 +10776,8 @@ impl Session {
                 | SET_VIA_STITCH_GROUP
                 | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
+                | board::drc::waivers::WAIVE_FINDING
+                | board::drc::waivers::REMOVE_WAIVER
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
@@ -11138,6 +11318,9 @@ impl Session {
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => {
                 self.edit_board_drawing(id, params)?;
             }
+            SET_OUTLINE_FROM_DRAWINGS => {
+                self.set_outline_from_drawings(params)?;
+            }
             EDIT_OUTLINE_CORNERS => {
                 self.edit_outline_corners(params)?;
             }
@@ -11185,6 +11368,9 @@ impl Session {
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
             }
+            board::preroute::PREROUTE_CHECK => {
+                self.board_preroute_check(params)?;
+            }
             board::replication::MATCH_BLOCK_TARGETS => {
                 self.match_block_targets(params)?;
             }
@@ -11214,6 +11400,9 @@ impl Session {
             }
             board::statistics::STATISTICS => {
                 self.statistics_query(params)?;
+            }
+            board::mass::BOARD_MASS => {
+                self.board_mass_query(params)?;
             }
             board::model_states::INSPECT_MODEL_STATES => {
                 self.inspect_model_states(params)?;
@@ -11283,6 +11472,8 @@ impl Session {
                 self.choose_test_points(params)?;
             }
             SET_VIA_PROTECTION => self.set_via_protection(params)?,
+            board::drc::waivers::WAIVE_FINDING => self.waive_finding(params)?,
+            board::drc::waivers::REMOVE_WAIVER => self.remove_waiver(params)?,
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
             }
@@ -12208,7 +12399,7 @@ impl Session {
     }
 
     /// The teardrop guard rejects all other board changes, because it cannot revalidate
-    /// existing teardrop geometry. Reference intent, the dimension follow setting and
+    /// existing teardrop geometry. Reference intent, the dimension follow setting, DRC waivers and
     /// parallel run limits do not affect physical copper, so compare the complete candidate with
     /// only those fields temporarily restored to their old values. Saving a first limit also
     /// writes board defaults; they count as unchanged while they equal the built-in ones.
@@ -12217,12 +12408,17 @@ impl Session {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow && before.rules == after.rules {
+        if before.reference_intent == after.reference_intent
+            && before.dimension_follow == after.dimension_follow
+            && before.rules == after.rules
+            && before.waivers == after.waivers
+        {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.dimension_follow = before.dimension_follow;
+        candidate.waivers = Arc::clone(&before.waivers);
         let copper = |rules: &Option<board::rules::Settings>| {
             let rules = rules.as_ref();
             (
