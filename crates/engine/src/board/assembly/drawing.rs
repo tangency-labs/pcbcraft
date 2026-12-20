@@ -11,6 +11,7 @@ use crate::{
         assembly::variants::Variant,
         fabrication::file_part,
         placed_point,
+        plot::{MARGIN, OUTLINE_WIDTH, PAPER, PageFrame, TITLE, TITLE_LINE},
         setup::{LayerPurpose, Side},
         view::{BoardView, FootprintView},
     },
@@ -304,7 +305,7 @@ impl BoardView<'_> {
             .collect();
         // A cross can reach past its part's outlines, so the page fits it too.
         fixed.extend(parts.iter().filter_map(Part::cross).flat_map(|lines| lines.into_iter().flatten()));
-        let mut frame = Frame::new(&fixed);
+        let mut frame = PageFrame::new(&fixed);
         // Text keeps a minimum size in points, so its board extent depends on the scale; each
         // refit changes the scale less, and the margin absorbs what remains after three.
         let mut measure = Page::new(PAPER);
@@ -315,7 +316,7 @@ impl BoardView<'_> {
                 .map(|label| label.corners(frame.scale, &mut measure))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(pdf)?;
-            frame = Frame::new(fixed.iter().chain(boxes.iter().flatten()));
+            frame = PageFrame::new(fixed.iter().chain(boxes.iter().flatten()));
         }
         let name = &self.project().name;
         let heading_name = name.replace(['\r', '\n'], " ");
