@@ -150,6 +150,7 @@ fn metadata_change(old: &SymbolDefinition, next: &SymbolDefinition) -> Option<&'
         (old.reference_prefix == next.reference_prefix, "the reference prefix"),
         (old.defaults == next.defaults, "the default fields"),
         (old.category == next.category, "the category"),
+        (old.swap_groups == next.swap_groups, "the swap groups"),
         (old.simulation == next.simulation, "the simulation model"),
         (old.provenance == next.provenance && old.source == next.source, "the attribution"),
     ];

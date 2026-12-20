@@ -265,7 +265,8 @@ The editable JSON envelope has its own versions. Plain single-unit and multi-uni
 symbol drafts start at `pcbcraft-library-item/1` and `pcbcraft-library-item/2`,
 respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
-keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
+keeps that version. Symbols with [swap groups](symbol-schema.md#pin-and-gate-swap-groups) use
+`pcbcraft-library-item/20` and export `pcbcraft-symbol/12`. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, `pcbcraft-library-item/4` with
 plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
 `pcbcraft-library-item/10` with format-14 extended footprint records, and
