@@ -620,7 +620,10 @@ ID through shared headless/live MCP commands, with a project-wide catalog,
 explicit membership, protected removal, undo and save/reopen. Dense membership
 uses compact native storage without reducing the supported set of 4,096 part
 instances in 256 groups. Copy/Cut leave groups project-owned; pasted independent
-parts start ungrouped. Rules that consume groups are later work.
+parts start ungrouped. Rules that consume groups are later work. Net-class and
+part-group removal commands expose referencing record identities, support
+read-only `dry_run` previews, and can explicitly rebind references in one undo
+step without cascade deletion.
 
 The boardless PCB workspace explains setup, footprint updates and routing, with
 explicit Create board and Open schematic actions. Create board opens a disposable

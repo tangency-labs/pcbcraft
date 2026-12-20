@@ -724,7 +724,12 @@ Properties, or use the **Effective net rules** page in Rules to search for a cur
 Check the classes to assign and choose **Assign classes**. The page shows effective
 hard limits, routing preferences, conflicts, rule IDs/revisions and assignment
 origins. Naming a net does not classify it. See the [editor workflow](pcb/net-class-editor.md)
-for supported targets and the shared MCP commands.
+for supported targets and the shared MCP commands. Before removing a used class
+through MCP, call `net_classes.remove` with its `class`, the inspected
+`expected_revision` and `dry_run: true` to list referencing records. To preserve
+those assignments, remove it with `rebind` naming a different existing class.
+The removal and all rebindings are one Undo step. Part groups use the same flow
+with `part_groups.remove` and `group`.
 
 **Board Setup → Design rules** embeds **Board defaults** and **Net classes** as
 pages using the same editors as **Analyze → Rules**. Navigation retains pending

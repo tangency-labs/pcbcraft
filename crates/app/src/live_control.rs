@@ -24,6 +24,8 @@ use pcbcraft_engine::{
     error_codes::ErrorCode,
     library::sources::{FootprintRevisionJob, PreparedFootprintRevision},
     nets,
+    package_completion::{PackageCompletionJob, PreparedPackageCompletion, ProjectEditSource},
+    part_groups::{self, GroupRebindJob, PreparedGroupRebind},
 };
 use pcbcraft_mcp::{
     Failure, TimingSink,
@@ -501,7 +503,9 @@ fn is_copper_job(body: &Value) -> bool {
 }
 
 fn is_package_completion(body: &Value) -> bool {
-    body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::COMPLETE_PACKAGES
+    let params = &body["params"];
+    body["method"] == "engine.execute"
+        && params["command"].as_str().is_some_and(|id| id == pcbcraft_engine::COMPLETE_PACKAGES || part_groups::is_rebind(id, &params["params"]))
 }
 
 /// Differential-pair edits, previews and name-based reviews prepare on a background worker.
@@ -984,13 +988,37 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Background preparation result: `None` when the worker observed cancellation, together with
-/// separate worker queue wait and execution durations in nanoseconds.
-type PackageCompletionOutcome =
-    (Result<Option<pcbcraft_engine::package_completion::PreparedPackageCompletion>, pcbcraft_engine::CommandError>, u64, u64);
+enum ProjectJob {
+    Packages(PackageCompletionJob),
+    Rebind(GroupRebindJob),
+}
+
+enum PreparedProjectEdit {
+    Packages(Box<PreparedPackageCompletion>),
+    Rebind(Box<PreparedGroupRebind>),
+}
+
+impl ProjectJob {
+    fn source(&self) -> &ProjectEditSource {
+        match self {
+            Self::Packages(job) => job.source(),
+            Self::Rebind(job) => job.source(),
+        }
+    }
+
+    fn run(self, cancel: &AtomicBool) -> Result<Option<PreparedProjectEdit>, CommandError> {
+        Ok(match self {
+            Self::Packages(job) => job.run_cancellable(cancel)?.map(|edit| PreparedProjectEdit::Packages(Box::new(edit))),
+            Self::Rebind(job) => job.run_cancellable(cancel)?.map(|edit| PreparedProjectEdit::Rebind(Box::new(edit))),
+        })
+    }
+}
+
+/// Background preparation result: `None` when the worker observed cancellation.
+type PackageCompletionOutcome = (Result<Option<PreparedProjectEdit>, CommandError>, u64, u64);
 
 struct PendingPackageCompletion {
-    source: pcbcraft_engine::package_completion::PackageCompletionSource,
+    source: ProjectEditSource,
     _cancel: CancelOnDrop,
     result: Receiver<PackageCompletionOutcome>,
     request: Request,
@@ -1594,7 +1622,7 @@ impl PcbApp {
         }
     }
 
-    /// Recognize package completion so planning and net reconciliation run off the editor thread.
+    /// Project-wide mutation jobs share one worker slot, independent of board availability.
     pub(super) fn defer_package_completion(&self, body: &Value) -> bool {
         is_package_completion(body)
     }
@@ -1608,24 +1636,25 @@ impl PcbApp {
             if let Some(started) = dispatch_start {
                 request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
             }
-            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Package completion request expired or disconnected")));
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Project edit request expired or disconnected")));
             return;
         }
         if self.remote_package_completion.busy() {
             if let Some(started) = dispatch_start {
                 request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
             }
-            request.answer(Err(Failure::new(ErrorCode::Busy, "Package completion is already preparing; retry after it completes")));
+            request.answer(Err(Failure::new(ErrorCode::Busy, "A project edit is already preparing; retry after it completes")));
             return;
         }
-        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES) {
+        let command = request.body()["params"]["command"].as_str().unwrap_or_default();
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
             if let Some(started) = dispatch_start {
                 request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
             }
             request.answer(Err(failure));
             return;
         }
-        if let Err(failure) = check_deferred_version(pcbcraft_engine::COMPLETE_PACKAGES, &request.body()["params"]) {
+        if let Err(failure) = check_deferred_version(command, &request.body()["params"]) {
             if let Some(started) = dispatch_start {
                 request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
             }
@@ -1636,11 +1665,16 @@ impl PcbApp {
             request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
         }
         let exec_start = timed.then(Instant::now);
-        let prepared = self.session.prepare_package_completion(&request.body()["params"]["params"]);
+        let params = &request.body()["params"]["params"];
+        let job = if command == part_groups::REMOVE {
+            self.session.prepare_group_rebind(params).map(ProjectJob::Rebind)
+        } else {
+            self.session.prepare_package_completion(params).map(ProjectJob::Packages)
+        };
         if let Some(started) = exec_start {
             request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
         }
-        match prepared {
+        match job {
             Ok(job) => {
                 let source = job.source().clone();
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -1648,7 +1682,7 @@ impl PcbApp {
                 let worker_ctx = ctx.clone();
                 let (tx, result) = mpsc::sync_channel(1);
                 let queued_at = timed.then(Instant::now);
-                match thread::Builder::new().name("pcbcraft-pkg-complete".to_owned()).spawn(move || {
+                match thread::Builder::new().name("pcbcraft-project-edit".to_owned()).spawn(move || {
                     let (queue_wait_ns, run_start) = match queued_at {
                         Some(queued) => {
                             let started = Instant::now();
@@ -1656,7 +1690,7 @@ impl PcbApp {
                         }
                         None => (0, None),
                     };
-                    let outcome = job.run_cancellable(&worker_cancel);
+                    let outcome = job.run(&worker_cancel);
                     let run_ns = run_start.map_or(0, elapsed_ns);
                     let _ = tx.try_send((outcome, queue_wait_ns, run_ns));
                     worker_ctx.request_repaint();
@@ -1668,7 +1702,7 @@ impl PcbApp {
                         ctx.request_repaint();
                     }
                     Err(error) => {
-                        request.answer(Err(Failure::new(ErrorCode::Unavailable, format!("Could not start package completion worker: {error}"))));
+                        request.answer(Err(Failure::new(ErrorCode::Unavailable, format!("Could not start project edit worker: {error}"))));
                     }
                 }
             }
@@ -1693,7 +1727,7 @@ impl PcbApp {
         if !valid || !current {
             if let Some(pending) = self.remote_package_completion.pending.take() {
                 let PendingPackageCompletion { request, .. } = pending;
-                request.answer(Err(obsolete(valid, "Package completion canceled, disconnected or stale", self.session.revision())));
+                request.answer(Err(obsolete(valid, "Project edit canceled, disconnected or stale", self.session.revision())));
             }
             return;
         }
@@ -1703,9 +1737,7 @@ impl PcbApp {
                 ctx.request_repaint_after(Duration::from_millis(8));
                 return;
             }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                Err(Failure::new(ErrorCode::Unavailable, "Package completion worker stopped before completing"))
-            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Err(Failure::new(ErrorCode::Unavailable, "Project edit worker stopped before completing")),
             None => return,
         };
         let Some(PendingPackageCompletion { source, request, chat, .. }) = self.remote_package_completion.pending.take() else {
@@ -1723,44 +1755,65 @@ impl PcbApp {
             Err(error) => Err(error),
         };
         let revision = self.session.revision();
-        let refusal = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES);
+        let command = request.body()["params"]["command"].as_str().unwrap_or_default();
+        let refusal = (LiveEditor { app: self, ctx }).refusal_failure(command);
         let reply_limit = self.remote_package_completion.reply_limit();
         let result = if request.expired() {
-            Err(Failure::new(ErrorCode::Cancelled, "Package completion canceled, disconnected or stale"))
+            Err(Failure::new(ErrorCode::Cancelled, "Project edit canceled, disconnected or stale"))
         } else if !source.is_current(&self.session) {
-            Err(Failure::new(ErrorCode::StaleRevision, "Package completion canceled, disconnected or stale")
+            Err(Failure::new(ErrorCode::StaleRevision, "Project edit canceled, disconnected or stale")
                 .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
         } else if let Some(failure) = refusal {
             Err(failure)
         } else {
             outcome.and_then(|worker_result| {
-                let prepared =
-                    worker_result.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Package completion canceled"))?;
-                let size_start = timed.then(Instant::now);
-                let checked = pcbcraft_mcp::live::check_package_completion_reply_size_limit(
-                    request.body(),
-                    prepared.report(),
-                    prepared.is_effectful(),
-                    reply_limit,
-                );
-                if let Some(started) = size_start {
-                    request.with_timing(|t| t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(elapsed_ns(started)));
-                }
-                checked?;
-                if prepared.is_effectful() && !request.authority.grant_commit(request.deadline) {
-                    return Err(Failure::new(ErrorCode::Cancelled, "Package completion request expired or disconnected before publication"));
+                let prepared = worker_result.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Project edit canceled"))?;
+                let effectful = match &prepared {
+                    PreparedProjectEdit::Packages(edit) => {
+                        let size_start = timed.then(Instant::now);
+                        let checked = pcbcraft_mcp::live::check_package_completion_reply_size_limit(
+                            request.body(),
+                            edit.report(),
+                            edit.is_effectful(),
+                            reply_limit,
+                        );
+                        if let Some(started) = size_start {
+                            request.with_timing(|t| t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(elapsed_ns(started)));
+                        }
+                        checked?;
+                        edit.is_effectful()
+                    }
+                    PreparedProjectEdit::Rebind(_) => true,
+                };
+                let rebind = matches!(prepared, PreparedProjectEdit::Rebind(_));
+                if effectful && !request.authority.grant_commit(request.deadline) {
+                    return Err(Failure::new(ErrorCode::Cancelled, "Project edit request expired or disconnected before publication"));
                 }
                 let commit_start = timed.then(Instant::now);
-                let committed = self.session.commit_package_completion(prepared).map_err(Failure::from);
+                let committed = match prepared {
+                    PreparedProjectEdit::Packages(edit) => self.session.commit_package_completion(*edit).map_err(Failure::from),
+                    PreparedProjectEdit::Rebind(edit) => {
+                        self.session.commit_group_rebind(*edit).map(|revision| json!({"revision":revision})).map_err(Failure::from)
+                    }
+                };
                 if let Some(started) = commit_start {
                     request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+                }
+                // A rebind's default inspection is post-edit inspection, timed apart from the commit.
+                if rebind && committed.is_ok() && request.body()["params"]["inspect"].as_bool() != Some(false) {
+                    let inspect_start = timed.then(Instant::now);
+                    let inspected = self.session.inspect();
+                    if let Some(started) = inspect_start {
+                        request.with_timing(|t| t.editor.post_edit_inspect_ns = t.editor.post_edit_inspect_ns.saturating_add(elapsed_ns(started)));
+                    }
+                    return Ok(inspected);
                 }
                 committed
             })
         };
         if self.session.revision() != revision {
             self.views.sync(&self.session);
-            let title = pcbcraft_engine::command(pcbcraft_engine::COMPLETE_PACKAGES).map_or("Edit", |c| c.title);
+            let title = pcbcraft_engine::command(command).map_or("Edit", |c| c.title);
             self.message = None;
             self.file_notice = Some(format!("{title} {}", if chat { "by the Assistant" } else { "through MCP" }));
             if chat {
@@ -1784,7 +1837,7 @@ impl PcbApp {
         let belongs = |request: &Request| open && Some(request.generation()) == current;
         let stopped = |what: &str| format!("No reply is in progress (it was stopped, or a new chat started), so {what} did not run.");
         for (approval, answer) in self.assistant.take_answers() {
-            let crate::assistant::Source::Tool { request, command } = approval.source else { continue };
+            let crate::assistant::Source::Tool { request, command, .. } = approval.source else { continue };
             if answer == crate::assistant::Answer::Deny {
                 request.answer(Err(Failure::new(ErrorCode::Denied, format!("The person denied `{command}`. Ask them before trying again."))));
             } else if !belongs(&request) {
@@ -1810,9 +1863,12 @@ impl PcbApp {
             (method, params["command"].as_str())
         };
         let command = command.map(str::to_owned);
-        let verdict = crate::assistant::gate(self.assistant.mode(), method, command.as_deref(), |command| self.assistant.always_allowed(command));
-        match (verdict, command) {
-            (crate::assistant::Verdict::Ask, Some(command)) if !request.expired() => {
+        let params = &params["params"];
+        let scope = command.as_deref().map(|command| crate::assistant::approval_scope(command, params).to_owned());
+        let mode = self.assistant.mode();
+        let verdict = crate::assistant::gate(mode, method, command.as_deref(), params, |scope| self.assistant.always_allowed(scope));
+        match (verdict, command, scope) {
+            (crate::assistant::Verdict::Ask, Some(command), Some(scope)) if !request.expired() => {
                 let detail = if request.authority.has_setup_upload() {
                     let params = &request.body()["params"]["params"];
                     let board = params["board"]
@@ -1826,7 +1882,7 @@ impl PcbApp {
                     let params = request.body()["params"]["params"].to_string();
                     if params == "null" { String::new() } else { params.chars().take(300).collect() }
                 };
-                self.assistant.hold(request, command, detail);
+                self.assistant.hold(request, command, scope, detail);
                 self.repaint_editors(ctx);
             }
             _ => self.run_chat_request(ctx, request),
@@ -2308,6 +2364,22 @@ mod tests {
     use craft_control::loopback::Connection;
 
     use super::*;
+
+    /// The current reply channel keeps coded references separate from human-readable text.
+    #[test]
+    fn reply_channel_distinguishes_typed_refusals_from_plain_json_errors() {
+        use pcbcraft_engine::class_references::ClassReference;
+        let refusal = pcbcraft_engine::CommandError::ClassReferenced {
+            message: "Explicitly rebind before removal.".into(),
+            references: vec![ClassReference::PartMembership { part_instance: "component-2".into() }],
+        };
+        let message = refusal.to_string();
+        let details = json!({"references":[{"kind":"part_membership","part_instance":"component-2"}]});
+        let typed = failed_reply(&Failure::from(refusal));
+        assert_eq!(typed, json!({"error":message,"code":"invalid_params","details":details}));
+        let text = typed.to_string();
+        assert_eq!(failed_reply(&Failure::from(text.clone())), json!({"error":text,"code":"unavailable","details":{}}));
+    }
 
     /// A server timeout cannot abandon a granted edit, and either ordering has one winner.
     #[test]
@@ -4738,6 +4810,61 @@ mod package_completion_tests {
         }
     }
 
+    /// Exercise the deferred rebind with a real Redo entry. Consuming the grant without
+    /// expiring the request forces the final publication check to refuse a fully prepared edit.
+    #[test]
+    fn live_group_rebind_requires_the_final_grant_and_preserves_history() {
+        let (mut app, ctx) = fixture();
+        let part = app.session.project().unwrap().part_instance_addresses().next().unwrap();
+        for name in ["Old", "Next"] {
+            app.session.apply(part_groups::CREATE, &json!({"name":name, "expected_revision":app.session.revision()})).unwrap();
+        }
+        let ids = |name| app.session.project().unwrap().part_groups().groups.iter().find(|g| g.name == name).unwrap().id;
+        let (old, next) = (ids("Old"), ids("Next"));
+        let undo = app.session.snapshot().unwrap();
+        app.session
+            .apply(part_groups::SET_GROUPS, &json!({"part_instance":part,"groups":[old,next],"expected_revision":app.session.revision()}))
+            .unwrap();
+        let before = app.session.snapshot().unwrap();
+        app.session.apply("project.rename", &json!({"name":"Later"})).unwrap();
+        let redo = app.session.snapshot().unwrap();
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        let revision = app.session.revision();
+        let body = json!({"method":"engine.execute","params":{"command":part_groups::REMOVE,"inspect":false,"params":{
+            "group":old,"rebind":next,"expected_revision":revision}}});
+        assert!(app.defer_package_completion(&body));
+        for cancel in [true, false] {
+            let (req, reply, authority) = request(&app, body.clone());
+            app.start_remote_package_completion(&ctx, req, false);
+            assert!(app.remote_package_completion.busy());
+            if cancel {
+                authority.cancel();
+            } else {
+                assert!(authority.grant_commit(Instant::now() + Duration::from_secs(5)));
+            }
+            let refused = poll_until_reply(&mut app, &ctx, &reply);
+            assert_eq!(refused["code"], "cancelled", "{refused}");
+            assert_eq!(app.session.revision(), revision);
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        }
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&redo, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&undo, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        let mut body = body;
+        body["params"]["params"]["expected_revision"] = json!(app.session.revision());
+        let (req, reply, _) = request(&app, body);
+        app.start_remote_package_completion(&ctx, req, false);
+        let success = poll_until_reply(&mut app, &ctx, &reply);
+        assert_eq!(success["result"], json!({"revision":app.session.revision()}));
+        let key = part_groups::part_instance_key(&part).unwrap();
+        assert_eq!(app.session.project().unwrap().part_group_memberships().groups_of(key), &[next]);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    }
+
     /// An oversized live package completion returns `cap_exceeded` before publication on Apply
     /// and on dry runs, leaving revision, snapshot and Undo history unchanged.
     #[test]
@@ -4961,6 +5088,54 @@ pub(crate) mod timing_tests {
             drc.details.deferred_run_ns > 0 || drc.details.deferred_queue_wait_ns > 0,
             "deferred design check must populate deferred job timing fields: {drc:?}"
         );
+    }
+
+    /// A live part-group rebind answers the same with timing on and off. Its default inspection
+    /// is timed as post-edit inspection, apart from the commit's `execute_ns`, and a compact
+    /// `inspect: false` rebind records no inspection.
+    #[test]
+    fn live_mcp_group_rebind_times_inspection_apart_from_execution() {
+        use pcbcraft_engine::part_groups::{CREATE, REMOVE};
+        let mut seed = pcbcraft_engine::Session::default();
+        seed.apply("project.new", &json!({"name":"Live Rebind Timing","create_board":true})).unwrap();
+        for name in ["First", "Second", "Third"] {
+            seed.apply(CREATE, &json!({"name":name,"expected_revision":seed.revision()})).unwrap();
+        }
+        let group = |name: &str| seed.project().unwrap().part_groups().groups.iter().find(|g| g.name == name).unwrap().id;
+        let (first, second, third) = (group("First"), group("Second"), group("Third"));
+        let project = seed.snapshot().unwrap();
+        let mut opened = pcbcraft_engine::Session::default();
+        opened.open_snapshot(Arc::clone(&project));
+        let revision = opened.revision();
+
+        let call = |id: u64, source, destination, expected_revision: u64, inspect: bool| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"execute","arguments":{"command":REMOVE,"inspect":inspect,
+                "params":{"group":source,"rebind":destination,"expected_revision":expected_revision}}}})
+        };
+        let transcript = vec![call(1, first, second, revision, true), call(2, second, third, revision + 1, false)];
+
+        let untimed_output = run_live_mcp(Arc::clone(&project), &transcript, None, None);
+        let (mcp_sink, mcp_captured) = TimingSink::memory();
+        let timed_output = run_live_mcp(project, &transcript, Some(mcp_sink), None);
+        assert_eq!(timed_output, untimed_output, "live rebind timing must leave every MCP reply byte-identical");
+
+        let replies: Vec<Value> = std::str::from_utf8(&untimed_output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), transcript.len());
+        for reply in &replies {
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+        }
+
+        let records = mcp_captured.lock().unwrap().clone();
+        assert_eq!(records.len(), transcript.len());
+        for record in &records {
+            assert_eq!(record.command.as_deref(), Some(REMOVE));
+            assert!(record.ok, "{record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+            assert_eq!(record.clamped_ns, 0, "{record:?}");
+        }
+        assert!(records[0].details.post_edit_inspect_ns > 0, "a rebind's default inspection is post-edit inspection: {:?}", records[0]);
+        assert_eq!(records[1].details.post_edit_inspect_ns, 0, "a compact rebind inspects nothing: {:?}", records[1]);
+        assert_record_identity(&records);
     }
 
     /// Cached catalog requests and deferred edits answer the same with timing on and off. The
