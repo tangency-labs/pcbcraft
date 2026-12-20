@@ -251,7 +251,8 @@ impl RuleSet {
     fn validate_fields(&self) -> Result<(), String> {
         let required = self.required_format();
         if self.format != required {
-            return Err(format!("Rule set format \"{}\" does not match the rules; expected {required}.", self.format));
+            let reason = if required == NET_FORMAT { " for scope.nets" } else { "" };
+            return Err(format!("Rule set format \"{}\" does not match the rules; expected {required}{reason}.", self.format));
         }
         if self.source_board.is_nil() {
             return Err("A rule set needs the ID of the board it came from.".into());
