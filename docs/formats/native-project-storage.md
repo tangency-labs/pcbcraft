@@ -844,9 +844,9 @@ accepted `measure` (`value` and `limit` in nanometres, or numbers of spokes for 
 `edge_clearance` `crosses: true` when the copper crossed the Board Outline),
 the position `at` and the `reason`. `measure` is omitted for kinds that measure nothing. A record
 may name objects that are no longer on the board; the design check reports it as stale. Format 97
-accepts every format 95 record, each optional, hatched zones, readable text, pair members, parallel run limits and QR codes included, and
+accepts every format 95 record and reference-only dimensions, each optional, hatched zones, readable text, pair members, parallel run limits and QR codes included, and
 requires a nonempty array. Every other header refuses the array, even an empty one. The writer checks for waivers first. Builds whose newest
-board format is 95 or lower report such a board as saved by a newer release, and removing the last
+board format is 96 or lower report such a board as saved by a newer release, and removing the last
 waiver returns the board to the format its other records need.
 
 ### Straight-via teardrop intents
