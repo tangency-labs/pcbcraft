@@ -440,89 +440,6 @@ fn read_only_sessions_inspect_but_do_not_edit_rules() {
     assert!(matches!(reader.apply(CREATE, &params), Err(CommandError::OutOfScope { .. })));
 }
 
-/// Null scope terms, positional arrays and object kinds are refused on create, update, parameter
-/// checking and native decode without mutating the project or weakening class guards.
-#[test]
-fn explicit_null_selectors_and_positional_arrays_are_refused() {
-    let mut session = board_fixture();
-    let board = board_id(&session);
-    let power = class(&mut session, "Power");
-    let rule = create(&mut session, definition("Power clearance", "clearance_nm", json!({"boards":[board],"net_classes":[power]}), 400_000));
-    let saved = session.snapshot().unwrap();
-    let create_cmd = crate::command(CREATE).unwrap();
-    let update_cmd = crate::command(UPDATE).unwrap();
-
-    let mut bad_definitions = vec![
-        definition("Null boards", "clearance_nm", json!({"boards":null}), 100_000),
-        definition("Null classes", "clearance_nm", json!({"net_classes":null}), 100_000),
-        definition("Null both", "clearance_nm", json!({"boards":null,"net_classes":null}), 100_000),
-        definition("Board with null classes", "clearance_nm", json!({"boards":[board],"net_classes":null}), 100_000),
-        definition("Null boards with class", "clearance_nm", json!({"boards":null,"net_classes":[power]}), 100_000),
-        json!(["Positional draft", "clearance_nm", {}, 100_000, 0, {"live":true,"full":true}]),
-        definition("Positional scope nulls", "clearance_nm", json!([null, null]), 100_000),
-        definition("Positional scope board", "clearance_nm", json!([[board], null]), 100_000),
-        definition("Positional scope class", "clearance_nm", json!([null, [power]]), 100_000),
-        definition("Positional scope both", "clearance_nm", json!([[board], [power]]), 100_000),
-    ];
-    let mut array_enabled = definition("Positional enabled", "clearance_nm", json!({}), 100_000);
-    array_enabled["enabled"] = json!([true, false]);
-    bad_definitions.push(array_enabled);
-    let mut object_kind = definition("Object kind", "clearance_nm", json!({}), 100_000);
-    object_kind["kind"] = json!({"clearance_nm":null});
-    bad_definitions.push(object_kind);
-
-    for bad in bad_definitions {
-        let create_params = json!({"expected_revision":session.revision(),"definition":bad});
-        assert!(matches!(crate::check_params(create_cmd, &create_params), Err(CommandError::InvalidParams(_))), "{bad}");
-        assert!(matches!(session.apply(CREATE, &create_params), Err(CommandError::InvalidParams(_))), "{bad}");
-        let update_params = json!({"expected_revision":session.revision(),"rule":rule,"definition":bad});
-        assert!(matches!(crate::check_params(update_cmd, &update_params), Err(CommandError::InvalidParams(_))), "{bad}");
-        assert!(matches!(session.apply(UPDATE, &update_params), Err(CommandError::InvalidParams(_))), "{bad}");
-        assert!(Arc::ptr_eq(&saved, &session.snapshot().unwrap()));
-    }
-    // The failed null-class update left the class reference and removal guard intact.
-    assert!(edit(&mut session, crate::net_classes::REMOVE, json!({"class":power})).unwrap_err().to_string().contains(&rule.to_string()));
-    assert!(Arc::ptr_eq(&saved, &session.snapshot().unwrap()));
-
-    // Native project decoding refuses explicit nulls and positional arrays for record, rule, scope and enabled.
-    let documents = encode_documents(saved).unwrap();
-    let entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
-    let refuse_entry = |mutated: Value| {
-        let mut changed = documents.clone();
-        changed.insert(ENTRY_POINT.to_owned(), serde_json::to_vec(&mutated).unwrap());
-        assert!(!decode_documents(&changed).unwrap_err().is_empty());
-    };
-    for bad_scope in [
-        json!({"nets":null}),
-        json!({"nets":[Uuid::from_u128(9)]}),
-        json!({"boards":null}),
-        json!({"net_classes":null}),
-        json!({"boards":[board],"net_classes":null}),
-        json!({"boards":null,"net_classes":[power]}),
-        json!([null, null]),
-        json!([[board], [power]]),
-    ] {
-        let mut mutated = entry.clone();
-        mutated["design_rules"]["rules"][0]["scope"] = bad_scope;
-        refuse_entry(mutated);
-    }
-    let mut bad_kind = entry.clone();
-    bad_kind["design_rules"]["rules"][0]["kind"] = json!({"clearance_nm":null});
-    refuse_entry(bad_kind);
-
-    let mut bad_enabled = entry.clone();
-    bad_enabled["design_rules"]["rules"][0]["enabled"] = json!([true, false]);
-    refuse_entry(bad_enabled);
-
-    let mut bad_rule = entry.clone();
-    bad_rule["design_rules"]["rules"][0] = json!([rule, 1, "Positional", "clearance_nm", {}, 100_000, 0, {"live":true,"full":true}]);
-    refuse_entry(bad_rule);
-
-    let mut bad_record = entry.clone();
-    bad_record["design_rules"] = json!([FORMAT, entry["design_rules"]["rules"]]);
-    refuse_entry(bad_record);
-}
-
 /// A rule with every scope term at its id limit, built directly: geometry checks measure rules
 /// without checking their scopes against the project's catalogs.
 fn wide_rule(id: u128) -> Arc<Rule> {
@@ -681,6 +598,89 @@ fn omitted_entry_bytes_meet_the_exact_document_limits() {
     assert!(check_omitted_entry_bytes(&documents, 6).unwrap_err().contains("total size limit"));
 }
 
+/// Null scope terms, positional arrays and object kinds are refused on create, update, parameter
+/// checking and native decode without mutating the project or weakening class guards.
+#[test]
+fn explicit_null_selectors_and_positional_arrays_are_refused() {
+    let mut session = board_fixture();
+    let board = board_id(&session);
+    let power = class(&mut session, "Power");
+    let rule = create(&mut session, definition("Power clearance", "clearance_nm", json!({"boards":[board],"net_classes":[power]}), 400_000));
+    let saved = session.snapshot().unwrap();
+    let create_cmd = crate::command(CREATE).unwrap();
+    let update_cmd = crate::command(UPDATE).unwrap();
+
+    let mut bad_definitions = vec![
+        definition("Null boards", "clearance_nm", json!({"boards":null}), 100_000),
+        definition("Null classes", "clearance_nm", json!({"net_classes":null}), 100_000),
+        definition("Null both", "clearance_nm", json!({"boards":null,"net_classes":null}), 100_000),
+        definition("Board with null classes", "clearance_nm", json!({"boards":[board],"net_classes":null}), 100_000),
+        definition("Null boards with class", "clearance_nm", json!({"boards":null,"net_classes":[power]}), 100_000),
+        json!(["Positional draft", "clearance_nm", {}, 100_000, 0, {"live":true,"full":true}]),
+        definition("Positional scope nulls", "clearance_nm", json!([null, null]), 100_000),
+        definition("Positional scope board", "clearance_nm", json!([[board], null]), 100_000),
+        definition("Positional scope class", "clearance_nm", json!([null, [power]]), 100_000),
+        definition("Positional scope both", "clearance_nm", json!([[board], [power]]), 100_000),
+    ];
+    let mut array_enabled = definition("Positional enabled", "clearance_nm", json!({}), 100_000);
+    array_enabled["enabled"] = json!([true, false]);
+    bad_definitions.push(array_enabled);
+    let mut object_kind = definition("Object kind", "clearance_nm", json!({}), 100_000);
+    object_kind["kind"] = json!({"clearance_nm":null});
+    bad_definitions.push(object_kind);
+
+    for bad in bad_definitions {
+        let create_params = json!({"expected_revision":session.revision(),"definition":bad});
+        assert!(matches!(crate::check_params(create_cmd, &create_params), Err(CommandError::InvalidParams(_))), "{bad}");
+        assert!(matches!(session.apply(CREATE, &create_params), Err(CommandError::InvalidParams(_))), "{bad}");
+        let update_params = json!({"expected_revision":session.revision(),"rule":rule,"definition":bad});
+        assert!(matches!(crate::check_params(update_cmd, &update_params), Err(CommandError::InvalidParams(_))), "{bad}");
+        assert!(matches!(session.apply(UPDATE, &update_params), Err(CommandError::InvalidParams(_))), "{bad}");
+        assert!(Arc::ptr_eq(&saved, &session.snapshot().unwrap()));
+    }
+    // The failed null-class update left the class reference and removal guard intact.
+    assert!(edit(&mut session, crate::net_classes::REMOVE, json!({"class":power})).unwrap_err().to_string().contains(&rule.to_string()));
+    assert!(Arc::ptr_eq(&saved, &session.snapshot().unwrap()));
+
+    // Native project decoding refuses explicit nulls and positional arrays for record, rule, scope and enabled.
+    let documents = encode_documents(saved).unwrap();
+    let entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
+    let refuse_entry = |mutated: Value| {
+        let mut changed = documents.clone();
+        changed.insert(ENTRY_POINT.to_owned(), serde_json::to_vec(&mutated).unwrap());
+        assert!(!decode_documents(&changed).unwrap_err().is_empty());
+    };
+    for bad_scope in [
+        json!({"nets":null}),
+        json!({"nets":[Uuid::from_u128(9)]}),
+        json!({"boards":null}),
+        json!({"net_classes":null}),
+        json!({"boards":[board],"net_classes":null}),
+        json!({"boards":null,"net_classes":[power]}),
+        json!([null, null]),
+        json!([[board], [power]]),
+    ] {
+        let mut mutated = entry.clone();
+        mutated["design_rules"]["rules"][0]["scope"] = bad_scope;
+        refuse_entry(mutated);
+    }
+    let mut bad_kind = entry.clone();
+    bad_kind["design_rules"]["rules"][0]["kind"] = json!({"clearance_nm":null});
+    refuse_entry(bad_kind);
+
+    let mut bad_enabled = entry.clone();
+    bad_enabled["design_rules"]["rules"][0]["enabled"] = json!([true, false]);
+    refuse_entry(bad_enabled);
+
+    let mut bad_rule = entry.clone();
+    bad_rule["design_rules"]["rules"][0] = json!([rule, 1, "Positional", "clearance_nm", {}, 100_000, 0, {"live":true,"full":true}]);
+    refuse_entry(bad_rule);
+
+    let mut bad_record = entry.clone();
+    bad_record["design_rules"] = json!([FORMAT, entry["design_rules"]["rules"]]);
+    refuse_entry(bad_record);
+}
+
 /// Discovery, committed contract schemas and parameter checks agree on scope-set bounds and
 /// per-kind value ranges, including last accepted and first refused values for every kind.
 #[test]
@@ -695,6 +695,7 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
     for (cmd_id, cmd) in [(CREATE, create_cmd), (UPDATE, update_cmd)] {
         let contract = crate::command_api::contract_of(&cmd.to_json());
         let published = &contract["params"]["properties"]["definition"];
+        assert_eq!(query_schema()["properties"]["kind"], published["properties"]["kind"]);
         let committed = &snapshot["commands"][cmd_id]["params"]["properties"]["definition"];
         assert_eq!(published, &draft_schema());
         assert_eq!(published, committed);
