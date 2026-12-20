@@ -122,7 +122,8 @@ impl PcbApp {
                 body.source_path = Some(source.0);
             }
             if let Some(r) = &mut body.rotation_mdeg {
-                (r.x, r.y, r.z) = (inverse(r.x), inverse(r.y), inverse(r.z));
+                let imported = pcbcraft_engine::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z }.inverse();
+                (r.x, r.y, r.z) = (imported.x, imported.y, imported.z);
             }
         }
         self.library_editors.edit(
@@ -219,11 +220,6 @@ impl PcbApp {
     }
 }
 
-/// Imported rotations use the inverse of the native editor convention.
-fn inverse(angle: u32) -> u32 {
-    (360_000 - angle % 360_000) % 360_000
-}
-
 /// A single-model chooser must never discard additional imported bodies or transforms.
 fn project_binding(fp: &FootprintDefinition, inv: &sources::inventory::Inventory) -> Result<(String, Option<Alignment>), String> {
     let [body] = fp.imported_body_models.as_slice() else {
@@ -244,8 +240,9 @@ fn project_binding(fp: &FootprintDefinition, inv: &sources::inventory::Inventory
         .find(|a| Some(&a.id) == body.asset.as_ref())
         .and_then(|asset| inv.entries().filter_map(|e| e.item.model()).find(|m| m.geometry.sha256 == asset.sha256))
         .map_or_else(|| "unresolved".to_owned(), |m| label(&m.reference()));
-    let rotation_mdeg =
-        body.rotation_mdeg.map(|r| pcbcraft_engine::library::parts::RotationMdeg { x: inverse(r.x), y: inverse(r.y), z: inverse(r.z) });
+    // Imported bodies store the inverse of the native rotation; a compound turn needs the whole
+    // inverse rotation, not each angle negated, or the preview and the board disagree.
+    let rotation_mdeg = body.rotation_mdeg.map(|r| pcbcraft_engine::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z }.inverse());
     Ok((selected, Some(Alignment { offset: body.offset, rotation_mdeg })))
 }
 
@@ -266,6 +263,30 @@ mod tests {
         let (choice, alignment) = project_binding(&fp, &inv).unwrap();
         assert_eq!(choice, "unresolved");
         assert_eq!(alignment.unwrap().offset.unwrap().z_nm, 250_000);
+    }
+
+    /// An imported body turned about all three axes previews in the chooser with the same
+    /// orientation the 3D board view gives it: the transpose of its stored angles' rotation.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn compound_imported_rotation_previews_as_the_board_places_it() {
+        let board = r#"(kicad_pcb (version 20260206)
+            (footprint "Test:Part" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+                (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+                (model "absent.step" (rotate (xyz 20 30 40)))))"#;
+        let project = pcbcraft_engine::kicad_import::board::import_standalone_with_assets("Body", board, &mut |_| None).unwrap().project;
+        let inv = sources::inventory::Inventory::for_browser(&project).unwrap();
+        let fp = inv.entries().find_map(|entry| entry.item.footprint()).unwrap();
+        let stored = fp.imported_body_models[0].rotation_mdeg.unwrap();
+        let stored = pcbcraft_engine::library::parts::RotationMdeg { x: stored.x, y: stored.y, z: stored.z };
+        let board_axes = crate::model_preview::geometry::alignment_transform(Some(Alignment { offset: None, rotation_mdeg: Some(stored) })).axes;
+        let (_, alignment) = project_binding(&fp, &inv).unwrap();
+        let preview_axes = crate::model_preview::geometry::alignment_transform(alignment).axes;
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((preview_axes[i][j] - board_axes[j][i]).abs() < 1e-4, "{preview_axes:?} vs transpose of {board_axes:?}");
+            }
+        }
     }
 
     #[test]
