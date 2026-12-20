@@ -43800,7 +43800,11 @@
               "layers",
               "properties",
               "selection_filters",
-              "preview"
+              "preview",
+              "net_inspector",
+              "comments",
+              "pour_inspector",
+              "browser"
             ],
             "type": "string"
           },
@@ -44301,7 +44305,9 @@
               "nets",
               "comments",
               "properties",
-              "selection_filters"
+              "selection_filters",
+              "layers",
+              "pours"
             ],
             "type": "string"
           },
