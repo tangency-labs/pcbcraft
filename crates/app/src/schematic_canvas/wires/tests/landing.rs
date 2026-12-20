@@ -57,8 +57,9 @@ fn a_dragged_part_connects_to_the_pin_it_is_dropped_on() {
     let mut h = parts(&[(0, 0), (8, 8)], &[]);
     let before = h.state().session.snapshot().unwrap();
     drag_onto_first(&mut h, (8, 8));
-    let marks = h.state().views.active.schematic.preview_cache.landing().unwrap();
-    assert_eq!(marks, (vec![grid(4, 0)], vec![]));
+    let marks = h.state().views.active.schematic.preview_cache.candidate().unwrap();
+    assert_eq!(marks.connects, [grid(4, 0)]);
+    assert!(marks.joins.is_empty());
     assert!(!joined(&h), "nothing is connected before the drop");
     drop_at(&mut h, grid(8, 0));
     assert!(matches!(h.state().dialog, Dialog::None));
@@ -75,7 +76,7 @@ fn joining_two_nets_is_reviewed_first() {
         let mut h = parts(&[(0, 0), (8, 8)], &[(0, 2), (1, 1)]);
         let before = h.state().session.snapshot().unwrap();
         drag_onto_first(&mut h, (8, 8));
-        let (_, joins) = h.state().views.active.schematic.preview_cache.landing().unwrap();
+        let joins = h.state().views.active.schematic.preview_cache.candidate().unwrap().joins.clone();
         assert_eq!(joins.len(), 1);
         assert_eq!(joins[0].0, grid(4, 0));
         drop_at(&mut h, grid(8, 0));

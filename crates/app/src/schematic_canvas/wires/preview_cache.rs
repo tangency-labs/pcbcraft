@@ -90,10 +90,10 @@ impl PreviewCache {
         self.hits
     }
 
-    /// The marks of the last candidate: pins that connect, then pins that join nets.
+    /// The last candidate, with its marks for landing pins.
     #[cfg(test)]
-    pub(crate) fn landing(&self) -> Option<(Vec<Point>, Vec<(Point, String)>)> {
-        self.preview.as_ref().map(|candidate| (candidate.connects.clone(), candidate.joins.clone()))
+    pub(crate) fn candidate(&self) -> Option<&Candidate> {
+        self.preview.as_ref()
     }
 
     #[cfg(test)]
