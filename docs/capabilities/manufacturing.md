@@ -148,3 +148,13 @@ Gerber and drill package from unsaved settings or from a saved recipe. Run a sav
 identify the captured project and creation time in their Gerber headers and record
 provenance and DRC freshness (`clean`, `failed`, or `stale`) metadata. The
 Manufacturing reviewer recognizes packages with selected outputs and checks the files they include.
+
+On supported local Linux filesystems, save the recipe and choose **Output Setup → Publish as folder…**.
+Choose a parent folder outside the open project. The app
+[publishes the captured run](../design/multiboard-assembly-and-outputs.md#publishing-a-captured-run-as-a-folder)
+to `<chosen folder>/<file stem>`. If a package is already there, you can confirm **Replace**.
+Only an intact package for the same project, board and recipe can be replaced.
+
+On Windows and macOS the action is disabled because the app cannot publish a folder atomically
+while protecting file permissions. The web app omits the action. **Generate ZIP** remains available
+on all platforms.
