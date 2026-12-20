@@ -22,6 +22,10 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Edge pairs one board import may compare while repairing outlines. Zones that need a repair after
+/// that are left out, as they would be without one.
+const MAX_REPAIR_PAIRS: usize = 4_000_000;
+
 /// Transfer eligible zones as native outlines, allocating the zone and vertex capacity to solid
 /// zones before hatched ones. Promote their net identities in a single graph
 /// pass. An unsupported record leaves no partial layer expansion or persistent net. `record_ids` names
@@ -47,6 +51,7 @@ pub(super) fn import(
     let mut pending = Vec::new();
     let mut count = 0;
     let mut vertices = 0;
+    let mut repair_pairs = MAX_REPAIR_PAIRS;
     // Solid zones claim the native capacity first, so hatched zones earlier in the file cannot
     // displace copper that imported before hatches were supported. The stored order is by ID.
     let solid_first = source.iter().filter(|record| record.hatch.is_none()).chain(source.iter().filter(|record| record.hatch.is_some()));
@@ -90,7 +95,8 @@ pub(super) fn import(
         };
         if holes.is_empty()
             && zones::validate_outline(&points).is_err()
-            && let Some(trimmed) = trim_small_loops(&points, options.min_width_nm).filter(|points| zones::validate_outline(points).is_ok())
+            && let Some(trimmed) =
+                trim_small_loops(&points, options.min_width_nm, &mut repair_pairs).filter(|points| zones::validate_outline(points).is_ok())
         {
             points = trimmed;
             report.note(&format!("{}: outline crossed itself within its minimum fill width; the small loop was trimmed", record.label));
@@ -318,50 +324,87 @@ fn cached_region(zone: &SourceZone, layer: &str) -> Result<(Regions, bool), Stri
     Ok((material, normalized.into_iter().any(|collapsed| collapsed)))
 }
 
+/// An axis-aligned bounding box in nanometres.
+#[derive(Clone, Copy)]
+struct Extent {
+    min: Point,
+    max: Point,
+}
+
+impl Extent {
+    fn at(point: Point) -> Self {
+        Self { min: point, max: point }
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            min: Point { x_nm: self.min.x_nm.min(other.min.x_nm), y_nm: self.min.y_nm.min(other.min.y_nm) },
+            max: Point { x_nm: self.max.x_nm.max(other.max.x_nm), y_nm: self.max.y_nm.max(other.max.y_nm) },
+        }
+    }
+
+    /// The longer side of the box.
+    fn span(self) -> i64 {
+        (self.max.x_nm - self.min.x_nm).max(self.max.y_nm - self.min.y_nm)
+    }
+}
+
 /// Remove the spikes and self-crossing loops of a zone outline that fit in a `limit` square, such
 /// as two nearby corners placed in the wrong order. Copper that narrow can't hold the zone's
-/// minimum fill width. Returns `None` when a larger loop or an overlapping edge remains.
-fn trim_small_loops(points: &[Point], limit: i64) -> Option<Vec<Point>> {
-    let fits = |points: &[Point]| {
-        let span = |axis: fn(&Point) -> i64| points.iter().map(axis).max().zip(points.iter().map(axis).min()).is_some_and(|(a, b)| a - b <= limit);
-        span(|p| p.x_nm) && span(|p| p.y_nm)
-    };
-    let mut ring = points.to_vec();
+/// minimum fill width. Each remaining corner keeps the extent of what was removed at it, so an
+/// excursion drawn in short steps is measured as a whole. Returns `None` when a larger loop or an
+/// overlapping edge remains, when `limit` is zero, or when `pairs`, the edge comparisons left for
+/// this board, runs out.
+fn trim_small_loops(points: &[Point], limit: i64, pairs: &mut usize) -> Option<Vec<Point>> {
+    if limit <= 0 {
+        return None;
+    }
+    let bounds = |corners: &mut dyn Iterator<Item = Extent>| corners.reduce(Extent::join);
+    let mut ring: Vec<_> = points.iter().map(|&point| (point, Extent::at(point))).collect();
     // Every pass removes at least one corner.
     for _ in 0..points.len() {
         let count = ring.len();
         if count < 3 {
             return None;
         }
+        *pairs = pairs.checked_sub(count * count / 2)?;
         let spike = (0..count).find(|&i| {
-            let (a, b, c) = (ring[(i + count - 1) % count], ring[i], ring[(i + 1) % count]);
+            let (a, b, c) = (ring[(i + count - 1) % count].0, ring[i].0, ring[(i + 1) % count].0);
             let dot = i128::from(b.x_nm - a.x_nm) * i128::from(c.x_nm - b.x_nm) + i128::from(b.y_nm - a.y_nm) * i128::from(c.y_nm - b.y_nm);
             turn(a, b, c) == 0 && dot <= 0
         });
         if let Some(index) = spike {
-            let tip = ring.remove(index);
-            let nearest = [ring[(index + count - 2) % (count - 1)], ring[index % (count - 1)]];
-            if !nearest.iter().any(|&neighbor| fits(&[tip, neighbor])) {
+            let (tip, removed) = ring.remove(index);
+            let nearest = [(index + count - 2) % (count - 1), index % (count - 1)]
+                .into_iter()
+                .min_by_key(|&neighbor| Extent::at(tip).join(Extent::at(ring[neighbor].0)).span())?;
+            ring[nearest].1 = ring[nearest].1.join(removed);
+            if ring[nearest].1.span() > limit {
                 return None;
             }
             continue;
         }
         let crossing = (0..count).find_map(|i| {
             let last = if i == 0 { count - 1 } else { count };
-            (i + 2..last).find_map(|j| Some((i, j, crossing(ring[i], ring[i + 1], ring[j], ring[(j + 1) % count])?)))
+            (i + 2..last).find_map(|j| Some((i, j, crossing(ring[i].0, ring[i + 1].0, ring[j].0, ring[(j + 1) % count].0)?)))
         });
-        let Some((i, j, at)) = crossing else { return Some(ring) };
-        let inner: Vec<_> = std::iter::once(at).chain(ring[i + 1..=j].iter().copied()).collect();
-        let outer: Vec<_> = std::iter::once(at).chain(ring[j + 1..].iter().copied()).chain(ring[..=i].iter().copied()).collect();
-        ring = match (fits(&inner), fits(&outer)) {
-            (true, false) => outer,
-            (false, true) => inner,
+        let Some((i, j, at)) = crossing else { return Some(ring.into_iter().map(|(point, _)| point).collect()) };
+        let inner = ring[i + 1..=j].to_vec();
+        let outer: Vec<_> = ring[j + 1..].iter().chain(&ring[..=i]).copied().collect();
+        let small = |side: &[(Point, Extent)]| {
+            bounds(&mut side.iter().map(|&(point, _)| Extent::at(point)).chain([Extent::at(at)])).is_some_and(|all| all.span() <= limit)
+        };
+        let (kept, removed) = match (small(&inner), small(&outer)) {
+            (true, false) => (outer, inner),
+            (false, true) => (inner, outer),
             _ => return None,
         };
-        ring.dedup();
-        if ring.len() > 1 && ring.first() == ring.last() {
-            ring.pop();
+        let removed = bounds(&mut removed.iter().map(|&(_, extent)| extent).chain([Extent::at(at)]))?;
+        if removed.span() > limit {
+            return None;
         }
+        // A corner on the crossing itself becomes a zero-length spike, which the next pass folds in.
+        ring = std::iter::once((at, removed)).chain(kept).collect();
     }
     None
 }
@@ -404,26 +447,76 @@ mod tests {
         points.iter().map(|&(x, y)| Point { x_nm: x * 10_000, y_nm: y * 10_000 }).collect()
     }
 
+    fn trim(points: &[Point], limit: i64) -> Option<Vec<Point>> {
+        trim_small_loops(points, limit, &mut MAX_REPAIR_PAIRS.clone())
+    }
+
     /// Corners placed out of order leave a spike or a small bow tie, and only that is removed.
     #[test]
     fn small_outline_loops_are_trimmed_and_larger_ones_refused() {
         // The last edge runs back along the first corner's diagonal.
         let spike = ring(&[(407, 421), (407, 542), (368, 581), (368, 680), (507, 680), (507, 420), (408, 420), (406, 422)]);
-        let trimmed = trim_small_loops(&spike, 250_000).unwrap();
+        let trimmed = trim(&spike, 250_000).unwrap();
         assert_eq!(trimmed, spike[..7]);
         assert!(zones::validate_outline(&spike).is_err() && zones::validate_outline(&trimmed).is_ok());
 
         // Two corners near the origin are swapped, so the closing edges cross.
         let bow = ring(&[(0, 1), (300, 0), (300, 200), (0, 200), (0, 0), (1, 1)]);
         assert!(zones::validate_outline(&bow).is_err());
-        let trimmed = trim_small_loops(&bow, 250_000).unwrap();
+        let trimmed = trim(&bow, 250_000).unwrap();
         assert!(zones::validate_outline(&trimmed).is_ok());
         for corner in &bow[1..4] {
             assert!(trimmed.contains(corner));
         }
-        assert!(trim_small_loops(&bow, 0).is_none());
+        assert!(trim(&bow, 0).is_none());
 
         let figure_eight = ring(&[(0, 0), (300, 200), (300, 0), (0, 200)]);
-        assert!(trim_small_loops(&figure_eight, 250_000).is_none());
+        assert!(trim(&figure_eight, 250_000).is_none());
+    }
+
+    /// A spike drawn out and back in short steps counts by its full length, not by each step.
+    #[test]
+    fn a_segmented_retrace_is_measured_as_a_whole() {
+        // One unit is 0.01 mm. The spike leaves the top left corner upwards in `steps` of 0.1 mm.
+        let outline = |steps: i64| {
+            let spike = (1..=steps).chain((0..steps).rev()).map(|step| (0, -10 * step));
+            ring(&std::iter::once((0, 0)).chain(spike).chain([(300, 0), (300, 200), (0, 200)]).collect::<Vec<_>>())
+        };
+        let rectangle = ring(&[(0, 0), (300, 0), (300, 200), (0, 200)]);
+        assert_eq!(trim(&outline(1), 100_000).unwrap().len(), 4);
+        assert_eq!(trim(&outline(10), 100_000), None, "a 1 mm retrace is wider than 0.1 mm");
+        assert_eq!(trim(&outline(10), 999_999), None);
+        let trimmed = trim(&outline(10), 1_000_000).unwrap();
+        assert!(trimmed.len() == 4 && rectangle.iter().all(|corner| trimmed.contains(corner)));
+        // The same holds wherever the outline starts.
+        for start in 0..outline(10).len() {
+            let mut rotated = outline(10);
+            rotated.rotate_left(start);
+            assert_eq!(trim(&rotated, 100_000), None, "start {start}");
+            assert_eq!(trim(&rotated, 1_000_000).map(|ring| ring.len()), Some(4), "start {start}");
+        }
+    }
+
+    /// A chain of small bow ties is refused once its whole length exceeds the limit.
+    #[test]
+    fn a_chain_of_small_loops_is_measured_as_a_whole() {
+        let chain = |loops: i64| {
+            let side = |step: i64, flip: i64| (if (step + flip) % 2 == 0 { 0 } else { 10 }, -10 * step);
+            let out = (0..=loops).map(|step| side(step, 0));
+            let back = (0..=loops).rev().map(|step| side(step, 1));
+            ring(&out.chain(back).chain([(300, 0), (300, 200), (0, 200)]).collect::<Vec<_>>())
+        };
+        assert!(trim(&chain(8), 200_000).is_none());
+    }
+
+    /// Without a minimum width nothing is repaired, and a spent budget stops further repairs.
+    #[test]
+    fn repairs_need_a_width_and_a_budget() {
+        let doubled = ring(&[(0, 0), (0, 0), (300, 0), (300, 200), (0, 200)]);
+        assert!(trim(&doubled, 0).is_none());
+        assert_eq!(trim(&doubled, 1).unwrap().len(), 4);
+        let mut pairs = 20;
+        assert!(trim_small_loops(&doubled, 1, &mut pairs).is_some());
+        assert!(trim_small_loops(&doubled, 1, &mut pairs).is_none());
     }
 }
