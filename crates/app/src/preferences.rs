@@ -1724,6 +1724,33 @@ pub(crate) fn supplementary_shortcut_rows(
     }
 }
 
+pub(crate) const BROWSER_SHORTCUT_HELP: &str = "In a browser, use L then Scope → Global, Analyze → Measure, and Capture → Modify → Find and Replace… instead. \
+     The address bar, browser tools and AltGr text input can take those shortcuts.";
+
+/// Read-only default bindings per platform, so the browser column never offers a chord the
+/// page cannot receive.
+fn platform_defaults(ui: &mut Ui) {
+    ui.collapsing("Platform defaults and limits", |ui| {
+        ui.label("Windows and Linux use Ctrl. macOS uses Cmd. Browsers accept Ctrl or Cmd when the page receives the key.");
+        ui.label(BROWSER_SHORTCUT_HELP);
+        ui.label("AltGr types characters such as @, € and ł. Layouts, system shortcuts and browser extensions can change delivery.");
+        ui.label("These are simulated defaults, not hardware results. Library Editors means Symbol and Footprint; courtyard is Footprint only.");
+        let defaults = crate::keymap::Keymap::default();
+        for spec in crate::keymap::SHORTCUTS.iter().filter(|spec| !spec.defaults.is_empty()) {
+            let desktop = defaults.labels(spec.id, false, false).collect::<Vec<_>>().join(" / ");
+            let mac = defaults.labels(spec.id, true, false).collect::<Vec<_>>().join(" / ");
+            let browser = if defaults.labels(spec.id, false, true).next().is_none() {
+                "unavailable"
+            } else if spec.id == crate::keymap::FILE_SAVE {
+                "library export only"
+            } else {
+                "same keys"
+            };
+            ui.label(format!("{} · {} — Windows/Linux: {desktop}; Mac: {mac}; browser: {browser}", spec.section, spec.label));
+        }
+    });
+}
+
 /// Stop recording when the visible page leaves global search. Probes only count matches;
 /// they must not clear the local filter or interrupt a recording.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
@@ -1741,6 +1768,7 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     let query = settings::search_query(ui);
     if !searching {
         settings::heading(ui, "Shortcuts", "Click a shortcut to rebind it. Esc cancels recording.");
+        platform_defaults(ui);
     }
     let mut matched = data.keymap.page(ui, searching, &query);
     // Fixed keys follow the local filter too; global search filters them through the rows.
@@ -1775,6 +1803,13 @@ fn library_page(ui: &mut Ui, data: &mut PageData<'_>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_measure_help_names_the_analyze_tab() {
+        // Board ribbon index 2 dispatches to board_analyze_tab.
+        let path = format!("{} → Measure", crate::BOARD_RIBBON_TABS[2]);
+        assert!(super::BROWSER_SHORTCUT_HELP.contains(&path));
+    }
+
     /// Showing a grid from outside the window keeps it showing after Cancel, even when the
     /// window had already chosen the style the grid now shows in.
     #[test]

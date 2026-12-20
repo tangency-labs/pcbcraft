@@ -2875,8 +2875,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             return Err(format!("{ENTRY_POINT}: component {} has an invalid definition identity", component.id));
         }
         if used.insert(path.clone()) {
-            let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V11)?;
+            let value = parse_pinned_symbol(documents, &path)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -2973,8 +2972,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
                 if !is_document_path(&symbol_path) {
                     return Err(fail("invalid symbol identity".into()));
                 }
-                let value: serde_json::Value = parse(documents, &symbol_path)?;
-                refuse_newer_format(&symbol_path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V11)?;
+                let value = parse_pinned_symbol(documents, &symbol_path)?;
                 let definition = crate::library::read_saved_copy(value).map_err(|error| format!("{symbol_path}: {error}"))?;
                 if (definition.library.as_str(), definition.id.as_str(), definition.revision()) != (key.0.as_str(), key.1.as_str(), key.2) {
                     return Err(format!("{symbol_path}: saved symbol identity does not match its file name"));
@@ -3444,9 +3442,14 @@ fn check_project_field(format: &str, field: &str, required: bool, present: bool)
 }
 
 /// Parse a required document and keep its filename in syntax and schema errors.
-fn parse<T: serde::de::DeserializeOwned>(documents: &Documents, path: &str) -> Result<T, String> {
+fn parse_pinned_symbol(documents: &Documents, path: &str) -> Result<serde_json::Value, String> {
     let bytes = documents.get(path).ok_or_else(|| format!("{path}: missing project document"))?;
-    serde_json::from_slice(bytes).map_err(|error| format!("{path}: {error}"))
+    let value = crate::library::parse_symbol_json(bytes).or_else(|error| {
+        refuse_newer_tag(path, bytes, crate::library::SWAP_GROUP_FORMAT)?;
+        Err(format!("{path}: {error}"))
+    })?;
+    refuse_newer_format(path, value["format"].as_str().unwrap_or_default(), crate::library::SWAP_GROUP_FORMAT)?;
+    Ok(value)
 }
 
 /// The end of the error for a document that nothing in the project reads, after its path and `: `.

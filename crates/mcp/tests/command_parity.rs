@@ -316,6 +316,17 @@ impl Coverage {
             let inspect = matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | CaptureEdit | PreparedClipboard { .. });
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
+                Payload("draft") if id == "library.generate_symbol_from_pin_table" => {
+                    let (mut headless, mut live) = pair.replies("engine.execute", &request);
+                    // Each new symbol gets a fresh authoring ID. Compare everything else.
+                    for reply in [&mut headless, &mut live] {
+                        let item = engine::authoring::Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+                        assert!(item.id.starts_with("item-"));
+                        reply["item"]["id"] = json!("<new-symbol>");
+                    }
+                    assert_eq!(headless, live, "{id} reply");
+                    (headless, None)
+                }
                 Payload(payload @ ("radius_route" | "guide_route")) => {
                     let (mut headless, mut live) = pair.replies("engine.execute", &request);
                     // A dry run allocates a disposable arc UUID. Compare every geometric and
@@ -577,6 +588,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("library.available_revisions", Read, json!({})),
             ("library.check_land_pattern_deviation", Payload("report"), land_pattern_check),
             ("library.generate_land_pattern_footprint", Payload("item"), land_pattern_footprint),
+            ("library.generate_symbol_from_pin_table", Payload("draft"), json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"})),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
             ("library.review_package_map", Payload("packages"), json!({"record":review_part,"package":"0402"})),
@@ -836,6 +848,7 @@ fn board_cases(coverage: &mut Coverage) {
                 }),
             ),
             ("pcb.board_statistics", Payload("statistics"), json!({"board":board,"format":"csv"})),
+            ("pcb.board_mass", Payload("mass"), json!({"board":board,"laminate_density_kg_m3":1900})),
         ],
     );
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();

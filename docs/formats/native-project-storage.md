@@ -165,8 +165,10 @@ authored library items go through publication of a new revision.
 The project entry point and native library authoring use fixed current write
 formats for [symbols](../libraries/symbol-schema.md),
 [footprints](../libraries/footprint-schema.md) and [parts](../libraries/part-schema.md).
-Placing a version-5 symbol in an older project adopts the folder and occurrence
-metadata in the placement edit. Portable board setup exports use
+Placing a version-5 or later symbol, including a version-12 symbol with swap
+groups, in an older project adopts any missing folder, occurrence and numeric
+allocation metadata as part of the placement edit. Existing pinned symbols keep
+their format and revision. Portable board setup exports use
 [`pcbcraft-setup-profile/6`](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles).
 Standalone reusable schematic blocks use `.pcblock` files with format
 [`pcbcraft-block/1`](../schematic/reusable-blocks.md), wrapping native
@@ -1539,12 +1541,15 @@ All appearances of the same part terminal share the selection. Omission uses the
 primary function. Empty, null, duplicate or unresolved records are refused; at
 most 4,096 selections may be stored per project.
 
-Projects can pin version-5 symbols with or without an explicit selection.
+Projects can pin version-5 or later symbols, including version-12 symbols with
+swap groups, with or without an explicit selection.
 Project/62 composes with part-group memberships and assembly
 profiles without changing board, sheet, or instance document headers. Placing a
-version-5 symbol and changing pin functions require current storage; neither edit
-migrates projects. Pin function Preview and Apply both reject a changed selection
-that would exceed the native document size limits. A rejected edit does not
+version-5 or later symbol adopts missing storage metadata in the same edit; no
+separate migration command is needed and existing pinned symbols are not rewritten.
+Changing a pin function requires that the project already have current storage.
+Pin function Preview and Apply both reject a changed selection that would exceed
+the native document size limits. A rejected edit does not
 advance the revision or add an undo step. Single-document diagnostic export
 refuses choices rather than omitting them.
 
@@ -2601,7 +2606,9 @@ looks for abandoned entries in the background; this is separate from recovery of
 interrupted saves.
 The API's default store is `PCBCRAFT_RECOVERY_DIR` when set, else `recovery` under
 `%LOCALAPPDATA%\PCBcraft`, `~/Library/Application Support/PCBcraft` or
-`$XDG_DATA_HOME/pcbcraft` (`~/.local/share/pcbcraft`). The browser has no store.
+`$XDG_DATA_HOME/pcbcraft` (`.local/share/pcbcraft` in the home folder when unset). The browser keeps the
+same format in its local storage instead ([browser
+recovery](#browser-recovery-of-unsaved-work)).
 
 A host that attaches a recorder gives each editing session its own entry,
 named by the project UUID, the process and a time stamp so two sessions never
@@ -2725,8 +2732,9 @@ recovered session successfully saves.
 
 ### Opening abandoned work
 
-On desktop, **Recover unsaved work** appears on startup when the scan finds
-entries, and is available from Home before opening a project. The offer lists
+On desktop and in the browser, **Recover unsaved work** appears on startup when
+the scan finds entries, and is available from Home before opening a project.
+The browser lists the entries in its local storage that no open tab holds. The offer lists
 entry IDs and the latest snapshot or journal modification time, not the
 revision of a saved project. It does not decode projects or list entries whose
 locks are held or missing. **Keep for later** leaves the store alone. **Recover**
@@ -2744,7 +2752,16 @@ and can be retried. See [headless recovery](../automation/headless-mcp.md#headle
 MCP access. Desktop startup and the recovery dialog use the same command IDs
 locally (`project.recovery_list`, `project.recover`, and
 `project.recovery_discard`). Connected MCP cannot call them on the desktop.
-The browser does not open recovery entries.
+
+The browser offer uses the same dialog and wording. Saving in the browser is a
+download, which never confirms that the project was kept, so a recovered
+entry is removed instead once the tab's own recovery entry holds the recovered
+project: the work is then kept once, in the new entry. Until then, and when the
+tab cannot write its own entry, the source stays while the project remains open
+(and if the tab closes or crashes), and is removed if the project is closed or
+replaced after **Don't Save**. **Discard** removes every key of the selected
+entry. Another tab cannot recover or discard an entry while this tab has it
+open.
 
 ### Recovery snapshots and timed saves
 
@@ -2798,6 +2815,90 @@ during any save. The Saving page activates its changes only on **Apply** or **OK
 Both settings are personal preferences, also set by `app.set_preferences`, and
 are never stored in the project ([live preferences](../mcp.md#preferences-and-external-updates)).
 The CLI and headless MCP do not record unsaved work yet.
+
+### Browser recovery of unsaved work
+
+The browser build has no Recovery snapshots setting: while the open project
+differs from its last real save, each tab keeps one recovery entry in the
+page's local storage (`localStorage`). The entry is named by the project UUID,
+a random token for the tab and a time stamp, so tabs and projects never share
+one. It uses the desktop format above. Local storage cannot append to a value,
+so the journal is split into one key per frame; Base64 text holds the bytes:
+
+| Key | Contents |
+|---|---|
+| `pcbcraft.recovery/<id>.time` | Unix seconds of the entry's last change, written first |
+| `pcbcraft.recovery/<id>.pc` | The snapshot, the same bytes as a desktop `<id>.pc` (Deflate-packed) |
+| `pcbcraft.recovery/<id>.journal` | The version line and header frame |
+| `pcbcraft.recovery/<id>.journal.<n>` | Record frame `n`, from 0 |
+
+The header followed by the records in order is a desktop `<id>.journal`, and
+recovery replays it with the same code, stopping at the first torn, damaged or
+inconsistent record with the last complete state.
+
+**Cadence.** On the first frame after a change, the tab records the project as
+the result of the newest edit; edits in one frame share a record, which names
+the last command. Encoding the whole project runs on the page's own thread,
+and no timing has been measured. A record is written as a new snapshot instead
+when the edit's changed documents exceed the larger of the snapshot size and
+64 KiB, or when the journal is past the larger of twice the snapshot size and
+256 KiB. A new snapshot is loaded back with the restart decoder before it is
+stored. It replaces the old one first, then the old records are removed, then
+the new header is written; a tab that dies between those writes recovers the
+previous state or the new snapshot, both complete. Each write replaces one key
+at once, so a torn record cannot replace the last usable snapshot. Saved
+projects and downloads are never touched.
+
+**Cleanup.** The entry is removed when the project equals its last real save,
+or immediately when it is closed or replaced after **Don't Save** (before the
+close completes or the frame ends). A download is not a real
+save, because the browser cannot confirm the file was kept: the entry stays and
+keeps recording, like the page's leave warning. Closing or reloading the tab, a
+crash or a killed browser leave the entry for the next start. When storage
+refuses to remove an entry the tab no longer keeps, the status bar reports the
+failure and the tab tries again on later frames, also after recording stopped,
+until the removal succeeds. Entry deletion removes the known contiguous journal
+records from highest to lowest before the header, snapshot and timestamp by
+exact key name (plus any extra keys under the entry's prefix), so concurrent
+key changes by another tab cannot hide keys belonging to the locked entry. A
+failure before snapshot deletion (or when deleting the snapshot itself) leaves
+the snapshot in place for retry, while a failure removing only the final
+timestamp key happens after the snapshot is gone and can leave an orphaned
+timestamp for retention to remove later. When the
+offer lists entries, it discovers entry IDs from storage and reads each entry's
+snapshot presence and timestamp by exact key; it first removes entries no open
+tab holds that last changed more than 14 days ago, have no snapshot or have a
+damaged time, then all but the newest 8. It takes each such entry's lock first
+and removes the entry only if, checked again by exact key under that lock, it
+is still due for removal, so an entry another tab has claimed in the meantime
+is kept. A removal that fails on
+**Discard** is reported in the dialog; whatever was not removed stays for a later
+**Discard** or for retention.
+
+**Tabs.** Before recording, a tab confirms an exclusive Web Lock named for a
+fresh random token (retrying with a new token if another tab already holds it)
+and holds that lock while it is open; if no tab lock can be acquired, recording
+turns off with the Web Locks notice below. A tab also holds a lock named for an
+entry it recovers, discards or removes for retention. The offer does not list,
+recover or remove entries another open tab holds, nor the tab's own. Without the
+Web Locks API (browsers offer it only on HTTPS or `localhost` pages) a tab
+cannot tell which entries are in use, so recovery is off: the tab neither
+records nor offers entries, and the status bar says once, when there is unsaved
+work, "Unsaved work isn’t being kept for recovery: this browser can't coordinate
+recovery between tabs". Entries are not synchronized between tabs, browser
+profiles or devices.
+
+**Storage limits.** Local storage usually holds about 5 MB of text per site,
+shared with the app's preferences, and Base64 makes entries a third larger than
+their bytes. Storage can be unavailable, for example when the browser blocks
+site data, and the person or the browser can clear it. When a write fails
+because storage is full or unavailable, editing continues and the open project
+is unchanged; the entry keeps its last complete state, the tab stops recording
+for the rest of the page's life, and the status bar shows one notice: "Unsaved work
+isn’t being kept for recovery: browser storage is full" (or "unavailable"). A
+failed first snapshot leaves no partial entry. Recovery restores the project
+documents only: undo history, library editor drafts and view state are not
+kept, and the recovered project opens unsaved.
 
 ## Compatibility and fixtures
 

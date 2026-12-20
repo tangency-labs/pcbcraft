@@ -1,5 +1,7 @@
 # Board keyboard shortcuts
 
+See [platform defaults and delivery limits](../shortcut-platforms.md) for the native and browser keys.
+
 This page inventories the board (PCB) editor's current keyboard bindings and the
 application-level shortcuts that apply while a board view is focused. It is the
 board-workspace sibling of the [schematic inventory](../schematic/keyboard-shortcuts.md) and
@@ -75,7 +77,7 @@ shared focus gates still apply.
 | 6 | Route differential pair | Same conditions as X. Arms **Route › Pair**, which starts on a pad of a saved differential pair; see [Interactive pair routing](route-planning.md#interactive-pair-routing) |
 | Shift+X | Route track group | Same conditions as X. Arms **Route › Track group**, which routes several nets side by side; see [Interactive group routing](route-planning.md#interactive-group-routing) |
 | Ctrl+Shift+X | Place via | Board must have two copper layers and no footprint transform in progress; places vias at clicks until Esc |
-| Ctrl+Shift+M | Measure | Same transform gate; starts the distance ruler and drops other gestures |
+| Ctrl+Shift+M (desktop) | Measure | Same transform gate; starts the distance ruler and drops other gestures. In a browser use Analyze → Measure |
 | PageUp / PageDown | Front / back layer | Switches the active layer. Mid-route, with the pointer on the canvas, they instead drop a via and continue on that side. Physical Ctrl still counts while routing — Ctrl+PageUp/PageDown work then |
 | + / − | Next / previous layer | Shift+= also counts as +. These two use unmodified keys only — Ctrl+= does nothing even while routing |
 | Unassigned | View presets | Applies a built-in or one of the first four saved [view presets](view-presets.md) once a key is assigned in Preferences. Ignored while routing or drawing |
