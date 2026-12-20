@@ -2307,6 +2307,7 @@ fn land(number: &str, x_nm: i64, (width_nm, height_nm): (i64, i64), shape: PadSh
         pad_stack: None,
         process: None,
         finished_hole: None,
+        castellated: false,
     }
 }
 
