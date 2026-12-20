@@ -74,13 +74,11 @@ fn convert(out: &mut String, text: &str, unit: Unit) {
 }
 
 /// The names a refusal can give a net: the schematic's net names and each board's own net names,
-/// which an imported board keeps even where they differ.
+/// which an imported board keeps even on copper without a pad.
 pub(crate) fn net_names(project: &pcbcraft_engine::Project) -> Vec<String> {
     let mut names: Vec<String> = project.net_identity_names().into_values().collect();
     for board in project.boards() {
-        let members: std::collections::BTreeSet<_> =
-            board.footprints().flat_map(|footprint| footprint.pads.into_iter().filter_map(|pad| pad.net_membership)).collect();
-        names.extend(members.into_iter().filter_map(|member| board.net_membership_name(member)));
+        names.extend(board.net_membership_names());
     }
     names.sort_unstable();
     names.dedup();
