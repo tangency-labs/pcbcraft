@@ -2,7 +2,7 @@
 
 use pcbcraft_engine::persistence::{
     Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_STORED_BYTES, SIMULATION_SETUP_PATH, decode_documents, document_limit,
-    is_document_path, project_owns_simulation_setup, project_owns_variants,
+    is_document_path, project_owns_comments, project_owns_simulation_setup, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -458,8 +458,11 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         if current != before && current != after {
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
-        let removed_owned_leaf =
-            after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json") || relative.starts_with("variants/"));
+        let removed_owned_leaf = after.is_none()
+            && (relative.ends_with("/board.json")
+                || relative.ends_with("/instances.json")
+                || relative.starts_with("variants/")
+                || relative.starts_with("comments/"));
         if current != after {
             if let Some(bytes) = after {
                 let temporary = format!("publication-{index}.tmp");
@@ -615,10 +618,12 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     // decode can identify missing or unregistered documents. Older projects may use the path
     // for unrelated data or for their registered board layout.
     let variant_folder = documents.get(entry_point).filter(|entry| project_owns_variants(entry)).map(|_| "variants");
-    for name in ["sheets", "library", "assets"].into_iter().chain(variant_folder) {
+    // Likewise only a project with review comments owns `comments`.
+    let comment_folder = documents.get(entry_point).filter(|entry| project_owns_comments(entry)).map(|_| "comments");
+    for name in ["sheets", "library", "assets"].into_iter().chain(variant_folder).chain(comment_folder) {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(_) => scan(root, &path, &mut documents, 0, name != "variants", multiplier, &mut entries)?,
+            Ok(_) => scan(root, &path, &mut documents, 0, !matches!(name, "variants" | "comments"), multiplier, &mut entries)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(error(e)),
         }
@@ -661,7 +666,7 @@ fn scan(
         if metadata.is_file() && matches!(path.file_name().and_then(|name| name.to_str()), Some(".DS_Store" | "Thumbs.db" | "desktop.ini")) {
             continue;
         }
-        // A file directly in `variants` that is not a variant document belongs to the user.
+        // A file directly in `variants` or `comments` that is not such a document belongs to the user.
         if !descend && !is_document_path(&relative) {
             continue;
         }
