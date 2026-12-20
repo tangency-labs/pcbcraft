@@ -6,7 +6,7 @@
 
 use super::{BoardRules, ClassRules, ScopedRule};
 use crate::{
-    board::rules::{HOLE_FIELDS, MASK_FIELDS, ParallelRun, Settings, Values},
+    board::rules::{Field, HOLE_FIELDS, MASK_FIELDS, ParallelRun, Settings, Values},
     design_rules::Rule,
     net_classes::{Definition, Property},
 };
@@ -114,7 +114,7 @@ impl Recorder<'_> {
 }
 
 /// Whether `after` is less strict than `before` as a limit on `property`.
-fn is_looser(property: Property, before: i64, after: i64) -> bool {
+fn is_looser(property: Field, before: i64, after: i64) -> bool {
     if property.is_maximum() { after > before } else { after < before }
 }
 
@@ -125,7 +125,7 @@ pub(super) fn board(mut record: Recorder, current: Option<&Settings>, file: &Boa
     let Some(current) = current else {
         record.push(Change::Added, None, Value::Null, json!(file), Some("The board used the built-in defaults.".into()));
         let defaults = Values::default();
-        for property in Property::ALL.into_iter().filter(|property| !property.is_preference()) {
+        for property in Field::ALL.into_iter().filter(|property| !property.is_preference()) {
             let (before, after) = (property.value(&defaults), property.value(&file.values));
             if is_looser(property, before, after) {
                 let reason = Some("Looser than the built-in default.".into());
@@ -135,7 +135,7 @@ pub(super) fn board(mut record: Recorder, current: Option<&Settings>, file: &Boa
         return file.clone();
     };
     let mut values = file.values;
-    for property in Property::ALL {
+    for property in Field::ALL {
         let (before, after) = (property.value(&current.values), property.value(&file.values));
         if property.is_preference() {
             record.field(property.as_str(), &before, &after);
@@ -260,7 +260,7 @@ pub(super) fn rule(mut record: Recorder, current: &Rule, file: &ScopedRule) -> R
     record.field("scope", &current.scope, &file.scope);
     if current.value_nm != file.value_nm {
         let (before, after) = (current.value_nm, file.value_nm);
-        let looser = current.kind == file.kind && !file.kind.is_preference() && is_looser(file.kind, before, after);
+        let looser = current.kind == file.kind && !file.kind.is_preference() && is_looser(file.kind.board_field(), before, after);
         let reason = looser.then(|| "Looser than the project's rule.".to_owned());
         record.push(Change::Changed, Some("value_nm"), json!(before), json!(after), reason);
     }
