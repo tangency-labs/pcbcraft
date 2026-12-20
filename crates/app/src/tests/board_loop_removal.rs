@@ -249,14 +249,15 @@ fn foreign_endpoint_does_not_override_same_net_body() {
     h.state_mut().preferences.routing.auto_finish_on_contact = false;
     h.key_press(Key::X);
     h.run();
-    click_route(&mut h, p(a2.x_nm + 2_540_000, a2.y_nm));
-    cold_click(&mut h, a2, Modifiers::NONE);
+    let corner = p(a2.x_nm, end.y_nm);
+    click_route(&mut h, p(corner.x_nm, -8_890_000));
+    cold_click(&mut h, corner, Modifiers::NONE);
     h.hover_at(at(&h, foreign));
     h.step();
     assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((foreign, true)));
     h.hover_at(at(&h, end));
     h.run_steps(60);
-    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&a2));
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&corner), "{:?}", h.state().message);
     assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((end, true)));
     h.key_press(Key::Escape);
     h.run();
@@ -1531,6 +1532,9 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     // The release itself first enables cleanup. Even a promoted candidate must be visible
     // before it can publish, and Escape after that first paint must still revoke it.
     use crate::board_tracks::DragPolicy;
+    // Stop slides without grid snapping. Use an integral screen delta for the 100 mil move.
+    h.state_mut().views.active.camera.set_zoom(2.);
+    h.run();
     for policy in [DragPolicy::Route(Mode::Highlight), DragPolicy::Route(Mode::Shove), DragPolicy::Stop] {
         h.state_mut().views.active.board.tracks.drag_policy = policy;
         h.state_mut().preferences.routing.auto_remove_loops = false;
@@ -1547,7 +1551,7 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
             }
             h.step();
         }
-        assert_eq!(h.state().session.revision(), rev0);
+        assert_eq!(h.state().session.revision(), rev0, "{policy:?}: {:?} {:?}", h.state().message, tracks(&h));
         let state = &h.state().views.active.board.tracks;
         assert!(state.painted_loop_preview(), "{policy:?}: {:?} {state:?}", h.state().message);
         assert_eq!(state.loop_removal_preview_for_test().unwrap().removed_tracks, upper_ids);
