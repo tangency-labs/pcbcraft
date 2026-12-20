@@ -20,7 +20,9 @@
 //! pad nearest to the clicked one: pads of the same footprint first, then any footprint. A point near
 //! the horizontal or vertical line through the middle of such a row of pads moves onto it. Clicking
 //! where tracks of all the nets end in the open side by side joins them there.
-use super::course::{Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, pad_at, same_route, with_arcs};
+use super::course::{
+    Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, lands, pad_at, same_route, with_arcs,
+};
 use super::open_pairs::{Approach, Meeting, OpenGroup, Wanted, open_groups};
 use super::pair::{default_gap, to_middles};
 use super::planning::Bend;
@@ -732,13 +734,8 @@ fn net_name(view: BoardView<'_>, membership: usize) -> String {
 fn pads_in(window: Rect, camera: &Camera, rect: Rect, view: BoardView<'_>, layer: Uuid) -> Vec<Hit> {
     let mut hits = Vec::new();
     for footprint in view.footprints() {
-        let id = footprint.id.clone();
-        for pad in footprint.pads {
-            let Some(center) = pad.contact_on(layer).filter(|center| window.contains(camera.screen(*center, rect))) else { continue };
-            if pad.net_membership.is_some() {
-                hits.push(Hit { pad: Pad { footprint: id.clone(), number: pad.number, center }, membership: pad.net_membership, over: true });
-            }
-        }
+        let inside = lands(&footprint, layer).filter(|(land, pad)| land.net_membership.is_some() && window.contains(camera.screen(pad.center, rect)));
+        hits.extend(inside.map(|(land, pad)| Hit { pad, membership: land.net_membership, over: true }));
     }
     hits
 }

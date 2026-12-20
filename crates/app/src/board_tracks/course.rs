@@ -14,19 +14,39 @@ const SMALLEST_STEP_NM: f64 = 1_000.;
 /// snapped pointer often lies that far off a centerline that left the grid at the join.
 const SETTLE_PITCH_FRACTION: f64 = 0.25;
 
-/// One pad a track runs from or to: its `{footprint, pad}` address and centre.
+/// One pad a track runs from or to: its `{footprint, pad}` address and where a track meets it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Pad {
     pub(super) footprint: String,
     pub(super) number: String,
     pub(super) center: Point,
+    /// Whether the footprint has more lands with this number on the route's layer, so that the
+    /// address needs the point to name this one.
+    pub(super) repeated: bool,
 }
 
 impl Pad {
     /// The command's pad address.
     pub(super) fn address(&self) -> Value {
-        json!({"footprint": self.footprint, "pad": self.number})
+        let mut address = json!({"footprint": self.footprint, "pad": self.number});
+        if self.repeated {
+            address["at"] = json!(self.center);
+        }
+        address
     }
+}
+
+/// The lands of `footprint` that a track on `layer` can end on.
+pub(super) fn lands<'a>(footprint: &'a FootprintView<'_>, layer: Uuid) -> impl Iterator<Item = (&'a PadView, Pad)> {
+    let contacts: Vec<_> = footprint.pads.iter().filter_map(|pad| Some((pad, pad.contact_on(layer)?))).collect();
+    let mut counts = std::collections::BTreeMap::new();
+    for (pad, _) in &contacts {
+        *counts.entry(pad.number.as_str()).or_insert(0usize) += 1;
+    }
+    contacts.into_iter().map(move |(pad, center)| {
+        let repeated = counts.get(pad.number.as_str()).is_some_and(|count| *count > 1);
+        (pad, Pad { footprint: footprint.id.to_string(), number: pad.number.clone(), center, repeated })
+    })
 }
 
 /// A pad under the pointer, with its board net membership.
@@ -83,34 +103,23 @@ pub(super) enum NoEnd {
 }
 
 impl Candidates {
-    /// Pair commands address a unique number across the footprint.
+    /// The lands on `layer` with a net that `allowed` accepts, also those that share a number:
+    /// `pcb.route_pair` takes a point that names one of them.
     pub(super) fn new(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
-        Self::collect(view, layer, false, allowed)
+        Self::collect(view, layer, allowed)
     }
 
-    /// Bundle commands can disambiguate equal numbers by the active layer.
+    /// As [`Self::new`], without lands that share a number: `pcb.route_bundle` takes no such point.
     pub(super) fn group(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
-        Self::collect(view, layer, true, allowed)
+        Self::collect(view, layer, |net, pad| !pad.repeated && allowed(net, pad))
     }
 
-    /// Count addresses before filtering by net so the picker agrees with command resolution.
-    fn collect(view: BoardView<'_>, layer: Uuid, by_layer: bool, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
+    fn collect(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
         let mut pads = Vec::new();
         for footprint in view.footprints() {
-            let mut counts = std::collections::BTreeMap::new();
-            for pad in footprint.pads.iter().filter(|pad| !by_layer || pad.contact_on(layer).is_some()) {
-                *counts.entry(pad.number.clone()).or_insert(0usize) += 1;
-            }
-            for pad in footprint.pads {
-                if counts.get(&pad.number) != Some(&1) {
-                    continue;
-                }
-                let (Some(center), Some(net)) = (pad.contact_on(layer), pad.net_membership) else { continue };
-                let pad = Pad { footprint: footprint.id.clone(), number: pad.number, center };
-                if allowed(net, &pad) {
-                    pads.push((net, pad));
-                }
-            }
+            pads.extend(
+                lands(&footprint, layer).filter_map(|(land, pad)| land.net_membership.filter(|net| allowed(*net, &pad)).map(|net| (net, pad))),
+            );
         }
         pads.sort_by_key(|(net, _)| *net);
         Self { pads }
@@ -471,17 +480,15 @@ pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView
     let free = camera.unsnapped(pointer, rect);
     let mut best: Option<(f32, Hit)> = None;
     for footprint in view.footprints() {
-        let id = footprint.id.clone();
-        for pad in footprint.pads {
-            let over = pad.copper_land_on(layer).is_some_and(|land| {
+        for (land, pad) in lands(&footprint, layer) {
+            let over = land.copper_land_on(layer).is_some_and(|land| {
                 let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
                 egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free)
             });
-            let Some(center) = pad.contact_on(layer) else { continue };
-            let distance = camera.screen(center, rect).distance(pointer);
+            let distance = camera.screen(pad.center, rect).distance(pointer);
             let rank = if over { 0. } else { distance };
             if (over || distance <= SNAP_PX) && best.as_ref().is_none_or(|(nearest, _)| rank < *nearest) {
-                let hit = Hit { pad: Pad { footprint: id.clone(), number: pad.number.clone(), center }, membership: pad.net_membership, over };
+                let hit = Hit { pad, membership: land.net_membership, over };
                 best = Some((rank, hit));
             }
         }
