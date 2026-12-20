@@ -108,9 +108,13 @@ impl PcbApp {
                 ui.label("Export origin (mm, +Y up, +Z above board)");
                 ui.horizontal(|ui| {
                     for (axis, nm) in ["X", "Y", "Z"].into_iter().zip(&mut options.origin_nm) {
-                        ui.label(axis);
+                        let label = ui.label(axis);
                         let mut mm = *nm as f64 / 1_000_000.;
-                        if ui.add(egui::DragValue::new(&mut mm).speed(0.01).max_decimals(6).range(-1_000_000.0..=1_000_000.0)).changed() {
+                        if ui
+                            .add(egui::DragValue::new(&mut mm).speed(0.01).max_decimals(6).range(-1_000_000.0..=1_000_000.0))
+                            .labelled_by(label.id)
+                            .changed()
+                        {
                             *nm = (mm * 1_000_000.).round() as i64;
                         }
                     }
