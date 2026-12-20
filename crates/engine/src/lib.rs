@@ -394,6 +394,8 @@ enum ParamKind {
     BoardRotation,
     PadNumber,
     PadAddress,
+    /// A pad address that can name one land among several with the same number.
+    LandAddress,
     /// Pads to fan out, each a footprint ID and a pad number.
     FanoutPads,
     /// Ordered, distinct pad addresses for signal escape.
@@ -1322,6 +1324,7 @@ impl ParamKind {
             }
             Self::PadNumber => json!({"type":"integer", "enum":[1, 2]}),
             Self::PadAddress => board::track::pad_address_schema(),
+            Self::LandAddress => board::track::land_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::EscapePads => board::track::fanout::escape_pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
@@ -2436,6 +2439,7 @@ impl ParamKind {
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
+            Self::LandAddress if board::track::land_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::EscapePads => board::track::fanout::validate_escape_pads(value),
             Self::SidewaysSteps => board::track::validate_sideways_steps(value),
@@ -2536,6 +2540,7 @@ impl ParamKind {
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
             Self::PadAddress => Err("must give a footprint ID and a pad number on the addressed board"),
+            Self::LandAddress => Err("must give a footprint ID and a pad number on the addressed board, and at most a point at on its copper"),
             Self::NetLabelStyle => Err("must be local, global or bus"),
             Self::PasteLabelStyle => Err("must be local or global"),
             Self::NetLabelId => Err("must identify a named net label"),
@@ -5416,7 +5421,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: SET_OUTLINE_DIMENSION,
         title: "Set Outline Dimension",
-        summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
+        summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. With arc edges only the width and height can be set: straight edges along that axis change length and every radius stays. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6075,25 +6080,25 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "start_positive",
                 required: true,
                 summary: "Pad on the pair's positive net where its track starts",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "start_negative",
                 required: true,
                 summary: "Pad on the pair's negative net where its track starts",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "end_positive",
                 required: false,
                 summary: "Pad on the positive net the track fans out to at the centerline's end; give with end_negative",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "end_negative",
                 required: false,
                 summary: "Pad on the negative net the track fans out to at the centerline's end; give with end_positive",
-                kind: ParamKind::PadAddress,
+                kind: ParamKind::LandAddress,
             },
             Param {
                 name: "corner_radius_nm",

@@ -18,6 +18,8 @@ pub(super) enum Panel {
     Comments,
     Properties,
     Filters,
+    Layers,
+    Pours,
 }
 
 impl PcbApp {
@@ -28,8 +30,29 @@ impl PcbApp {
         if panel == Panel::Filters && self.views.active.auxiliary() {
             return Err("Selection filters require a project view".into());
         }
+        if matches!(panel, Panel::Layers | Panel::Pours) && (self.views.active.auxiliary() || self.views.active.workspace != crate::Workspace::Board)
+        {
+            return Err("This panel requires PCB Layout".into());
+        }
         match panel {
-            Panel::Browser => self.browser.open = open,
+            Panel::Layers => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::LAYERS].cancel_drag();
+                }
+                self.views.active.board.layers_panel_hidden = !open;
+            }
+            Panel::Pours => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::POURS].cancel_drag();
+                }
+                self.views.active.board.pour_inspector.set_open(open);
+            }
+            Panel::Browser => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::BROWSER].cancel_drag();
+                }
+                self.browser.open = open;
+            }
             Panel::Parts if open => {
                 if !self.parts.open {
                     self.parts.focus_search();
@@ -37,12 +60,22 @@ impl PcbApp {
             }
             Panel::Parts => self.parts.close(ctx),
             Panel::Nets => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::NETS].cancel_drag();
+                }
                 self.net_inspector.open = open;
-                self.comments.open &= !open;
             }
             Panel::Comments => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::COMMENTS].cancel_drag();
+                }
                 self.comments.open = open;
-                self.net_inspector.open &= !open;
+            }
+            Panel::Properties if self.views.active.workspace == crate::Workspace::Board => {
+                if !open {
+                    self.views.active.panels[crate::workspace_panels::PROPERTIES].cancel_drag();
+                }
+                self.views.active.board.properties_panel_hidden = !open;
             }
             Panel::Properties => {
                 if !open {
@@ -73,6 +106,9 @@ impl PcbApp {
         }
         let board = self.views.active.workspace == crate::Workspace::Board;
         match panel {
+            Panel::Layers if board => self.views.active.board.layers_collapsed = collapsed,
+            Panel::Pours if board => self.views.active.board.pour_inspector.collapsed = collapsed,
+            Panel::Layers | Panel::Pours => return Err("This panel requires PCB Layout".into()),
             Panel::Browser if board => self.views.active.board.browser_collapsed = collapsed,
             Panel::Browser => self.browser.collapsed = collapsed,
             Panel::Properties if board => self.views.active.board.properties_collapsed = collapsed,
@@ -88,10 +124,13 @@ impl PcbApp {
     /// Whether the bound window shows `panel`; parked filter choices in definition views are hidden.
     pub(super) fn panel_open(&self, panel: Panel) -> bool {
         match panel {
+            Panel::Layers => !self.views.active.board.layers_panel_hidden,
+            Panel::Pours => self.views.active.board.pour_inspector.open,
             Panel::Browser => self.browser.open,
             Panel::Parts => self.parts.open,
             Panel::Nets => self.net_inspector.open,
             Panel::Comments => self.comments.open,
+            Panel::Properties if self.views.active.workspace == crate::Workspace::Board => !self.views.active.board.properties_panel_hidden,
             Panel::Properties => self.properties_open,
             Panel::Filters => !self.views.active.auxiliary() && self.views.active.filters_open,
         }
@@ -244,12 +283,16 @@ impl PcbApp {
     }
 
     /// Frame the addressed view on its own selection: the selected objects on its schematic
-    /// sheet, including a selected sheet symbol or hierarchical label, or the selected objects on
-    /// its board. Label names are measured as drawn, so a long or offset name stays in view. This
-    /// is view state only; the project, its history and other views stay unchanged. Fails, leaving
-    /// the camera alone, when the view closed or shows no sheet or board, when nothing in it is
-    /// selected, or before its first paint.
+    /// sheet, including a selected sheet symbol or hierarchical label, the selected objects on
+    /// its board, or in a 3D render pane the parts it highlights. Label names are measured as
+    /// drawn, so a long or offset name stays in view. This is view state only; the project, its
+    /// history and other views stay unchanged. Fails, leaving the camera alone, when the view
+    /// closed or shows no sheet or board, when nothing in it is selected, or before its first paint.
     pub(super) fn zoom_to_selection(&mut self, ctx: &Context, id: crate::ViewId) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.views.view(id).is_some_and(|view| view.render.is_some()) {
+            return self.zoom_render_to_selection(ctx, id);
+        }
         let session = &self.session;
         let view = self.views.view_mut(id).ok_or("The addressed view closed")?;
         let project = view.snapshot(session).ok_or("The addressed view must show a schematic sheet or a board")?;
@@ -831,7 +874,7 @@ mod live {
     const PAPER_BACKGROUNDS: &[&str] = &["uniform", "shaded", "custom"];
     const PANEL_PLACEMENTS: &[&str] = &["window_edges", "focused_pane"];
     const PANEL_STYLES: &[&str] = &["floating", "compact"];
-    const PANELS: &[&str] = &["browser", "parts", "nets", "comments", "properties", "selection_filters"];
+    const PANELS: &[&str] = &["browser", "parts", "nets", "comments", "properties", "selection_filters", "layers", "pours"];
     const CATALOG_MODES: &[&str] = &["expanded", "compact"];
     const TABS: &[&str] = &["capture", "layout", "sheets", "analyze", "libraries", "manage", "route", "draw", "manufacture", "view"];
     const WORKSPACES: &[&str] = &["schematic", "board"];
@@ -1513,7 +1556,7 @@ mod live {
         WindowCommand {
             id: "view.zoom_to_selection",
             title: "Zoom to Selection",
-            summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. Fails when nothing in the view is selected.",
+            summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. In a 3D render pane, frame the parts it highlights. Fails when nothing in the view is selected.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -1745,20 +1788,37 @@ mod live {
         WindowCommand {
             id: "view.set_panel_position",
             title: "Panel Position",
-            summary: "Float or dock Layers, Properties or Selection filters in this view.",
+            summary: "Float or dock Browser, Layers, Properties, Selection filters, Net Inspector, Comments or Pour Inspector in this view.",
             params: &[
                 VIEW,
                 Param {
                     name: "panel",
                     summary: "Which contextual card",
                     required: true,
-                    kind: Kind::Choice(&["layers", "properties", "selection_filters", "preview"]),
+                    kind: Kind::Choice(&[
+                        "layers",
+                        "properties",
+                        "selection_filters",
+                        "preview",
+                        "net_inspector",
+                        "comments",
+                        "pour_inspector",
+                        "browser",
+                    ]),
                 },
                 Param { name: "position", summary: "Edge anchor or floating", required: true, kind: Kind::Choice(&["left", "right", "floating"]) },
                 setting("x", "Floating offset from the canvas left, in logical points", Kind::Integer { min: -100000, max: 100000, step: 1 }),
                 setting("y", "Floating offset from the canvas top, in logical points", Kind::Integer { min: -100000, max: 100000, step: 1 }),
-                setting("width", "Floating Library Preview width; requires height", Kind::Integer { min: 1, max: 100000, step: 1 }),
-                setting("height", "Floating Library Preview height; requires width", Kind::Integer { min: 1, max: 100000, step: 1 }),
+                setting(
+                    "width",
+                    "Floating Browser, Library Preview or inspector width; requires height",
+                    Kind::Integer { min: 1, max: 100000, step: 1 },
+                ),
+                setting(
+                    "height",
+                    "Floating Browser, Library Preview or inspector height; requires width",
+                    Kind::Integer { min: 1, max: 100000, step: 1 },
+                ),
             ],
         },
         WindowCommand {
@@ -1866,7 +1926,7 @@ mod live {
         WindowCommand {
             id: "view.select_footprints",
             title: "Select Footprints",
-            summary: "Replace a PCB view's selection with these footprints, or select one footprint's reference text (element=reference). An empty footprint list clears selection. Other views highlight the counterpart symbols under the Follow selection setting.",
+            summary: "Replace a PCB view's selection with these footprints, or select one footprint's reference text (element=reference). An empty footprint list clears selection. Other views highlight the counterpart symbols under the Follow selection setting. Addressed to a 3D render pane, it selects the footprints in a PCB view of the board the pane shows, as clicking their parts there does.",
             params: &[
                 VIEW,
                 Param {
@@ -1896,7 +1956,7 @@ mod live {
         WindowCommand {
             id: "window.set_panel",
             title: "Show Panel",
-            summary: "Show, hide, collapse or expand the Browser, Parts Catalog, Net Inspector, Properties or the focused view’s Selection filters card. Give `open`, `collapsed` or both; the Parts Catalog cannot collapse.",
+            summary: "Show, hide, collapse or expand the Browser, Parts Catalog, Net Inspector, Comments, Properties, Selection filters or PCB Layers and Pour Inspector. Give `open`, `collapsed` or both; the Parts Catalog cannot collapse.",
             params: &[
                 WINDOW,
                 Param { name: "panel", summary: "Which panel", required: true, kind: Kind::Choice(PANELS) },
@@ -2466,6 +2526,8 @@ mod live {
             "comments": panels.comments_collapsed,
             "properties": if board { view.board.properties_collapsed } else { view.schematic.properties.collapsed },
             "selection_filters": view.filters_collapsed,
+            "layers": board && view.board.layers_collapsed,
+            "pours": board && view.board.pour_inspector.collapsed,
         })
     }
 
@@ -2498,7 +2560,9 @@ mod live {
                     "views": host.layout.views().iter().map(|view| view.0).collect::<Vec<_>>(),
                     "focused_view": host.focused.0,
                     "split": host.split(),
-                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "comments": panels.comments, "properties":panels.properties,
+                    "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "comments": panels.comments, "properties":app.views.view(host.focused).filter(|view| view.workspace == Workspace::Board).map_or(panels.properties, |view| !view.board.properties_panel_hidden),
+                        "layers": app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board && !view.auxiliary() && !view.board.layers_panel_hidden),
+                        "pours": app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board && !view.auxiliary() && view.board.pour_inspector.open),
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
@@ -2527,7 +2591,7 @@ mod live {
                     "definition":view.definition,
                     "library_view":app.inspect_library_view(id),
                     "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, &app.manufacturing_checks, id)),
-                    "render":view.render.as_ref().map(|state| app.inspect_render_state(state)),
+                    "render":view.render.as_ref().map(|state| app.inspect_render(id, state)),
                     "library_workspace":view.library.as_ref().map(|state|app.inspect_library_workspace(state)),
                     "sheet": view.sheet_path(&app.session),
                     "sheet_id": match view.target() {Some(crate::editor_view::DocumentTarget::Sheet(sheet))=>Some(sheet.id()),_=>None},
@@ -2832,11 +2896,22 @@ mod live {
                     return Err("No project is open.".into());
                 }
                 let render = state.render.is_some();
-                if render && matches!(id, "view.center" | "view.zoom" | "view.zoom_to_selection") {
-                    return Err("This command requires a 2D canvas. For 3D Render, use view.fit or view.set_render_orientation.".into());
+                if render && matches!(id, "view.center" | "view.zoom") {
+                    return Err(
+                        "This command requires a 2D canvas. For 3D Render, use view.fit, view.zoom_to_selection or view.set_render_orientation."
+                            .into(),
+                    );
                 }
-                let render_command =
-                    render && matches!(id, "view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility" | "view.set_layer");
+                let render_command = render
+                    && matches!(
+                        id,
+                        "view.set_render_orientation"
+                            | "view.set_render_card"
+                            | "view.set_render_visibility"
+                            | "view.set_layer"
+                            | "view.zoom_to_selection"
+                            | "view.select_footprints"
+                    );
                 if state.auxiliary()
                     && !render_command
                     && !matches!(
@@ -3150,7 +3225,8 @@ mod live {
                 }
                 ("view.select" | "view.select_footprints", Some((view, _)), _)
                     if self.views.view(view).map(|view| view.workspace)
-                        != Some(if id == "view.select" { Workspace::Schematic } else { Workspace::Board }) =>
+                        != Some(if id == "view.select" { Workspace::Schematic } else { Workspace::Board })
+                        && !(id == "view.select_footprints" && self.views.view(view).is_some_and(|view| view.render.is_some())) =>
                 {
                     return Err(if id == "view.select" {
                         format!("View {} shows the PCB layout. Use view.select_footprints, or view.set_workspace to show its schematic.", view.0)
@@ -3164,17 +3240,15 @@ mod live {
                     if reference && wanted.len() != 1 {
                         return Err("Reference selection requires exactly one footprint ID".into());
                     }
-                    let state = self.views.view(view).ok_or("The addressed view closed")?;
-                    let board = state.board.target.and_then(|target| self.session.project()?.board_view(target));
-                    if wanted.iter().any(|id| board.and_then(|board| board.footprint_locked(id)).is_none()) {
-                        return Err("Some of those footprints aren't on this view's board. Inspect the project for current IDs.".to_owned());
+                    if self.views.view(view).is_some_and(|state| state.render.is_some()) {
+                        if reference {
+                            return Err("Reference selection needs a PCB view. Address a view that shows the PCB layout.".into());
+                        }
+                        self.views.select_from_render(view, wanted, &self.session, self.preferences.selection_follow)?;
+                        self.repaint_editors(ctx);
+                        return Ok(());
                     }
-                    if !wanted.is_empty() && !state.filters.footprints {
-                        return Err("Footprint selection is disabled in this view".into());
-                    }
-                    if !state.filters.include_locked && wanted.iter().any(|id| board.and_then(|board| board.footprint_locked(id)) == Some(true)) {
-                        return Err("Locked footprint selection is disabled in this view".into());
-                    }
+                    self.views.check_footprint_selection(view, &wanted, &self.session)?;
                     let previous = self.views.active.id();
                     self.views.bind(view);
                     self.views.active.cancel_gesture();
@@ -3234,6 +3308,8 @@ mod live {
                 }
                 ("window.set_panel", _, Some(host)) => {
                     let panel = match params["panel"].as_str() {
+                        Some("layers") => Panel::Layers,
+                        Some("pours") => Panel::Pours,
                         Some("browser") => Panel::Browser,
                         Some("parts") => Panel::Parts,
                         Some("properties") => Panel::Properties,
@@ -3346,6 +3422,9 @@ mod live {
                 ("file.save_as" | "file.archive_folder", _, _) => {
                     if self.session.project().is_none() {
                         return Err("No project is open.".to_owned());
+                    }
+                    if self.fabrication_exports.package_busy() {
+                        return Err("Finish the current fabrication export first.".to_owned());
                     }
                     let format = if id == "file.archive_folder" {
                         if self.files.archive_source(&self.session).is_none() {
