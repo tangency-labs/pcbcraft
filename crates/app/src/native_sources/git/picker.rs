@@ -182,6 +182,7 @@ impl Picker {
                     controls::Choice::from_label("Library").width(310.).selected_text(title).show_ui(ui, |ui| {
                         for (i, library) in found.libraries.iter().enumerate() {
                             if ui.selectable_value(&mut self.selected, Some(i), label(library)).changed() {
+                                *error = None;
                                 ui.close();
                             }
                         }

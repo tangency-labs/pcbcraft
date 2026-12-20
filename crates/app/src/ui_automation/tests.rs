@@ -207,17 +207,10 @@ fn library_workspace_retains_shared_automation_host() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
-/// Add connection + and its Git setup dialog publish stable live MCP handles for the ribbon trigger,
-/// provider choice, form inputs, preview/save buttons and scoped dismiss target, and complete a full
-/// connect/cancel/save cycle through `ui.handles` and named input.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn add_connection_git_flow_uses_live_handles_and_named_input() {
-    use pcbcraft_engine::library::sources::Kind;
-
+fn git_picker_fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let remote = root.path().join("upstream");
-    let cache = root.path().join("snapshots");
     std::fs::create_dir(&remote).unwrap();
     let empty_config = root.path().join("empty.gitconfig");
     std::fs::write(&empty_config, "").unwrap();
@@ -279,7 +272,9 @@ fn add_connection_git_flow_uses_live_handles_and_named_input() {
     git(&remote, &["update-ref", "refs/heads/stable", &commit], "");
     git(&remote, &["symbolic-ref", "HEAD", "refs/heads/stable"], "");
     std::fs::copy(remote.join("native/library.json"), remote.join("library.json")).unwrap();
-    git(&remote, &["add", "library.json"], "");
+    std::fs::create_dir(remote.join("symbols")).unwrap();
+    std::fs::write(remote.join("symbols/broken.json"), "{").unwrap();
+    git(&remote, &["add", "library.json", "symbols"], "");
     let tagged_tree = git(&remote, &["write-tree"], "");
     let tagged = git(
         &remote,
@@ -287,6 +282,74 @@ fn add_connection_git_flow_uses_live_handles_and_named_input() {
         &format!("tree {tagged_tree}\nauthor {author}\ncommitter {author}\n\nTwo libraries\n"),
     );
     git(&remote, &["update-ref", "refs/tags/two", &tagged], "");
+    root
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_connection_switching_git_libraries_clears_the_failed_selection_error() {
+    use pcbcraft_engine::library::sources::Kind;
+
+    let root = git_picker_fixture();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    let mut h = ready();
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+    click_handle(&mut h, "library:add_connection");
+    click_handle(&mut h, "add_connection:provider:git");
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", remote.to_str().unwrap());
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/tags/two");
+    click_handle(&mut h, "add_connection:test");
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"field:"})).unwrap();
+        if handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == "field:Library" && t["enabled"] == true) {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "waiting for library choices");
+    }
+    h.run();
+    click_handle(&mut h, "field:Library");
+    h.get_by_label("Live Handle Git Parts — /").click();
+    h.run();
+    click_handle(&mut h, "add_connection:save");
+    let start = std::time::Instant::now();
+    while h.query_by_label_contains("symbols/broken.json").is_none() {
+        assert!(start.elapsed().as_secs() < 10, "waiting for the root library error");
+        h.step();
+    }
+    assert!(h.state().library_sources.registered.is_empty());
+    click_handle(&mut h, "field:Library");
+    h.get_by_label("Live Handle Git Parts — native").click();
+    h.run();
+    assert!(h.query_by_label_contains("symbols/broken.json").is_none());
+    click_handle(&mut h, "add_connection:save");
+    let start = std::time::Instant::now();
+    while !matches!(h.state().dialog, crate::Dialog::None) {
+        assert!(start.elapsed().as_secs() < 10, "waiting for the selected library to connect");
+        h.step();
+    }
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+    assert_eq!(h.state().session.libraries().search("Live Git resistor", Some(Kind::Part)).len(), 1);
+}
+
+/// Add connection + and its Git setup dialog publish stable live MCP handles for the ribbon trigger,
+/// provider choice, form inputs, preview/save buttons and scoped dismiss target, and complete a full
+/// connect/cancel/save cycle through `ui.handles` and named input.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_connection_git_flow_uses_live_handles_and_named_input() {
+    use pcbcraft_engine::library::sources::Kind;
+
+    let root = git_picker_fixture();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
 
     let mut h = ready();
     h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
