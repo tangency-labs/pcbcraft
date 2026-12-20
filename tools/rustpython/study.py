@@ -63,6 +63,7 @@ def prepare():
     run('patch', '--batch', '--fuzz=0', '-p1', '-i', HERE / 'numeric.patch', cwd='patched')
     for tree in ('guest', 'meter'):
         shutil.copytree(HERE / tree, tree)
+        shutil.copyfile(HERE.parents[1] / 'rustfmt.toml', Path(tree) / 'rustfmt.toml')
     shutil.copyfile('baseline/Cargo.lock', 'guest/Cargo.lock')
     run('tar', 'xzf', 'wizer.crate', '-C', 'meter', '--strip-components=1', 'wizer-10.0.0/Cargo.lock')
     verify('meter/Cargo.lock', '311d11720d7934b45ef086cf2815113680db5dd43f8fcc8ffffce65cbba88733')

@@ -42,25 +42,13 @@ fn main() -> Result<()> {
             let micros = start.elapsed().as_micros();
             load(&engine, &snapshot)?;
             fs::write("snapshot.wasm", &snapshot)?;
-            println!(
-                "imports=0 wizer_us={micros} bytes={}->{}",
-                bytes.len(),
-                snapshot.len()
-            );
+            println!("imports=0 wizer_us={micros} bytes={}->{}", bytes.len(), snapshot.len());
         }
         Some("fuel") => {
             let snapshot = load(&engine, &fs::read("snapshot.wasm")?)?;
-            let tracks = (0..16_384)
-                .filter(|i| i % 2 == 0 && i % 13 == 3)
-                .map(|i| i + 1)
-                .sum::<i32>();
+            let tracks = (0..16_384).filter(|i| i % 2 == 0 && i % 13 == 3).map(|i| i + 1).sum::<i32>();
             let operations = (0..1000).map(|i| (i * 7) % 31).sum::<i32>();
-            let cases = [
-                ("startup", 0),
-                ("calc", 177),
-                ("json", tracks),
-                ("loop", operations),
-            ];
+            let cases = [("startup", 0), ("calc", 177), ("json", tracks), ("loop", operations)];
             println!("workload\tsnapshot\tresult\tfuel\telapsed_us");
             for (id, (label, expected)) in cases.into_iter().enumerate() {
                 measure(&plain, false, id as i32, label, expected)?;

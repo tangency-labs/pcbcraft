@@ -48,10 +48,7 @@ pub extern "C" fn workload(id: i32) -> i32 {
 
 // Repeatable hash seeds only. Not an entropy source for real scripts.
 #[unsafe(no_mangle)]
-unsafe extern "Rust" fn __getrandom_v03_custom(
-    dest: *mut u8,
-    len: usize,
-) -> Result<(), getrandom::Error> {
+unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> Result<(), getrandom::Error> {
     // SAFETY: getrandom supplies a writable buffer of len bytes.
     unsafe { dest.write_bytes(0x39, len) };
     Ok(())
