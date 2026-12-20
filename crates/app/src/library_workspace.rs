@@ -1532,7 +1532,7 @@ impl PcbApp {
                 let identity = format!("{} · {}/{} · r{}", item.name, item.key.library, item.key.id, item.key.revision);
                 ui.add(egui::Label::new(&identity).truncate()).on_hover_text(identity);
                 #[cfg(not(target_arch = "wasm32"))]
-                ui.label(state.saved_where_used.scope_label());
+                ui.label(state.saved_where_used.scope_label(&state.search_scope, self.session.project().is_some()));
                 #[cfg(target_arch = "wasm32")]
                 ui.label("Current project · Live");
             }

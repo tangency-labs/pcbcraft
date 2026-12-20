@@ -17,6 +17,23 @@ pub(super) struct Scope {
     projects: Vec<String>,
     folders: Vec<String>,
     recent: bool,
+    last_search: String,
+}
+
+impl Scope {
+    fn snapshot_label(&self) -> String {
+        let mut sources = Vec::new();
+        if !self.projects.is_empty() {
+            sources.push("Projects");
+        }
+        if self.recent {
+            sources.push("Recent");
+        }
+        if !self.folders.is_empty() {
+            sources.push("Folders");
+        }
+        format!("Saved files · {}", sources.join(", "))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,8 +92,14 @@ impl Clone for SavedUses {
 }
 
 impl SavedUses {
-    pub(super) fn scope_label(&self) -> &'static str {
-        if self.0.is_some() { "Saved files · separate from live results" } else { "Current project · Live" }
+    pub(super) fn scope_label<'a>(&self, scope: &'a Scope, live: bool) -> &'a str {
+        if self.0.is_some() && !scope.last_search.is_empty() {
+            &scope.last_search
+        } else if live {
+            "Current project · Live"
+        } else {
+            "No open project · Search in saved files"
+        }
     }
 
     /// Detect completion without waiting for a filesystem operation or keeping the window awake.
@@ -182,6 +205,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, key: &Key, recent: &mut
                 [("Choose project files…", Pick::Files), ("Choose project roots…", Pick::Roots), ("Remember folders…", Pick::Directories)]
             {
                 if controls::small_button(ui, label).clicked() && human {
+                    scope.last_search.clear();
                     saved.start(ui.ctx(), Action::Pick(kind));
                 }
             }
@@ -207,6 +231,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, key: &Key, recent: &mut
             }
             let selected = !scope.projects.is_empty() || !scope.folders.is_empty() || (scope.recent && !recent.entries().is_empty());
             if controls::enabled_button(ui, selected, "Search saved projects").clicked() && human {
+                scope.last_search = scope.snapshot_label();
                 let paths = if scope.recent { registered_paths(recent.entries()) } else { vec![] };
                 match Query::desktop(key.clone(), scope.projects.clone(), paths, scope.folders.clone()) {
                     Ok(query) => saved.start(ui.ctx(), Action::Search(query.with_all_revisions(state.all_revisions))),

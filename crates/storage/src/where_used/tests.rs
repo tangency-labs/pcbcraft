@@ -147,6 +147,25 @@ fn saved_where_used_rediscovers_revisions_and_keeps_partial_results() {
     assert_eq!(tree(dir), before);
 }
 
+/// Discovery must not turn a truncated or entirely unreadable collection into a clean zero.
+#[test]
+fn saved_where_used_marks_bounded_discovery_incomplete_without_editing_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for i in 0..=discovery::MAX_CANDIDATES {
+        fs::write(root.join(format!("candidate-{i}.pc")), b"invalid archive").unwrap();
+    }
+    let before = crate::tests::tree(root);
+    let query = Query::desktop(key(), vec![], vec![], vec![root.to_str().unwrap().into()]).unwrap();
+    let report = search(query, || false).unwrap();
+    assert!(report.incomplete && !report.cancelled);
+    assert_eq!(report.instance_count, 0);
+    assert_eq!(report.inputs.len(), 1 + discovery::MAX_CANDIDATES);
+    assert!(matches!(&report.inputs[0].outcome, Outcome::Unreadable { reason } if reason.contains("Discovery limit")));
+    assert!(report.inputs.iter().all(|input| matches!(input.outcome, Outcome::Unreadable { .. })));
+    assert_eq!(before, crate::tests::tree(root));
+}
+
 /// Recent Projects can contain packed files with names outside the explicit archive picker.
 #[test]
 fn registered_where_used_recognizes_archives_by_encoding_like_desktop_open() {

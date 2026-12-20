@@ -108,6 +108,27 @@ fn where_used_preview_is_read_only_and_does_not_show_stale_rows() {
     h.get_by_label("Instances: 2");
 }
 
+/// A source selection does not require inventing a live project to reach saved searches.
+#[test]
+fn saved_where_used_is_available_without_an_open_project() {
+    let mut app = PcbApp::default();
+    let source = pcbcraft_storage::library::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts"))).unwrap();
+    app.session.install_library_source("example-parts", Arc::new(source)).unwrap();
+    let ctx = egui::Context::default();
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"workspace":"library"})).unwrap();
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"scope":"sources","source":"example-parts","type":1,"item":"resistor"}))
+        .unwrap();
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 950.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    click(&mut h, "Expand");
+    h.get_by_label("No open project · Search in saved files");
+    click(&mut h, "Search in");
+    h.get_by_label("Search saved projects");
+    h.get_by_label("Recent (up to 12)");
+    assert!(h.state().session.project().is_none());
+}
+
 /// A category is an ordinary All-items row in both source and pinned Project browsing.
 #[test]
 fn where_used_category_is_reachable_from_source_and_offline_project() {
