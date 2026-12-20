@@ -166,7 +166,10 @@ fn catalogs_select_the_oldest_vocabulary_that_expresses_them() {
     let mut net_reference = borrowing.clone();
     net_reference.scope.nets.clone_from(&net_rule.scope.nets);
     assert_eq!(content_format(&[Arc::new(net_reference)]), SET_FORMAT);
+    // A preceding net rule must not hide a later reference, even without the catalog's sets.
+    assert_eq!(content_format(&[Arc::new(net_rule.clone()), Arc::new(borrowing.clone())]), SET_FORMAT);
     for (rules, sets) in [
+        (Vec::new(), vec![set.clone()]),
         (vec![Rule::clone(&inline), cell.clone()], Vec::new()),
         (vec![Rule::clone(&inline), net_rule.clone(), cell.clone()], Vec::new()),
         (vec![net_rule.clone(), borrowing.clone()], vec![set.clone()]),
