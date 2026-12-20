@@ -283,7 +283,54 @@ fn check_labels(project: &crate::Project) -> Result<(), CommandError> {
     Err(CommandError::Unavailable(message))
 }
 
+/// Shared assembly artwork: keep reference glyphs readable in either view.
+fn draw_parts(parts: &[Part], side: Side, page: &mut Page, scale: f64, map: impl Fn(Point) -> [f64; 2]) -> Result<(), PdfError> {
+    for part in parts.iter().filter(|part| part.side == side) {
+        for (points, closed) in &part.outlines {
+            page.path(points.iter().copied().map(&map), PART_WIDTH, *closed, Fill::None);
+        }
+        if let Some(lines) = part.cross() {
+            page.set_ink(CROSS_INK);
+            for line in lines {
+                page.path(line.map(&map), CROSS_WIDTH, false, Fill::None);
+            }
+            page.set_ink([0; 3]);
+        }
+        if let Some(label) = &part.label {
+            let [at, toward] = [label.at, label.toward].map(&map);
+            let angle = (toward[1] - at[1]).atan2(toward[0] - at[0]);
+            let height = label.height(scale);
+            page.text(at, height, angle, TextAlign::Middle, &label.text)?;
+        }
+    }
+    Ok(())
+}
+
 impl BoardView<'_> {
+    fn check_assembly_labels(self) -> Result<(), CommandError> {
+        check_labels(self.project())?;
+        let removed: Vec<_> =
+            self.footprints().filter(|footprint| footprint.pending_removal).map(|footprint| footprint.reference.into_owned()).collect();
+        if !removed.is_empty() {
+            return Err(CommandError::Unavailable(format!(
+                "The board does not match the schematic: {} removed from the schematic or kept off the board. Apply Update PCB, then generate the assembly drawing again.",
+                removed.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    pub(in crate::board) fn print_assembly_layer(
+        self,
+        side: Side,
+        page: &mut Page,
+        scale: f64,
+        map: impl Fn(Point) -> [f64; 2],
+    ) -> Result<(), CommandError> {
+        self.check_assembly_labels()?;
+        draw_parts(&self.assembly_parts(None), side, page, scale, map).map_err(|error| CommandError::Unavailable(error.to_string()))
+    }
+
     /// Every placement as the assembly drawing prints it, in placement order.
     fn assembly_parts(self, variant: Option<&Variant>) -> Vec<Part> {
         let layers = self.layers();
@@ -322,15 +369,7 @@ impl BoardView<'_> {
         if parts.is_empty() {
             return Err(CommandError::Unavailable("Place a part on the board before generating an assembly drawing.".into()));
         }
-        check_labels(self.project())?;
-        let removed: Vec<_> =
-            self.footprints().filter(|footprint| footprint.pending_removal).map(|footprint| footprint.reference.into_owned()).collect();
-        if !removed.is_empty() {
-            return Err(CommandError::Unavailable(format!(
-                "The board does not match the schematic: {} removed from the schematic or kept off the board. Apply Update PCB, then generate the assembly drawing again.",
-                removed.join(", ")
-            )));
-        }
+        self.check_assembly_labels()?;
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
         let mut fixed: Vec<Point> = outline
             .iter()
@@ -381,24 +420,7 @@ impl BoardView<'_> {
             for (points, closed) in &notes {
                 page.path(points.iter().map(|&point| frame.map(point, mirrored)), NOTE_WIDTH, *closed, Fill::None);
             }
-            for part in parts.iter().filter(|part| part.side == side) {
-                for (points, closed) in &part.outlines {
-                    page.path(points.iter().map(|&point| frame.map(point, mirrored)), PART_WIDTH, *closed, Fill::None);
-                }
-                if let Some(lines) = part.cross() {
-                    page.set_ink(CROSS_INK);
-                    for line in lines {
-                        page.path(line.map(|point| frame.map(point, mirrored)), CROSS_WIDTH, false, Fill::None);
-                    }
-                    page.set_ink([0; 3]);
-                }
-                if let Some(label) = &part.label {
-                    let [at, toward] = [label.at, label.toward].map(|point| frame.map(point, mirrored));
-                    let angle = (toward[1] - at[1]).atan2(toward[0] - at[0]);
-                    let height = label.height(frame.scale);
-                    page.text(at, height, angle, TextAlign::Middle, &label.text).map_err(pdf)?;
-                }
-            }
+            draw_parts(&parts, side, &mut page, frame.scale, |point| frame.map(point, mirrored)).map_err(pdf)?;
             document.add_page(page);
             sides.push(side);
             titles.push(title);

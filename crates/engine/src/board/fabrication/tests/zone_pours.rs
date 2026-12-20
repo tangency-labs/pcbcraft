@@ -949,8 +949,8 @@ fn read_only_print_set_pours_a_missing_fill_in_memory() {
     let with_set = |s: &mut Session| {
         let front = copper_layers(s)[0];
         let board = s.project().unwrap().board_target().unwrap().board;
-        let content = json!({"name":"Copper","board":board,"paper":"a4","orientation":"landscape","pages":[
-            {"layers":[front],"side":"top","scale":"fit","title_block":{"title":"Top copper"}}]});
+        let content = json!({"name":"Copper","pages":[
+            {"id":"00000000-0000-4000-8000-0000000000a1","board":board,"mirrored":false,"paper":"a4","orientation":"landscape","presentation":{"mode":"colour","line_weight_nm":180000},"layers":[front],"side":"top","scale":"fit","title_block":{"title":"Top copper"}}]});
         s.apply(SET_PRINT_SET, &json!({"print_set": SET, "expected_revision": s.revision(), "content": content})).unwrap();
     };
     let params = json!({"print_set": SET});

@@ -33,7 +33,7 @@ const SCALE_PATTERN: &str = "^(?:fit|[1-9][0-9]{0,2}:[1-9][0-9]{0,2})(?![\\s\\S]
 pub(crate) const SET_COMMAND: Command = Command {
     id: SET_PRINT_SET,
     title: "Set Print Set",
-    summary: "Save or remove the addressed board print set in one undo step. A print set is a named list of pages; each page lists board layers by ID, the side it is seen from (bottom pages are mirrored), its scale and its title block. Layers are resolved when the set is exported, not when it is saved. Does not generate files.",
+    summary: "Save or remove a print set in one undo step. A print set is a named list of pages; each page lists board layers by ID, the side it is seen from (bottom pages are mirrored), its scale and its title block. Layers are resolved when the set is exported, not when it is saved. Does not generate files.",
     params: &[
         Param { required: true, ..crate::EXPECTED_REVISION },
         Param { name: "print_set", required: true, summary: "Stable print set UUID; a new UUID creates a print set", kind: ParamKind::PrintSetId },
@@ -44,14 +44,14 @@ pub(crate) const SET_COMMAND: Command = Command {
 pub(crate) const EXPORT_COMMAND: Command = Command {
     id: EXPORT_PRINT_SET,
     title: "Generate Print Set PDF",
-    summary: "Draw one saved print set of a board as a single vector PDF, one page per entry in order, without editing the project. Each page draws its layers, in the listed order, from the same shapes as the Gerber files, with the closed Board Outline on top, at the page's scale: an explicit drawing:board ratio such as 1:1, or fit to the paper. A bottom page is the view from below, mirrored left to right, and its title block says so. The title block carries the page title, revision and notes, the project and print set names, the page number, the side, the scale and the layer names as searchable text. Colours and line weights are fixed, so the editor theme, selection and view never change the document, and the same project gives the same bytes. Refused when a page names a layer the board does not have (the refusal names the layer ID), a layer with no Gerber plot, a ratio that does not fit the paper, or a board the fabrication writer refuses. Returns the suggested file name, its base64 contents and each page's title, side and scale; the caller writes the file.",
+    summary: "Export a saved print set as one vector PDF. Pages follow the saved order without editing the project. Each page draws its layers, in the listed order, from the same shapes as the Gerber files, with the closed Board Outline on top, at the page's scale: an explicit drawing:board ratio such as 1:1, or fit to the paper. A bottom page is the view from below, mirrored left to right, and its title block says so. The title block carries the page title, revision and notes, the project and print set names, the page number, the side, the scale and the layer names as searchable text. Presentation is stored per page, so the editor theme, selection and view never change the document, and the same project gives the same bytes. Refused when a page names a layer the board does not have (the refusal names the layer ID), a layer with no Gerber plot, a ratio that does not fit the paper, or a board the fabrication writer refuses. Returns the suggested file name, its base64 contents and each page's title, side and scale; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param { name: "print_set", required: true, summary: "Saved print set UUID from inspect_project", kind: ParamKind::PrintSetId },
     ],
 };
 
-/// The paper every page of a set is printed on.
+/// The paper a page is printed on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", try_from = "String")]
 pub enum Paper {
@@ -188,26 +188,73 @@ impl From<Scale> for String {
     }
 }
 
-/// The text of one page's title block. Each field is one trimmed line.
+/// A literal never undergoes substitution. A property reads the current project snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Field {
+    Literal(String),
+    Binding { property: String },
+}
+
+impl Field {
+    fn valid(&self, max: usize) -> bool {
+        match self {
+            Self::Literal(text) => line(text, max),
+            Self::Binding { property } => line(property, MAX_NAME),
+        }
+    }
+
+    pub(super) fn resolve(&self, project: &Project, page: usize) -> Result<String, CommandError> {
+        match self {
+            Self::Literal(text) => Ok(text.clone()),
+            Self::Binding { property } => project
+                .parameter_value(crate::parameters::Scope::Project, None, property)
+                .filter(|value| line(value, MAX_NOTES))
+                .ok_or_else(|| CommandError::Unavailable(format!("Print set page {page}: missing, empty or invalid project property {property}."))),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TitleBlock {
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_text")]
-    pub revision: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_text")]
-    pub notes: Option<String>,
+    pub title: Field,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_field")]
+    pub revision: Option<Field>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_field")]
+    pub notes: Option<Field>,
 }
 
-/// An optional text field that, when present, must be a string; explicit null is refused.
-fn present_text<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
+fn present_field<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Option<Field>, D::Error> {
+    Field::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Monochrome,
+    Colour,
+}
+
+/// Drawing annotation weight is a paper dimension, never a change to copper width.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Presentation {
+    pub mode: Mode,
+    pub line_weight_nm: u32,
 }
 
 /// One page of a set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageSpec {
+    pub id: Uuid,
+    pub board: Uuid,
+    pub paper: Paper,
+    pub orientation: Orientation,
+    pub mirrored: bool,
+    #[serde(deserialize_with = "keyed")]
+    pub presentation: Presentation,
     /// Board layer IDs, drawn in this order; later layers are drawn over earlier ones.
     pub layers: Vec<Uuid>,
     pub side: PageSide,
@@ -221,9 +268,6 @@ pub struct PageSpec {
 #[serde(deny_unknown_fields)]
 pub struct Content {
     pub name: String,
-    pub board: Uuid,
-    pub paper: Paper,
-    pub orientation: Orientation,
     #[serde(deserialize_with = "keyed_pages")]
     pub pages: Vec<PageSpec>,
 }
@@ -256,14 +300,24 @@ impl Content {
     /// Validate authored data without resolving layers: a later design change may leave a layer
     /// unresolved, and export refuses it then, naming it.
     pub fn validate(&self) -> Result<(), String> {
-        if self.board.is_nil() || !line(&self.name, MAX_NAME) {
-            return Err("A print set requires a board UUID and a trimmed, nonempty name of at most 80 characters.".into());
+        if !line(&self.name, MAX_NAME) {
+            return Err("A print set requires a trimmed, nonempty name of at most 80 characters.".into());
         }
         if self.pages.is_empty() || self.pages.len() > MAX_PAGES {
             return Err(format!("A print set has from 1 to {MAX_PAGES} pages."));
         }
+        let mut ids = BTreeSet::new();
         for (index, page) in self.pages.iter().enumerate() {
             let number = index + 1;
+            if page.id.is_nil() || !ids.insert(page.id) {
+                return Err(format!("Print set page {number} has a nil or duplicate page ID {}.", page.id));
+            }
+            if page.mirrored != (page.side == PageSide::Bottom) {
+                return Err(format!("Print set page {number}: only bottom views must be mirrored."));
+            }
+            if !(100_000..=1_000_000).contains(&page.presentation.line_weight_nm) {
+                return Err(format!("Print set page {number}: line weight must be 0.1 to 1 mm."));
+            }
             if page.layers.is_empty()
                 || page.layers.len() > MAX_PAGE_LAYERS
                 || page.layers.iter().any(Uuid::is_nil)
@@ -277,13 +331,13 @@ impl Content {
                 return Err(format!("Print set page {number} scale must use whole numbers from 1 to 999."));
             }
             let block = &page.title_block;
-            if !line(&block.title, MAX_TITLE) {
+            if !block.title.valid(MAX_TITLE) {
                 return Err(format!("Print set page {number} needs a trimmed, nonempty title of at most {MAX_TITLE} characters."));
             }
-            if block.revision.as_deref().is_some_and(|revision| !line(revision, MAX_REVISION)) {
+            if block.revision.as_ref().is_some_and(|revision| !revision.valid(MAX_REVISION)) {
                 return Err(format!("Print set page {number} revision must be a trimmed, nonempty line of at most {MAX_REVISION} characters."));
             }
-            if block.notes.as_deref().is_some_and(|notes| !line(notes, MAX_NOTES)) {
+            if block.notes.as_ref().is_some_and(|notes| !notes.valid(MAX_NOTES)) {
                 return Err(format!("Print set page {number} notes must be a trimmed, nonempty line of at most {MAX_NOTES} characters."));
             }
         }
@@ -298,10 +352,15 @@ pub(crate) fn validate_print_sets(sets: &[PrintSet], board: Option<Uuid>) -> Res
     }
     let mut ids = BTreeSet::new();
     for set in sets {
-        if set.id.is_nil() || !ids.insert(set.id) || Some(set.content.board) != board {
+        if set.id.is_nil() || !ids.insert(set.id) {
             return Err("Print sets require distinct non-nil IDs and must target the registered board.".into());
         }
         set.content.validate()?;
+        for (index, page) in set.content.pages.iter().enumerate() {
+            if Some(page.board) != board {
+                return Err(format!("Print set page {} names {}, not the registered board.", index + 1, page.board));
+            }
+        }
     }
     Ok(())
 }
@@ -312,21 +371,28 @@ pub(crate) fn schema() -> Value {
     let mut layer_id = id.clone();
     layer_id["pattern"] = json!(LAYER_ID_PATTERN);
     let text = |max: usize| json!({"type":"string","minLength":1,"maxLength":max,"pattern":RECIPE_NAME_PATTERN});
+    let field = |max| json!({"oneOf":[text(max),{"type":"object","additionalProperties":false,"required":["property"],"properties":{"property":text(MAX_NAME)}}]});
     json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
-        "required":["name","board","paper","orientation","pages"],"properties":{
+        "required":["name","pages"],"properties":{
             "name":text(MAX_NAME),
+            "pages":{"type":"array","minItems":1,"maxItems":MAX_PAGES,"items":{"type":"object","additionalProperties":false,
+                "required":["id","board","paper","orientation","mirrored","presentation","layers","side","scale","title_block"],"properties":{
+                    "id":id,
             "board":id,
             "paper":{"type":"string","enum":["a4","a3","letter","tabloid"]},
             "orientation":{"type":"string","enum":["landscape","portrait"]},
-            "pages":{"type":"array","minItems":1,"maxItems":MAX_PAGES,"items":{"type":"object","additionalProperties":false,
-                "required":["layers","side","scale","title_block"],"properties":{
+                    "mirrored":{"type":"boolean"},
+                    "presentation":{"type":"object","additionalProperties":false,"required":["mode","line_weight_nm"],"properties":{
+                        "mode":{"type":"string","enum":["monochrome","colour"]},
+                        "line_weight_nm":{"type":"integer","minimum":100000,"maximum":1000000}
+                    }},
                     "layers":{"type":"array","minItems":1,"maxItems":MAX_PAGE_LAYERS,"uniqueItems":true,"items":layer_id},
                     "side":{"type":"string","enum":["top","bottom"]},
                     "scale":{"type":"string","pattern":SCALE_PATTERN},
                     "title_block":{"type":"object","additionalProperties":false,"required":["title"],"properties":{
-                        "title":text(MAX_TITLE),
-                        "revision":text(MAX_REVISION),
-                        "notes":text(MAX_NOTES)
+                        "title":field(MAX_TITLE),
+                        "revision":field(MAX_REVISION),
+                        "notes":field(MAX_NOTES)
                     }}
                 }}}
         }
@@ -375,6 +441,7 @@ pub struct PrintedSet {
 /// What one page shows.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PrintedPage {
+    pub id: Uuid,
     pub title: String,
     pub side: PageSide,
     /// Whether the page is mirrored left to right, as a bottom page is.
@@ -445,7 +512,7 @@ impl Session {
         let set = project
             .print_sets()
             .iter()
-            .find(|set| set.id == id && set.content.board == target.board)
+            .find(|set| set.id == id)
             .ok_or_else(|| CommandError::NotFound(format!("The board has no print set {id}.")))?;
         self.pour_missing_print_fill(view, set)?;
         view.print_set(set)

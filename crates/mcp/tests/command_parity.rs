@@ -979,8 +979,8 @@ fn board_cases(coverage: &mut Coverage) {
     let mut setup = state["project"]["board"]["setup"].clone();
     setup["layers"].as_array_mut().unwrap().iter_mut().find(|layer| layer["id"] == *copper).unwrap()["name"] = json!("Signal copper");
     let print_set = "00000000-0000-0000-0000-000000000051";
-    let page = json!({"layers":[copper],"side":"bottom","scale":"1:1","title_block":{"title":"Copper"}});
-    let content = json!({"name":"Review","board":board,"paper":"a4","orientation":"landscape","pages":[page]});
+    let page = json!({"id":"00000000-0000-4000-8000-0000000000a2","board":board,"mirrored":true,"paper":"a4","orientation":"landscape","presentation":{"mode":"colour","line_weight_nm":180000},"layers":[copper],"side":"bottom","scale":"1:1","title_block":{"title":"Copper"}});
+    let content = json!({"name":"Review","pages":[page]});
     seed(&mut s, "pcb.set_print_set", json!({"print_set":print_set,"content":content}));
     let mut renamed = content.clone();
     renamed["name"] = json!("Review copy");

@@ -306,11 +306,10 @@ fn print_set_writes_the_saved_set_as_a_pdf() {
     let board = session.project().unwrap().board_target().unwrap().board;
     let (set, broken, missing) =
         ("00000000-0000-4000-8000-000000000087", "00000000-0000-4000-8000-000000000088", "00000000-0000-4000-8000-0000000000ff");
-    let page = |layer: &Value, side: &str, scale: &str, title: &str| json!({"layers": [layer], "side": side, "scale": scale, "title_block": {"title": title}});
-    let review = json!({"name": "Review set", "board": board, "paper": "a4", "orientation": "landscape",
-        "pages": [page(&copper[0], "top", "1:1", "Top copper"), page(&copper[1], "bottom", "fit", "Bottom copper")]});
-    let gone =
-        json!({"name": "Broken", "board": board, "paper": "a4", "orientation": "portrait", "pages": [page(&json!(missing), "top", "fit", "Gone")]});
+    let page = |layer: &Value, side: &str, scale: &str, title: &str| json!({"id":layer,"board":board,"mirrored":side == "bottom","paper":"a4","orientation":"landscape","presentation":{"mode":"colour","line_weight_nm":180000},"layers": [layer], "side": side, "scale": scale, "title_block": {"title": title}});
+    let review =
+        json!({"name": "Review set", "pages": [page(&copper[0], "top", "1:1", "Top copper"), page(&copper[1], "bottom", "fit", "Bottom copper")]});
+    let gone = json!({"name": "Broken", "pages": [page(&json!(missing), "top", "fit", "Gone")]});
     for (id, content) in [(set, review), (broken, gone)] {
         session.apply(SET_PRINT_SET, &json!({"print_set": id, "expected_revision": session.revision(), "content": content})).unwrap();
     }

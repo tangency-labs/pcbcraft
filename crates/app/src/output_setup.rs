@@ -236,7 +236,9 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
         ui.label(shell::dim("One PDF page per side with parts"));
         clicked
     });
-    if fabrication.inner {return Some(Printed::Fabrication);}
+    if fabrication.inner {
+        return Some(Printed::Fabrication);
+    }
     ui.separator();
     ui.label(egui::RichText::new("Print set").strong());
     if draft.print_sets.is_empty() {
@@ -302,8 +304,12 @@ impl PcbApp {
         let Some(board) = project.board_view(target) else { return };
         let ordered = crate::board_panels::ordered_layers(board);
         let user_layers = ordered.iter().filter(|layer| layer.purpose == LayerPurpose::User).cloned().collect();
-        let print_sets: Vec<_> =
-            project.print_sets().iter().filter(|set| set.content.pages.iter().all(|page| page.board == target.board)).map(|set| (set.id, set.content.name.clone())).collect();
+        let print_sets: Vec<_> = project
+            .print_sets()
+            .iter()
+            .filter(|set| set.content.pages.iter().all(|page| page.board == target.board))
+            .map(|set| (set.id, set.content.name.clone()))
+            .collect();
         let mut layers: Vec<_> = ordered.into_iter().filter(supports_gerber_layer).collect();
         // Keep copper in stack order and pair front/back for each surface process.
         layers.sort_by_key(|layer| {
@@ -658,15 +664,9 @@ impl PcbApp {
     /// a page naming a layer the board no longer has, returns the engine's reason; nothing is
     /// saved or edited.
     fn generate_print_set(&mut self, ctx: &Context, draft: &Draft) -> Result<(), String> {
-        let project = self.session.project().ok_or("Open a project first.")?;
         let id = draft.print_set.ok_or("Choose a print set.")?;
-        let set = project
-            .print_sets()
-            .iter()
-            .find(|set| set.id == id)
-            .ok_or("The print set is no longer saved for this board.")?;
-        let board = project.board_view(draft.board).ok_or("The board is no longer available.")?;
-        let printed = board.print_set(set).map_err(|error| error.to_string())?;
+        let printed =
+            self.session.print_set_document(&serde_json::json!({"board":draft.board.board,"print_set":id})).map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
         self.fabrication_exports.start_file(ctx, board_outputs::Kind::PrintSet, printed.name, printed.bytes, directory)?;

@@ -14,7 +14,7 @@ use crate::{
     board::{
         arc::Direction,
         output_recipe::{Content as Recipe, Units},
-        print_set::{Orientation, PageSide, PrintSet, PrintedPage, PrintedSet, Scale},
+        print_set::{Mode, Orientation, PageSide, PrintSet, PrintedPage, PrintedSet, Scale},
         setup::{Layer, LayerPurpose, Side},
         view::BoardView,
     },
@@ -37,7 +37,6 @@ const TITLE_SIZE: f64 = 12.;
 const FIELD_SIZE: f64 = 8.;
 const PADDING: f64 = 8.;
 const FRAME_WIDTH: f64 = 0.75;
-const OUTLINE_WIDTH: f64 = 0.5;
 /// Points per board nanometre at 1:1.
 const POINTS_PER_NM: f64 = 72. / 25.4e6;
 /// Largest distance between a flattened arc and the true arc, in output nanometres.
@@ -51,6 +50,7 @@ const BLACK: [u8; 3] = [0, 0, 0];
 enum Drawn {
     Plot(Surface),
     Outline,
+    Assembly(Side),
 }
 
 /// The resolved layers of one page, in the listed order, with what each draws.
@@ -222,6 +222,7 @@ fn drawn(layer: &Layer) -> Option<Drawn> {
         LayerPurpose::Paste => surface(Surface::Paste),
         LayerPurpose::Adhesive => surface(Surface::Adhesive),
         LayerPurpose::Silkscreen => surface(Surface::Silkscreen),
+        LayerPurpose::Fabrication => layer.side.map(Drawn::Assembly),
         LayerPurpose::Outline => Some(Drawn::Outline),
         _ => None,
     }
@@ -246,11 +247,15 @@ fn field(page: &mut Page, at: [f64; 2], size: f64, width: f64, text: &str) -> Re
 /// The layers of each page of `set`, resolved against the board's `layers`, and the one ad-hoc
 /// selection that plots every chosen layer and the outline in one frame. A layer the board does
 /// not have, or one with no Gerber plot, is refused with its page number and ID.
-fn resolve<'a>(layers: &'a [Layer], set: &PrintSet) -> Result<(Vec<PageLayers<'a>>, Recipe), CommandError> {
+fn resolve<'a>(board: Uuid, layers: &'a [Layer], set: &PrintSet) -> Result<(Vec<PageLayers<'a>>, Recipe), CommandError> {
+    set.content.validate().map_err(CommandError::InvalidParams)?;
     let content = &set.content;
     let mut pages = Vec::with_capacity(content.pages.len());
     for (index, page) in content.pages.iter().enumerate() {
         let number = index + 1;
+        if page.board != board {
+            return Err(CommandError::Unavailable(format!("Print set page {number} names missing board {}.", page.board)));
+        }
         let resolved = page
             .layers
             .iter()
@@ -260,7 +265,7 @@ fn resolve<'a>(layers: &'a [Layer], set: &PrintSet) -> Result<(Vec<PageLayers<'a
                 })?;
                 let drawn = drawn(layer).ok_or_else(|| {
                     CommandError::Unavailable(format!(
-                        "Print set page {number} names the {} layer ({id}), which has no Gerber plot. Print sets draw copper, solder mask, paste, adhesive, silkscreen and Board Outline layers.",
+                        "Print set page {number} names the {} layer ({id}), which has no Gerber plot. Print sets draw copper, solder mask, paste, adhesive, silkscreen, fabrication and Board Outline layers.",
                         layer.name
                     ))
                 })?;
@@ -269,13 +274,15 @@ fn resolve<'a>(layers: &'a [Layer], set: &PrintSet) -> Result<(Vec<PageLayers<'a
             .collect::<Result<Vec<_>, CommandError>>()?;
         pages.push(resolved);
     }
-    let mut gerber_layers: Vec<Uuid> = pages.iter().flatten().map(|(layer, _)| layer.id).collect();
+    let mut gerber_layers: Vec<Uuid> =
+        pages.iter().flatten().filter(|(_, draw)| !matches!(draw, Drawn::Assembly(_))).map(|(layer, _)| layer.id).collect();
     gerber_layers.extend(layers.iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id));
     gerber_layers.sort_unstable();
     gerber_layers.dedup();
     let recipe = Recipe {
         name: content.name.clone(),
-        board: content.board,
+        board,
+        placement_columns: None,
         units: Units::Mm,
         file_stem: "print".into(),
         gerber_layers,
@@ -295,7 +302,7 @@ impl Session {
     /// is refused first, with its ID.
     pub(crate) fn pour_missing_print_fill(&self, view: BoardView<'_>, set: &PrintSet) -> Result<(), CommandError> {
         let layers = view.layers();
-        let (_, recipe) = resolve(&layers, set)?;
+        let (_, recipe) = resolve(view.target.board, &layers, set)?;
         self.pour_missing_fill_or(view, Selection::output_setup(Some(&recipe)), "No print set was drawn.")
     }
 }
@@ -306,7 +313,7 @@ impl BoardView<'_> {
     pub fn print_set(self, set: &PrintSet) -> Result<PrintedSet, CommandError> {
         let content = &set.content;
         let layers = self.layers();
-        let (pages, recipe) = resolve(&layers, set)?;
+        let (pages, recipe) = resolve(self.target.board, &layers, set)?;
         let mut plots: Vec<Plot> = Vec::new();
         let fabrication =
             self.plotted_fabrication(Selection::output_setup(Some(&recipe)), None, Some(&mut plots)).map_err(CommandError::Unavailable)?;
@@ -314,10 +321,6 @@ impl BoardView<'_> {
         let copper_faces = self.setup().map_or([None, None], aperture_copper_faces);
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
 
-        let paper = content.paper.points(content.orientation);
-        let area_min = [MARGIN, MARGIN + TITLE_BAND + GAP];
-        let area_max = [paper[0] - MARGIN, paper[1] - MARGIN];
-        let area = [area_max[0] - area_min[0], area_max[1] - area_min[1]];
         let min = at(outline.min);
         let max = at(outline.max);
         let size = [(max[0] - min[0]).max(1.), (max[1] - min[1]).max(1.)];
@@ -329,13 +332,18 @@ impl BoardView<'_> {
         let mut printed = Vec::with_capacity(total);
         for (index, (spec, resolved)) in content.pages.iter().zip(&pages).enumerate() {
             let number = index + 1;
+            let paper = spec.paper.points(spec.orientation);
+            let area_min = [MARGIN, MARGIN + TITLE_BAND + GAP];
+            let area_max = [paper[0] - MARGIN, paper[1] - MARGIN];
+            let area = [area_max[0] - area_min[0], area_max[1] - area_min[1]];
+            let weight = f64::from(spec.presentation.line_weight_nm) * POINTS_PER_NM;
             let scale = match spec.scale {
                 Scale::Fit => (area[0] / size[0]).min(area[1] / size[1]),
                 Scale::Ratio { drawing, board } => {
                     let scale = f64::from(drawing) / f64::from(board) * POINTS_PER_NM;
                     if size[0] * scale > area[0] + 1e-6 || size[1] * scale > area[1] + 1e-6 {
                         let mm = |points: f64| format!("{:.1}", points * 25.4 / 72.);
-                        let turned = match content.orientation {
+                        let turned = match spec.orientation {
                             Orientation::Landscape => "landscape",
                             Orientation::Portrait => "portrait",
                         };
@@ -343,7 +351,7 @@ impl BoardView<'_> {
                             "Print set page {number} at {drawing}:{board} needs {} x {} mm, but the drawing area of {} {turned} paper is {} x {} mm. Choose a smaller scale, fit or larger paper.",
                             mm(size[0] * scale),
                             mm(size[1] * scale),
-                            content.paper.label(),
+                            spec.paper.label(),
                             mm(area[0]),
                             mm(area[1])
                         )));
@@ -351,7 +359,7 @@ impl BoardView<'_> {
                     scale
                 }
             };
-            let mirrored = spec.side == PageSide::Bottom;
+            let mirrored = spec.mirrored;
             let view = View {
                 min,
                 max,
@@ -361,10 +369,14 @@ impl BoardView<'_> {
             };
             let ratio = scale / POINTS_PER_NM;
             let mut page = Page::new(paper);
-            page.clip_rect(area_min, area_max);
+            page.clip_rect(area_min.map(|n| n - weight / 2.), area_max.map(|n| n + weight / 2.));
             for (layer, drawn) in resolved {
+                if let Drawn::Assembly(side) = drawn {
+                    page.set_ink(BLACK);
+                    self.print_assembly_layer(*side, &mut page, scale, |point| view.map(at(fabrication.origin.frame().to_output(point))))?;
+                }
                 if let Drawn::Plot(surface) = drawn {
-                    page.set_ink(colour(layer, copper_faces));
+                    page.set_ink(if spec.presentation.mode == Mode::Colour { colour(layer, copper_faces) } else { BLACK });
                     for plot in plots.iter().filter(|plot| plot.surface == *surface) {
                         for item in &plot.items {
                             draw(&mut page, &view, &item.ink);
@@ -386,7 +398,7 @@ impl BoardView<'_> {
                         points.extend(curve);
                     }
                 }
-                page.path(points.into_iter().map(|point| view.map(point)), OUTLINE_WIDTH, true, Fill::None);
+                page.path(points.into_iter().map(|point| view.map(point)), weight, true, Fill::None);
             }
             page.restore();
 
@@ -395,8 +407,9 @@ impl BoardView<'_> {
             let [right, top] = [paper[0] - MARGIN, MARGIN + TITLE_BAND];
             page.path([[left, bottom], [right, bottom], [right, top], [left, top]], FRAME_WIDTH, true, Fill::None);
             let block = &spec.title_block;
+            let title = block.title.resolve(self.project(), number)?;
             let side = match spec.side {
-                PageSide::Top => "Top side, viewed from above",
+                PageSide::Top => "Top side, viewed from above (not mirrored)",
                 PageSide::Bottom => "Bottom side, viewed from below (mirrored)",
             };
             let scale_text = match spec.scale {
@@ -405,18 +418,22 @@ impl BoardView<'_> {
             };
             let mut identity = format!("Project: {}    Print set: {}", one_line(project.as_str()), content.name);
             if let Some(revision) = &block.revision {
-                identity.push_str(&format!("    Revision: {revision}"));
+                identity.push_str(&format!("    Revision: {}", revision.resolve(self.project(), number)?));
             }
             let names: Vec<_> = resolved.iter().map(|(layer, _)| one_line(layer.name.as_str())).collect();
             let mut lines = vec![
-                (TITLE_SIZE, block.title.clone()),
+                (TITLE_SIZE, title.clone()),
                 (FIELD_SIZE, identity),
                 (FIELD_SIZE, format!("Page {number} of {total}    {side}    {scale_text}")),
                 (FIELD_SIZE, format!("Layers: {}", names.join(", "))),
             ];
             if let Some(notes) = &block.notes {
-                lines.push((FIELD_SIZE, format!("Notes: {notes}")));
+                lines.push((FIELD_SIZE, format!("Notes: {}", notes.resolve(self.project(), number)?)));
             }
+            lines.push((
+                FIELD_SIZE,
+                format!("Board: {} x {} mm", super::mm(outline.max.x_nm - outline.min.x_nm, 6), super::mm(outline.max.y_nm - outline.min.y_nm, 6)),
+            ));
             let width = right - left - 2. * PADDING;
             let mut y = top - PADDING;
             for (size, text) in &lines {
@@ -426,14 +443,15 @@ impl BoardView<'_> {
             }
             document.add_page(page);
             printed.push(PrintedPage {
-                title: block.title.clone(),
+                id: spec.id,
+                title,
                 side: spec.side,
                 mirrored,
                 scale: spec.scale,
                 paper_per_board: (ratio * 1e6).round() / 1e6,
             });
         }
-        let bookmarks: Vec<_> = content.pages.iter().map(|page| Bookmark { title: &page.title_block.title, parent: None }).collect();
+        let bookmarks: Vec<_> = printed.iter().map(|page| Bookmark { title: &page.title, parent: None }).collect();
         let bytes = document.finish(&bookmarks).map_err(pdf)?;
         Ok(PrintedSet { name: format!("{}-{}.pdf", file_part(project), file_part(&content.name)), pages: printed, bytes })
     }

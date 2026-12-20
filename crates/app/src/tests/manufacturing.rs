@@ -555,9 +555,9 @@ pub(super) fn save_print_set(h: &mut Harness<'_, PcbApp>, missing: Option<uuid::
     let find = |purpose, side| layers.iter().find(|layer| layer.purpose == purpose && layer.side == Some(side)).unwrap().id;
     let mut top = vec![find(LayerPurpose::Copper, Side::Front), find(LayerPurpose::Silkscreen, Side::Front)];
     top.extend(missing);
-    let content = json!({"name":"Review","board":board,"paper":"a4","orientation":"landscape","pages":[
-        {"layers":top,"side":"top","scale":"1:1","title_block":{"title":"Top"}},
-        {"layers":[find(LayerPurpose::Copper, Side::Back)],"side":"bottom","scale":"fit","title_block":{"title":"Bottom"}}
+    let content = json!({"name":"Review","pages":[
+        {"id":"00000000-0000-4000-8000-0000000000a1","board":board,"mirrored":false,"paper":"a4","orientation":"landscape","presentation":{"mode":"colour","line_weight_nm":180000},"layers":top,"side":"top","scale":"1:1","title_block":{"title":"Top"}},
+        {"id":"00000000-0000-4000-8000-0000000000a2","board":board,"mirrored":true,"paper":"a4","orientation":"landscape","presentation":{"mode":"colour","line_weight_nm":180000},"layers":[find(LayerPurpose::Copper, Side::Back)],"side":"bottom","scale":"fit","title_block":{"title":"Bottom"}}
     ]});
     let revision = session.revision();
     session.apply(pcbcraft_engine::SET_PRINT_SET, &json!({"print_set":id,"content":content,"expected_revision":revision})).unwrap();

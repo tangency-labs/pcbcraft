@@ -465,7 +465,8 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | DECOUPLING_PROJECT_FORMAT
                     | RATING_PROJECT_FORMAT
                     | WAIVER_PROJECT_FORMAT
-                    | PLACEMENT_COLUMNS_PROJECT_FORMAT | PRINT_SET_PROJECT_FORMAT
+                    | PLACEMENT_COLUMNS_PROJECT_FORMAT
+                    | PRINT_SET_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
@@ -483,7 +484,8 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
-            | PLACEMENT_COLUMNS_PROJECT_FORMAT | PRINT_SET_PROJECT_FORMAT
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
+            | PRINT_SET_PROJECT_FORMAT
     )
 }
 
@@ -549,7 +551,9 @@ struct EnvelopeNeeds {
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.print_sets { PRINT_SET_PROJECT_FORMAT } else if needs.placement_columns {
+    if needs.print_sets {
+        PRINT_SET_PROJECT_FORMAT
+    } else if needs.placement_columns {
         PLACEMENT_COLUMNS_PROJECT_FORMAT
     } else if needs.erc_waivers {
         WAIVER_PROJECT_FORMAT
@@ -841,7 +845,8 @@ impl ProjectDocument {
             | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
-            | PLACEMENT_COLUMNS_PROJECT_FORMAT | PRINT_SET_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
+            | PRINT_SET_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1308,7 +1313,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
-            | PLACEMENT_COLUMNS_PROJECT_FORMAT | PRINT_SET_PROJECT_FORMAT,
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
+            | PRINT_SET_PROJECT_FORMAT,
             Some(true),
         ) => true,
         (
@@ -1319,7 +1325,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT
-            | PLACEMENT_COLUMNS_PROJECT_FORMAT | PRINT_SET_PROJECT_FORMAT,
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT
+            | PRINT_SET_PROJECT_FORMAT,
             Some(false),
         ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
@@ -4127,7 +4134,8 @@ impl DocumentsEncoder {
             || !p.decoupling.is_empty()
             || !p.rating_rules.is_empty()
             || !p.erc_waivers.is_empty()
-            || has_placement_columns(p) || !p.print_sets.is_empty())
+            || has_placement_columns(p)
+            || !p.print_sets.is_empty())
             && !p.simulation_setups.is_empty()
         {
             self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
@@ -4423,7 +4431,11 @@ impl DocumentsEncoder {
                     }
                     // /80 to /84 own the `comments` folder only through this flag; /79 owns it implicitly.
                     if p.owns_comments
-                        && (!p.decoupling.is_empty() || !p.rating_rules.is_empty() || !p.erc_waivers.is_empty() || has_placement_columns(p) || !p.print_sets.is_empty())
+                        && (!p.decoupling.is_empty()
+                            || !p.rating_rules.is_empty()
+                            || !p.erc_waivers.is_empty()
+                            || has_placement_columns(p)
+                            || !p.print_sets.is_empty())
                     {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }

@@ -11,7 +11,7 @@ use crate::{
 };
 
 const ID: Uuid = Uuid::from_u128(0x51);
-const FORMAT: &str = "pcbcraft-project/81";
+const FORMAT: &str = "pcbcraft-project/84";
 /// PDF points per board millimetre at 1:1.
 const POINTS_PER_MM: f64 = 72. / 25.4;
 /// The A4 landscape drawing area: the paper less 36 pt margins and the 84 pt title block with
@@ -72,10 +72,10 @@ fn fixture() -> (Session, Layers) {
 /// The proof set: top copper and top silkscreen at 1:1, then bottom copper fitted and mirrored.
 fn two_pages(s: &Session, layers: &Layers) -> Value {
     let board = s.project().unwrap().board_target().unwrap().board;
-    json!({"name":"Review set","board":board,"paper":"a4","orientation":"landscape","pages":[
-        {"layers":[layers.front,layers.silk],"side":"top","scale":"1:1",
+    json!({"name":"Review set","pages":[
+        {"id":"00000000-0000-4000-8000-0000000000a1","board":board,"mirrored":false,"paper":"a4","orientation":"landscape","presentation":{"mode":"colour","line_weight_nm":180000},"layers":[layers.front,layers.silk],"side":"top","scale":"1:1",
             "title_block":{"title":"Top copper and silkscreen","revision":"B","notes":"Actual size"}},
-        {"layers":[layers.back],"side":"bottom","scale":"fit","title_block":{"title":"Bottom copper"}}
+        {"id":"00000000-0000-4000-8000-0000000000a2","board":board,"mirrored":true,"paper":"a4","orientation":"landscape","presentation":{"mode":"colour","line_weight_nm":180000},"layers":[layers.back],"side":"bottom","scale":"fit","title_block":{"title":"Bottom copper"}}
     ]})
 }
 
@@ -160,7 +160,10 @@ fn two_page_set_draws_chosen_layers_at_their_scale_and_mirrors_the_bottom() {
     assert_eq!(reply["revision"], json!(revision));
     assert_eq!(reply["file"]["name"], "Print-Review_set.pdf");
     let fit = AREA[1] / (40. * POINTS_PER_MM);
-    assert_eq!(reply["pages"][0], json!({"title":"Top copper and silkscreen","side":"top","mirrored":false,"scale":"1:1","paper_per_board":1.0}));
+    assert_eq!(
+        reply["pages"][0],
+        json!({"id":"00000000-0000-4000-8000-0000000000a1","title":"Top copper and silkscreen","side":"top","mirrored":false,"scale":"1:1","paper_per_board":1.0})
+    );
     assert_eq!(
         (&reply["pages"][1]["side"], &reply["pages"][1]["mirrored"], &reply["pages"][1]["scale"]),
         (&json!("bottom"), &json!(true), &json!("fit"))
@@ -184,7 +187,7 @@ fn two_page_set_draws_chosen_layers_at_their_scale_and_mirrors_the_bottom() {
     let top = painted(&objects, pages[0]);
     let frame = &top[top.len() - 1];
     let outline = &top[top.len() - 2];
-    assert_eq!((frame.width, outline.width, outline.ink.as_str(), outline.op.as_str()), (0.75, 0.5, black.as_str(), "S"));
+    assert_eq!((frame.width, outline.width, outline.ink.as_str(), outline.op.as_str()), (0.75, 0.51024, black.as_str(), "S"));
     let [width, height] = extent(&outline.points);
     close(width, 30. * POINTS_PER_MM, "outline width at 1:1");
     close(height, 40. * POINTS_PER_MM, "outline height at 1:1");
@@ -202,7 +205,7 @@ fn two_page_set_draws_chosen_layers_at_their_scale_and_mirrors_the_bottom() {
     for line in [
         "Top copper and silkscreen".to_owned(),
         "Project: Print    Print set: Review set    Revision: B".to_owned(),
-        "Page 1 of 2    Top side, viewed from above    Scale 1:1".to_owned(),
+        "Page 1 of 2    Top side, viewed from above (not mirrored)    Scale 1:1".to_owned(),
         format!("Layers: {}, {}", name(layers.front), name(layers.silk)),
         "Notes: Actual size".to_owned(),
     ] {
@@ -333,7 +336,7 @@ fn stored_set_round_trips_and_undo_restores_previous_bytes() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), empty);
 }
 
-/// Only project/81 stores print sets, and it requires a nonempty, valid list for the registered
+/// Only project/84 stores print sets, and it requires a nonempty, valid list for the registered
 /// board; page references stay optional in it.
 #[test]
 fn print_set_envelope_is_required_and_checked() {
@@ -350,11 +353,11 @@ fn print_set_envelope_is_required_and_checked() {
             entry["format"] = json!("pcbcraft-project/78");
             entry["page_references"] = json!({"limit":5});
         }),
-        "print_sets require pcbcraft-project/81",
+        "print_sets require pcbcraft-project/84",
     );
     refused(replace_entry(&saved, |entry| drop(entry.as_object_mut().unwrap().remove("print_sets"))), "requires a nonempty print_sets list");
     refused(replace_entry(&saved, |entry| entry["print_sets"] = json!([])), "requires a nonempty print_sets list");
-    refused(replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["board"] = json!(Uuid::from_u128(9))), "registered board");
+    refused(replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["pages"][0]["board"] = json!(Uuid::from_u128(9))), "registered board");
     refused(replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["pages"][0]["scale"] = json!("0:1")), "scale");
     refused(replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["extra"] = json!(1)), "unknown field");
 
@@ -379,12 +382,18 @@ fn invalid_sets_and_oversized_ratios_are_refused() {
     let upper = first_layer.as_str().unwrap().to_uppercase();
     let mut edits: Vec<Edit> = vec![
         Box::new(|v: &mut Value| v["pages"] = json!([])),
+        Box::new(|v: &mut Value| drop(v["pages"][0].as_object_mut().unwrap().remove("id"))),
+        Box::new(|v: &mut Value| v["pages"][0]["id"] = json!(Uuid::nil())),
+        Box::new(|v: &mut Value| v["pages"][1]["id"] = v["pages"][0]["id"].clone()),
+        Box::new(|v: &mut Value| v["pages"][0]["mirrored"] = json!(true)),
+        Box::new(|v: &mut Value| v["pages"][1]["mirrored"] = json!(false)),
+        Box::new(|v: &mut Value| v["pages"][1]["presentation"]["line_weight_nm"] = json!(0)),
         Box::new(|v: &mut Value| v["name"] = json!("")),
         Box::new(|v: &mut Value| v["name"] = json!(" Review")),
-        Box::new(|v: &mut Value| v["board"] = json!(Uuid::from_u128(9))),
-        Box::new(|v: &mut Value| v["board"] = json!(Uuid::nil())),
-        Box::new(|v: &mut Value| v["paper"] = json!("a5")),
-        Box::new(|v: &mut Value| v["orientation"] = json!("sideways")),
+        Box::new(|v: &mut Value| v["pages"][0]["board"] = json!(Uuid::from_u128(9))),
+        Box::new(|v: &mut Value| v["pages"][0]["board"] = json!(Uuid::nil())),
+        Box::new(|v: &mut Value| v["pages"][0]["paper"] = json!("a5")),
+        Box::new(|v: &mut Value| v["pages"][0]["orientation"] = json!("sideways")),
         Box::new(|v: &mut Value| v["pages"][0]["side"] = json!("left")),
         Box::new(|v: &mut Value| v["pages"][0]["layers"] = json!([])),
         Box::new(move |v: &mut Value| v["pages"][0]["layers"] = json!([first_layer, first_layer])),
@@ -418,8 +427,8 @@ fn invalid_sets_and_oversized_ratios_are_refused() {
     assert_eq!(s.revision(), revision);
     let mut fitted = large;
     fitted["pages"][0]["scale"] = json!("fit");
-    fitted["paper"] = json!("letter");
-    fitted["orientation"] = json!("portrait");
+    fitted["pages"][0]["paper"] = json!("letter");
+    fitted["pages"][0]["orientation"] = json!("portrait");
     set(&mut s, ID, &fitted).unwrap();
     let (_, bytes) = export(&mut s, ID).unwrap();
     let objects = objects(&bytes);
