@@ -155,6 +155,8 @@ pub(crate) struct State {
     layers_collapsed: bool,
     browser_collapsed: bool,
     models_collapsed: bool,
+    /// The Models panel is hidden until **Check models** opens it, and Close hides it again.
+    models_open: bool,
     request: Option<Request>,
     displayed: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
@@ -285,6 +287,7 @@ impl State {
             layers_collapsed: self.layers_collapsed,
             browser_collapsed: self.browser_collapsed,
             models_collapsed: self.models_collapsed,
+            models_open: self.models_open,
             camera: self.camera,
             fit: self.fit,
             ..Self::default()
@@ -553,6 +556,7 @@ impl State {
             "layout_copper_colors": self.use_layout_copper,
             "orientation": self.orientation(),
             "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed,"models":self.models_collapsed},
+            "models_open": self.models_open,
             "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.request.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
@@ -989,6 +993,7 @@ impl PcbApp {
     pub(crate) fn poll_render(&mut self, ctx: &Context) {
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_board_image(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
         self.poll_render_models(ctx);
         let Some((request, result, complete)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
@@ -1158,6 +1163,19 @@ impl PcbApp {
         area
     }
 
+    /// Show and expand the Models panel of render view `id`, and check `target` unless a check
+    /// of it is already running, so a second press never restarts the reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_render_models(&mut self, id: ViewId, target: BoardTarget) {
+        if let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) {
+            state.models_open = true;
+            state.models_collapsed = false;
+        }
+        if !self.render_models.running(target) {
+            self.render_models.check(&self.session, target);
+        }
+    }
+
     /// Offer board selection and Fit through the standard workspace ribbon.
     fn render_ribbon(&mut self, ui: &mut Ui) {
         let entries = self.workspace_entries();
@@ -1185,8 +1203,13 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             toggle,
         ];
+        #[cfg(not(target_arch = "wasm32"))]
+        let models =
+            [tool(ToolIcon::Shared("box"), "Check models", "Check each placed footprint's 3D model and show the results", selected.is_some())];
         let search = self.command_search_shortcut();
         let mut action = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut check_models = false;
         let response = workspace::ribbon(
             ui,
             "3D render",
@@ -1194,8 +1217,19 @@ impl PcbApp {
             &mut 0,
             workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
-            |ui, _| action = workspace::ribbon_group(ui, "Board", &tools),
+            |ui, _| {
+                action = workspace::ribbon_group(ui, "Board", &tools);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    workspace::ribbon_separator(ui);
+                    check_models = workspace::ribbon_group(ui, "Models", &models).is_some();
+                }
+            },
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        if check_models && let Some(target) = selected {
+            self.open_render_models(id, target);
+        }
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -1274,16 +1308,22 @@ impl PcbApp {
                 ui.ctx().request_repaint();
             }
         }
-        // Model coverage sits under the Browser, on the same edge.
+        // Model coverage, once opened from the ribbon, sits under the Browser on the same edge.
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut models = Rect::NOTHING;
-        if focused && let Some(target) = state.target {
+        #[cfg(not(target_arch = "wasm32"))]
+        if focused
+            && state.models_open
+            && let Some(target) = state.target
+        {
             let mut area = card_area;
             if browser.is_positive() {
                 area.min.y = browser.bottom().min(area.bottom());
             }
-            let (rect, toggle) = self.render_models.card(&self.session, ui, panel_id.with("models"), area, state.models_collapsed, target);
-            models = rect;
-            state.models_collapsed ^= toggle;
+            let response = self.render_models.panel(&self.session, ui, panel_id.with("models"), area, state.models_collapsed, target);
+            models = response.rect;
+            state.models_collapsed ^= response.toggle;
+            state.models_open &= !response.close;
         }
         let board = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target)));
         let catalog = board.map_or_else(Vec::new, super::scene::layers);

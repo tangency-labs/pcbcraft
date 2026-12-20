@@ -1,5 +1,5 @@
-//! The 3D workspace's Models card: the board's model states from `pcb.inspect_model_states`.
-//! The check runs as an engine job on the shared background queue, never in the frame; the card
+//! The 3D workspace's Models panel: the board's model states from `pcb.inspect_model_states`.
+//! The check runs as an engine job on the shared background queue, never in the frame; the panel
 //! shows the latest completed report for the board it was run on, marked stale once the project
 //! changes, until the user checks again.
 use crate::{
@@ -46,7 +46,7 @@ impl Models {
     /// What the card shows for `target`: progress while a check of it runs, else its latest
     /// result, else nothing yet.
     fn coverage(&self, target: BoardTarget) -> Option<Coverage<'_>> {
-        if self.queue.busy() && self.queue.source().is_some_and(|source| source.target() == target) {
+        if self.running(target) {
             let (completed, total) = self.queue.progress_for(self.next).map_or(self.progress, |progress| (progress.completed, progress.total));
             return Some(Coverage::Checking(completed, total));
         }
@@ -68,9 +68,17 @@ enum Coverage<'a> {
 }
 
 impl Models {
-    /// Draw the Models card for `target` in `area` and start a check when asked. Returns the
-    /// card's bounds and whether its collapse toggle was clicked.
-    pub(super) fn card(&mut self, session: &Session, ui: &Ui, id: Id, area: Rect, collapsed: bool, target: BoardTarget) -> (Rect, bool) {
+    /// Draw the Models panel for `target` in `area` and start a check when its button is
+    /// pressed. Returns what the user asked of the panel; the caller owns showing and closing it.
+    pub(super) fn panel(
+        &mut self,
+        session: &Session,
+        ui: &Ui,
+        id: Id,
+        area: Rect,
+        collapsed: bool,
+        target: BoardTarget,
+    ) -> chrome::ModelsPanelResponse {
         let coverage = self.coverage(target);
         let (counts, rows): (Vec<(&str, usize)>, Vec<ModelRow<'_>>) = match &coverage {
             Some(Coverage::Checked(_, report)) => (
@@ -90,12 +98,17 @@ impl Models {
             Some(Coverage::Checked(source, _)) => ModelCoverage::Checked { counts: &counts, rows: &rows, stale: !source.is_current(session) },
             Some(Coverage::Failed(message)) => ModelCoverage::Failed(message),
         };
-        let (rect, toggle, check) = chrome::models_card(ui, id, area, collapsed, &shown);
-        if check {
+        let response = chrome::models_panel(ui, id, area, collapsed, &shown);
+        if response.check {
             self.check(session, target);
             ui.ctx().request_repaint();
         }
-        (rect, toggle)
+        response
+    }
+
+    /// Whether a check of `target` is running or queued.
+    pub(super) fn running(&self, target: BoardTarget) -> bool {
+        self.queue.busy() && self.queue.source().is_some_and(|source| source.target() == target)
     }
 
     /// Capture a model state check of `target` and queue it, replacing any check still running.

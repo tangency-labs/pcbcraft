@@ -364,16 +364,31 @@ pub struct ModelRow<'a> {
     pub reason: Option<&'a str>,
 }
 
-/// Live target of the Models card's check button.
+/// Live target of the Models panel's check button.
 pub const CHECK_MODELS_HANDLE: &str = "render_models:check";
+/// Live target of the Models panel's collapse header. Its close button is `panel:Models:close`.
+pub const MODELS_HEADER_HANDLE: &str = "render_models:collapse";
 
-/// Show the board's 3D model coverage in a left-anchored workspace card: a count per state, each
-/// footprint without a usable body with its state and reason, and a check button published as
-/// [`CHECK_MODELS_HANDLE`]. Returns the bounds, the collapse toggle and whether a check was asked
-/// for. The button is disabled while a check runs.
-pub fn models_card(ui: &Ui, id: Id, area: Rect, collapsed: bool, coverage: &ModelCoverage<'_>) -> (Rect, bool, bool) {
+/// What the user asked of the Models panel this frame.
+pub struct ModelsPanelResponse {
+    /// The panel's bounds, or nothing when it did not fit.
+    pub rect: Rect,
+    /// The header was clicked to collapse or expand the body.
+    pub toggle: bool,
+    /// The close button was clicked.
+    pub close: bool,
+    /// The check button was clicked.
+    pub check: bool,
+}
+
+/// Show the board's 3D model coverage in a closable, left-anchored workspace panel: a count per
+/// state, each footprint without a usable body with its state and reason, and a check button
+/// published as [`CHECK_MODELS_HANDLE`]. The button is disabled while a check runs. The caller
+/// owns whether the panel is shown; closing it only reports the click.
+pub fn models_panel(ui: &Ui, id: Id, area: Rect, collapsed: bool, coverage: &ModelCoverage<'_>) -> ModelsPanelResponse {
     let mut check = false;
-    let (rect, toggle) = workspace::floating_card_with_id(ui, id, "Models", area, collapsed, |ui| {
+    let width = (area.width() * 0.4).min(260.0);
+    let (rect, toggle, close) = workspace::named_floating_card_width(ui, id, "Models", area, collapsed, false, width, MODELS_HEADER_HANDLE, |ui| {
         let dim = crate::Tokens::get().text_dim;
         let label = match coverage {
             ModelCoverage::Unchecked | ModelCoverage::Failed(_) => "Check models",
@@ -414,5 +429,5 @@ pub fn models_card(ui: &Ui, id: Id, area: Rect, collapsed: bool, coverage: &Mode
             }
         }
     });
-    (rect, toggle, check)
+    ModelsPanelResponse { rect, toggle, close, check }
 }
