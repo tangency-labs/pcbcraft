@@ -364,7 +364,9 @@ export refuses to discard them.
 [Device supply ranges](../libraries/part-schema.md#device-supply-range) live in the same
 pinned generic part closure. Historical ratings use `pcbcraft-part/4` or
 `pcbcraft-part/5`, and current part revisions use `pcbcraft-part/6`, or
-`pcbcraft-part/7` when a package binds a 3D model. The bound
+`pcbcraft-part/7` when a package binds a 3D model. Explicit
+[capacitor polarity](../libraries/part-schema.md#capacitor-polarity) uses
+`pcbcraft-part/8` with or without a model. The bound
 [model record](../design/3d-model-records.md) is pinned at
 `library/models/<library>/<model>.r<revision>.json` when it was loaded at
 placement, as the record only (Link): no geometry bytes are saved. Projects that

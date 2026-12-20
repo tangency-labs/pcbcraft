@@ -407,6 +407,12 @@ The rules, in this order, are:
   `reason`. Unchecked parts do not count as findings or as passes. A part over its
   limit with a pair of nets that could not be compared is in both lists (or in
   `waived` and `not_checked`).
+- `capacitor_polarity`: `result.capacitor_polarity` independently checks
+  [polarized capacitors](../schematic/voltage-ratings.md#capacitor-polarity).
+  A reversed part has one error with `positive` and `negative` terminal IDs,
+  net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
+  `not_checked` gives reasons separately. Each list holds up to 256 entries
+  before the shared reply budget; totals count beyond the lists.
 
 Two runs on one revision return identical bytes.
 
