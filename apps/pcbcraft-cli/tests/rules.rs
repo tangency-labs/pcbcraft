@@ -20,7 +20,8 @@ fn project(clearance_nm: Option<i64>) -> Session {
     if let Some(clearance_nm) = clearance_nm {
         let mut values = session.inspect()["project"]["boards"][0]["rules"]["effective"]["values"].clone();
         values["clearance_nm"] = json!(clearance_nm);
-        let params = json!({"rules":values,"expected_revision":session.revision()});
+        let board = session.project().unwrap().board_target().unwrap().board;
+        let params = json!({"board":board,"rules":values,"expected_revision":session.revision()});
         session.apply("pcb.set_rules", &params).unwrap();
     }
     session
