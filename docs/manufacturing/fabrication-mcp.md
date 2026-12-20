@@ -329,8 +329,9 @@ The check covers the file set PCBcraft writes. It does not verify the board mode
 ([#937](https://github.com/tangency-labs/pcbcraft/issues/937) tracks profile-clipped
 pad-to-via connectivity there), package provenance or check freshness
 ([#88](https://github.com/tangency-labs/pcbcraft/issues/88)). Pads with copper only on
-inner layers carry no `.P` attribute and are reported as missing. Blind and buried
-vias and back-drilling are not modelled: every plated hole is a through hole.
+inner layers carry no `.P` attribute and are reported as missing. A board with
+blind or buried vias is refused before any file is written, and back-drilling is not modelled:
+every plated hole is a through hole.
 
 In the Manufacturing workspace, **Review → Package → Check connectivity**
 (`toolbar:Package:Check connectivity`) runs the same checker on the package open in
