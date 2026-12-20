@@ -325,7 +325,8 @@ Workshop, not to J1 in this project*. The Publish dialog adds that projects load
 library can use the new revision while the part keeps the revision it pins. Placed
 footprints take a new revision after you review **Libraries → Updates**; placed symbols take
 only a new drawing, name or default value that way, and their pins must keep their connection
-points and names. Any other change is refused, and so is a redrawn symbol of a generic part; see
+points and names. Any other change is refused. A generic part follows the same rule for a redrawn
+revision of its own symbol; see
 [adopt compatible revisions](native-library-sources.md#adopt-compatible-revisions).
 Both cues disappear once the document is published as a copy under a new identity, and
 live clients read them from `opened_from` (reference, library, item ID and the revision
