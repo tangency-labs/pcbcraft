@@ -164,7 +164,8 @@ fn stock_connectivity_intact_severed_and_bypass() {
     assert_eq!(severed["counts"], json!({"edge_clearance":1}));
     assert_eq!(
         severed["violations"],
-        json!([{"kind":"edge_clearance","at":point(17_100_000, 8_000_000),"items":[original_track],"measure":{"value":-125_000,"limit":300_000,"crosses":true},"message":"Copper crosses the Board Outline"}]),
+        json!([{"kind":"edge_clearance","rule_id":"edge_clearance_nm","rule_source":"sources",
+            "at":point(17_100_000, 8_000_000),"items":[original_track],"measure":{"value":-125_000,"limit":300_000,"crosses":true},"message":"Copper crosses the Board Outline"}]),
     );
 
     edit(

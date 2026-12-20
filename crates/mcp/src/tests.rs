@@ -810,9 +810,25 @@ fn body(result: &Value) -> Value {
 fn design_check_job_completes_and_refuses_stale_or_invalid_requests() {
     let mut s = server();
     let tool = crate::design_check::METHOD;
-    call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}}));
+    let created = body(&call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let setup = body(&call(
+        &mut s,
+        "execute",
+        json!({"command":pcbcraft_engine::INITIALIZE_BOARD_SETUP,"params":{"copper_layers":2,"expected_revision":created["revision"]}}),
+    ));
+    let via = call(
+        &mut s,
+        "execute",
+        json!({"command":pcbcraft_engine::ADD_VIA,"params":{"board":created["project"]["boards"][0]["id"],"expected_revision":setup["revision"],
+            "at":{"x_nm":10_000_000,"y_nm":10_000_000},"via_diameter_nm":600_000,"via_drill_nm":450_000}}),
+    );
+    assert_ne!(via["isError"], true, "{via}");
     let blocking = body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN})));
     let rows = blocking["design_check"]["violations"].as_array().unwrap();
+    let ring = rows.iter().find(|row| row["kind"] == "annular_ring").unwrap();
+    assert_eq!(ring["rule_id"], "min_annular_ring_nm");
+    assert_eq!(ring["rule_source"], "sources");
+    assert_eq!(ring["measure"], json!({"value":75_000,"limit":100_000}));
     let outline = rows.iter().find(|row| row["kind"] == "no_outline").unwrap();
     assert_eq!(outline["rule_id"], "outline_presence");
     assert_eq!(outline["rule_source"], "implicit");
