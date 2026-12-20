@@ -73,6 +73,50 @@ fn registered_where_used_counts_shared_footprint_in_both_saved_projects() {
     assert_eq!(counts, [("Alpha", 2), ("Unrelated", 0), ("Beta", 1)]);
 }
 
+/// The previous schematic layout and an archive can both be named project.pc. Only the
+/// split entry shares a filesystem identity with its folder, even after a first-save migration.
+#[test]
+fn registered_where_used_distinguishes_previous_split_entries_from_archives() {
+    use crate::tests::{project, tree};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("old");
+    let old = root.join("project.pc");
+    let current = root.join(ENTRY_POINT);
+    let archive = tmp.path().join("project.pc");
+    let snapshot = project();
+    fs::write(&archive, encode_packed(snapshot.clone()).unwrap()).unwrap();
+    for (path, bytes) in encode_documents(snapshot).unwrap() {
+        let file = root.join(if path == ENTRY_POINT { "project.pc" } else { &path });
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    }
+    let symbol = Key { kind: Kind::Symbol, library: "basic-components".into(), id: "resistor".into(), revision: 3 };
+    let scan = |paths: &[&Path]| {
+        let before = tree(tmp.path());
+        let paths = paths.iter().map(|path| path.to_str().unwrap().to_owned()).collect();
+        let report = search(Query::registered(symbol.clone(), paths).unwrap(), || false).unwrap();
+        assert_eq!(tree(tmp.path()), before);
+        report
+    };
+    for paths in [[&root, &old], [&old, &root]] {
+        let report = scan(&[paths[0], paths[1], &archive]);
+        assert_eq!(report.instance_count, 2);
+        assert!(matches!(report.inputs[0].outcome, Outcome::Searched { instance_count: 1, .. }));
+        assert!(matches!(report.inputs[1].outcome, Outcome::Duplicate { searched_input: 0 }));
+        assert!(matches!(report.inputs[2].outcome, Outcome::Searched { instance_count: 1, .. }));
+    }
+    fs::copy(&old, &current).unwrap();
+    let mixed = scan(&[&root, &old, &current]);
+    assert!(mixed.inputs.iter().all(|input| matches!(input.outcome, Outcome::Unreadable { .. })));
+    fs::remove_file(&old).unwrap();
+    let migrated = scan(&[&old, &current, &root]);
+    assert_eq!(migrated.instance_count, 1);
+    assert!(matches!(migrated.inputs[0].outcome, Outcome::Searched { instance_count: 1, .. }));
+    assert!(migrated.inputs[1..].iter().all(|input| matches!(input.outcome, Outcome::Duplicate { searched_input: 0 })));
+    let explicit = Query::new(symbol, vec![old.to_str().unwrap().to_owned()]).unwrap();
+    assert!(matches!(search(explicit, || false).unwrap().inputs[0].outcome, Outcome::Unreadable { .. }));
+}
+
 #[test]
 fn registered_where_used_counts_the_selected_package_model_at_its_exact_revision() {
     let tmp = tempfile::tempdir().unwrap();
@@ -289,7 +333,7 @@ fn saved_target_reads_the_object_it_identified_after_a_rename() {
     let archive = dir.join("selected.pc");
     fs::write(&archive, encode_packed(original).unwrap()).unwrap();
 
-    let bind = |path: &Path| target(path, |parent| fs::canonicalize(parent)).unwrap();
+    let bind = |path: &Path| target(path, false, |parent| fs::canonicalize(parent)).unwrap();
     let captured_folder = bind(&folder.join(ENTRY_POINT));
     let captured_archive = bind(&archive);
     let folder_id = captured_folder.identity().unwrap();

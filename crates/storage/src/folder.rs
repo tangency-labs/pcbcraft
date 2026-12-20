@@ -209,9 +209,7 @@ fn selected_with_reader(
     // used to derive the sibling save lock's name; it must not be reopened for documents.
     let lock = lock_path(path)?;
     // Do not consult sibling lock files for directories that have no project entry point.
-    if root.open_file(ENTRY_POINT).map_err(error)?.is_none() {
-        return Err("No project.json in the selected project folder".into());
-    }
+    selected_entry(root)?;
     let lock_name = lock.file_name().and_then(|name| name.to_str()).ok_or("Invalid save lock name")?;
     let probe = || -> Result<bool, String> {
         let Some(file) = parent.open_file(lock_name).map_err(error)? else { return Ok(false) };
@@ -238,16 +236,27 @@ fn selected_with_reader(
     readable_documents(baseline)
 }
 
+/// Keep the actual entry name through both reads so even a byte-identical migration is detected.
+pub(super) fn selected_entry(root: &crate::bound::Directory) -> Result<&'static str, String> {
+    match (root.open_file(ENTRY_POINT).map_err(error)?, root.open_file("project.pc").map_err(error)?) {
+        (Some(_), None) => Ok(ENTRY_POINT),
+        (None, Some(_)) => Ok("project.pc"),
+        (Some(_), Some(_)) => Err("Project contains both project.json and project.pc; refusing an ambiguous layout.".into()),
+        (None, None) => Err("No project.json or project.pc in the selected project folder".into()),
+    }
+}
+
 /// One bounded read of the registered documents, native pin namespace and packaged assets of a held folder.
 fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
     use pcbcraft_engine::persistence::{project_board_path, project_instances_path, project_sheet_paths};
-    let entry = root.read(ENTRY_POINT, MAX_DOCUMENT_BYTES).map_err(error)?.ok_or("No project.json in the selected project folder")?;
+    let name = selected_entry(root)?;
+    let entry = root.read(name, MAX_DOCUMENT_BYTES).map_err(error)?.ok_or("Project entry disappeared while reading")?;
     let paths = project_sheet_paths(&entry)?.into_iter().chain(project_board_path(&entry)?).chain(project_instances_path(&entry)?);
     // Only a variant entry point owns `variants/`; older projects may keep unrelated data there.
     let owns_variants = project_owns_variants(&entry);
     let owns_setup = project_owns_simulation_setup(&entry);
     let mut remaining_bytes = MAX_STORED_BYTES - entry.len();
-    let mut documents = Documents::from([(ENTRY_POINT.into(), entry)]);
+    let mut documents = Documents::from([(name.into(), entry)]);
     for relative in paths {
         read_selected_document(root, &relative, &mut documents, &mut remaining_bytes)?;
     }

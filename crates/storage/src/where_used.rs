@@ -10,14 +10,14 @@ use pcbcraft_engine::{
         Key,
         where_used::{Instance, MAX_PATH_BYTES, MAX_PROJECT_PATHS, instances, key_from_params, validate_key},
     },
-    persistence::{ENTRY_POINT, decode_documents, decode_packed, read_bytes},
+    persistence::{ENTRY_POINT, Encoding, decode_documents, decode_packed, read_bytes},
 };
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io,
+    io::{self, Read, Seek},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, TryLockError},
 };
@@ -35,7 +35,7 @@ static SEARCH: Mutex<()> = Mutex::new(());
 pub struct Query {
     key: Key,
     paths: Vec<String>,
-    counts_only: bool,
+    registered: bool,
 }
 
 /// The saved-project result, independent of any editor session or loaded catalog.
@@ -82,7 +82,7 @@ impl Query {
         for path in &paths {
             validate_path(path).map_err(CommandError::InvalidParams)?;
         }
-        Ok(Self { key, paths, counts_only: false })
+        Ok(Self { key, paths, registered: false })
     }
 
     /// Count uses across a snapshot of desktop registrations. Unlike explicit requests, an
@@ -93,7 +93,7 @@ impl Query {
         if paths.len() > MAX_REGISTERED_PROJECTS {
             return Err(CommandError::InvalidParams("Too many registered projects".into()));
         }
-        Ok(Self { key, paths, counts_only: true })
+        Ok(Self { key, paths, registered: true })
     }
 
     /// Search serially, dropping each decoded snapshot before opening the next. Only one scan per
@@ -121,7 +121,7 @@ impl Query {
         let mut instance_count = 0;
         for path in self.paths {
             check_cancelled(&cancelled)?;
-            let bound = validate_path(&path).and_then(|()| target(Path::new(&path), &resolve_parent));
+            let bound = validate_path(&path).and_then(|()| target(Path::new(&path), self.registered, &resolve_parent));
             let outcome = match bound.and_then(|target| target.identity().map(|identity| (target, identity))) {
                 Ok((target, identity)) => {
                     if let Some(&searched_input) = seen.get(&identity) {
@@ -131,7 +131,7 @@ impl Query {
                             Ok(project) => {
                                 let instances = instances(&project, &self.key);
                                 instance_count += instances.len();
-                                if !self.counts_only && instance_count > MAX_INSTANCES {
+                                if !self.registered && instance_count > MAX_INSTANCES {
                                     return Err(CommandError::CapExceeded(format!("More than {MAX_INSTANCES} uses; select fewer projects")));
                                 }
                                 seen.insert(identity, inputs.len());
@@ -139,7 +139,7 @@ impl Query {
                                     project: project.id().to_string(),
                                     name: project.name().into(),
                                     instance_count: instances.len(),
-                                    instances: if self.counts_only { Vec::new() } else { instances },
+                                    instances: if self.registered { Vec::new() } else { instances },
                                 }
                             }
                             Err(reason) => unreadable(&reason),
@@ -235,9 +235,9 @@ enum Identity {
     Archive((u64, u64)),
 }
 
-/// Only a chosen directory, its exact `project.json`, or a chosen native archive is eligible.
+/// Only a chosen directory, its split entry, or a chosen native archive is eligible.
 /// Canonicalize the explicitly named ancestor, not a linked project leaf or a document inside it.
-fn target(input: &Path, resolve_parent: impl FnOnce(&Path) -> io::Result<PathBuf>) -> Result<Target, String> {
+fn target(input: &Path, registered: bool, resolve_parent: impl FnOnce(&Path) -> io::Result<PathBuf>) -> Result<Target, String> {
     let fail = |error: io::Error| error.to_string();
     let name = input.file_name().and_then(|name| name.to_str()).ok_or("No selected project filename")?;
     let parent = resolve_parent(input.parent().ok_or("No selected project parent")?).map_err(fail)?;
@@ -248,7 +248,13 @@ fn target(input: &Path, resolve_parent: impl FnOnce(&Path) -> io::Result<PathBuf
     if !absolute_project_path(&path) {
         return Err("The selected project does not resolve to a supported local path".into());
     }
-    let metadata = fs::symlink_metadata(&path).map_err(fail)?;
+    let metadata = match fs::symlink_metadata(&path) {
+        // Recent history can outlive a migration. Never substitute a sibling for an explicit selection.
+        Err(error) if registered && name == "project.pc" && error.kind() == io::ErrorKind::NotFound => {
+            return bind_entry(parent, ENTRY_POINT, None);
+        }
+        result => result.map_err(fail)?,
+    };
     if metadata.is_dir() {
         return bind_folder(path);
     }
@@ -256,19 +262,40 @@ fn target(input: &Path, resolve_parent: impl FnOnce(&Path) -> io::Result<PathBuf
         return Err("Not a regular project file or folder".into());
     }
     if name == ENTRY_POINT {
-        let target = bind_folder(parent)?;
-        if let Target::Folder { root, .. } = &target {
-            // Keep the selected-entry check handle-bound too, even if this is a duplicate.
-            root.open_file(ENTRY_POINT).map_err(fail)?.ok_or("No project.json in the selected project folder")?;
-        }
-        return Ok(target);
+        return bind_entry(parent, name, None);
     }
     if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("pc") || ext.eq_ignore_ascii_case("zip")) {
-        let parent = Directory::open(&parent).map_err(fail)?;
-        let file = parent.open_file(name).map_err(fail)?.ok_or("Selected archive is missing")?;
+        let directory = Directory::open(&parent).map_err(fail)?;
+        let mut file = directory.open_file(name).map_err(fail)?.ok_or("Selected project file is missing")?;
+        if name == "project.pc" {
+            // This filename also served as the previous split layout's JSON entry point.
+            let mut header = [0; 4];
+            file.read_exact(&mut header).map_err(fail)?;
+            if Encoding::detect(&header) == Encoding::Json {
+                return bind_entry(parent, name, Some(&directory));
+            }
+            file.rewind().map_err(fail)?;
+        }
         return Ok(Target::Archive(file));
     }
     Err("Select a project folder, project.json, or a .pc/.zip archive".into())
+}
+
+/// Validate the chosen entry even on duplicate paths. If we inspected a header, require that
+/// the folder bound through its sibling lock's parent is the same directory we inspected.
+fn bind_entry(path: PathBuf, name: &str, inspected: Option<&Directory>) -> Result<Target, String> {
+    let target = bind_folder(path)?;
+    if let Target::Folder { root, .. } = &target {
+        if let Some(directory) = inspected
+            && directory.filesystem_identity().map_err(|e| e.to_string())? != root.filesystem_identity().map_err(|e| e.to_string())?
+        {
+            return Err("Project folder changed while selecting its entry".into());
+        }
+        if folder::selected_entry(root)? != name {
+            return Err("Selected project entry is missing".into());
+        }
+    }
+    Ok(target)
 }
 
 /// Open the folder once through its parent and keep both handles, so later identity checks and

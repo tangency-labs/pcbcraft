@@ -551,8 +551,12 @@ input reports the resolution error. Use a local disk for saved-project searches.
 On macOS and Linux, mounted network volumes are treated like other absolute
 paths.
 
-The reader accepts current split-project entry points and native packed
-archives, uses native document and byte limits, refuses linked managed
+The reader accepts split folders with either `project.json` or the previous
+`project.pc` entry, but not both. It reads the previous layout without migrating
+it. If a Recent Projects entry still names a missing `project.pc` after migration,
+the search uses that folder's `project.json`. An explicit path must exist.
+A packed `project.pc` is read as an archive, not as a folder entry.
+The reader uses native document and byte limits, refuses linked managed
 files, and does not create locks or recover an incomplete save. A project
 being saved can be unreadable; retry once the save finishes. Results are not an
 atomic snapshot of the set. Relative paths, parent traversal, control

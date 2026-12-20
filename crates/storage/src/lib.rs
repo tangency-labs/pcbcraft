@@ -300,7 +300,7 @@ mod tests {
     use std::{collections::BTreeMap, path::PathBuf};
 
     /// A real project with an original resistor, created through the shared command set.
-    fn project() -> Arc<Project> {
+    pub(super) fn project() -> Arc<Project> {
         let mut session = Session::default();
         session.apply("project.new", &serde_json::json!({"name":"Preview"})).unwrap();
         session
@@ -625,7 +625,7 @@ mod tests {
     }
 
     /// Capture every name and file byte so previews cannot silently create locks or recover data.
-    fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    pub(super) fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut output = BTreeMap::new();
         for entry in fs::read_dir(root).unwrap() {
             let path = entry.unwrap().path();
