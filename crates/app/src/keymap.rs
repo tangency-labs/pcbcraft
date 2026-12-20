@@ -327,7 +327,9 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 7] = [
+const NEWER_DEFAULTS: [(&str, Scope); 9] = [
+    (BOARD_NEXT_FINDING, Scope::Board),
+    (BOARD_PREVIOUS_FINDING, Scope::Board),
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
     (BOARD_ROUTE_OFFSET, Scope::Board),
@@ -2463,6 +2465,17 @@ mod tests {
         assert_eq!(km.bind(BOARD_ROUTE, "J", false), Ok(()));
         km.reset_all();
         assert!(km.custom.is_empty());
+    }
+
+    #[test]
+    fn saved_board_shortcuts_take_priority_over_finding_defaults() {
+        let next = Keymap::default().keys(BOARD_NEXT_FINDING);
+        let previous = Keymap::default().keys(BOARD_PREVIOUS_FINDING);
+        let saved = Keymap::load(&json!({ BOARD_MOVE: next, BOARD_FLIP: previous }));
+        assert_eq!(saved.keys(BOARD_MOVE), next);
+        assert_eq!(saved.keys(BOARD_FLIP), previous);
+        assert!(saved.keys(BOARD_NEXT_FINDING).is_empty());
+        assert!(saved.keys(BOARD_PREVIOUS_FINDING).is_empty());
     }
 
     #[test]

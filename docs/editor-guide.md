@@ -1393,13 +1393,17 @@ its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. The card
 lists 1,000 findings at a time; `counts` and `total` cover every matching finding.
 
-Choose one or more entries under **Kind**, enter an exact **Net** name (including
-case and any sheet qualifier), or do both. Use **Add net** for additional names.
-**Apply filters** starts on page one. Select **All kinds**, remove added names and
-clear the net field to see all findings again. Zero matches does not mean the board
-is clean. **Next finding** (**F3**) and **Previous finding** (**Shift+F3**) select
-and frame matches just like a click. The position counts across pages, wrapping
-from the last match to the first and vice versa.
+Expand **Filters** to choose **Severity**, one or more entries under **Kind** and an
+exact **Net** name (including case and any sheet qualifier). Use **Add net** for
+additional names. **Apply filters** starts on page one. **Clear filters** restores
+all findings. Warnings indicate incomplete checks, such as a missing board outline;
+other violations are errors. The overall counts and board status include both,
+even when no findings match. Collapse **Filters** for more room to review the board.
+
+**Next** (**F3**) and **Previous** (**Shift+F3**) select and frame matches just like
+a click. In a browser use **F8** and **Shift+F8**. Change **Next finding** and
+**Previous finding** under Board in the shortcut settings. The position counts
+across pages, wrapping from the last match to the first and vice versa.
 
 When there are more, a row above the list shows the listed range and the total, such
 as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live
