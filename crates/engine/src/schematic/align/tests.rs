@@ -38,7 +38,7 @@ fn newest(s: &Session) -> String {
 
 /// Place a capacitor at a grid position with the given rotation in degrees.
 fn capacitor(s: &mut Session, x: i64, y: i64, rotation: u16) -> String {
-    run(s, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":x,"y_nm":y,"rotation":rotation}));
+    run(s, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":x,"y_nm":y,"rotation":rotation,"connect_pins":false}));
     newest(s)
 }
 

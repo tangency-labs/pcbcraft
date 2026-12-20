@@ -175,8 +175,8 @@ Schematic, PCB layout, symbol and footprint editors share manual zoom up to
 102400%, with pointer-anchored wheel/pinch navigation and content-specific Fit.
 
 Home thumbnails prefer an available 3D board preview, then populated PCB layout,
-then schematic. The browser uses layout and schematic fallbacks while its 3D
-renderer remains unavailable. Preview preparation uses the existing bounded cache. Desktop 3D images are also
+then schematic. Browser Home thumbnails still use layout and schematic previews
+even when the 3D workspace is available. Preview preparation uses the existing bounded cache. Desktop 3D images are also
 cached in the user’s OS cache directory across app restarts. Changed document
 content or preview recipes regenerate the image. The disk cache keeps up to
 128 images and never writes into the project.

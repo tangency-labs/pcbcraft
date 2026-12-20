@@ -158,7 +158,7 @@ impl Project {
         rotation: u8,
         mirrored: bool,
         revision: u64,
-        auto_heal: bool,
+        healing: Healing,
     ) -> Result<Project, CommandError> {
         let items = crate::selection::Selection::one_symbol(self.symbols[index].id());
         let detached = self.detached_selection(&items, revision)?;
@@ -167,6 +167,6 @@ impl Project {
         symbol.position = to;
         symbol.rotation = rotation;
         symbol.mirrored = mirrored;
-        moved.healed(&detached, revision, auto_heal)
+        moved.healed(&detached, revision, healing)
     }
 }

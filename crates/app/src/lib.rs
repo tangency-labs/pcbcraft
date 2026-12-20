@@ -105,6 +105,7 @@ mod live_control;
 mod live_editor;
 mod manufacturing;
 mod matching_group_editor;
+mod model_frame;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
 #[cfg(not(target_arch = "wasm32"))]
@@ -114,11 +115,13 @@ mod native_part_properties;
 mod native_picker;
 mod native_sources;
 #[cfg(not(target_arch = "wasm32"))]
+pub use native_sources::git::CacheLease as GitCacheLease;
 mod native_viewport;
 mod net_appearance;
 mod net_class_editor;
 mod net_highlight;
 mod net_inspector;
+mod net_join;
 mod net_labels;
 mod no_connect;
 #[cfg(not(target_arch = "wasm32"))]
@@ -195,6 +198,8 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use board_outputs::package::{PackageMode, PackagePublication, publish_package_folder};
 #[cfg(not(target_arch = "wasm32"))]
 pub use editor_windows::app_icon;
 pub use editor_windows::{APP_ID, APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
@@ -413,6 +418,8 @@ enum Dialog {
     /// Lists a junction's branches and previews detaching the chosen one, for its opening view and revision.
     DetachBranch(Box<junction_detach::Edit>),
     AddLibrary(Option<String>),
+    #[cfg(not(target_arch = "wasm32"))]
+    AddConnection(Box<native_sources::connection::Flow>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
     DeleteLibraryItem(Box<native_sources::items::Draft>),
@@ -436,6 +443,8 @@ enum Dialog {
     MergeSheet(Box<sheet_split::MergeEdit>),
     /// A captured before/after review of rerouting the selected schematic wires.
     WireCleanup(Box<wire_cleanup::Edit>),
+    /// The nets that a refused placement or move would join, before it is accepted.
+    NetJoin(Box<net_join::Review>),
     /// A search through schematic text with the changes it would make, before they are applied.
     ReplaceText(Box<replace_text::Edit>),
     /// Labels for the pins of one symbol, reviewed before they are added.
@@ -451,7 +460,6 @@ enum Dialog {
     /// Reviews the engine's annotation proposal and applies only that reviewed token.
     Annotate(Box<annotation_review::Edit>),
     BoardColor(board_appearance::Edit),
-    #[cfg(not(target_arch = "wasm32"))]
     BrowseRenderBoard(render_workspace::Browse),
     Zone(Box<board_zones::Edit>),
     CopperPour(board_fills::PourDialog),
@@ -495,6 +503,8 @@ enum Dialog {
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
+    #[cfg(not(target_arch = "wasm32"))]
+    ReplacePackage(Box<output_setup::ReplacePackage>),
     /// The layers and units of a DXF export; nothing is stored in the project.
     Dxf(Box<board_dxf::Draft>),
     /// Sheets and print colours of a schematic PDF.
@@ -588,7 +598,6 @@ pub struct PcbApp {
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
     manufacturing_checks: manufacturing::Checks,
-    #[cfg(not(target_arch = "wasm32"))]
     render_worker: render_workspace::Worker,
     #[cfg(not(target_arch = "wasm32"))]
     model_preview_worker: model_preview::Worker,
@@ -630,6 +639,11 @@ pub struct PcbApp {
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_package: Option<Box<output_setup::ReplacePackage>>,
+    // Only Output Setup can dispatch a folder job, so another cannot start before paint.
+    #[cfg(not(target_arch = "wasm32"))]
+    package_status: Option<Result<String, String>>,
     /// Fabrication profiles the fabrication check window last had open, kept until the app closes.
     fabrication_profiles: Vec<Arc<pcbcraft_engine::board::fabrication_profile::FabricationProfile>>,
     /// The one profile check that may be running at a time.
@@ -802,7 +816,7 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
             multiple_views: true,
             title: "3D render",
             description: "Inspect the PCB outline, thickness and drill holes",
-            tabs: if IN_BROWSER { None } else { Some("View") },
+            tabs: Some("View"),
             icon: workspace::WorkspaceIcon::Render,
             current: false,
         },
@@ -847,7 +861,7 @@ impl PcbApp {
         pcbcraft_chrome::install(&cc.egui_ctx);
         let preferences = cc.storage.and_then(|s| s.get_string(PREFERENCES_KEY)).map(|text| Preferences::parse(&text)).unwrap_or_default();
         #[cfg(not(target_arch = "wasm32"))]
-        let model_directory = preferences.kicad_step_directory.clone();
+        let model_directories = preferences.kicad_model_directories();
         let keymap = cc.storage.and_then(|s| s.get_string(keymap::STORAGE_KEY)).map(|text| keymap::Keymap::parse(&text)).unwrap_or_default();
         let mut views = EditorViews::default();
         views.set_grid_defaults(preferences.schematic_grid_nm, preferences.board_grid_nm);
@@ -866,7 +880,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             home_open_path: None,
             properties_open: true,
-            arrangements: arrangements::Arrangements::from_storage(cc.storage.and_then(|storage| storage.get_string(arrangements::STORAGE_KEY))),
+            arrangements: cc.storage.map(arrangements::load).unwrap_or_default(),
             preferences,
             keymap,
             library_preferences: placement_filters::Settings::parse(cc.storage.and_then(|s| s.get_string(placement_filters::STORAGE_KEY))),
@@ -882,7 +896,6 @@ impl PcbApp {
             ),
             views,
             renderer_label,
-            #[cfg(not(target_arch = "wasm32"))]
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             model_preview_worker: model_preview::Worker::new(cc.wgpu_render_state.clone()),
@@ -893,7 +906,7 @@ impl PcbApp {
                     cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
                     cc.storage.and_then(|storage| storage.get_string(TEMPLATE_DIRECTORY_KEY)),
                 );
-                files.model_directory = model_directory;
+                files.model_directories = model_directories;
                 files
             },
             #[cfg(not(target_arch = "wasm32"))]
@@ -1039,8 +1052,11 @@ impl PcbApp {
     /// deletes likewise take the keep-wires preference unless `keep_wires` is given. On the
     /// desktop, a command that changes the session and ran for a long time requests a recovery
     /// snapshot on the next frame.
+    /// A schematic edit refused because it joins nets opens the review that can accept it.
     fn run(&mut self, id: &str, params: &Value) {
-        self.run_project_command(id, params, None);
+        if let Some(error) = self.run_project_command(id, params, None) {
+            self.review_net_joins(id, params, &error);
+        }
     }
 
     /// Share command errors, recovery and view synchronization with immediate canvas nudges.
@@ -1344,6 +1360,11 @@ impl PcbApp {
 
     /// Start a save or download for the current snapshot and report setup failures.
     fn save_project_file(&mut self, encoding: Option<SaveFormat>, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fabrication_exports.package_busy() {
+            self.message = Some("Finish the current fabrication export first.".into());
+            return;
+        }
         self.message = self.files.save(&self.session, encoding, ctx).err();
         self.file_notice = None;
     }
@@ -1744,7 +1765,6 @@ impl PcbApp {
             .or_else(|| self.paste_options_host())
             .or_else(|| self.board_paste_options_host())
             .or_else(|| self.external_paste_options_host());
-        #[cfg(not(target_arch = "wasm32"))]
         let owned = owned.or_else(|| self.render_browse_host());
         owned.or_else(|| self.window_dialog_host()).unwrap_or(self.views.main)
     }
@@ -1764,6 +1784,10 @@ impl PcbApp {
     /// Save/download availability belongs to the whole open project, even if the active view's
     /// sheet was deleted. A pending file operation still prevents starting another save.
     fn can_save_project(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fabrication_exports.package_busy() {
+            return false;
+        }
         !self.files.busy() && self.session.project().is_some()
     }
 
@@ -2143,8 +2167,8 @@ impl PcbApp {
                 label: "Properties",
                 description: "Toggle Properties",
                 shortcut: "",
-                enabled: has_project && schematic,
-                active: self.properties_open,
+                enabled: has_project && (schematic || board_nets),
+                active: self.panel_open(Panel::Properties),
                 menu_check: Some(CheckKind::Toggle),
             },
             RibbonTool {
@@ -2165,6 +2189,15 @@ impl PcbApp {
                 active: has_project && board_nets && self.views.active.board.pour_inspector.open,
                 menu_check: Some(CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Sheet,
+                label: "Layers",
+                description: "Toggle Layers",
+                shortcut: "",
+                enabled: has_project && board_nets,
+                active: board_nets && !self.views.active.board.layers_panel_hidden,
+                menu_check: Some(CheckKind::Toggle),
+            },
         ];
         let toggled = match workspace::ribbon_group(ui, "Panels", &panels) {
             Some(0) => Some(Panel::Browser),
@@ -2173,12 +2206,8 @@ impl PcbApp {
             Some(3) => Some(Panel::Comments),
             Some(4) => Some(Panel::Properties),
             Some(5) => Some(Panel::Filters),
-            Some(6) => {
-                let next = !self.views.active.board.pour_inspector.open;
-                self.views.active.board.pour_inspector.set_open(next);
-                self.repaint_editors(ui.ctx());
-                None
-            }
+            Some(6) => Some(Panel::Pours),
+            Some(7) => Some(Panel::Layers),
             _ => None,
         };
         if let Some(panel) = toggled
@@ -2571,6 +2600,9 @@ impl PcbApp {
                         add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
                     }
                     ui.label(shell::error(message.as_str()));
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                 } else if let Some(warning) = net_warning.as_deref() {
                     pcbcraft_chrome::controls::warning(ui, "status:net_names_lost", warning);
                     if let Some(notice) = &self.file_notice {
@@ -3938,6 +3970,8 @@ impl PcbApp {
             Dialog::DetachBranch(edit) => self.detach_branch_dialog(ctx, *edit),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::AddConnection(flow) => self.add_connection_dialog(ctx, *flow),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::DeleteLibraryItem(draft) => self.delete_library_item_dialog(ctx, *draft),
@@ -4015,7 +4049,6 @@ impl PcbApp {
             Dialog::BoardRenumber(edit) => self.board_renumber_dialog(ctx, edit),
             Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::Waive(draft) => self.waive_dialog(ctx, draft),
@@ -4056,6 +4089,8 @@ impl PcbApp {
             Dialog::Decoupling(edit) => self.decoupling_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::ReplacePackage(replace) => self.replace_package_dialog(ctx, replace),
             Dialog::Dxf(draft) => self.dxf_dialog(ctx, draft),
             Dialog::SchematicPdf(edit) => self.schematic_pdf_dialog(ctx, edit),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
@@ -4068,6 +4103,7 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
             Dialog::MergeSheet(edit) => self.merge_sheet_dialog(ctx, edit),
             Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
+            Dialog::NetJoin(review) => self.net_join_dialog(ctx, review),
             Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
             Dialog::LabelPins(edit) => self.label_pins_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
@@ -4409,6 +4445,7 @@ impl PcbApp {
     /// An edit that leaves a named net unlabelled shows its `net_names_lost` status warning.
     #[cfg(not(target_arch = "wasm32"))]
     fn run_live_request(&mut self, ctx: &egui::Context, request: live_control::Request) {
+        self.discard_stale_package_replacement();
         let Some(mut request) = self.handle_check_job(ctx, request, false) else { return };
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
@@ -4437,6 +4474,7 @@ impl PcbApp {
         }
         if self.session.revision() != revision {
             self.views.sync(&self.session);
+            self.discard_stale_package_replacement();
             let title = request.body()["params"]["command"].as_str().and_then(command).map_or("Edit", |command| command.title);
             self.message = None;
             self.file_notice = Some(format!("{title} through MCP"));
@@ -4456,11 +4494,22 @@ impl PcbApp {
     /// a logic-only native pass. Repaint hosts when adoption or finishing a job changes them.
     fn project_file_tick(&mut self, ctx: &egui::Context) {
         self.handle_close_request(ctx);
-        #[cfg(not(target_arch = "wasm32"))]
         self.poll_render(ctx);
         // The desktop command line's open starts once, before this frame's poll can report it.
         #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_open(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        let update = if let Some(mut working_folder) = self.fabrication_exports.working_folder_guard() {
+            let update = self.files.poll(&mut self.session, ctx);
+            *working_folder = self.files.package_excluded_folder().map(std::path::Path::to_owned);
+            update
+        } else {
+            // Defer adopting a completed save/open while a package folder worker is inside its
+            // stage-through-commit boundary so the two never cross each other without blocking UI.
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
         let update = self.files.poll(&mut self.session, ctx);
         // Validate automatic ZIP reads against the project adopted this tick, even when
         // both workers finish before the same frame and the review pane survives the switch.
@@ -4511,10 +4560,10 @@ impl PcbApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 project_files::Update::Template(project) => self.open_template_form(project),
                 #[cfg(not(target_arch = "wasm32"))]
-                project_files::Update::Imported { report, standalone_board, remember_directory } => {
-                    if let Some(directory) = remember_directory {
-                        self.files.model_directory.clone_from(&directory);
-                        self.preferences.kicad_step_directory = directory;
+                project_files::Update::Imported { report, standalone_board, remember_directories } => {
+                    if let Some(directories) = remember_directories {
+                        self.files.model_directories.clone_from(&directories);
+                        self.preferences.set_kicad_model_directories(directories);
                     }
                     self.finish_kicad_import(report, standalone_board)
                 }
@@ -4543,7 +4592,11 @@ impl PcbApp {
     /// need a painted layout and are refused there; see [`Self::poll_live_control_unpainted`].
     #[cfg(not(target_arch = "wasm32"))]
     fn native_project_tick(&mut self, ctx: &egui::Context, now: std::time::Duration) {
+        if self.fabrication_exports.package_busy() {
+            self.collect_export_completion();
+        }
         self.project_file_tick(ctx);
+        self.discard_stale_package_replacement();
         self.autosave_tick(ctx, now);
         self.poll_remote_check(ctx);
         self.poll_remote_copper(ctx);
@@ -4568,6 +4621,64 @@ impl PcbApp {
         if self.updater.tick(ctx, self.preferences.check_updates_automatically) {
             self.repaint_editors(ctx);
         }
+    }
+
+    /// Release a finished export slot before project saves. Queue collisions for a painted pass;
+    /// a logic-only tick must not open a modal.
+    fn collect_export_completion(&mut self) {
+        match self.fabrication_exports.poll() {
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(board_outputs::Completed { kind: kind @ board_outputs::Kind::FabricationPackage, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
+                self.package_status = Some(Ok(format!("Saved {}", kind.label())));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(board_outputs::Completed { kind: board_outputs::Kind::FabricationPackage, result: Err(error) }) => {
+                self.package_status = Some(Err(error));
+            }
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
+                // A later save replaces the previous review status, not unrelated errors.
+                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+                self.file_notice = Some(format!("Saved {}", kind.label()));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::SavedWithWarning(warning)) }) => {
+                self.package_status = Some(Ok(format!("Saved {}. {warning}", kind.label())));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(board_outputs::Completed {
+                result: Ok(board_outputs::Outcome::PackageExists { view, opening, destination, generation, run, error }),
+                ..
+            }) => {
+                self.pending_package = Some(Box::new(output_setup::ReplacePackage::new(view, opening, destination, generation, *run, error)));
+            }
+            #[cfg(any(test, target_arch = "wasm32"))]
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {
+                self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
+            }
+            Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
+            Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
+        }
+    }
+
+    /// Publish folder status after file and live commands have updated their own notices.
+    /// Preserve actionable errors verbatim and keep a concurrent project notice visible.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn present_package_status(&mut self) {
+        let Some(status) = self.package_status.take() else { return };
+        if status.is_ok() {
+            self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+        }
+        let text = match status {
+            Err(error) if self.message.is_none() => {
+                self.message = Some(error);
+                return;
+            }
+            Ok(text) | Err(text) => text,
+        };
+        self.file_notice = Some(match self.file_notice.take() {
+            Some(project) => format!("{project} · {text}"),
+            None => text,
+        });
     }
 
     /// Process explicit editor actions before timed Save on a painted pass. The framework
@@ -4599,24 +4710,13 @@ impl PcbApp {
         self.poll_library_publication(&ctx);
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
-        match self.fabrication_exports.poll() {
-            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
-                // A later save replaces the previous review status, not unrelated errors.
-                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
-                self.file_notice = Some(format!("Saved {}", kind.label()));
-            }
-            #[cfg(any(test, target_arch = "wasm32"))]
-            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {
-                self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
-            }
-            Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
-            Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
-        }
+        self.collect_export_completion();
         self.project_file_tick(&ctx);
         self.views.sync(&self.session);
         self.sync_arrangements(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.offer_package_replacement();
             self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
@@ -4627,6 +4727,8 @@ impl PcbApp {
             self.poll_live_control(&ctx);
         }
         self.poll_route_previews();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.present_package_status();
         if self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
             self.editor_host_frame(ui, self.integrated_titlebar);
             let loading = self.startup_loading();
@@ -4808,7 +4910,6 @@ impl PcbApp {
         {
             self.open_command_search(&ctx);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.render.is_some() && !(main && self.home) {
             return self.render_frame(ui, integrated_titlebar);
         }
@@ -4964,6 +5065,8 @@ impl eframe::App for PcbApp {
     /// Persist presentation state and desktop history; unsupported arrangement records stay intact.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(native_sources::STORAGE_KEY, self.library_sources.storage_text());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.library_sources.saving_git_sources();
         self.checkpoint_arrangements();
         if let Some(text) = self.arrangements.storage_text() {
             storage.set_string(arrangements::STORAGE_KEY, text);
