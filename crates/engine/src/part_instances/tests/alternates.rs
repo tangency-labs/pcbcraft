@@ -157,6 +157,11 @@ fn alternates_keep_a_saved_simulation_setup() {
     reopened.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(listed(&mut reopened, &r1), json!([vishay()]));
     assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved, "a save after reopening changes nothing");
+
+    let mut missing = saved;
+    missing.remove(crate::persistence::SIMULATION_SETUP_PATH).unwrap();
+    let error = decode_documents(&missing).unwrap_err();
+    assert!(error.contains("simulation.json") && error.contains(FORMAT), "{error}");
 }
 
 /// Alternates, page references and both at once each reopen with what they hold and save the same
