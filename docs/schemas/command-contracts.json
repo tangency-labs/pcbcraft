@@ -12055,6 +12055,7 @@
                       "enum": [
                         "mm",
                         "in",
+                        "ten_thousandth_inch",
                         null
                       ]
                     }

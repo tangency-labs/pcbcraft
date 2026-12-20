@@ -633,6 +633,7 @@ fn saved_recipe_origin_check_and_refusals() {
         "file_stem": "fab",
         "gerber_layers": [outline_layer],
         "drill": false,
+        "test_netlist": true,
         "origin": {"kind": "board_zero"}
     });
     s.apply(crate::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": content})).unwrap();
@@ -641,6 +642,32 @@ fn saved_recipe_origin_check_and_refusals() {
     let recipe_zip = s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap();
     let recipe_manifest = crate::board::fabrication::read_manifest_from_zip(recipe_zip.bytes()).unwrap();
     assert_eq!(recipe_manifest.origin_record, Some(OriginRecord::board_origin()));
+    let netlist = OriginRecord { units: Some(Units::TenThousandthInch), ..OriginRecord::board_origin() };
+    assert_eq!(recipe_manifest.test_netlist_origin, Some(netlist));
+    assert_eq!(recipe_zip, s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap());
+    let check_zip = |s: &mut Session, bytes: &[u8]| {
+        let package = base64::engine::general_purpose::STANDARD.encode(bytes);
+        s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package":package})).unwrap()["origin_check"].clone()
+    };
+    let checked = check_zip(&mut s, recipe_zip.bytes());
+    assert_eq!(checked["status"], "aligned");
+    let members = checked["outputs"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    for member in members {
+        if member["name"] == "package/fab-Netlist.d356" {
+            assert_eq!(member["origin"], json!(netlist));
+            assert_eq!(member["origin"]["units"], "ten_thousandth_inch");
+        } else {
+            assert_eq!(member["origin"], json!(OriginRecord::board_origin()));
+        }
+    }
+    let mut legacy = recipe_manifest;
+    legacy.test_netlist_origin = None;
+    let files = s.export_fabrication(&json!({"recipe": RECIPE})).unwrap();
+    let legacy_zip = crate::board::fabrication::Archive::with_manifest(&files, &legacy).unwrap();
+    let unknown = check_zip(&mut s, legacy_zip.bytes());
+    assert_eq!(unknown["status"], "unverified");
+    assert_eq!(unknown["unverified"], json!(["package/fab-Netlist.d356"]));
 
     // Comparing the saved recipe (board_origin) against an assembly package (placement_origin) flags 1 pair.
     let asm_zip = s.export_assembly_archive(&json!({})).unwrap();

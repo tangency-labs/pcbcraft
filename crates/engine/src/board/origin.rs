@@ -2,7 +2,7 @@
 //!
 //! Board coordinates grow Y downward on screen. Outputs are written from the top with Y up and
 //! measured from one named origin, so fabrication and placement files of the same board agree.
-use super::{drawing::Drawing, output_recipe::Units, view::BoardView};
+use super::{drawing::Drawing, view::BoardView};
 use crate::{CommandError, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,6 +47,16 @@ impl OriginKind {
     }
 }
 
+/// Distance units in an emitted file, independent of the recipe's selectable units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Units {
+    Mm,
+    In,
+    /// IPC-D-356A CUST 0: one count is 2,540 nm.
+    TenThousandthInch,
+}
+
 /// Axes for output distances from the datum, before any bottom-side reflection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Axes {
@@ -86,9 +96,11 @@ impl OriginRecord {
     /// local vectors, never the board point. Never infer a missing convention.
     fn normalized(self) -> Option<Frame> {
         match (self.units?, self.axes?, self.bottom_side?) {
-            (Units::Mm | Units::In, Axes::RightUp | Axes::RightDown, BottomSide::ViewedFromTop | BottomSide::ViewedFromBottom) => {
-                Some(Frame { origin: self.at })
-            }
+            (
+                Units::Mm | Units::In | Units::TenThousandthInch,
+                Axes::RightUp | Axes::RightDown,
+                BottomSide::ViewedFromTop | BottomSide::ViewedFromBottom,
+            ) => Some(Frame { origin: self.at }),
         }
     }
 
@@ -378,7 +390,7 @@ pub(crate) fn record_schema() -> Value {
         "type":["object","null"],
         "properties":{
             "kind":{"type":"string","enum":OriginKind::ALL},
-            "units":{"enum":["mm","in",null]},
+            "units":{"enum":["mm","in","ten_thousandth_inch",null]},
             "axes":{"enum":["x_right_y_up","x_right_y_down",null]},
             "bottom_side":{"enum":["viewed_from_top","viewed_from_bottom",null]},
             "at":{"type":"object","properties":{"x_nm":coordinate,"y_nm":coordinate},"additionalProperties":false}

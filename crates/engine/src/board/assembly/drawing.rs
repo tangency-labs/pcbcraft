@@ -322,7 +322,8 @@ impl BoardView<'_> {
 
     /// Draw this board's assembly drawing as one PDF made from `origin`: every page prints a datum
     /// cross at its point and a legend naming its kind and board coordinates, and the page fit
-    /// includes the point, so the returned record describes what the file shows.
+    /// includes the point. Only the kind and point are inputs; the renderer supplies the PDF's
+    /// metric, Y-up and bottom-view conventions.
     pub fn assembly_drawing_with_origin(
         self,
         notes_layer: Option<Uuid>,
@@ -330,7 +331,7 @@ impl BoardView<'_> {
         origin: OriginRecord,
     ) -> Result<AssemblyDrawing, CommandError> {
         origin.validate().map_err(CommandError::InvalidParams)?;
-        let origin = origin.with_bottom(BottomSide::ViewedFromBottom);
+        let origin = OriginRecord::new(origin.kind, origin.at).with_bottom(BottomSide::ViewedFromBottom);
         if let Some(variant) = variant
             && self.project().usable_variant(variant.id)? != variant
         {

@@ -354,7 +354,10 @@ is true while that pane's check runs.
 
 Fabrication, assembly and saved-recipe ZIPs carry a shared `origin_record` in
 `manifest.json` (also in the `manifest` returned by `pcb.export_fabrication` and
-`pcb.export_assembly`). The two BOM tables have no coordinates. The placement CSV
+`pcb.export_assembly`). The optional `-Netlist.d356` member has its own
+`test_netlist_origin` instead: same datum, but `ten_thousandth_inch` units
+(IPC-D-356A CUST 0, 2,540 nm per count). Without this record the netlist is
+unverified, not assumed metric. The two BOM tables have no coordinates. The placement CSV
 uses the assembly record. `pcb.export_assembly_drawing` returns `origin` and prints
 the datum on the PDF; `pcb.export_ipc2581` returns `ipc2581.origin` alongside the XML.
 
@@ -376,7 +379,7 @@ or source identity. It does not edit the project or generate new files.
 `kind` is `board_origin`, `placement_origin`, `drill_origin` or `absolute`. As for
 `.SameCoordinates`, the resolved point matters, not the selection name. `at` is
 **always** in integer board nanometres, X right, Y down. No rounding or rescaling
-of that point is necessary: `units` (`mm` or `in`) describes file distances, not
+of that point is necessary: `units` (`mm`, `in` or `ten_thousandth_inch`) describes file distances, not
 `at`. Normalize distances to nm (1 mm = 1,000,000 nm; 1 in = 25,400,000 nm).
 `x_right_y_up` is the top view; `x_right_y_down` reverses local Y. `viewed_from_top`
 leaves bottom positions unchanged; `viewed_from_bottom` reverses local X and

@@ -964,6 +964,14 @@ fn the_drawing_prints_the_origin_it_records() {
     let by_default = view(&s).assembly_drawing(None, None).unwrap();
     let placement = placement.with_bottom(BottomSide::ViewedFromBottom);
     assert_eq!(by_default.origin, placement);
+    use crate::board::origin::{Axes, Units};
+    let foreign = OriginRecord { units: Some(Units::In), axes: Some(Axes::RightDown), bottom_side: None, ..placement };
+    let incomplete = OriginRecord { units: None, axes: None, ..foreign };
+    for input in [foreign, incomplete] {
+        let drawing = view(&s).assembly_drawing_with_origin(None, None, input).unwrap();
+        assert_eq!(drawing.origin, placement);
+        assert_eq!(drawing.bytes, by_default.bytes);
+    }
     let at_board_zero = view(&s).assembly_drawing_with_origin(None, None, OriginRecord::board_origin()).unwrap();
     assert_eq!(at_board_zero.origin, OriginRecord::board_origin().with_bottom(BottomSide::ViewedFromBottom));
     assert_ne!(by_default.bytes, at_board_zero.bytes, "the printed origin changes the file");

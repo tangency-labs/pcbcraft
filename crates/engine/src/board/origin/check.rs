@@ -184,10 +184,6 @@ impl Session {
                 return Err(CommandError::InvalidParams("`package` must decode to at most 8 MiB.".into()));
             }
             let manifest = read_manifest_from_zip(&bytes).map_err(CommandError::InvalidParams)?;
-            let origin = manifest.origin_record;
-            if let Some(record) = origin {
-                record.validate().map_err(CommandError::InvalidParams)?;
-            }
             let name = match package_name {
                 Some(value) => value
                     .as_str()
@@ -196,12 +192,15 @@ impl Session {
                     .to_owned(),
                 None => "package".to_owned(),
             };
-            // The manifest has one shared frame. Include member names, excluding the two
-            // coordinate-free BOMs. Do not expand an untrusted manifest into unlimited outputs.
+            // Exclude the two coordinate-free BOMs and bound expansion of untrusted manifests.
             let files = manifest.files.iter().filter(|file| !file.name.ends_with("-BOM.csv") && !file.name.ends_with("-BOM_Grouped.csv"));
             for file in files {
                 if entries.len() >= 80 || file.name.is_empty() || file.name.len() > MAX_OUTPUT_NAME {
                     return Err(CommandError::InvalidParams("Invalid package member name or more than 80 outputs.".into()));
+                }
+                let origin = manifest.member_origin(&file.name);
+                if let Some(record) = origin {
+                    record.validate().map_err(CommandError::InvalidParams)?;
                 }
                 entries.push(OutputOrigin { name: format!("{name}/{}", file.name), origin });
             }
