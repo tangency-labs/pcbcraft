@@ -1126,6 +1126,24 @@ impl BoardView<'_> {
         self.selected_profile(selection, &layers).map(|(origin, _)| origin)
     }
 
+    /// Resolve a saved recipe's frame for its placement file: its origin, or the board's when it
+    /// has none, measured against the profile layers the recipe selects, as its Gerbers are. A
+    /// recipe that selects no outline layer uses the board-wide profile.
+    pub(super) fn recipe_assembly_origin(self, recipe: &Recipe) -> Result<Resolved, String> {
+        let layers = self.layers();
+        let selection = Selection(Some(ConfiguredSelection {
+            content: &recipe.content,
+            origin_source: OriginSource::Recipe { recipe: recipe.id },
+            snapshot_header: "",
+            zone_fill: None,
+        }));
+        if !selection.purpose(&layers, LayerPurpose::Outline, None) {
+            let configured = recipe.content.origin.map(|anchor| (anchor, OriginSource::Recipe { recipe: recipe.id }));
+            return self.resolve_output_origin(configured, None);
+        }
+        self.selected_profile(selection, &layers).map(|(origin, _)| origin)
+    }
+
     fn validate_selection(selection: Selection<'_>, layers: &[Layer]) -> Result<(), String> {
         if let Some(content) = selection.content() {
             if content.units != Units::Mm {
