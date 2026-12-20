@@ -2511,11 +2511,7 @@ impl PcbApp {
         // The refusal in the display units, kept as written where a net's name reads like a length.
         let session = &self.session;
         let shown_message = message.as_deref().map(|message| {
-            self.status_text
-                .get(message, unit, session.revision(), || {
-                    session.project().map(|project| project.net_identity_names().into_values().collect()).unwrap_or_default()
-                })
-                .to_owned()
+            self.status_text.get(message, unit, session.revision(), || session.project().map(status_text::net_names).unwrap_or_default()).to_owned()
         });
         let pointer = self.pointer.filter(|_| grid_view.is_some());
         let units_shortcut = self.keymap.display_or_empty(keymap::VIEW_SWITCH_UNITS);

@@ -21,12 +21,18 @@ pub(crate) fn in_units<S: AsRef<str>>(text: &str, unit: Unit, names: &[S]) -> St
 }
 
 /// The byte ranges of `text` that hold a whole-word name from `names`, in order and not
-/// overlapping. A longer name wins where two start at the same place. Names that would not be
-/// changed anyway, those without a digit or an opening parenthesis, are left out.
+/// overlapping; names that overlap are kept together as one range. Only names that the conversion
+/// would change on their own are kept, so that a net named `0` leaves `near (2540000, 0)` free.
 fn kept_spans<S: AsRef<str>>(text: &str, names: &[S]) -> Vec<(usize, usize)> {
     let boundary = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    for name in names.iter().map(AsRef::as_ref).filter(|name| name.contains(|c: char| c.is_ascii_digit() || c == '(')) {
+    let changes = |name: &str| {
+        // As if the name followed another word, where a position after `near` would convert.
+        let mut alone = String::from("x ");
+        convert(&mut alone, name, Unit::Mm);
+        alone[2..] != *name
+    };
+    for name in names.iter().map(AsRef::as_ref).filter(|name| !name.is_empty() && changes(name)) {
         for (start, _) in text.match_indices(name) {
             let end = start + name.len();
             if boundary(text[..start].chars().next_back()) && boundary(text[end..].chars().next()) {
@@ -37,8 +43,9 @@ fn kept_spans<S: AsRef<str>>(text: &str, names: &[S]) -> Vec<(usize, usize)> {
     spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut kept: Vec<(usize, usize)> = Vec::new();
     for span in spans {
-        if kept.last().is_none_or(|last| span.0 >= last.1) {
-            kept.push(span);
+        match kept.last_mut() {
+            Some(last) if span.0 < last.1 => last.1 = last.1.max(span.1),
+            _ => kept.push(span),
         }
     }
     kept
@@ -64,6 +71,20 @@ fn convert(out: &mut String, text: &str, unit: Unit) {
         rest = &tail[used..];
     }
     out.push_str(rest);
+}
+
+/// The names a refusal can give a net: the schematic's net names and each board's own net names,
+/// which an imported board keeps even where they differ.
+pub(crate) fn net_names(project: &pcbcraft_engine::Project) -> Vec<String> {
+    let mut names: Vec<String> = project.net_identity_names().into_values().collect();
+    for board in project.boards() {
+        let members: std::collections::BTreeSet<_> =
+            board.footprints().flat_map(|footprint| footprint.pads.into_iter().filter_map(|pad| pad.net_membership)).collect();
+        names.extend(members.into_iter().filter_map(|member| board.net_membership_name(member)));
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// A refusal converted for the status bar, kept while the message, unit and project revision stay
@@ -177,6 +198,12 @@ mod tests {
         );
         assert_eq!(in_units("XCLK 100 nm", Unit::Mm, &["CLK 100 nm"]), "XCLK 0.0001 mm", "a name inside a longer word is not that name");
         assert_eq!(in_units("of 100 nm", Unit::Mm, &["100 nm"]), "of 100 nm");
+        assert_eq!(
+            in_units("touch near (2540000, 0), inside the 150000 nm clearance", Unit::Mm, &["0"]),
+            "touch near (2.540, 0.000) mm, inside the 0.15 mm clearance",
+            "a net named 0 leaves the position alone"
+        );
+        assert_eq!(in_units("net X 7 500 nm", Unit::Mm, &["X 7", "7 500 nm"]), "net X 7 500 nm", "overlapping names stay together");
         let mut cache = Cache::default();
         let mut reads = 0;
         for revision in [1, 1, 2] {
