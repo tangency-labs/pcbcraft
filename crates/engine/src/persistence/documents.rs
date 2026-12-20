@@ -99,13 +99,8 @@ pub(crate) const PLACEMENT_COLUMNS_PROJECT_FORMAT: &str = "pcbcraft-project/83";
 /// Project/83 with optional custom placement columns and required BOM-only parts on at least one component.
 pub const BOM_PARTS_PROJECT_FORMAT: &str = "pcbcraft-project/84";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
-pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
-    DECOUPLING_PROJECT_FORMAT,
-    RATING_PROJECT_FORMAT,
-    WAIVER_PROJECT_FORMAT,
-    PLACEMENT_COLUMNS_PROJECT_FORMAT,
-    BOM_PARTS_PROJECT_FORMAT,
-];
+pub(crate) const COMMENT_FLAG_FORMATS: &[&str] =
+    &[DECOUPLING_PROJECT_FORMAT, RATING_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT, PLACEMENT_COLUMNS_PROJECT_FORMAT, BOM_PARTS_PROJECT_FORMAT];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
