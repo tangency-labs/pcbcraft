@@ -3971,11 +3971,12 @@ fn drc_rerun_retains_back_mask_sliver_across_one_row_pages_and_reorder() {
     );
     assert_eq!(h.state().message, None);
     let revision = h.state().session.revision();
+    let rules = engine::board::rules::Values { clearance_nm: 0, ..engine::board::rules::Values::default() };
     h.state_mut().run(
         engine::SET_RULES,
         &json!({
             "board": board.board,
-            "rules": engine::board::rules::Values::default(),
+            "rules": rules,
             "solder_mask": {"min_mask_sliver_nm": 100_000},
             "expected_revision": revision
         }),
