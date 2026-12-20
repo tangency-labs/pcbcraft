@@ -106,6 +106,15 @@ impl<T> Deref for PaintHighlight<T> {
     }
 }
 
+/// Only an edit selection can reveal components in 3D. Even removing the last inspected
+/// pin or pad is an inspection event, not a new selection of the retained components.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FollowEvent {
+    Selection,
+    Inspection,
+    Net,
+}
+
 /// A reveal addresses one live recipient and expires on input/revision or policy changes.
 #[derive(Debug)]
 struct PendingReveal {
@@ -816,7 +825,7 @@ impl EditorViews {
         let Some(source) = self.active.input(session) else {
             return;
         };
-        self.schedule_follow(source, session, policy, false);
+        self.schedule_follow(source, session, policy, FollowEvent::Selection);
     }
 
     /// Cancel the transient probe and any camera moves it queued.
@@ -829,13 +838,14 @@ impl EditorViews {
     pub(super) fn schedule_net_follow(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) {
         self.pending_reveal.clear();
         if let Some(source) = self.view(id).and_then(|view| view.input(session)) {
-            self.schedule_follow(source, session, policy, true);
+            self.schedule_follow(source, session, policy, FollowEvent::Net);
         }
     }
 
     /// Queue a single reveal for each eligible visible pane. Net probes only follow across
     /// workspaces, while ordinary selection also follows between views of the same workspace.
-    fn schedule_follow(&mut self, source: ViewInput, session: &Session, policy: SelectionFollow, net: bool) {
+    fn schedule_follow(&mut self, source: ViewInput, session: &Session, policy: SelectionFollow, event: FollowEvent) {
+        let net = event == FollowEvent::Net;
         let from_primary = self.in_primary_pane(source.view());
         for id in self.hosts.values().flat_map(|host| host.layout.visible_views()) {
             let allowed = match policy {
@@ -847,9 +857,9 @@ impl EditorViews {
             if id != source.view()
                 && allowed
                 && let Some(view) = self.view(id)
-                && let Some(target) = if cfg!(not(target_arch = "wasm32")) && !net && view.render.is_some() {
+                && let Some(target) = if cfg!(not(target_arch = "wasm32")) && view.render.is_some() {
                     // Read-only board token, not permission to edit through the auxiliary pane.
-                    view.layer_color_input(session).map(|(input, _)| input)
+                    view.layer_color_input(session).filter(|_| event == FollowEvent::Selection).map(|(input, _)| input)
                 } else {
                     view.input(session).filter(|_| self.view(source.view()).is_some_and(|origin| !net || origin.workspace != view.workspace))
                 }
@@ -1003,7 +1013,7 @@ impl EditorViews {
         self.report_probe = None;
         self.pending_reveal.clear();
         if let Some(source) = self.view(id).and_then(|view| view.input(session)) {
-            self.schedule_follow(source, session, policy, false);
+            self.schedule_follow(source, session, policy, FollowEvent::Inspection);
         }
     }
 
@@ -1213,7 +1223,13 @@ impl EditorViews {
         let target = self.view(id).and_then(|view| view.layer_color_input(session)).map(|(input, _)| input);
         let Some(pending) = self.take_reveal(id, session, policy, target) else { return false };
         let Some(state) = self.view(id).and_then(|view| view.render.as_ref()) else { return false };
-        if pending.net || state.cancel_reveal() {
+        // An additive edit can restore its inspection after scheduling the selection.
+        // Do not defer or pan to the retained components in place of exact counterparts.
+        if pending.net
+            || pending.inspection
+            || self.view(pending.source.view()).is_some_and(|source| !source.inspection.is_empty())
+            || state.cancel_reveal()
+        {
             return false;
         }
         if !state.preview_current(session) {

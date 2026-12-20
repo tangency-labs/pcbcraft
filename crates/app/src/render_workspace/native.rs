@@ -2046,6 +2046,65 @@ mod tests {
         assert_eq!(h.state().views.active.id(), layout);
     }
 
+    /// Inspecting a pin without a footprint must not reveal the symbol selected beside it.
+    #[test]
+    fn render_follow_does_not_fall_back_to_a_kept_symbol_during_inspection() {
+        use crate::{editor_view::Workspace, preferences::SelectionFollow};
+        use pcbcraft_engine::board::correspondence::{Source, TerminalTarget};
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.start_new_project_in(Workspace::Board);
+        populated::populate(&mut app.session);
+        let symbol = app.session.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+        let add = json!({"definition":"resistor","x_nm":20000000,"y_nm":0,"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::PLACE_SYMBOL, &add).unwrap();
+        let project = app.session.project().unwrap();
+        let terminal = project.symbols().last().unwrap().terminals()[0];
+        let pin = Source::Terminal(TerminalTarget { sheet: project.sheet_target(), terminal });
+        let layout = app.views.active.id();
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        let render = app.views.active.id();
+        wait_for_preview(&mut h);
+        let app = h.state_mut();
+        app.activate_editor(&ctx, layout);
+        app.views.active.switch(Workspace::Schematic, &app.session);
+        app.set_selection_filters(layout, &json!({"symbols":true,"pins":true})).unwrap();
+        app.preferences.selection_follow = SelectionFollow::Both;
+        let params = json!({"view":layout.0,"items":{"symbols":[symbol],"wires":[]}});
+        app.run_window_command(&ctx, "view.select", &params).unwrap();
+        h.step();
+        let app = h.state_mut();
+        let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+        state.fit = false;
+        state.camera.set_view(StandardView::Top);
+        state.camera.pan(4000., 0., 600.);
+        let away = state.camera;
+        let camera = |app: &PcbApp| app.views.view(render).unwrap().render.as_ref().unwrap().camera;
+        app.select_inspection(layout, vec![pin], "add").unwrap();
+        h.step();
+        assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
+        assert_eq!(camera(h.state()), away);
+
+        // An additive pick restores the prior inspection after scheduling the edit selection.
+        let app = h.state_mut();
+        let inspection = app.views.active.inspection.clone();
+        assert_eq!(inspection, [pin]);
+        app.run_window_command(&ctx, "view.select", &params).unwrap();
+        app.views.active.inspection = inspection;
+        h.step();
+        assert_eq!(camera(h.state()), away);
+        h.state_mut().select_inspection(layout, vec![pin], "toggle").unwrap();
+        h.step();
+        assert_eq!(camera(h.state()), away);
+        h.state_mut().run_window_command(&ctx, "view.select", &params).unwrap();
+        h.step();
+        assert_ne!(camera(h.state()), away);
+        h.state_mut().views.view_mut(render).unwrap().render.as_mut().unwrap().camera = away;
+        h.step();
+        assert_eq!(camera(h.state()), away);
+    }
+
     /// Clicking a part in the 3D view selects its footprint in PCB Layout as view state only; the
     /// pane highlights and frames what PCB Layout or the schematic selects on its board, and
     /// agents reach the same selection through `view.select_footprints` on the pane.
