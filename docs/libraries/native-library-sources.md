@@ -415,12 +415,17 @@ connections must match exactly: units, terminal IDs, the pins each unit shows,
 connection points, electrical types, alternate functions (in any order) and power behavior. Otherwise
 the update is refused and names the pin or unit that differs. Changed pin names,
 reference prefix, default fields, category, simulation model or attribution are refused too.
-Generic-part updates allow only a new name and a newer, redrawn revision of the
-part's own symbol, which follows the same rules as a plain symbol; its dependencies and
-requirements otherwise stay identical. A different, older, added or removed
+Generic-part updates allow only a new name, a newer, redrawn revision of the
+part's own symbol, which follows the same rules as a plain symbol, and new 3D models or
+alignments for its packages; its dependencies and
+requirements otherwise stay identical. Each changed model is listed in `fields` as `model` with its
+`package`, and the project pins and stores it as it does for a newly placed part. The update is refused
+when a changed model's record is neither pinned by the part nor loaded, or when the project uses other
+content at that record's address; a record the part already pins is kept as it is. A model that was not
+loaded when the part was placed, and now is, is listed too. A different, older, added or removed
 symbol or any other part change is refused. The change record then also carries
 the new symbol's `symbol_digest`, so Apply refuses a different drawing loaded at
-the same address after the preview. Explicit manufacturer selections still
+the same address after the preview. `models_digest` does the same for newly pinned model records. Explicit manufacturer selections still
 pin the old generic part revision: use a separate review for those. Standalone
 footprint updates, changed pin connections or names (in a plain symbol or a part's
 redrawn symbol) and changed package maps are not adopted by these commands. A conflict, unresolved
@@ -893,7 +898,10 @@ It takes the destination `documents` (including `library.json`, as for
   solid, or one with any refused solid is refused. Any refused solid is
   reported first: the error counts them and names the first refused entity
   and its geometry code. Only a file with no solid and no refused solid
-  reports that it contains no solid.
+  reports that it contains no solid. This is the reader the 3D views use, so a
+  solid with an edge it can fit to a surface within the accuracy the file states,
+  such as a pin cut at an angle, is accepted. A file that states a very fine
+  accuracy can [still be refused](../design/geometry-kernel.md#known-limits-and-open-work).
 - **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
   for other publications, needs a `base_revision` no older than the latest
   revision, or `allow_older`. Content identical to the latest revision is refused
