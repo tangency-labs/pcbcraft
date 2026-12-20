@@ -789,7 +789,7 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
 
     // Cancelling Replace clears the copied Create error from the status bar without clearing an
     // unrelated newer status message.
-    for keep_unrelated in [false, true] {
+    for (keep_unrelated, hidden_failure) in [(false, false), (true, false), (false, true)] {
         click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
         h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
         h.run();
@@ -806,15 +806,26 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
             error: "Package already exists".into(),
         };
         app.fabrication_exports.complete_captured(Ok(collision)).unwrap();
+        if hidden_failure {
+            app.native_project_tick(&egui::Context::default(), std::time::Duration::ZERO);
+            assert!(app.pending_package.is_some());
+            assert!(matches!(app.dialog, Dialog::None));
+            // Inject the timed save failure delivered by project_file_tick before paint.
+            app.message = Some("Timed save failed".into());
+        }
         h.run();
         assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)));
-        assert_eq!(h.state().message.as_deref(), Some("Package already exists"));
+        let expected = if hidden_failure { "Timed save failed" } else { "Package already exists" };
+        assert_eq!(h.state().message.as_deref(), Some(expected));
         if keep_unrelated {
             h.state_mut().message = Some("Newer unrelated error".into());
         }
         click(&mut h, "Cancel");
         assert!(matches!(h.state().dialog, Dialog::None));
-        if keep_unrelated {
+        if hidden_failure {
+            assert_eq!(h.state().message.as_deref(), Some("Timed save failed"));
+            h.state_mut().message = None;
+        } else if keep_unrelated {
             assert_eq!(h.state().message.as_deref(), Some("Newer unrelated error"));
             h.state_mut().message = None;
         } else {
@@ -901,6 +912,14 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     let notice = h.state().file_notice.as_deref().expect("warning notice");
     assert!(notice.contains("Saved fabrication package folder") && notice.contains(&warning), "{notice}");
 
+    // A hidden archive cleanup failure arrives as Update::Message, not an editor error.
+    let archive = "Archive saved. Original folder kept. Permission denied";
+    h.state_mut().package_status = Some(Ok(format!("Saved fabrication package folder. {warning}")));
+    h.state_mut().file_notice = Some(archive.into());
+    h.run();
+    let notice = h.state().file_notice.as_deref().unwrap();
+    assert!(notice.contains(archive) && notice.contains(&warning), "{notice}");
+
     click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
     h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
     h.run();
@@ -910,7 +929,8 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
     h.state_mut().message = Some("Project save failed".into());
     h.run();
-    assert_eq!(h.state().message.as_deref(), Some("Project save failed · Fabrication package not published: permission denied"));
+    assert_eq!(h.state().message.as_deref(), Some("Project save failed"));
+    assert_eq!(h.state().file_notice.as_deref(), Some("Fabrication package not published: permission denied"));
 }
 
 /// Undoable project replacement (`project.new`) keeps `history_root_revision` and the active

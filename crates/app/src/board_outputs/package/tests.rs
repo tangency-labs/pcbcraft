@@ -47,6 +47,8 @@ fn private_parent() -> io::Result<tempfile::TempDir> {
 }
 
 #[cfg(target_os = "linux")]
+/// Remove inherited ACL state from a temporary parent; tolerate unsupported attributes and
+/// propagate unexpected filesystem errors.
 pub(crate) fn isolate_test_parent(path: &Path) -> io::Result<()> {
     match lremovexattr(path, ACL) {
         Ok(()) | Err(Errno::NODATA) => {}

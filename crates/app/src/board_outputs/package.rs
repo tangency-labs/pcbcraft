@@ -35,6 +35,7 @@ pub(crate) struct PackageGeneration {
 
 impl PackageGeneration {
     #[cfg(test)]
+    /// Construct a placeholder observation for tests that do not exchange a real package.
     pub(crate) fn dummy_for_test() -> Self {
         Self {
             #[cfg(target_os = "linux")]
@@ -57,6 +58,7 @@ pub(crate) enum PublishError {
 }
 
 impl PublishError {
+    /// Drop collision metadata when the caller only needs the diagnostic.
     pub(crate) fn into_message(self) -> String {
         match self {
             Self::DestinationExists { message, .. } | Self::Failed(message) => message,
@@ -115,6 +117,7 @@ pub(crate) fn publish_package_folder_checked(
     )
 }
 
+/// Refuse both publication modes on unsupported platforms without accessing the destination.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn publish_package_folder_checked(
     _destination: &Path,
@@ -696,6 +699,7 @@ mod native {
         (name.starts_with(b"system.") || name.starts_with(b"security.")) && !matches!(name, b"security.selinux" | b"security.ima" | b"security.evm")
     }
 
+    /// Return permission bits or reject a different owner or missing required permissions.
     fn check_owner_and_mode(stat: &Stat, required: u32) -> io::Result<u32> {
         let mode = stat.st_mode & 0o777;
         if stat.st_uid != geteuid().as_raw() || mode & required != required {
@@ -720,6 +724,7 @@ mod native {
         Ok(mode)
     }
 
+    /// Check the digest spelling (64 hex digits), not the member content.
     fn sha256_hex(value: &str) -> bool {
         value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
     }

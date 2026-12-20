@@ -2524,6 +2524,9 @@ impl PcbApp {
                         add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
                     }
                     ui.label(shell::error(message.as_str()));
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                 } else if let Some(warning) = net_warning.as_deref() {
                     pcbcraft_chrome::controls::warning(ui, "status:net_names_lost", warning);
                     if let Some(notice) = &self.file_notice {
@@ -4536,21 +4539,24 @@ impl PcbApp {
     }
 
     /// Publish folder status after file and live commands have updated their own notices.
-    /// The status bar shows errors instead of notices, so include both when they coincide.
+    /// Preserve actionable errors verbatim and keep a concurrent project notice visible.
     #[cfg(not(target_arch = "wasm32"))]
     fn present_package_status(&mut self) {
         let Some(status) = self.package_status.take() else { return };
         if status.is_ok() {
             self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
         }
-        match (&mut self.message, status) {
-            (Some(message), Ok(text) | Err(text)) => {
-                message.push_str(" · ");
-                message.push_str(&text);
+        let text = match status {
+            Err(error) if self.message.is_none() => {
+                self.message = Some(error);
+                return;
             }
-            (None, Ok(notice)) => self.file_notice = Some(notice),
-            (None, Err(error)) => self.message = Some(error),
-        }
+            Ok(text) | Err(text) => text,
+        };
+        self.file_notice = Some(match self.file_notice.take() {
+            Some(project) => format!("{project} · {text}"),
+            None => text,
+        });
     }
 
     /// Process explicit editor actions before timed Save on a painted pass. The framework

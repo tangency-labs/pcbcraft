@@ -451,7 +451,7 @@ impl PcbApp {
             return;
         }
         if let Some(replace) = self.pending_package.take() {
-            self.message = Some(replace.error.clone());
+            self.message.get_or_insert_with(|| replace.error.clone());
             self.dialog = Dialog::ReplacePackage(replace);
         }
     }
@@ -498,9 +498,9 @@ impl PcbApp {
                 self.message = Some("Finish the current project file operation first.".into());
                 return;
             }
-            self.file_notice = None;
+            self.message.take_if(|message| message == &replace.error);
             let root = self.files.package_excluded_folder().map(std::path::Path::to_owned);
-            match self.fabrication_exports.start_package_replace(
+            if let Err(error) = self.fabrication_exports.start_package_replace(
                 ctx,
                 replace.view,
                 replace.opening,
@@ -509,8 +509,8 @@ impl PcbApp {
                 replace.run,
                 root,
             ) {
-                Ok(()) => self.message = None,
-                Err(error) => self.message = Some(error),
+                self.package_status = Some(Err(error));
+                self.present_package_status();
             }
             return;
         }
@@ -636,6 +636,7 @@ pub(super) struct ReplacePackage {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ReplacePackage {
+    /// Keep the captured run and observed destination bound to the originating view and opening.
     pub(super) fn new(
         view: ViewId,
         opening: u64,

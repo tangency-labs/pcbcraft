@@ -238,6 +238,7 @@ impl Exports {
     }
 
     #[cfg(all(test, target_os = "linux"))]
+    /// Share the worker's project exclusion lock with synchronization tests.
     pub(super) fn package_test_boundary(&self) -> std::sync::Arc<std::sync::RwLock<Option<PathBuf>>> {
         self.working_folder.clone()
     }

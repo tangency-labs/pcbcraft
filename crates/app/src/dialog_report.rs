@@ -156,6 +156,7 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 /// than close: `copper_pour` cancels the running pour (derived fill only, no project edit),
 /// `board_color` and `agent` return to the Rules or Preferences dialog they were opened from,
 /// and `library_pin_table` names Discard while its discard question replaces the footer.
+/// Package replacement reports Cancel for the originating view, not the destructive action.
 fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
