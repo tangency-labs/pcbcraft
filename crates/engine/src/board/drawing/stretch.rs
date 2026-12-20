@@ -13,10 +13,12 @@ use uuid::Uuid;
 /// How far an arc's rounded circle may pass its own end points without counting as wider.
 const ROUNDING_NM: i64 = 2;
 
+/// The point's X (`axis` 0) or Y (`axis` 1).
 fn coordinate(point: Point, axis: usize) -> i64 {
     if axis == 0 { point.x_nm } else { point.y_nm }
 }
 
+/// Move the point along the axis, stopping at the integer range; callers check the board range.
 fn shift(point: &mut Point, axis: usize, by: i64) {
     let value = if axis == 0 { &mut point.x_nm } else { &mut point.y_nm };
     *value = value.saturating_add(by);
@@ -130,8 +132,8 @@ impl Drawing {
     }
 
     /// Set the extent along `axis` to `size_nm` while the side named by `anchor` stays. Refuses a
-    /// shape that can't stretch, a size its corners don't fit in and a result outside the board
-    /// range. The result is not compared with other outlines.
+    /// shape that can't stretch, a size its corners don't fit in or that a part which stays reaches
+    /// past, and a result outside the board range. The result is not compared with other outlines.
     fn stretched(&self, axis: usize, size_nm: i64, anchor: Anchor) -> Result<Self, CommandError> {
         let name = if axis == 0 { "Width" } else { "Height" };
         let refuse = |message: String| Err(CommandError::InvalidParams(message));
@@ -166,6 +168,15 @@ impl Drawing {
             let least = (high - low - room) as f64 / 1e6;
             return refuse(format!("{name} must be more than {least} mm to fit the corners of this outline."));
         }
+        // A piece that stayed can reach past the new side, beside the edges that stretched.
+        let wanted = match anchor {
+            Anchor::Start => (low, high + by),
+            Anchor::End => (low + by, high),
+        };
+        let reached = next.extent(axis).unwrap_or(wanted);
+        if (reached.0 - wanted.0).abs() > ROUNDING_NM || (reached.1 - wanted.1).abs() > ROUNDING_NM {
+            return refuse(format!("{name} can't be set to {} mm: another part of the outline reaches farther.", size_nm as f64 / 1e6));
+        }
         Ok(next)
     }
 }
@@ -179,6 +190,11 @@ impl BoardView<'_> {
         let old = items.iter().find(|drawing| drawing.id == id).ok_or_else(|| CommandError::NotFound(format!("Unknown board drawing {id}.")))?;
         if !(1..=super::dimensions::MAX_DIMENSION_NM).contains(&size_nm) {
             return Err(CommandError::InvalidParams("Enter a positive size within the board coordinate range.".into()));
+        }
+        if !old.closed {
+            return Err(CommandError::InvalidParams(format!(
+                "Outline drawing {id} is not a closed chain; close the outline before setting its dimensions."
+            )));
         }
         let next = old.stretched(axis, size_nm, anchor)?;
         next.validate().map_err(CommandError::InvalidParams)?;

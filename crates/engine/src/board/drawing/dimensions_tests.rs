@@ -284,6 +284,37 @@ fn a_rounded_board_refuses_a_size_without_room() {
     }
 }
 
+/// An open chain with an arc has no size to set, and a size is refused when a part of the outline that
+/// stays reaches past it. A larger size that every part fits in still applies.
+#[test]
+fn a_curved_size_needs_a_closed_outline_and_is_reached() {
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let draw = |s: &mut Session, points: Vec<Point>, center: Point, closed: bool| {
+        let params = json!({"layer": outline, "points": points, "closed": closed,
+            "arcs": [{"edge": 1, "center": center, "direction": "clockwise"}], "expected_revision": s.revision()});
+        s.apply(ADD_DRAWING, &params).unwrap();
+        s.project().unwrap().boards().next().unwrap().drawings().last().unwrap().id
+    };
+    let open = draw(&mut s, vec![pt(0, 0), pt(40, 0), pt(40, 30), pt(0, 30)], pt(40, 15), false);
+    let error = set(&mut s, open, json!({"dimension": "width", "value_nm": 50 * MM})).unwrap_err().to_string();
+    assert!(error.contains("not a closed chain"), "{error}");
+
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let points = [(0, 0), (98, 0), (100, 2), (100, 20), (10, 20), (10, 40), (90, 50), (0, 60)].map(|(x, y)| pt(x, y));
+    let params = json!({"layer": outline, "points": points, "closed": true,
+        "arcs": [{"edge": 1, "center": pt(98, 2), "direction": "clockwise"}], "expected_revision": s.revision()});
+    s.apply(ADD_DRAWING, &params).unwrap();
+    let stepped = s.project().unwrap().boards().next().unwrap().drawings()[0].id;
+    let original = bytes(&s);
+    let error = set(&mut s, stepped, json!({"dimension": "width", "value_nm": 80 * MM})).unwrap_err().to_string();
+    assert!(error.contains("reaches farther"), "{error}");
+    assert_eq!(bytes(&s), original);
+    set(&mut s, stepped, json!({"dimension": "width", "value_nm": 110 * MM})).unwrap();
+    assert_eq!(s.project().unwrap().boards().next().unwrap().drawings()[0].extent(0), Some((0, 110 * MM)));
+}
+
 /// Shrinking an outer outline is refused when its new edge would cross a cut-out, and also when
 /// the cut-out would end up outside the board without any crossing. Clear resizes still apply.
 #[test]

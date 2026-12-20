@@ -200,6 +200,8 @@ impl Editor {
                 return;
             }
             if !drawing.arcs.is_empty() {
+                // Nothing is edited beside this vertex, so the size labels take clicks again.
+                self.picked = None;
                 self.draft = None;
                 return;
             }
