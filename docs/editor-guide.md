@@ -719,11 +719,18 @@ and saved arrangements keep them in local application settings. The card's
 chevron collapses it to its header; **View → Selection filters** hides or shows the
 card while retaining its settings.
 
-Selection filters, Layers and Properties have draggable titles and a **…** position
+Net Inspector, Comments and the PCB Pour Inspector each have their own panel.
+Opening one leaves Properties and the other inspectors in place. Drag the edge
+facing the canvas to change a docked inspector’s width. A floating inspector
+also has a bottom edge for changing its height.
+
+These panels, Selection filters, Layers and Properties have draggable titles and a **…** position
 menu with **Float**, **Dock left** and **Dock right**. Drag a title away from its
 edge to float the card, or release near either edge to dock it; **Esc** restores
 the position from before the drag. Cards docked on the same edge stack beneath
-one another, with Browser above left-docked cards. Positions belong to the view,
+one another, with Browser above left-docked cards. Short cards use the space their
+content needs, and taller cards share the rest. Collapse a card with its chevron
+to give the others more room. Positions belong to the view,
 survive split and detached layouts, and are kept in local project arrangements.
 **Preferences → Appearance → Panel style** chooses whether the ribbon, Browser
 and docked cards float as separate rounded cards or join the window edge and
@@ -901,11 +908,11 @@ and editor shortcuts still work for the active pane. Browsing never changes the
 project, and the canvas keeps its full size. **Fit** keeps the drawing clear of
 the Browser. The ribbon's **View** tab shows or hides the Browser and Net Inspector,
 opens the Parts Catalog, and fits the view. The Net Inspector is also a
-collapsible card of tree rows; click its title to fold it. It has expandable named nets, their
+collapsible card of tree rows. It has expandable named nets, their
 individual pins and a separate unconnected-pin section. Search filters nets or
-pins; inspecting them does not change the project. In PCB Layout it takes the place
-of Properties and lists the board's nets instead, each with an eye that hides or
-shows that net's airwires in the view; see
+pins without changing the project. In PCB Layout the Net Inspector lists the
+board's nets alongside Properties. Each eye hides or shows that net's airwires
+in the view. See
 [hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as
 **Place ⌄**, opens a menu of the same actions.
 

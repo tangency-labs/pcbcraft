@@ -126,16 +126,20 @@ pub(super) fn areas(
         };
         let height = (canvas.bottom() - top).max(0.0);
         let filters = members.contains(&FILTERS);
-        let ordinary = members.len() - usize::from(filters);
-        let filter_height = if filters {
-            pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT.min(if ordinary == 0 { height } else { height * 0.45 })
-        } else {
-            0.0
-        };
-        let ordinary: Vec<usize> = members.iter().copied().filter(|i| *i != FILTERS).collect();
-        let heights = share(height - filter_height, &ordinary.iter().map(|i| panels[*i].wanted_height()).collect::<Vec<_>>());
+        // Budget the bottom dock first so unused space goes to the final auto-sizing
+        // card above it. In a crowded column filters scroll along with the other cards.
+        let mut wanted = Vec::with_capacity(members.len());
+        if filters {
+            let cap = if members.len() == 1 { height } else { height * 0.45 };
+            let preferred = panels[FILTERS].wanted_height().unwrap_or(pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT);
+            wanted.push(Some(preferred.min(cap)));
+        }
+        let ordinary = members.into_iter().filter(|i| *i != FILTERS);
+        wanted.extend(ordinary.clone().map(|i| panels[i].wanted_height()));
+        let mut heights = share(height, &wanted).into_iter();
+        let filter_height = if filters { heights.next().unwrap_or_default().min(wanted[0].unwrap_or_default()) } else { 0.0 };
         let mut y = top;
-        for (id, each) in ordinary.into_iter().zip(heights) {
+        for (id, each) in ordinary.zip(heights) {
             result[id] = Rect::from_min_max(egui::pos2(canvas.left(), y), egui::pos2(canvas.right(), y + each));
             y += each;
         }
@@ -149,8 +153,8 @@ pub(super) fn areas(
 /// Share `height` between cards stacked in one column. A card whose wanted height fits within an
 /// even share gets exactly that, and what it leaves is shared again among the rest, so short
 /// cards stop clipping their neighbours while long ones split the remaining room evenly. A card
-/// with no wanted height takes an even share of what is left. Room nobody wants is left below
-/// the stack.
+/// with no wanted height takes an even share of what is left. The last card can grow into any unused
+/// space immediately. Its scroll area still shrinks to fit short content.
 fn share(height: f32, wanted: &[Option<f32>]) -> Vec<f32> {
     let mut heights = vec![0.0; wanted.len()];
     let mut open: Vec<usize> = (0..wanted.len()).collect();
@@ -160,13 +164,18 @@ fn share(height: f32, wanted: &[Option<f32>]) -> Vec<f32> {
         let fits: Vec<usize> = open.iter().copied().filter(|i| wanted[*i].is_some_and(|wanted| wanted <= even)).collect();
         if fits.is_empty() {
             open.iter().for_each(|i| heights[*i] = even);
-            break;
+            return heights;
         }
         for i in fits {
             heights[i] = wanted[i].unwrap_or_default();
             room -= heights[i];
             open.retain(|open| *open != i);
         }
+    }
+    // Capping the final card at its previous measurement clips new rows for one frame
+    // and can introduce a scrollbar that shifts click targets even in a one-card column.
+    if let Some(last) = heights.last_mut() {
+        *last += room.max(0.0);
     }
     heights
 }
@@ -283,10 +292,24 @@ mod tests {
     /// Short cards keep their own height and the rest share what they leave.
     #[test]
     fn a_column_gives_spare_room_to_the_cards_that_need_it() {
+        assert_eq!(share(600., &[Some(380.)]), vec![600.]);
         assert_eq!(share(600., &[None, None, None]), vec![200., 200., 200.]);
         assert_eq!(share(600., &[Some(100.), None, Some(500.)]), vec![100., 250., 250.]);
-        assert_eq!(share(600., &[Some(100.), Some(50.), Some(80.)]), vec![100., 50., 80.], "unwanted room stays free");
+        assert_eq!(share(600., &[Some(100.), Some(50.), Some(80.)]), vec![100., 50., 450.], "the last card can grow");
         assert_eq!(share(300., &[Some(400.), Some(400.)]), vec![150., 150.]);
+    }
+
+    #[test]
+    fn filters_leave_room_for_inspector_bodies_in_a_crowded_column() {
+        let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1280., 600.));
+        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, true, true, false, true, true, true], false);
+        for id in [PROPERTIES, NETS, COMMENTS, POURS, FILTERS] {
+            assert_eq!(slots[id].height(), 120.);
+        }
+        assert_eq!(slots[POURS].bottom(), slots[FILTERS].top());
+        assert_eq!(slots[FILTERS].bottom(), canvas.bottom());
+        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, false, true, false, false, false, false], false);
+        assert_eq!(slots[FILTERS].height(), pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT);
     }
 
     /// Compact columns close up under the card drawn above; Floating keeps the shared split.

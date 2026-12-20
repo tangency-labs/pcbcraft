@@ -339,7 +339,7 @@ impl PcbApp {
         let enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending();
         let mut changed = false;
         let panel = &mut self.views.active.panels[crate::workspace_panels::FILTERS];
-        // The filters dock has a fixed height at the bottom of its edge, so it never measures.
+        // The expanded dock uses its preferred height when space allows. A folded dock reports just its header.
         panel.want_full_height();
         let (rect, toggle) = panel.show(
             ui,
