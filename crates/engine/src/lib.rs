@@ -389,6 +389,8 @@ enum ParamKind {
     Terminal,
     Rotation,
     MirrorAxis,
+    /// What happens to a pin that lands on another symbol's pin.
+    TouchingPins,
     WireAnchor,
     WireEndpoint,
     WireBends,
@@ -1284,6 +1286,7 @@ impl ParamKind {
             Self::DisplacementPoint => xy_schema(Self::Displacement),
             Self::Rotation => json!({"type": "integer", "enum": [0, 90, 180, 270]}),
             Self::MirrorAxis => json!({"type": "string", "enum": ["horizontal", "vertical"]}),
+            Self::TouchingPins => json!({"type": "string", "enum": ["join", "merge", "separate"], "default": "join"}),
             Self::Revision => json!({"type": "integer", "minimum": 0}),
             // Both representations span the full unsigned 64-bit range, including zero.
             Self::JunctionRevision => json!({"oneOf": [Self::PairRevision.schema(), authoring::remap::Scalar::Runtime.schema()]}),
@@ -2368,6 +2371,7 @@ impl ParamKind {
             }
             Self::Rotation if matches!(value.as_u64(), Some(0 | 90 | 180 | 270)) => Ok(()),
             Self::MirrorAxis if value.as_str().and_then(schematic::MirrorAxis::parse).is_some() => Ok(()),
+            Self::TouchingPins if value.as_str().and_then(wire::TouchingPins::parse).is_some() => Ok(()),
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
             Self::Selection => Err("must contain bounded unique symbol and wire ID lists"),
             Self::TransformSelection => Err("must contain bounded unique symbol, wire, net label, text and no-connect ID lists"),
@@ -2436,6 +2440,7 @@ impl ParamKind {
             Self::DisplacementPoint => Err("must have whole-nanometer x_nm and y_nm within twice the coordinate bounds"),
             Self::Rotation => Err("must be 0, 90, 180 or 270 degrees"),
             Self::MirrorAxis => Err("must be horizontal or vertical"),
+            Self::TouchingPins => Err("must be join, merge or separate"),
             Self::Terminal => Err("must identify a symbol and one of its terminal numbers"),
         }
     }
@@ -2862,6 +2867,13 @@ const AUTO_HEAL: Param = Param {
     name: "auto_heal",
     summary: "Clean up touched wire overlaps, returns and redundant loops; defaults to true. False preserves authored routes; explicit attachments still connect.",
     kind: ParamKind::AutoHeal,
+};
+
+const TOUCHING_PINS: Param = Param {
+    required: false,
+    name: "touching_pins",
+    summary: "What to do where a pin lands exactly on another symbol's pin: join (default) connects them but refuses to join two nets that each have a name, a wire or several pins; merge joins those too; separate leaves the pins unconnected.",
+    kind: ParamKind::TouchingPins,
 };
 
 /// Move a group of symbols and wire routes as one revision and undo step.
@@ -3657,7 +3669,7 @@ const CATALOG: &[Command] = &[
         id: PLACE_RESISTOR,
         title: "Place Resistor",
         summary: "Compatibility command for the starter library's 1k resistor. Use schematic.place_symbol for new calls. Undoable.",
-        params: &[PLACE_X, PLACE_Y, EXPECTED_REVISION, AUTO_HEAL],
+        params: &[PLACE_X, PLACE_Y, EXPECTED_REVISION, AUTO_HEAL, TOUCHING_PINS],
     },
     Command {
         id: PLACE_SYMBOL,
@@ -3685,6 +3697,7 @@ const CATALOG: &[Command] = &[
             PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
+            TOUCHING_PINS,
         ],
     },
     Command {
@@ -3720,6 +3733,7 @@ const CATALOG: &[Command] = &[
             PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
+            TOUCHING_PINS,
         ],
     },
     Command {
@@ -3954,6 +3968,7 @@ const CATALOG: &[Command] = &[
             },
             EXPECTED_REVISION,
             AUTO_HEAL,
+            TOUCHING_PINS,
             Param {
                 required: false,
                 name: "disconnect",
@@ -3967,13 +3982,13 @@ const CATALOG: &[Command] = &[
         id: ROTATE_SYMBOL,
         title: "Rotate Symbol",
         summary: "Turn a symbol 90 degrees counterclockwise. Its wires follow its pins. Nets the turn splits, joins or renames are reported. Undoable.",
-        params: &[SYMBOL, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
+        params: &[SYMBOL, EXPECTED_REVISION, TOUCHING_PINS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: MIRROR_SYMBOL,
         title: "Mirror Symbol",
         summary: "Mirror a symbol about its center across the screen's horizontal or vertical axis, after its quarter-turn rotation. Attached wires follow its pins. Nets the mirror splits, joins or renames are reported. Undoable.",
-        params: &[SYMBOL, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
+        params: &[SYMBOL, MIRROR_AXIS, EXPECTED_REVISION, TOUCHING_PINS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: DELETE_SYMBOL,
@@ -4430,6 +4445,7 @@ const CATALOG: &[Command] = &[
             },
             EXPECTED_REVISION,
             AUTO_HEAL,
+            TOUCHING_PINS,
             SCHEMATIC_MOVE_DRY_RUN,
         ],
     },
@@ -4437,7 +4453,7 @@ const CATALOG: &[Command] = &[
         id: MIRROR_ITEMS,
         title: "Mirror Selected Items",
         summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
-        params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
+        params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, TOUCHING_PINS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: schematic::replace_text::REPLACE_TEXT,
@@ -11566,6 +11582,7 @@ impl Session {
     /// An existing part retains its shared fields and package; only the new drawing is allocated.
     /// Reserve above the allocation watermark and runtime revision so undo cannot recycle it.
     /// Exact wire contacts connect; a two-pin placement on a straight run inserts the part.
+    /// Pins landing on other pins connect as the `touching_pins` parameter says.
     /// Explicit native selections reject conflicting pinned content. Calls omitting all
     /// selection qualifiers retain the compatibility behavior of reusing saved definitions.
     /// Placing a version-5 or later symbol adopts current project storage in the same undoable edit.
@@ -11661,7 +11678,7 @@ impl Session {
             mirrored: false,
         });
         project.sheet_mut().connectivity = Arc::default();
-        let project = project.healed(self.open_project()?, self.revision(), wire::auto_heal(params))?;
+        let project = project.healed(self.open_project()?, self.revision(), wire::Healing::from_params(params))?;
         self.change(project)?;
         Ok(())
     }
@@ -11687,7 +11704,7 @@ impl Session {
                 None,
                 params["disconnect"].as_bool().unwrap_or(false),
                 self.revision(),
-                wire::auto_heal(params),
+                wire::Healing::from_params(params),
             )?;
             self.change(next)?;
         }
@@ -11710,7 +11727,14 @@ impl Session {
         let project = self.open_project()?;
         let index = Self::symbol_param(project, params)?;
         let symbol = &project.symbols[index];
-        let next = project.retained_symbol_pose(index, symbol.position, (symbol.rotation + 1) % 4, symbol.mirrored, self.revision())?;
+        let next = project.retained_symbol_pose(
+            index,
+            symbol.position,
+            (symbol.rotation + 1) % 4,
+            symbol.mirrored,
+            self.revision(),
+            wire::TouchingPins::from_params(params),
+        )?;
         self.change(next)?;
         Ok(())
     }
@@ -11729,7 +11753,8 @@ impl Session {
             .ok_or_else(|| CommandError::InvalidParams("mirror axis must be horizontal or vertical".into()))?;
         let symbol = &project.symbols[index];
         let (rotation, mirrored) = schematic::mirror_pose(symbol.rotation, symbol.mirrored, axis);
-        let next = project.retained_symbol_pose(index, symbol.position, rotation, mirrored, self.revision())?;
+        let next =
+            project.retained_symbol_pose(index, symbol.position, rotation, mirrored, self.revision(), wire::TouchingPins::from_params(params))?;
         self.change(next)?;
         Ok(())
     }
@@ -11915,7 +11940,7 @@ impl Session {
                 wire::auto_heal(params),
             )?
         } else if project.symbols[index].rotation != rotation {
-            project.retained_symbol_pose(index, position, rotation, project.symbols[index].mirrored, self.revision())?
+            project.retained_symbol_pose(index, position, rotation, project.symbols[index].mirrored, self.revision(), wire::TouchingPins::Join)?
         } else {
             project.clone()
         };

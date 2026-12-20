@@ -168,10 +168,24 @@ impl Edit {
 impl Project {
     /// Set a current-sheet pose while preserving naming-terminal contacts. Existing explicit
     /// routes keep their endpoints and authored bends; no automatic route cleanup is performed.
+    /// A pin that lands on another symbol's pin is treated as `touching` says.
     /// Invalid indices, coordinates, orientations or bounded contact allocations fail atomically,
     /// as does a pose that would leave another net's label on a pin or a following wire.
-    pub(crate) fn retained_symbol_pose(&self, index: usize, to: Point, rotation: u8, mirrored: bool, revision: u64) -> Result<Self, CommandError> {
-        let next = self.retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?;
+    pub(crate) fn retained_symbol_pose(
+        &self,
+        index: usize,
+        to: Point,
+        rotation: u8,
+        mirrored: bool,
+        revision: u64,
+        touching: TouchingPins,
+    ) -> Result<Self, CommandError> {
+        let mut next = self.retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?;
+        let mut edit = Edit::new(&next, revision);
+        edit.link_touching_pins(self, &self.symbols().get(index).map(|symbol| symbol.ordinal).into_iter().collect(), touching)?;
+        if edit.project.wires.len() != next.wires.len() {
+            next = edit.finish(false)?;
+        }
         let unchanged = BTreeSet::new();
         next.check_label_contacts(self, &[index], &unchanged)?;
         next.check_followed_wires(self, &unchanged)?;

@@ -22,7 +22,7 @@ mod heal;
 pub mod route;
 pub(crate) use heal::Lineage;
 pub mod lock;
-pub use heal::normalized_path;
+pub use heal::{Healing, TouchingPins, normalized_path};
 mod join;
 pub use join::WireJoin;
 mod junction;

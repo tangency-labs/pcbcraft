@@ -326,7 +326,14 @@ impl Selection {
     /// grab that would pull a selected label off a wire left behind is refused.
     /// This disposable geometric candidate retains source identity records; publication through
     /// the shared session command reconciles net identities and numbers as one transaction.
-    pub fn transformed(&self, project: &Project, delta: Point, disconnect: bool, revision: u64, auto_heal: bool) -> Result<Project, CommandError> {
+    pub fn transformed(
+        &self,
+        project: &Project,
+        delta: Point,
+        disconnect: bool,
+        revision: u64,
+        healing: impl Into<crate::wire::Healing>,
+    ) -> Result<Project, CommandError> {
         self.validate(project)?;
         self.validate_marker_owners(project)?;
         if delta == (Point { x_nm: 0, y_nm: 0 }) {
@@ -337,7 +344,7 @@ impl Selection {
         if !disconnect {
             self.check_selected_label_contacts(&base, &moved)?;
         }
-        let next = moved.healed(&base, revision, auto_heal)?;
+        let next = moved.healed(&base, revision, healing)?;
         next.check_followed_wires(project, &self.wires)?;
         Ok(next)
     }
@@ -432,7 +439,13 @@ impl Selection {
     /// Refuse to move a label off a directly contacted pin or a selected route off a power pin outside the selection,
     /// refuse to leave an unselected label on another pin of a mirrored symbol, and refuse
     /// when a wire following its pins would run over a label or power pin of another net.
-    pub fn mirrored(&self, project: &Project, axis: MirrorAxis, revision: u64) -> Result<Project, CommandError> {
+    pub fn mirrored(
+        &self,
+        project: &Project,
+        axis: MirrorAxis,
+        revision: u64,
+        touching_pins: crate::wire::TouchingPins,
+    ) -> Result<Project, CommandError> {
         self.validate(project)?;
         self.validate_marker_owners(project)?;
         let doubled = self.doubled_pivot(project, axis)?;
@@ -526,7 +539,7 @@ impl Selection {
             let bends = bends.iter().map(|&point| reflect(point)).collect::<Result<Vec<_>, _>>()?;
             Arc::make_mut(&mut next.sheet_mut().wires)[index].bends = Some(bends);
         }
-        let next = next.healed(&base, revision, false)?;
+        let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, touching_pins })?;
         self.check_stationary_power_contacts(project, &next)?;
         next.check_label_contacts(project, &poses.iter().map(|&(index, ..)| index).collect::<Vec<_>>(), &self.net_labels)?;
         next.check_followed_wires(project, &self.wires)?;
@@ -596,8 +609,13 @@ impl Session {
         let items = Selection::parse_partial(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
         let project = self.open_project()?;
         let delta = Point { x_nm: params["dx_nm"].as_i64().unwrap_or_default(), y_nm: params["dy_nm"].as_i64().unwrap_or_default() };
-        let next =
-            items.transformed(project, delta, params["disconnect"].as_bool().unwrap_or(false), self.revision(), crate::wire::auto_heal(params))?;
+        let next = items.transformed(
+            project,
+            delta,
+            params["disconnect"].as_bool().unwrap_or(false),
+            self.revision(),
+            crate::wire::Healing::from_params(params),
+        )?;
         if group_changed(project, &next) {
             self.change(next)?;
         }
@@ -614,7 +632,7 @@ impl Session {
             .and_then(MirrorAxis::parse)
             .ok_or_else(|| CommandError::InvalidParams("mirror axis must be horizontal or vertical".into()))?;
         let project = self.open_project()?;
-        let next = items.mirrored(project, axis, self.revision())?;
+        let next = items.mirrored(project, axis, self.revision(), crate::wire::TouchingPins::from_params(params))?;
         if group_changed(project, &next) {
             self.change(next)?;
         }

@@ -844,6 +844,8 @@ impl Project {
         }
         let followed: BTreeSet<String> = motion.wires.keys().filter_map(|&index| self.wires().get(index)).map(crate::schematic::Wire::id).collect();
         let allowed = params["allow_connectivity_change"].as_bool() == Some(true);
+        let touching_pins = if allowed { crate::wire::TouchingPins::Merge } else { crate::wire::TouchingPins::Join };
+        let healing = crate::wire::Healing { auto_heal: crate::wire::auto_heal(params), touching_pins };
         let outside = motion
             .symbols
             .keys()
@@ -852,7 +854,7 @@ impl Project {
             .find(|symbol| !symbol.pins_fit_sheet());
         let next = match outside {
             Some(symbol) => Err(CommandError::InvalidParams(format!("{} has a pin outside the schematic bounds", moved.reference(symbol)))),
-            None => moved.healed(self, revision, crate::wire::auto_heal(params)).and_then(|mut next| {
+            None => moved.healed(self, revision, healing).and_then(|mut next| {
                 // Healing may keep the source's connectivity cache when no wire endpoint
                 // changed, but moved routes and labels can still make new contacts.
                 next.sheet_mut().connectivity = Arc::default();
