@@ -211,6 +211,34 @@ fn properties_edit_the_tie_one_step_at_a_time() {
     assert!(h.state().session.project().unwrap().decoupling().is_empty());
 }
 
+/// A limit typed in one display unit keeps its size when Ctrl+U switches the unit before the field
+/// is left, in both editors.
+#[test]
+fn a_typed_limit_survives_a_unit_switch() {
+    for workspace in [Workspace::Board, Workspace::Schematic] {
+        let (mut h, parts, _) = properties_for(0);
+        if workspace == Workspace::Schematic {
+            let app = h.state_mut();
+            app.views.active.switch(workspace, &app.session);
+            app.properties_open = true;
+            let project = h.state().session.snapshot().unwrap();
+            let symbol = project.symbols().iter().find(|symbol| symbol.component_id() == parts[0]).unwrap().id();
+            h.run();
+            select_symbol_id(&mut h, &symbol);
+        }
+        let revision = h.state().session.revision();
+        enter(&mut h, "Limit (mm)", "2");
+        h.key_press_modifiers(Modifiers::COMMAND, Key::U);
+        h.run();
+        assert_eq!((h.state().preferences.units, h.state().session.revision()), (Unit::Mil, revision));
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Limit (mil)");
+        h.key_press(Key::Enter);
+        h.run();
+        assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+        assert_eq!(h.state().session.project().unwrap().decoupling().ties[0].max_distance_nm, Some(2_000_000));
+    }
+}
+
 /// With the part selected, Properties lists the capacitors tied to its pins and their distances.
 #[test]
 fn properties_list_the_capacitors_of_a_part() {

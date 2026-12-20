@@ -54,8 +54,9 @@ their distances.
 
 Both editors change the same ties. In the schematic the section works before the project has a
 board, and shows the distance on the project's board once there is one. A tie belongs to the part,
-so any unit of a multi-unit part lists its capacitors, also those on other sheets, and a copied
-sheet's capacitor has its own tie. While Properties holds changes that are not applied, the section
+so any unit of a multi-unit part lists its capacitors, also those on other sheets. A copied sheet's
+capacitor gets its own tie when the part it serves is copied with it; a capacitor tied to a part
+outside the copied sheets has no tie on the copy. While Properties holds changes that are not applied, the section
 is read-only; choose **Apply changes** or **Reset changes** first.
 
 ## How the distance is measured

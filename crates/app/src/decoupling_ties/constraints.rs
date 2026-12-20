@@ -52,7 +52,22 @@ struct LimitDraft {
     /// What the draft was typed for; anything else drops it.
     key: Key,
     text: String,
+    /// The display unit that a bare number in `text` is in.
+    unit: Unit,
     error: Option<String>,
+}
+
+impl LimitDraft {
+    /// Show a typed length in the new display unit, with its size unchanged. Text that is not a
+    /// length stays as it is, and is then read in the new unit.
+    fn set_unit(&mut self, unit: Unit) {
+        if self.unit != unit {
+            if let Ok(nm) = units::parse_length(self.text.trim(), self.unit) {
+                self.text = units::edit_label(nm, unit);
+            }
+            self.unit = unit;
+        }
+    }
 }
 
 /// The facts for part `component`, read again only when the revision, project, board or part
@@ -206,8 +221,10 @@ fn capacitor_fields(ui: &mut Ui, project: &Project, facts: &Facts, capacitor: &C
     let mut draft = ui.data(|data| data.get_temp::<LimitDraft>(draft_id)).filter(|draft| draft.key == facts.key).unwrap_or_else(|| LimitDraft {
         key: facts.key.clone(),
         text: model.clone(),
+        unit,
         error: None,
     });
+    draft.set_unit(unit);
     let hint = default_nm.map_or_else(|| "No limit".to_owned(), |limit| format!("Default {}", units::label(limit, unit)));
     let tied = capacitor.tie.as_ref();
     let response = ui
