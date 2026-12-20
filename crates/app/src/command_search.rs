@@ -319,6 +319,7 @@ impl PcbApp {
         let kind = match id {
             pcbcraft_engine::schematic_pdf::EXPORT_PDF => Kind::Schematic,
             assembly::drawing::EXPORT_ASSEMBLY_DRAWING => Kind::Drawing,
+            pcbcraft_engine::EXPORT_TEST_POINT_PLOT => Kind::TestPointPlot,
             pcbcraft_engine::EXPORT_BOM => Kind::Bom,
             pcbcraft_engine::COMPARE_BOM if reply.get("file").is_some() => Kind::Bom,
             _ => return Ok(()),

@@ -15298,6 +15298,29 @@
         "type": "object"
       }
     },
+    "pcb.export_test_point_plot": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "purpose": {
+            "enum": [
+              "assembly",
+              "fabrication"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "purpose"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.export_test_points": {
       "params": {
         "additionalProperties": false,

@@ -83,7 +83,7 @@ pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
-pub use board::test_point_report::EXPORT_TEST_POINTS;
+pub use board::test_point_report::{EXPORT_TEST_POINT_PLOT, EXPORT_TEST_POINTS};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
@@ -7269,6 +7269,15 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: EXPORT_TEST_POINT_PLOT,
+        title: "Plot Test Points",
+        summary: "Export marked test points as a vector PDF, one page per populated side, top first and bottom mirrored. Returns a base64 file, sides and point counts; edits nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { name: "purpose", required: true, summary: "Assembly or fabrication test", kind: ParamKind::TestPointPurpose },
+        ],
+    },
+    Command {
         id: EXPORT_TEST_POINTS,
         title: "Export Test-Point Report",
         summary: "Export marked test points as CSV and JSON. Includes same-side probe-access checks and staleness metadata; edits nothing.",
@@ -9263,6 +9272,7 @@ impl Session {
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
+            | EXPORT_TEST_POINT_PLOT
             | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
@@ -9749,6 +9759,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
+        }
+        if id == EXPORT_TEST_POINT_PLOT {
+            self.validate_project_command(id, params)?;
+            return self.test_point_plot(params);
         }
         if id == EXPORT_TEST_POINTS {
             self.validate_project_command(id, params)?;
@@ -10651,6 +10665,7 @@ impl Session {
                     | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
+                    | EXPORT_TEST_POINT_PLOT
                     | EXPORT_TEST_POINTS
                     | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
@@ -10789,6 +10804,7 @@ impl Session {
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
+                | EXPORT_TEST_POINT_PLOT
                 | EXPORT_TEST_POINTS
                 | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
@@ -11483,6 +11499,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            EXPORT_TEST_POINT_PLOT => {
+                self.test_point_plot(params)?;
             }
             EXPORT_TEST_POINTS => {
                 self.test_point_report(params, false)?;

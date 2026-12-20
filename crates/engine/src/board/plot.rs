@@ -26,14 +26,14 @@ pub(crate) struct PageFrame {
 
 impl PageFrame {
     /// Fit the box around `points` into the paper below the title band, centred.
-    pub(crate) fn new<'a>(points: impl IntoIterator<Item &'a Point>) -> Self {
+    pub(crate) fn new<'a>(points: impl IntoIterator<Item = &'a Point>) -> Self {
         let (min, max) = Self::bounds(points);
         Self::from_bounds(min, max)
     }
 
     /// Fit the box around `points`, symmetrically expanding any axis narrower than `min_span_nm`
     /// so degenerate point sets (such as a single point without an outline) keep a sane scale.
-    pub(crate) fn new_with_min_span<'a>(points: impl IntoIterator<Item &'a Point>, min_span_nm: f64) -> Self {
+    pub(crate) fn new_with_min_span<'a>(points: impl IntoIterator<Item = &'a Point>, min_span_nm: f64) -> Self {
         let (mut min, mut max) = Self::bounds(points);
         for axis in 0..2 {
             let span = max[axis] - min[axis];
@@ -46,7 +46,7 @@ impl PageFrame {
         Self::from_bounds(min, max)
     }
 
-    fn bounds<'a>(points: impl IntoIterator<Item &'a Point>) -> ([f64; 2], [f64; 2]) {
+    fn bounds<'a>(points: impl IntoIterator<Item = &'a Point>) -> ([f64; 2], [f64; 2]) {
         points.into_iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(min, max), p| {
             let [x, y] = [p.x_nm as f64, p.y_nm as f64];
             ([min[0].min(x), min[1].min(y)], [max[0].max(x), max[1].max(y)])

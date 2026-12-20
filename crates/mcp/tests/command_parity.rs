@@ -1265,7 +1265,10 @@ fn replication_cases(coverage: &mut Coverage) {
     probed.open_snapshot(s.snapshot().unwrap());
     seed(&mut probed, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
     let choose = json!({"purpose":"fabrication","side":"top","spacing_nm":100_000,"land_nm":100_000,"expected_revision":null});
-    coverage.run(&probed, &[("pcb.choose_test_points", EditReport("test_points"), choose)]);
+    coverage.run(&probed, &[("pcb.choose_test_points", EditReport("test_points"), choose.clone())]);
+    seed(&mut probed, "pcb.choose_test_points", choose);
+    let board = probed.project().unwrap().board_target().unwrap().board;
+    coverage.run(&probed, &[("pcb.export_test_point_plot", Payload("file"), json!({"board":board,"purpose":"fabrication"}))]);
     let params = json!({"footprints":[footprints[0], footprints[1]]});
     let expected = s.execute("pcb.match_block_targets", &params).unwrap();
     assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);

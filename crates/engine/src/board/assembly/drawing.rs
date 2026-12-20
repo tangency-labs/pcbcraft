@@ -46,15 +46,6 @@ pub(crate) const COMMAND: Command = Command {
     ],
 };
 
-/// A4 landscape, in PDF points.
-const PAPER: [f64; 2] = [841.89, 595.28];
-const MARGIN: f64 = 36.;
-const TITLE: f64 = 12.;
-/// Room above the board for the drawing title and project name.
-const TITLE_BAND: f64 = 33.;
-/// From the first title line to the second.
-const TITLE_LINE: f64 = 17.;
-const OUTLINE_WIDTH: f64 = 1.;
 const PART_WIDTH: f64 = 0.5;
 const NOTE_WIDTH: f64 = 0.5;
 /// Line width of the cross over a part that is not fitted.
@@ -177,35 +168,6 @@ impl Part {
         let [left, top, right, bottom] = [min.x_nm - x_margin, min.y_nm - y_margin, max.x_nm + x_margin, max.y_nm + y_margin];
         let corner = |x_nm, y_nm| Point { x_nm, y_nm };
         Some([[corner(left, top), corner(right, bottom)], [corner(left, bottom), corner(right, top)]])
-    }
-}
-
-/// Map board nanometres to page points at one scale for every page, so both sides line up.
-struct Frame {
-    min: [f64; 2],
-    max: [f64; 2],
-    scale: f64,
-    offset: [f64; 2],
-}
-
-impl Frame {
-    /// Fit the box around `points` into the paper below the title band, centred.
-    fn new<'a>(points: impl IntoIterator<Item = &'a Point>) -> Self {
-        let (min, max) = points.into_iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(min, max), p| {
-            let [x, y] = [p.x_nm as f64, p.y_nm as f64];
-            ([min[0].min(x), min[1].min(y)], [max[0].max(x), max[1].max(y)])
-        });
-        let size = [(max[0] - min[0]).max(1.), (max[1] - min[1]).max(1.)];
-        let area = [PAPER[0] - 2. * MARGIN, PAPER[1] - 2. * MARGIN - TITLE_BAND];
-        let scale = (area[0] / size[0]).min(area[1] / size[1]);
-        let offset = [MARGIN + (area[0] - size[0] * scale) / 2., MARGIN + (area[1] - size[1] * scale) / 2.];
-        Self { min, max, scale, offset }
-    }
-
-    /// Page point of a board point; a mirrored page reverses X, as seen from below.
-    fn map(&self, point: Point, mirrored: bool) -> [f64; 2] {
-        let x = if mirrored { self.max[0] - point.x_nm as f64 } else { point.x_nm as f64 - self.min[0] };
-        [self.offset[0] + x * self.scale, self.offset[1] + (self.max[1] - point.y_nm as f64) * self.scale]
     }
 }
 

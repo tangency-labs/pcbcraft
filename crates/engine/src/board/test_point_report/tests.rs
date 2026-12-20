@@ -61,6 +61,100 @@ fn mark(session: &mut Session, target: Value, purpose: &str, sides: &str) {
     apply(session, SET_TEST_POINT, json!({"board":board,"target":target,"purpose":purpose,"sides":sides}));
 }
 
+/// Compare the actual PDF paint operations with the exported CSV, not the plotting transform.
+#[test]
+fn test_point_plot_matches_report_positions_on_both_pages() {
+    use crate::schematic_pdf::tests::{kids, objects, text_runs, vector_ink};
+    use base64::Engine as _;
+
+    let mut session = five_nets(NET_NAMES);
+    let board = view(&session).target.board;
+    let ids: Vec<_> = view(&session).footprint_ids().collect();
+    for (id, sides) in ids.iter().zip(["both", "top", "top", "top", "bottom"]) {
+        mark(&mut session, json!({"kind":"pad","footprint":id,"pad":"2"}), "assembly", sides);
+    }
+    // The report's origin is the centre of this 50 mm square. The square fills the
+    // available page height below the 33 pt heading and between two 36 pt margins.
+    outline_square(&mut session, -5, -5, 50);
+    apply(&mut session, SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"point","x_nm":20_000_000,"y_nm":20_000_000}}));
+    let request = json!({"board":board,"purpose":"assembly"});
+    let csv = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+    let rows = csv["test_points"]["files"][0]["contents"].as_str().unwrap();
+    let reply = session.execute(EXPORT_TEST_POINT_PLOT, &request).unwrap();
+    assert_eq!(session.execute(EXPORT_TEST_POINT_PLOT, &request).unwrap(), reply);
+    assert_eq!(reply["points"], json!([4, 2]));
+    assert_eq!(reply["sides"], json!(["front", "back"]));
+    assert_eq!(reply["file"]["encoding"], "base64");
+    assert_eq!(reply["file"]["name"], csv["test_points"]["files"][0]["name"].as_str().unwrap().replace(".csv", ".pdf"));
+    let bytes = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    let pdf = objects(&bytes);
+    let pages = kids(&pdf);
+    assert_eq!(pages.len(), 2);
+    for (i, page) in pages.into_iter().enumerate() {
+        let (side, direction, count) = if i == 0 { ("top", 1., 4) } else { ("bottom", -1., 2) };
+        let text: String = text_runs(&pdf, page).into_iter().map(|(text, _)| text).collect();
+        assert!(text.contains(if i == 0 { "Top side" } else { "viewed from below (mirrored)" }));
+        let ink = vector_ink(&pdf, page).concat();
+        assert_eq!(ink.lines().filter(|&line| line == "S").count(), 1);
+        let mut path = Vec::new();
+        let mut centers = Vec::new();
+        for line in ink.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            match fields.as_slice() {
+                [x, y, "m" | "l"] => path.push([x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap()]),
+                ["S"] => path.clear(),
+                ["B"] => {
+                    assert_eq!(path.len(), 16);
+                    centers.push([0, 1].map(|axis| path.iter().map(|p| p[axis]).sum::<f64>() / 16.));
+                    path.clear();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(centers.len(), count);
+        let scale = (595.28 - 72. - 33.) / 50.;
+        let expected: Vec<_> = rows
+            .lines()
+            .skip(1)
+            .filter_map(|row| {
+                let cols: Vec<_> = row.split(',').collect();
+                (cols[6] == side || cols[6] == "both").then(|| {
+                    let x = cols[7].parse::<f64>().unwrap();
+                    let y = cols[8].parse::<f64>().unwrap();
+                    [841.89 / 2. + direction * x * scale, (595.28 - 33.) / 2. + y * scale]
+                })
+            })
+            .collect();
+        assert_eq!(expected.len(), count);
+        for ([x, y], [cx, cy]) in expected.into_iter().zip(centers) {
+            assert!((x - cx).abs() < 0.00001 && (y - cy).abs() < 0.00001);
+        }
+    }
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap());
+    let before = reader.snapshot().unwrap();
+    let revision = reader.revision();
+    assert_eq!(reader.execute(EXPORT_TEST_POINT_PLOT, &request).unwrap()["file"], reply["file"]);
+    assert_eq!(reader.apply(EXPORT_TEST_POINT_PLOT, &request).unwrap(), revision);
+    assert!(Arc::ptr_eq(&before, &reader.snapshot().unwrap()));
+}
+
+#[test]
+fn test_point_plot_filters_purpose_and_omits_empty_sides_without_an_outline() {
+    let mut session = five_nets(NET_NAMES);
+    let board = view(&session).target.board;
+    let id = view(&session).footprint_ids().next().unwrap();
+    mark(&mut session, json!({"kind":"pad","footprint":id,"pad":"2"}), "fabrication", "bottom");
+    let plot = session.execute(EXPORT_TEST_POINT_PLOT, &json!({"board":board,"purpose":"fabrication"})).unwrap();
+    assert_eq!(plot["sides"], json!(["back"]));
+    assert_eq!(plot["points"], json!([1]));
+    let error = session.execute(EXPORT_TEST_POINT_PLOT, &json!({"board":board,"purpose":"assembly"})).unwrap_err();
+    assert!(error.to_string().contains("Mark a test point for assembly"));
+    for invalid in [json!({"board":board}), json!({"board":board,"purpose":"unknown"}), json!({"purpose":"assembly"})] {
+        assert!(session.execute(EXPORT_TEST_POINT_PLOT, &invalid).is_err());
+    }
+}
+
 /// Three assembly points export cleanly as CSV and JSON, including a routed via and a
 /// two-sided pad counted once, with no uncovered-net list. Fabrication marks do not appear in assembly output.
 #[test]
