@@ -201,7 +201,8 @@ pub fn display_board_with_depth_drills(
 /// run downwards between two depths within the thickness without going through the board.
 fn check_depth_drills(depth_drills: &[DepthDrill], thickness_nm: i64) -> Result<()> {
     for hole in depth_drills {
-        let reach = i128::from(hole.drill.center.0.into_iter().map(i64::abs).max().unwrap_or_default()) * 2 + i128::from(hole.drill.diameter_nm);
+        let [x, y] = hole.drill.center.0.map(i128::from);
+        let reach = x.abs().max(y.abs()) * 2 + i128::from(hole.drill.diameter_nm);
         if !(1..=MAX_LENGTH_NM).contains(&hole.drill.diameter_nm)
             || reach > i128::from(MAX_LENGTH_NM) * 2
             || hole.top_nm < 0

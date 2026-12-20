@@ -463,4 +463,14 @@ mod tests {
             assert!(mesh.triangles.iter().any(|t| t.iter().all(|&i| point(i)[2] == -depth && (point(i)[0] - 6 * MM).abs() <= 150_000)));
         }
     }
+
+    /// A depth drill centred at the far end of the coordinate range is refused, not an overflow.
+    #[test]
+    fn a_depth_drill_at_the_range_limit_is_refused() {
+        for center in [[i64::MIN, 0], [0, i64::MIN], [i64::MAX, i64::MAX]] {
+            let hole = DepthDrill { drill: RoundDrill { center: BoardPoint(center), diameter_nm: 300_000 }, top_nm: 0, bottom_nm: 200_000 };
+            let refused = super::super::display_board_with_depth_drills(&[], &[], &[], &[hole], 1_600_000, 500);
+            assert_eq!(refused.unwrap_err().code(), crate::ErrorCode::InvalidParams);
+        }
+    }
 }
