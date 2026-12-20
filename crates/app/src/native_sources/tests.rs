@@ -1,7 +1,7 @@
 use super::*;
 use crate::Dialog;
 #[cfg(not(target_arch = "wasm32"))]
-mod git;
+pub(super) mod git;
 use crate::tests::click;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -12,7 +12,7 @@ use pcbcraft_engine::{
 };
 
 /// Original native symbol data uses a distinct manifest identity and human-readable search name.
-fn documents() -> sources::Documents {
+pub(super) fn documents() -> sources::Documents {
     let mut symbol: serde_json::Value =
         serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../libraries/basic-components/symbols/resistor-v2.json")))
             .unwrap();

@@ -9,7 +9,7 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-fn git(root: &Path, args: &[&str], input: &str) -> String {
+pub(in crate::native_sources) fn git(root: &Path, args: &[&str], input: &str) -> String {
     let empty_config = root.parent().unwrap_or(root).join("empty.gitconfig");
     if !empty_config.exists() {
         fs::write(&empty_config, "").unwrap();
@@ -38,7 +38,7 @@ fn git(root: &Path, args: &[&str], input: &str) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-fn revision(root: &Path, parent: Option<&str>) -> String {
+pub(in crate::native_sources) fn revision(root: &Path, parent: Option<&str>) -> String {
     git(root, &["add", "native"], "");
     let tree = git(root, &["write-tree"], "");
     let parent = parent.map(|id| format!("parent {id}\n")).unwrap_or_default();

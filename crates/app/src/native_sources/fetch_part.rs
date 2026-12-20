@@ -1,6 +1,8 @@
 //! Explicit desktop fetch. The saved connections, not URLs in library records, authorize transport.
 use super::*;
 use pcbcraft_engine::Session;
+#[cfg(test)]
+mod tests;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicBool, Ordering},
