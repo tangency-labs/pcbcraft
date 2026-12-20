@@ -375,6 +375,8 @@ pub(crate) const HATCHED_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/95";
 pub(crate) const RELATIONS_BOARD_FORMAT: &str = "pcbcraft-board/96";
 /// Format 97 vocabulary, all optional, plus a non-default drill or slot limit or a waiver for one.
 pub(crate) const HOLE_LIMIT_BOARD_FORMAT: &str = "pcbcraft-board/98";
+/// A saved jumper waiver requires this vocabulary even when the conflict has gone stale.
+pub(crate) const JUMPER_WAIVER_BOARD_FORMAT: &str = "pcbcraft-board/100";
 /// Keep reading reference dimensions under the headers written before format 96.
 pub(crate) const READ_EARLY_RELATION_HEADERS: bool = true;
 /// Format 95 vocabulary with every record optional (hatched zones included) plus the `waivers`
@@ -2231,19 +2233,23 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let hole_limit_format = board.format == HOLE_LIMIT_BOARD_FORMAT;
     let has_hole_limits = board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits());
     let has_hole_waiver = board.waivers.as_deref().is_some_and(has_hole_limit_waiver);
-    if hole_limit_format != (has_hole_limits || has_hole_waiver) {
+    let jumper_format = board.format == JUMPER_WAIVER_BOARD_FORMAT;
+    if jumper_format != board.waivers.as_deref().is_some_and(has_jumper_waiver) {
+        return Err(format!("board.json: jumper waivers require board format {JUMPER_WAIVER_BOARD_FORMAT}, and that format requires one."));
+    }
+    if !jumper_format && hole_limit_format != (has_hole_limits || has_hole_waiver) {
         return Err(format!("board.json: drill and slot limits require {HOLE_LIMIT_BOARD_FORMAT}, which requires a limit or its waiver."));
     }
     let readable_text_format = board.format == READABLE_TEXT_BOARD_FORMAT;
     let hatch_format = board.format == HATCHED_ZONE_BOARD_FORMAT;
     let waiver_format = board.format == WAIVER_BOARD_FORMAT;
-    let allows_waivers = waiver_format || hole_limit_format;
+    let allows_waivers = waiver_format || hole_limit_format || jumper_format;
     if board.waivers.as_ref().map_or(waiver_format, |waivers| !allows_waivers || waivers.is_empty()) {
         return Err(format!(
             "board.json: waivers require board format {WAIVER_BOARD_FORMAT} or {HOLE_LIMIT_BOARD_FORMAT}, and {WAIVER_BOARD_FORMAT} requires one."
         ));
     }
-    let hatch_vocabulary = hatch_format || waiver_format || hole_limit_format;
+    let hatch_vocabulary = hatch_format || allows_waivers;
     let readable_text_vocabulary = readable_text_format || hatch_vocabulary;
     let silkscreen = board
         .silkscreen
@@ -3699,7 +3705,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = HOLE_LIMIT_BOARD_FORMAT;
+    const NEWEST: &'static str = JUMPER_WAIVER_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -6032,6 +6038,10 @@ impl BoardDrawingFormat {
 }
 
 // A class or request limit can produce a waiver even without saved board limits.
+fn has_jumper_waiver(waivers: &[crate::board::drc::waivers::Waiver]) -> bool {
+    waivers.iter().any(|w| w.kind == crate::board::drc::Kind::JumperNets)
+}
+
 fn has_hole_limit_waiver(waivers: &[crate::board::drc::waivers::Waiver]) -> bool {
     use crate::board::drc::Kind;
     waivers.iter().any(|w| matches!(w.kind, Kind::PlatedDrill | Kind::PlatedSlotWidth | Kind::NonPlatedDrill | Kind::NonPlatedSlotWidth))
@@ -6084,7 +6094,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits()) || has_hole_limit_waiver(&board.waivers) {
+    if has_jumper_waiver(&board.waivers) {
+        JUMPER_WAIVER_BOARD_FORMAT
+    } else if board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits()) || has_hole_limit_waiver(&board.waivers) {
         HOLE_LIMIT_BOARD_FORMAT
     } else if !board.waivers.is_empty() {
         WAIVER_BOARD_FORMAT
