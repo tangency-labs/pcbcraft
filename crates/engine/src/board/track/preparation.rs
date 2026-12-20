@@ -294,6 +294,10 @@ pub struct CopperEditJob {
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
+    /// The zone fill an isolated browser worker calculates for a fan-out before it is planned.
+    fill_worker: Option<crate::board::fill::FillJob>,
+    /// That worker's fill, or why the zones could not be filled.
+    worker_fill: Option<Result<Arc<crate::board::fill::Fill>, String>>,
     merge_report_budget: usize,
     report: Option<Value>,
     created: Option<CreatedCopper>,
@@ -505,6 +509,8 @@ impl Session {
             unroute: None,
             merge: None,
             fanout: None,
+            fill_worker: None,
+            worker_fill: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
             created: None,
@@ -767,6 +773,7 @@ impl CopperEditJob {
             };
             let Some(query) = query else { return Ok(false) };
             let source = &self.context.source;
+            let fill = self.worker_fill.take();
             self.fanout = Some(fanout::Planning::new(
                 source.snapshot.clone(),
                 source.target(),
@@ -774,6 +781,7 @@ impl CopperEditJob {
                 self.params.clone(),
                 self.canceled.clone(),
                 self.command,
+                fill,
             ));
             return Ok(false);
         }
@@ -797,6 +805,38 @@ impl CopperEditJob {
         self.phase = 1;
         self.work = 0;
         Ok(false)
+    }
+
+    /// The zone fill a fan-out may need, as a request for an isolated browser worker, so that the
+    /// browser never calculates it on the page's own thread. `None` when this edit fills no zones:
+    /// any other command, a board without a zone on an inner layer, or a fill that is already
+    /// calculated. Call this once, before the first [`Self::step`].
+    ///
+    /// # Errors
+    /// Why the board could not be encoded for the worker.
+    pub fn browser_fill_request(&mut self) -> Option<Result<String, String>> {
+        if self.command != fanout::FANOUT_PADS {
+            return None;
+        }
+        let source = &self.context.source;
+        if !source.snapshot.board_view(source.target()).is_some_and(fanout::has_plane) {
+            return None;
+        }
+        let mut job = crate::board::fill::FillJob::for_source(source)?;
+        let request = job.worker_request();
+        self.fill_worker = request.is_ok().then_some(job);
+        Some(request)
+    }
+
+    /// Keep the worker's fill for the plane check, then [`Self::step`] as usual. Zones that could
+    /// not be filled refuse the fan-out only if a pad's plane connection depends on them.
+    ///
+    /// # Errors
+    /// A malformed, foreign or obsolete response, or no request.
+    pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
+        let mut job = self.fill_worker.take().ok_or("No isolated fan-out fill was requested.")?;
+        self.worker_fill = Some(job.accept_worker_fill(response)?);
+        Ok(())
     }
 
     /// Captured source authority; the host also owns and validates its input generation.
@@ -887,6 +927,8 @@ impl CopperEditJob {
     /// `Ok(None)` like other cancelled snapshot jobs.
     fn finish_canceled(&mut self) -> bool {
         self.fanout = None;
+        self.fill_worker = None;
+        self.worker_fill = None;
         self.escape_documents = None;
         self.regeneration = None;
         self.finalize = None;
