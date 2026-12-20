@@ -129,7 +129,11 @@ impl PcbApp {
         let (mut show_all, mut isolate) = (false, false);
         let slot_panels = self.views.active.panels.clone();
         // DRC, Reference Copper and Compare Boards share the space below the right dock.
-        let reserve = if state.drc.open { (area.height() / 3.).min(280.) } else { 0. };
+        let reserve = if state.drc.open && state.drc.lower_strip(area).is_none() && state.drc.panel.position() == workspace::panels::Position::Right {
+            (area.height() / 2.).min(380.)
+        } else {
+            0.
+        };
         // Reference Copper has layer and net selectors above its scrollable findings.
         #[cfg(not(target_arch = "wasm32"))]
         let reserve = if (state.reference_check.open || state.compare.open) && area.width() < crate::workspace_panels::WIDE_VERIFICATION {

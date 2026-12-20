@@ -1917,7 +1917,11 @@ impl PcbApp {
         let focused_pane = self.preferences.panel_placement == crate::preferences::PanelPlacement::FocusedPane;
         let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
         let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
-        let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
+        let panel_canvas = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
+        let mut area = panel_canvas;
+        if board && let Some(height) = self.views.active.board.drc.lower_strip(panel_canvas) {
+            area.max.y -= height;
+        }
         self.refresh_comments();
         use crate::workspace_panels::BROWSER;
         for panel in &mut self.views.active.panels {
@@ -2059,9 +2063,9 @@ impl PcbApp {
             use pcbcraft_chrome::workspace::panels::Position;
             // Respect the same window-edge vs focused-pane preference as the other cards.
             let drc = &mut self.views.active.board.drc;
-            drc.canvas = area;
+            drc.canvas = panel_canvas;
             let side = drc.panel.position();
-            let mut drc_area = area;
+            let mut drc_area = panel_canvas;
             let bottom = slot_panels
                 .iter()
                 .zip(cards)

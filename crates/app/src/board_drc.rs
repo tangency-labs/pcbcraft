@@ -221,6 +221,10 @@ fn step_index(focus: Option<usize>, offset: usize, listed: usize, total: usize, 
 }
 
 impl Drc {
+    pub(super) fn lower_strip(&self, area: Rect) -> Option<f32> {
+        self.panel.lower_strip(area, 344., self.collapsed).filter(|_| self.open)
+    }
+
     fn criteria(&self) -> Filter {
         let mut filter = self.draft.clone();
         if !self.net.is_empty() {
@@ -283,18 +287,25 @@ impl Drc {
     }
 
     fn net_controls(&mut self, ui: &mut Ui) -> bool {
-        properties::text_hint(ui, "Net", &mut self.net, "Exact name");
-        let mut apply = false;
+        let mut apply = ui
+            .horizontal(|ui| {
+                let width = (ui.available_width() - 94.).max(80.);
+                ui.allocate_ui(egui::vec2(width, 22.), |ui| {
+                    properties::text_hint(ui, "Net", &mut self.net, "Exact name");
+                });
+                pcbcraft_chrome::controls::button(ui, "Clear filters").clicked()
+            })
+            .inner;
+        if apply {
+            self.draft = Filter::default();
+            self.net.clear();
+        }
         ui.horizontal_wrapped(|ui| {
             if !self.net.is_empty() && pcbcraft_chrome::controls::button(ui, "Add net").clicked() {
                 self.draft.nets.insert(std::mem::take(&mut self.net));
             }
             self.draft.nets.retain(|name| !ui.button(format!("{name} ×")).clicked());
-            if pcbcraft_chrome::controls::button(ui, "Clear filters").clicked() {
-                self.draft = Filter::default();
-                self.net.clear();
-                apply = true;
-            } else if self.result.as_ref().is_some_and(|ran| ran.report.filter != self.criteria()) {
+            if !apply && self.result.as_ref().is_some_and(|ran| ran.report.filter != self.criteria()) {
                 apply = pcbcraft_chrome::controls::button(ui, "Apply filters").clicked();
                 ui.label(shell::dim("Filters not yet applied"));
             }
@@ -673,6 +684,7 @@ impl Drc {
         let mut action = Action::None;
         let mut close = false;
         let mut cancel_deferred_frame = false;
+        let short = area.height() < 300. && self.lower_strip(self.canvas).is_none();
         let mut panel = std::mem::take(&mut self.panel);
         let (rect, collapse, header_close) =
             panel.show_responsive(ui, ui.scope_id().with("board_drc"), "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", |ui| {
@@ -705,7 +717,6 @@ impl Drc {
                 let report = &ran.report;
                 let overall = &report.overall;
                 let status = if overall.passed { "Clean" } else { "Not passed" };
-                let short = area.height() < 300.;
                 let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
                 ui.label(format!("{status} · {} errors · {} warnings{incomplete}", overall.errors, overall.warnings));
                 let count = report.filter.kinds.len() + report.filter.nets.len() + report.filter.severities.len();

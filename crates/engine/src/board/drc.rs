@@ -102,7 +102,7 @@ impl Cursor {
     fn boundary(key: &Key, violation: &Violation) -> Self {
         let items = if key.0 == Kind::SolderMaskBridge {
             Self::bridge_tag(violation)
-        } else if serde_json::to_vec(key).expect("serializable finding key").len() > MAX_CURSOR_LEN / 4 * 3 {
+        } else if serde_json::to_vec(key).is_ok_and(|bytes| bytes.len() > MAX_CURSOR_LEN / 4 * 3) {
             vec![format!("@finding:{}", Self::bridge_tag(violation)[0])]
         } else {
             key.3.clone()

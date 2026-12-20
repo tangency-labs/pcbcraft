@@ -60,6 +60,7 @@ struct Drag {
 
 #[derive(Debug)]
 struct Resize {
+    lower_height: Option<f32>,
     pointer: Pos2,
     size: egui::Vec2,
     before: PanelState,
@@ -171,6 +172,7 @@ impl Panel {
     pub fn cancel_drag(&mut self) -> bool {
         if let Some(resize) = self.resize.take() {
             self.state = resize.before;
+            self.lower_height = resize.lower_height;
             true
         } else if let Some(drag) = self.drag.take() {
             self.state = drag.before;
@@ -237,7 +239,7 @@ impl Panel {
             if response.drag_started()
                 && let Some(pointer) = ui.input(|i| i.pointer.press_origin())
             {
-                self.resize = Some(Resize { pointer, size: rect.size(), before: self.state, horizontal, leading });
+                self.resize = Some(Resize { lower_height: self.lower_height, pointer, size: rect.size(), before: self.state, horizontal, leading });
             }
             let mut next = None;
             if response.dragged()
@@ -469,6 +471,14 @@ impl Panel {
         self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable(collapse_alias), |_| {}, add)
     }
 
+    /// Reserve the whole lower strip before laying out competing columns.
+    pub fn lower_strip(&self, canvas: Rect, width: f32, collapsed: bool) -> Option<f32> {
+        if self.explicit || self.position() != Position::Right || canvas.width() >= self.state.size.map_or(width, |s| s[0]) + 340. {
+            return None;
+        }
+        Some(if collapsed { super::card_header_height() + 2. * FLOATING_GAP } else { self.lower_height.unwrap_or(320.).min(canvas.height() * 0.6) })
+    }
+
     /// A responsive inspector uses a bottom sash until the user chooses an anchor.
     /// Keep bottom height independent of dock width across workspace resizes.
     #[allow(clippy::too_many_arguments)]
@@ -484,14 +494,10 @@ impl Panel {
         alias: &str,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.lower = !self.explicit && self.position() == Position::Right && canvas.width() < self.state.size.map_or(width, |s| s[0]) + 340.;
-        if self.lower {
-            let height = if collapsed {
-                super::card_header_height() + 2. * FLOATING_GAP
-            } else {
-                self.lower_height.unwrap_or(320.).min(canvas.height() * 0.6)
-            };
-            dock.min.y = dock.top().max(dock.bottom() - height);
+        let strip = self.lower_strip(canvas, width, collapsed);
+        self.lower = strip.is_some();
+        if let Some(height) = strip {
+            dock.min.y = dock.bottom() - height;
         }
         self.show_resizable_with_alias(ui, id, title, canvas, dock, collapsed, width, Some(alias), add)
     }
@@ -863,6 +869,35 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::workspace::PanelStyle;
+
+    #[test]
+    fn responsive_inspector_switches_edges_without_losing_resize_or_explicit_placement() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let mut panel = Panel::new(Position::Right);
+        let draw = |panel: &mut Panel, width, collapsed| {
+            let canvas = Rect::from_min_size(pos2(40., 80.), vec2(width, 700.));
+            let mut rect = Rect::NOTHING;
+            for _ in 0..3 {
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    PanelStyle::Compact.publish(ui.ctx());
+                    rect = panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", |_| {}).0;
+                });
+            }
+            rect
+        };
+        assert_eq!(draw(&mut panel, 1100., false).width(), 344.);
+        let lower = draw(&mut panel, 520., false);
+        assert_eq!(lower.width(), 520.);
+        assert_eq!(lower.bottom(), 780.);
+        panel.lower_height = Some(240.);
+        assert!(draw(&mut panel, 520., true).height() < 240.);
+        assert_eq!(draw(&mut panel, 520., false).height(), 240.);
+        assert!(panel.set_position(Position::Right, None));
+        assert_eq!(draw(&mut panel, 520., false).width(), 344.);
+        assert!(panel.set_position(Position::Left, None));
+        assert_eq!(draw(&mut panel, 520., false).left(), 40.);
+    }
 
     /// The contextual renderer must not lift a bottom-aligned Compact header above its short dock.
     #[test]

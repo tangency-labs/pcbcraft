@@ -3586,12 +3586,51 @@ fn drc_drops_displayed_and_pending_findings_after_edits() {
     assert!(h.get_all_by_label_contains("Board changed; check discarded").next().is_some());
     click(&mut h, "Run again");
     finish_drc(&mut h);
+    click(&mut h, "Details");
     assert!(h.get_all_by_label_contains(&format!("Revision {edited}")).next().is_some());
     let board = h.state().views.active.board.target;
     assert!(!h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "open findings mark the canvas");
     click(&mut h, "Close");
     assert!(h.query_by_label_contains("Unrouted connection").is_none());
     assert!(h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "closing the card clears its markers");
+}
+
+/// Insert an earlier width error, then remove the selected one. A rerun must
+/// relocate by object identity before considering any replacement row.
+#[test]
+fn drc_rerun_relocates_and_replaces_stale_selection() {
+    let mut h = routable();
+    let layer = layer_named(&h, "Top");
+    let add = |h: &mut Harness<'_, PcbApp>, x_nm| {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+        h.run();
+    };
+    add(&mut h, 40_000_000);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    h.run();
+    let selected = h.state().views.active.board.tracks.selected.clone();
+    assert_eq!(selected.len(), 1);
+    let index = h.state().views.active.board.drc.focused().unwrap();
+    add(&mut h, 30_000_000);
+    assert!(h.state().views.active.board.drc.report().is_none());
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(index + 1));
+    assert_eq!(h.state().views.active.board.tracks.selected, selected);
+    // Select the just-inserted predecessor, then undo that insertion.
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(index));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
 }
 
 /// The same two clearances survive the command and card filters, in both directions.
@@ -3647,6 +3686,13 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     click(&mut h, "Run again");
     finish_drc(&mut h);
     assert_eq!(report(&h), expected);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    let width = h.state().views.active.board.drc.rect.width();
+    click(&mut h, "Collapse DRC");
+    click(&mut h, "Expand DRC");
+    assert_eq!(report(&h), expected);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.state().views.active.board.drc.rect.width(), width);
     click(&mut h, "Collapse Properties");
     h.get_by_role_and_label(Role::TextInput, "Net").scroll_to_me();
     h.run();
