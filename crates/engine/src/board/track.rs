@@ -10,6 +10,7 @@
 use super::geometry::{inside, segment_distance};
 use super::{
     arc::{ArcTrack, geometry::ArcGeometry},
+    clearance::BoundsIndex,
     definition::PadShape,
     geometry::Contour as PadContour,
     pad_groups::{DirectPadTies, allows_direct_pad_tie},
@@ -43,6 +44,8 @@ pub const DELETE_TRACKS: &str = "pcb.delete_tracks";
 mod unroute;
 pub use unroute::UNROUTE_CONNECTION;
 pub(crate) use unroute::{pad_address, pad_address_schema};
+mod land;
+pub(crate) use land::{land_address, land_address_schema, land_on};
 /// Lock or unlock explicitly addressed tracks and vias without changing geometry.
 pub const SET_COPPER_LOCKED: &str = "pcb.set_copper_locked";
 /// Merge addressed collinear and stacked duplicate track segments in one undo step.
@@ -80,7 +83,7 @@ impl DraggedTracks {
 mod arrays;
 pub(crate) mod chains;
 pub mod fanout;
-pub use fanout::FANOUT_PADS;
+pub use fanout::{ESCAPE_PADS, FANOUT_PADS};
 mod locks;
 mod loops;
 mod merge;
@@ -94,12 +97,17 @@ pub(in crate::board) mod profile_pieces;
 mod replace_path;
 pub use replace_path::REPLACE_TRACK_PATH;
 pub mod meander;
+mod straighten;
 mod tune;
+pub use straighten::STRAIGHTEN_TRACKS;
 pub use tune::TUNE_TRACK_LENGTH;
 mod tune_pair;
 pub use tune_pair::TUNE_PAIR_LENGTH;
 mod pair_route;
-pub use pair_route::{BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead};
+pub use pair_route::{
+    BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SavedPair, SidewaysStep, pair_centerline, pair_for_membership, run_direction, saved_pairs,
+    step_ahead, step_ahead_exact,
+};
 pub(crate) use pair_route::{sideways_steps_schema, validate_sideways_steps};
 pub mod bundle_route;
 pub use bundle_route::{ROUTE_BUNDLE, bundle_span_nm};
@@ -158,7 +166,7 @@ pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
 pub(crate) use locks::protect_locked;
 pub use loops::LoopRemovalReport;
 #[cfg(test)]
-mod capacity_tests;
+pub(crate) mod capacity_tests;
 #[cfg(test)]
 mod lock_tests;
 #[cfg(test)]
@@ -1075,6 +1083,31 @@ impl CopperShape {
     }
 }
 
+/// Build linear revision-comparison islands, including direct pad contact, using
+/// the same exact contact predicate as routed islands. The count measures unordered
+/// bounds overlaps before the contact test; dense envelopes can still be expensive.
+pub(super) fn comparison_islands(lands: &[Land], tracks: &[Track], vias: &[Via], ties: &DirectPadTies) -> (Vec<Vec<usize>>, usize) {
+    // This traversal supplies its own candidates; skip building the pair index.
+    let mut builder = IslandBuilder::linear(lands, tracks, vias, |_| true);
+    let index = BoundsIndex::new(builder.bounds.clone());
+    let mut candidates = 0;
+    for (i, envelope) in builder.bounds.iter().copied().enumerate() {
+        for j in index.candidates(envelope, 0.).into_iter().take_while(|&j| j < i) {
+            candidates += 1;
+            // Only direct pad contacts can be intentional ties, never a routed bridge.
+            if let (Some(a), Some(b)) = (lands.get(i), lands.get(j))
+                && allows_direct_pad_tie(ties.member(&a.key), ties.member(&b.key))
+            {
+                continue;
+            }
+            if builder.routed_contact(i, j) {
+                join(&mut builder.parent, i, j);
+            }
+        }
+    }
+    (builder.finish(lands, tracks, vias).1, candidates)
+}
+
 /// Copper items (pads, tracks, vias and arcs together) below which island contact phases enumerate
 /// neighbors directly instead of building a bounds index. Retains the original small-board
 /// threshold for contact preparation.
@@ -1131,6 +1164,11 @@ enum Nearby {
 impl IslandBuilder {
     /// Capture bounded linear primitive contours once, without evaluating any contact pairs.
     pub(super) fn new(lands: &[Land], tracks: &[Track], vias: &[Via]) -> Self {
+        Self::linear(lands, tracks, vias, compares_every_pair)
+    }
+
+    /// Capture linear copper once for normal traversal or a caller-supplied candidate index.
+    fn linear(lands: &[Land], tracks: &[Track], vias: &[Via], pairwise: impl FnOnce(usize) -> bool) -> Self {
         let shapes: Vec<_> = lands
             .iter()
             .map(|l| CopperShape::Linear(l.contour()))
@@ -1144,7 +1182,7 @@ impl IslandBuilder {
             .chain(tracks.iter().map(|t| Some(vec![t.layer])))
             .chain(std::iter::repeat_n(None, vias.len()))
             .collect();
-        let pairwise = compares_every_pair(shapes.len());
+        let pairwise = pairwise(shapes.len());
         Self::with_path(lands.len(), shapes, bounds, layers, pairwise).join_plated_lands(lands)
     }
 
@@ -1911,7 +1949,7 @@ impl CarryPass {
 /// overlapped one of their pads on the track's layer keeps its place on that pad; the rest of
 /// the track stretches. An end whose pad no longer reaches the track's layer, such as an SMD
 /// pad flipped to the other side, stays where it was. Only tracks that change are returned.
-fn carry(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>) -> Result<Vec<Track>, &'static str> {
+pub(super) fn carry(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>) -> Result<Vec<Track>, &'static str> {
     let old = carrying_lands(before, moved);
     if old.is_empty() {
         return Ok(Vec::new());
@@ -1946,6 +1984,23 @@ fn carrying_lands(view: BoardView<'_>, moved: &BTreeSet<String>) -> Vec<(Land, P
 /// group translation and the attached-arc refusal share this overlap policy.
 fn carrier(old: &[(Land, PadContour)], layer: Uuid, width_nm: i64, end: Point) -> Option<&Land> {
     old.iter().find(|(land, contour)| land.layers.contains(&layer) && contour.overlaps_segment(end, end, width_nm as f64 / 2.)).map(|(land, _)| land)
+}
+
+/// The pads of the `moved` footprints that each track end lies on, by footprint and pad name.
+/// Tracks that touch none are left out.
+pub(super) fn touched_pads(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTreeMap<Uuid, [BTreeSet<(String, String)>; 2]> {
+    if view.tracks().is_empty() || moved.is_empty() {
+        return BTreeMap::new();
+    }
+    let pads = carrying_lands(view, moved);
+    let at = |track: &Track, end: Point| {
+        let on = |(land, contour): &&(Land, PadContour)| {
+            land.layers.contains(&track.layer) && contour.overlaps_segment(end, end, track.width_nm as f64 / 2.)
+        };
+        pads.iter().filter(on).map(|(land, _)| land.key.clone()).collect::<BTreeSet<_>>()
+    };
+    let ends = |track: &Track| [at(track, track.start), at(track, track.end)];
+    view.tracks().iter().map(|track| (track.id, ends(track))).filter(|(_, ends)| ends.iter().any(|pads| !pads.is_empty())).collect()
 }
 
 /// Capture which track ends follow selected pads, outside pointer-motion frames.
@@ -2133,6 +2188,7 @@ impl CreatedCopper {
 struct CandidateEdit {
     candidate: Option<Project>,
     added: BTreeSet<Uuid>,
+    displaced: BTreeSet<Uuid>,
     /// Where each added track and via sits on a requested `pcb.add_tracks` route.
     route: RouteIndex,
     replacements: Option<BTreeMap<Uuid, Uuid>>,
@@ -2244,8 +2300,11 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
 
 /// Return an unpublished candidate and its fragment-to-source mapping. A reshape row with
 /// bends leaves the original segment in place until `changes` supplies its replacement path.
-/// Refuse inevitable count overflow before
-/// resolving source-contact defaults (which may build connectivity) or allocating identities.
+/// Mark replacement legs and moved vias as both `added` for validation and `displaced` so
+/// loop removal protects them and excludes them from the new route. Retarget a teardrop
+/// when its via stays on a replacement leg that received a new ID.
+/// Refuse inevitable count overflow before resolving source-contact defaults (which may
+/// build connectivity) or allocating identities.
 /// Preparation validates final membership and explicit hard limits before publication.
 fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Option<&replacements::Changes>) -> Result<CandidateEdit, CommandError> {
     let route = (command == ADD_TRACKS).then(|| route_addition(project, params)).transpose()?;
@@ -2432,6 +2491,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             return Ok(CandidateEdit {
                 candidate: None,
                 added: assigned,
+                displaced: BTreeSet::new(),
                 route: RouteIndex::new(),
                 replacements: None,
                 report: None,
@@ -2446,6 +2506,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         return Ok(CandidateEdit {
             candidate: Some(next),
             added: assigned,
+            displaced: BTreeSet::new(),
             route: RouteIndex::new(),
             replacements: None,
             report: None,
@@ -2523,6 +2584,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         tracks.retain(|track| !gone_tracks.contains(&track.id));
         vias.retain(|via| !gone_vias.contains(&via.id));
     }
+    let mut displaced = BTreeSet::new();
     let replacements = if let Some(changes) = changes {
         for movement in &changes.vias {
             let index = project
@@ -2535,9 +2597,11 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             }
             vias[index].at = movement.at;
             added.insert(movement.via);
+            displaced.insert(movement.via);
         }
         let mut fresh = Vec::new();
         let origins = replacements::apply(&mut tracks, &changes.tracks, &bent_drags, &mut added, &mut fresh)?;
+        displaced.extend(origins.keys().copied());
         if let Some(created) = &mut created {
             created.replacement_tracks = fresh;
         }
@@ -2550,6 +2614,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         return Ok(CandidateEdit {
             candidate: None,
             added,
+            displaced,
             route: route_index,
             replacements,
             report,
@@ -2562,6 +2627,9 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
+    if let Some(origins) = replacements.as_ref() {
+        retarget_replacement_teardrops(board, origins);
+    }
     if let Some(origins) = replacements.as_ref().or(fragments.as_ref())
         && let Some(nets) = board.local_nets.with_track_fragments(origins)
     {
@@ -2576,7 +2644,56 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         size_from_zone_net(&mut next, via, address, params)?;
     }
     protect_locked(project, &next)?;
-    Ok(CandidateEdit { candidate: Some(next), added, route: route_index, replacements, report, first_segment_width_nm, contact_check, created })
+    Ok(CandidateEdit {
+        candidate: Some(next),
+        added,
+        displaced,
+        route: route_index,
+        replacements,
+        report,
+        first_segment_width_nm,
+        contact_check,
+        created,
+    })
+}
+
+/// Keep each authored teardrop on a replaced track attached to the replacement leg that still
+/// ends at its via's center when the original track ID stayed on another leg.
+fn retarget_replacement_teardrops(board: &mut crate::board::Board, origins: &BTreeMap<Uuid, Uuid>) {
+    if board.teardrops.is_empty() || origins.is_empty() {
+        return;
+    }
+    let mut by_origin: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    for (&fragment, &original) in origins {
+        if fragment != original {
+            by_origin.entry(original).or_default().push(fragment);
+        }
+    }
+    if by_origin.is_empty() {
+        return;
+    }
+    for td in &mut board.teardrops {
+        let Some(fragments) = by_origin.get(&td.track) else {
+            continue;
+        };
+        let Ok(via_index) = board.vias.binary_search_by_key(&td.via, |via| via.id) else {
+            continue;
+        };
+        let at = board.vias[via_index].at;
+        let current_ends_at_via = board
+            .tracks
+            .binary_search_by_key(&td.track, |track| track.id)
+            .ok()
+            .is_some_and(|i| board.tracks[i].start == at || board.tracks[i].end == at);
+        if current_ends_at_via {
+            continue;
+        }
+        if let Some(&leg) = fragments.iter().find(|&&id| {
+            board.tracks.binary_search_by_key(&id, |track| track.id).ok().is_some_and(|i| board.tracks[i].start == at || board.tracks[i].end == at)
+        }) {
+            td.track = leg;
+        }
+    }
 }
 
 /// Give a via that took a zone's net the default dimensions of that net's class policy, as an

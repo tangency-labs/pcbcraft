@@ -429,7 +429,7 @@ impl State {
         let mut cancel = false;
         let mut close = false;
         let mut focus = None;
-        let (rect, collapse) = workspace::named_floating_card_width(
+        let (rect, collapse, header_close) = workspace::named_floating_card_width(
             ui,
             ui.scope_id().with("reference_copper"),
             "Reference copper",
@@ -498,7 +498,7 @@ impl State {
             self.net_picker.reset();
             self.collapsed = !self.collapsed;
         }
-        if close {
+        if close || header_close {
             self.close();
             return None;
         }

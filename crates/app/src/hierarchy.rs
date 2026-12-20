@@ -15,7 +15,7 @@ use pcbcraft_engine::{
 use serde_json::json;
 
 /// Canvas objects that own hierarchy commands, independently of component selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
     Sheet,
     Label,
@@ -187,6 +187,7 @@ fn show_text(step: f32) -> bool {
 }
 
 /// Paint native hierarchy geometry with shared chrome colors, metrics and typography.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
     rect: Rect,
@@ -195,6 +196,9 @@ pub(super) fn paint(
     tool: Option<&Tool>,
     pointer: Option<Pos2>,
     selected: Option<(Kind, u64)>,
+    hatch_unconfirmed_previews: bool,
+    preview_selection: bool,
+    preview_items: &std::collections::BTreeSet<(Kind, u64)>,
 ) {
     let tokens = Tokens::drawing();
     let step = camera.unit_step();
@@ -202,14 +206,31 @@ pub(super) fn paint(
         Some(Tool::Hierarchy { kind, id, offset, .. }) => Some((*kind, *id, pointer.map(|p| camera.snap(p + *offset, rect)))),
         _ => None,
     };
+    let (resizing_sheet, moving_pin) = match tool {
+        Some(Tool::SheetGesture { drag, .. }) => match drag.pin {
+            Some(pin) => (None, Some((drag.block.id, pin))),
+            None => (Some(drag.block.id), None),
+        },
+        _ => (None, None),
+    };
     let references = crate::page_references::Shown::of(project, step);
     for block in project.sheet_symbols() {
+        let moving_this = moving.is_some_and(|(kind, id, _)| kind == Kind::Sheet && id == Some(block.id));
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Sheet && *id == Some(block.id)).and_then(|(_, _, at)| at).unwrap_or(block.at);
         let size = project.sheet_symbol_size(block);
         let bounds = Rect::from_min_max(camera.screen(at, rect), camera.screen(Point { x_nm: at.x_nm + size.x_nm, y_nm: at.y_nm + size.y_nm }, rect));
         let color = if selected == Some((Kind::Sheet, block.id)) { tokens.accent } else { tokens.text };
         let stroke = Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color);
-        painter.rect_stroke(bounds, 0, stroke, egui::StrokeKind::Middle);
+        let hatched = hatch_unconfirmed_previews
+            && (moving_this
+                || resizing_sheet == Some(block.id)
+                || preview_items.contains(&(Kind::Sheet, block.id))
+                || (preview_selection && selected == Some((Kind::Sheet, block.id))));
+        if hatched {
+            pcbcraft_chrome::preview_style::hatched_rect(painter, bounds, color, false);
+        } else {
+            painter.rect_stroke(bounds, 0, stroke, egui::StrokeKind::Middle);
+        }
         paint_title(painter, bounds, project.child_name(block), step, color);
         for pin in project.sheet_pins(block) {
             let point = Point { x_nm: pin.at.x_nm + at.x_nm - block.at.x_nm, y_nm: pin.at.y_nm + at.y_nm - block.at.y_nm };
@@ -225,7 +246,12 @@ pub(super) fn paint(
                 step,
                 text_color,
             );
-            painter.line_segment(ink.stub, stroke);
+            let pin_hatched = hatched || (hatch_unconfirmed_previews && moving_pin == Some((block.id, pin.label.id)));
+            if pin_hatched {
+                pcbcraft_chrome::preview_style::hatched_segment(painter, ink.stub, stroke.width, stroke.color);
+            } else {
+                painter.line_segment(ink.stub, stroke);
+            }
             if let Some((text, galley)) = ink.text {
                 painter.galley(text.min, galley, text_color);
             }
@@ -248,10 +274,13 @@ pub(super) fn paint(
         }
     }
     for label in project.hierarchical_labels() {
+        let moving_this = moving.is_some_and(|(kind, id, _)| kind == Kind::Label && id == Some(label.id));
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Label && *id == Some(label.id)).and_then(|(_, _, at)| at).unwrap_or(label.at);
         let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
+        let hatched = hatch_unconfirmed_previews
+            && (moving_this || preview_items.contains(&(Kind::Label, label.id)) || (preview_selection && selected == Some((Kind::Label, label.id))));
         let (pos, name, orientation) = (camera.screen(at, rect), project.resolved_net_name(&label.name), label.orientation());
-        paint_label(painter, pos, &name, label.direction, orientation, step, color);
+        paint_label_with_state(painter, pos, &name, label.direction, orientation, step, color, hatched);
         if let Some(references) = &references {
             let ink = label_ink(painter, pos, &name, label.direction, orientation, step, color);
             let reach = ink.text.map_or(0., |text| text.galley.size().x) + step * 1.65;
@@ -269,14 +298,14 @@ pub(super) fn paint(
         let pos = camera.screen(at, rect);
         if kind == Kind::Sheet {
             let far = camera.screen(Point { x_nm: at.x_nm + 16 * GRID_NM, y_nm: at.y_nm + 10 * GRID_NM }, rect);
-            painter.rect_stroke(
-                Rect::from_two_pos(pos, far),
-                0,
-                Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent),
-                egui::StrokeKind::Middle,
-            );
+            let preview_rect = Rect::from_two_pos(pos, far);
+            if hatch_unconfirmed_previews {
+                pcbcraft_chrome::preview_style::hatched_rect(painter, preview_rect, tokens.accent, false);
+            } else {
+                painter.rect_stroke(preview_rect, 0, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), egui::StrokeKind::Middle);
+            }
         } else {
-            paint_label(painter, pos, "Label", Direction::Input, PinOrientation::Left, step, tokens.accent);
+            paint_label_with_state(painter, pos, "Label", Direction::Input, PinOrientation::Left, step, tokens.accent, hatch_unconfirmed_previews);
         }
     }
 }
@@ -511,8 +540,26 @@ pub(super) fn paint_label(
     step: f32,
     color: egui::Color32,
 ) {
+    paint_label_with_state(painter, pos, name, direction, orientation, step, color, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_label_with_state(
+    painter: &Painter,
+    pos: Pos2,
+    name: &str,
+    direction: Direction,
+    orientation: PinOrientation,
+    step: f32,
+    color: egui::Color32,
+    hatched: bool,
+) {
     let ink = label_ink(painter, pos, name, direction, orientation, step, color);
-    painter.add(egui::Shape::closed_line(ink.outline, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color)));
+    if hatched {
+        pcbcraft_chrome::preview_style::hatched_convex_polygon(painter, &ink.outline, color);
+    } else {
+        painter.add(egui::Shape::closed_line(ink.outline, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color)));
+    }
     if let Some(text) = ink.text {
         painter.add(egui::Shape::Text(text));
     }
@@ -793,7 +840,7 @@ pub(super) fn input(
         || (kind == Kind::SheetPin && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB))
     {
         Some(Action::Move)
-    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete) || i.consume_key(egui::Modifiers::NONE, Key::Backspace)) {
+    } else if keymap.consume_schematic_delete(ui.ctx()) {
         Some(Action::Delete)
     } else {
         None
@@ -1074,7 +1121,7 @@ mod tests {
         let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0, held: false };
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.));
-            paint(ui.painter(), rect, &Camera::default(), &project, Some(&tool), Some(rect.center()), None);
+            paint(ui.painter(), rect, &Camera::default(), &project, Some(&tool), Some(rect.center()), None, false, false, &Default::default());
         });
         output.textures_delta.clear();
         pcbcraft_chrome::theme::apply(&ctx, true);

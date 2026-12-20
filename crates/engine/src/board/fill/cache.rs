@@ -66,6 +66,11 @@ pub(crate) struct Cache {
     memo: Arc<Memo>,
 }
 impl Cache {
+    /// A speculative board inherits the pour setting but never shares a slot or memo.
+    pub(in crate::board) fn detached(&self) -> Self {
+        Self { suppressed: self.suppressed, ..Self::default() }
+    }
+
     /// Preview reads may inspect a different temporary board; they must not replace the live
     /// job's slot or discard a completed result for the actual session snapshot.
     fn matches(&self, project: &Project) -> bool {
@@ -284,12 +289,14 @@ impl Session {
             Observation::Pending => (serde_json::json!({"state":"pending"}), None),
             Observation::Failed { message, .. } => (serde_json::json!({"state":"unavailable","message":message}), None),
             Observation::Ready { fill, .. } => {
+                let metrics = super::inspect::summarize_fill(view, &fill).map_err(CommandError::Unavailable)?;
                 let zones = fill
                     .zones
                     .iter()
-                    .map(|z| {
+                    .zip(&metrics)
+                    .map(|(z, m)| {
                         let authored = view.zones().iter().find(|authored| authored.id == z.id);
-                        zone_report(z, authored.map(|zone| project.effective_zone_options(zone).unwrap_or_else(|_| zone.options.clone())).as_ref())
+                        zone_report(z, m, authored.map(|zone| project.effective_zone_options(zone).unwrap_or_else(|_| zone.options.clone())).as_ref())
                     })
                     .collect::<Vec<_>>();
                 let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
@@ -367,6 +374,24 @@ impl Session {
     }
 }
 impl FillJob {
+    /// Fill the board another job captured, unless a calculated fill is already shown. The result
+    /// stays in a private slot, since planning an edit must not publish a fill, a failed worker or
+    /// removed pours for the whole board. A failure recorded on the board does not stop this job.
+    pub(in crate::board) fn for_source(source: &super::super::work::Source) -> Option<Self> {
+        let view = source.snapshot.board_view(source.target)?;
+        if matches!(view.filled_zones(), Some(Ok(_))) {
+            return None;
+        }
+        Some(Self {
+            worker_hash: None,
+            source: super::super::work::Source { fill_slot_stamp: None, ..source.clone() },
+            slot: Slot::default(),
+            output: None,
+            complete: false,
+            canceled: Arc::new(AtomicBool::new(false)),
+            progress: super::super::work::Progress { stage: "Filling copper zones", completed: 0, total: view.zones().len() },
+        })
+    }
     /// A completed source slot needs no browser worker or repeated serialization.
     pub fn is_ready(&self) -> bool {
         self.slot.get().is_some()
@@ -426,12 +451,24 @@ impl FillJob {
     }
 }
 
-/// One zone's row of a ready fill report: retained island count and removals, plus a
-/// `warnings` list of `{reason, message}` for valid but probably unintended settings. `options`
-/// are the authored zone's settings with net-class thermal intent applied, as the fill used them.
-/// The list is omitted when empty, so zones without advice report as before.
-fn zone_report(fill: &ZoneFill, options: Option<&super::super::zones::Options>) -> serde_json::Value {
-    let mut row = serde_json::json!({"id":fill.id,"net":fill.net,"layer":fill.layer,"islands":fill.islands.len(),"dropped":fill.dropped,"removed":fill.removed});
+/// One zone's row of a ready fill report: retained island count, exact copper coverage percent,
+/// stitching via count, priority and removals, plus a `warnings` list of `{reason, message}` for
+/// valid but probably unintended settings. `options` are the authored zone's settings with
+/// net-class thermal intent applied, as the fill used them. The `warnings` list is omitted when
+/// empty, so zones without advice report the base fields plus `priority`, `coverage_percent` and
+/// `stitching_vias`.
+fn zone_report(fill: &ZoneFill, metrics: &super::inspect::ZoneMetrics, options: Option<&super::super::zones::Options>) -> serde_json::Value {
+    let mut row = serde_json::json!({
+        "id":fill.id,
+        "net":fill.net,
+        "layer":fill.layer,
+        "priority":metrics.priority,
+        "islands":metrics.islands,
+        "dropped":metrics.dropped,
+        "coverage_percent":metrics.coverage_percent,
+        "stitching_vias":metrics.stitching_vias,
+        "removed":fill.removed,
+    });
     let warnings: Vec<_> = options
         .map(|options| options.warnings())
         .unwrap_or_default()

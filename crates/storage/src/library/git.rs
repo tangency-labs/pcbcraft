@@ -1,6 +1,8 @@
 //! Read Git objects in a disposable bare repository. Never check out a work tree,
 //! run filters, or open an existing cache as a repository.
 use super::*;
+mod discovery;
+pub use discovery::{Discovery, LibraryChoice, discover};
 use pcbcraft_engine::library::sources::{GitHistory, GitOrigin};
 use process_wrap::std::CommandWrap;
 
@@ -221,7 +223,7 @@ impl Fetch<'_> {
 
     fn run(&self, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
         self.checkpoint()?;
-        let fetching = args.first() == Some(&"fetch");
+        let fetching = args.first() == Some(&"fetch") || args.starts_with(&["ls-remote", "--symref"]);
         let mut output = tempfile::tempfile_in(self.root).map_err(|e| e.to_string())?;
         let stderr = fetching.then(|| tempfile::tempfile_in(self.root)).transpose().map_err(|e| e.to_string())?;
         let mut command = Command::new("git");

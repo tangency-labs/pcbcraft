@@ -521,9 +521,11 @@ impl PcbApp {
             target: view.board.target,
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
-            // Previews draw the same airwires the view does, per-net filter included.
+            // Previews draw the same airwires the view does, per-net and per-class filters included.
             ratsnest_nets: view.board.ratsnest_nets.clone(),
+            ratsnest_classes: view.board.ratsnest_classes.clone(),
             selection: selected.footprints.clone(),
+            preview_selection: true,
             ..Default::default()
         };
         state.tracks.selected = selected.tracks.iter().chain(&selected.vias).chain(&selected.arcs).copied().collect();
@@ -558,6 +560,7 @@ impl PcbApp {
             &self.keymap,
             None,
             None,
+            self.preferences.hatch_unconfirmed_previews,
         );
         if pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -658,7 +661,7 @@ impl PcbApp {
         self.select_board_items(BoardSelection { tracks: [track].into(), ..Default::default() });
         self.views.active.camera.center_on(at);
         self.views.active.board.properties_collapsed = false;
-        self.properties_open = true;
+        self.views.active.board.properties_panel_hidden = false;
         if host != previous_host {
             self.bind_editor_host(previous_host);
         }

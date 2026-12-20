@@ -113,11 +113,50 @@ contributions plus original assignment sources. An explicit complete-set edit ca
 resolve the choice. Identity ambiguity is separate: resolving it adopts the
 selected branch's current assignments, including edits made after the split.
 
-Removing a referenced definition with `net_classes.remove` is refused, including
-references retained in historical records. An optional `rebind` UUID replaces
-every current and historical reference with a different existing class and
-removes the old definition atomically. Undo/Redo restores the exact definitions,
-bindings, origins and identities.
+Real removal of a definition with authored assignments using `net_classes.remove`
+without `rebind` is refused, including assignments retained in historical records.
+A preview without a rebind succeeds and lists those references instead.
+An optional `rebind` UUID replaces that class on every current and historical
+authored assignment with a different existing class, preserving each origin and
+collapsing identical destination bindings, and removes the old definition atomically.
+Rebinding also updates parallel run limits. Removal is refused even with `rebind`
+if another class names the old class in a
+[class-to-class clearance entry](net-classes.md#class-to-class-clearance)
+or a [design rule](../pcb/design-rules.md) scope names it.
+The preview lists net assignments, not board limits, clearance entries or design rules.
+Undo/Redo restores the exact
+definitions, bindings, origins and identities. A removal without `rebind` that is
+refused for authored assignments preserves the readable message and lists each
+authored referencing net record once, including its project and registry scope, as a
+typed `net_assignment` reference. MCP returns these under
+`structuredContent.error.details.references` with the existing `code: "invalid_params"` and `isError: true`.
+Other removal refusals, such as a design rule scope or `clearance_to` entry that
+blocks a removal with `rebind`, carry no `details.references`; use the `dry_run`
+preview to list the assignments.
+`dry_run: true` on the removal command returns `references` and the unchanged
+`revision`, even with `inspect: false`. It requires the current `expected_revision`
+and validates the source and any supplied replacement, preserving the snapshot,
+saved bytes and Undo/Redo on success or refusal. It does not
+remove/rebind anything or simulate the eventual candidate's final validation;
+callers must handle a later real edit's refusal normally. There is no cascade
+deletion and no new saved field or format version for removal. Saves use the
+current project and instance formats.
+
+## Removal request validation
+
+Both removal commands require an object with a non-nil source UUID and the
+current `expected_revision`. `rebind`, when present, must be a non-nil UUID of a
+different existing destination; `dry_run` is an optional boolean, not null.
+Unknown keys, including `cascade`, are refused. Omitting `dry_run` and setting it
+to false both request real removal. The inherited discovery schema for revisions
+is `integer` with minimum zero and no maximum; UUID format alone also does not
+express non-nil or existence checks. Runtime revision decoding instead requires
+a nonnegative integer JSON literal representable as u64, and then equality with
+the actual session revision. Thus `1.0`, `1e0` and `-0` are not accepted literal
+revisions, even though JSON Schema can regard their numeric values as integers;
+a positive integer past u64 is not admitted by runtime decoding either. Valid
+large u64 literals still do not authorize a stale edit. This piece does not
+tighten that inherited schema or change the command API version.
 
 ## Storage and consumer boundary
 
@@ -126,16 +165,53 @@ Schematic-only bindings remain under `schematic_instances.net_registry`.
 Board-owned bindings use the [current instance format](native-project-storage.md#board-instance-records)
 alongside optional numbers, memberships and pairs. First-board creation moves
 the live registry and requalifies its anchors without changing net IDs or
-binding origins. Physical `board.json` bytes, accepted connectivity baselines and
-pending board updates remain independent of classification edits.
+binding origins. Assignment-only edits leave `board.json` bytes unchanged.
+In contrast, `net_classes.remove` with `rebind` can rewrite class IDs in
+`rules.parallel_runs` in `board.json` and coalesce duplicate limits, even when
+no net is assigned to the removed class. Like other successful document edits,
+both operations clear a pending runtime board-update preview or plan without
+applying it or changing the accepted connectivity baseline.
 
 Each record permits at most 4,096 binding pairs, with the existing 4,096-record
 and 8 MiB registry limits still enforced. Missing classes/origins, duplicate or
 unsorted bindings, empty/null stored arrays, old headers carrying bindings and
-assignment-only headers without bindings are refused. Projects without bindings retain their
-existing encoding; removing the last live binding only lowers the version when
-no historical binding or generated-number metadata remains. Native folder/archive reopen and interrupted
+legacy assignment-only headers without bindings are refused. Removing the last
+live binding does not downgrade either header: the writer still uses the current
+project and instance formats. Native folder/archive reopen and interrupted
 forward/inverse publication preserve the same authority.
+
+### Retained history and temporary work
+
+The 8 MiB registry limit bounds the serialized **admitted registry**, not its Rust
+heap footprint or an edit candidate. A real rebind copies the registry's
+record/binding vectors before final validation serializes the candidate. A
+preview is not a reservation or proof that a later edit will pass
+all validation.
+The removal reference collector adds a bounded vector of referencing record
+addresses for preview/refusal; a real rebind does not build a disposable list.
+Registry copying/reconciliation predates this removal reporting extension.
+
+History keeps shared project snapshots, not deltas. At 1,000 history slots plus
+the current project there can be at most 1,001 distinct retained registry
+allocations; equal shared allocations count once, while each actually copied
+registry and its vectors counts again. Conditionally summing 1,001 separate
+registries each at the serialized cap gives **8,008 MiB of serialized data**,
+not an edit-RSS bound, a measurement or a demonstrated removal-only workload.
+Reachable edit sequences, including inherited assignment operations, determine
+how many distinct copies exist. Catalog allocations can also differ per edit.
+Temporary candidate/rederivation/validation allocations are additional, rather
+than part of that retained-history sum. Part groups similarly retain copied
+membership-index allocations and catalog allocations, while untouched per-part
+sets remain shared and each distinct changed UUID set adds its own payload;
+Undo bounds those membership bytes with its own
+[byte budget](part-groups.md#rebind-copies-and-history), which does not cover
+net registries.
+Multiplying one current set or registry size by the history limit without
+accounting for this sharing and these copies is not a heap estimate.
+
+Matched edit latency, allocation totals, peak edit RSS, dense-edit throughput and
+rendered-platform behavior have not been measured here. Build-process memory
+limits and build/test wall time are not measurements of a class-removal edit.
 
 [Class-aware routing, geometry queries and DRC](net-class-consumers.md) consume
 current assignments through the shared resolver. Unresolved dimensions affect

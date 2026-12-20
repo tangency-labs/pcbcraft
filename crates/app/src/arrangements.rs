@@ -13,7 +13,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub(super) const STORAGE_KEY: &str = "pcbcraft.project_arrangements";
+pub(super) const STORAGE_KEY: &str = "pcbcraft.project_arrangements.v2";
+const LEGACY_STORAGE_KEY: &str = "pcbcraft.project_arrangements";
+
+/// Older editors reject unknown panel fields. Import their layouts without overwriting them.
+pub(super) fn load(storage: &dyn eframe::Storage) -> Arrangements {
+    let Some(current) = storage.get_string(STORAGE_KEY) else {
+        return Arrangements::from_storage(storage.get_string(LEGACY_STORAGE_KEY));
+    };
+    let mut layouts = Arrangements::from_storage(Some(current));
+    if let Some(legacy) = storage.get_string(LEGACY_STORAGE_KEY).filter(|text| text.len() <= MAX_STORAGE) {
+        if !layouts.frozen {
+            // Parse the older copy only when a particular project's v2 entry fails validation.
+            layouts.legacy = Some(legacy);
+        } else if let fallback = Arrangements::from_storage(Some(legacy))
+            && !fallback.frozen
+        {
+            // Keep writes disabled so neither copy can be overwritten during recovery.
+            layouts.store = fallback.store;
+            layouts.notice = Some("Saved arrangements could not be read. Earlier layouts are available for this session only.".into());
+        }
+    }
+    layouts
+}
+
 const MAX_STORAGE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,6 +72,7 @@ pub(super) enum Start {
 #[derive(Debug, Default)]
 pub(super) struct Arrangements {
     store: Store,
+    legacy: Option<String>,
     current: Option<ProjectArrangements>,
     key: Option<String>,
     project: Option<String>,
@@ -65,8 +89,14 @@ pub(super) struct Arrangements {
 impl Arrangements {
     /// Drop the live arrangement binding, keeping persisted layouts available on reopen.
     pub(super) fn release_project(&mut self) {
-        *self =
-            Self { store: std::mem::take(&mut self.store), frozen: self.frozen, dirty: self.dirty, last_flush: self.last_flush, ..Self::default() };
+        *self = Self {
+            store: std::mem::take(&mut self.store),
+            legacy: self.legacy.take(),
+            frozen: self.frozen,
+            dirty: self.dirty,
+            last_flush: self.last_flush,
+            ..Self::default()
+        };
     }
 
     /// Preserve malformed/newer storage instead of replacing it with startup defaults.
@@ -248,8 +278,22 @@ impl PcbApp {
             stored.and_then(|value| serde_json::from_value::<ProjectArrangements>(value.clone()).ok()).filter(ProjectArrangements::valid);
         self.arrangements.protected_record = stored.is_some() && record.is_none();
         if self.arrangements.protected_record {
-            self.arrangements.notice =
-                Some("This project's saved arrangements are unsupported or invalid; the original record has been preserved.".into());
+            if let (Some(key), Some(legacy)) = (&key, &self.arrangements.legacy) {
+                record = Arrangements::from_storage(Some(legacy.clone()))
+                    .store
+                    .projects
+                    .remove(key)
+                    .and_then(|value| serde_json::from_value::<ProjectArrangements>(value).ok())
+                    .filter(ProjectArrangements::valid);
+            }
+            self.arrangements.notice = Some(
+                if record.is_some() {
+                    "This project's saved arrangements could not be read. Earlier layouts are available for this session only."
+                } else {
+                    "This project's saved arrangements are unsupported or invalid. The original record has been preserved."
+                }
+                .into(),
+            );
         }
         if !definitions
             && let Some(saved) = &record
