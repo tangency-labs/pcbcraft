@@ -101,9 +101,9 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     let unmasked = with_board_header(&documents(&board_session()), CURRENT_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT);
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
-    // Format 95 is the newest header, for hatched zones, so the newer-release probe uses 96.
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/96");
-    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/96", super::super::documents::HATCHED_ZONE_BOARD_FORMAT));
+    // Format 96 is the newest header, so the newer-release probe uses 97.
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/97");
+    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/97", super::super::documents::RELATIONS_BOARD_FORMAT));
 }
 
 /// Mask entries combine with via protection under format 72 and round-trip both. A board saved
