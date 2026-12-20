@@ -11,6 +11,7 @@ use pcbcraft_chrome::{editor, grid, shell, workspace};
 use pcbcraft_engine::{
     Session, SheetTarget,
     board::{
+        clipboard::BoardSelection,
         correspondence::{Source, Status},
         view::{BoardTarget, BoardView},
     },
@@ -684,6 +685,65 @@ impl EditorViews {
         }
     }
 
+    /// Explicit component navigation addresses all open documents, including parked board tabs.
+    pub(super) fn reveal_component(&mut self, key: &str, session: &Session) {
+        let Some(project) = session.project() else { return };
+        let mut all = Selection::default();
+        all.symbols.extend(project.all_symbols().filter(|unit| unit.component_id() == key).map(|unit| unit.id()));
+        self.selection_source = None;
+        self.report_probe = None;
+        self.pending_reveal.clear();
+        let visible: Vec<_> = self.hosts.values().flat_map(|host| host.layout.visible_views()).collect();
+        for id in visible {
+            let Some(view) = self.view(id) else { continue };
+            if view.workspace == Workspace::Schematic
+                && let Some(current) = view.snapshot(session)
+            {
+                let mut local = all.clone();
+                local.retain(&current);
+                if local.is_empty()
+                    && let Some(sheet) = project.first_sheet_for_symbols(&all)
+                {
+                    self.show_sheet_in_pane(id, sheet, session);
+                }
+            }
+        }
+        for view in std::iter::once(self.active.as_mut()).chain(self.rest.values_mut().map(Box::as_mut)) {
+            match view.target() {
+                Some(DocumentTarget::Sheet(_)) => {
+                    let Some(current) = view.snapshot(session) else { continue };
+                    let mut local = all.clone();
+                    local.retain(&current);
+                    view.inspection.clear();
+                    view.schematic.selected_hierarchy = None;
+                    view.schematic.selected_bus = None;
+                    view.schematic.selected_leg = None;
+                    // Frame a real unit after layout, not empty space between distant units.
+                    if let Some(id) = local.symbols.iter().next() {
+                        let bounds = view.camera.selection_bounds(&current, &Selection::one_symbol(id.clone()));
+                        view.camera.request_frame(bounds);
+                    }
+                    view.filters.retain(&mut local, Some(&current));
+                    view.schematic.selection = local;
+                }
+                Some(DocumentTarget::Board(target)) => {
+                    let Some(board) = project.board_view(target) else { continue };
+                    view.inspection.clear();
+                    view.board.reference = Default::default();
+                    view.board.tracks.selected.clear();
+                    view.board.zones.select(None);
+                    view.board.drawing.select(None);
+                    let mut selection = BoardSelection { footprints: board.footprints_for_selection(&all), ..Default::default() };
+                    let bounds = view.camera.board_selection_bounds(board, &selection);
+                    view.camera.request_frame(bounds);
+                    view.filters.retain_unlocked_footprints(board, &mut selection.footprints);
+                    view.board.selection = if view.filters.footprints { selection.footprints } else { Default::default() };
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Set a schematic selection, then broadcast correspondence without editing recipients.
     fn select(&mut self, mut selection: Selection, session: &Session, policy: SelectionFollow) {
         self.active.filters.retain(&mut selection, self.active.snapshot(session).as_deref());
@@ -1270,6 +1330,9 @@ impl EditorViews {
                     self.rest.remove(&shown);
                     return None;
                 }
+                // A fresh sheet inherits this pane's preview, not the source sheet's edit state.
+                let preview = self.view(id)?.schematic.variant_preview.clone();
+                self.view_mut(shown)?.schematic.variant_preview = preview;
                 let host = self.hosts.get_mut(&owner)?;
                 host.layout.insert_tab(id, shown);
                 if let Some(collapsed) = &mut host.collapsed {
@@ -2295,6 +2358,13 @@ impl PcbApp {
                     });
                 }
                 self.comment_markers(ui, id);
+                if let Some(view) = self.views.view(id)
+                    && view.workspace == Workspace::Schematic
+                    && !view.schematic.variant_preview.is_empty()
+                    && let Some(project) = view.snapshot(&self.session)
+                {
+                    schematic_canvas::variant_preview::paint(ui, canvas, uncovered, &project, &view.camera, &view.schematic.variant_preview);
+                }
                 if let Some(bar) = &navigation
                     && let Some(view) = self.views.view(id)
                 {
