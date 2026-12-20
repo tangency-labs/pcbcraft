@@ -4124,6 +4124,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcbcraft-step"
+version = "0.3.0"
+dependencies = [
+ "pcbcraft-geometry",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "pcbcraft-storage"
 version = "0.3.0"
 dependencies = [
