@@ -1,6 +1,6 @@
 //! Read-only output recipe capture and generation, independent of any destination.
 
-use super::{Archive, DrillChart, Manifest, OutlineView, Output, Selection};
+use super::{Archive, DrillCensus, DrillChart, Manifest, OutlineView, Output, Selection};
 use crate::{
     CommandError, Project, Session,
     board::{drc::CompletedCheck, fill::CapturedZoneFill, origin::Resolved, output_recipe::Units, rules, view::BoardTarget},
@@ -89,6 +89,8 @@ pub struct RunRecord {
     /// Freshness and clean/failed/stale summary of the supplied completed DRC for this capture;
     /// never a release authorization or ERC verdict.
     pub drc: DrcFreshness,
+    /// Independent drill read-back for this run, absent when drills were not selected.
+    pub drill_census: Option<DrillCensus>,
     /// Generator version and integrity of exactly the delivered members, as in the default ZIP.
     #[serde(flatten)]
     pub manifest: Manifest,
@@ -281,6 +283,7 @@ impl CapturedRun {
             recipe_sha256: format!("{:x}", Sha256::digest(recipe_bytes)),
             origin: fabrication.origin,
             drc: self.drc,
+            drill_census: fabrication.drill_census,
             manifest,
         };
         Ok(GeneratedRun { files: fabrication.files, drill_chart: fabrication.drill_chart, outline: fabrication.outline, record, archive })

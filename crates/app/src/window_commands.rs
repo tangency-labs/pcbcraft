@@ -337,6 +337,7 @@ mod live {
         RemapRuntime,
         RemapToken,
         PartRecord,
+        PinMapEdit,
         /// Model record metadata, as `library.prepare_model_import` takes it.
         ModelMetadata,
         PlacementFilter,
@@ -409,6 +410,7 @@ mod live {
             let ids = json!({"type": "array", "uniqueItems": true, "items": {"type": "string"}});
             match self {
                 Self::PinRemaps => pcbcraft_engine::authoring::remap::schema(),
+                Self::PinMapEdit => pcbcraft_engine::library::parts::PinMapEdit::schema(),
                 Self::RemapRuntime => pcbcraft_engine::authoring::remap::Scalar::Runtime.schema(),
                 Self::RemapToken => pcbcraft_engine::authoring::remap::Scalar::Token.schema(),
                 Self::PrimitiveIds => {
@@ -605,6 +607,11 @@ mod live {
             let fits = match self {
                 Self::PlacementFilter => return crate::placement_filters::filter_from_value(value).map(|_| ()),
                 Self::ModelMetadata => return pcbcraft_engine::library::model_import::Metadata::parse(value).map(|_| ()),
+                Self::PinMapEdit => {
+                    return serde_json::from_value::<pcbcraft_engine::library::parts::PinMapEdit>(value.clone())
+                        .map_err(|error| error.to_string())?
+                        .validate();
+                }
                 Self::PinRemaps => return pcbcraft_engine::authoring::remap::decode(value).map(|_| ()),
                 Self::RemapRuntime => return pcbcraft_engine::authoring::remap::Scalar::Runtime.parse(value).map(|_| ()),
                 Self::RemapToken => return pcbcraft_engine::authoring::remap::Scalar::Token.parse(value).map(|_| ()),
@@ -666,6 +673,7 @@ mod live {
             }
             Err(match self {
                 Self::PinRemaps => "must contain explicit valid pin correspondences".into(),
+                Self::PinMapEdit => "must contain one explicit package pad remap".into(),
                 Self::RemapRuntime | Self::RemapToken => "must be a canonical decimal remap identity string".into(),
                 Self::PrimitiveIds => "must be a bounded list of distinct positive primitive IDs".into(),
                 Self::PartReferenceField => "must identify symbol, category, part or a footprint's stable package".into(),
@@ -772,6 +780,8 @@ mod live {
             let mut params = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
             if self.id == "app.library_pin_remap" {
                 params["oneOf"] = crate::library_editors::remap::phase_schema();
+            } else if let Some(object) = params.as_object_mut().filter(|_| self.id == "app.part_pin_map") {
+                object.insert("oneOf".into(), crate::part_documents::pin_map::phase_schema());
             }
             json!({
                 "id": self.id,
@@ -802,6 +812,8 @@ mod live {
             }
             if self.id == "app.library_pin_remap" {
                 crate::library_editors::remap::check_phase(params)?;
+            } else if self.id == "app.part_pin_map" {
+                crate::part_documents::pin_map::check_phase(params)?;
             }
             Ok(())
         }
@@ -1090,6 +1102,22 @@ mod live {
                 Param { name: "document", summary: "Part document ID from inspection", required: true, kind: Kind::LibraryDocument },
                 Param { name: "expected_revision", summary: "Current part document revision", required: true, kind: Kind::LibraryRevision },
                 Param { name: "record", summary: "Native part or manufacturer draft", required: true, kind: Kind::PartRecord },
+            ],
+        },
+        WindowCommand {
+            id: "app.part_pin_map",
+            title: "Review Part Pin Map",
+            summary: "Review a package pad remap. Preview the change, apply the reviewed edit in one step, or cancel the preview.",
+            params: &[
+                Param { name: "document", summary: "Part document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Captured document revision", required: true, kind: Kind::LibraryRevision },
+                Param { name: "action", summary: "Preview, apply or cancel", required: true, kind: Kind::Choice(&["preview", "apply", "cancel"]) },
+                Param {
+                    name: "edit",
+                    summary: "Exact package and pad edit, required for preview and apply",
+                    required: false,
+                    kind: Kind::PinMapEdit,
+                },
             ],
         },
         WindowCommand {
@@ -1612,6 +1640,12 @@ mod live {
                 Param { name: "dimensions", summary: "Show placement dimensions", required: false, kind: Kind::Bool },
                 Param { name: "relations", summary: "Show alignment relations", required: false, kind: Kind::Bool },
             ],
+        },
+        WindowCommand {
+            id: "view.set_test_point_visibility",
+            title: "Show Test Points",
+            summary: "Show or hide the rings round marked test points in one PCB view, as View > Display does. Project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "visible", summary: "Ring marked pads and vias", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
             id: "view.set_dim_inactive_layers",
@@ -2519,6 +2553,7 @@ mod live {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
                     board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
                     board.insert("relations_visible".into(), json!(view.board.relations_visible()));
+                    board.insert("test_points_visible".into(), json!(view.board.test_points_visible()));
                     board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
@@ -2957,6 +2992,11 @@ mod live {
                     if let Some(visible) = relations {
                         state.board.set_relations_visible(visible);
                     }
+                }
+                ("view.set_test_point_visibility", Some((view, _)), _) => {
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    state.board.set_test_points_visible(params["visible"].as_bool() == Some(true));
                 }
                 ("view.set_dim_inactive_layers", Some((view, _)), _) => {
                     let state =

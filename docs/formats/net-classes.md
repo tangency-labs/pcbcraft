@@ -179,7 +179,7 @@ zones after changing or removing an entry to see the updated copper.
 | --- | --- |
 | `net_classes.create` | `expected_revision`, `name`, sparse `rules`, optional `clearance_to` and `thermal`; allocates one stable ID at definition revision 1 |
 | `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`, optional complete replacements `clearance_to` and `thermal`; omitting either keeps its settings and `{}` clears them; retains ID, increments definition revision on actual changes |
-| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses a class referenced by net assignments or parallel run limits unless those references are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, or by a [design rule](../pcb/design-rules.md) scope, even with `rebind`. |
+| `net_classes.remove` | `expected_revision`, `class`, optional `rebind` and `dry_run`; a preview lists net assignments without editing. Real removal refuses a class referenced by net assignments or parallel run limits unless those references are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, or by a [design rule](../pcb/design-rules.md) scope, even with `rebind`. |
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
 
@@ -192,9 +192,16 @@ Normal project inspection includes a nonempty `net_classes` catalog. Commands
 accept unique class IDs within the 256-class limit; the native resolver also
 deduplicates repeated IDs. Edit failures, stale revisions, exhausted definition
 revisions and no-op updates preserve the current snapshot/history. Undo/Redo
-restore exact IDs and definition revisions. Read-only commands need no revision
-guard. All commands are available through headless and live MCP, with the live
-editor's ordinary modal/file-operation refusal policy.
+restore exact IDs and definition revisions. The `inspect` and `resolve` queries
+need no revision guard. A removal preview is the exception: `dry_run: true` still
+requires the current `expected_revision`, an existing source and, if supplied, a
+different existing replacement. It returns `references` and the unchanged
+`revision`, including with MCP `inspect: false`, preserving the snapshot and
+both history stacks. This is a reference query, not a
+simulation of final edit validation. All commands are available through headless
+and live MCP, with the live editor's ordinary modal/file-operation refusal policy.
+See [removal and assignment semantics](net-class-assignments.md) for the typed
+refusal payload.
 
 For example, after inspecting the current revision:
 
@@ -236,9 +243,9 @@ newer version.
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores
 the earlier snapshot. Untouched projects without classes retain their existing
-encoding. Removing the last class omits the catalog and selects the format needed
-by the remaining data. Canonical folder and `.pc` archive reopen/save preserve
-IDs, revisions and bytes.
+encoding. Removing the last class omits the catalog and selects the format
+needed by the remaining data.
+Canonical folder and `.pc` archive reopen/save preserve IDs, revisions and bytes.
 
 #301's [assignment contract](net-class-assignments.md) defines removal protection,
 origins and topology reconciliation. #302's [routing, query and DRC consumers](net-class-consumers.md)

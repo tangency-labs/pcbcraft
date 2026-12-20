@@ -51,6 +51,8 @@ pub(super) enum Kind {
     Assembly,
     /// One BOM file from the BOM table.
     Bom,
+    /// Whole-project variant comparison, independent of BOM build choice.
+    Matrix,
     /// One assembly drawing PDF from Output Setup.
     Drawing,
     /// One DXF drawing, or a ZIP of one drawing per layer.
@@ -70,6 +72,7 @@ impl Kind {
             Self::Fabrication => "fabrication ZIP",
             Self::Assembly => "BOM and placement ZIP",
             Self::Bom => "BOM file",
+            Self::Matrix => "variant matrix CSV",
             Self::Drawing => "assembly drawing",
             Self::Dxf => "DXF",
             Self::FabricationDrawing => "fabrication drawing",
@@ -84,6 +87,7 @@ impl Kind {
             Self::Fabrication => "fabrication export",
             Self::Assembly => "BOM and placement export",
             Self::Bom => "BOM export",
+            Self::Matrix => "variant matrix export",
             Self::Drawing => "assembly drawing export",
             Self::Dxf => "DXF export",
             Self::FabricationDrawing => "fabrication drawing export",
@@ -386,6 +390,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Fabrication => ("Save fabrication outputs", "Zip archive"),
         Kind::Assembly => ("Save BOM and placement files", "Zip archive"),
         Kind::Bom => ("Save BOM", "BOM file"),
+        Kind::Matrix => ("Save variant matrix", "CSV file"),
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
         Kind::Dxf => ("Save DXF", if extension == "dxf" { "DXF drawing" } else { "Zip archive" }),
         Kind::FabricationDrawing => ("Save fabrication drawing", "PDF document"),

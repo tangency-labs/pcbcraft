@@ -409,7 +409,7 @@ impl Editors {
                 entry
             })
             .collect();
-        json!({"part_documents":self.parts.iter().map(|(id, doc)|json!({"document":id,"state":doc.session.inspect(),"pending_fields":doc.pending,"source":doc.source})).collect::<Vec<_>>(),"active":self.active,"file_operation":self.busy(),"publication":self.publisher.inspect(),"pin_remap":pin_remap,"notice":self.notice,"documents":documents})
+        json!({"part_documents":self.parts.iter().map(|(id, doc)|json!({"document":id,"state":doc.session.inspect(),"pending_fields":doc.pending,"pin_map_review":doc.pin_map_review(),"source":doc.source})).collect::<Vec<_>>(),"active":self.active,"file_operation":self.busy(),"publication":self.publisher.inspect(),"pin_remap":pin_remap,"notice":self.notice,"documents":documents})
     }
     /// Admit a validated item with fresh runtime identity; duplicate portable IDs never replace
     /// unsaved open documents. Opening files and forks use this same ownership boundary.
@@ -1997,6 +1997,9 @@ impl PcbApp {
         let (target, kind, body) = if let Some(doc) = self.library_editors.parts.get(&id) {
             if doc.has_unapplied() {
                 return Err("Apply or reset part fields before saving.".into());
+            }
+            if doc.has_pending_pin_map() {
+                return Err("Apply or cancel the pending pin-map remap before saving.".into());
             }
             let record = doc.session.record();
             (doc.local.as_ref(), record.kind(), serde_json::to_value(record).map_err(|e| e.to_string())?)

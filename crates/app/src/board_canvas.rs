@@ -153,6 +153,7 @@ pub(super) struct Interaction {
     pub(super) properties: Option<PropertiesTarget>,
     /// The placed footprint whose library item the context menu asked to edit.
     pub(super) library_footprint: Option<String>,
+    pub(super) fanout: Option<serde_json::Value>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
     pub(super) zone_edit: Option<crate::board_drawing::Command>,
     pub(super) outline_corners: Option<crate::board_outline_corners::OpenRequest>,
@@ -215,6 +216,7 @@ pub(super) struct Overlays<'a> {
     pub(super) test_points: Option<&'a crate::board_test_points::Edit>,
     /// The new routes of an open Straighten Tracks review.
     pub(super) straighten: Option<&'a crate::board_straighten::Edit>,
+    pub(super) fanout: Option<&'a crate::board_fanout::Edit>,
     /// Changes since an earlier version of the board.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) compare: Option<crate::board_compare::Overlay>,
@@ -346,7 +348,7 @@ pub(super) fn show(
     // A pending commit keeps the sizes it was made with, as the ribbon fields do.
     let radius_enabled = enabled && !state.tracks.committing();
     state.tracks.pair.step_radius(&response, radius_enabled, unit, keymap);
-    state.tracks.bundle.step_radius(&response, radius_enabled, unit, keymap);
+    state.tracks.bundle.step_sizes(&response, radius_enabled, unit, keymap);
     state.tracks.step_corner_radius(&response, radius_enabled, unit, keymap);
     camera.navigate_board(&response, rect, project, navigation_enabled && !egui::Popup::is_any_open(ui.ctx()), navigation);
     let placement_enabled = enabled;
@@ -435,6 +437,11 @@ pub(super) fn show(
     let properties_pointer = if context_click { routed.or_else(|| response.interact_pointer_pos()) } else { response.interact_pointer_pos() };
     let properties_hit = (double_click || context_click).then(|| properties_pointer.and_then(properties_at)).flatten();
     let enabled = enabled && !(double_click && properties_hit.is_some());
+    // The pad is offered with the default filters too, where a click selects its footprint.
+    let test_pad = properties_pointer
+        .filter(|_| context_click && (filters.pads || filters.footprints))
+        .and_then(pad_at)
+        .and_then(|pad| crate::board_test_points::marks::Object::pad(pad, project));
     let copper_pick = response.clicked() || state.tracks.connected_requested || state.tracks.drag_segment_requested;
     let over_pad = response.hover_pos().filter(|_| filters.pads || (copper_pick && hovered.is_some())).and_then(pad_at);
     let pad_hover = over_pad.filter(|_| filters.pads);
@@ -634,6 +641,9 @@ pub(super) fn show(
         let copper = properties_pointer.filter(|_| context_click && !on_pad).and_then(|pointer| {
             crate::board_tracks::copper_at(pointer, camera, rect, project, &state.hidden_layers, copper_kinds, state.active_layer.as_deref())
         });
+        let via = || copper.filter(|id| project.vias().iter().any(|via| via.id == *id)).map(crate::board_test_points::marks::Object::Via);
+        // Like picking: a via in a pad comes first unless pads are selectable.
+        state.test_point_menu = source.zip(via().or(test_pad));
         let footprint = || properties_pointer.filter(|_| context_click).and_then(&hit).map(|footprint| footprint.id.clone());
         state.matching_menu = source.zip(copper.map(|id| id.to_string()).or_else(footprint).or_else(|| sole_selected(state)));
     }
@@ -1110,9 +1120,12 @@ pub(super) fn show(
                 }
                 None => None,
             };
-            routed_net
-                .filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache))
-                .and_then(|net_idx| state.live_ratsnest_cache.route_lines(project, source, conn, net_idx, preview).map(|lines| (net_idx, lines)))
+            routed_net.filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache)).and_then(
+                |net_idx| {
+                    let head = preview.tip;
+                    state.live_ratsnest_cache.route_lines(project, source, conn, net_idx, preview).map(|lines| (net_idx, head, lines))
+                },
+            )
         } else {
             state.live_ratsnest_cache.clear_route();
             None
@@ -1170,7 +1183,7 @@ pub(super) fn show(
             };
 
         for (index, line) in ratsnest.lines.iter().enumerate() {
-            if live_route_lines.as_ref().is_some_and(|(net_idx, _)| line.net == *net_idx) {
+            if live_route_lines.as_ref().is_some_and(|(net_idx, ..)| line.net == *net_idx) {
                 continue;
             }
             if live_move_lines.as_ref().is_some_and(|(nets, _)| nets.binary_search(&line.net).is_ok()) {
@@ -1179,8 +1192,15 @@ pub(super) fn show(
             let net_id = airwire_nets.as_ref().and_then(|nets| nets.get(index).copied().flatten());
             paint_line(line, net_id, live_move_lines.is_none(), false);
         }
-        if let Some((_, lines)) = &live_route_lines {
-            for line in lines.iter() {
+        if let Some((_, head, lines)) = &live_route_lines {
+            // The dashed alignment line stands in for the airwire from the route's head to the same pad, which
+            // would fill its gaps. The head can be a few frames behind the pointer the dashed line ends at.
+            let aligned = state.tracks.alignment(&response).map(|[pad, _]| pad);
+            let covered = |line: &&pcbcraft_engine::board::ratsnest::Airwire| {
+                let ends = [line.from.position, line.to.position];
+                aligned.is_some_and(|pad| ends == [pad, *head] || ends == [*head, pad])
+            };
+            for line in lines.iter().filter(|line| !covered(line)) {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
                 paint_line(line, net_id, false, true);
             }
@@ -1195,6 +1215,7 @@ pub(super) fn show(
         state.live_ratsnest_cache.clear();
     }
     let (mut openings, mut slots) = (Vec::new(), Vec::new());
+    let mut test_points = crate::board_test_points::rings::Rings::new(project, state, overlays.test_points.map(|edit| edit.purpose()));
     let marquee = state.box_drag.as_ref().and_then(|drag| {
         let release = pointer_release(&response, drag.button);
         let pointer = rect.clamp(release.or_else(|| ui.input(|i| i.pointer.interact_pos()))?);
@@ -1246,6 +1267,9 @@ pub(super) fn show(
         // Lands lowered beneath the tracks are already painted; a previewed footprint is the
         // working object and keeps full strength on top, as dragged tracks do.
         inks.apply(&footprint, &mut pads, false, &mut pad_outlines);
+        if let Some(rings) = &mut test_points {
+            rings.footprint(project, &footprint, state, camera, rect);
+        }
         let reference_bounds = reference_bounds(&p, camera, rect, project, state, &footprint, bounds, appearance);
         let selected = selected_reference.as_ref() == Some(&footprint.id);
         let selected_footprint = state.selection.contains(&footprint.id) || pose.is_some() || selected;
@@ -1289,6 +1313,10 @@ pub(super) fn show(
     p.extend(edit_guides);
     let mechanical_context = if drag_ends.is_some() { &context } else { &p };
     paint_openings(&p, mechanical_context, openings);
+    if let Some(mut rings) = test_points {
+        rings.vias(project, state, camera, rect);
+        rings.paint(mechanical_context);
+    }
     for (at, focused) in overlays.drc {
         let at = camera.screen(*at, rect);
         if rect.contains(at) {
@@ -1301,6 +1329,9 @@ pub(super) fn show(
     }
     if let Some(edit) = overlays.test_points {
         edit.paint_canvas(&p, rect, camera);
+    }
+    if let Some(review) = overlays.fanout {
+        review.paint_canvas(&p, rect, camera, &state.hidden_layers);
     }
     if let Some(review) = overlays.straighten {
         review.paint_canvas(&p, rect, camera, &state.hidden_layers);
@@ -1348,6 +1379,14 @@ pub(super) fn show(
         unit,
         moved.map(|(draft, _)| (draft.footprint.as_str(), &pose as &dyn Fn(Point) -> Point)),
     );
+    // A tied capacitor shows how far it is from its pins while it or its part is selected or moved.
+    let shown_at = |footprint: &FootprintView<'static>| {
+        let draft = shown.filter(|draft| draft.footprint == footprint.id)?;
+        let mut footprint = footprint.clone();
+        preview(&mut footprint, draft, project.setup());
+        Some(footprint)
+    };
+    crate::decoupling_ties::paint(&p, rect, camera, unit, project.decoupling_shown(footprints, &state.selection, shown_at));
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
     crate::board_dimension::paint(ui, rect, camera, &state.dimension);
     if footprints.is_empty()
@@ -1436,6 +1475,22 @@ pub(super) fn show(
                         out.library_footprint = Some(id);
                         return;
                     }
+                }
+                pcbcraft_chrome::menu::separator(ui);
+            }
+            if let Some(params) = crate::board_fanout::selection(state, project.target, inspection)
+                && MenuItem::new("Fan out to planes").show(ui)
+            {
+                out.fanout = Some(params);
+                return;
+            }
+            if let Some((owner, object)) = &state.test_point_menu
+                && *owner == source
+            {
+                if let Some(mut params) = crate::board_test_points::marks::menu(ui, source.view(), object, project, footprints, active_side) {
+                    params["expected_revision"] = serde_json::json!(source.revision);
+                    out.track_edit = Some(crate::board_drawing::Command::new(source, pcbcraft_engine::SET_TEST_POINT, params));
+                    return;
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }

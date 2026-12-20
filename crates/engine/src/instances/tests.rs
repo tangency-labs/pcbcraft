@@ -99,6 +99,324 @@ fn repeated_channel_extracts_only_a_closed_root_and_checks_limits() {
     assert!(p.instance_netlist(&records).is_err());
 }
 
+/// One resistor per local label name on the first sheet; every second pin joins global VCC.
+fn channel_session(locals: &[&str]) -> Session {
+    let mut s = Session::default();
+    apply(&mut s, "project.new", json!({}));
+    for (index, local) in (0_i64..).zip(locals) {
+        let x = index * 20_000_000;
+        apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+        let pins = s.project().unwrap().symbols().last().unwrap().terminals();
+        for (pin, name, style) in [(pins[0], *local, "local"), (pins[1], "VCC", "global")] {
+            let at = s.project().unwrap().terminal_position(pin).unwrap();
+            apply(&mut s, crate::net_labels::ADD, json!({"name":name,"style":style,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+    }
+    s
+}
+
+/// A scheme with the given designators, label and separator.
+fn scheme(designators: DesignatorScheme, label: ChannelLabel, separator: &str) -> ChannelNaming {
+    ChannelNaming { designators, label, separator: separator.into() }
+}
+
+/// Displayed designators of a resolved model in part ID order.
+fn references(netlist: &crate::netlist::Netlist) -> Vec<&str> {
+    netlist.components.iter().map(|c| c.reference.as_str()).collect()
+}
+
+/// Net display names of a resolved model in netlist order.
+fn net_names(netlist: &crate::netlist::Netlist) -> Vec<&str> {
+    netlist.nets.iter().map(|n| n.name.as_str()).collect()
+}
+
+/// Labels count from the original channel; letters continue past Z as in a spreadsheet.
+#[test]
+fn channel_labels_render_numeric_alpha_and_prefixed_indices() {
+    let alpha = scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "_");
+    let pairs = [(1, "A"), (2, "B"), (26, "Z"), (27, "AA"), (52, "AZ"), (53, "BA"), (64, "BL"), (702, "ZZ"), (703, "AAA")];
+    for (index, label) in pairs {
+        assert_eq!(alpha.label(index), label);
+    }
+    assert_eq!(scheme(DesignatorScheme::Suffix, ChannelLabel::Numeric, "_").label(12), "12");
+    let prefixed = scheme(DesignatorScheme::Suffix, ChannelLabel::Prefixed { prefix: "NTC".into() }, "_");
+    assert_eq!(prefixed.suffixed("R1", 3), "R1_NTC3");
+    assert_eq!(scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "").suffixed("SIGNAL", 2), "SIGNALB");
+    let encoded = serde_json::to_value(scheme(DesignatorScheme::Block { step: 100 }, ChannelLabel::Prefixed { prefix: "CH".into() }, "-")).unwrap();
+    assert_eq!(encoded, json!({"designators":{"kind":"block","step":100},"label":{"kind":"prefixed","prefix":"CH"},"separator":"-"}));
+    assert_eq!(serde_json::from_value::<ChannelNaming>(encoded.clone()).unwrap().label(2), "CH2");
+    let mut extra = encoded;
+    extra["unknown"] = json!(true);
+    assert!(serde_json::from_value::<ChannelNaming>(extra).is_err());
+    for invalid in [
+        scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, " "),
+        scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "_____"),
+        scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "\t"),
+        scheme(DesignatorScheme::Suffix, ChannelLabel::Prefixed { prefix: String::new() }, "_"),
+        scheme(DesignatorScheme::Suffix, ChannelLabel::Prefixed { prefix: "C H".into() }, "_"),
+        scheme(DesignatorScheme::Suffix, ChannelLabel::Prefixed { prefix: "X".repeat(17) }, "_"),
+        scheme(DesignatorScheme::Block { step: 0 }, ChannelLabel::Alpha, "_"),
+        scheme(DesignatorScheme::Block { step: crate::MAX_REFERENCE_NUMBER + 1 }, ChannelLabel::Alpha, "_"),
+    ] {
+        assert!(invalid.check().is_err(), "{invalid:?}");
+    }
+    assert!(scheme(DesignatorScheme::NextFree, ChannelLabel::Numeric, "").check().is_ok());
+}
+
+/// The suffix scheme gives R1_NTC3-style designators and channel-suffixed local nets, while
+/// the original channel, the shared global net and the reorder/round-trip contract stay.
+#[test]
+fn channel_suffix_scheme_names_designators_and_local_nets() {
+    let s = channel_session(&["SIGNAL", "SIGNAL"]);
+    let p = s.project().unwrap();
+    let root = p.sheet_target();
+    let before = p.sheet_instances();
+    let naming = scheme(DesignatorScheme::Suffix, ChannelLabel::Prefixed { prefix: "NTC".into() }, "_");
+    let mut records = p.repeat_sheet_named(root, 3, Some(naming.clone())).unwrap();
+    assert_eq!(records.channel_naming.as_ref(), Some(&naming));
+    let resolved = p.instance_netlist(&records).unwrap();
+    assert_eq!(references(&resolved), ["R1", "R2", "R1_NTC2", "R2_NTC2", "R1_NTC3", "R2_NTC3"]);
+    let mut numbers: Vec<_> = records.component_instances.iter().map(|part| part.reference_number).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6], "suffixed parts keep fresh unique ordinals");
+    let names: BTreeSet<_> = net_names(&resolved).into_iter().collect();
+    assert_eq!(names, BTreeSet::from(["SIGNAL", "SIGNAL_NTC2", "SIGNAL_NTC3", "VCC"]));
+    let original = resolved.nets.iter().find(|n| n.name == "SIGNAL").unwrap();
+    for channel in [2, 3] {
+        let copy = resolved.nets.iter().find(|n| n.name == format!("SIGNAL_NTC{channel}")).unwrap();
+        assert_eq!(copy.id, None);
+        assert_eq!(copy.names, original.names.iter().map(|name| format!("{name}_NTC{channel}")).collect::<Vec<_>>());
+        assert_eq!(copy.terminals.len(), 2);
+        for terminal in &copy.terminals {
+            let part = resolved.components.iter().find(|c| c.id == terminal.part).unwrap();
+            assert!(part.reference.ends_with(&format!("_NTC{channel}")));
+        }
+    }
+    assert_eq!(resolved.nets.iter().find(|n| n.name == "VCC").unwrap().terminals.len(), 6);
+    let encoded = serde_json::to_value(&records).unwrap();
+    assert_eq!(encoded["channel_naming"], json!({"designators":{"kind":"suffix"},"label":{"kind":"prefixed","prefix":"NTC"},"separator":"_"}));
+    records.component_instances.reverse();
+    records.sheet_occurrences.reverse();
+    records.circuit_uses.reverse();
+    let restored: Instances = serde_json::from_slice(&serde_json::to_vec(&records).unwrap()).unwrap();
+    assert_eq!(restored, records);
+    assert_eq!(p.instance_netlist(&restored).unwrap(), resolved);
+    let again = p.instance_netlist(&p.repeat_sheet_named(root, 3, Some(naming.clone())).unwrap()).unwrap();
+    assert_eq!(references(&again), references(&resolved), "the same scheme gives the same designators");
+    assert_eq!(net_names(&again), net_names(&resolved));
+    assert_eq!(p.sheet_instances(), before);
+    let mut native = p.clone();
+    let mut single = p.sheet_instances();
+    single.channel_naming = Some(naming);
+    assert!(native.install_sheet_instances(single).is_err(), "native saves never carry a channel scheme");
+    assert!(native.install_sheet_instances(p.sheet_instances()).is_ok());
+}
+
+/// Block numbering offsets each channel by the step; any collision or overflow is refused
+/// with the offending designator rather than renumbered.
+#[test]
+fn channel_block_scheme_offsets_numbers_and_refuses_collisions() {
+    let mut s = channel_session(&["SIGNAL", "SIGNAL"]);
+    let p = s.project().unwrap();
+    let root = p.sheet_target();
+    let records = p.repeat_sheet_named(root, 3, Some(scheme(DesignatorScheme::Block { step: 100 }, ChannelLabel::Alpha, "_"))).unwrap();
+    let resolved = p.instance_netlist(&records).unwrap();
+    assert_eq!(references(&resolved), ["R1", "R2", "R101", "R102", "R201", "R202"]);
+    let mut numbers: Vec<_> = records.component_instances.iter().map(|part| part.reference_number).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, [1, 2, 101, 102, 201, 202]);
+    let names: BTreeSet<_> = net_names(&resolved).into_iter().collect();
+    assert_eq!(names, BTreeSet::from(["SIGNAL", "SIGNAL_B", "SIGNAL_C", "VCC"]));
+    let overlap = p.repeat_sheet_named(root, 2, Some(scheme(DesignatorScheme::Block { step: 1 }, ChannelLabel::Alpha, "_"))).unwrap_err();
+    assert!(overlap.contains("R2"), "{overlap}");
+    let limit = crate::MAX_REFERENCE_NUMBER / 2;
+    let overflow = p.repeat_sheet_named(root, 3, Some(scheme(DesignatorScheme::Block { step: limit }, ChannelLabel::Alpha, "_"))).unwrap_err();
+    assert!(overflow.contains("limit"), "{overflow}");
+    let symbol = p.symbols()[1].id();
+    apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R101"}));
+    let p = s.project().unwrap();
+    assert!(p.components().any(|part| part.reference() == "R101"));
+    let taken = p.repeat_sheet_named(root, 2, Some(scheme(DesignatorScheme::Block { step: 100 }, ChannelLabel::Alpha, "_"))).unwrap_err();
+    assert!(taken.contains("R101"), "{taken}");
+    assert!(p.repeat_sheet_named(root, 2, Some(scheme(DesignatorScheme::Block { step: 1000 }, ChannelLabel::Alpha, "_"))).is_ok());
+    apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1_B"}));
+    let p = s.project().unwrap();
+    let suffixed = p.repeat_sheet_named(root, 2, Some(scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "_"))).unwrap_err();
+    assert!(suffixed.contains("R1_B"), "{suffixed}");
+    apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1234567890ABCDE"}));
+    let p = s.project().unwrap();
+    let long = scheme(DesignatorScheme::Suffix, ChannelLabel::Prefixed { prefix: "X".repeat(16) }, "____");
+    let overlong = p.repeat_sheet_named(root, 2, Some(long)).unwrap_err();
+    assert!(overlong.contains("R1234567890ABCDE____") && overlong.contains("32"), "{overlong}");
+}
+
+/// Without a scheme, or with next-free numbering, designators are exactly part 1's; only an
+/// explicit scheme suffixes the local net copies, and an absent scheme is never serialized.
+#[test]
+fn channel_naming_absent_keeps_part_one_output() {
+    let s = channel_session(&["SIGNAL", "SIGNAL"]);
+    let p = s.project().unwrap();
+    let root = p.sheet_target();
+    let plain = p.repeat_sheet(root, 3).unwrap();
+    assert_eq!(plain.channel_naming, None);
+    assert!(serde_json::to_value(&plain).unwrap().get("channel_naming").is_none());
+    let resolved = p.instance_netlist(&plain).unwrap();
+    assert_eq!(references(&resolved), ["R1", "R2", "R3", "R4", "R5", "R6"]);
+    assert_eq!(resolved.nets.iter().filter(|n| n.name == "SIGNAL").count(), 3);
+    let none = p.instance_netlist(&p.repeat_sheet_named(root, 3, None).unwrap()).unwrap();
+    assert_eq!(references(&none), references(&resolved));
+    assert_eq!(net_names(&none), net_names(&resolved));
+    let next_free = p.repeat_sheet_named(root, 3, Some(scheme(DesignatorScheme::NextFree, ChannelLabel::Numeric, "."))).unwrap();
+    let numbered = p.instance_netlist(&next_free).unwrap();
+    assert_eq!(references(&numbered), references(&resolved));
+    let names: BTreeSet<_> = net_names(&numbered).into_iter().collect();
+    assert_eq!(names, BTreeSet::from(["SIGNAL", "SIGNAL.2", "SIGNAL.3", "VCC"]));
+}
+
+/// Hand-edited or stale naming is refused: designators must equal the scheme's rendering for
+/// their channel, and the channel order follows the allocated part IDs, not row order.
+#[test]
+fn stale_channel_naming_is_refused() {
+    let s = channel_session(&["SIGNAL", "SIGNAL"]);
+    let p = s.project().unwrap();
+    let root = p.sheet_target();
+    let records = p.repeat_sheet_named(root, 3, Some(scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "_"))).unwrap();
+    assert!(p.instance_netlist(&records).is_ok());
+    let added = |records: &Instances, reference: &str| records.component_instances.iter().position(|part| part.reference == reference).unwrap();
+    let mut invalid = records.clone();
+    let index = added(&invalid, "R1_B");
+    invalid.component_instances[index].reference = "R1_X".into();
+    assert!(p.instance_netlist(&invalid).is_err());
+    invalid = records.clone();
+    invalid.channel_naming = None;
+    assert!(p.instance_netlist(&invalid).is_err(), "a suffixed model without its scheme is stale");
+    invalid = records.clone();
+    invalid.channel_naming = Some(scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "-"));
+    assert!(p.instance_netlist(&invalid).is_err());
+    invalid = records.clone();
+    invalid.channel_naming = Some(scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, " "));
+    assert!(p.instance_netlist(&invalid).is_err());
+    invalid = records.clone();
+    let (b, c) = (added(&invalid, "R1_B"), added(&invalid, "R1_C"));
+    let (first, second) = (invalid.component_instances[b].id, invalid.component_instances[c].id);
+    invalid.component_instances[b].id = second;
+    invalid.component_instances[c].id = first;
+    assert!(p.instance_netlist(&invalid).is_err(), "swapping channel part IDs reorders channels B and C");
+    let block = p.repeat_sheet_named(root, 2, Some(scheme(DesignatorScheme::Block { step: 100 }, ChannelLabel::Alpha, "_"))).unwrap();
+    invalid = block.clone();
+    let index = added(&invalid, "R101");
+    invalid.component_instances[index].reference_number = 150;
+    invalid.component_instances[index].reference = "R150".into();
+    assert!(p.instance_netlist(&invalid).is_err());
+    invalid = block;
+    invalid.channel_naming = Some(scheme(DesignatorScheme::Block { step: 200 }, ChannelLabel::Alpha, "_"));
+    assert!(p.instance_netlist(&invalid).is_err());
+}
+
+/// A suffixed local net name may not collide with an authored name or exceed the name limit.
+#[test]
+fn channel_net_names_refuse_collisions_and_overlong_names() {
+    let s = channel_session(&["SIGNAL", "SIGNAL_B"]);
+    let p = s.project().unwrap();
+    let root = p.sheet_target();
+    let collision = p.repeat_sheet_named(root, 2, Some(scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "_"))).unwrap_err();
+    assert!(collision.contains("SIGNAL_B"), "{collision}");
+    let numeric = p.repeat_sheet_named(root, 2, Some(scheme(DesignatorScheme::Suffix, ChannelLabel::Numeric, "_"))).unwrap();
+    let names: BTreeSet<_> = net_names(&p.instance_netlist(&numeric).unwrap()).into_iter().map(str::to_owned).collect();
+    assert!(names.contains("SIGNAL_2") && names.contains("SIGNAL_B_2"), "{names:?}");
+    let plain = p.repeat_sheet(root, 2).unwrap();
+    let preview = p.rename_channels(&plain, Some(scheme(DesignatorScheme::NextFree, ChannelLabel::Alpha, "_"))).unwrap_err();
+    assert!(preview.contains("SIGNAL_B"), "{preview}");
+    let long = "S".repeat(199);
+    let s = channel_session(&[long.as_str()]);
+    let p = s.project().unwrap();
+    let overlong = p.repeat_sheet_named(p.sheet_target(), 2, Some(scheme(DesignatorScheme::NextFree, ChannelLabel::Alpha, "_"))).unwrap_err();
+    assert!(overlong.contains("200"), "{overlong}");
+    assert!(p.repeat_sheet_named(p.sheet_target(), 2, Some(scheme(DesignatorScheme::NextFree, ChannelLabel::Alpha, ""))).is_ok());
+}
+
+/// Unnamed lone terminals keep their shared placeholder net name, and a suffixed designator's
+/// unshown ordinal never blocks a later channel's designator with the same text.
+#[test]
+fn channel_naming_skips_placeholder_nets_and_unshown_ordinals() {
+    let mut s = Session::default();
+    apply(&mut s, "project.new", json!({}));
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let pins = s.project().unwrap().symbols()[0].terminals();
+    for pin in pins {
+        let at = s.project().unwrap().terminal_position(pin).unwrap();
+        let x_nm = if at.x_nm < 0 { -25_400_000 } else { 25_400_000 };
+        apply(&mut s, crate::DRAW_WIRE, json!({"from":pin.inspect(),"to":{"x_nm":x_nm,"y_nm":at.y_nm},"bends":[]}));
+    }
+    let p = s.project().unwrap();
+    let root = p.sheet_target();
+    assert_eq!(net_names(&p.netlist().unwrap().netlist), ["Unconnected", "Unconnected"]);
+    let naming = scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "_");
+    let records = p.repeat_sheet_named(root, 3, Some(naming.clone())).unwrap();
+    let resolved = p.instance_netlist(&records).unwrap();
+    assert_eq!(references(&resolved), ["R1", "R1_B", "R1_C"]);
+    assert_eq!(net_names(&resolved), ["Unconnected"; 6]);
+    assert!(p.rename_channels(&p.repeat_sheet(root, 3).unwrap(), Some(naming)).unwrap().nets.is_empty());
+
+    let s = channel_session(&["SIGNAL", "SIGNAL"]);
+    let p = s.project().unwrap();
+    let records = p.repeat_sheet_named(p.sheet_target(), 7, Some(scheme(DesignatorScheme::Suffix, ChannelLabel::Numeric, ""))).unwrap();
+    let resolved = p.instance_netlist(&records).unwrap();
+    let expected = ["R1", "R2", "R12", "R22", "R13", "R23", "R14", "R24", "R15", "R25", "R16", "R26", "R17", "R27"];
+    assert_eq!(references(&resolved), expected);
+    let mut numbers: Vec<_> = records.component_instances.iter().map(|part| part.reference_number).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, (1..=14).collect::<Vec<usize>>());
+}
+
+/// Changing the scheme previews renames only: identities, uses, occurrences and terminals stay,
+/// the original channel keeps its names, and switching back restores the exact model.
+#[test]
+fn channel_scheme_change_previews_renames_only() {
+    let s = channel_session(&["SIGNAL", "SIGNAL"]);
+    let p = s.project().unwrap();
+    let root = p.sheet_target();
+    let records = p.repeat_sheet(root, 4).unwrap();
+    let naming = scheme(DesignatorScheme::Suffix, ChannelLabel::Prefixed { prefix: "CH".into() }, "_");
+    let plan = p.rename_channels(&records, Some(naming.clone())).unwrap();
+    assert_eq!(plan.records.circuit_uses, records.circuit_uses);
+    assert_eq!(plan.records.sheet_occurrences, records.sheet_occurrences);
+    assert_eq!(plan.records.channel_naming, Some(naming.clone()));
+    let identities =
+        |records: &Instances| records.component_instances.iter().map(|part| (part.circuit_use, part.definition, part.id)).collect::<Vec<_>>();
+    assert_eq!(identities(&plan.records), identities(&records));
+    let ordinals = |records: &Instances| records.component_instances.iter().map(|part| part.reference_number).collect::<Vec<_>>();
+    assert_eq!(ordinals(&plan.records), ordinals(&records));
+    let renames: Vec<_> = plan.designators.iter().map(|rename| (rename.from.as_str(), rename.to.as_str())).collect();
+    assert_eq!(renames, [("R3", "R1_CH2"), ("R4", "R2_CH2"), ("R5", "R1_CH3"), ("R6", "R2_CH3"), ("R7", "R1_CH4"), ("R8", "R2_CH4")]);
+    let nets: Vec<_> = plan.nets.iter().map(|rename| (rename.from.as_str(), rename.to.as_str())).collect();
+    assert_eq!(nets, [("SIGNAL", "SIGNAL_CH2"), ("SIGNAL", "SIGNAL_CH3"), ("SIGNAL", "SIGNAL_CH4")]);
+    let before = p.instance_netlist(&records).unwrap();
+    let after = p.instance_netlist(&plan.records).unwrap();
+    assert_eq!(after.components.iter().map(|c| &c.id).collect::<Vec<_>>(), before.components.iter().map(|c| &c.id).collect::<Vec<_>>());
+    assert_eq!(after.nets.iter().map(|n| &n.terminals).collect::<Vec<_>>(), before.nets.iter().map(|n| &n.terminals).collect::<Vec<_>>());
+    for rename in &plan.nets {
+        assert!(after.nets.iter().any(|net| net.name == rename.to && net.terminals[0] == rename.terminal));
+    }
+    let direct = p.instance_netlist(&p.repeat_sheet_named(root, 4, Some(naming)).unwrap()).unwrap();
+    assert_eq!(references(&after), references(&direct), "a preview renders what a fresh expansion would");
+    assert_eq!(net_names(&after), net_names(&direct));
+    let back = p.rename_channels(&plan.records, None).unwrap();
+    assert_eq!(back.records, records, "switching back restores the exact model");
+    assert_eq!(back.designators.len(), 6);
+    assert_eq!(back.nets.len(), 3);
+    let unchanged = p.rename_channels(&records, None).unwrap();
+    assert_eq!(unchanged.records, records);
+    assert!(unchanged.designators.is_empty() && unchanged.nets.is_empty());
+    let block = p.rename_channels(&records, Some(scheme(DesignatorScheme::Block { step: 100 }, ChannelLabel::Alpha, "_"))).unwrap();
+    assert_eq!(references(&p.instance_netlist(&block.records).unwrap()), ["R1", "R2", "R101", "R102", "R201", "R202", "R301", "R302"]);
+    assert_eq!(ordinals(&block.records).iter().filter(|&&number| number > 100).count(), 6);
+    assert!(p.rename_channels(&records, Some(scheme(DesignatorScheme::Block { step: 1 }, ChannelLabel::Alpha, "_"))).is_err());
+    let mut stale = records.clone();
+    stale.component_instances.pop();
+    assert!(p.rename_channels(&stale, Some(scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "_"))).is_err());
+}
+
 /// Fixed byte-encoding vectors protect compatibility across platforms and independent opens.
 #[test]
 fn legacy_uuid_vectors_are_domain_separated_and_stable() {

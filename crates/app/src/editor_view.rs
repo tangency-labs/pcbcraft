@@ -23,11 +23,13 @@ pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
 const DIMENSIONS_KEY: &str = "dimensions";
 /// Present when this view hides the board's alignment relations.
 const RELATIONS_KEY: &str = "relations";
+/// Present when this view hides the rings round marked test points.
+const TEST_POINTS_KEY: &str = "test_points";
 
 /// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
 /// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
 pub(super) fn view_overlay(id: &str) -> bool {
-    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY)
+    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY | TEST_POINTS_KEY)
 }
 
 /// Most persistent nets one view can list in its ratsnest filter, so a saved arrangement stays bounded.
@@ -539,6 +541,8 @@ impl AirwireNets {
 /// Schematic interaction state is separate from board selection and input handling.
 #[derive(Debug, Default)]
 pub(super) struct SchematicState {
+    /// Empty is Base. This is neither a project property nor an output choice.
+    pub(super) variant_preview: String,
     /// Derived drawing warnings follow this view's lifetime, outside project files and history.
     pub(super) overlap_cache: crate::schematic_canvas::OverlapCache,
     /// Last drag preview, preserved across sync while a drag tool stays active.
@@ -934,6 +938,8 @@ pub(super) struct BoardState {
     pub(super) matching_menu: Option<(ViewInput, String)>,
     /// The net under the last right click, offered by the context menu's ratsnest rows.
     pub(super) ratsnest_menu: Option<(ViewInput, crate::board_canvas::RatsnestTarget)>,
+    /// The pad or via under the last right click, for the context menu's test point rows.
+    pub(super) test_point_menu: Option<(ViewInput, crate::board_test_points::marks::Object)>,
     pub(super) move_requested: bool,
     /// Counterclockwise degrees on screen; the board camera converts this intent to model space.
     pub(super) rotate_requested: u16,
@@ -1112,6 +1118,20 @@ impl BoardState {
             self.hidden_layers.remove(RELATIONS_KEY);
         } else {
             self.hidden_layers.insert(RELATIONS_KEY.into());
+        }
+    }
+
+    /// Whether this view rings the board's marked test points. On by default.
+    pub(super) fn test_points_visible(&self) -> bool {
+        !self.hidden_layers.contains(TEST_POINTS_KEY)
+    }
+
+    /// Show or hide the test point rings in this view only, saved with its other overlay keys.
+    pub(super) fn set_test_points_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.remove(TEST_POINTS_KEY);
+        } else {
+            self.hidden_layers.insert(TEST_POINTS_KEY.into());
         }
     }
 
