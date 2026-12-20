@@ -37,15 +37,26 @@ impl KicadSymbolLibrary {
         SymbolIndex::unpacked(files).map(Self::new).map_err(|error| error.to_string())
     }
 
-    /// Gives each symbol its native ID ([`native_ids`]); a symbol whose ID an earlier one
-    /// already took has none, with the reason.
+    /// Gives each symbol that was read its native ID ([`native_ids`]); a symbol whose ID an
+    /// earlier one already took has none, with the reason. A file that can't be read gets none
+    /// either, its problem being the reason, and takes no ID from the symbols that were read,
+    /// even one of the same name from another file.
     fn new(index: SymbolIndex) -> Self {
+        let read = || index.symbols.iter().filter(|symbol| symbol.was_read()).map(|symbol| symbol.name.as_str());
+        let mut ids = native_ids(read()).into_iter();
         let mut taken = BTreeSet::new();
-        let ids = native_ids(index.symbols.iter().map(|symbol| symbol.name.as_str()))
-            .into_iter()
-            .map(|id| match taken.insert(id.clone()) {
-                true => Ok(id),
-                false => Err(format!("its native ID `{id}` is taken by another symbol of the library")),
+        let ids = index
+            .symbols
+            .iter()
+            .map(|symbol| {
+                if !symbol.was_read() {
+                    return Err(symbol.problem.clone().unwrap_or_else(|| "its file can't be read".into()));
+                }
+                let id = ids.next().unwrap_or_default();
+                match taken.insert(id.clone()) {
+                    true => Ok(id),
+                    false => Err(format!("its native ID `{id}` is taken by another symbol of the library")),
+                }
             })
             .collect();
         Self { index, ids }

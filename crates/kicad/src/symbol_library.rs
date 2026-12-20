@@ -226,8 +226,9 @@ pub struct SymbolIndex {
     texts: Vec<Arc<str>>,
     /// The position in `symbols` of each symbol that was read, by its name.
     by_name: BTreeMap<String, usize>,
-    /// Whether a file would have taken the library past [`MAX_ITEMS`] symbols.
-    full: bool,
+    /// The items of the files indexed so far, counted as [`Gather`] counts them; past
+    /// [`MAX_ITEMS`] once a file would have taken the library over it.
+    items: usize,
 }
 
 /// One symbol of a [`SymbolIndex`]: what a search shows of it, without its drawing or pins.
@@ -255,10 +256,19 @@ pub struct IndexedSymbol {
     place: Option<(usize, Range<usize>)>,
 }
 
+impl IndexedSymbol {
+    /// Whether the symbol was read from its file. One that wasn't stands for an unpacked
+    /// library's file that can't be read and is named after that file, so a symbol read from
+    /// another file can share its name.
+    pub fn was_read(&self) -> bool {
+        self.place.is_some()
+    }
+}
+
 impl SymbolIndex {
     /// Indexes a packed symbol library, one `.kicad_sym` file, and keeps its text. Fails as
     /// [`read_symbol_library`] does: when the file is larger than [`MAX_BYTES`], isn't
-    /// well-formed or isn't a symbol library, or has more than [`MAX_ITEMS`] symbols.
+    /// well-formed or isn't a symbol library, or has more than [`MAX_ITEMS`] items.
     pub fn packed(text: impl Into<Arc<str>>) -> Result<Self, Error> {
         let mut index = Self::default();
         index.file(text.into())?;
@@ -269,7 +279,7 @@ impl SymbolIndex {
     /// each given as its file name and text, as [`read_symbol_directory`] reads them: in
     /// file-name order, with a file that can't be read listed as a symbol named after it with
     /// that as its problem. Keeps the text of each file it reads. Fails only when the library
-    /// has more than [`MAX_ITEMS`] symbols.
+    /// has more than [`MAX_ITEMS`] items.
     pub fn unpacked<T: Into<Arc<str>>>(files: impl IntoIterator<Item = (String, T)>) -> Result<Self, Error> {
         let mut files: Vec<(String, T)> = files.into_iter().collect();
         files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -277,7 +287,7 @@ impl SymbolIndex {
         for (file, text) in files {
             match index.file(text.into()) {
                 Ok(()) => {}
-                Err(error) if index.full => return Err(error),
+                Err(error) if index.items > MAX_ITEMS => return Err(error),
                 Err(error) => {
                     let name = file.strip_suffix(".kicad_sym").unwrap_or(&file).to_owned();
                     let problem = Some(unreadable(&file, &error));
@@ -338,19 +348,19 @@ impl SymbolIndex {
         walk(name, |key| self.by_name.get_key_value(key).map(|(key, &position)| (key.as_str(), self.symbols[position].extends.as_deref())))
     }
 
-    /// Indexes one library file. Fails, keeping nothing of it, as [`Gather::file`] does, and
-    /// when the library's symbols pass [`MAX_ITEMS`].
+    /// Indexes one library file. Fails, keeping nothing of it, as [`Gather::file`] does,
+    /// counting items as it does, so the library's items passing [`MAX_ITEMS`] fails too.
     fn file(&mut self, text: Arc<str>) -> Result<(), Error> {
         let file = self.texts.len();
         let mut found = Vec::new();
-        let total = self.symbols.len();
-        let mut full = false;
+        let mut items = self.items;
         let scanned = scan(&text, |name, item, bytes| {
-            if total + found.len() >= MAX_ITEMS {
-                full = true;
+            items = items.saturating_add(raw_lib_symbol(item).items).saturating_add(1);
+            if items > MAX_ITEMS {
                 return Err(Error::TooLarge(format!("the library has more than {MAX_ITEMS} items")));
             }
-            let field = |key: &str| item.all("property").find(|property| property.text(0) == Some(key)).and_then(|property| property.text(1));
+            // A field without a value is skipped, as reading the symbol skips it.
+            let field = |key: &str| item.all("property").filter(|property| property.text(0) == Some(key)).find_map(|property| property.text(1));
             let kept = |value: &str| value.chars().take(MAX_INDEXED_CHARS).collect::<String>();
             let description = field("Description").filter(|value| !value.trim().is_empty()).or_else(|| field("ki_description"));
             found.push(IndexedSymbol {
@@ -364,7 +374,10 @@ impl SymbolIndex {
             });
             Ok(())
         });
-        self.full |= full;
+        // As in `Gather::file`, a count past the limit stays, so an unpacked library stops reading.
+        if scanned.is_ok() || items > MAX_ITEMS {
+            self.items = items;
+        }
         let (version, notes) = scanned?;
         self.texts.push(text);
         self.version = self.version.max(version);

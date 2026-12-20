@@ -240,8 +240,10 @@ fn read_board(board: &Path) -> Result<String, String> {
 /// [`MAX_BYTES`](pcbcraft_engine::kicad_import::symbol_library::import::MAX_BYTES). A file that
 /// can't be opened or isn't UTF-8, or a library over either limit, refuses the whole library;
 /// a file that isn't a valid symbol file refuses only its own symbol. A packed library must be
-/// a regular file: a link, folder, pipe or device is refused before it is opened, so a read
-/// can't wait on it. Nothing is written or locked. Call from a worker.
+/// a regular file: a link, folder, pipe or device is refused before it is opened. Every file
+/// is opened without waiting and read only when the opened file is regular, so one replaced by
+/// a pipe after it was checked can't hold the worker either. Nothing is written or locked.
+/// Call from a worker.
 pub fn load_symbol_library(
     path: &Path,
 ) -> Result<(pcbcraft_engine::kicad_import::symbol_library::import::KicadSymbolLibrary, std::path::PathBuf), String> {
@@ -254,9 +256,11 @@ pub fn load_symbol_library(
     let too_large = || format!("{}: a KiCad symbol library may hold at most {} MiB", root.display(), MAX_BYTES >> 20);
     let read = |file: &Path, remaining: usize| -> Result<String, String> {
         let mut bytes = Vec::new();
-        File::open(file)
-            .and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes))
-            .map_err(|error| format!("{}: {error}", file.display()))?;
+        let source = crate::spacing_tables::open_regular_file(file).map_err(|error| format!("{}: {error}", file.display()))?;
+        if !source.metadata().map_err(|error| format!("{}: {error}", file.display()))?.is_file() {
+            return Err(format!("{}: a KiCad symbol library file must be a regular file", file.display()));
+        }
+        source.take(remaining as u64 + 1).read_to_end(&mut bytes).map_err(|error| format!("{}: {error}", file.display()))?;
         if bytes.len() > remaining {
             return Err(too_large());
         }

@@ -802,7 +802,8 @@ impl PcbApp {
     /// the library, the engine's preparation and the writes, one new symbol after the other, run
     /// on the publication worker, and the summary arrives in `publication.kicad_import`. With
     /// `params["dry_run"]` nothing is written. While a symbol of an earlier import is
-    /// unconfirmed, the call only verifies that symbol; another uncertain publication refuses.
+    /// unconfirmed, the call only verifies that symbol, which can write it, so a dry run then
+    /// refuses and keeps it for the next call; another uncertain publication refuses.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn import_kicad_symbols(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
         use pcbcraft_engine::kicad_import::symbol_library::import::publication;
@@ -812,6 +813,12 @@ impl PcbApp {
         if let Some(recovery) = self.library_editors.publisher.recovery.clone() {
             if !matches!(recovery.prepared, Capture::KicadSymbol(_)) {
                 return Err("Verify the previous uncertain publication before importing KiCad symbols.".into());
+            }
+            // Verifying can publish the captured symbol when its file is missing, which a dry run must not.
+            if params["dry_run"] == true {
+                return Err(
+                    "A KiCad symbol of an earlier import is unconfirmed. Import without dry_run to verify it; a dry run writes nothing.".into()
+                );
             }
             let result = self.library_editors.publisher.start(ctx, move |_| verify_publication(recovery));
             if result.is_ok() {
@@ -861,7 +868,10 @@ impl PcbApp {
 
     /// Adopt the end of a KiCad symbol import: keep its summary for inspection, install the
     /// reloaded destination when a symbol was written and keep an unconfirmed symbol for
-    /// verification. Returns the notice, which counts the symbols by status.
+    /// verification. An unconfirmed symbol kept after its own batch's reload was installed
+    /// takes the catalog generation that install gave, so verifying it later isn't refused as a
+    /// change by another operation; any later change still refuses it. Returns the notice,
+    /// which counts the symbols by status.
     #[cfg(not(target_arch = "wasm32"))]
     fn finish_kicad_symbol_import(
         &mut self,
@@ -886,13 +896,20 @@ impl PcbApp {
         .collect();
         self.library_editors.publisher.kicad_import = Some(json!({"dry_run":target.dry_run,"symbols":symbols}));
         let mut notice = format!("KiCad symbols: {}.", parts.join(", "));
-        if let Some(refresh) = refresh
-            && let Err(error) = self.adopt_published_source(&target.source, &target.path, target.generation, refresh)
-        {
-            notice.push_str(&format!(" Refresh failed: {error}. The symbols are saved; refresh the source without importing again."));
+        let mut adopted = false;
+        if let Some(refresh) = refresh {
+            match self.adopt_published_source(&target.source, &target.path, target.generation, refresh) {
+                Ok(()) => adopted = true,
+                Err(error) => {
+                    notice.push_str(&format!(" Refresh failed: {error}. The symbols are saved; refresh the source without importing again."))
+                }
+            }
         }
         match unconfirmed {
-            Some((request, error)) => {
+            Some((mut request, error)) => {
+                if adopted {
+                    request.generation = self.session.libraries().generation();
+                }
                 self.library_editors.publisher.recovery = Some(request);
                 notice.push_str(&format!(" {error}. Import KiCad symbols again to verify that symbol without writing another."));
             }

@@ -203,3 +203,23 @@ fn importing_one_symbol_converts_only_that_symbol() {
     assert_eq!(outcomes[0].1.inspect()["status"], "new");
     assert_eq!(CONVERSIONS.with(|count| count.get()), before + 1);
 }
+
+/// Choosing a name finds the symbol read under it before a file named like it that can't be
+/// read, with or without a copy ID; the unread file is refused only when no symbol has the
+/// name (review of #1471).
+#[test]
+fn a_choice_finds_the_symbol_before_an_unread_file_of_its_name() {
+    let real = format!("(kicad_symbol_lib (version 20251024)\n{}\n)", symbol("A"));
+    let files = [
+        ("A.kicad_sym".to_owned(), "(kicad_sch)".to_owned()),
+        ("Z.kicad_sym".to_owned(), real),
+        ("B.kicad_sym".to_owned(), "(kicad_sch)".to_owned()),
+    ];
+    let library = KicadSymbolLibrary::unpacked(files).unwrap();
+    let (manifest, documents) = empty();
+    let choices = [choose("A"), Choice { name: "A".into(), copy_as: Some("a-copy".into()) }, choose("B")];
+    let outcomes = prepare(&library, "mine.kicad_symdir", &choices, &NativeSource::load(&documents).unwrap(), &manifest).unwrap();
+    assert_eq!(record(&outcomes[0].1)["id"], "a");
+    assert_eq!(record(&outcomes[1].1)["id"], "a-copy");
+    assert!(matches!(&outcomes[2].1, Outcome::Refused { reason } if reason.contains("its file `B.kicad_sym` can't be read")), "{:?}", outcomes[2].1);
+}

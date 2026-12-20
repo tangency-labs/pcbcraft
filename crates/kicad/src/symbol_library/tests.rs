@@ -264,8 +264,8 @@ fn reading_through_an_index_reads_only_the_symbols_asked_for() {
     assert!(index.read(&[index.symbols.len()]).is_empty());
 }
 
-/// An unpacked library with more symbols than an index holds is refused as a whole, not
-/// listed with an unreadable file.
+/// A library with more symbols than an index holds is refused as a whole; an unpacked one is
+/// not listed with an unreadable file.
 #[test]
 fn an_index_refuses_a_library_with_too_many_symbols() {
     let mut text = String::from("(kicad_symbol_lib (version 20251024)");
@@ -276,4 +276,33 @@ fn an_index_refuses_a_library_with_too_many_symbols() {
     assert!(matches!(SymbolIndex::packed(text.as_str()), Err(Error::TooLarge(_))));
     let files = [("A.kicad_sym".to_owned(), text.as_str()), ("B.kicad_sym".to_owned(), "(kicad_symbol_lib (symbol \"B\"))")];
     assert!(matches!(SymbolIndex::unpacked(files), Err(Error::TooLarge(_))));
+}
+
+/// An index counts every item a symbol holds, as reading the library does, not only its
+/// symbols: two symbols whose fields together pass [`MAX_ITEMS`] are refused, in one file or
+/// across the files of an unpacked library.
+#[test]
+fn an_index_counts_every_item_as_reading_does() {
+    let symbol = |name: &str| format!("(symbol \"{name}\"{})", " (property \"a\" \"b\")".repeat(MAX_ITEMS / 2));
+    let library = |symbols: &[&str]| format!("(kicad_symbol_lib {})", symbols.join(" "));
+    let (a, b) = (symbol("A"), symbol("B"));
+    let packed = library(&[&a, &b]);
+    assert!(matches!(read_symbol_library(&packed), Err(Error::TooLarge(_))));
+    assert!(matches!(SymbolIndex::packed(packed.as_str()), Err(Error::TooLarge(_))));
+    let (a, b) = (library(&[&a]), library(&[&b]));
+    let files = [("A.kicad_sym", a.as_str()), ("B.kicad_sym", b.as_str())];
+    assert!(matches!(read_symbol_directory(files), Err(Error::TooLarge(_))));
+    assert!(matches!(SymbolIndex::unpacked(files.map(|(file, text)| (file.to_owned(), text))), Err(Error::TooLarge(_))));
+    // One of them alone fits.
+    assert!(SymbolIndex::packed(a.as_str()).is_ok());
+}
+
+/// A field written without a value is skipped, as reading the symbol skips it, so a later
+/// complete one is what a search shows.
+#[test]
+fn an_index_skips_a_field_without_a_value() {
+    let text = r#"(kicad_symbol_lib (symbol "K" (property "ki_keywords") (property "ki_keywords" "actual") (property "Footprint") (property "Footprint" "R_0603")))"#;
+    let index = SymbolIndex::packed(text).unwrap();
+    assert_eq!((index.symbols[0].keywords.as_deref(), index.symbols[0].footprint.as_deref()), (Some("actual"), Some("R_0603")));
+    assert_index_reads_alike(&index, &read_symbol_library(text).unwrap());
 }

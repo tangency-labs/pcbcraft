@@ -188,8 +188,10 @@ when its `copy_as` isn't a valid native ID or is already used in the
 destination, and when another chosen symbol is imported under the same ID.
 
 While a symbol is `unconfirmed`, the next call verifies that symbol and imports
-nothing else, and other publications are refused until it is verified. The
-summary is cleared when the verification starts; the notice reports its result.
+nothing else, and other publications are refused until it is verified. Verifying
+can write the symbol, so a `dry_run` call is refused while one is unconfirmed.
+The summary is cleared when the verification starts; the notice reports its
+result.
 
 ## Coverage
 

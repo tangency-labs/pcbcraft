@@ -188,11 +188,10 @@ impl Batch {
         destination: &NativeSource,
         manifest: &str,
     ) -> Result<Outcome, String> {
-        let position = library
-            .symbols()
-            .iter()
-            .position(|symbol| symbol.name == choice.name)
-            .ok_or_else(|| format!("the KiCad library has no symbol named `{}`", choice.name))?;
+        // A symbol that was read comes before a file named like it that can't be read, which
+        // is found only when no symbol has the name, to refuse it with its problem.
+        let named = |read: bool| library.symbols().iter().position(|symbol| symbol.name == choice.name && symbol.was_read() == read);
+        let position = named(true).or_else(|| named(false)).ok_or_else(|| format!("the KiCad library has no symbol named `{}`", choice.name))?;
         let converted = library.convert(position)?;
         let id = match &choice.copy_as {
             Some(copy) if !valid_id(copy) => {

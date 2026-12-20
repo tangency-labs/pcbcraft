@@ -81,3 +81,20 @@ fn converting_one_symbol_leaves_the_others_unconverted() {
     assert!(library.convert(position(&library, "R_TEST_1K_PRECISE")).is_ok());
     assert_eq!(CONVERSIONS.with(|count| count.get()), before + 2);
 }
+
+/// A file of an unpacked library that can't be read refuses only its own symbol: it takes no
+/// native ID, so a symbol of the same name read from another file keeps its own and converts
+/// (review of #1471).
+#[test]
+fn an_unread_file_takes_no_id_from_a_symbol_named_like_it() {
+    let real = r#"(kicad_symbol_lib (version 20251024) (symbol "A" (property "Value" "A" (at 0 0 0))))"#;
+    let files = [("A.kicad_sym".to_owned(), "(kicad_sch)"), ("Z.kicad_sym".to_owned(), real)];
+    let library = KicadSymbolLibrary::unpacked(files).unwrap();
+    let names: Vec<(&str, bool)> = library.symbols().iter().map(|symbol| (symbol.name.as_str(), symbol.was_read())).collect();
+    assert_eq!(names, [("A", false), ("A", true)]);
+    let unread = library.native_id(0).unwrap().unwrap_err();
+    assert!(unread.contains("its file `A.kicad_sym` can't be read"), "{unread}");
+    assert_eq!(library.convert(0).unwrap_err(), unread);
+    assert_eq!(library.native_id(1), Some(Ok("a")));
+    assert_eq!(library.convert(1).unwrap().id, "a");
+}
