@@ -165,7 +165,7 @@ mod tests {
             in_units(text, Unit::Mm, &["CLK 100 nm", "A (12, 3)", "CLK"]),
             "the track of CLK 100 nm would come 0.099999 mm from pad 1 of R5 (net A (12, 3)), inside the 0.15 mm clearance"
         );
-        assert_eq!(in_units("XCLK 100 nm", Unit::Mm, &["CLK 100 nm"]), "XCLK 100 nm", "a name inside a longer word is no name");
+        assert_eq!(in_units("XCLK 100 nm", Unit::Mm, &["CLK 100 nm"]), "XCLK 0.0001 mm", "a name inside a longer word is not that name");
         assert_eq!(in_units("of 100 nm", Unit::Mm, &["100 nm"]), "of 100 nm");
         let mut cache = Cache::default();
         let mut reads = 0;
