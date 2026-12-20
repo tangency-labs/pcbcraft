@@ -428,6 +428,9 @@ fn import_dialog_adds_and_removes_model_folders() {
     click_handle(&mut h, "file:import:kicad:remove");
     h.run();
     assert_eq!(listed(&h), [""]);
+    // The remaining row keeps the target it had.
+    assert_handle(&mut h, "file:import:kicad:folder:2");
+    assert_handle(&mut h, "file:import:kicad:browse:2");
     click_handle(&mut h, "file:import:kicad:cancel");
     assert_eq!(h.state().preferences.kicad_model_directories(), ["/stock"]);
 }

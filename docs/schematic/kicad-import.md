@@ -259,7 +259,8 @@ only for that import. Home thumbnails use embedded models only.
 The importer looks for relative paths and `${KIPRJMOD}` under the board's
 folder. Under **KiCad 3D model folders (optional)**, select **Browse…** or enter
 an absolute path, and use **Add folder** for up to eight folders, such as the
-stock library and your own. They are searched from the top. Leave them blank to
+stock library and your own. They are searched from the top, and the first folder
+that holds the model is used. Leave them blank to
 discover the paths saved in KiCad’s versioned `kicad_common.json` preferences. PCBcraft reads
 absolute paths in `environment.vars` whose names end in `_3DMODEL_DIR`,
 including custom names such as `TEAM_3DMODEL_DIR` only when embedding.
@@ -279,9 +280,12 @@ This also finds a library that has moved or comes from another computer.
 
 A reference to a `.wrl` file uses the `.step` or `.stp` file of the same name
 when there is one. Boards made in KiCad 9 and older name stock parts this way,
-while the KiCad 10.0.9 library holds only the STEP files.
+while the KiCad 10.0.9 library holds only the STEP files. When embedding finds no
+STEP file it can copy, the `.wrl` file stays linked.
 
-**Use these folders by default** saves the list after a successful import. Live
+**Use these folders by default** saves the list after a successful import. An
+older PCBcraft version reads only the first folder, and drops the others if it
+saves its preferences. Live
 imports and reopened projects then use it as well. Each import asks separately
 before copying models. On the command line, repeat `--models FOLDER` before the
 source.

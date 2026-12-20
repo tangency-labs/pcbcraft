@@ -5,7 +5,11 @@ use std::{path::PathBuf, sync::mpsc};
 
 #[derive(Debug, Default)]
 pub(crate) struct Folders {
-    /// The row being filled, and the chooser that fills it.
+    /// The identity of each row, in the order shown. The last one given out is never used again, so
+    /// a row keeps its automation targets when another row is removed.
+    rows: Vec<usize>,
+    last_row: usize,
+    /// The identity of the row being filled, and the chooser that fills it.
     picker: Option<(usize, mpsc::Receiver<Option<PathBuf>>)>,
     discovery: Option<mpsc::Receiver<(String, String)>>,
     configured: Option<(String, String)>,
@@ -40,7 +44,22 @@ fn configured() -> (String, String) {
     (label, detail)
 }
 
+/// The automation target of one control in a row. The original first row keeps the targets it had
+/// when there was only one.
+fn handle(name: &str, id: usize) -> String {
+    if id == 1 { format!("file:import:kicad:{name}") } else { format!("file:import:kicad:{name}:{id}") }
+}
+
 impl Folders {
+    /// Give every row up to `count` an identity.
+    fn identify_rows(&mut self, count: usize) {
+        self.rows.truncate(count);
+        while self.rows.len() < count {
+            self.last_row += 1;
+            self.rows.push(self.last_row);
+        }
+    }
+
     pub(super) fn picking(&self) -> bool {
         self.picker.is_some()
     }
@@ -51,7 +70,7 @@ impl Folders {
         match picker.try_recv() {
             Ok(Some(path)) => match path.to_str().filter(|s| s.trim() == *s) {
                 Some(path) => {
-                    if let Some(directory) = directories.get_mut(*row) {
+                    if let Some(directory) = self.rows.iter().position(|id| id == row).and_then(|row| directories.get_mut(row)) {
                         *directory = path.to_owned();
                     }
                 }
@@ -85,17 +104,18 @@ impl Folders {
             .inner;
         let mut remove = None;
         let rows = directories.len();
+        self.identify_rows(rows);
         for (row, directory) in directories.iter_mut().enumerate() {
-            // The first row keeps the handles it had when there was only one.
-            let handle = |name: &str| if row == 0 { format!("file:import:kicad:{name}") } else { format!("file:import:kicad:{name}:{}", row + 1) };
-            ui.push_id(("kicad-folder", row), |ui| {
+            let id = self.rows[row];
+            let handle = |name: &str| handle(name, id);
+            ui.push_id(("kicad-folder", id), |ui| {
                 let size = egui::vec2(ui.available_width(), t.control_height);
                 ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if rows > 1 && controls::named_button(ui, true, "Remove", handle("remove")).clicked() {
                         remove = Some(row);
                     }
                     if controls::named_button(ui, true, "Browse…", handle("browse")).clicked() {
-                        self.browse(ui.ctx(), row);
+                        self.browse(ui.ctx(), id);
                     }
                     let size = egui::vec2(ui.available_width(), t.control_height);
                     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -111,6 +131,7 @@ impl Folders {
         }
         if let Some(row) = remove {
             directories.remove(row);
+            self.rows.remove(row);
             self.error = None;
         }
         let valid = directories.iter().map(|path| path.trim()).all(|path| path.is_empty() || std::path::Path::new(path).is_absolute());
@@ -136,7 +157,7 @@ impl Folders {
         valid
     }
 
-    /// Open the system folder chooser for one row.
+    /// Open the system folder chooser for the row with identity `row`.
     fn browse(&mut self, ctx: &egui::Context, row: usize) {
         self.error = None;
         let picker = crate::native_picker::NativePicker::start(ctx);
@@ -175,14 +196,31 @@ mod tests {
     fn cancel_preserves_override_and_selection_replaces_it() {
         let mut folders = Folders::default();
         let mut directories = ["first".to_owned(), "original".to_owned()];
+        // The picker names the row itself, wherever it stands in the list.
+        folders.rows = vec![1, 3];
         for choice in [None, Some(PathBuf::from("new folder"))] {
             let (tx, rx) = mpsc::channel();
-            folders.picker = Some((1, rx));
+            folders.picker = Some((3, rx));
             assert!(folders.picking());
             tx.send(choice.clone()).unwrap();
             folders.poll(&mut directories);
             assert!(!folders.picking());
             assert_eq!(directories, ["first", if choice.is_some() { "new folder" } else { "original" }]);
         }
+    }
+
+    /// Removing a row leaves the targets of the others alone, and a new row gets unused ones.
+    #[test]
+    fn rows_keep_their_automation_targets() {
+        let mut folders = Folders::default();
+        let targets = |folders: &Folders| folders.rows.iter().map(|&id| handle("folder", id)).collect::<Vec<_>>();
+        folders.identify_rows(3);
+        assert_eq!(targets(&folders), ["file:import:kicad:folder", "file:import:kicad:folder:2", "file:import:kicad:folder:3"]);
+        folders.rows.remove(0);
+        folders.identify_rows(2);
+        assert_eq!(targets(&folders), ["file:import:kicad:folder:2", "file:import:kicad:folder:3"]);
+        folders.rows.remove(1);
+        folders.identify_rows(2);
+        assert_eq!(targets(&folders), ["file:import:kicad:folder:2", "file:import:kicad:folder:4"]);
     }
 }
