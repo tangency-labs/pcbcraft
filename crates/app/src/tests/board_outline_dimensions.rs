@@ -645,9 +645,9 @@ fn a_rounded_board_keeps_its_size_controls() {
         assert_eq!(drawing(&h).arc_geometry(arc).unwrap().radius().round() as i64, 2 * MM);
     }
 
-    // Dragged past the corners, the outline stays and the status says why.
+    // Dragged to where the corners no longer fit, the outline stays and the status says why.
     let before = drawing(&h);
-    let end = drag_preview(&mut h, (45, 15), (-8, 15));
+    let end = drag_preview(&mut h, (45, 15), (-3, 15));
     h.drop_at(end);
     h.run();
     assert_eq!(drawing(&h), before);
