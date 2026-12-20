@@ -374,6 +374,29 @@ impl Session {
     }
 }
 impl FillJob {
+    /// Fill the board another job captured, unless its current fill is already calculated. The
+    /// result lands in the snapshot's own slot, so later readers of that snapshot reuse it. With
+    /// pours removed it stays in a private slot, since such a job still needs the copper but may
+    /// not bring the pours back.
+    pub(in crate::board) fn for_source(source: &super::super::work::Source) -> Option<Self> {
+        let total = source.snapshot.board_view(source.target)?.zones().len();
+        let (slot, stamp) = {
+            let mut cache = source.snapshot.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.suppressed { (Slot::default(), None) } else { (cache.slot(&source.snapshot, false), Some(cache.stamp())) }
+        };
+        if matches!(slot.get(), Some(Ok(_))) {
+            return None;
+        }
+        Some(Self {
+            worker_hash: None,
+            source: super::super::work::Source { fill_slot_stamp: stamp, ..source.clone() },
+            slot,
+            output: None,
+            complete: false,
+            canceled: Arc::new(AtomicBool::new(false)),
+            progress: super::super::work::Progress { stage: "Filling copper zones", completed: 0, total },
+        })
+    }
     /// A completed source slot needs no browser worker or repeated serialization.
     pub fn is_ready(&self) -> bool {
         self.slot.get().is_some()
