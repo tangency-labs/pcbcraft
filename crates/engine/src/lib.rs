@@ -581,6 +581,8 @@ enum ParamKind {
     HeightArea,
     InstalledHeights,
     RuleLength,
+    HoleDrillMin,
+    HoleDrillMax,
     /// Positive distance between the edges of two tracks.
     CopperGap,
     /// A design-check page start in the canonical finding order, from 0.
@@ -1181,6 +1183,8 @@ impl ParamKind {
             Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
             Self::PairSuffix => nets::pair_suffix_schema(),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
+            Self::HoleDrillMin => json!({"type":"integer","minimum":0,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
+            Self::HoleDrillMax => json!({"type":"integer","minimum":1,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
             Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
@@ -2010,8 +2014,8 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a design rule by non-nil UUID"),
-            Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
-            Self::BoardRules => Err("must contain complete board rule values or null to reset"),
+            Self::BoardRules if value.is_null() => Ok(()),
+            Self::BoardRules => board::rules::command_values(value).map(|_| ()),
             Self::ImpedanceTopology if value.is_string() && board::impedance::Topology::deserialize(value).is_ok() => Ok(()),
             Self::ImpedanceTopology => Err("must name a transmission-line topology"),
             Self::ImpedanceMode if value.is_string() && board::impedance::CalculationMode::deserialize(value).is_ok() => Ok(()),
@@ -2192,6 +2196,10 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::HoleDrillMin if value.as_i64().is_some_and(|n| (0..=board::rules::MAX_HOLE_DRILL_NM).contains(&n)) => Ok(()),
+            Self::HoleDrillMin => Err("must be a hole drill minimum from 0 to 100000000 nanometers"),
+            Self::HoleDrillMax if value.as_i64().is_some_and(|n| (1..=board::rules::MAX_HOLE_DRILL_NM).contains(&n)) => Ok(()),
+            Self::HoleDrillMax => Err("must be a hole drill maximum from 1 to 100000000 nanometers"),
             Self::HeightArea => board::height::validate_area(value),
             Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -2954,7 +2962,12 @@ fn junction_revision(value: &Value) -> Option<u64> {
 
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
-const RULE_SET: Param = Param { required: true, name: "document", summary: "A complete pcbcraft-rule-set/1 document", kind: ParamKind::RuleSet };
+const RULE_SET: Param = Param {
+    required: true,
+    name: "document",
+    summary: "A complete pcbcraft-rule-set/1 document, or pcbcraft-rule-set/2 with drill or slot limits",
+    kind: ParamKind::RuleSet,
+};
 const RULE_SET_REMOVE_MISSING: Param = Param {
     required: false,
     name: "remove_missing",
@@ -6430,6 +6443,54 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::BoardRules,
             },
             Param {
+                name: "min_plated_drill_nm",
+                required: false,
+                summary: "Minimum plated circular pad drill diameter in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_drill_nm",
+                required: false,
+                summary: "Maximum plated circular pad drill diameter in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_plated_slot_width_nm",
+                required: false,
+                summary: "Minimum plated slot finished width in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_slot_width_nm",
+                required: false,
+                summary: "Maximum plated slot finished width in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_drill_nm",
+                required: false,
+                summary: "Minimum non-plated hole diameter in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_drill_nm",
+                required: false,
+                summary: "Maximum non-plated hole diameter in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_slot_width_nm",
+                required: false,
+                summary: "Minimum non-plated slot finished width in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_slot_width_nm",
+                required: false,
+                summary: "Maximum non-plated slot finished width in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
                 name: "hole_spacing",
                 required: false,
                 summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
@@ -6497,7 +6558,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: rule_set::EXPORT,
         title: "Export Rule Set",
-        summary: "Return a board's limits, the net classes and the scoped rules as one pcbcraft-rule-set/1 document to reuse on another project. Leaves out which nets are in a class. Edits nothing.",
+        summary: "Return a board's limits, the net classes and the scoped rules as one pcbcraft-rule-set/1 document (/2 with drill or slot limits) to reuse on another project. Leaves out which nets are in a class. Edits nothing.",
         params: &[
             BOARD,
             Param { name: "name", required: false, summary: "Name of the rule set; the project's name when omitted", kind: ParamKind::Text },
@@ -7274,6 +7335,54 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Request-local via limit; cannot weaken saved hard limits",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "min_plated_drill_nm",
+                required: false,
+                summary: "Request-local plated pad drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_drill_nm",
+                required: false,
+                summary: "Request-local plated pad drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_drill_nm",
+                required: false,
+                summary: "Request-local non-plated hole drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_drill_nm",
+                required: false,
+                summary: "Request-local non-plated hole drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
+                name: "min_non_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local non-plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local non-plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::HoleDrillMax,
             },
             Param {
                 name: "hole_to_hole_nm",

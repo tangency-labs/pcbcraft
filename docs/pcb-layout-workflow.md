@@ -225,6 +225,23 @@ the bottom of the view, whose **Zoom out**, **Zoom in** and **Fit** buttons act
 on this view only. See [3D board views and headless snapshots](pcb/board-3d-view.md)
 for CLI and headless MCP snapshot usage.
 
+On desktop, selection is shared with PCB Layout. Click a part in 3D to select its
+footprint in PCB Layout, so Properties and the schematic follow it as they do
+for a click on the board. Shift adds the part to the selection, Ctrl (Command
+on macOS) adds or removes it, and a click on empty space clears the selection.
+Parts selected in PCB Layout, or symbols selected in the schematic, are outlined
+in the 3D view of the same board, and they stay outlined after a move or an
+undo. Set **Preferences → Views → Follow selection** to **All views**, then
+change the selection in PCB Layout or the schematic to the offscreen part you
+want to see. The selection change, not the preference change, pans the 3D view
+without changing the zoom or orientation.
+Use **Zoom to Selection** in the navigation bar to frame the selected parts.
+Selecting is view state: it doesn't change the project or add an undo step.
+A part is picked by its 3D body, or by its pads when it shows no body. The board
+hides parts on the far side, so turn the board over (or hide **Substrate**) to
+pick a part on the back. Selecting from 3D needs PCB Layout for that board open
+in a pane.
+
 **Ray tracing** toggles live GPU path tracing. Orbit, pan, zoom and Fit work
 in both modes. The raster preview follows the camera during navigation.
 When the camera has been still for 650 ms, the viewer starts a new ray-traced

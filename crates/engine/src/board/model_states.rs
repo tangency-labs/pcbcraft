@@ -149,6 +149,8 @@ pub struct PlacedModel {
 #[derive(Clone, Copy)]
 pub struct ModelPlacement {
     row: usize,
+    /// The board placement this occurrence belongs to, addressed as `footprint-{id}`.
+    pub footprint: u64,
     pub position: super::Point,
     pub rotation: u16,
     pub bottom: bool,
@@ -160,7 +162,7 @@ pub struct ModelPlacement {
 }
 
 /// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ModelGroupKey(Reference, String, u64, bool, Option<SourceFrame>);
 
 impl ModelGroupKey {
@@ -310,6 +312,7 @@ impl Project {
             let package = part.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
             let placement = ModelPlacement {
                 row: rows.len(),
+                footprint: footprint.id,
                 position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
                 rotation: footprint.rotation,
                 bottom: footprint.bottom,
@@ -513,11 +516,12 @@ fn verdict(catalog: &Catalog, cache: &ReadCache, model: &PlacedModel) -> Verdict
     verdict
 }
 
-/// Run the STEP reader on verified bytes. A partial read is never used: one refused solid makes
+/// Run the STEP reader of the 3D views on verified bytes, which may fit an edge trim within the
+/// file's tolerance. A partial read is never used: one refused solid makes
 /// the whole model `unreadable`, and the reason names each refused entity.
 fn read(bytes: &[u8]) -> Verdict {
     let unreadable = |reason: String| Verdict { state: State::Unreadable, reason: Some(reason) };
-    match pcbcraft_geometry::read_step(bytes) {
+    match pcbcraft_geometry::read_step_preview(bytes) {
         Err(error) if error.code() == pcbcraft_geometry::ErrorCode::KernelUnavailable => Verdict { state: State::KernelUnavailable, reason: None },
         Err(error) => unreadable(error.to_string()),
         Ok(read) if !read.refused.is_empty() => {
@@ -532,6 +536,13 @@ fn read(bytes: &[u8]) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pin cut at an angle has an elliptic edge on its side, which the 3D views can show.
+    #[test]
+    fn a_model_the_3d_views_can_show_is_bound() {
+        let verdict = read(include_bytes!("../../../geometry/tests/fixtures/step-fitted/slanted_pin.step"));
+        assert!(matches!(verdict.state, State::Bound), "{:?}", verdict.reason);
+    }
 
     #[test]
     fn read_groups_distinguish_origin_declared_size_and_source_frame() {

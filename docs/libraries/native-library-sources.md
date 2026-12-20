@@ -898,7 +898,10 @@ It takes the destination `documents` (including `library.json`, as for
   solid, or one with any refused solid is refused. Any refused solid is
   reported first: the error counts them and names the first refused entity
   and its geometry code. Only a file with no solid and no refused solid
-  reports that it contains no solid.
+  reports that it contains no solid. This is the reader the 3D views use, so a
+  solid with an edge it can fit to a surface within the accuracy the file states,
+  such as a pin cut at an angle, is accepted. A file that states a very fine
+  accuracy can [still be refused](../design/geometry-kernel.md#known-limits-and-open-work).
 - **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
   for other publications, needs a `base_revision` no older than the latest
   revision, or `allow_older`. Content identical to the latest revision is refused
