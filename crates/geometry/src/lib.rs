@@ -19,13 +19,13 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod distance;
 mod guard;
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
 mod kernel;
 #[cfg(all(target_arch = "wasm32", not(feature = "wasm-kernel")))]
 #[path = "kernel_unavailable.rs"]
 mod kernel;
-pub mod distance;
 pub mod planar;
 pub mod substrate;
 
