@@ -630,6 +630,8 @@ pub struct PcbApp {
     remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
+    /// The refusal last shown in the status bar, in the display units.
+    status_text: status_text::Cache,
     duplicate_notice: annotation_review::DuplicateNotice,
     preferences: Preferences,
     keymap: keymap::Keymap,
@@ -2601,7 +2603,11 @@ impl PcbApp {
                     if self.views.active.board.dimension.offered(&message) {
                         add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
                     }
-                    ui.label(shell::error(status_text::in_units(&message, message_unit)));
+                    let session = &self.session;
+                    let shown = self.status_text.get(&message, message_unit, session.revision(), || {
+                        session.project().map(|project| project.net_identity_names().into_values().collect()).unwrap_or_default()
+                    });
+                    ui.label(shell::error(shown));
                     if let Some(notice) = &self.file_notice {
                         ui.label(dim(notice.as_str()));
                     }
