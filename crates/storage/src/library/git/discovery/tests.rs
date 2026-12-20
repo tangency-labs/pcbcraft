@@ -25,8 +25,9 @@ fn discovery_large_library_preview_peak_and_revision_choices() -> Result<(), Str
     write("second/library.json", &manifest.replace("Native Parts Demo", "Other parts"))?;
     // Thirty distinct, nearly 1 MiB native documents. Preview must not retain even one copy of the set.
     for i in 0..30 {
-        let item = symbol.replace("\"resistor\"", &format!("\"resistor-{i}\""));
-        write(&format!("first/symbols/resistor-{i}.json"), &format!("{item:<1048000}"))?;
+        let mut item = symbol.replace("\"resistor\"", &format!("\"resistor-{i}\""));
+        item.extend(std::iter::repeat_n(' ', 1_048_000 - item.len()));
+        write(&format!("first/symbols/resistor-{i}.json"), &item)?;
     }
     git.run(&["add", "-f", "first", "second"], 1024)?;
     let bytes = git.run(&["write-tree"], 128)?;

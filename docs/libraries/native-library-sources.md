@@ -39,24 +39,25 @@ including beside a Symbol Editor. Like definition editor panes, Library panes
 are runtime workspaces excluded from saved project arrangements.
 
 **Add library** opens a native library folder or a `pcbcraft-library-bundle/1` bundle.
-On desktop, **Add connection +** beside **Add library** opens a provider choice
-(currently **Git** only) and walks through the shared connection setup flow:
-choose provider, enter provider fields, test and preview before saving, then
-**Save** or **Cancel**.
-
-To connect a Git library, go to **Parts Library → Add connection + → Git** and
-enter a credential-free HTTPS repository URL or absolute repository path,
-`refs/heads/main` or `refs/tags/release` (substitute your branch or tag), and the
-optional subfolder containing `library.json`. Private repositories need no release
-or index. Install Git and configure authentication in your environment first;
+On desktop, click **+** beside **Sources** in the Library Browser, or use
+**Add connection** beside **Add library** on the ribbon. Choose **Git**.
+Paste a credential-free HTTPS URL or absolute path and choose **Test & preview**,
+or **Browse…** to a local repository. Private repositories need no release or
+index. Install Git and configure authentication in your environment first;
 terminal prompts are disabled. Git URL rewrites are refused; use the destination
-address directly. HTTPS certificate verification is required. **Test & preview**
-resolves the selection to an immutable commit, validates the library against the
-current catalog and shows the library name, origin, resolved revision, any errors
-and which origin details travel with a shared project (including a local path if
-you choose one) before you **Save**. Validation errors keep your entries so you
-can edit them, and **Cancel** leaves existing sources unchanged. Never put secrets
-in the address.
+address directly. HTTPS certificate verification is required.
+
+The picker starts at the repository's default branch and looks for `library.json`.
+One library opens directly in preview. For several, choose by name and path.
+Use **Revision** to change branch or tag, or **Back → Advanced** for a manual
+ref (`refs/heads/main` or `refs/tags/release`) and optional subfolder. Preview
+reads manifests, not item records. It shows the name, origin, path, commit and
+what travels with a shared project (including a local path if used).
+
+**Connect** fetches the selected library, checks the revision, validates the
+records against the catalog and verifies the offline snapshot before registration.
+If the revision changed, preview again. Errors keep your inputs for correction;
+**Cancel** leaves existing sources unchanged. Never put secrets in the address.
 
 The Library workspace and Parts Catalog read the same verified native records.
 After saving, selecting the Git connection in **Parts Library** shows its origin,
