@@ -32081,15 +32081,122 @@
     "project.compare_netlist": {
       "params": {
         "additionalProperties": false,
+        "if": {
+          "required": [
+            "pin_map"
+          ]
+        },
+        "oneOf": [
+          {
+            "required": [
+              "netlist"
+            ]
+          },
+          {
+            "required": [
+              "inputs"
+            ]
+          }
+        ],
         "properties": {
+          "inputs": {
+            "items": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "open"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "netlist": {
+                      "maxLength": 8388608,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "netlist"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          },
           "netlist": {
             "maxLength": 8388608,
             "type": "string"
+          },
+          "pin_map": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "reference": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "part": {
+                      "type": "string"
+                    },
+                    "terminal": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "part",
+                    "terminal"
+                  ],
+                  "type": "object"
+                },
+                "twin": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "part": {
+                      "type": "string"
+                    },
+                    "terminal": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "part",
+                    "terminal"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "reference",
+                "twin"
+              ],
+              "type": "object"
+            },
+            "maxItems": 16384,
+            "minItems": 1,
+            "type": "array"
+          },
+          "report": {
+            "enum": [
+              "summary",
+              "full"
+            ],
+            "type": "string"
           }
         },
-        "required": [
-          "netlist"
-        ],
+        "required": [],
+        "then": {
+          "properties": {
+            "inputs": {
+              "maxItems": 2
+            },
+            "report": {
+              "const": "summary"
+            }
+          }
+        },
         "type": "object"
       }
     },

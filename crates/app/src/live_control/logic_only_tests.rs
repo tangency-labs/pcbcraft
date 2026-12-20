@@ -45,6 +45,29 @@ fn logic_only_pass_answers_edits_and_refuses_ui_input() {
     assert_eq!(app.session.revision(), revision + 1);
 }
 
+/// A netlist comparison asked for while hidden runs on its worker and is answered without a
+/// painted frame, leaving the project unchanged and the comparison slot free for the next one.
+#[test]
+fn logic_only_pass_answers_deferred_netlist_comparison() {
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let revision = app.session.revision();
+    app.session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+
+    let revision = app.session.revision();
+    let before = app.session.snapshot().unwrap();
+    for _ in 0..2 {
+        let answer = execute_unpainted(&mut app, &ctx, pcbcraft_engine::netlist::COMPARE_NETLIST, json!({"inputs":["open","open"]})).unwrap();
+        assert_eq!(answer["comparison"]["matches"], true, "{answer}");
+        assert_eq!(answer["revision"], revision, "{answer}");
+        assert!(!app.remote_netlist_comparison.busy());
+    }
+    assert_eq!(app.session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+}
+
 /// Tick only logic-only passes until `done`, as eframe does for a hidden window.
 fn tick_unpainted(app: &mut PcbApp, ctx: &egui::Context, done: impl Fn(&PcbApp) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);

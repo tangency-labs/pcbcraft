@@ -784,6 +784,46 @@ fn read_only_sessions_compare_a_netlist_without_changing_the_project() {
     assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
 }
 
+/// Read-only sessions also support multi-input and full-tree comparisons without altering the
+/// revision, snapshot or encoded project documents, and refuse invalid input combinations.
+#[test]
+fn read_only_sessions_compare_inputs_and_full_without_changing_the_project() {
+    let project = fixture().snapshot().unwrap();
+    let documents = encode_documents(project.clone()).unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let before = reader.inspect();
+    let revision = reader.revision();
+    let exported = reader.execute(netlist::EXPORT_NETLIST, &json!({})).unwrap();
+    let text = exported["netlist"]["files"][0]["contents"].clone();
+    let params = json!({"inputs":["open",{"netlist":text}],"report":"full"});
+
+    let result = reader.execute(netlist::COMPARE_NETLIST, &params).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(result["revision"], json!(revision));
+    assert_eq!(result["comparison"]["matches"], true);
+    assert_eq!(result["comparison"]["identical"], true);
+    assert_eq!(result["comparison"]["comparisons"].as_array().unwrap().len(), 1);
+    assert!(result["comparison"]["nets"].is_array());
+    assert_eq!(reader.apply(netlist::COMPARE_NETLIST, &params).unwrap(), revision);
+
+    let doc: Value = serde_json::from_str(text.as_str().unwrap()).unwrap();
+    let part = doc["components"][0]["id"].as_str().unwrap();
+    let term = doc["components"][0]["terminals"][0]["terminal"].as_str().unwrap();
+    let twin_params =
+        json!({"inputs":["open",{"netlist":text}],"pin_map":[{"reference":{"part":part,"terminal":term},"twin":{"part":part,"terminal":term}}]});
+    let twin = reader.execute(netlist::COMPARE_NETLIST, &twin_params).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(twin["comparison"]["matches"], true);
+    assert_eq!(reader.apply(netlist::COMPARE_NETLIST, &twin_params).unwrap(), revision);
+
+    let both = json!({"netlist":text,"inputs":["open","open"]});
+    assert!(reader.execute(netlist::COMPARE_NETLIST, &both).is_err());
+    assert!(reader.execute(netlist::COMPARE_NETLIST, &json!({})).is_err());
+    assert_eq!(reader.revision(), revision);
+    assert_eq!(reader.inspect(), before);
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
 /// Library checks only report findings, so a read-only session runs them like an unrestricted
 /// one: the report agrees, carries no documents to write and leaves the project untouched.
 #[test]
