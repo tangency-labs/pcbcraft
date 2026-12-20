@@ -16,9 +16,18 @@ use serde_json::{Value, json};
 /// Shown when a placed castellated pad is inspected read-only because overrides are unsupported.
 pub(super) const CASTELLATED_OVERRIDE_NOTICE: &str = "Board-local pad overrides do not support castellated pads.";
 
+/// Unapplied fields of a selected pad, with the properties and the revision they were typed over.
+#[derive(Clone)]
+struct Staged {
+    revision: u64,
+    base: RectPad,
+    draft: RectPad,
+}
+
 /// Edit the selected pad: its board-local properties are staged until Apply or Reset, and its
-/// test point changes at once, also on a locked part, keeping what is staged. Returns the
-/// command and its parameters, without board and revision.
+/// test point changes at once, also on a locked part. An edit that leaves the pad's own
+/// properties alone, such as a mark, keeps what is staged; any other change of the pad drops it.
+/// Returns the command and its parameters, without board and revision.
 pub(super) fn placed(
     ui: &mut Ui,
     board: BoardView<'_>,
@@ -36,10 +45,11 @@ pub(super) fn placed(
     let mut draft = if castellated {
         auth.effective.clone()
     } else {
-        // One ahead: the engine refused a mark that the staged fields had moved on for.
-        ui.data_mut(|data| data.get_temp::<(u64, RectPad)>(id))
-            .filter(|(captured, _)| *captured == revision || *captured == revision + 1)
-            .map_or_else(|| auth.effective.clone(), |(_, pad)| pad)
+        // The staged fields were shown one edit ago at most, and that edit left the pad itself
+        // alone: a test point mark, from here or from the context menu.
+        ui.data_mut(|data| data.get_temp::<Staged>(id))
+            .filter(|staged| (staged.revision..=staged.revision + 1).contains(&revision) && staged.base == *auth.effective)
+            .map_or_else(|| auth.effective.clone(), |staged| staged.draft)
     };
     let placement = board.footprint(footprint)?;
     let layers = layer_choices(board, placement.bottom);
@@ -75,9 +85,7 @@ pub(super) fn placed(
     if draft != *auth.effective {
         crate::board_panels::mark_property_edit(ui);
     }
-    // The mark makes the next revision, which the staged fields move on to.
-    let staged_at = if mark.is_some() { revision + 1 } else { revision };
-    ui.data_mut(|data| data.insert_temp(id, (staged_at, draft)));
+    ui.data_mut(|data| data.insert_temp(id, Staged { revision, base: auth.effective.clone(), draft }));
     mark.map(|params| (pcbcraft_engine::SET_TEST_POINT, params))
         .or_else(|| action.map(|params| (pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES, params)))
 }

@@ -35,7 +35,9 @@ enters the project or undo. Live MCP sets it with `view.set_test_point_visibilit
 
 Right-click a pad or via and choose **Mark as Test Point**. It is marked for testing the
 assembled board, on a side where the solder mask leaves its copper open. If both sides are open,
-the side of the active layer is used, or the bottom. **Remove Test Point** clears the mark; a
+the side of the active layer is used, or the bottom. If the solder mask covers both, as on a tented
+via, the mark still goes on a side with copper, and Properties says that it has no open copper.
+**Remove Test Point** clears the mark; a
 pad or via marked for both tests has one Remove row for each.
 
 To choose the test and the side, select one via, or one pad with the **Pads** selection filter

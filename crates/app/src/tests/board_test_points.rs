@@ -349,3 +349,98 @@ fn the_form_counts_kept_and_new_points_per_net() {
     click(&mut h, "Mark Test Points");
     assert_eq!(marked(&h), 2, "the mark set by hand stays");
 }
+
+/// A pad with its own land on the marked side is ringed round that land, at its center.
+#[test]
+fn a_ring_follows_the_land_of_the_marked_side() {
+    use pcbcraft_engine::{
+        board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+        schematic::Point,
+    };
+    let mut h = open_board();
+    let (pad, center) = first_pad(&h);
+    show_point(&mut h, center);
+    set_mark(&mut h, &pad, json!("top"));
+    let ring = |h: &Harness<'_, PcbApp>| {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        let stroke = pcbcraft_chrome::board::test_point_stroke();
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| shape.clip_rect == canvas)
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.stroke == stroke => Some((circle.center, circle.radius)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (_, before) = ring(&h);
+
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let mut properties = board.pad_properties(pad["footprint"].as_str().unwrap(), "1").unwrap().effective.clone();
+    let mut geometry = properties.land();
+    geometry.width_nm *= 2;
+    geometry.height_nm *= 2;
+    let offset = Point { x_nm: 60_000, y_nm: 0 };
+    properties.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land: OffsetLand { geometry, offset } } }],
+        ..PadStack::default()
+    }));
+    edit(&mut h, SET_PAD_PROPERTIES, json!({"footprint":pad["footprint"],"pad":"1","properties":properties}));
+    h.run();
+    let (at, after) = ring(&h);
+    let expected = on_screen(&h, Point { x_nm: center.x_nm + offset.x_nm, y_nm: center.y_nm });
+    assert!(at.distance(expected) < 0.5, "{at:?} instead of {expected:?}");
+    assert!(after > before * 1.2, "{after} after {before}");
+}
+
+/// Fields typed for a pad but not applied stay when the context menu marks that pad and when a mark
+/// is refused, and go when the pad's own properties change.
+#[test]
+fn a_mark_keeps_the_unapplied_fields_of_its_pad() {
+    use pcbcraft_engine::board::{
+        Pad,
+        correspondence::{PadTarget, Source},
+        padstack::SET_PAD_PROPERTIES,
+    };
+    let mut h = open_board();
+    let (pad, center) = first_pad(&h);
+    show_point(&mut h, center);
+    let footprint = pad["footprint"].as_str().unwrap().to_owned();
+    let target = h.state().views.active.board.target.unwrap();
+    let source = Source::Pad(PadTarget { board: target, pad: Pad::parse(&footprint, "1").unwrap().on_board(target.board) });
+    let view = h.state().views.active.id();
+    h.state_mut().views.active.filters.pads = true;
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.state_mut().select_inspection(view, vec![source], "replace").unwrap();
+    h.run();
+    let staged = |h: &Harness<'_, PcbApp>| !h.get_by_role_and_label(egui::accesskit::Role::Button, "Apply").accesskit_node().is_disabled();
+    assert!(!staged(&h));
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Width").click();
+    h.run();
+    h.event(egui::Event::Text("0.71".into()));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(staged(&h), "the width is typed but not applied");
+
+    right_click(&mut h, center);
+    click(&mut h, "Mark as Test Point");
+    h.run();
+    assert_eq!((h.state().message.clone(), marked(&h)), (None, 1));
+    assert!(staged(&h), "the mark left the typed width alone");
+
+    let revision = h.state().session.revision();
+    let refused = json!({"board":target.board,"target":pad,"purpose":"assembly","sides":"bottom","expected_revision":revision});
+    h.state_mut().run(pcbcraft_engine::SET_TEST_POINT, &refused);
+    h.run();
+    assert!(h.state().message.is_some() && h.state().session.revision() == revision);
+    assert!(staged(&h), "a refused mark changes nothing");
+
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let mut properties = board.pad_properties(&footprint, "1").unwrap().effective.clone();
+    properties.width_nm += 20_000;
+    edit(&mut h, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"1","properties":properties}));
+    h.run();
+    assert!(!staged(&h), "another change of the pad drops the typed width");
+}
