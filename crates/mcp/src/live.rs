@@ -78,6 +78,9 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
 /// report. Keep the transport limit out of desktop file saves and headless commands.
 fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
     let guidance = match id {
+        pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES => {
+            "Part-group candidate preview exceeds the live reply limit; use a narrower field value pattern."
+        }
         pcbcraft_engine::board::fill::INSPECT_FILL => {
             "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`."
         }
@@ -707,7 +710,16 @@ pub fn call_editor_with_package_commit_timed(
     call_editor_with_commit_limit_timed(editor, request, MAX_REPLY_BYTES, timing, authorize)
 }
 
-fn call_editor_with_commit_limit(
+/// Answer one live request by its method: the command catalog, project and editor inspection, or
+/// one command. `engine.execute` refuses headless-only commands and those the editor has
+/// disabled, then runs the rest through the editor session, the window or the UI queue.
+/// `authorize` runs just before an edit that needs the host's consent is committed.
+///
+/// `reply_limit` is the largest reply in bytes for commands that check it before they commit;
+/// beyond it they fail and leave the project as it was. The netlist, Specctra and IPC-2581
+/// exports and the netlist comparison fail with their own message when their file is too large for
+/// a live reply. An unknown method is an invalid request.
+pub(crate) fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -731,7 +743,9 @@ fn call_editor_with_commit_limit(
             }
             Ok(Value::Array(commands))
         }
-        "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => call_session(editor.session(), method, params),
+        "project.inspect" | "project.inspect_page" | "project.cross_probe" | "project.resolve_counterparts" => {
+            call_session(editor.session(), method, params)
+        }
         "editor.inspect" => Ok(editor.inspect()),
         "engine.execute" => {
             let id = command_id(params)?;
@@ -828,7 +842,9 @@ fn call_editor_with_commit_limit(
                 return match id {
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => board_netlist_reply(result),
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => specctra_dsn_reply(result),
+                    pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => ipc2581_reply(result),
                     pcbcraft_engine::netlist::COMPARE_NETLIST => comparison_netlist_reply(result),
+                    pcbcraft_engine::board::dxf::EXPORT_DXF => dxf_reply(result),
                     _ => Ok(result),
                 };
             }
@@ -842,7 +858,7 @@ fn call_editor_with_commit_limit(
 
 /// Timed counterpart to [`call_editor_with_commit_limit`] used only when live timing is active.
 #[cfg(not(target_arch = "wasm32"))]
-fn call_editor_with_commit_limit_timed(
+pub(crate) fn call_editor_with_commit_limit_timed(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -879,7 +895,7 @@ fn call_editor_with_commit_limit_timed(
             }
             Ok(Value::Array(commands))
         }
-        "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => {
+        "project.inspect" | "project.inspect_page" | "project.cross_probe" | "project.resolve_counterparts" => {
             timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
             call_session_timed(editor.session(), method, params, timing)
         }
@@ -1072,7 +1088,12 @@ fn call_editor_with_commit_limit_timed(
                         ));
                     }
                 }
-                if matches!(id, pcbcraft_engine::board::fill::INSPECT_FILL | pcbcraft_engine::schematic_pdf::EXPORT_PDF) {
+                if matches!(
+                    id,
+                    pcbcraft_engine::board::fill::INSPECT_FILL
+                        | pcbcraft_engine::schematic_pdf::EXPORT_PDF
+                        | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
+                ) {
                     let size_start = Instant::now();
                     let checked = check_report_reply_size(id, request, &result, reply_limit);
                     timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
@@ -1085,9 +1106,21 @@ fn call_editor_with_commit_limit_timed(
                         timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                         checked
                     }
+                    pcbcraft_engine::board::dxf::EXPORT_DXF => {
+                        let size_start = Instant::now();
+                        let checked = dxf_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => {
                         let size_start = Instant::now();
                         let checked = specctra_dsn_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
+                    pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => {
+                        let size_start = Instant::now();
+                        let checked = ipc2581_reply(result);
                         timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                         checked
                     }
@@ -1135,12 +1168,28 @@ fn board_netlist_reply(result: Value) -> Result<Value, Failure> {
     )
 }
 
+/// Cap the live DXF reply using the same budget as a board export.
+fn dxf_reply(result: Value) -> Result<Value, Failure> {
+    bounded_netlist_reply(
+        result,
+        "DXF export reply exceeds the live editor's 16 MiB limit. Choose fewer layers, or save the project and run pcb.export_dxf in a headless session.",
+    )
+}
+
 /// Cap the live Specctra design reply with the board netlist's budget and point to the
 /// headless export for a design too large for the live editor.
 fn specctra_dsn_reply(result: Value) -> Result<Value, Failure> {
     bounded_netlist_reply(
         result,
         "Specctra design reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_specctra_dsn in a headless session.",
+    )
+}
+
+/// Cap the live IPC-2581 reply with the same budget and point to the headless export.
+fn ipc2581_reply(result: Value) -> Result<Value, Failure> {
+    bounded_netlist_reply(
+        result,
+        "IPC-2581 reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_ipc2581 in a headless session.",
     )
 }
 

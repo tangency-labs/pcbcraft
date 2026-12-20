@@ -374,12 +374,13 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
         priority: 19,
         connection: Connection::Solid,
         min_unconnected_island_area_nm2: 0,
-        min_width_nm: 0,
+        min_width_nm: pcbcraft_engine::board::zones::DEFAULT_MIN_WIDTH_NM,
         remove_unconnected_islands: true,
         clearance_nm: Some(350_001),
         thermal_gap_nm: 508_000,
         spoke_width_nm: 275_000,
         min_island_area_nm2: 999_999_999_999_999_999,
+        hatch: None,
     };
     let args = json!({"board":f.board,"layer":layer,"expected_revision":revision,"options":options});
     let expected: PlaneZoneReview = serde_json::from_value(rpc(&mut h, PREVIEW_PLANE_ZONE, args.clone()).unwrap()).unwrap();
@@ -430,6 +431,8 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
     preview_click(&mut h);
     let clearance = units::edit_label(350_001, h.state().preferences.units);
     h.get_by_label(&format!("Priority 19 · Solid connection · Clearance: {clearance}"));
+    let width = units::edit_label(pcbcraft_engine::board::zones::DEFAULT_MIN_WIDTH_NM, h.state().preferences.units);
+    h.get_by_label(&format!("Minimum copper width: {width}"));
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     replace_option(&mut h, "priority", "Priority", "1001");

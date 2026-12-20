@@ -559,6 +559,32 @@ fn journal_with(dir: &Path, edits: usize) -> (EditJournal, Vec<Documents>) {
     (journal, states)
 }
 
+/// Packing and matching checksums alone do not prove a project will open on restart.
+#[test]
+fn only_loadable_matching_snapshots_replace_the_recorded_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut journal, states) = journal_with(dir.path(), 1);
+    let snapshot = entry_file(dir.path(), "entry", "pc");
+    let log = entry_file(dir.path(), "entry", "journal");
+    let original = (fs::read(&snapshot).unwrap(), fs::read(&log).unwrap());
+    let mut invalid = states[1].clone();
+    invalid.insert(pcbcraft_engine::persistence::ENTRY_POINT.to_owned(), b"{}".to_vec());
+    let packed = encode_packed_documents(invalid.clone()).unwrap();
+    assert!(journal.rebase_packed(invalid, &packed).is_err());
+    let valid = encode_packed_documents(states[1].clone()).unwrap();
+    assert!(journal.rebase_packed(states[0].clone(), &valid).is_err());
+    assert!(journal.rebase_packed(states[1].clone(), &valid[..valid.len() / 2]).is_err());
+    assert_eq!((fs::read(&snapshot).unwrap(), fs::read(&log).unwrap()), original);
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert_eq!(recovered.commands.len(), 1);
+
+    journal.rebase_packed(states[1].clone(), &valid).unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert!(recovered.commands.is_empty());
+}
+
 /// A record cut short by a crash is dropped and the edits before it are kept.
 #[test]
 fn a_torn_last_record_is_dropped() {
@@ -1405,7 +1431,7 @@ fn retention_header_probe_rejects_oversized_declared_length() {
     for declared in [u32::try_from(MAX_HEADER_BYTES + 1).unwrap(), u32::MAX] {
         let mut prefix = MAGIC.to_vec();
         prefix.extend_from_slice(&declared.to_le_bytes());
-        let err = read_recovery_header_from(HeaderOnlyReader { prefix, pos: 0 }).err().expect("oversized header must fail");
+        let err = read_recovery_header_from(HeaderOnlyReader { prefix, pos: 0 }).expect_err("oversized header must fail");
         assert_eq!(err, "record exceeds its size limit");
     }
 

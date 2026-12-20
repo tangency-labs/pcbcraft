@@ -70,7 +70,7 @@ impl Edit {
                 json!({"board":board,"expected_revision":expected_revision,"footprint":footprint,
                     "x_nm":pose.position.x_nm,"y_nm":pose.position.y_nm,"rotation":pose.rotation,"side":if pose.bottom {"back"} else {"front"}}),
             )),
-            Fields::Pad { original, pad, .. } if original != pad => Some((
+            Fields::Pad { original, default, pad, .. } if !default.castellated && !pad.castellated && original != pad => Some((
                 pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES,
                 json!({"board":board,"expected_revision":expected_revision,"footprint":footprint,"pad":pad.number,"properties":pad}),
             )),
@@ -115,7 +115,9 @@ impl PcbApp {
         let Some(board) = project.board_view(edit.board) else { return };
         let Some(footprint) = board.footprint(&edit.footprint) else { return };
         let current = view.accepts(edit.source, &self.session);
-        let can_edit = current && !footprint.locked && !self.files.busy() && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
+        let castellated = matches!(&edit.fields, Fields::Pad { default, pad, .. } if default.castellated || pad.castellated);
+        let can_edit =
+            current && !footprint.locked && !castellated && !self.files.busy() && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
         let unit = self.preferences.units;
         let handle = edit.handle();
         let mut apply = false;
@@ -146,11 +148,11 @@ impl PcbApp {
                         if roomy {
                             ui.columns(2, |columns| {
                                 columns[0].add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
-                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board.setup(), *pose);
+                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board, *pose);
                             });
                         } else {
                             ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
-                            footprint_preview(ui, footprint.clone(), edit.source, board.setup(), *pose);
+                            footprint_preview(ui, footprint.clone(), edit.source, board, *pose);
                         }
                         if !crate::IN_BROWSER {
                             edit_model = pcbcraft_chrome::controls::named_button(
@@ -201,6 +203,8 @@ impl PcbApp {
                     ui.label(shell::error(error));
                 } else if footprint.locked {
                     ui.label(shell::dim("Footprint is locked."));
+                } else if castellated {
+                    ui.label(shell::dim(pad_properties::CASTELLATED_OVERRIDE_NOTICE));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let apply_button = ui.add_enabled(can_edit && edit.edit().is_some(), controls::action("Apply", true));
@@ -369,10 +373,10 @@ fn footprint_preview(
     ui: &mut Ui,
     mut footprint: FootprintView<'_>,
     source: ViewInput,
-    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    board: pcbcraft_engine::board::view::BoardView<'_>,
     pose: Pose,
 ) {
-    crate::board_canvas::preview_footprint(&mut footprint, source, setup, pose.position, pose.rotation, pose.bottom);
+    crate::board_canvas::preview_footprint(&mut footprint, source, board, pose.position, pose.rotation, pose.bottom);
     let points = footprint
         .pads
         .iter()

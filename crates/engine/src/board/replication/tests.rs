@@ -496,7 +496,7 @@ fn contract_schema_matches_source_block_limit() {
 
 /// Author `channels` copies of the R/R/R channel through production commands, with labels on
 /// terminals instead of wires. `odd_last` leaves the last channel's 1k part off its node.
-fn fixture(channels: usize, odd_last: bool, accept: bool) -> Session {
+pub(super) fn fixture(channels: usize, odd_last: bool, accept: bool) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     for index in 0..channels * 3 {
@@ -551,7 +551,7 @@ fn fixture(channels: usize, odd_last: bool, accept: bool) -> Session {
 }
 
 /// Placed footprint IDs in reference order R1, R2, ...
-fn footprints(session: &Session) -> Vec<String> {
+pub(super) fn footprints(session: &Session) -> Vec<String> {
     let project = session.project().unwrap();
     project
         .symbols

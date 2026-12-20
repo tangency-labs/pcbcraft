@@ -71,6 +71,11 @@ Name: `hammerstad_jensen_1980_coated_v1`.
   [#257](https://github.com/tangency-labs/pcbcraft/issues/257) (data branch
   `Warmbird/pcbcraft@878bb70f`). The tests reproduce that reference script's
   values to rounding.
+- Thick copper on thin dielectric (t/h 0.2 to 0.4) was checked against an
+  independent 2-D quasi-static FEM grid over the same axes, posted on
+  [#1657](https://github.com/tangency-labs/pcbcraft/issues/1657) (data branch
+  `ed1pl1/pcbcraft@823ef5a9`). At t/h 0.125 that solver
+  reproduces the #257 FEM to 0.023% on all 108 shared points.
 
 The estimate is quasi-static. It does not change with frequency and has no
 dispersion or loss. It assumes one rectangular trace over an unbroken reference
@@ -81,29 +86,44 @@ impedance on the board. The delay is `√εeff / c0`, about 3.336 ps/mm times
 
 ### Validated scope
 
-The estimate runs only inside the box the FEM grid samples. A section outside
+The estimate runs only inside the box the FEM grids sample. A section outside
 it gives `status: "unsupported"` with a reason for each axis it leaves, and no
 impedance:
 
 | Quantity | Range |
 | --- | --- |
 | `w / h` | 1 to 3 |
-| `t / h` | 0.02 to 0.125 |
+| `t / h` | 0.02 to 0.4 |
 | `c / h` (covered) | 0.05 to 0.25 |
 | Substrate Dk | 3.5 to 4.8 |
 | Cover Dk | 3.0 to 4.2 |
 
+A trace over a [hatched zone](copper-zone-outlines.md#hatched-fill) on the next
+copper layer is `unsupported`, because that plane has openings. For a trace that
+is not drawn yet, this applies when every zone on that layer is hatched.
+
 A trace on an inner layer is `unsupported` because it is stripline. With a
 `target` it still reports the undecided `band` described below.
 
-Over the 324 grid points in this box, the largest deviation from the FEM
-reference was +2.0% with a cover and 0.14% without one. These figures come from
+Over the 648 grid points in this box, the largest deviation from the FEM
+reference was +2.45% with a cover and 0.22% without one. The largest coated
+deviations are at w/h 1, where they grow with t/h from +1.97% at 0.125 to
++2.45% at 0.4; at w/h 1.5 and above they stay within 1.3%. These figures come from
 sampled points, not a proven bound over the whole box. The estimate applies no
 error bound by default.
 
 ## Report
 
-`impedance` carries:
+Both commands return `{revision, impedance}`. The report includes `version`,
+`board`, `status`, `reasons` and `method`, with `estimate` only for a numeric
+answer. An unsupported inner-layer `pcb.estimate_impedance` report omits `inputs`.
+The report-level `width_nm` and `band` below are estimate-specific.
+`pcb.calculate_impedance` puts trial dimensions in `trial`, adds `qualified`
+and `external` states and reports `missing_inputs` for missing data. Unsupported
+stack geometry yields no `cross_section`; an unsupported method for a complete
+section returns that section for reuse.
+
+For `pcb.estimate_impedance` specifically, `impedance` can carry:
 
 - `status`: `estimated`, `missing_input` or `unsupported`, with `reasons`.
 - `width_nm`: the trace width as `{value, source}`, where `source` is `track`
