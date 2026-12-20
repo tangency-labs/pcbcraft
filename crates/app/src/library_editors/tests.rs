@@ -1414,6 +1414,10 @@ fn library_detach_dock_and_host_retirement_keep_the_document_owned() {
     let document = h.state().library_editors.active.unwrap();
     let original = h.state().views.active.id();
     let ctx = Context::default();
+    // Only an edited starter asks before it is closed with the last host.
+    let session = &mut h.state_mut().library_editors.documents.get_mut(&document).unwrap().session;
+    session.execute(session.revision(), Action::Delete { objects: vec![1] }).unwrap();
+    h.run();
     let snapshot = h.state().library_editors.documents[&document].session.snapshot();
     h.state_mut().run_window_command(&ctx, "view.detach", &json!({"view":original.0})).unwrap();
     h.run();
