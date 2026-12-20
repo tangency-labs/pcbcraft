@@ -311,11 +311,7 @@ impl PcbApp {
                         if let (Some(footprint), Some(number)) = (address["footprint"].as_str(), address["pad"].as_str())
                             && target.pad_properties(footprint, number).is_some()
                         {
-                            if let Some(params) =
-                                crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, revision, settings_enabled)
-                            {
-                                copper_edit = Some((pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES, params));
-                            }
+                            copper_edit = crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, settings_enabled);
                             return;
                         }
                     }
@@ -520,6 +516,16 @@ impl PcbApp {
                         }
                         items => property(ui, "Selected footprints", &items.len().to_string()),
                     });
+                    if selected.is_empty()
+                        && let Some(via) = properties::sole_via(target, &state.tracks.selected)
+                    {
+                        let enabled = settings_enabled && !state.tracks.committing();
+                        let object = crate::board_test_points::marks::Object::Via(via);
+                        let field = |ui: &mut Ui| crate::board_test_points::marks::field(ui, view_id, &object, target, &[]);
+                        let mark = ui.add_enabled_ui(enabled, field).inner.map(|params| (pcbcraft_engine::SET_TEST_POINT, params));
+                        // A size committed earlier in this frame is published first.
+                        copper_edit = copper_edit.take().or(mark);
+                    }
                     if names_pending {
                         property(ui, "Net names", "Schematic update pending");
                     }

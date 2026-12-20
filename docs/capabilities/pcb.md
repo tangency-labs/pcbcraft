@@ -432,11 +432,15 @@
   save/reopen.
 - [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias
   (Manufacture › **Test Points** or `pcb.choose_test_points`),
-  with limits for probe spacing, land size, parts and the board edge.
+  with limits for probe spacing, land size, parts and the board edge, and the kept and new points
+  of each net.
+- [Rings round marked pads and vias](../pcb/test-points.md#see-the-marked-points) in PCB Layout,
+  shown or hidden per view, and [manual marks](../pcb/test-points.md#mark-a-single-pad-or-via)
+  from Properties and the canvas context menu.
 
 ### Remaining scope
 
-- No fixture report, check of hand-marked points, variant filtering, or editor controls to mark or clear a single pad or via yet.
+- No fixture report, check of hand-marked points against the probe limits, or variant filtering yet.
 
 ## Footprint locks
 

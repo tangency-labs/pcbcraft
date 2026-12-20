@@ -42876,6 +42876,26 @@
       },
       "scope": "window"
     },
+    "view.set_test_point_visibility": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "visible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "view",
+          "visible"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.set_workspace": {
       "params": {
         "additionalProperties": false,
