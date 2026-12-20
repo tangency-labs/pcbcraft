@@ -698,6 +698,8 @@ fn a_pair_at_the_edge_meets_its_other_half_with_kept_spacing() {
     let board = decode_packed(bytes).and_then(|packed| prepare_opened(packed.project)).unwrap();
     h.state_mut().session.open_snapshot(board);
     h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
     h.query_all_by_label("Fit board").next().unwrap().click();
     h.run();
     click(&mut h, "Activate layer Top");
