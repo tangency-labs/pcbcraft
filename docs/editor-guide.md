@@ -848,7 +848,7 @@ the circuit into view and **Nets** to open the Net Inspector.
 
 ### Component table
 
-**Analyze → Reports → Fields** opens a table of every physical component, one row
+In the schematic, **Capture → Modify → Edit Component Fields** opens a table of every physical component, one row
 each: a multi-unit part is one row. Columns show the reference, value, footprint,
 manufacturer, part number and datasheet, then the description and custom fields used in
 the project, grouped by name. A custom field named like a standard column, such as a custom
@@ -856,11 +856,19 @@ the project, grouped by name. A custom field named like a standard column, such 
 and the preview. The filter keeps rows whose cells contain every typed word;
 clicking a header sorts by that column, A to Z, Z to A, then back to project order. Filter
 and sort change only the display, never the saved project. Click a row to select it,
-**Shift**-click to select a range and **Ctrl**-click to add or remove one. To edit, choose
-a **Field**, type the **New value** or pick a footprint. An empty value removes an
+**Shift**-click to select a range and **Ctrl**-click to add or remove one.
+
+Double-click a text cell or press **Enter** on it to edit just that cell. **Enter** commits
+and **Escape** cancels. To copy a value, click the source cell, **Shift**-click the last row,
+then right-click a selected cell in that column and choose **Fill down**. Or choose **Set
+value for selection**, type in the cell and press **Enter** to preview the group edit.
+You can also choose a **Field** below the table and type the **New value** or pick a footprint. An empty value removes an
 optional field and its saved appearance on every unit. Reference and Value require
-nonempty text. **Preview** lists every change, old and new, on the selected rows the filter shows;
-hidden rows are never edited, and changing the filter, selection, field or value drops the
+nonempty text. **Preview** lists the old and new values for the selected rows the filter shows.
+
+Expand **Find and Replace** to replace literal, case-sensitive text in the chosen field
+across **all shown rows**, regardless of selection. Choose **Preview replacements in shown rows**
+to review each change. Hidden rows are never edited, and changing the filter, selection, field or value drops the
 preview. **Apply** commits the previewed edit as one undo step and
 **Cancel** discards it. A duplicate reference, a footprint whose pins and pads do not match,
 or an edit made elsewhere since the preview is refused with the reason, and nothing changes.
