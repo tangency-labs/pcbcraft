@@ -75,6 +75,7 @@ impl Colors {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn rgba(&self, material: Material, layer: Option<Uuid>) -> [u8; 4] {
         layer
             .and_then(|layer| self.0.get(&layer).copied())

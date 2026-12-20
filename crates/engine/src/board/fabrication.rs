@@ -26,6 +26,8 @@
 //! zone fill is a dark region on its copper layer, with its zone's net; see [`pours`] for the
 //! contour form and its error bound. Export refuses a board whose pours were removed, are
 //! still being poured or failed, rather than writing stale or missing copper.
+pub mod drawing;
+mod drill_census;
 mod drill_chart;
 mod file_attributes;
 pub mod ipc2581;
@@ -40,10 +42,16 @@ mod test_netlist;
 mod via_schedule;
 pub(super) use pours::{check_island as check_pour_island, min_width_advice};
 
+pub use self::drill_census::{DrillCensus, DrillCensusEntry};
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
 pub use self::outline_view::OutlineView;
 pub use self::run::{CapturedRun, DrcFreshness, GeneratedRun, RunRecord};
+/// The current UTC time as `YYYY-MM-DDThh:mm:ssZ`, or `None` when the clock has no such time.
+pub(crate) fn utc_now() -> Option<String> {
+    run::format_utc(web_time::SystemTime::now())
+}
+
 use super::{
     arc::{ArcTrack, Direction},
     assembly::variants::Variant,
@@ -97,7 +105,8 @@ pub struct Output {
     pub contents: String,
 }
 
-/// Every fabrication file of one board and the origin their coordinates are measured from.
+/// Every fabrication file of one board, the origin their coordinates are measured from,
+/// and the drill census when drill files were generated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Fabrication {
     /// The origin every coordinate in these files is measured from.
@@ -109,6 +118,10 @@ pub struct Fabrication {
     /// The closed outline contours of the profile file and the board's overall dimensions;
     /// `None` for outputs that do not draw the board edge, such as assembly layers.
     pub outline: Option<OutlineView>,
+    /// Hole census comparing the board's drills against the written drill files; `None` for
+    /// drill-free outputs such as Gerber X3 assembly layers or configurations that omit drills.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drill_census: Option<DrillCensus>,
 }
 
 const OUTLINE_REQUIRED: &str = "Draw a closed Board Outline before generating fabrication outputs.";
@@ -1113,6 +1126,24 @@ impl BoardView<'_> {
         self.selected_profile(selection, &layers).map(|(origin, _)| origin)
     }
 
+    /// Resolve a saved recipe's frame for its placement file: its origin, or the board's when it
+    /// has none, measured against the profile layers the recipe selects, as its Gerbers are. A
+    /// recipe that selects no outline layer uses the board-wide profile.
+    pub(super) fn recipe_assembly_origin(self, recipe: &Recipe) -> Result<Resolved, String> {
+        let layers = self.layers();
+        let selection = Selection(Some(ConfiguredSelection {
+            content: &recipe.content,
+            origin_source: OriginSource::Recipe { recipe: recipe.id },
+            snapshot_header: "",
+            zone_fill: None,
+        }));
+        if !selection.purpose(&layers, LayerPurpose::Outline, None) {
+            let configured = recipe.content.origin.map(|anchor| (anchor, OriginSource::Recipe { recipe: recipe.id }));
+            return self.resolve_output_origin(configured, None);
+        }
+        self.selected_profile(selection, &layers).map(|(origin, _)| origin)
+    }
+
     fn validate_selection(selection: Selection<'_>, layers: &[Layer]) -> Result<(), String> {
         if let Some(content) = selection.content() {
             if content.units != Units::Mm {
@@ -1153,7 +1184,23 @@ impl BoardView<'_> {
         self,
         selection: Selection<'_>,
         variant: Option<&Variant>,
+        plots: Option<&mut Vec<plot::Plot>>,
+    ) -> Result<Fabrication, String> {
+        self.plotted_fabrication_with_drill_hook(selection, variant, plots, |_, _| {})
+    }
+
+    /// Perturb the written drill text before it is checked and returned.
+    #[cfg(test)]
+    fn fabrication_with_drill_hook(self, drill_hook: impl FnOnce(&mut String, &mut Option<String>)) -> Result<Fabrication, String> {
+        self.plotted_fabrication_with_drill_hook(Selection::default(), None, None, drill_hook)
+    }
+
+    fn plotted_fabrication_with_drill_hook(
+        self,
+        selection: Selection<'_>,
+        variant: Option<&Variant>,
         mut plots: Option<&mut Vec<plot::Plot>>,
+        drill_hook: impl FnOnce(&mut String, &mut Option<String>),
     ) -> Result<Fabrication, String> {
         let recording = plots.is_some();
         self.require_post_machining_support()?;
@@ -1431,16 +1478,15 @@ impl BoardView<'_> {
         }
         let span = order.len();
         let drill_chart = DrillChart::new(&plated, &non_plated);
-        if selection.drill() {
-            files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
-            if !non_plated.is_empty() {
-                files.push(Output {
-                    name: format!("{base}-NPTH.drl"),
-                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
-                });
+        let drill_census = if selection.drill() {
+            let mut pth = drill_file(frame, &frame_id, DrillPlating::Plated, span, plated);
+            let mut npth = (!non_plated.is_empty()).then(|| drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated));
+            drill_hook(&mut pth, &mut npth);
+            let census = DrillCensus::verify(&drill_chart, &pth, npth.as_deref());
+            files.push(Output { name: format!("{base}-PTH.drl"), contents: pth });
+            if let Some(contents) = npth {
+                files.push(Output { name: format!("{base}-NPTH.drl"), contents });
             }
-        }
-        if selection.drill() {
             for (plated, suffix) in [(false, NPTH_MACHINING_SUFFIX), (true, PTH_MACHINING_SUFFIX)] {
                 if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated))) {
                     files.push(Output { name: format!("{base}{suffix}"), contents });
@@ -1449,7 +1495,10 @@ impl BoardView<'_> {
             if let Some(contents) = via_schedule::schedule(self, frame)? {
                 files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
             }
-        }
+            Some(census)
+        } else {
+            None
+        };
         if selection.test_netlist() {
             files.push(Output { name: format!("{base}{}", test_netlist::SUFFIX), contents: self.test_netlist(frame, &frame_id, zone_fill.clone())? });
         }
@@ -1459,7 +1508,14 @@ impl BoardView<'_> {
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, variant)?.files);
         }
         unique_file_names(&mut files, copper_count);
-        Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
+        Ok(Fabrication { origin, files, drill_chart, outline: outline_view, drill_census })
+    }
+
+    /// The plated and non-plated holes exactly as the drill files list them. Refused, as the drill
+    /// export refuses them, when a drill or slot width rounds to zero at the 0.001 mm output
+    /// resolution or a slot's endpoints coincide on the board grid.
+    pub(super) fn drill_census(self) -> Result<[DrillHits; 2], String> {
+        Ok([self.plated_drill_hits()?, self.non_plated_drill_hits()?])
     }
 
     /// Group via hits, plated pad drills and finished plated slots by tool, keyed by written diameter.
@@ -1515,13 +1571,13 @@ impl BoardView<'_> {
 /// diameter that must meet different requirements get a tool each. Tools sort by diameter, the
 /// ordinary holes of a diameter first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct DrillTool {
-    diameter_nm: i64,
-    finished: Option<FinishedHole>,
+pub(super) struct DrillTool {
+    pub(super) diameter_nm: i64,
+    pub(super) finished: Option<FinishedHole>,
 }
 
 /// Tool mapped to the cap centres of each finished opening. Equal centres are a drill.
-type DrillHits = BTreeMap<DrillTool, Vec<[Point; 2]>>;
+pub(super) type DrillHits = BTreeMap<DrillTool, Vec<[Point; 2]>>;
 
 /// Preserve a finished slot, refusing widths or cap centres lost before output.
 fn add_routed_opening(
@@ -1563,7 +1619,7 @@ fn written_finished(finished: Option<FinishedHole>, authored_nm: i64, written_nm
 }
 
 /// Decimal places of drill tool diameters (0.001 mm). Hole and slot sizes are rounded to this.
-const DRILL_DECIMALS: usize = 3;
+pub(super) const DRILL_DECIMALS: usize = 3;
 const DRILL_UNIT_NM: i64 = 10_i64.pow(6 - DRILL_DECIMALS as u32);
 /// Decimal places of drill and machining coordinates: whole nanometres, the same resolution as
 /// the Gerber layers (format 4.6), so a hole centre is written exactly in any output frame and
@@ -1791,6 +1847,15 @@ impl Session {
         }
     }
 
+    /// Capture and run one saved output recipe for the addressed board without editing or pouring
+    /// missing copper zones. Interactive hosts call this from the UI, so a pending zone fill is
+    /// refused and left to the host's Pour copper job.
+    pub fn export_fabrication_recipe(&self, params: &Value) -> Result<GeneratedRun, CommandError> {
+        let recipe =
+            requested_recipe(params)?.ok_or_else(|| CommandError::InvalidParams("recipe must identify an output recipe by non-nil UUID".into()))?;
+        self.generate_fabrication_recipe(params, recipe, false)
+    }
+
     /// Capture and run one saved output recipe for the addressed board. With `pour_missing` in a
     /// read-only session, a zone fill not yet calculated is poured in memory before the capture,
     /// as [`Self::fabrication`] does for a supplied configuration.
@@ -1849,7 +1914,7 @@ impl Session {
         Ok(Captured { fabrication, manifest, archive })
     }
 
-    /// Return file text, resolved origin, the drill chart, the outline view and the same member
+    /// Return file text, resolved origin, the drill chart, the drill census, the outline view and the same member
     /// records as the ZIP manifest. Saved recipe runs also return their captured run record.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
         if let Some(recipe) = requested_recipe(params)? {
@@ -1859,6 +1924,7 @@ impl Session {
                 "files": generated.files(),
                 "origin": record.origin,
                 "drill_chart": generated.drill_chart(),
+                "drill_census": record.drill_census,
                 "outline": generated.outline(),
                 "manifest": record.manifest,
                 "run": record,
@@ -1869,6 +1935,7 @@ impl Session {
             "files": fabrication.files,
             "origin": fabrication.origin,
             "drill_chart": fabrication.drill_chart,
+            "drill_census": fabrication.drill_census,
             "outline": fabrication.outline,
             "manifest": manifest,
         }))

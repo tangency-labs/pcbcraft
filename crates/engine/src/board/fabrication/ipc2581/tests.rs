@@ -524,23 +524,43 @@ fn poured_copper_has_cut_outs_and_nets() {
     assert_eq!(child(profile, "Polygon").children().filter(Node::is_element).count(), 9, "eight corners and the way back");
 }
 
+/// Vertices in the joined footprint outline of [`joined_ring_fixture`].
+const RING_STEPS: usize = 260;
+
+/// A board whose footprint draws a ring of [`RING_STEPS`] vertices as two outline paths, inside
+/// the drawn four-corner Board Outline. Also returns the ring's vertices in footprint coordinates.
+fn joined_ring_fixture() -> (Session, Vec<Point>) {
+    use crate::authoring::Action;
+    let ring = |step: usize| {
+        let (sin, cos) = (std::f64::consts::TAU * (step % RING_STEPS) as f64 / RING_STEPS as f64).sin_cos();
+        Point { x_nm: (5e6 * cos) as i64, y_nm: (5e6 * sin) as i64 + 15_000_000 }
+    };
+    let half = |from: usize| (from..=from + RING_STEPS / 2).map(ring).collect::<Vec<_>>();
+    let land = || (crate::board::definition::PadShape::Circle, 1_000_000, 1_000_000, 0, 0);
+    let (at, pitch) = (Point { x_nm: 10_000_000, y_nm: 10_000_000 }, Point { x_nm: 4_000_000, y_nm: 0 });
+    let s = build_footprint_fixture(&[land(), land()], (0, false), (Point { x_nm: 0, y_nm: 0 }, pitch), (at, None), None, &[], |editor| {
+        let outline = Action::SetFootprintOutline { outline_cutouts: Vec::new(), outline_segments: Some(vec![half(0), half(RING_STEPS / 2)]) };
+        editor.execute(editor.revision(), outline).unwrap();
+    });
+    (s, (0..RING_STEPS).map(ring).collect())
+}
+
+/// The area a closed loop of points encloses, whichever way it runs.
+fn loop_area_nm2(points: &[Point]) -> f64 {
+    let doubled: i128 = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| i128::from(a.x_nm) * i128::from(b.y_nm) - i128::from(b.x_nm) * i128::from(a.y_nm))
+        .sum();
+    doubled.abs() as f64 / 2.
+}
+
 /// Footprint outline paths can join into a contour of more than 256 vertices. It is written whole,
 /// first as a cut-out of the board and, without the drawn outline, as the board itself.
 #[test]
 fn a_joined_outline_of_more_than_256_vertices_is_written() {
-    use crate::authoring::Action;
-    const STEPS: usize = 260;
-    let ring = |step: usize| {
-        let (sin, cos) = (std::f64::consts::TAU * (step % STEPS) as f64 / STEPS as f64).sin_cos();
-        Point { x_nm: (5e6 * cos) as i64, y_nm: (5e6 * sin) as i64 + 15_000_000 }
-    };
-    let half = |from: usize| (from..=from + STEPS / 2).map(ring).collect::<Vec<_>>();
-    let land = || (crate::board::definition::PadShape::Circle, 1_000_000, 1_000_000, 0, 0);
-    let (at, pitch) = (Point { x_nm: 10_000_000, y_nm: 10_000_000 }, Point { x_nm: 4_000_000, y_nm: 0 });
-    let mut s = build_footprint_fixture(&[land(), land()], (0, false), (Point { x_nm: 0, y_nm: 0 }, pitch), (at, None), None, &[], |editor| {
-        let outline = Action::SetFootprintOutline { outline_cutouts: Vec::new(), outline_segments: Some(vec![half(0), half(STEPS / 2)]) };
-        editor.execute(editor.revision(), outline).unwrap();
-    });
+    const STEPS: usize = RING_STEPS;
+    let (mut s, _) = joined_ring_fixture();
     let points = |report: &Value, tag| {
         let document = Document::parse(text(report)).unwrap();
         let profile = all(&document, "Profile")[0];
@@ -552,6 +572,24 @@ fn a_joined_outline_of_more_than_256_vertices_is_written() {
     let drawn = drawn.iter().find(|drawing| drawing.closed && drawing.points.len() == 4).unwrap().id;
     s.apply(crate::DELETE_DRAWING, &json!({"drawing":drawn,"expected_revision":s.revision()})).unwrap();
     assert_eq!(points(&export(&mut s), "Polygon"), STEPS + 1);
+}
+
+/// Board statistics measure a joined contour of more than 256 vertices, first as a cut-out of
+/// the board and, without the drawn outline, as the board itself.
+#[test]
+fn statistics_measure_a_joined_outline_of_more_than_256_vertices() {
+    let (mut s, ring) = joined_ring_fixture();
+    let area = |s: &mut Session| {
+        let reply = s.execute(crate::board::statistics::STATISTICS, &json!({})).unwrap();
+        let area = reply["statistics"]["area_nm2"].clone();
+        area["value"].as_f64().unwrap_or_else(|| panic!("{area}"))
+    };
+    let close = |got: f64, expected: f64| assert!((got - expected).abs() < 1e-9 * expected, "{got} against {expected}");
+    let drawn = s.project().unwrap().boards().next().unwrap().drawings();
+    let drawn = drawn.iter().find(|drawing| drawing.closed && drawing.points.len() == 4).unwrap().clone();
+    close(area(&mut s), loop_area_nm2(&drawn.points) - loop_area_nm2(&ring));
+    s.apply(crate::DELETE_DRAWING, &json!({"drawing":drawn.id,"expected_revision":s.revision()})).unwrap();
+    close(area(&mut s), loop_area_nm2(&ring));
 }
 
 /// Two outlines apart from each other are not one board.

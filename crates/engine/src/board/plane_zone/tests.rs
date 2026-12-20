@@ -78,6 +78,16 @@ fn an_explicit_net_previews_and_applies_without_a_saved_default() {
     assert_eq!(applied["created"], true);
 }
 
+/// A plane asked for without settings is planned with the settings of any new zone.
+#[test]
+fn a_plane_without_settings_gets_the_new_zone_settings() {
+    let (mut s, layer, _, _) = fixture();
+    drawing(&mut s, &STOCK, true);
+    let mut args = params(&s, layer, Options::default());
+    args.as_object_mut().unwrap().remove("options");
+    assert_eq!(preview(&mut s, &args).plan.options, Options::new_zone());
+}
+
 #[test]
 fn reviewed_replay_uses_ordinary_fill_history_and_native_reopen() {
     let (mut s, layer, net, _) = fixture();
@@ -553,6 +563,32 @@ fn exact_existing_proposal_wins_without_mutating_an_occupied_layer() {
     assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
     assert!(Arc::ptr_eq(&s.project().unwrap().fill_authority(), &fill));
     assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
+}
+
+/// A hatched zone whose lines a later rule change left below the board minimum still confirms
+/// as the exact existing zone without an edit, while a new zone with those lines is refused.
+#[test]
+fn an_exact_existing_hatch_below_the_board_minimum_is_a_no_op() {
+    let (mut s, layer, net, _) = fixture();
+    drawing(&mut s, &STOCK, true);
+    let hatched =
+        Options { hatch: Some(crate::board::zones::Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..Options::default() };
+    let exact = add_region(&mut s, layer, net, STOCK, &[], hatched.clone());
+    let board = view(&s).target.board;
+    let rules = crate::board::rules::Values { min_track_width_nm: 300_000, preferred_track_width_nm: 300_000, ..Default::default() };
+    s.execute(crate::SET_RULES, &json!({"board":board,"expected_revision":s.revision(),"rules":rules})).unwrap();
+    let args = params(&s, layer, hatched.clone());
+    let review = preview(&mut s, &args);
+    assert_eq!(review.plan.existing_zone, Some(exact));
+    let (snapshot, undo) = (s.snapshot().unwrap(), s.undo.len());
+    let change = accept(&mut s, args, &review);
+    assert!(!change.created);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
+    assert_eq!(s.undo.len(), undo);
+    let other = copper_layers(&s)[1];
+    let args = params(&s, other, hatched);
+    let diagnostic = refuses(&mut s, PREVIEW_PLANE_ZONE, &args).to_string();
+    assert!(diagnostic.contains("minimum track width"), "{diagnostic}");
 }
 
 /// An ambiguous same-layer zone reports its unresolved identity and the Properties recovery path.

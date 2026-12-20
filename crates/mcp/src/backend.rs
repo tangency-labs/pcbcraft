@@ -17,6 +17,7 @@ use pcbcraft_engine::{
     error_codes::ErrorCode,
     persistence::Encoding,
     schematic::Terminal,
+    version_restore::PreparedRestore,
 };
 use serde_json::{Value, json};
 
@@ -165,7 +166,7 @@ impl Catalog {
 }
 
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
-/// `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
+/// `project.inspect_page`, `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
 pub trait Backend {
     /// Run an engine or project operation and return its result or a coded tool error.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure>;
@@ -241,6 +242,17 @@ pub const SAVE_AS: &str = "file.save_as";
 /// The `file.` command that writes the session back to the project it opened when the host
 /// supplies [`Save`].
 pub const SAVE: &str = "file.save";
+
+/// The `file.` command that lists the commits of the opened project when the host supplies
+/// [`ProjectVersions`].
+pub const VERSIONS: &str = "file.versions";
+
+/// The `file.` command that restores one of them when the host supplies [`ProjectVersions`].
+pub const RESTORE_VERSION: &str = pcbcraft_engine::version_restore::RESTORE_VERSION;
+
+/// The most commits `file.versions` lists, and how many it lists unless told otherwise.
+const MAX_VERSIONS: u64 = 1000;
+const DEFAULT_VERSIONS: u64 = 50;
 
 /// The `file.` command that compares the session's board with another saved copy of the project
 /// when the host supplies [`ReadCopy`].
@@ -418,6 +430,126 @@ fn save_in_place(session: &mut Session, write: &mut Save, params: &Value) -> Res
     Ok(json!({"path": saved.path.display().to_string(), "format": format, "revision": session.revision()}))
 }
 
+/// A host's way to read earlier versions of the project the session opened from the repository
+/// it is saved in. Neither side writes to the repository or the saved files. Errors are coded
+/// tool failures.
+pub struct ProjectVersions {
+    list: Box<VersionList>,
+    read: Box<VersionReader>,
+}
+
+/// The list behind [`ProjectVersions`]: the most commits to list in, `versions` and `truncated` out.
+type VersionList = dyn Fn(usize) -> Result<Value, Failure> + Send;
+/// The reader behind [`ProjectVersions`]: a full commit ID in, a validated snapshot out.
+type VersionReader = dyn Fn(&str) -> Result<std::sync::Arc<Project>, Failure> + Send;
+
+impl ProjectVersions {
+    /// Wrap the host's readers. Nothing is read until an edit-scope session runs a command.
+    pub fn new(
+        list: impl Fn(usize) -> Result<Value, Failure> + Send + 'static,
+        read: impl Fn(&str) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static,
+    ) -> Self {
+        Self { list: Box::new(list), read: Box::new(read) }
+    }
+}
+
+impl std::fmt::Debug for ProjectVersions {
+    /// The readers are opaque; say only that they are installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProjectVersions(..)")
+    }
+}
+
+/// `file.versions` and `file.restore_version` as a headless session describes them.
+fn version_descriptors() -> [Value; 2] {
+    [
+        json!({
+            "id": VERSIONS,
+            "title": "Version History",
+            "summary": "List the commits of the checked-out Git branch that changed the project this session opened, newest first, each with its full commit ID, date, author, first message line and tags. `truncated` says that older ones were left out. Only reads the repository. Fails with `unavailable` when Git is not installed or the project is not in a repository. Edit-scope sessions only.",
+            "params": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_VERSIONS, "description": "Most commits to list, 50 by default"},
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "id": RESTORE_VERSION,
+            "title": "Restore Version",
+            "summary": "Replace the session's project with its content in one commit, as one edit that edit.undo takes back. Edits that are not saved are replaced too. Repository and saved files stay as they are until file.save. `changed` is false, and the revision stays, when the content is already the same. Edit-scope sessions only.",
+            "params": {
+                "type": "object",
+                "properties": {
+                    "commit": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$", "description": "Full commit ID from file.versions"},
+                    "expected_revision": {"type": "integer", "minimum": 0, "description": "The session revision the restore is meant for"},
+                },
+                "required": ["commit", "expected_revision"],
+                "additionalProperties": false,
+            },
+        }),
+    ]
+}
+
+/// The fields of `params`, which may only be the ones in `known`.
+fn known_fields(command: &str, params: &Value, known: &[&str]) -> Result<serde_json::Map<String, Value>, Failure> {
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    let fields = match params {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(fields) => fields.clone(),
+        _ => return Err(invalid(format!("`{command}` params must be an object"))),
+    };
+    match fields.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(invalid(format!("`{command}` has no parameter `{key}`"))),
+        None => Ok(fields),
+    }
+}
+
+/// List the commits of the session's project through the host. Scope and parameters are checked
+/// before the host reads anything.
+fn list_versions(session: &Session, versions: &ProjectVersions, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: VERSIONS }));
+    }
+    let fields = known_fields(VERSIONS, params, &["limit"])?;
+    let limit = match fields.get("limit") {
+        None => DEFAULT_VERSIONS,
+        Some(limit) => limit
+            .as_u64()
+            .filter(|limit| (1..=MAX_VERSIONS).contains(limit))
+            .ok_or_else(|| Failure::new(ErrorCode::InvalidParams, format!("`limit` must be a whole number from 1 to {MAX_VERSIONS}")))?,
+    };
+    let mut listed = (versions.list)(limit as usize)?;
+    listed["revision"] = json!(session.revision());
+    Ok(listed)
+}
+
+/// Restore one commit of the session's project. Scope, parameters, the open project and its
+/// revision are checked before the host reads anything, and a failure changes nothing.
+fn restore_version(session: &mut Session, versions: &ProjectVersions, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: RESTORE_VERSION }));
+    }
+    let invalid = |message: &str| Failure::new(ErrorCode::InvalidParams, message);
+    let fields = known_fields(RESTORE_VERSION, params, &["commit", "expected_revision"])?;
+    let commit = fields
+        .get("commit")
+        .and_then(Value::as_str)
+        .filter(|commit| matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or_else(|| invalid("`commit` must be a full commit ID from `file.versions`"))?;
+    let expected = fields.get("expected_revision").and_then(Value::as_u64).ok_or_else(|| invalid("`expected_revision` must be a revision"))?;
+    let current = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
+    if expected != session.revision() {
+        return Err(Failure::from(CommandError::StaleRevision { current: session.revision() }));
+    }
+    let version = (versions.read)(commit)?;
+    let prepared = PreparedRestore::new(current, &version).map_err(Failure::from)?;
+    let changed = prepared.is_effectful();
+    let revision = session.restore_version(prepared, commit).map_err(Failure::from)?;
+    Ok(json!({"commit": commit, "changed": changed, "revision": revision}))
+}
+
 /// A host's way to read another saved project without locking, recovering or writing it.
 /// Errors are coded tool failures.
 pub struct ReadCopy(Box<CopyReader>);
@@ -507,8 +639,11 @@ pub struct Headless {
     session: Session,
     api_version: u32,
     deprecations: &'static [Deprecation],
+    #[cfg(not(target_arch = "wasm32"))]
+    check: crate::design_check::HeadlessJob,
     save_as: Option<SaveAs>,
     save: Option<Save>,
+    versions: Option<ProjectVersions>,
     read_copy: Option<ReadCopy>,
     timing_enabled: bool,
     last_timing: Option<PhaseDetails>,
@@ -520,8 +655,11 @@ impl Default for Headless {
             session: Session::default(),
             api_version: COMMAND_API_VERSION,
             deprecations: DEPRECATIONS,
+            #[cfg(not(target_arch = "wasm32"))]
+            check: Default::default(),
             save_as: None,
             save: None,
+            versions: None,
             read_copy: None,
             timing_enabled: false,
             last_timing: None,
@@ -565,6 +703,14 @@ impl Headless {
         self
     }
 
+    /// Offer `file.versions` and `file.restore_version` through the host's repository reader.
+    /// Discovery then lists them; an edit-scope session runs them and a read-only one refuses
+    /// them with `out_of_scope`. Without this, they are refused like every other window command.
+    pub fn with_versions(mut self, versions: ProjectVersions) -> Self {
+        self.versions = Some(versions);
+        self
+    }
+
     /// Offer `file.compare_board` through the host's project reader. Discovery then lists it; an
     /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without this, `file.compare_board` is refused like every other window command.
     pub fn with_read_copy(mut self, read: ReadCopy) -> Self {
@@ -572,10 +718,10 @@ impl Headless {
         self
     }
 
-    /// Run `file.save_as`, `file.save` or `file.compare_board` when the host offered it, else
-    /// `None` so ordinary dispatch refuses it like any other window command. A stated command API
-    /// `version` is checked first, as for every other command, so a call pinned to another
-    /// version reads and writes nothing.
+    /// Run one of the `file.` commands the host offered, else `None` so ordinary dispatch
+    /// refuses it like any other window command. A stated command API `version` is checked
+    /// first, as for every other command, so a call pinned to another version reads and writes
+    /// nothing.
     fn try_file_command(&mut self, request: &Value) -> Option<Result<Value, Failure>> {
         let params = &request["params"];
         let api_version = self.api_version;
@@ -588,6 +734,14 @@ impl Headless {
             SAVE => {
                 let write = self.save.as_mut()?;
                 Some(pinned(SAVE).and_then(|()| save_in_place(&mut self.session, write, params)))
+            }
+            VERSIONS => {
+                let versions = self.versions.as_ref()?;
+                Some(pinned(VERSIONS).and_then(|()| list_versions(&self.session, versions, params)))
+            }
+            RESTORE_VERSION => {
+                let versions = self.versions.as_ref()?;
+                Some(pinned(RESTORE_VERSION).and_then(|()| restore_version(&mut self.session, versions, params)))
             }
             COMPARE_BOARD => {
                 let read = self.read_copy.as_ref()?;
@@ -602,6 +756,7 @@ impl Headless {
         let mut commands = describe_engine_commands(self.deprecations);
         commands.extend(self.save.is_some().then(save_descriptor));
         commands.extend(self.save_as.is_some().then(save_as_descriptor));
+        commands.extend(self.versions.is_some().then(version_descriptors).into_iter().flatten());
         commands.extend(self.read_copy.is_some().then(compare_board_descriptor));
         commands
     }
@@ -638,6 +793,14 @@ impl Headless {
 impl Backend for Headless {
     /// Apply the requested command and return either inspection or the resulting revision.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.check.discard_expired();
+            if method == crate::design_check::METHOD {
+                self.last_timing = None;
+                return self.check.call(&self.session, &params);
+            }
+        }
         if !self.timing_enabled {
             return self.call_untimed(method, params);
         }
@@ -662,6 +825,8 @@ impl Backend for Headless {
     /// Execute as [`Headless::execute_unwarned`] does; an edit adds its warnings about models it
     /// newly pins in Embed without their bytes.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check.discard_expired();
         let revision = self.session.revision();
         let (result, mut warnings) = self.execute_unwarned(request)?;
         if self.session.revision() != revision {
@@ -689,10 +854,13 @@ impl Backend for Headless {
     }
 
     /// Describe this headless process, the scope it actually enforces and which file commands
-    /// its host offers: `file.save`, `file.save_as` and `file.compare_board`.
+    /// its host offers: `file.save`, `file.save_as`,
+    /// `file.versions`, `file.restore_version` and `file.compare_board`.
     fn describe(&self) -> String {
         let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
+        let versions =
+            if self.versions.is_some() { "; file.versions and file.restore_version read the project's Git history in edit scope" } else { "" };
         let compare = if self.read_copy.is_some() { "; file.compare_board compares the board with another saved copy in edit scope" } else { "" };
         let duplicates = self
             .session
@@ -711,7 +879,7 @@ impl Backend for Headless {
             })
             .unwrap_or_default();
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{compare}{duplicates}",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{versions}{compare}{duplicates}",
             self.session.scope().as_str()
         )
     }
@@ -785,9 +953,12 @@ fn read_command_keeps_result(id: &str) -> bool {
 /// Previews, read commands and the commands listed below answer with their own report, such as
 /// [`pcbcraft_engine::STRAIGHTEN_TRACKS`]'s per-net change, so `inspect: false` keeps that report.
 fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
+    let removal_preview = matches!(id, pcbcraft_engine::net_classes::REMOVE | pcbcraft_engine::part_groups::REMOVE)
+        && params["params"]["dry_run"].as_bool() == Some(true);
     let pair_preview = matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
         && params["params"]["dry_run"].as_bool() == Some(true);
     params["inspect"].as_bool() == Some(false)
+        && !removal_preview
         && !pair_preview
         && !pcbcraft_engine::is_document_preview(id, &params["params"])
         && !(id == pcbcraft_engine::clipboard::blocks::INSERT && params["params"]["dry_run"].as_bool() == Some(true))
@@ -807,12 +978,15 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::page_references::LIST
                 | pcbcraft_engine::nets::INSPECT_APPEARANCE
                 | pcbcraft_engine::board::class_rules::ROUTE_RULES
+                | pcbcraft_engine::board::preroute::PREROUTE_CHECK
                 | pcbcraft_engine::board::replication::MATCH_BLOCK_TARGETS
                 | pcbcraft_engine::board::power::TRACK_CAPACITY
                 | pcbcraft_engine::board::region::INSPECT_REGION
                 | pcbcraft_engine::board::matching_objects::FIND_MATCHING
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
+                | pcbcraft_engine::board::statistics::STATISTICS
+                | pcbcraft_engine::board::mass::BOARD_MASS
                 | pcbcraft_engine::board::model_states::INSPECT_MODEL_STATES
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
@@ -820,6 +994,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::route::PLAN_ROUTE
                 | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                 | pcbcraft_engine::UNROUTE_CONNECTION
+                | pcbcraft_engine::ESCAPE_PADS
                 | pcbcraft_engine::FANOUT_PADS
                 | pcbcraft_engine::net_classes::INSPECT
                 | pcbcraft_engine::net_classes::RESOLVE
@@ -831,6 +1006,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::PREVIEW_UPDATE
                 | pcbcraft_engine::annotation::PREVIEW
                 | pcbcraft_engine::PREVIEW_REFERENCE_RENAME
+                | pcbcraft_engine::PREVIEW_REFERENCE_RENUMBER
                 | pcbcraft_engine::sheet_split::PREVIEW
                 | pcbcraft_engine::sheet_split::PREVIEW_MERGE
                 | pcbcraft_engine::wire::cleanup::PREVIEW
@@ -848,6 +1024,10 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
+                | pcbcraft_engine::decoupling::EDIT
+                | pcbcraft_engine::decoupling::INSPECT
+                | pcbcraft_engine::erc::voltage_rating::SET
+                | pcbcraft_engine::erc::voltage_rating::INSPECT
                 | pcbcraft_engine::CHECK_DESIGN
                 | pcbcraft_engine::CHECK_ASSEMBLY
                 | pcbcraft_engine::CHECK_HEIGHTS
@@ -856,11 +1036,13 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::UNFILL_ZONES
                 | pcbcraft_engine::board::fill::INSPECT_FILL
                 | pcbcraft_engine::EXPORT_FABRICATION
+                | pcbcraft_engine::board::dxf::EXPORT_DXF
                 | pcbcraft_engine::INSPECT_PAD_OPENINGS
                 | pcbcraft_engine::board::arc::SET_ARCS
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::board::round_corners::ROUND_CORNERS
                 | pcbcraft_engine::MERGE_TRACKS
+                | pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                 | pcbcraft_engine::CHOOSE_TEST_POINTS
                 | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
@@ -891,15 +1073,24 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::WHERE_USED
                 | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                 | pcbcraft_engine::library::sources::lifecycle::ADOPT
+                | pcbcraft_engine::review_comments::ADD
+                | pcbcraft_engine::review_comments::REPLY
+                | pcbcraft_engine::review_comments::SET_RESOLVED
+                | pcbcraft_engine::review_comments::DELETE
+                | pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT
+                | pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::RESOLVE_PART
+                | pcbcraft_engine::library::sources::PART_PIN_MAP
                 | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY
                 | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
                 | pcbcraft_engine::library::sources::PREPARE_PUBLICATION
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
+                | pcbcraft_engine::library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE
                 | pcbcraft_engine::library::sources::CHECK_LAND_PATTERN_DEVIATION
                 | pcbcraft_engine::library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
+                | pcbcraft_engine::altium_import::IMPORT
                 | pcbcraft_engine::kicad_import::IMPORT
                 | pcbcraft_engine::library::check::CHECK
         )
@@ -939,6 +1130,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             let (projection, effective_fields) = inspect_options(params)?;
             Ok(session.inspect_with(projection, effective_fields))
         }
+        "project.inspect_page" => session.inspect_page(params).map_err(Failure::from),
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
             let source = pcbcraft_engine::board::correspondence::Source::parse(&params["source"])
@@ -1042,6 +1234,12 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
 
             let started = Instant::now();
             let result = Ok(session.inspect_with(projection, effective_fields));
+            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
+            result
+        }
+        "project.inspect_page" => {
+            let started = Instant::now();
+            let result = session.inspect_page(params).map_err(Failure::from);
             timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
             result
         }

@@ -137,6 +137,7 @@ pub(super) fn paint(
     highlighted: &Selection,
     editing: Option<&crate::inline_text::Target>,
     sources: &SourceLabels,
+    preview: Option<&Drag>,
     mut painted: impl FnMut(Rect),
 ) {
     for symbol in project.symbols() {
@@ -152,6 +153,9 @@ pub(super) fn paint(
                 continue;
             }
             if rect.intersects(field.bounds) {
+                if preview.is_some_and(|drag| drag.symbol == symbol.id() && drag.field == field.id) {
+                    pcbcraft_chrome::preview_style::hatched_rect(painter, field.bounds.expand(2.), color, false);
+                }
                 painter.add(field.shape);
                 painted(field.bounds);
             }

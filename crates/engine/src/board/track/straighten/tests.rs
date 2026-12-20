@@ -497,3 +497,87 @@ fn nets_of_one_name_are_totalled_apart() {
     assert_eq!(nets.len(), 2, "{report}");
     assert!(nets.iter().all(|net| net["name"] == "SAME" && net["after"]["segments"] == 1), "{report}");
 }
+
+/// A route holding back a higher-priority pour through a persistent zone-net class minimum or a
+/// class-pair rule stays even when that zone net has no projected PCB membership.
+#[test]
+fn a_route_holding_back_an_unprojected_zone_stays() {
+    use crate::board::zones::{Connection, Options};
+    use crate::{CONNECT_PINS, PLACE_RESISTOR, net_classes, nets::SET_CLASSES};
+    for use_pair_rule in [false, true] {
+        let mut s = routed_fixture();
+        crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+        let (membership, _, target) = net_pads(&s);
+        let front = copper_layers(&s)[0];
+        let before_symbols: BTreeSet<String> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id().to_owned()).collect();
+        for x_nm in [100 * MM, 130 * MM] {
+            run(&mut s, PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":50 * MM}));
+        }
+        let added_symbols: Vec<String> =
+            s.project().unwrap().symbols.iter().map(|symbol| symbol.id().to_owned()).filter(|id| !before_symbols.contains(id)).collect();
+        assert_eq!(added_symbols.len(), 2);
+        let anchors = |s: &Session| -> Vec<Value> {
+            s.project().unwrap().inspect_net_registry().unwrap()["nets"].as_array().unwrap().iter().map(|net| net["anchor"].clone()).collect()
+        };
+        let before_anchors: BTreeSet<String> = anchors(&s).into_iter().map(|anchor| anchor.to_string()).collect();
+        run(&mut s, CONNECT_PINS, json!({"from":{"symbol":added_symbols[0],"terminal":"1"},"to":{"symbol":added_symbols[1],"terminal":"1"}}));
+        let high_anchor = anchors(&s).into_iter().find(|anchor| !before_anchors.contains(&anchor.to_string())).expect("new schematic net");
+        let high_derived = json!({"kind":"derived","anchor":high_anchor});
+
+        for at in [p(0, 42), p(0, 62)] {
+            run(&mut s, crate::ADD_VIA, json!({"at":at,"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+        }
+        let vias: Vec<Uuid> = view(&s).vias().iter().map(|via| via.id).collect();
+        let low_options = Options { priority: 0, connection: Connection::Solid, remove_unconnected_islands: true, ..Options::default() };
+        let high_options = Options { priority: 1, connection: Connection::Solid, remove_unconnected_islands: false, ..Options::default() };
+        for (zone_target, options, [x0, y0, x1, y1]) in [(&target, low_options, [-1, 40, 1, 64]), (&high_derived, high_options, [-2, 50, 2, 52])] {
+            let points = [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+            run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":front,"target":zone_target,"points":points,"options":options}));
+        }
+        let high_net = view(&s).zones().iter().find(|zone| zone.options.priority == 1).unwrap().net;
+        let project = s.project().unwrap();
+        assert_eq!(project.zone_net_state(high_net), "active");
+        let high_target = json!(ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net: high_net });
+
+        let class_id = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == name).unwrap().id;
+        if use_pair_rule {
+            let foreign_pad = view(&s)
+                .footprints()
+                .find_map(|placed| {
+                    let pad = placed.pads.iter().find(|pad| pad.net_membership.is_some_and(|net| net != membership))?;
+                    Some(format!("{}:{}", placed.id, pad.number))
+                })
+                .unwrap();
+            let foreign = json!(view(&s).net_class_target_for_copper(&foreign_pad).unwrap().unwrap());
+            run(&mut s, crate::ADD_VIA, json!({"at":p(14, 44),"target":foreign,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+            run(&mut s, net_classes::CREATE, json!({"name":"Track","rules":{"clearance_nm":200_000}}));
+            let track_class = class_id(&s, "Track");
+            run(&mut s, net_classes::CREATE, json!({"name":"High","rules":{},"clearance_to":{(track_class.to_string()):6 * MM}}));
+            let high_class = class_id(&s, "High");
+            run(&mut s, SET_CLASSES, json!({"target":foreign,"classes":[track_class]}));
+            run(&mut s, SET_CLASSES, json!({"target":high_target,"classes":[high_class]}));
+        } else {
+            run(&mut s, net_classes::CREATE, json!({"name":"High","rules":{"clearance_nm":6 * MM}}));
+            let high_class = class_id(&s, "High");
+            run(&mut s, SET_CLASSES, json!({"target":high_target,"classes":[high_class]}));
+        }
+        let query = s.clearance_query_with_rules(view(&s).target, &json!({})).unwrap();
+        let accepted_high = Accepted::new(s.project().unwrap()).unwrap().of(s.project().unwrap(), view(&s), high_net);
+        assert!(query.membership_classes(&accepted_high).is_empty(), "zone net has no projected PCB class membership");
+        assert_eq!(query.membership_clearance(&[], &accepted_high), 200_000);
+
+        let joined = |s: &Session| {
+            let fill = crate::board::fill::compute(view(s)).unwrap();
+            fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+        };
+        assert!(!joined(&s), "the higher-priority zone severs the lower-priority one without the track (pair={use_pair_rule})");
+        let tracks = route(&mut s, &[p(14, 44), p(4, 44), p(4, 58), p(14, 58)]);
+        assert!(joined(&s), "the track leg holds back the higher-priority zone from 2 mm outside its outline (pair={use_pair_rule})");
+
+        let before = segments(&s);
+        let report = straighten(&mut s, &tracks);
+        assert_eq!((&report["changed"], segments(&s)), (&json!(false), before), "{report}");
+        assert_eq!(report["skipped"][0]["reason"], "divides_zone", "{report}");
+        assert!(joined(&s), "refill still joins the lower-priority vias (pair={use_pair_rule})");
+    }
+}

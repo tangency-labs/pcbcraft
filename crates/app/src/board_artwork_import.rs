@@ -202,12 +202,14 @@ impl Edit {
         let ctx = ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let picker = path.is_none().then(|| crate::native_picker::NativePicker::start(&ctx));
             let spawned = std::thread::Builder::new().name("artwork-import".into()).spawn(move || {
                 let result = match path {
                     Some(path) => read(std::path::Path::new(&path)).map(Some),
                     None => pick_native(),
                 };
                 let _ = send.send(result);
+                drop(picker);
                 ctx.request_repaint();
             });
             if let Err(error) = spawned {
@@ -792,7 +794,7 @@ fn artwork_fields(ui: &mut Ui, edit: &mut Edit, layers: &[LayerChoice], chosen: 
 
 /// A labelled dropdown over typed `choices` (value, stable key, label), published as `handle`
 /// with each option as `{handle}:{key}`. Returns true when the user picked another value.
-fn pick<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices: &[(T, &str, &str)], handle: &str) -> bool {
+pub(super) fn pick<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices: &[(T, &str, &str)], handle: &str) -> bool {
     let options: Vec<(&str, String)> = choices.iter().map(|(_, key, text)| (*key, (*text).to_owned())).collect();
     let mut key = choices.iter().find(|(option, _, _)| *option == *value).map_or_else(String::new, |(_, key, _)| (*key).to_owned());
     properties::named_choice(ui, label, handle, &mut key, &options, handle);

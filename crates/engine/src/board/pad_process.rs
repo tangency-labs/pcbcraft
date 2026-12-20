@@ -45,7 +45,7 @@ pub enum Connection {
 
 impl Process {
     /// Require nonempty, bounded overrides before storing process intent.
-    pub(super) fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         self != Self::default()
             && self.thermal_spoke_angle_mdeg.is_none_or(|angle| angle < 360_000)
             && self.clearance_nm.is_none_or(|value| (0..=MAX_OFFSET_NM).contains(&value))
@@ -71,7 +71,10 @@ impl Process {
         }
     }
 
-    /// Resolve the exact policy for a pad in a zone after footprint inheritance.
+    /// Resolve the exact policy for a pad in a zone after footprint inheritance: the connection,
+    /// thermal gap and spoke width. An explicit pad value wins over `zone`'s own for each setting.
+    /// The spoke width is never narrower than the zone's minimum copper width, so the minimum-width
+    /// trim cannot remove a spoke drawn this way and a narrower override is drawn at that width.
     pub(super) fn resolve(self, zone: &zones::Options, through_hole: bool) -> (zones::Connection, i64, i64) {
         let connection = match self.zone_connection {
             Some(Connection::Solid) => zones::Connection::Solid,
@@ -81,7 +84,8 @@ impl Process {
             Some(Connection::ThermalThroughHole) => zones::Connection::Solid,
             None => zone.connection,
         };
-        (connection, self.thermal_gap_nm.unwrap_or(zone.thermal_gap_nm), self.thermal_spoke_width_nm.unwrap_or(zone.spoke_width_nm))
+        let spoke_width_nm = self.thermal_spoke_width_nm.unwrap_or(zone.spoke_width_nm).max(zone.min_width_nm);
+        (connection, self.thermal_gap_nm.unwrap_or(zone.thermal_gap_nm), spoke_width_nm)
     }
 
     /// Whether any inherited manufactured opening needs a nonzero offset.
@@ -92,7 +96,7 @@ impl Process {
     /// Resolve an affected inherited face in footprint coordinates. Explicit apertures and
     /// separate paste openings outrank the process defaults. The nested option distinguishes
     /// inherited behavior from an opening that an offset closes.
-    pub(super) fn derived_aperture(self, pad: &RectPad, mounting: bool, paste: bool) -> Result<Option<Option<OffsetLand>>, &'static str> {
+    pub(crate) fn derived_aperture(self, pad: &RectPad, mounting: bool, paste: bool) -> Result<Option<Option<OffsetLand>>, &'static str> {
         let (margin, ratio) = if paste {
             (self.paste_margin_nm.unwrap_or(0), f64::from(self.paste_ratio_ppm.unwrap_or(0)) / 1_000_000.)
         } else {

@@ -609,7 +609,7 @@ impl Session {
             "candidate_digest":pending.prepared.digest,"disclosure":pending.prepared.disclosure}}),
             limit,
         )?;
-        self.update_plan = Some(ReviewSlot::GenericPrepared(pending));
+        self.update_plan = Some(ReviewSlot::GenericPrepared(Box::new(pending)));
         Ok(result)
     }
 

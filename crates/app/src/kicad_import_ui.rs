@@ -13,7 +13,7 @@ pub(crate) const CLOSE_REPORT: &str = "file.close_import_report";
 
 #[derive(Debug)]
 pub(super) enum Status {
-    Options { embed: bool, directory: String, remember: bool, folders: Box<folders::Folders> },
+    Options { embed: bool, directories: Vec<String>, remember: bool, folders: Box<folders::Folders> },
     Loading,
     Imported(Report),
     Failed(String),
@@ -25,20 +25,27 @@ impl PcbApp {
         self.unless_unsaved(unsaved::Then::ImportKiCad, ctx);
     }
 
-    /// Ask for fresh consent before the native picker, even with a saved directory.
+    /// Ask for fresh consent before the native picker, even with saved directories.
     pub(super) fn pick_kicad_source(&mut self) {
         self.dismiss_unapplied_preferences();
         self.dialog = Dialog::KiCadImport(Status::Options {
             embed: false,
-            directory: self.preferences.kicad_step_directory.clone(),
+            directories: self.preferences.kicad_model_directories(),
             remember: false,
             folders: Box::default(),
         });
     }
 
-    /// Only the folder can persist. A blank override restores environment-based resolution.
-    fn kicad_options(&mut self, ctx: &egui::Context, mut embed: bool, mut directory: String, mut remember: bool, mut folders: Box<folders::Folders>) {
-        folders.poll(&mut directory);
+    /// Only the folders can persist. With none, models resolve from the environment.
+    fn kicad_options(
+        &mut self,
+        ctx: &egui::Context,
+        mut embed: bool,
+        mut directories: Vec<String>,
+        mut remember: bool,
+        mut folders: Box<folders::Folders>,
+    ) {
+        folders.poll(&mut directories);
         let mut choose = false;
         let mut cancel = false;
         let dismissed = shell::dialog_width(ctx, "kicad_import", "Import KiCad", 460., |ui| {
@@ -53,8 +60,8 @@ impl PcbApp {
             ui.add_space(t.space_8);
             let valid = ui
                 .add_enabled_ui(!folders.picking(), |ui| {
-                    let valid = folders.field(ui, &mut directory);
-                    controls::named_checkbox(ui, &mut remember, "Use this folder by default", "file:import:kicad:remember");
+                    let valid = folders.fields(ui, &mut directories);
+                    controls::named_checkbox(ui, &mut remember, "Use these folders by default", "file:import:kicad:remember");
                     valid
                 })
                 .inner;
@@ -73,12 +80,12 @@ impl PcbApp {
             return;
         }
         if !choose {
-            self.dialog = Dialog::KiCadImport(Status::Options { embed, directory, remember, folders });
+            self.dialog = Dialog::KiCadImport(Status::Options { embed, directories, remember, folders });
             return;
         }
-        let path = directory.trim();
-        let options = Some(pcbcraft_storage::kicad::ModelOptions { embed, directory: (!path.is_empty()).then(|| path.into()) });
-        if let Err(error) = self.begin_kicad_import(KiCadInput::Picker(options, remember.then(|| path.to_owned())), ctx) {
+        let paths: Vec<String> = directories.iter().map(|path| path.trim().to_owned()).filter(|path| !path.is_empty()).collect();
+        let options = Some(pcbcraft_storage::kicad::ModelOptions { embed, directories: paths.iter().map(Into::into).collect() });
+        if let Err(error) = self.begin_kicad_import(KiCadInput::Picker(options, remember.then_some(paths)), ctx) {
             self.dialog = Dialog::KiCadImport(Status::Failed(error));
         }
     }
@@ -131,7 +138,7 @@ impl PcbApp {
         let mut clicked = false;
         let loading = matches!(status, Status::Loading);
         let title = match status {
-            Status::Options { embed, directory, remember, folders } => return self.kicad_options(ctx, embed, directory, remember, folders),
+            Status::Options { embed, directories, remember, folders } => return self.kicad_options(ctx, embed, directories, remember, folders),
             Status::Loading => "Importing KiCad",
             Status::Imported(_) => "KiCad Import Report",
             Status::Failed(_) => "KiCad Import Failed",

@@ -7,6 +7,7 @@ use egui::{Id, Pos2, Rect, Response, Stroke, StrokeKind, Ui, pos2, vec2};
 pub const COMPACT_HOST_WIDTH: f32 = 600.0;
 /// Preferred space for the lower-right filter card before its body needs scrolling.
 pub const FILTER_DOCK_HEIGHT: f32 = 280.0;
+const DEFAULT_FLOATING_HEIGHT: f32 = 440.0;
 
 /// Keep contextual card widths consistent with the shared inspector and floating workspace cards.
 pub fn card_width(canvas: Rect, wide_compact: bool) -> f32 {
@@ -29,6 +30,12 @@ pub enum Position {
 pub struct PanelState {
     /// Left/right docking or an independently floating card.
     pub position: Position,
+    /// Legacy Browser placement for layouts saved before Browser had a dock index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dock_last: bool,
+    /// Saved order of contextual cards within a project view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dock_index: Option<u8>,
     /// Floating offset from the canvas origin, in logical points.
     pub at: Option<[f32; 2]>,
     /// Optional floating dimensions; omitted by older local layout records.
@@ -60,35 +67,66 @@ struct Resize {
     leading: bool,
 }
 
+/// Lay the cards out again after one changed the height it wants. The next frame shares the
+/// column with the new height; this frame is drawn as it was laid out, so a click in it lands
+/// on what it was aimed at.
+fn relayout(ctx: &egui::Context) {
+    ctx.request_repaint();
+}
+
+/// How a card takes its size from its slot and the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardKind<'a> {
+    /// Fixed width; docked cards fill the slot's height, floating ones fit their content.
+    Contextual,
+    Dismissible,
+    /// The user resizes it: floating in both directions, docked in width only.
+    Resizable(Option<&'a str>),
+    Browser(&'a str),
+    /// Fills an exact workspace column when docked; resizable when floating.
+    Slot,
+}
+
 /// Runtime card placement; cloning preserves layout but never transfers an active pointer drag.
 #[derive(Debug, Default)]
 pub struct Panel {
     state: PanelState,
     drag: Option<Drag>,
+    dropped: bool,
+    column: bool,
+    insertion: Option<(Position, f32, bool)>,
     resize: Option<Resize>,
+    /// The dock height the card's content asked for when last shown, for sharing a column.
+    wanted: Option<f32>,
+    /// Whether the card takes an even share of its column instead of measuring its content.
+    full_height: bool,
 }
 
 impl Clone for Panel {
-    /// A copied view starts from the current placement without taking the source's drag.
+    /// A copied view starts from the current placement and measured height without taking the
+    /// source's drag or resize.
     fn clone(&self) -> Self {
-        Self::from_state(self.state)
+        Self { wanted: self.wanted, full_height: self.full_height, ..Self::from_state(self.state) }
     }
 }
 
 impl Panel {
     /// Start at an edge without a machine-specific absolute window position.
     pub fn new(position: Position) -> Self {
-        Self::from_state(PanelState { position, at: None, size: None })
+        Self::from_state(PanelState { position, dock_last: false, dock_index: None, at: None, size: None })
     }
 
     /// Restore placement after the caller validates its local arrangement record.
     pub fn from_state(state: PanelState) -> Self {
-        Self { state, drag: None, resize: None }
+        Self { state, drag: None, dropped: false, column: false, insertion: None, resize: None, wanted: None, full_height: false }
     }
 
-    /// Save only presentation data, with no pending drag authority.
+    /// Checkpoints taken during a gesture must restore its last committed placement.
     pub fn saved_state(&self) -> PanelState {
-        self.state
+        if let Some(drag) = &self.drag {
+            return drag.before;
+        }
+        self.resize.as_ref().map_or(self.state, |resize| resize.before)
     }
 
     /// Inspect the anchor used by the caller's stacking layout.
@@ -98,7 +136,13 @@ impl Panel {
 
     /// Apply the same validated position change for a menu action or live-editor request.
     pub fn set_position(&mut self, position: Position, at: Option<[f32; 2]>) -> bool {
-        let next = PanelState { position, at: if position == Position::Floating { at } else { None }, size: self.state.size };
+        let next = PanelState {
+            position,
+            dock_last: false,
+            dock_index: self.state.dock_index,
+            at: if position == Position::Floating { at } else { None },
+            size: self.state.size,
+        };
         if !next.valid() {
             return false;
         }
@@ -106,6 +150,11 @@ impl Panel {
         self.drag = None;
         self.resize = None;
         true
+    }
+
+    /// Whether a header move or floating edge resize is currently captured.
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some() || self.resize.is_some()
     }
 
     /// Escape or focus loss restores placement and dimensions from before a header or edge drag.
@@ -123,12 +172,19 @@ impl Panel {
 
     /// Floating workspace cards reuse the toolkit's accessible edge sashes. Changes
     /// are bounded to this host and cancel through the same lifecycle as header dragging.
+    /// A floating card resizes from its left, right and bottom edges; a docked card resizes
+    /// only its width, from the edge that faces the canvas.
     fn resize_edges(&mut self, ui: &mut Ui, id: Id, title: &str, rect: Rect, canvas: Rect) {
         let t = Tokens::get();
         let bounds = canvas.shrink(FLOATING_GAP);
         let min = vec2(240.0, 180.0).min(bounds.size());
         let max = bounds.size();
-        for (horizontal, leading) in [(false, true), (false, false), (true, false)] {
+        let edges: &[(bool, bool)] = match self.state.position {
+            Position::Floating => &[(false, true), (false, false), (true, false)],
+            Position::Right => &[(false, true)],
+            Position::Left => &[(false, false)],
+        };
+        for &(horizontal, leading) in edges {
             let bounds = if horizontal {
                 Rect::from_min_max(rect.left_bottom() - vec2(0.0, t.space_6), rect.right_bottom())
             } else if leading {
@@ -191,23 +247,27 @@ impl Panel {
                 }
             }
             if let Some(size) = next {
-                let size = size.clamp(min, max);
+                let mut size = size.clamp(min, max);
+                // A docked sash changes only width. The column owns the current height.
+                if self.state.position != Position::Floating {
+                    size.y = self.state.size.map_or(DEFAULT_FLOATING_HEIGHT, |size| size[1]);
+                }
                 if self.state.size != Some([size.x, size.y]) {
                     self.state.size = Some([size.x, size.y]);
-                    if leading {
+                    if leading && self.state.position == Position::Floating {
                         self.state.at = Some([rect.right() - size.x - canvas.left(), rect.top() - canvas.top()]);
                     }
                     ui.ctx().request_repaint();
                 }
             }
-            if response.drag_stopped() {
-                self.resize = None;
+            if response.drag_stopped() && self.resize.take().is_some() {
+                ui.ctx().request_repaint();
             }
         }
     }
 
-    /// Snap only inside the canvas' vertical span, using Parts' 44-point edge target.
-    fn snap(canvas: Rect, pointer: Pos2) -> Position {
+    /// Use the card edge as well as the pointer when docking into a project column.
+    fn snap(&self, canvas: Rect, pointer: Pos2, width: f32) -> Position {
         let bounds = canvas.shrink(FLOATING_GAP);
         if pointer.y < bounds.top() || pointer.y > bounds.bottom() {
             Position::Floating
@@ -215,6 +275,18 @@ impl Panel {
             Position::Left
         } else if pointer.x >= bounds.right() - 44.0 {
             Position::Right
+        } else if self.column
+            && let Some([x, _]) = self.state.at
+        {
+            let left = canvas.left() + x - bounds.left();
+            let right = bounds.right() - (canvas.left() + x + width);
+            if left.min(right) > 44. {
+                Position::Floating
+            } else if left < right {
+                Position::Left
+            } else {
+                Position::Right
+            }
         } else {
             Position::Floating
         }
@@ -227,23 +299,70 @@ impl Panel {
         {
             self.drag = Some(Drag { pointer, at: rect.min, before: self.state });
         }
-        if response.dragged()
+        if (response.dragged() || response.drag_stopped())
             && let Some(drag) = &self.drag
             && let Some(pointer) = response.interact_pointer_pos()
         {
             self.state.position = Position::Floating;
+            self.state.dock_last = false;
             let at = drag.at + (pointer - drag.pointer) - canvas.min.to_vec2();
             self.state.at = Some([at.x, at.y]);
         }
-        if response.drag_stopped()
-            && self.drag.take().is_some()
-            && let Some(pointer) = response.interact_pointer_pos()
-        {
-            let position = Self::snap(canvas, pointer);
-            if position != Position::Floating {
-                self.set_position(position, None);
+        if response.drag_stopped() && self.drag.take().is_some() {
+            if !response.ctx.input(|i| i.modifiers.shift)
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                let position = self.snap(canvas, pointer, rect.width());
+                self.dropped = position == Position::Floating;
+                if position != Position::Floating {
+                    if self.column {
+                        // Preserve the same sibling geometry as the preview until the host resolves the drop.
+                        self.insertion = Some((position, pointer.y, true));
+                    } else {
+                        self.set_position(position, None);
+                    }
+                }
             }
             response.ctx.request_repaint();
+        }
+    }
+
+    /// Let a project view resolve the insertion point after measuring all its cards.
+    pub fn begin_column(&mut self, active: bool) {
+        self.column = active;
+        self.insertion = None;
+    }
+
+    /// Side, pointer height and whether this is the release frame.
+    pub fn insertion(&self) -> Option<(Position, f32, bool)> {
+        self.insertion
+    }
+
+    /// Persist only the relative order, independent of the window dimensions.
+    pub fn set_dock_index(&mut self, index: u8) {
+        self.state.dock_index = Some(index);
+    }
+
+    /// Mark the boundary between cards instead of shading everything in the column.
+    pub fn insertion_marker(ui: &Ui, canvas: Rect, side: Position, y: f32, width: f32) {
+        let gap = super::edge_gap(ui.ctx());
+        let left = if side == Position::Left { canvas.left() + gap } else { canvas.right() - gap - width };
+        let y = y.clamp(canvas.top() + 2., (canvas.bottom() - 2.).max(canvas.top() + 2.));
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("dock_insertion")));
+        painter.line_segment([pos2(left, y), pos2(left + width, y)], Stroke::new(3., Tokens::get().accent));
+    }
+
+    /// Resolve only the current header drop, after the host has drawn the other cards.
+    /// Programmatic placement, resizing and Shift-drag keep their explicit coordinates.
+    pub fn settle_drop(&mut self, canvas: Rect, rect: Rect, others: impl Iterator<Item = Rect>) {
+        if std::mem::take(&mut self.dropped)
+            && rect.is_positive()
+            && self.state.position == Position::Floating
+            && let Some([x, y]) = self.state.at
+        {
+            let requested = Rect::from_min_size(canvas.min + vec2(x, y), rect.size());
+            let at = super::placement::floating_drop(canvas, requested, others) - canvas.min;
+            self.state.at = Some([at.x, at.y]);
         }
     }
 
@@ -261,7 +380,112 @@ impl Panel {
         width: f32,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        self.show_with_toolbar(ui, id, title, canvas, dock, collapsed, width, 0., |_| {}, add)
+        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, width, 0., CardKind::Contextual, |_| {}, add);
+        (rect, toggle)
+    }
+
+    /// Returns the card bounds and independent collapse and close requests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_dismissible(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        title: &str,
+        canvas: Rect,
+        dock: Rect,
+        collapsed: bool,
+        width: f32,
+        add: impl FnOnce(&mut Ui),
+    ) -> (Rect, bool, bool) {
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Dismissible, |_| {}, add)
+    }
+
+    /// Show a contextual card the user can resize. Floating, it keeps its own width and height
+    /// and offers edge sashes, Expand and Reset size, like a workspace column; docked, it
+    /// keeps its own width, adjusted from the edge facing the canvas, and fills its dock
+    /// slot's height. `width` is the size used until the user resizes the card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_resizable(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        title: &str,
+        canvas: Rect,
+        dock: Rect,
+        collapsed: bool,
+        width: f32,
+        add: impl FnOnce(&mut Ui),
+    ) -> (Rect, bool, bool) {
+        self.show_resizable_with_alias(ui, id, title, canvas, dock, collapsed, width, None, add)
+    }
+
+    /// Publish an existing view-specific collapse handle alongside the shared panel handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_resizable_with_alias(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        title: &str,
+        canvas: Rect,
+        dock: Rect,
+        collapsed: bool,
+        width: f32,
+        collapse_alias: Option<&str>,
+        add: impl FnOnce(&mut Ui),
+    ) -> (Rect, bool, bool) {
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable(collapse_alias), |_| {}, add)
+    }
+
+    /// Browser keeps its view-specific collapse handle alongside the standard panel controls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_browser(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        view: u64,
+        canvas: Rect,
+        dock: Rect,
+        collapsed: bool,
+        add: impl FnOnce(&mut Ui),
+    ) -> (Rect, bool, bool) {
+        self.show_card(
+            ui,
+            id,
+            "Browser",
+            canvas,
+            dock,
+            collapsed,
+            card_width(canvas, false),
+            0.0,
+            CardKind::Browser(&format!("browser:{view}:collapse")),
+            |_| {},
+            add,
+        )
+    }
+
+    /// The dock height this card needs to show all of its content, as measured when it was last
+    /// shown: its header alone while collapsed. `None` until it has been shown with room for
+    /// its body, or when it should take whatever its column offers.
+    pub fn wanted_height(&self) -> Option<f32> {
+        self.wanted
+    }
+
+    /// Ask for as much of the column as it can share, for content that grows with the card
+    /// rather than having a natural height. Collapsed, it still needs only its header.
+    pub fn want_full_height(&mut self) {
+        self.full_height = true;
+    }
+
+    /// The height a resizable card will have when it is next shown with these areas, before
+    /// collapse: its own height when floating, or its dock slot's height when docked. Content
+    /// that should grow with the card, such as a board overview, sizes itself from this.
+    pub fn resizable_height(&self, canvas: Rect, dock: Rect) -> f32 {
+        if self.state.position == Position::Floating {
+            let room = (canvas.height() - 2.0 * FLOATING_GAP).max(1.0);
+            self.state.size.map_or(DEFAULT_FLOATING_HEIGHT, |size| size[1]).clamp(180.0_f32.min(room), room)
+        } else {
+            dock.height()
+        }
     }
 
     /// Keep a card's actions above its scrolling body so revealing content cannot hide them.
@@ -280,8 +504,8 @@ impl Panel {
         toolbar_min_height: f32,
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
-    ) -> (Rect, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, false, toolbar, add)
+    ) -> (Rect, bool, bool) {
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, CardKind::Dismissible, toolbar, add)
     }
 
     /// Use an exact, reserved dock slot for a workspace column. Floating remains opt-in
@@ -298,7 +522,8 @@ impl Panel {
         collapsed: bool,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, true, |_| {}, add)
+        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, |_| {}, add);
+        (rect, toggle)
     }
 
     /// Preserve contextual-card spacing while allowing filled workspace columns to align
@@ -315,14 +540,21 @@ impl Panel {
         collapsed: bool,
         width: f32,
         toolbar_min_height: f32,
-        slot: bool,
+        kind: CardKind<'_>,
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
-    ) -> (Rect, bool) {
-        if !ui.is_enabled()
-            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))))
-        {
-            self.cancel_drag();
+    ) -> (Rect, bool, bool) {
+        self.dropped = false;
+        let slot = kind == CardKind::Slot;
+        let browser = matches!(kind, CardKind::Browser(_));
+        let inspector = browser || matches!(kind, CardKind::Resizable(_));
+        let resizable = inspector || slot;
+        let dismissible = inspector || kind == CardKind::Dismissible;
+        let mut close = false;
+        let cancel = !ui.is_enabled()
+            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+        if cancel && self.cancel_drag() {
+            ui.ctx().request_repaint();
         }
         let floating = self.state.position == Position::Floating;
         let area = if floating { canvas } else { dock };
@@ -330,13 +562,29 @@ impl Panel {
         let compact = !floating && super::PanelStyle::compact(ui.ctx());
         let gap = if fill_slot || compact { 0.0 } else { FLOATING_GAP };
         if area.height() < super::panel_min_height(compact) || !area.is_positive() {
-            self.cancel_drag();
-            return (Rect::NOTHING, false);
+            if self.cancel_drag() {
+                ui.ctx().request_repaint();
+            }
+            // A card squeezed out of its column can't measure itself, so it asks for an even
+            // share again rather than keeping a height that would keep it hidden.
+            if !floating && !collapsed && self.wanted.take().is_some() {
+                relayout(ui.ctx());
+            }
+            return (Rect::NOTHING, false, false);
         }
-        let requested = if slot && floating { self.state.size.unwrap_or([width, 440.0]) } else { [width, 440.0] };
+        // Floating slot and resizable cards keep their own size; docked resizable cards keep
+        // their own width. Docked slot cards always take the column's width.
+        let own_width = (resizable && floating) || inspector;
+        let requested = if resizable && floating {
+            self.state.size.unwrap_or([width, DEFAULT_FLOATING_HEIGHT])
+        } else if inspector {
+            [self.state.size.map_or(width, |size| size[0]), DEFAULT_FLOATING_HEIGHT]
+        } else {
+            [width, DEFAULT_FLOATING_HEIGHT]
+        };
         let room = (canvas.size() - vec2(2.0 * gap, 2.0 * gap)).max(vec2(1.0, 1.0));
-        let width = if slot && floating { requested[0].clamp(240.0_f32.min(room.x), room.x) } else { requested[0].min(room.x) };
-        let height = if slot && floating {
+        let width = if own_width { requested[0].clamp(240.0_f32.min(room.x), room.x) } else { requested[0].min(room.x) };
+        let height = if resizable && floating {
             requested[1].clamp(180.0_f32.min(room.y), room.y)
         } else if floating {
             requested[1].min(room.y)
@@ -352,7 +600,7 @@ impl Panel {
         } else {
             pos2(if self.state.position == Position::Left { area.left() + gap } else { area.right() - width - gap }, area.top() + gap)
         };
-        let visible_height = if slot && floating {
+        let visible_height = if resizable && floating && !collapsed {
             height
         } else if compact {
             margins.y + FLOATING_HEADER
@@ -377,14 +625,17 @@ impl Panel {
                 ui.set_max_height(height);
                 let frame = frame.show(ui, |ui| {
                     ui.set_width(width - margins.x);
-                    if slot && !collapsed {
+                    let fill = slot || (resizable && floating);
+                    if fill && !collapsed {
                         ui.set_min_height((height - margins.y).max(0.0));
                     }
                     ui.spacing_mut().item_spacing.y = t.space_2;
                     let mut collapse = false;
                     ui.horizontal(|ui| {
                         let header_width = (width - margins.x).min(ui.available_width());
-                        let remaining = (header_width - 44.0 - 2.0 * ui.spacing().item_spacing.x).max(1.0);
+                        let spacing = ui.spacing().item_spacing.x;
+                        let close_width = if dismissible { FLOATING_HEADER + spacing } else { 0.0 };
+                        let remaining = (header_width - 44.0 - 2.0 * spacing - close_width).max(1.0);
                         let (id, header) = ui.allocate_space(vec2(remaining, FLOATING_HEADER));
                         let response = super::panel_header_control(ui, id, header, title, true);
                         crate::automation::publish(ui, &response, format!("{scope}:drag"));
@@ -424,9 +675,9 @@ impl Panel {
                                     ui.ctx().request_repaint();
                                 }
                             }
-                            if slot && floating {
+                            if (resizable && floating) || (inspector && self.state.size.is_some()) {
                                 menu::separator(ui);
-                                if MenuItem::new(&format!("Expand {title}")).named(&format!("{scope}:expand")).show(ui) {
+                                if floating && MenuItem::new(&format!("Expand {title}")).named(&format!("{scope}:expand")).show(ui) {
                                     self.state.size = Some([bounds.width(), bounds.height()]);
                                     self.state.at = Some([FLOATING_GAP, FLOATING_GAP]);
                                     ui.ctx().request_repaint();
@@ -441,18 +692,24 @@ impl Panel {
                         let label = format!("{} {title}", if collapsed { "Expand" } else { "Collapse" });
                         let response = solidcraft_ui_kit::panel_host_disclosure(ui, id, rect, &label, ui.is_enabled(), collapsed, true);
                         crate::automation::publish(ui, &response, format!("{scope}:collapse"));
+                        if let CardKind::Resizable(Some(alias)) | CardKind::Browser(alias) = kind {
+                            crate::automation::publish(ui, &response, alias.to_owned());
+                        }
                         collapse = response.clicked();
+                        if dismissible {
+                            let (_, rect) = ui.allocate_space(vec2(FLOATING_HEADER, FLOATING_HEADER));
+                            close = super::panel_close(ui, title, rect);
+                        }
                     });
+                    // How much taller the body would need to be to show everything.
+                    let mut hidden = None;
                     if !collapsed && body_height > 0.0 {
                         ui.separator();
-                        if body_height < toolbar_min_height {
-                            egui::ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, !slot]).show(
-                                ui,
-                                |ui| {
-                                    toolbar(ui);
-                                    add(ui);
-                                },
-                            );
+                        let scrolled = if body_height < toolbar_min_height {
+                            egui::ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, !fill]).show(ui, |ui| {
+                                toolbar(ui);
+                                add(ui);
+                            })
                         } else {
                             let start = ui.next_widget_position().y;
                             toolbar(ui);
@@ -460,26 +717,63 @@ impl Panel {
                             egui::ScrollArea::vertical()
                                 .max_height((body_height - toolbar_height).max(0.0))
                                 .min_scrolled_height(0.0)
-                                .auto_shrink([false, !slot])
-                                .show(ui, add);
-                        }
+                                .auto_shrink([false, !fill])
+                                .show(ui, add)
+                        };
+                        // Content that fits needs no more than the card's drawn height.
+                        hidden = Some((scrolled.content_size.y - scrolled.inner_rect.height()).max(0.0));
                     }
-                    collapse
+                    (collapse, hidden)
                 });
-                if slot && floating && !collapsed {
+                let (collapse, hidden) = frame.inner;
+                let sizing = ui.is_sizing_pass();
+                // Docked cards report the slot height that would show their whole body, so a
+                // shared column can give spare room to the cards that need it. Cards that fill
+                // their slot take whatever the column offers.
+                if !floating && !slot {
+                    let shown = frame.response.rect.height();
+                    let slot_wanted = |height: f32| Some((height + 2.0 * gap).ceil().max(super::panel_min_height(compact)));
+                    let wanted = if collapsed {
+                        slot_wanted(shown)
+                    } else if self.full_height {
+                        None
+                    } else {
+                        match hidden {
+                            // No room for the body: ask for an even share and measure next frame,
+                            // rather than keeping a height that would hide the body for good.
+                            None => None,
+                            // The body overflows: ask for the rest.
+                            Some(hidden) if hidden > 0.5 => slot_wanted(shown + hidden),
+                            // Shorter than its room: this is the card's natural height.
+                            Some(_) if shown < height - 1.0 => slot_wanted(shown),
+                            // Exactly filling its room, as cards that scroll inside do, tells
+                            // nothing new: keep the last answer, so they keep sharing evenly.
+                            Some(_) => self.wanted,
+                        }
+                    };
+                    // A sizing pass lays the card out invisibly at no particular height.
+                    if !sizing && self.wanted != wanted {
+                        self.wanted = wanted;
+                        relayout(ui.ctx());
+                    }
+                }
+                if resizable && !collapsed && (floating || !slot) {
                     self.resize_edges(ui, id, title, frame.response.rect, canvas);
                 }
                 if compact {
                     let right = self.state.position == Position::Right;
                     super::paint_dividers(ui.painter(), frame.response.rect, super::Dividers::edge_card(frame.response.rect, area, right));
                 }
-                frame.inner
+                collapse
             });
         if self.drag.is_some()
+            && !ui.ctx().input(|i| i.modifiers.shift)
             && let Some(pointer) = ui.ctx().input(|i| i.pointer.interact_pos())
         {
-            let side = Self::snap(canvas, pointer);
-            if side != Position::Floating {
+            let side = self.snap(canvas, pointer, width);
+            if side != Position::Floating && self.column {
+                self.insertion = Some((side, pointer.y, false));
+            } else if side != Position::Floating {
                 // Preview the docked gap the release will produce, not the dragged card's own.
                 let docked_gap = if slot || super::PanelStyle::compact(ui.ctx()) { 0.0 } else { FLOATING_GAP };
                 let bounds = canvas.shrink(docked_gap);
@@ -492,7 +786,10 @@ impl Panel {
                 p.rect_stroke(target, FLOATING_RADIUS, Stroke::new(2.0, t.accent), StrokeKind::Inside);
             }
         }
-        (shown.response.rect, shown.inner)
+        if close {
+            self.cancel_drag();
+        }
+        (shown.response.rect, shown.inner, close)
     }
 }
 
@@ -527,5 +824,69 @@ mod tests {
             assert!(rect.top() >= dock.top() - 0.5 && rect.bottom() <= dock.bottom() + 0.5, "{rect:?} must stay in {dock:?}");
             assert_eq!(panel.saved_state(), before);
         }
+    }
+
+    /// A resizable card keeps its own width when docked and its own size when floating,
+    /// and a docked one offers only the width sash that faces the canvas.
+    #[test]
+    fn resizable_card_takes_its_size_from_state() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        ctx.enable_accesskit();
+        let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1200., 900.));
+        let dock = Rect::from_min_max(pos2(0., 100.), pos2(1200., 700.));
+        let show = |panel: &mut Panel, collapsed| {
+            let (mut rect, mut labels) = (Rect::NOTHING, Vec::new());
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    PanelStyle::Compact.publish(ui.ctx());
+                    rect = panel
+                        .show_resizable(ui, Id::unique("resizable card"), "Card", canvas, dock, collapsed, 260., |ui| {
+                            ui.label("body");
+                        })
+                        .0;
+                });
+                labels = output
+                    .platform_output
+                    .accesskit_update
+                    .take()
+                    .map(|update| update.nodes.into_iter().filter_map(|(_, node)| node.label().map(str::to_owned)).collect())
+                    .unwrap_or_default();
+                output.textures_delta.clear();
+            }
+            (rect, labels)
+        };
+        let has = |labels: &[String], label: &str| labels.iter().any(|l| l == label);
+
+        let mut panel = Panel::new(Position::Right);
+        let (rect, labels) = show(&mut panel, false);
+        assert!((rect.width() - 260.).abs() <= 1., "the default width applies until resized: {rect:?}");
+        assert!(rect.top() >= dock.top() - 0.5 && rect.bottom() <= dock.bottom() + 0.5, "{rect:?} stays in {dock:?}");
+        assert!(has(&labels, "Resize Card width from left"), "{labels:?}");
+        assert!(!has(&labels, "Resize Card height") && !has(&labels, "Resize Card width"), "{labels:?}");
+
+        panel = Panel::from_state(PanelState { dock_last: false, dock_index: None, position: Position::Right, at: None, size: Some([400., 300.]) });
+        let (rect, _) = show(&mut panel, false);
+        assert!((rect.width() - 400.).abs() <= 1., "a docked card keeps its own width: {rect:?}");
+        assert!((rect.right() - dock.right()).abs() <= FLOATING_GAP + 0.5, "{rect:?} stays on the right edge");
+
+        panel = Panel::from_state(PanelState {
+            dock_last: false,
+            dock_index: None,
+            position: Position::Floating,
+            at: Some([100., 50.]),
+            size: Some([420., 500.]),
+        });
+        let (rect, labels) = show(&mut panel, false);
+        assert!((rect.width() - 420.).abs() <= 1. && (rect.height() - 500.).abs() <= 1., "floating keeps its size: {rect:?}");
+        assert!((panel.resizable_height(canvas, dock) - 500.).abs() <= 0.5);
+        for label in ["Resize Card width from left", "Resize Card width", "Resize Card height"] {
+            assert!(has(&labels, label), "{label} in {labels:?}");
+        }
+        panel.set_position(Position::Floating, Some([100., 700.]));
+        let (header, _) = show(&mut panel, true);
+        assert!((header.top() - 700.).abs() <= 1., "{header:?}");
+        let (expanded, _) = show(&mut panel, false);
+        assert!(expanded.bottom() <= canvas.bottom() && (expanded.height() - 500.).abs() <= 1., "{expanded:?}");
     }
 }
