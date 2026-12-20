@@ -241,9 +241,9 @@ fn read_board(board: &Path) -> Result<String, String> {
 /// can't be opened or isn't UTF-8, or a library over either limit, refuses the whole library;
 /// a file that isn't a valid symbol file refuses only its own symbol. A packed library must be
 /// a regular file: a link, folder, pipe or device is refused before it is opened. Every file
-/// is opened without waiting and read only when the opened file is regular, so one replaced by
-/// a pipe after it was checked can't hold the worker either. Nothing is written or locked.
-/// Call from a worker.
+/// is opened without following a link and without waiting ([`open_symbol_file`]) and read only
+/// when the opened file is regular, so one replaced by a link or pipe after it was checked is
+/// refused too. Nothing is written or locked. Call from a worker.
 pub fn load_symbol_library(
     path: &Path,
 ) -> Result<(pcbcraft_engine::kicad_import::symbol_library::import::KicadSymbolLibrary, std::path::PathBuf), String> {
@@ -256,7 +256,7 @@ pub fn load_symbol_library(
     let too_large = || format!("{}: a KiCad symbol library may hold at most {} MiB", root.display(), MAX_BYTES >> 20);
     let read = |file: &Path, remaining: usize| -> Result<String, String> {
         let mut bytes = Vec::new();
-        let source = crate::spacing_tables::open_regular_file(file).map_err(|error| format!("{}: {error}", file.display()))?;
+        let source = open_symbol_file(file).map_err(|error| format!("{}: {error}", file.display()))?;
         if !source.metadata().map_err(|error| format!("{}: {error}", file.display()))?.is_file() {
             return Err(format!("{}: a KiCad symbol library file must be a regular file", file.display()));
         }
@@ -298,6 +298,32 @@ pub fn load_symbol_library(
         KicadSymbolLibrary::packed(read(root, MAX_BYTES)?)?
     };
     Ok((source, root.to_path_buf()))
+}
+
+/// Opens a KiCad symbol library file read-only as the entry itself: a symbolic link isn't
+/// followed (Unix `O_NOFOLLOW`; on Windows the reparse point is opened), so the caller's
+/// regular-file check on the opened file refuses it, and on Unix a pipe or device doesn't make
+/// the open wait.
+fn open_symbol_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        rustix::fs::open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+            .map(File::from)
+            .map_err(std::io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT
+            options.custom_flags(0x00200000);
+        }
+        options.open(path)
+    }
 }
 
 #[cfg(test)]
@@ -795,5 +821,26 @@ mod tests {
         assert_eq!(first.alignment.unwrap().rotation_mdeg.unwrap().z, 90_000);
         assert_eq!(first.scale_ppm.unwrap().x, 2_000_000);
         assert_eq!(encode_documents(project).unwrap().keys().filter(|k| k.starts_with("assets/")).count(), 1);
+    }
+
+    /// A KiCad library file is opened as the entry itself: a symbolic link to a valid library
+    /// isn't read through, so a file replaced by a link after its type check is refused.
+    #[test]
+    fn a_symbol_file_opened_as_a_link_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.kicad_sym");
+        std::fs::write(&target, "(kicad_symbol_lib (version 20251024))").unwrap();
+        let link = dir.path().join("chosen.kicad_sym");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link);
+        if linked.is_err() {
+            // Creating links needs a privilege on Windows; nothing to check without one.
+            return;
+        }
+        let regular = open_symbol_file(&link).and_then(|file| file.metadata()).map(|metadata| metadata.is_file());
+        assert!(!matches!(regular, Ok(true)), "a link was followed");
+        assert!(open_symbol_file(&target).unwrap().metadata().unwrap().is_file());
     }
 }

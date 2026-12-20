@@ -192,8 +192,9 @@ because the copy now uses the ID; it isn't reported as `available`.
 While a symbol is `unconfirmed`, the next call, with or without `dry_run`,
 verifies that symbol and imports nothing else, and other publications are
 refused until it is verified. Verifying never writes. The symbol is confirmed
-only when the destination's manifest is unchanged and the symbol's file holds
-exactly what the import wrote, and both can be synced to disk. Otherwise, for
+only when the destination's manifest still reads as it did and the symbol's file
+holds exactly what the import wrote; the symbol's file and its folders are then
+synced to disk. The manifest is compared, not synced. Otherwise, for
 example when the file is missing, was renamed or holds something else, the
 symbol is released and the destination is reloaded, so symbols saved earlier in
 the same import appear in the library. When the reload fails, the folder now

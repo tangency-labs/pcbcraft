@@ -98,8 +98,8 @@ pub fn load_file(path: &Path) -> Result<LoadedSpacingTableSet, TableFileError> {
 }
 
 /// Open a file read-only without stalling on special files (such as Unix FIFOs) prior to the
-/// regular-file metadata check, which the caller makes on the opened file.
-pub(crate) fn open_regular_file(path: &Path) -> Result<File, String> {
+/// regular-file metadata check.
+fn open_regular_file(path: &Path) -> Result<File, String> {
     #[cfg(unix)]
     {
         use rustix::fs::{Mode, OFlags};

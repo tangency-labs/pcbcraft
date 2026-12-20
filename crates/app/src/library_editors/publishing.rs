@@ -182,6 +182,8 @@ pub(crate) struct KicadTarget {
     source: String,
     /// The destination's registered folder.
     path: String,
+    /// The destination's library ID; a reload of a folder that holds another library isn't adopted.
+    library: String,
     /// The catalog generation when the import started; a later one refuses adopting the result.
     generation: u64,
     /// Report what the import would do and write nothing.
@@ -846,7 +848,8 @@ impl PcbApp {
         let path = self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Missing library registration.")?.path.clone();
         // Revisions whose files are gone still count, as for a 3D model import.
         let remembered = self.session.libraries().highest_revisions(&library, sources::Kind::Symbol);
-        let target = KicadTarget { source, path, generation: self.session.libraries().generation(), dry_run: params["dry_run"] == true };
+        let generation = self.session.libraries().generation();
+        let target = KicadTarget { source, path, library: library.clone(), generation, dry_run: params["dry_run"] == true };
         let dry_run = target.dry_run;
         let result = self.library_editors.publisher.start(ctx, move |send| {
             let (kicad, root) = pcbcraft_storage::kicad::load_symbol_library(&file)?;
@@ -1592,14 +1595,27 @@ fn publish_kicad_symbols(
         }
         symbols.push(entry);
     }
-    let refresh = written.then(|| pcbcraft_storage::library::load(std::path::Path::new(&target.path)).map(Arc::new));
+    let refresh = written.then(|| reload_library(&target.path, &target.library));
     Completion::KicadImported { target, symbols, refresh, unconfirmed }
 }
 
-/// Refresh is intentionally a separate result after a successful durable write.
+/// The library folder at `path` reloaded for adoption after a publication, refused when it now
+/// holds a library other than `library`: the folder was replaced after the write or check, and
+/// installing it would swap what the registration shows without the person choosing to refresh.
+#[cfg(not(target_arch = "wasm32"))]
+fn reload_library(path: &str, library: &str) -> Result<Arc<sources::NativeSource>, String> {
+    let source = pcbcraft_storage::library::load(std::path::Path::new(path))?;
+    if source.library() != library {
+        return Err("the destination folder now holds another library; check it, then refresh the source".into());
+    }
+    Ok(Arc::new(source))
+}
+
+/// Refresh is intentionally a separate result after a successful durable write; the reload is
+/// adopted only while the folder holds the publication's library ([`reload_library`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refresh_publication(request: Request) -> Completion {
-    let refresh = pcbcraft_storage::library::load(std::path::Path::new(&request.path)).map(Arc::new);
+    let refresh = reload_library(&request.path, &request.prepared.reference().library);
     Completion::Published(request, refresh)
 }
 
@@ -1619,22 +1635,13 @@ pub(crate) fn verify_publication(request: Request) -> Result<Completion, String>
 /// be read, the capture is released and the destination reloaded. Writing it later could use
 /// a registration or revision allocation that changed since the capture, and importing again
 /// judges every symbol afresh, reporting saved ones as available. The reload is offered for
-/// adoption only while the folder still holds the captured library; a folder that now holds
-/// another library is left to the person to check and refresh.
+/// adoption only while the folder still holds the captured library ([`reload_library`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn verify_kicad_symbol(request: Request) -> Completion {
-    let root = std::path::Path::new(&request.path);
-    match pcbcraft_storage::library::publishing::confirm(root, &request.prepared) {
+    match pcbcraft_storage::library::publishing::confirm(std::path::Path::new(&request.path), &request.prepared) {
         Ok(()) => refresh_publication(request),
         Err(error) => {
-            let captured = request.prepared.reference().library;
-            let refresh = pcbcraft_storage::library::load(root).map(Arc::new).and_then(|source| {
-                if source.library() == captured {
-                    Ok(source)
-                } else {
-                    Err("the destination folder now holds another library; check it, then refresh the source".into())
-                }
-            });
+            let refresh = reload_library(&request.path, &request.prepared.reference().library);
             Completion::KicadReleased { request, error, refresh }
         }
     }

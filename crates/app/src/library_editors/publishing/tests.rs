@@ -1418,7 +1418,8 @@ fn an_unconfirmed_kicad_symbol_survives_its_own_import_refresh() {
     let root = temp.path().join("workshop");
     let request = kicad_request(&app, &root, "R_TEST", true);
     let started = app.session.libraries().generation();
-    let target = KicadTarget { source: "workshop-source".into(), path: request.path.clone(), generation: started, dry_run: false };
+    let library = request.prepared.reference().library;
+    let target = KicadTarget { source: "workshop-source".into(), path: request.path.clone(), library, generation: started, dry_run: false };
     let refresh = pcbcraft_storage::library::load(&root).map(Arc::new);
     let symbols = vec![json!({"name":"R_TEST","status":"unconfirmed"})];
     let notice = app.finish_kicad_symbol_import(target, symbols, Some(refresh), Some((request, "Not confirmed".into())));
@@ -1551,4 +1552,22 @@ fn a_kicad_release_leaves_a_folder_holding_another_library_alone() {
     assert!(app.library_editors.publisher.recovery.is_none());
     assert_eq!(library(&app), before);
     assert!(!root.join("symbols").exists() || std::fs::read_dir(root.join("symbols")).unwrap().count() == 0);
+}
+
+/// A publication's reload is offered for adoption only while the folder holds the publication's
+/// library, whether after a write, a confirmation or a released KiCad capture (review of #1471).
+#[test]
+fn a_reload_is_refused_when_the_folder_holds_another_library() {
+    let (app, temp) = fixture();
+    let root = temp.path().join("workshop");
+    let request = kicad_request(&app, &root, "R_TEST", false);
+    let library = request.prepared.reference().library;
+    assert_eq!(reload_library(&request.path, &library).unwrap().library(), library);
+    let other = pcbcraft_engine::authoring::publishing::new_library("other", "Other", "MIT").unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    pcbcraft_storage::library::publishing::create(&root, &other).unwrap();
+    let refused = reload_library(&request.path, &library).unwrap_err();
+    assert!(refused.contains("now holds another library"), "{refused}");
+    let Completion::Published(_, refresh) = refresh_publication(request) else { panic!("not a publication") };
+    assert!(refresh.is_err());
 }
