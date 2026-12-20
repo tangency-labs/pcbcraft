@@ -45,24 +45,40 @@ impl Candidate {
     }
 }
 
-/// The pins that more wires end on in `after` than in `before`.
+/// The pins that gain a connection in `after`: more wires end on them than in `before`, or one that
+/// joins them to something new at the same point. The second finds a part that leaves one
+/// connection behind and lands on another.
 fn connections(before: &Project, after: &Project) -> Vec<Point> {
     if std::ptr::eq(before.wires(), after.wires()) {
         return Vec::new();
     }
+    // Each end on a pin, with what the wire joins it to.
     let ends = |project: &Project| {
-        let mut ends: HashMap<Terminal, usize> = HashMap::new();
+        let mut ends: Vec<(Terminal, WireEndpoint)> = Vec::new();
         for wire in project.wires() {
-            for end in wire.endpoints() {
+            let [from, to] = wire.endpoints();
+            for (end, other) in [(from, to), (to, from)] {
                 if let WireEndpoint::Terminal(pin) = end {
-                    *ends.entry(pin).or_default() += 1;
+                    ends.push((pin, other));
                 }
             }
         }
         ends
     };
-    let old = ends(before);
-    let gained = ends(after).into_iter().filter(|(pin, count)| old.get(pin).is_none_or(|before| before < count));
+    let count = |ends: &[(Terminal, WireEndpoint)]| {
+        let mut counts: HashMap<Terminal, usize> = HashMap::new();
+        for (pin, _) in ends {
+            *counts.entry(*pin).or_default() += 1;
+        }
+        counts
+    };
+    let (old, new) = (ends(before), ends(after));
+    let (old_counts, new_counts) = (count(&old), count(&new));
+    let old: HashSet<_> = old.into_iter().collect();
+    let gained = new.into_iter().filter(|&(pin, other)| {
+        new_counts.get(&pin) > old_counts.get(&pin)
+            || !old.contains(&(pin, other)) && after.endpoint_position(other).is_some_and(|at| after.terminal_position(pin) == Some(at))
+    });
     let mut points: Vec<Point> = gained.filter_map(|(pin, _)| after.terminal_position(pin)).collect();
     points.sort_unstable_by_key(|at| (at.x_nm, at.y_nm));
     points.dedup();

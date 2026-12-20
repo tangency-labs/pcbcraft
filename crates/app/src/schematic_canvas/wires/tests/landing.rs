@@ -68,6 +68,31 @@ fn a_dragged_part_connects_to_the_pin_it_is_dropped_on() {
     crate::tests::assert_same_content(&before, &h.state().session.snapshot().unwrap());
 }
 
+/// A part that leaves its own net label behind and lands on a labelled pin gains one connection and
+/// loses one. The pin is still marked.
+#[test]
+fn a_pin_that_swaps_one_connection_for_another_is_marked() {
+    let mut h = parts(&[(0, 0), (16, 0)], &[]);
+    for (name, at) in [("VIN", grid(4, 0)), ("OUT", grid(12, 0))] {
+        let revision = h.state().session.revision();
+        let params = json!({"name":name,"x_nm":at.x_nm,"y_nm":at.y_nm,"style":"local","expected_revision":revision});
+        h.state_mut().session.apply("schematic.place_net_label", &params).unwrap();
+    }
+    h.run();
+    let from = screen(&h, grid(16, 0));
+    h.drag_at(from);
+    h.drop_at(from);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    let to = screen(&h, grid(8, 0));
+    h.hover_at(to);
+    h.run();
+    let marks = h.state().views.active.schematic.preview_cache.candidate().unwrap();
+    assert_eq!(marks.connects, [grid(4, 0)]);
+    assert!(marks.joins.is_empty());
+}
+
 /// Where the drop would join two nets, the mark names them and the drop asks. Cancel changes nothing;
 /// Join Nets makes the move.
 #[test]
