@@ -4,7 +4,9 @@
 //! saves as it did then. A span names its first and last copper layer by their stable IDs, so it
 //! keeps its meaning when layers between them are added or removed.
 use super::track::Via;
+use crate::{CommandError, Project};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
@@ -62,6 +64,36 @@ impl ViaSpan {
     /// Whether the via has copper on `layer`.
     pub fn covers(&self, layer: Uuid) -> bool {
         self.layers.as_ref().map_or(layer == self.start || layer == self.end, |layers| layers.contains(&layer))
+    }
+}
+
+/// The `span` parameter: an object with the two layer UUIDs, and with `through` also null.
+pub(crate) fn schema(through: bool) -> Value {
+    let layer = json!({"type":"string","format":"uuid"});
+    let mut schema = json!({"type":"object","properties":{"start":layer,"end":layer},"required":["start","end"],"additionalProperties":false});
+    if through {
+        schema["type"] = json!(["object", "null"]);
+    }
+    schema
+}
+
+/// The two layers of a span object, or `None` when it is not one.
+pub(crate) fn parse_ends(value: &Value) -> Option<(Uuid, Uuid)> {
+    let fields = value.as_object().filter(|fields| fields.len() == 2)?;
+    let layer = |name: &str| fields.get(name)?.as_str()?.parse().ok();
+    Some((layer("start")?, layer("end")?))
+}
+
+/// Resolve the `span` parameter against the board's copper layers. An absent or null span, and one
+/// that covers the whole board, is `None`.
+pub(super) fn param(project: &Project, params: &Value) -> Result<Option<ViaSpan>, CommandError> {
+    match params.get("span") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let (start, end) =
+                parse_ends(value).ok_or_else(|| CommandError::InvalidParams("span needs the start and end copper layer UUIDs".into()))?;
+            ViaSpan::between(start, end, &super::track::copper_stack(project)).map_err(CommandError::InvalidParams)
+        }
     }
 }
 

@@ -39,6 +39,8 @@ pub const RESHAPE_TRACKS: &str = "pcb.reshape_tracks";
 pub const SET_TRACK_WIDTH: &str = "pcb.set_track_width";
 /// Change the pad diameter and drill of addressed vias.
 pub const SET_VIA_SIZE: &str = "pcb.set_via_size";
+/// Set the copper layers that addressed vias run between.
+pub const SET_VIA_SPAN: &str = "pcb.set_via_span";
 /// Remove addressed track segments and vias without changing footprints or other copper.
 pub const DELETE_TRACKS: &str = "pcb.delete_tracks";
 mod unroute;
@@ -2465,14 +2467,14 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             net_assignment: promoted.as_ref().map(|(_, a)| *a),
             locked: false,
             stitch_group: None,
-            protection: None, span: None,
+            protection: None, span: super::via_span::param(project, params)?,
             at,
             diameter_nm,
             drill_nm,
             test_points: Default::default(),
         });
     } else if command == ADD_VIA_ARRAY {
-        arrays::add(params, &mut vias, &mut added)?;
+        arrays::add(params, super::via_span::param(project, params)?, &mut vias, &mut added)?;
     } else if command == super::via_nets::SET_VIA_NET {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |v| v.id).is_ok())?;
         if changed.is_empty()
@@ -2578,6 +2580,16 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         let (diameter_nm, drill_nm): (i64, i64) = (param(params, "via_diameter_nm")?, param(params, "via_drill_nm")?);
         for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
             (via.diameter_nm, via.drill_nm) = (diameter_nm, drill_nm);
+        }
+        added.extend(changed);
+    } else if command == SET_VIA_SPAN {
+        let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
+        if changed.is_empty() {
+            return Err(CommandError::InvalidParams("name at least one via".into()));
+        }
+        let span = super::via_span::param(project, params)?;
+        for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
+            via.span = span.clone();
         }
         added.extend(changed);
     } else {

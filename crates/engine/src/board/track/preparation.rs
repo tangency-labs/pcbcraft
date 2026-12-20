@@ -39,6 +39,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | crate::board::circular_guide::ROUTE_GUIDE
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
+            | SET_VIA_SPAN
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
@@ -1278,6 +1279,7 @@ impl CopperEditJob {
                 | REPLACE_TRACK_PATH
                 | SET_TRACK_WIDTH
                 | SET_VIA_SIZE
+                | SET_VIA_SPAN
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
                 | super::straighten::STRAIGHTEN_TRACKS
