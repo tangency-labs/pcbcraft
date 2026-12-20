@@ -306,6 +306,36 @@ fn draw_parts(parts: &[Part], side: Side, page: &mut Page, scale: f64, map: impl
     Ok(())
 }
 
+/// Measure and paint the same snapshot of the default build on print-set pages.
+pub(in crate::board) struct PrintParts(Vec<Part>);
+
+impl PrintParts {
+    pub(in crate::board) fn measure(&self, side: Side, scale: f64, page: &mut Page, mut include: impl FnMut(Point, f64)) -> Result<(), PdfError> {
+        for part in self.0.iter().filter(|part| part.side == side) {
+            for (points, _) in &part.outlines {
+                for &point in points {
+                    include(point, PART_WIDTH / 2.);
+                }
+            }
+            if let Some(lines) = part.cross() {
+                for point in lines.into_iter().flatten() {
+                    include(point, CROSS_WIDTH / 2.);
+                }
+            }
+            if let Some(label) = &part.label {
+                for point in label.corners(scale, page)? {
+                    include(point, 0.);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::board) fn draw(&self, side: Side, page: &mut Page, scale: f64, map: impl Fn(Point) -> [f64; 2]) -> Result<(), PdfError> {
+        draw_parts(&self.0, side, page, scale, map)
+    }
+}
+
 impl BoardView<'_> {
     fn check_assembly_labels(self) -> Result<(), CommandError> {
         check_labels(self.project())?;
@@ -320,15 +350,9 @@ impl BoardView<'_> {
         Ok(())
     }
 
-    pub(in crate::board) fn print_assembly_layer(
-        self,
-        side: Side,
-        page: &mut Page,
-        scale: f64,
-        map: impl Fn(Point) -> [f64; 2],
-    ) -> Result<(), CommandError> {
+    pub(in crate::board) fn print_parts(self) -> Result<PrintParts, CommandError> {
         self.check_assembly_labels()?;
-        draw_parts(&self.assembly_parts(None), side, page, scale, map).map_err(|error| CommandError::Unavailable(error.to_string()))
+        Ok(PrintParts(self.assembly_parts(None)))
     }
 
     /// Every placement as the assembly drawing prints it, in placement order.

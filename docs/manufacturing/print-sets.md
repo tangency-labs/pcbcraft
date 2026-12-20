@@ -95,7 +95,9 @@ bottom edge carries, as searchable text:
 - the names of the page's layers;
 - the page's notes and overall board dimensions in millimetres.
 
-Above it, the board is centred in the drawing area. Production layers use the same
+Above it, the drawing is centred using the board outline and any selected Fabrication
+layers. Fit leaves room for part outlines, crosses and references, even at the board
+edge. An explicit ratio is never reduced to make them fit. Production layers use the same
 shapes as its Gerber file: tracks, arcs, pads, zone fills, drawings and text on
 copper; openings on solder mask and paste; silkscreen and adhesive artwork. A Fabrication
 layer uses the assembly drawing's outlines and searchable references on that side.
@@ -116,6 +118,7 @@ The export is refused, and returns no file, when:
 - a page names an unsupported layer (Courtyard, User and
   Mechanical layers); the message names the layer;
 - the title block cannot fit at a readable size, even after wrapping;
+- the assembly artwork cannot fit even at the minimum reference text size;
 - a ratio does not fit the drawing area of the paper; the message gives both sizes in
   millimetres;
 - the board cannot be plotted for fabrication, for example without a closed Board

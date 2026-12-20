@@ -52,14 +52,18 @@ struct Layers {
 /// bottom at x = 15 mm, a 20 mm line of 0.15 mm top silkscreen at y = 30 mm and an added User
 /// layer, in a project named "Print".
 fn fixture() -> (Session, Layers) {
+    board_with_parts(outline, [5_000_000, 15_000_000])
+}
+
+fn board_with_parts(draw_outline: impl FnOnce(&mut Session), [front_x, back_x]: [i64; 2]) -> (Session, Layers) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"Print","create_board":true})).unwrap();
     apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
     let setup = view(&s).setup().unwrap().with_added_technical_layer("Assembly notes".into(), LayerPurpose::User, None).unwrap();
     apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
-    outline(&mut s);
-    add_resistor(&mut s, 0, Point { x_nm: 5_000_000, y_nm: 10_000_000 }, "front");
-    add_resistor(&mut s, 10_000_000, Point { x_nm: 15_000_000, y_nm: 20_000_000 }, "back");
+    draw_outline(&mut s);
+    add_resistor(&mut s, 0, Point { x_nm: front_x, y_nm: 10_000_000 }, "front");
+    add_resistor(&mut s, 10_000_000, Point { x_nm: back_x, y_nm: 20_000_000 }, "back");
     let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
     let layers = view(&s).layers();
     let silk = layers.iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
@@ -269,6 +273,58 @@ fn actual_size_survives_the_printable_clip_and_layer_order_is_visible() {
     let runs = text_runs(&parts, page);
     assert_eq!(runs.iter().map(|(line, _)| line.matches('W').count()).sum::<usize>(), 200);
     assert!(runs.iter().all(|(_, m)| m[5] > 36. && m[5] < 140.));
+}
+
+/// A 271.5 mm outline alone fits A4 landscape at 1:1. References and bodies
+/// centred on its right edge need more space, on the left after mirroring.
+#[test]
+fn fit_includes_edge_references_and_body_strokes_on_both_sides() {
+    const EDGE: i64 = 271_500_000;
+    let wide = |s: &mut Session| {
+        let layer = view(s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+        apply(s, crate::ADD_DRAWING, json!({"layer":layer,"closed":true,"points":[p(0,0),p(EDGE,0),p(EDGE,40_000_000),p(0,40_000_000)]}));
+    };
+    let (mut s, layers) = board_with_parts(wide, [EDGE; 2]);
+    let mut content = two_pages(&s, &layers);
+    for (i, side) in [Side::Front, Side::Back].into_iter().enumerate() {
+        let layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Fabrication && l.side == Some(side)).unwrap();
+        content["pages"][i]["layers"] = json!([layer.id]);
+        content["pages"][i]["scale"] = json!("fit");
+    }
+    set(&mut s, ID, &content).unwrap();
+    let (reply, bytes) = export(&mut s, ID).unwrap();
+    let parts = objects(&bytes);
+    let pages = kids(&parts);
+    for (i, label) in ["R1", "R2"].into_iter().enumerate() {
+        assert!(reply["pages"][i]["paper_per_board"].as_f64().unwrap() < 1.);
+        let page = pages[i];
+        let stream = vector_ink(&parts, page).concat();
+        let clip = stream.lines().filter_map(|line| line.strip_suffix(" re W n")).nth(1).unwrap();
+        let [x, y, w, h] = clip.split_whitespace().map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>()[..] else { panic!("{clip}") };
+        let inside = |[a, b]: [f64; 2], r: f64| a - r >= x && a + r <= x + w && b - r >= y && b + r <= y + h;
+        let paths = painted(&parts, page);
+        let bodies = &paths[..paths.len() - 2];
+        assert!(!bodies.is_empty());
+        assert!(bodies.iter().all(|path| path.points.iter().all(|&p| inside(p, path.width / 2.))));
+        let runs = text_runs(&parts, page);
+        let (text, m) = &runs[0];
+        assert_eq!(text, label);
+        assert_eq!(m[4] > x + w / 2., i == 0);
+        let id = parts[page - 1].split_once("/Contents ").unwrap().1.split_whitespace().next().unwrap().parse::<usize>().unwrap();
+        let height = parts[id - 1].split_once(" Tf <").unwrap().0.split_whitespace().last().unwrap().parse::<f64>().unwrap();
+        let width = crate::schematic_pdf::pdf::Page::new([841.89, 595.28]).text_width(height, text).unwrap();
+        for dx in [0., width] {
+            for dy in [0., height] {
+                assert!(inside([m[4] + dx * m[0] + dy * m[2], m[5] + dx * m[1] + dy * m[3]], 0.), "{label}: {m:?} outside {clip}");
+            }
+        }
+        content["pages"][i]["scale"] = json!("1:1");
+        set(&mut s, ID, &content).unwrap();
+        let error = export(&mut s, ID).unwrap_err().to_string();
+        assert!(error.contains(&format!("page {} at 1:1", i + 1)), "{error}");
+        content["pages"][i]["scale"] = json!("fit");
+    }
 }
 
 /// A page naming a layer the board does not have is refused with that layer's ID, and so is a

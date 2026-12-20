@@ -353,6 +353,8 @@ impl BoardView<'_> {
         let one_line = |text: &str| -> String { text.replace(['\r', '\n'], " ") };
         let total = content.pages.len();
 
+        let parts = pages.iter().flatten().any(|(_, layer)| matches!(layer, Drawn::Assembly(_))).then(|| self.print_parts()).transpose()?;
+        let output = |point| at(fabrication.origin.frame().to_output(point));
         let mut document = Document::new();
         let mut printed = Vec::with_capacity(total);
         for (index, (spec, resolved)) in content.pages.iter().zip(&pages).enumerate() {
@@ -362,11 +364,56 @@ impl BoardView<'_> {
             let area_max = [paper[0] - MARGIN, paper[1] - MARGIN];
             let area = [area_max[0] - area_min[0], area_max[1] - area_min[1]];
             let weight = f64::from(spec.presentation.line_weight_nm) * POINTS_PER_NM;
+            // Body pens and the minimum label height are fixed in paper points. Measure at
+            // the candidate scale, in the same output frame as the board outline.
+            let mut measure = Page::new(paper);
+            let mut bounds = |scale: f64| {
+                let (mut low, mut high) = (min, max);
+                for (_, layer) in resolved {
+                    if let (Some(parts), Drawn::Assembly(side)) = (&parts, layer) {
+                        parts
+                            .measure(*side, scale, &mut measure, |point, radius| {
+                                let xy = output(point);
+                                for axis in 0..2 {
+                                    low[axis] = low[axis].min(xy[axis] - radius / scale);
+                                    high[axis] = high[axis].max(xy[axis] + radius / scale);
+                                }
+                            })
+                            .map_err(pdf)?;
+                    }
+                }
+                let span = [(high[0] - low[0]).max(1.), (high[1] - low[1]).max(1.)];
+                Ok::<_, CommandError>((low, high, span))
+            };
+            let fits = |span: [f64; 2], scale: f64| span[0] * scale <= area[0] + 1e-6 && span[1] * scale <= area[1] + 1e-6;
             let scale = match spec.scale {
-                Scale::Fit => (area[0] / size[0]).min(area[1] / size[1]),
+                Scale::Fit => {
+                    let mut upper = (area[0] / size[0]).min(area[1] / size[1]);
+                    let mut best = upper;
+                    if !fits(bounds(upper)?.2, upper) {
+                        // Retain only measured fits: a long minimum-size label may not fit
+                        // at any scale, and an approximate refit could still clip its end.
+                        best = 0.;
+                        for _ in 0..32 {
+                            let candidate = (best + upper) / 2.;
+                            if fits(bounds(candidate)?.2, candidate) {
+                                best = candidate;
+                            } else {
+                                upper = candidate;
+                            }
+                        }
+                        if best == 0. {
+                            return Err(CommandError::Unavailable(format!(
+                                "Print set page {number} cannot fit the assembly artwork. Choose larger paper."
+                            )));
+                        }
+                    }
+                    best
+                }
                 Scale::Ratio { drawing, board } => {
                     let scale = f64::from(drawing) / f64::from(board) * POINTS_PER_NM;
-                    if size[0] * scale > area[0] + 1e-6 || size[1] * scale > area[1] + 1e-6 {
+                    let size = bounds(scale)?.2;
+                    if !fits(size, scale) {
                         let mm = |points: f64| format!("{:.1}", points * 25.4 / 72.);
                         let turned = match spec.orientation {
                             Orientation::Landscape => "landscape",
@@ -384,6 +431,7 @@ impl BoardView<'_> {
                     scale
                 }
             };
+            let (min, max, size) = bounds(scale)?;
             let mirrored = spec.mirrored;
             let view = View {
                 min,
@@ -416,9 +464,9 @@ impl BoardView<'_> {
                 if *drawn == Drawn::Outline {
                     draw_outline(&mut page);
                 }
-                if let Drawn::Assembly(side) = drawn {
+                if let (Some(parts), Drawn::Assembly(side)) = (&parts, drawn) {
                     page.set_ink(BLACK);
-                    self.print_assembly_layer(*side, &mut page, scale, |point| view.map(at(fabrication.origin.frame().to_output(point))))?;
+                    parts.draw(*side, &mut page, scale, |point| view.map(output(point))).map_err(pdf)?;
                 }
                 if let Drawn::Plot(surface) = drawn {
                     page.set_ink(if spec.presentation.mode == Mode::Colour { colour(layer, copper_faces) } else { BLACK });
