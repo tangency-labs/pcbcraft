@@ -561,12 +561,13 @@ fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
     let a = p(2_540_000, -5_080_000);
     let b = p(7_620_000, a.y_nm);
     let c = p(b.x_nm, -2_540_000);
-    let trunk = add_horizontal_trunk(&mut h, a1, a2, a.y_nm, 250_000);
     let layer = layer_named(&h, "Top");
     let rev = h.state().session.revision();
-    let detour = p(10_160_000, c.y_nm);
-    let tail = p(5_080_000, c.y_nm);
-    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[b,detour,tail],"expected_revision":rev}));
+    let detour = p(5_080_000, c.y_nm);
+    let tail = p(a2.x_nm, c.y_nm);
+    let left = p(a1.x_nm, a.y_nm);
+    h.state_mut()
+        .run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[a1,left,b,detour,tail,a2],"expected_revision":rev}));
     assert_eq!(h.state().message, None);
     h.run();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
@@ -598,7 +599,7 @@ fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
     assert!(preview.removed_segments.iter().all(|s| s.start == detour || s.end == detour));
     h.run_steps(40);
     assert_eq!(h.state().session.revision(), revision + 1);
-    assert!(tracks(&h).iter().any(|t| t.id == trunk));
+    assert!(tracks(&h).iter().any(|t| t.start == left && t.end == b));
     assert!(!tracks(&h).iter().any(|t| t.start == detour || t.end == detour));
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
@@ -607,7 +608,7 @@ fn fixed_finish_preserves_an_interior_closure_on_the_same_leg() {
 #[test]
 fn stationary_via_uses_its_own_toggle_and_backspace_history() {
     for (disabled, back) in [(true, false), (false, false), (true, true)] {
-        let TwoNetBoard { mut h, a: (lead, _), .. } = two_net_board();
+        let TwoNetBoard { mut h, a: (anchor, lead), .. } = two_net_board();
         let top = layer_named(&h, "Top");
         let bottom = layer_named(&h, "Bottom");
         let a = p(2_540_000, -5_080_000);
@@ -615,19 +616,22 @@ fn stationary_via_uses_its_own_toggle_and_backspace_history() {
         let rev = h.state().session.revision();
         h.state_mut().run(
             pcbcraft_engine::ADD_TRACKS,
-            &json!({"layer":top,"width_nm":250_000,"points":[a,b,a],"layer_changes":[{"at":1,"layer":bottom}],
+            &json!({"layer":top,"width_nm":250_000,"points":[anchor,p(anchor.x_nm,a.y_nm),a,b,a],"layer_changes":[{"at":3,"layer":bottom}],
                 "via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev}),
         );
         assert_eq!(h.state().message, None);
         h.run();
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-        let old = tracks(&h);
+        let old: Vec<_> = tracks(&h).into_iter().filter(|t| t.start == b || t.end == b).collect();
+        assert_eq!(old.len(), 2);
         let revision = h.state().session.revision();
         h.state_mut().preferences.routing.auto_finish_on_contact = false;
         h.state_mut().preferences.routing.auto_remove_loops = disabled;
         h.key_press(Key::X);
         h.run();
         click_route(&mut h, lead);
+        click_route(&mut h, p(12_700_000, -2_540_000));
+        click_route(&mut h, p(a.x_nm, -2_540_000));
         click_route(&mut h, a);
         assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&a), "{:?}", h.state().message);
         h.key_press_modifiers(Modifiers::SHIFT, Key::D);
