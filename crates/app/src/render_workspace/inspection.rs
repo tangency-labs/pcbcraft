@@ -66,7 +66,6 @@ impl Membership {
     fn member(&self, tag: Tag) -> Option<usize> {
         match tag {
             Tag::Track(id) | Tag::Via(id) => self.routed.get(&id).copied(),
-            Tag::Pad(_, net) => net,
             Tag::Plating(xy) => self.barrels.get(&xy).copied(),
             Tag::Pour(id) => self.pours.get(&id).copied(),
             _ => None,
@@ -97,7 +96,11 @@ impl Inspection {
         let layer = layer.and_then(|id| self.layers.get(&id).copied()).unwrap_or(100);
         // Preserve the layer and category settings when clearing the temporary isolation.
         let strength = if let Some(net) = self.net {
-            if members.and_then(|m| m.member(tag)) == Some(net) {
+            let member = match tag {
+                Tag::Pad(_, id) => id,
+                _ => members.and_then(|m| m.member(tag)),
+            };
+            if member == Some(net) {
                 rgba = [255, 225, 117, 255];
                 255
             } else {

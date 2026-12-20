@@ -37,6 +37,7 @@ pub(super) struct Request {
     pub(super) view: ViewId,
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
+    pub(super) net_inspected: bool,
     pub(super) fill_generation: Option<u64>,
     pub(super) library_generation: u64,
     pub(super) color_generation: u64,
@@ -50,7 +51,7 @@ impl Request {
         self.revision == session.revision()
             && self.library_generation == session.libraries().generation()
             && self.fill_generation
-                == ((self.visibility.pours || self.fill_generation.is_some())
+                == ((self.visibility.pours || self.net_inspected)
                     .then(|| session.project()?.board_view(self.target)?.completed_zone_fill().map(|(generation, _)| generation))
                     .flatten())
     }
@@ -100,6 +101,7 @@ impl Progress {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 struct FrameSource {
+    inspection: super::inspection::Inspection,
     project: Arc<Project>,
     request: Request,
     openings: Arc<pick::Openings>,
@@ -417,9 +419,9 @@ impl State {
 
     /// The immutable board view and presentation of the frame currently on screen.
     #[cfg(not(target_arch = "wasm32"))]
-    fn displayed_frame(&self) -> Option<(BoardView<'_>, Request, &pick::Openings)> {
+    fn displayed_frame(&self) -> Option<(BoardView<'_>, &FrameSource)> {
         let source = self.frame_source.as_ref()?;
-        Some((source.project.board_view(source.request.target)?, source.request, &source.openings))
+        Some((source.project.board_view(source.request.target)?, source))
     }
 
     /// The footprint whose displayed part is under `pointer` on `canvas`, seen through this
@@ -429,7 +431,8 @@ impl State {
     #[cfg(not(target_arch = "wasm32"))]
     fn pick_at(&self, canvas: Rect, pointer: egui::Pos2) -> Option<u64> {
         let substrate = self.substrate()?;
-        let (board, frame, openings) = self.displayed_frame()?;
+        let (board, source) = self.displayed_frame()?;
+        let frame = source.request;
         let (origin, direction) = self.camera.ray(
             f64::from(pointer.x - canvas.left()),
             f64::from(pointer.y - canvas.top()),
@@ -439,8 +442,16 @@ impl State {
         let bodied = self.bodies.as_deref().map(Bodies::footprints).unwrap_or_default();
         let unbodied: BTreeSet<String> =
             board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
-        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &unbodied);
-        pick::pick(origin, direction, self.bodies.as_deref(), &pads, frame.visibility.substrate.then_some(&substrate), openings)
+        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &source.inspection, &unbodied);
+        pick::pick(
+            origin,
+            direction,
+            self.bodies.as_deref(),
+            &pads,
+            (frame.visibility.substrate && source.inspection.color(super::inspection::Tag::Substrate, None, [255; 4], None)[3] != 0)
+                .then_some(&substrate),
+            &source.openings,
+        )
     }
 
     /// The box around each of `footprints` as displayed: its bodies, or its visible lands
@@ -465,8 +476,9 @@ impl State {
         if missing.is_empty() {
             return boxes;
         }
-        let Some((board, frame, _)) = self.displayed_frame() else { return boxes };
-        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &missing);
+        let Some((board, source)) = self.displayed_frame() else { return boxes };
+        let frame = source.request;
+        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &source.inspection, &missing);
         pick::footprint_boxes(self.bodies.as_deref(), &pads, footprints)
     }
 
@@ -672,7 +684,8 @@ fn build_progressive(
     {
         let mut publish = publish;
         let stock = cache.stock_bounds();
-        let source = FrameSource { project: Arc::clone(project), request, openings: Arc::clone(&cache.openings) };
+        let source =
+            FrameSource { inspection: cache.inspection.clone(), project: Arc::clone(project), request, openings: Arc::clone(&cache.openings) };
         let mut last: Option<Instant> = None;
         let bodies = request.visibility.components.then(|| {
             cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
@@ -1316,6 +1329,7 @@ impl PcbApp {
             view: id,
             target,
             revision: self.session.revision(),
+            net_inspected: state.inspection.net.is_some(),
             fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
             library_generation: self.session.libraries().generation(),
             color_generation: state.color_generation,
@@ -2114,6 +2128,7 @@ mod tests {
             view: render,
             target,
             revision: app.session.revision(),
+            net_inspected: false,
             fill_generation: None,
             library_generation: 0,
             color_generation: 0,
@@ -2614,6 +2629,7 @@ mod tests {
         assert_eq!((app.session.inspect(), app.session.revision()), before);
     }
 
+    /// First targeting preserves filter opacity, visibility, orientation and collapsed cards.
     #[test]
     fn presentation_before_the_first_board_survives_paint_and_layer_changes() {
         for layer_first in [false, true] {
@@ -2705,6 +2721,7 @@ mod tests {
         }
     }
 
+    /// Resetting a row or both cards must preserve layer visibility and unrelated row settings on single resets.
     #[test]
     fn opacity_menus_reset_one_or_all_without_touching_visibility() {
         let mut h = harness();
@@ -2809,7 +2826,7 @@ mod tests {
         let frame = || {
             (
                 Mesh {
-                    source: FrameSource { project: Arc::clone(&project), request, openings: Arc::default() },
+                    source: FrameSource { inspection: Default::default(), project: Arc::clone(&project), request, openings: Arc::default() },
                     bodies: None,
                     bounds: Bounds::EMPTY,
                     stock: Bounds::EMPTY,
@@ -2850,6 +2867,9 @@ mod tests {
         let state = app.views.active.render.as_mut().unwrap();
         let request = Request { fill_generation: None, ..state.request.unwrap() };
         assert!(!request.source_is_current(&app.session), "the fill finished before the preview");
+        let hidden = Request { visibility: Visibility { pours: false, ..request.visibility }, ..request };
+        assert!(hidden.source_is_current(&app.session));
+        assert!(!(Request { net_inspected: true, ..hidden }).source_is_current(&app.session));
         state.request = Some(request);
         let (sender, receiver) = mpsc::channel();
         sender.send((Err("superseded preview".into()), None)).unwrap();

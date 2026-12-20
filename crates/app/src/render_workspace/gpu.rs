@@ -65,7 +65,8 @@ pub(super) struct PreviewCache {
     #[cfg(not(target_arch = "wasm32"))]
     bodies: Option<(u64, Arc<super::components::Bodies>)>,
     slots: Slots,
-    members: Option<(Option<u64>, Membership)>,
+    members: Option<(Option<u64>, Option<Membership>)>,
+    pub(super) inspection: super::inspection::Inspection,
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
     pours: Option<PackedPours>,
@@ -102,6 +103,7 @@ impl PreviewCache {
             bodies: None,
             slots: Slots::new(),
             members: None,
+            inspection: Default::default(),
             base: None,
             artwork: Default::default(),
             pours: None,
@@ -263,16 +265,21 @@ impl PreviewCache {
             }
         }
         if colors.1.net.is_some() && self.members.as_ref().is_none_or(|(generation, _)| *generation != request.fill_generation) {
-            self.members = Some((request.fill_generation, Membership::collect(board, fill)?));
+            self.members = Some((request.fill_generation, Membership::collect(board, fill).ok()));
         }
-        let members = self.members.as_ref().map(|(_, members)| members);
+        let members = self.members.as_ref().and_then(|(_, members)| members.as_ref());
+        // Unsupported connectivity (for example teardrops) must not suppress the board itself.
+        self.inspection.clone_from(&colors.1);
+        if members.is_none() {
+            self.inspection.net = None;
+        }
         let mut entries = Material::ALL.map(Material::rgba).to_vec();
-        entries[Material::Component as usize] = colors.1.color(Tag::Component, None, Material::Component.rgba(), members);
+        entries[Material::Component as usize] = self.inspection.color(Tag::Component, None, Material::Component.rgba(), members);
         entries.resize(entries.len() + self.slots.len(), [0; 4]);
         for (&(material, layer, tag), slot) in &self.slots {
-            entries[slot.0 as usize] = colors.1.color(tag, layer, colors.rgba(material, layer), members);
+            entries[slot.0 as usize] = self.inspection.color(tag, layer, colors.rgba(material, layer), members);
         }
-        if colors.1.active() {
+        if self.inspection.active() {
             split_passes(&mut merged, &entries);
         }
         merged.palette = Arc::new(Palette::with_stable(entries));
