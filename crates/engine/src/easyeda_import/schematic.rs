@@ -590,6 +590,9 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
         }
     }
     refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
+    // Loader-rejected symbols are dropped here, before the layout and wire-name passes read
+    // `converted`, so neither counts a power port that will never be placed.
+    let mut builder = start(name, &mut converted, &mut report)?;
 
     for page in &pages {
         check_wire_pieces(page)?;
@@ -609,7 +612,6 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     }
     refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
 
-    let mut builder = start(name, &mut converted, &mut report)?;
     // One step per component placed and per wire piece, an upper bound on the routes drawn.
     progress.set_total(pages.iter().map(|page| page.components.len() + page.wires.iter().map(|wire| wire.pieces.len()).sum::<usize>()).sum());
     builder.progress = progress.clone();
@@ -1382,11 +1384,18 @@ fn wire_page(
         if let Some((first, first_pin, _)) = ordinary.next() {
             for (symbol, pin, _) in ordinary.filter(|(symbol, ..)| symbol != first) {
                 let endpoint = |symbol: u64, terminal: &String| json!({"symbol": crate::schematic::symbol_id(symbol), "terminal": terminal});
-                builder.apply(
+                // Placing a symbol already joins pins that touch an earlier one; only a pair the
+                // editor left apart is connected here, and a pair it joined is the wanted result.
+                let result = builder.apply(
                     CONNECT_PINS,
                     json!({"from": endpoint(*first, first_pin), "to": endpoint(*symbol, pin)}),
                     "connecting touching pins",
-                )?;
+                );
+                if let Err(error) = result {
+                    if !error.to_string().contains("already joined by a wire") {
+                        return Err(error);
+                    }
+                }
             }
         }
     }

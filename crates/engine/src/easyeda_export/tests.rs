@@ -276,12 +276,11 @@ fn touching_resistors(wire_them: bool) -> Session {
     session
 }
 
-/// Ordinary pins at one exported position without a native connection would read back as joined.
+/// Touching pins join when a symbol is placed, so the fixture is joined whether or not a label was added.
 #[test]
-fn coincident_unconnected_pins_are_refused() {
+fn coincident_pins_joined_by_placement_export() {
     let session = touching_resistors(false);
-    let error = export_schematic(&session.project().unwrap(), "Demo").unwrap_err();
-    assert!(matches!(&error, ExportError::Refused(reasons) if reasons.iter().any(|r| r.contains("pin 2") && r.contains("coincide"))), "{error}");
+    export_schematic(&session.project().unwrap(), "Demo").expect("pins that touch are joined natively");
 }
 
 /// Coincident pins that one net label already joins stay exportable.
