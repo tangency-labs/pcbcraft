@@ -30,6 +30,31 @@ fn fixture() -> (Catalog, Record, String) {
     let manifest = publishing::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
     (catalog, record, manifest)
 }
+#[test]
+fn a_format_capacitor_polarity_is_explicit_validated_and_undoable() {
+    use crate::library::parts::{CapacitorPolarity, POLARIZED_PART_FORMAT};
+    let (catalog, original, manifest) = fixture();
+    let mut session = Session::new(original.clone(), false).unwrap();
+    let Record::Part(mut part) = original.clone() else { panic!() };
+    assert_eq!(PartDefinition::read(&part.encode().unwrap()).unwrap().capacitor_polarity, None);
+    let mapped = |negative: &str| Some(CapacitorPolarity::Terminals { positive: "2".into(), negative: negative.into() });
+    part.capacitor_polarity = mapped("1");
+    assert!(part.validate().is_err(), "old format cannot carry new roles");
+    part.use_authored_format();
+    assert_eq!(part.format, POLARIZED_PART_FORMAT);
+    for negative in ["2", "absent"] {
+        let mut bad = part.clone();
+        bad.capacitor_polarity = mapped(negative);
+        assert!(Record::Part(bad).validate(&catalog).is_err());
+    }
+    session.replace(1, Record::Part(part)).unwrap();
+    let preview = session.prepare(&catalog, &manifest, 0, false, false).unwrap();
+    assert_eq!(preview.inspect()["record"]["capacitor_polarity"]["positive"], "2");
+    assert_eq!(PartDefinition::read(preview.documents().values().next().unwrap()).unwrap().capacitor_polarity, mapped("1"));
+    session.history(2, false).unwrap();
+    assert_eq!(session.record(), &original);
+}
+
 /// Draft edits may be incomplete, but stale/identity changes and invalid publication are atomic.
 #[test]
 fn incomplete_mapping_stale_identity_and_publication_validation() {

@@ -121,6 +121,7 @@ impl PcbApp {
                                 ui.label(symbol.units().iter().map(|unit| unit.unit_id()).collect::<Vec<_>>().join(", "));
                             });
                         }
+                        capacitor_polarity(ui, part, symbol.as_deref());
                         supply_ranges(ui, part, symbol.as_deref(), &mut doc.pending, &mut applied, &mut doc.error);
                         match pcbcraft_chrome::part_form::reference(
                             ui,
@@ -306,6 +307,39 @@ const KEYWORDS_KEY: &str = "metadata/keywords";
 /// A link row whose text is valid but waits for earlier rows to be authored before it is
 /// committed. The marker keeps the row identity stable instead of appending the link early.
 const LINK_READY_FIELD: &str = "ready";
+
+fn capacitor_polarity(ui: &mut egui::Ui, part: &mut PartDefinition, symbol: Option<&pcbcraft_engine::schematic::SymbolDefinition>) {
+    use pcbcraft_engine::library::parts::CapacitorPolarity::{Terminals, Unknown};
+    if symbol.is_some_and(|s| s.bundled_polarized_capacitor()) {
+        ui.label("Capacitor polarity: + 1, − 2 (from symbol)");
+        return;
+    }
+    let pins = symbol.map_or(&[][..], |s| s.pins());
+    if pins.len() != 2 && part.capacitor_polarity.is_none() {
+        return;
+    }
+    controls::collapsing(ui, "capacitor_polarity", "Capacitor polarity", false, None, |ui| {
+        let preview = match &part.capacitor_polarity {
+            None => "Not declared".into(),
+            Some(Unknown {}) => "Polarized, roles unknown".into(),
+            Some(Terminals { positive, negative }) => format!("+ {positive}, − {negative}"),
+        };
+        ui.label(format!("Draft: {preview}"));
+        if let [a, b] = pins {
+            for (positive, negative) in [(a, b), (b, a)] {
+                if controls::button(ui, format!("Set + {}, − {}", positive.number, negative.number)).clicked() {
+                    part.capacitor_polarity = Some(Terminals { positive: positive.number.clone(), negative: negative.number.clone() });
+                }
+            }
+            if controls::button(ui, "Polarized, roles unknown").clicked() {
+                part.capacitor_polarity = Some(Unknown {});
+            }
+        }
+        if controls::button(ui, "Clear polarity").clicked() {
+            part.capacitor_polarity = None;
+        }
+    });
+}
 
 fn link_key(index: usize, field: &str) -> String {
     format!("metadata/link/{index}/{field}")
