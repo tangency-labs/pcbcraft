@@ -92,6 +92,13 @@ fn where_used_preview_is_read_only_and_does_not_show_stale_rows() {
     click(&mut h, "Where used");
     h.get_by_label("Instances: 1");
     h.get_by_label("R1 · Schematic only");
+    let selected = h.state().views.active.library.as_ref().unwrap().selected.clone();
+    click(&mut h, "Expand");
+    h.get_by_label("Clear filter");
+    h.get_by_label("R1 · Schematic only");
+    click(&mut h, "Collapse");
+    h.get_by_label("R1 · Schematic only");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().selected, selected);
     assert_eq!(h.state().session.inspect(), before);
     assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
     place(h.state_mut());

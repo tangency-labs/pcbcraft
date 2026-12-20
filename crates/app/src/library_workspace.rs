@@ -55,7 +55,6 @@ pub(super) struct State {
     all_revisions: bool,
     uses_expanded: bool,
     uses_height: Option<f32>,
-    uses_offset: f32,
     uses_filter: String,
     #[cfg(not(target_arch = "wasm32"))]
     search_scope: saved_uses::Scope,
@@ -144,7 +143,6 @@ impl State {
             self.preview_key = self.selected.clone();
             self.all_revisions = false;
             self.uses_expanded = false;
-            self.uses_offset = 0.;
             self.uses_filter.clear();
             self.where_used = None;
             #[cfg(not(target_arch = "wasm32"))]
@@ -1566,20 +1564,19 @@ impl PcbApp {
             let available = (ui.available_height() - 14.).max(48.);
             let limit =
                 if state.uses_expanded { state.uses_height.unwrap_or(available).clamp(48., available) } else { (height * 0.42).min(available) };
-            let result = egui::ScrollArea::vertical()
-                .id_salt("where_used_controls")
-                .max_height(limit)
-                .auto_shrink([false, !state.uses_expanded])
-                .show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("where_used_controls").max_height(limit).auto_shrink([false, !state.uses_expanded]).show_viewport(
+                ui,
+                |ui, viewport| {
                     self.where_used_preview(ui, state, &item.key);
                     #[cfg(not(target_arch = "wasm32"))]
                     saved_uses::show(ui, state, &item.key, &mut self.files.recent);
                     // Expanding near the end must not clamp the first visible row to an earlier one.
-                    if state.uses_expanded && state.uses_offset > 0. {
-                        ui.set_min_height(limit + state.uses_offset);
+                    if state.uses_expanded && viewport.min.y > 0. {
+                        let last_page = (ui.min_size().y - (height * 0.42).min(limit)).max(0.);
+                        ui.set_min_height(limit + viewport.min.y.min(last_page));
                     }
-                });
-            state.uses_offset = result.state.offset.y;
+                },
+            );
             if state.uses_expanded {
                 let (rect, drag) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 7.), egui::Sense::drag());
                 ui.painter().hline(rect.x_range(), rect.center().y, ui.visuals().widgets.active.bg_stroke);
