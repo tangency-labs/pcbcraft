@@ -862,7 +862,7 @@ impl Flow {
         }
 
         let dock = if self.dock_open {
-            let (rect, toggle) = workspace::named_floating_card_width(
+            let (rect, toggle, close) = workspace::named_floating_card_width(
                 ui,
                 egui::Id::unique(("simulation-card", view)),
                 "Simulation",
@@ -913,6 +913,9 @@ impl Flow {
                     });
                 },
             );
+            if close {
+                self.dock_open = false;
+            }
             if toggle {
                 self.dock_collapsed = !self.dock_collapsed;
             }
@@ -1004,6 +1007,20 @@ impl Flow {
             Ok(setup_file::Outcome::Exported) => self.file_notice = Some("Simulation setup saved.".into()),
             Ok(setup_file::Outcome::Cancelled) => {}
             Err(error) => self.file_notice = Some(error),
+        }
+    }
+
+    /// Stand in for the native chooser while retaining the real request and result slot.
+    #[cfg(test)]
+    pub(super) fn hold_setup_picker(&mut self, ctx: &egui::Context, project: &Project, save: bool) -> impl FnOnce() + use<> {
+        let saved = save.then(|| setup_file::Saved::capture(project, self.setup.clone(), &self.probes));
+        let picker = setup_file::Picker::new(ctx, saved);
+        let (sender, receiver) = mpsc::channel();
+        self.file = Some(receiver);
+        move || {
+            let outcome = if save { setup_file::Outcome::Exported } else { setup_file::Outcome::Cancelled };
+            assert!(sender.send(Ok(outcome)).is_ok());
+            drop(picker);
         }
     }
 

@@ -229,10 +229,15 @@ struct DropBounds {
 }
 
 impl DropBounds {
-    /// Both engineering endpoints must be valid before comparing to a voltage limit.
+    fn runs(self) -> Result<(f64, f64), String> {
+        let thick = self.optimistic.value().ok_or("Invalid optimistic voltage drop.")?;
+        let thin = self.pessimistic.value().ok_or("Invalid pessimistic voltage drop.")?;
+        Ok((thick, thin))
+    }
+
+    /// Load endpoints, unlike branch contributions, arrive in ascending order.
     fn range(self) -> Result<Range, String> {
-        let low = self.optimistic.value().ok_or("Invalid optimistic voltage drop.")?;
-        let high = self.pessimistic.value().ok_or("Invalid pessimistic voltage drop.")?;
+        let (low, high) = self.runs()?;
         if high < low {
             return Err("The analysis returned reversed voltage bounds.".into());
         }
@@ -242,8 +247,9 @@ impl DropBounds {
 
 impl Range {
     /// A crossing interval is inconclusive, even when the solver issued no over-budget finding.
-    fn assessment(self, limit: Option<f64>) -> &'static str {
+    fn assessment(self, limit: Option<f64>, scenarios_only: bool) -> &'static str {
         match limit {
+            Some(_) if scenarios_only => "Mixed plating not evaluated · no budget verdict",
             Some(limit) if self.low > limit => "Above limit",
             Some(limit) if self.high <= limit => "Within trial limit",
             Some(_) => "Straddles limit",
@@ -272,6 +278,206 @@ fn voltage(value: f64) -> String {
         return format!("{:.3} mV", value * 1.0e3);
     }
     format!("{value:.3} V")
+}
+
+/// Format current estimates consistently with voltage drops.
+fn current(value: f64) -> String {
+    if value == 0. {
+        return "0 A".into();
+    }
+    if value < 0.001 {
+        return format!("{:.3} µA", value * 1.0e6);
+    }
+    if value < 1. {
+        return format!("{:.3} mA", value * 1.0e3);
+    }
+    format!("{value:.3} A")
+}
+
+fn current_range_label(low: f64, high: f64) -> String {
+    if (high - low).abs() <= 1e-9 { current(low) } else { format!("{} – {}", current(low), current(high)) }
+}
+
+fn percent_range_label(low: f64, high: f64) -> String {
+    if (high - low).abs() <= 1e-4 { format!("{:.1}%", high * 100.) } else { format!("{:.1}% – {:.1}%", low * 100., high * 100.) }
+}
+
+#[derive(Debug, Deserialize)]
+struct Amps {
+    value: String,
+    unit: String,
+}
+
+impl Amps {
+    fn value(&self) -> Option<f64> {
+        let number: f64 = self.value.parse().ok()?;
+        (self.unit == "A" && number.is_finite() && number >= 0.).then_some(number)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CurrentBounds {
+    optimistic: Amps,
+    pessimistic: Amps,
+}
+
+impl CurrentBounds {
+    /// Both plating runs carry valid currents; in unequal parallel via arrays
+    /// one via's current can shift slightly either way between plating bounds.
+    fn ordered(self) -> Result<(f64, f64), String> {
+        let a = self.optimistic.value().ok_or("Invalid optimistic via current.")?;
+        let b = self.pessimistic.value().ok_or("Invalid pessimistic via current.")?;
+        Ok((a.min(b), a.max(b)))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CapacityBounds {
+    pessimistic: Amps,
+    optimistic: Amps,
+}
+
+impl CapacityBounds {
+    fn range(self) -> Result<Range, String> {
+        let low = self.pessimistic.value().ok_or("Invalid pessimistic via capacity.")?;
+        let high = self.optimistic.value().ok_or("Invalid optimistic via capacity.")?;
+        if high < low {
+            return Err("The analysis returned reversed via capacity bounds.".into());
+        }
+        Ok(Range { low, high })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FloatBounds {
+    optimistic: f64,
+    pessimistic: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ViaStatus {
+    Within,
+    Straddles,
+    Exceeded,
+    NoObservedOverload,
+    OverOneScenario,
+    OverBothScenarios,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ViaSort {
+    #[default]
+    Utilization,
+    Current,
+}
+
+impl ViaSort {
+    fn label(self, omitted: usize) -> &'static str {
+        match (self, omitted) {
+            (Self::Utilization, 0) => "Sort: Utilization",
+            (Self::Current, 0) => "Sort: Current",
+            (Self::Utilization, _) => "Sort listed vias: Utilization",
+            (Self::Current, _) => "Sort listed vias: Current",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PeakTransition {
+    parallel_vias: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ViaWire {
+    object: Uuid,
+    drill_nm: i64,
+    parallel_vias: usize,
+    optimistic_transition: Option<PeakTransition>,
+    current_a: CurrentBounds,
+    share: Option<FloatBounds>,
+    capacity_a: CapacityBounds,
+    utilization: FloatBounds,
+    status: ViaStatus,
+}
+
+#[derive(Clone, Debug)]
+struct ViaRow {
+    object: Uuid,
+    drill_nm: i64,
+    current_low_a: f64,
+    current_high_a: f64,
+    share_label: String,
+    capacity_a: Range,
+    util_low: f64,
+    util_high: f64,
+    status: ViaStatus,
+}
+
+impl ViaRow {
+    fn parse(wire: ViaWire) -> Result<Self, String> {
+        let (current_low_a, current_high_a) = wire.current_a.ordered()?;
+        let capacity_a = wire.capacity_a.range()?;
+        let FloatBounds { optimistic, pessimistic } = wire.utilization;
+        if !optimistic.is_finite() || !pessimistic.is_finite() || optimistic < 0. || pessimistic < 0. {
+            return Err("Invalid via utilization bounds.".into());
+        }
+        let (util_low, util_high) = (optimistic.min(pessimistic), optimistic.max(pessimistic));
+        let share_label = match wire.share {
+            Some(share) => {
+                if !share.optimistic.is_finite() || !share.pessimistic.is_finite() || share.optimistic < 0. || share.pessimistic < 0. {
+                    return Err("Invalid via share bounds.".into());
+                }
+                let FloatBounds { optimistic, pessimistic } = share;
+                if let Some(other) = wire.optimistic_transition {
+                    format!(
+                        " · thin {:.0}% of {} · thick {:.0}% of {}",
+                        pessimistic * 100.,
+                        wire.parallel_vias,
+                        optimistic * 100.,
+                        other.parallel_vias
+                    )
+                } else if wire.parallel_vias > 1 {
+                    format!(" · {} of {}", percent_range_label(optimistic.min(pessimistic), optimistic.max(pessimistic)), wire.parallel_vias)
+                } else {
+                    String::new()
+                }
+            }
+            None => String::new(),
+        };
+        Ok(Self {
+            object: wire.object,
+            drill_nm: wire.drill_nm,
+            current_low_a,
+            current_high_a,
+            share_label,
+            capacity_a,
+            util_low,
+            util_high,
+            status: wire.status,
+        })
+    }
+}
+
+fn sorted_vias(vias: &[ViaRow], sort: ViaSort) -> Vec<&ViaRow> {
+    let mut rows: Vec<&ViaRow> = vias.iter().collect();
+    match sort {
+        ViaSort::Utilization => rows.sort_by(|left, right| {
+            right
+                .util_high
+                .total_cmp(&left.util_high)
+                .then_with(|| right.current_high_a.total_cmp(&left.current_high_a))
+                .then_with(|| left.object.cmp(&right.object))
+        }),
+        ViaSort::Current => rows.sort_by(|left, right| {
+            right
+                .current_high_a
+                .total_cmp(&left.current_high_a)
+                .then_with(|| right.util_high.total_cmp(&left.util_high))
+                .then_with(|| left.object.cmp(&right.object))
+        }),
+    }
+    rows
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -312,9 +518,15 @@ struct WireReport {
     status: Status,
     reasons: Vec<String>,
     max_drop: Option<Volts>,
+    #[serde(default)]
+    uniform_plating_scenarios_only: bool,
     loads: Vec<LoadWire>,
     edges: Vec<EdgeWire>,
     edges_omitted: usize,
+    #[serde(default)]
+    vias: Vec<ViaWire>,
+    #[serde(default)]
+    vias_omitted: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -336,7 +548,10 @@ struct Report {
     status: Status,
     reasons: Vec<String>,
     budget: Option<f64>,
+    uniform_plating_scenarios_only: bool,
     loads: Vec<(PadAddress, Range)>,
+    vias: Vec<ViaRow>,
+    vias_omitted: usize,
     objects: Vec<ObjectRow>,
     edges_omitted: usize,
 }
@@ -346,7 +561,8 @@ impl Report {
     fn parse(value: Value, draft: &Draft) -> Result<Self, String> {
         let Answer { revision, voltage_drop: report } =
             serde_json::from_value(value).map_err(|error| format!("Invalid voltage-drop report: {error}"))?;
-        if report.version != 1
+        // Never interpret a scenario report with a missing or false marker as bounds.
+        if !matches!((report.version, report.uniform_plating_scenarios_only), (1, false) | (2, true))
             || report.board != draft.opening.board
             || revision != draft.prepared.revision
             || report.net.target != draft.prepared.voltage_drop_context.net.target
@@ -358,23 +574,40 @@ impl Report {
         }
         let budget = report.max_drop.as_ref().map(|value| value.value().ok_or("Invalid reported drop limit.")).transpose()?;
         let loads = report.loads.into_iter().map(|row| Ok((row.target, row.drop_v.range()?))).collect::<Result<_, String>>()?;
+        let vias = report.vias.into_iter().map(ViaRow::parse).collect::<Result<Vec<_>, String>>()?;
         let objects = object_rows(report.edges, report.edges_omitted != 0)?;
-        Ok(Self { revision, status: report.status, reasons: report.reasons, budget, loads, objects, edges_omitted: report.edges_omitted })
+        Ok(Self {
+            revision,
+            status: report.status,
+            reasons: report.reasons,
+            budget,
+            uniform_plating_scenarios_only: report.uniform_plating_scenarios_only,
+            loads,
+            vias,
+            vias_omitted: report.vias_omitted,
+            objects,
+            edges_omitted: report.edges_omitted,
+        })
     }
 }
 
 /// A physical object may appear on several graph edges. Sum only complete reports, and never
 /// claim that the sum predicts improvement for any one load. Incomplete reports are not ranked.
 fn object_rows(edges: Vec<EdgeWire>, truncated: bool) -> Result<Vec<ObjectRow>, String> {
-    let mut groups = BTreeMap::<_, Range>::new();
+    let mut groups = BTreeMap::new();
     for edge in edges {
-        let range = edge.drop_v.range()?;
-        let total = groups.entry((edge.kind, edge.object)).or_insert(Range { low: 0., high: 0. });
-        total.low += range.low;
-        total.high += range.high;
+        let (thick, thin) = edge.drop_v.runs()?;
+        let (total_thick, total_thin) = groups.entry((edge.kind, edge.object)).or_insert((0., 0.));
+        *total_thick += thick;
+        *total_thin += thin;
     }
-    let mut rows: Vec<_> =
-        groups.into_iter().map(|((kind, object), total)| ObjectRow { kind, object, total: (!truncated).then_some(total) }).collect();
+    let mut rows: Vec<_> = groups
+        .into_iter()
+        .map(|((kind, object), (thick, thin))| {
+            let range = Range { low: thick.min(thin), high: thick.max(thin) };
+            ObjectRow { kind, object, total: (!truncated).then_some(range) }
+        })
+        .collect();
     if !truncated {
         rows.sort_by(|left, right| {
             let pessimistic = |row: &ObjectRow| row.total.map_or(0., |total| total.high);
@@ -408,12 +641,25 @@ pub(super) struct Card {
     notice: Option<String>,
     picker: Picker,
     object_page: usize,
+    via_page: usize,
+    via_sort: ViaSort,
 }
 
 impl Default for Card {
     /// New views have no captured board, manual inputs, or stale report.
     fn default() -> Self {
-        Self { open: false, collapsed: false, conditions: true, draft: None, report: None, notice: None, picker: Picker::default(), object_page: 0 }
+        Self {
+            open: false,
+            collapsed: false,
+            conditions: true,
+            draft: None,
+            report: None,
+            notice: None,
+            picker: Picker::default(),
+            object_page: 0,
+            via_page: 0,
+            via_sort: ViaSort::Utilization,
+        }
     }
 }
 
@@ -473,6 +719,7 @@ impl Card {
             if self.report.as_ref().is_some_and(|report| report.revision != prepared.revision) {
                 self.report = None;
                 self.object_page = 0;
+                self.via_page = 0;
             }
             draft.prepared = prepared;
             self.notice = None;
@@ -486,6 +733,7 @@ impl Card {
         self.report = None;
         self.notice = None;
         self.object_page = 0;
+        self.via_page = 0;
         let Some(draft) = &mut self.draft else { return };
         let run = (|| {
             let request = draft.request()?;
@@ -510,7 +758,7 @@ impl Card {
         let mut action = Action::None;
         let mut close = false;
         let scope = format!("voltage_drop:{}", view.0);
-        let (rect, collapse) = workspace::named_floating_card(
+        let (rect, collapse, header_close) = workspace::named_floating_card(
             ui,
             ui.scope_id().with(("voltage_drop", view.0)),
             "Voltage Drop",
@@ -567,6 +815,7 @@ impl Card {
                     self.report = None;
                     self.notice = None;
                     self.object_page = 0;
+                    self.via_page = 0;
                     action = Action::None;
                 }
                 if let Some(report) = &self.report {
@@ -574,13 +823,15 @@ impl Card {
                     if !current {
                         ui.label(shell::dim("Board changed. Run again to refresh these results."));
                     }
-                    if let Some(id) = results(ui, draft, report, &mut self.object_page, &scope, |id| tracks.locate_availability(id, current)) {
+                    if let Some(id) = results(ui, draft, report, &mut self.object_page, &mut self.via_page, &mut self.via_sort, &scope, |id| {
+                        tracks.locate_availability(id, current)
+                    }) {
                         action = Action::Locate(id, revision);
                     }
                 }
             },
         );
-        if close {
+        if close || header_close {
             self.open = false;
             self.picker = Picker::default();
             return (Rect::NOTHING, Action::None);
@@ -705,12 +956,15 @@ fn pager(ui: &mut Ui, page: &mut usize, count: usize, scope: &str) {
     });
 }
 
-/// Read the load estimates before object rows, and never use finding count as a pass verdict.
+/// Read the load estimates before via and object rows, and never use finding count as a pass verdict.
+#[allow(clippy::too_many_arguments)]
 fn results(
     ui: &mut Ui,
     draft: &Draft,
     report: &Report,
     page: &mut usize,
+    via_page: &mut usize,
+    via_sort: &mut ViaSort,
     scope: &str,
     locate_availability: impl Fn(Uuid) -> Result<(), &'static str>,
 ) -> Option<Uuid> {
@@ -726,6 +980,9 @@ fn results(
         return None;
     }
     ui.strong("Load drop");
+    if report.uniform_plating_scenarios_only {
+        ui.label(shell::dim("Uniform 20 µm and 35 µm plating scenarios, shown low to high · not bounds"));
+    }
     match report.budget {
         Some(_) => ui.label(shell::dim(format!("Trial drop limit: {}", draft.budget.trim()))),
         None => ui.label(shell::dim("No drop limit set.")),
@@ -733,13 +990,63 @@ fn results(
     for ((pad, range), load) in report.loads.iter().zip(&draft.loads) {
         let current = Quantity::Current.parse(&load.current).map_or_else(|_| load.current.clone(), |value| value.display());
         ui.label(format!("{} · {}: {}", draft.pad_label(pad), current, range.label()));
-        let assessment = range.assessment(report.budget);
+        let assessment = range.assessment(report.budget, report.uniform_plating_scenarios_only);
         if !assessment.is_empty() {
             ui.label(shell::dim(assessment));
         }
     }
+    if !report.vias.is_empty() {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong("Via current");
+            let sort_label = via_sort.label(report.vias_omitted);
+            if controls::named_button(ui, true, sort_label, format!("{scope}:vias:sort")).clicked() {
+                *via_sort = match *via_sort {
+                    ViaSort::Utilization => ViaSort::Current,
+                    ViaSort::Current => ViaSort::Utilization,
+                };
+                *via_page = 0;
+            }
+        });
+        let exceeded = report.vias.iter().filter(|row| row.status == ViaStatus::Exceeded).count();
+        let straddles = report.vias.iter().filter(|row| row.status == ViaStatus::Straddles).count();
+        let listed = report.vias.len();
+        if report.uniform_plating_scenarios_only {
+            ui.label(shell::dim(format!("{listed} listed via(s) · current, share and utilization are scenarios, not bounds")));
+            ui.label(shell::dim("Uniform 20 µm and 35 µm plating only · mixed plating not evaluated"));
+        } else if exceeded > 0 {
+            ui.label(shell::error(format!("{listed} listed via(s) · {exceeded} over barrel limit")));
+        } else if straddles > 0 {
+            ui.label(shell::dim(format!("{listed} listed via(s) · {straddles} straddle plating limit")));
+        } else {
+            ui.label(shell::dim(format!("{listed} listed via(s) · within barrel limits")));
+        }
+        if report.vias_omitted > 0 {
+            ui.label(shell::dim(format!("{} vias not listed.", report.vias_omitted)));
+        }
+        let ordered = sorted_vias(&report.vias, *via_sort);
+        let via_scope = format!("{scope}:vias");
+        pager(ui, via_page, ordered.len(), &via_scope);
+        for row in ordered.into_iter().skip(*via_page * PAGE).take(PAGE) {
+            let identity = row.object.simple().to_string();
+            let drill = format!("{:.2} mm", row.drill_nm as f64 / 1_000_000.);
+            let cur = current_range_label(row.current_low_a, row.current_high_a);
+            ui.label(format!("Via {} ({drill}) · {cur}{}", &identity[..8], row.share_label));
+            let limit = current_range_label(row.capacity_a.low, row.capacity_a.high);
+            let util = percent_range_label(row.util_low, row.util_high);
+            let detail = format!("Limit {limit} · {util}");
+            match row.status {
+                ViaStatus::Exceeded => ui.label(shell::error(format!("{detail} · Over limit"))),
+                ViaStatus::Straddles => ui.label(shell::dim(format!("{detail} · Straddles limit"))),
+                ViaStatus::Within => ui.label(shell::dim(format!("{detail} · Within limit"))),
+                ViaStatus::NoObservedOverload => ui.label(shell::dim(format!("{detail} · No overload in either scenario"))),
+                ViaStatus::OverOneScenario => ui.label(shell::error(format!("{detail} · Over limit in one scenario"))),
+                ViaStatus::OverBothScenarios => ui.label(shell::error(format!("{detail} · Over limit in both scenarios"))),
+            };
+        }
+    }
     ui.label(shell::dim(
-        "Single-source DC tree · assumed temperature rise · vias use plating bounds · excludes pad and pin barrels. Run DRC separately.",
+        "Single-source DC network · assumed temperature rise · vias use two plating scenarios · excludes pad and pin barrels. Run DRC separately.",
     ));
     if report.objects.is_empty() {
         return None;

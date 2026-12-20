@@ -349,9 +349,12 @@ fn a_drawing_draft_is_dropped_while_properties_is_hidden() {
     assert!(h.query_by_label("Apply changes").is_some(), "the edit is pending");
     h.state_mut().properties_open = false;
     h.run();
+    assert!(h.state().views.active.has_pending_input(&h.state().session));
     h.state_mut().select(Selection::one_text(note));
     h.run();
+    assert!(!h.state().views.active.has_pending_input(&h.state().session));
     h.state_mut().select(Selection::one_graphic(drawing.id));
+    assert!(!h.state().views.active.has_pending_input(&h.state().session));
     h.run();
     h.state_mut().properties_open = true;
     h.run();

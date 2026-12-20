@@ -10,7 +10,7 @@ type, colors, spacing and interaction states define the visual treatment.
 | Region | Delivery in #315 |
 | --- | --- |
 | Shell | Fifth available workspace, shared workspace picker and ribbon, Browser, Preview, pane headers and native window actions. It opens without a project and supports mixed splits with definition editors. |
-| Sources ribbon | Add library, Refresh, Relocate, Remove and Delete, with availability derived from the selected source and platform. A disabled source action names its reason in its tooltip. A folder that did not load cannot be deleted; Remove takes it off the list, and a remembered folder can also be relocated. Existing Sources and Manage libraries actions navigate here. The old management modal is removed. |
+| Sources ribbon | Add library (native folder or bundle), Add connection (persistent provider connections; desktop starts with Git), Refresh, Relocate, Remove/Disconnect and Delete, with availability derived from the selected source and platform. A disabled source action names its reason in its tooltip. A folder that did not load cannot be deleted; Remove takes it off the list, and a remembered folder can also be relocated. Existing Sources and Manage libraries actions navigate here. The old management modal is removed. |
 | Browser | Built-in and Libraries groups, each listing its sources by shown name (case-insensitive); source icon, name, count, read-only mark and exceptional status; four child rows: Symbols, Footprints, Generic parts and Orderable parts. The Browser header menu expands or collapses all branches. Missing and failed registrations remain visible with diagnostics. |
 | Library list | Search and Type choice, selected source name/location/license, count, selectable rows, Type, Category, Packages, Orderable and revision columns. Generic parts expand to show their orderable parts and counts. Category records remain dependency metadata rather than a fifth tree row. |
 | Orderable list | Flat view of the same manufacturer records, with Manufacturer, Part number, Generic part, Package, Value, Datasheet and Rev columns. Search includes manufacturer and part number. |
@@ -127,8 +127,12 @@ shared panel adapter supports exact dock slots while preserving the existing
 canvas-card spacing elsewhere. Runtime drag ownership remains with the pane
 between frames. Shared pane headers are clipped separately from workspace
 content, and every workspace uses the same native-window resize epilogue.
-Add library opens a trigger-anchored Craft menu with full-width action rows;
-Git and remote connections remain disabled.
+Add library opens a trigger-anchored Craft menu with full-width action rows for
+native folders and bundles. The **+** beside **Sources** in the Library Browser
+and **Add connection** on the ribbon open the same provider menu. Choose **Git**,
+paste a URL and test it or browse to a local repository. Preview the default
+branch's library or choose a revision and library by name and path. **Connect**
+validates the selected records and saves the offline snapshot.
 
 
 Preview navigation is presentation state owned by each pane. Symbol and footprint

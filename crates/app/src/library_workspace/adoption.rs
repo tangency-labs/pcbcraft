@@ -364,13 +364,23 @@ fn change_view(report: &Value) -> ChangeView {
         ));
         for field in row["fields"].as_array().into_iter().flatten() {
             let text = |key: &str| field[key].as_str().unwrap_or_default();
-            lines.push(format!("{}: {} → {}", text("field"), text("before"), text("after")));
+            // A part can have several packages, each with its own 3D model.
+            let name = match (text("field"), field["package"].as_str()) {
+                ("model", Some(package)) => format!("3D model, package {package}"),
+                (name, _) => name.to_owned(),
+            };
+            lines.push(format!("{name}: {} → {}", text("before"), text("after")));
         }
         if row["drawing_changed"] == true {
             lines.push("Drawing changed; pins and connection points stay the same.".to_owned());
         }
     }
     ChangeView { revision: report["revision"].as_u64().unwrap_or(0), token: report["preview"].as_str().unwrap_or_default().to_owned(), lines }
+}
+
+#[cfg(test)]
+pub(super) fn show_report(ui: &mut egui::Ui, report: &Value) {
+    show_changes(ui, "library-adoption-preview-rows", &change_view(report).lines);
 }
 
 /// Render only visible change lines inside a bounded viewport.

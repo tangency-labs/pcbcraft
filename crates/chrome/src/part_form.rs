@@ -52,6 +52,48 @@ pub fn mapping(ui: &mut Ui, pads: &[String], selected: &mut Option<String>, mut 
     });
 }
 
+/// Show terminal metadata and return the selected row; the host shows long values below the table.
+/// Horizontal scrolling keeps the columns reachable in compact panes.
+/// Each visible row publishes `{handle}:{terminal}` as a live target alongside its accessible name.
+pub fn terminal_map(ui: &mut Ui, rows: &[[&str; 4]], selected: &str, handle: &str) -> Option<usize> {
+    let columns = [
+        kit::Column::new("Terminal", 1.).flex().min_content_width(80.),
+        kit::Column::new("Name", 1.).flex().min_content_width(105.),
+        kit::Column::new("Electrical type", 1.).flex().min_content_width(120.),
+        kit::Column::new("Mapped pads", 2.).flex().min_content_width(155.),
+    ];
+    // Keep the selected row's details and remap controls within reach even on large packages.
+    let mut chosen = None;
+    let scroll = if rows.len() > 12 { egui::ScrollArea::both().max_height(320.) } else { egui::ScrollArea::horizontal() };
+    scroll.id_salt("terminal_map_columns").show(ui, |ui| {
+        ui.set_min_width(500.);
+        kit::table_custom(ui, "terminal_map", &columns, "No terminals", |ui, table| {
+            table.headers(ui, |_, _| false);
+            for (index, cells) in rows.iter().enumerate() {
+                let [terminal, ..] = *cells;
+                let active = terminal == selected;
+                let response = table.row_visible(ui, terminal, active, false, |row| {
+                    for text in cells {
+                        row.cell(|ui| {
+                            ui.add(egui::Label::new(*text).selectable(false).truncate().show_tooltip_when_elided(false)).on_hover_text(*text);
+                        });
+                    }
+                });
+                if ui.is_rect_visible(response.rect) {
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, format!("Select terminal {terminal}"))
+                    });
+                    crate::automation::publish(ui, &response, format!("{handle}:{terminal}"));
+                }
+                if response.clicked() {
+                    chosen = Some(index);
+                }
+            }
+        });
+    });
+    chosen
+}
+
 /// Reference rows show the current association; the shared Browse action opens a searchable
 /// chooser. Optional removal is explicit and never inferred from an empty search result.
 /// Browse and Clear publish live targets `{handle}:browse` and `{handle}:clear`, so rows that

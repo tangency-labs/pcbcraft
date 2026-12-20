@@ -459,6 +459,45 @@ fn fan_out_caps_details_but_checks_drivers_beyond_the_cap() {
     assert_eq!(session.project().unwrap().check_undriven_inputs(session.revision()).total_findings, 0);
 }
 
+/// A waiver takes a driver finding out of its list and both totals, and lists it apart with its pins.
+/// Another pin on the net counts the finding again.
+#[test]
+fn driver_findings_are_waived_until_their_net_changes() {
+    let mut session = session_with_pin_library();
+    let mut ends = Vec::new();
+    for (kind, x_nm) in [(ElectricalType::Input, 0), (ElectricalType::Output, 25_400_000)] {
+        let first = place_pin(&mut session, kind, x_nm, 0);
+        let second = place_pin(&mut session, kind, x_nm + 5_080_000, 0);
+        connect(&mut session, &first, "1", &second, "1");
+        ends.push(second);
+    }
+    let run = |session: &Session| erc::run(session.project().unwrap(), session.revision());
+    let before = run(&session);
+    assert_eq!((before.total_findings, before.total_errors()), (3, 2));
+    let undriven = before.undriven_input().unwrap().findings[0].key.clone();
+    let contention = before.multiply_driven().unwrap().findings[0].key.clone();
+    // The pin conflict rule reports the two outputs as well.
+    let conflict = before.pin_conflict().unwrap().findings[0].key.clone();
+    for key in [&undriven, &contention, &conflict] {
+        apply(&mut session, erc::waivers::WAIVE, json!({"finding": {"key": key}, "reason": "Driven by the test fixture"}));
+    }
+    let waived = run(&session);
+    assert_eq!((waived.total_findings, waived.total_errors(), waived.stale_waivers.len()), (0, 0, 0));
+    let [input, output, pins] = &waived.waived[..] else { panic!("three waived findings: {:?}", waived.waived) };
+    assert!(matches!(&input.finding, erc::waivers::Finding::UndrivenInput(finding)
+        if finding.key == undriven && finding.receivers.len() == 2 && finding.receivers.iter().all(|pin| pin.appearances.len() == 1)));
+    assert!(matches!(&output.finding, erc::waivers::Finding::MultiplyDriven(finding)
+        if finding.key == contention && finding.drivers.len() == 2 && finding.drivers.iter().all(|pin| pin.appearances.len() == 1)));
+    assert!(matches!(&pins.finding, erc::waivers::Finding::PinConflict(finding) if finding.key == conflict && finding.members.len() == 2));
+    assert_eq!(check(session.project().unwrap(), session.revision()).total_findings, 1, "the rule alone ignores waivers");
+
+    let third = place_pin(&mut session, ElectricalType::Input, 10_160_000, 0);
+    connect(&mut session, &ends[0], "1", &third, "1");
+    let changed = run(&session);
+    assert_eq!((changed.undriven_input().unwrap().total_findings, changed.waived.len()), (1, 2));
+    assert_eq!(changed.stale_waivers[0].status, erc::waivers::Stale::Changed);
+}
+
 /// Exhaustively verify driver and receiver classification across all 11 electrical types.
 #[test]
 fn classification_covers_every_electrical_type_exhaustively() {
@@ -481,15 +520,29 @@ fn classification_covers_every_electrical_type_exhaustively() {
 
 #[test]
 fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
-    use ElectricalType::{OpenCollector, OpenEmitter, Output, PowerOut, TriState};
+    use ElectricalType::{Bidirectional, OpenCollector, OpenEmitter, Output, PowerOut, TriState};
+    // All 21 unordered physical driver pairs, including the six same-type cases.
     for (left, right, expected) in [
         (Output, Output, "error"),
+        (Output, Bidirectional, "ok"),
         (Output, PowerOut, "error"),
         (Output, TriState, "warning"),
         (Output, OpenCollector, "error"),
+        (Output, OpenEmitter, "error"),
+        (Bidirectional, Bidirectional, "ok"),
+        (Bidirectional, PowerOut, "warning"),
+        (Bidirectional, TriState, "ok"),
+        (Bidirectional, OpenCollector, "ok"),
+        (Bidirectional, OpenEmitter, "warning"),
+        (PowerOut, PowerOut, "error"),
+        (PowerOut, TriState, "error"),
+        (PowerOut, OpenCollector, "error"),
+        (PowerOut, OpenEmitter, "error"),
         (TriState, TriState, "ok"),
         (TriState, OpenCollector, "warning"),
+        (TriState, OpenEmitter, "warning"),
         (OpenCollector, OpenCollector, "ok"),
+        (OpenCollector, OpenEmitter, "ok"),
         (OpenEmitter, OpenEmitter, "ok"),
     ] {
         let mut session = session_with_pin_library();
@@ -506,7 +559,8 @@ fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
         let check = report.multiply_driven().unwrap();
         assert_eq!(check.revision, session.revision());
         assert_eq!(check.total_findings, usize::from(expected != "ok"), "{left:?}:{right:?}");
-        assert_eq!(report.total_errors(), usize::from(expected == "error"));
+        assert_eq!(check.total_errors, usize::from(expected == "error"));
+        assert_eq!(report.total_errors(), 2 * check.total_errors);
         let reopened = crate::persistence::decode_documents(&encode_documents(before).unwrap()).unwrap();
         let rerun = erc::multiply_driven::check(&reopened, check.revision);
         assert_eq!(serde_json::to_value(check).unwrap(), serde_json::to_value(rerun).unwrap());

@@ -3,12 +3,18 @@
 
 use crate::{Dialog, PcbApp, ViewId, Workspace, board_outputs, dialog_target};
 use pcbcraft_chrome::{automation, controls, properties, shell};
-use pcbcraft_engine::{SheetTarget, schematic_pdf::PrintStyle};
+use pcbcraft_engine::{
+    SheetTarget,
+    schematic_pdf::{Print, PrintStyle},
+};
 
 /// Every sheet, as the form's stored choice.
 const ALL: &str = "all";
 /// The sheet open in the view the form was opened from.
 const OPEN: &str = "open";
+
+/// The project without a variant, as the form's stored choice; every other one is a variant ID.
+const BASE: &str = "base";
 
 /// The form's choices.
 #[derive(Debug)]
@@ -18,6 +24,7 @@ pub(super) struct Edit {
     /// The open sheet with its name, when the view shows the schematic of a project with several.
     sheet: Option<(SheetTarget, String)>,
     sheets: String,
+    build: String,
     style: String,
     /// Why the last attempt gave no file.
     error: Option<String>,
@@ -25,9 +32,9 @@ pub(super) struct Edit {
 
 #[cfg(test)]
 impl Edit {
-    /// Pick both choices by their stored keys.
-    pub(super) fn choose(&mut self, sheets: &str, style: &str) {
-        (self.sheets, self.style) = (sheets.into(), style.into());
+    /// Pick every choice by their stored keys.
+    pub(super) fn choose(&mut self, sheets: &str, build: &str, style: &str) {
+        (self.sheets, self.build, self.style) = (sheets.into(), build.into(), style.into());
     }
 }
 
@@ -52,6 +59,7 @@ impl PcbApp {
             view: self.views.active.id(),
             sheet,
             sheets: ALL.into(),
+            build: BASE.into(),
             style: PrintStyle::ALL[0].1.into(),
             error: None,
         }));
@@ -62,10 +70,20 @@ impl PcbApp {
     pub(super) fn schematic_pdf_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let idle = !self.fabrication_exports.busy();
         let (mut export, mut cancel) = (false, false);
+        let variants: Vec<_> = self
+            .session
+            .project()
+            .map(|project| project.assembly_variants().iter().map(|variant| (variant.id.to_string(), variant.name.clone())).collect())
+            .unwrap_or_default();
         let body = |ui: &mut egui::Ui, edit: &mut Box<Edit>| {
             if let Some((_, name)) = &edit.sheet {
                 let sheets = [(ALL, "All sheets".to_owned()), (OPEN, name.clone())];
                 properties::named_choice(ui, "Sheets", "schematic_pdf_sheets", &mut edit.sheets, &sheets, dialog_target!("schematic_pdf", "sheets"));
+            }
+            if !variants.is_empty() {
+                let builds: Vec<_> =
+                    std::iter::once((BASE, "Base".to_owned())).chain(variants.iter().map(|(id, name)| (id.as_str(), name.clone()))).collect();
+                properties::named_choice(ui, "Build", "schematic_pdf_build", &mut edit.build, &builds, dialog_target!("schematic_pdf", "build"));
             }
             let styles = PrintStyle::ALL.map(|(style, key)| {
                 let label = match style {
@@ -106,7 +124,9 @@ impl PcbApp {
         let sheet = edit.sheet.as_ref().filter(|_| edit.sheets == OPEN).map(|(target, _)| *target);
         let style = PrintStyle::parse(&edit.style).unwrap_or_default();
         let project = self.session.project().ok_or("No project is open.")?;
-        let pdf = project.schematic_pdf(sheet, style).map_err(|error| error.to_string())?;
+        // Every key but Base is a variant ID, so one that does not parse is Base.
+        let variant = edit.build.parse().ok().map(|id| project.usable_variant(id)).transpose().map_err(|error| error.to_string())?;
+        let pdf = project.schematic_pdf(sheet, Print { style, variant }).map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
         self.fabrication_exports.start_file(ctx, board_outputs::Kind::Schematic, pdf.name, pdf.bytes, directory)?;
