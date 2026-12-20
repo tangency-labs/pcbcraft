@@ -1095,10 +1095,12 @@ fn place_components(
                     continue;
                 }
             }
-        } else if let Some(value) = component.attrs.get("Name").map(|name| name.trim()).filter(|name| !name.is_empty()) {
+        } else if let Some(value) = component.attrs.get("Name").map(String::as_str).filter(|name| !name.trim().is_empty()) {
             // An ordinary part's `Name` is its printed value (the schematic export writes it
-            // there). Keep it when the native value contract takes it unchanged; otherwise the
-            // part keeps the symbol's default value and the loss is reported.
+            // there). Validate the authored text itself, not a trimmed copy, so surrounding line
+            // breaks cannot turn invalid input into a valid value. Keep it when the native value
+            // contract takes it unchanged; otherwise the part keeps the symbol's default value
+            // and the loss is reported.
             if crate::schematic::check_value(value).is_ok() {
                 params["value"] = json!(value);
             } else {
@@ -1467,6 +1469,12 @@ mod tests {
         let imported = import_standalone("Demo", &format!("{text}\n")).unwrap();
         let values: Vec<String> = imported.project.netlist().unwrap().netlist.components.iter().map(|c| c.value.clone()).collect();
         assert!(values.contains(&"10k".to_owned()), "{values:?}");
+        // Surrounding line breaks make the authored text invalid; it is not trimmed into a value.
+        let text = page(r#"{"type":"ATTR","ticket":60,"id":"c1n"}||{"parentId":"c1","key":"Name","value":"\n10k\n"}|"#);
+        let imported = import_standalone("Demo", &format!("{text}\n")).unwrap();
+        let values: Vec<String> = imported.project.netlist().unwrap().netlist.components.iter().map(|c| c.value.clone()).collect();
+        assert!(!values.iter().any(|value| value.contains("10k")), "{values:?}");
+        assert!(imported.report.notes().any(|(note, _)| note.contains("replaced by the symbol's default value")));
     }
 
     #[test]

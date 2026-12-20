@@ -225,10 +225,13 @@ footprint's definition, and the mounting-face mask and paste expansions of a bot
 placement are taken from the pad's bottom overrides as well as the board's bottom
 rules.
 
-A re-import replaces the open project as one undoable change and marks the session as
-replaced (`Session::project_was_replaced`), so a host retires the previous saved
-location even though the same source regenerates the same identities. Save the
-replacement under a new name or location with Save As.
+Re-importing through the engine command (`project.import_easyeda_board`, headless or live
+MCP) replaces the open project as one undoable change and marks the session as replaced
+(`Session::project_was_replaced`), so a host retires the previous saved location even though
+the same source regenerates the same identities; save the replacement with Save As. A
+desktop import (Home or File → Import EasyEDA Pro…) is different: it opens the converted
+project through `open_snapshot` as a new unsaved project with a new history root, not as an
+undoable replacement.
 
 Unknown record types and documentation-layer graphics that cannot be represented are
 not refused; the import reports them as omissions.
