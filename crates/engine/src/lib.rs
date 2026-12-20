@@ -65,6 +65,7 @@ pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
 pub mod simulation_setup;
+pub mod supply_fixtures;
 pub mod version_restore;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
@@ -9277,6 +9278,8 @@ pub struct Session {
     /// Reuse one exact native headroom measurement across pair-only edits, not across other edits.
     pair_document_budget: std::sync::Mutex<Option<(std::sync::Weak<Project>, persistence::PairDocumentBudget)>>,
     libraries: Arc<library::sources::Catalog>,
+    /// Host-injected synthetic observations, deliberately outside project and library history.
+    supply_fixtures: Option<std::collections::BTreeMap<library::parts::Reference, Option<supply_fixtures::Snapshot>>>,
     project: Option<Arc<Project>>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -9347,6 +9350,7 @@ impl Session {
             clearance_cache: std::sync::Mutex::new(None),
             pair_document_budget: std::sync::Mutex::new(None),
             libraries,
+            supply_fixtures: None,
             project: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -9950,6 +9954,8 @@ impl Session {
     /// use, or null when an outline-attached origin has no outline to attach to.
     /// Project inspection includes its UUID for qualified queries and pinned profiles;
     /// each board lists its exact adopted revisions. Authored recipes appear only when present.
+    /// With host-injected supply fixtures, native components report their exact selected
+    /// orderable's synthetic `supply_snapshot` (null when there is no observation).
     /// The board's `footprint_outline` contains footprint-owned paths projected into board
     /// coordinates. Editable board drawings and the assembled fabrication profile are separate.
     /// A board with matching groups lists them under `matching_groups`, as
@@ -10013,6 +10019,13 @@ impl Session {
                 "components": p.components.values().map(|part| {
                     let mut value = part.inspect();
                     if let Some(choices) = p.pin_functions.owner(part.ordinal) { value["pin_functions"] = json!(choices); }
+                    if self.supply_fixtures_enabled() && let Some(selection) = &part.part {
+                        let reference = selection.manufacturer.as_ref().map(|record| record.reference());
+                        value["supply_snapshot"] = json!(reference.as_ref().and_then(|key| self.supply_fixture(key)));
+                        if reference.as_ref().is_some_and(|key| self.supply_refresh_expired(key)) {
+                            value["supply_refresh_failed"] = json!(true);
+                        }
+                    }
                     value
                 }).collect::<Vec<_>>(),
                 "sheet_instances": p.occurrence_instances(),

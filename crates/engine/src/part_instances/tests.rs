@@ -17,6 +17,7 @@ mod model_storage;
 mod models;
 mod retained;
 mod supply_range;
+mod supply_snapshot;
 mod table;
 mod tolerance;
 mod units;
