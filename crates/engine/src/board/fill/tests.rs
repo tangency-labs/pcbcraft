@@ -285,45 +285,63 @@ fn copper_inside_a_circular_void_is_not_board_material() {
     }
 }
 
-/// Compare complete refills at the same board extents, including exact validation.
+/// Separate cases so test runners can report timings even without captured output.
 #[test]
-fn large_circular_board_refill() {
-    let mut measurements = Vec::new();
-    for curved in [false, true] {
-        for count in [1, 2] {
-            let mut s = fixture(Connection::Solid, 0);
-            let drawing = view(&s).drawings().into_iter().find(|d| d.closed).unwrap().id;
-            let zone = view(&s).zones()[0].id;
-            let r = 100_000_000;
-            let square = [[-r, -r], [r, -r], [r, r], [-r, r]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-            let ends = [Point { x_nm: r, y_nm: 0 }, Point { x_nm: -r, y_nm: 0 }];
-            let points = if curved { ends.as_slice() } else { square.as_slice() };
-            let arcs: Vec<_> = (0..if curved { 2 } else { 0 })
-                .map(|edge| DrawingArc { edge, center: Point { x_nm: 0, y_nm: 0 }, direction: Direction::Clockwise })
-                .collect();
-            s.apply(SET_DRAWING, &json!({"drawing":drawing,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
-            let layers = &copper_layers(&s)[..count];
-            s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"points":square,"layers":layers,"expected_revision":s.revision()})).unwrap();
-            let v = view(&s);
-            let edges = board_region(v).unwrap().boundary_edge_count().unwrap();
-            let first = compute(v).unwrap();
-            assert_eq!(first.zones.len(), count);
-            let allowed = Regions::circle([0, 0], 2 * (r - v.effective_rules().values.edge_clearance_nm)).unwrap();
-            for zone in &first.zones {
-                assert!(!zone.islands.is_empty());
-                if curved {
-                    for island in &zone.islands {
-                        assert!(clip(&island.region, &allowed, Operation::Difference).unwrap().is_empty());
-                    }
-                }
-            }
-            let start = std::time::Instant::now();
-            let second = compute(v).unwrap();
-            measurements.push((curved, count, edges, start.elapsed()));
-            assert_eq!(island_bytes(&first), island_bytes(&second));
+fn large_board_refill_square_single() {
+    large_board_refill(false, 1);
+}
+
+#[test]
+fn large_board_refill_square_multilayer() {
+    large_board_refill(false, 2);
+}
+
+#[test]
+fn large_board_refill_circle_single() {
+    large_board_refill(true, 1);
+}
+
+#[test]
+fn large_board_refill_circle_multilayer() {
+    large_board_refill(true, 2);
+}
+
+/// Compare complete refills at the same board extents, including exact validation.
+fn large_board_refill(curved: bool, count: usize) {
+    let mut s = fixture(Connection::Solid, 0);
+    let drawing = view(&s).drawings().into_iter().find(|d| d.closed).unwrap().id;
+    let zone = view(&s).zones()[0].id;
+    let r = 100_000_000;
+    let square = [[-r, -r], [r, -r], [r, r], [-r, r]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let ends = [Point { x_nm: r, y_nm: 0 }, Point { x_nm: -r, y_nm: 0 }];
+    let points = if curved { ends.as_slice() } else { square.as_slice() };
+    let arcs: Vec<_> = (0..if curved { 2 } else { 0 })
+        .map(|edge| DrawingArc { edge, center: Point { x_nm: 0, y_nm: 0 }, direction: Direction::Clockwise })
+        .collect();
+    s.apply(SET_DRAWING, &json!({"drawing":drawing,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    let layers = &copper_layers(&s)[..count];
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"points":square,"layers":layers,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let edges = board_region(v).unwrap().boundary_edge_count().unwrap();
+    assert_eq!(edges, if curved { 704 } else { 4 });
+    let first = compute(v).unwrap();
+    assert_eq!(first.zones.len(), count);
+    let limit = r - v.effective_rules().values.edge_clearance_nm;
+    let allowed = if curved {
+        Regions::circle([0, 0], 2 * limit).unwrap()
+    } else {
+        Regions::polygon(&[[-limit, -limit], [limit, -limit], [limit, limit], [-limit, limit]]).unwrap()
+    };
+    for zone in &first.zones {
+        assert!(!zone.islands.is_empty());
+        for island in &zone.islands {
+            assert!(clip(&island.region, &allowed, Operation::Difference).unwrap().is_empty());
         }
     }
-    eprintln!("200 mm refill (circle, layers, edges, elapsed): {measurements:?}");
+    let start = std::time::Instant::now();
+    let second = compute(v).unwrap();
+    eprintln!("200 mm refill (circle={curved}, layers={count}, edges={edges}): {:?}", start.elapsed());
+    assert_eq!(island_bytes(&first), island_bytes(&second));
 }
 
 /// A curved outline that needs more flattened points than the board allows leaves fill
