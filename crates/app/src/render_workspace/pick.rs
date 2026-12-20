@@ -12,6 +12,7 @@ use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
     board::{
         definition::CopperBinding,
+        post_machining::ResolvedRecess,
         slot::ResolvedPlatedSlot,
         view::{BoardView, CopperLayers, PadLand},
     },
@@ -100,9 +101,48 @@ pub(super) struct PadFace {
 struct PadFaceLand {
     center: Vec3,
     land: PadLand,
-    drill_center: Point,
-    drill_nm: Option<i64>,
-    plated_slot: Option<ResolvedPlatedSlot>,
+    depth_nm: i64,
+    thickness_nm: i64,
+}
+
+/// Board-wide cutters belong to the displayed snapshot, not the footprint being picked.
+/// Build them on the preview worker; highlight paints only need the land bounds.
+#[derive(Default)]
+pub(super) struct Openings {
+    drills: BTreeSet<([i64; 2], i64)>,
+    max_drill: i64,
+    slots: Vec<ResolvedPlatedSlot>,
+    recesses: Vec<ResolvedRecess>,
+}
+
+impl Openings {
+    pub(super) fn new(board: BoardView<'_>) -> Self {
+        let footprints: Vec<_> = board.footprints().collect();
+        let drills = super::copper::round_drills(board, &footprints);
+        let max_drill = drills.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
+        let slots = footprints
+            .iter()
+            .flat_map(|footprint| footprint.pads.iter().filter_map(|pad| pad.plated_slot).chain(footprint.mechanical_slots.iter().copied()))
+            .collect();
+        Self { drills, max_drill, slots, recesses: board.machined_recesses().collect() }
+    }
+
+    fn contains(&self, point: Point, depth_nm: i64, thickness_nm: i64) -> bool {
+        let [x, y] = pcbcraft_board_solid::board1_xy(point).map(|v| v as f64);
+        let inside = |[cx, cy]: [i64; 2], diameter: i64| {
+            let (dx, dy) = (x - cx as f64, y - cy as f64);
+            let radius = diameter as f64 * 0.5;
+            dx * dx + dy * dy < radius * radius
+        };
+        // A secondary tool only widens its through pilot, and only at the depths it reaches.
+        super::copper::nearby_drills(&self.drills, [x, y, x, y], self.max_drill).any(|&(at, diameter)| inside(at, diameter))
+            || self.slots.iter().any(|&slot| in_slot(slot, point))
+            || self.recesses.iter().any(|recess| {
+                recess
+                    .diameter_at_depth(depth_nm, thickness_nm)
+                    .is_some_and(|diameter| inside(pcbcraft_board_solid::board1_xy(recess.center), diameter))
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,8 +172,8 @@ impl PadFace {
     /// Where the ray meets the land's copper on its face. First tests the bounding quad
     /// `corners` (which may come in any order: the four triangles through three of the corners
     /// cover their convex hull), then verifies the hit lies on the resolved land contour and
-    /// outside any round drill or plated slot opening.
-    fn hit(&self, origin: Vec3, direction: Vec3) -> Option<f64> {
+    /// outside board-wide drills, slots and recesses at this layer.
+    fn hit(&self, origin: Vec3, direction: Vec3, openings: &Openings) -> Option<f64> {
         let [a, b, c, d] = self.corners;
         let distance = [[a, b, c], [a, b, d], [a, c, d], [b, c, d]]
             .into_iter()
@@ -143,24 +183,10 @@ impl PadFace {
             #[cfg(test)]
             PadFaceShape::Quad => Some(distance),
             PadFaceShape::Land(face) => {
-                let PadFaceLand { center, land, drill_center, drill_nm, plated_slot } = face.as_ref();
+                let PadFaceLand { center, land, depth_nm, thickness_nm } = face.as_ref();
                 let hit = origin + direction * distance;
                 let point = Point { x_nm: ((hit.x + center.x) * 1e6).round() as i64, y_nm: (-(hit.y + center.y) * 1e6).round() as i64 };
-                if !land.contains_point(point) {
-                    return None;
-                }
-                if let Some(diameter_nm) = drill_nm {
-                    let dx = (point.x_nm - drill_center.x_nm) as f64;
-                    let dy = (point.y_nm - drill_center.y_nm) as f64;
-                    let radius = *diameter_nm as f64 * 0.5;
-                    if dx * dx + dy * dy < radius * radius {
-                        return None;
-                    }
-                }
-                if plated_slot.is_some_and(|slot| in_slot(slot, point)) {
-                    return None;
-                }
-                Some(distance)
+                (land.contains_point(point) && !openings.contains(point, *depth_nm, *thickness_nm)).then_some(distance)
             }
         }
     }
@@ -208,15 +234,10 @@ pub(super) fn pad_faces(
     let center = stock.center();
     let (front, back) = (stock.max.z - center.z + offset, stock.min.z - center.z - offset);
     let mut faces = Vec::new();
-    let push_face = |faces: &mut Vec<PadFace>,
-                     footprint: u64,
-                     z: f64,
-                     land: PadLand,
-                     drill_center: Point,
-                     drill_nm: Option<i64>,
-                     plated_slot: Option<ResolvedPlatedSlot>| {
+    let push_face = |faces: &mut Vec<PadFace>, footprint: u64, z: f64, land: PadLand| {
+        let depth_nm = (((stock.max.z - center.z - z) / super::copper::MM_PER_NM).round() as i64).clamp(0, thickness_nm);
         let corners = land.bounds_points().map(|p| Vec3::new(p.x_nm as f64 * 1e-6 - center.x, -(p.y_nm as f64) * 1e-6 - center.y, z));
-        let shape = PadFaceShape::Land(Box::new(PadFaceLand { center, land, drill_center, drill_nm, plated_slot }));
+        let shape = PadFaceShape::Land(Box::new(PadFaceLand { center, land, depth_nm, thickness_nm }));
         faces.push(PadFace { footprint, corners, shape });
     };
     for footprint in board.footprints_for_ids(ids) {
@@ -234,19 +255,19 @@ pub(super) fn pad_faces(
                         let Some(&face) = visible.get(&layer_id) else { continue };
                         let Some(land) = pad.copper_land_on(layer_id) else { continue };
                         let z = stock.max.z + face.z - center.z;
-                        push_face(&mut faces, number, z, land, pad.center, pad.drill_nm, pad.plated_slot);
+                        push_face(&mut faces, number, z, land);
                     }
                 }
                 Some(CopperLayers::Unconfigured { binding }) if stack.is_empty() => {
                     let Some(land) = pad.default_copper_land() else { continue };
                     match binding {
                         CopperBinding::AllCopper => {
-                            push_face(&mut faces, number, front, land.clone(), pad.center, pad.drill_nm, pad.plated_slot);
-                            push_face(&mut faces, number, back, land, pad.center, pad.drill_nm, pad.plated_slot);
+                            push_face(&mut faces, number, front, land.clone());
+                            push_face(&mut faces, number, back, land);
                         }
                         CopperBinding::ComponentSide => {
                             let z = if footprint.bottom { back } else { front };
-                            push_face(&mut faces, number, z, land, pad.center, pad.drill_nm, pad.plated_slot);
+                            push_face(&mut faces, number, z, land);
                         }
                     }
                 }
@@ -260,10 +281,17 @@ pub(super) fn pad_faces(
 /// The footprint a ray from `origin` along the unit `direction` picks: the nearest body, or land
 /// of a part without a body, that the board does not hide. `substrate` is the board's box in
 /// the scene frame, or `None` while the substrate is hidden and hides nothing.
-pub(super) fn pick(origin: Vec3, direction: Vec3, bodies: Option<&Bodies>, pads: &[PadFace], substrate: Option<&Bounds>) -> Option<u64> {
+pub(super) fn pick(
+    origin: Vec3,
+    direction: Vec3,
+    bodies: Option<&Bodies>,
+    pads: &[PadFace],
+    substrate: Option<&Bounds>,
+    openings: &Openings,
+) -> Option<u64> {
     let mut best = bodies.and_then(|bodies| bodies.pick(origin, direction));
     for pad in pads {
-        if let Some(distance) = pad.hit(origin, direction)
+        if let Some(distance) = pad.hit(origin, direction, openings)
             && best.is_none_or(|(_, nearest)| distance < nearest)
         {
             best = Some((pad.footprint, distance));
@@ -347,6 +375,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pad_openings_follow_the_countersink_at_the_hit_depth() {
+        use pcbcraft_engine::board::{post_machining::Operation, user_artwork::LocalSide};
+        let recess = ResolvedRecess {
+            center: Point { x_nm: 0, y_nm: 0 },
+            pilot_nm: 800_000,
+            from_bottom: true,
+            operation: Operation::Countersink { side: LocalSide::Mounting, diameter_nm: 1_600_000, angle_mdeg: 90_000 },
+        };
+        let openings = Openings { recesses: vec![recess], ..Default::default() };
+        let point = Point { x_nm: 700_000, y_nm: 0 };
+        assert!(!openings.contains(point, 0, 1_600_000));
+        assert!(!openings.contains(point, 1_400_000, 1_600_000));
+        assert!(openings.contains(point, 1_600_000, 1_600_000));
+    }
+
+    #[test]
     fn rays_meet_boxes_and_both_faces_of_triangles() {
         let unit = Bounds { min: Vec3::new(-1., -1., -1.), max: Vec3::new(1., 1., 1.) };
         assert_eq!(ray_box(Vec3::new(0., 0., 10.), -Vec3::Z, &unit), Some((9., 11.)));
@@ -377,6 +421,9 @@ mod tests {
         let (top, bottom) = (square(1, 0.8), square(2, -0.8));
         let from_above = (Vec3::new(0.5, -0.5, 50.), -Vec3::Z);
         let from_below = (Vec3::new(0.5, -0.5, -50.), Vec3::Z);
+        let pick = |origin, direction, bodies: Option<&Bodies>, pads: &[PadFace], substrate: Option<&Bounds>| {
+            pick(origin, direction, bodies, pads, substrate, &Openings::default())
+        };
         assert_eq!(pick(from_above.0, from_above.1, None, &[top.clone(), bottom.clone()], Some(&board)), Some(1));
         assert_eq!(pick(from_below.0, from_below.1, None, &[top.clone(), bottom.clone()], Some(&board)), Some(2));
         assert_eq!(pick(from_above.0, from_above.1, None, std::slice::from_ref(&bottom), Some(&board)), None, "the board hides the back face");

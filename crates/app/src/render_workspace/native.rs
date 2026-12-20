@@ -90,9 +90,15 @@ impl Progress {
     }
 }
 
-struct Mesh {
+#[derive(Clone)]
+struct FrameSource {
     project: Arc<Project>,
     request: Request,
+    openings: Arc<pick::Openings>,
+}
+
+struct Mesh {
+    source: FrameSource,
     bodies: Option<Arc<Bodies>>,
     bounds: Bounds,
     /// The substrate's box before centring, whose centre is the scene origin.
@@ -106,7 +112,7 @@ pub(crate) struct State {
     bodies: Option<Arc<Bodies>>,
     /// The immutable project snapshot and presentation request that produced the displayed mesh
     /// (including partial frames while component loading or replacement work is under way).
-    frame_source: Option<(Arc<Project>, Request)>,
+    frame_source: Option<FrameSource>,
     copper_pass: pick::CopperPass,
     target: Option<BoardTarget>,
     layers: Option<BTreeSet<Uuid>>,
@@ -340,9 +346,9 @@ impl State {
     }
 
     /// The immutable board view and presentation of the frame currently on screen.
-    fn displayed_frame(&self) -> Option<(BoardView<'_>, Request)> {
-        let (project, request) = self.frame_source.as_ref()?;
-        Some((project.board_view(request.target)?, *request))
+    fn displayed_frame(&self) -> Option<(BoardView<'_>, Request, &pick::Openings)> {
+        let source = self.frame_source.as_ref()?;
+        Some((source.project.board_view(source.request.target)?, source.request, &source.openings))
     }
 
     /// The footprint whose displayed part is under `pointer` on `canvas`, seen through this
@@ -351,7 +357,7 @@ impl State {
     /// replacement rebuilds. The substrate hides what is behind it unless it is hidden itself.
     fn pick_at(&self, canvas: Rect, pointer: egui::Pos2) -> Option<u64> {
         let substrate = self.substrate()?;
-        let (board, frame) = self.displayed_frame()?;
+        let (board, frame, openings) = self.displayed_frame()?;
         let (origin, direction) = self.camera.ray(
             f64::from(pointer.x - canvas.left()),
             f64::from(pointer.y - canvas.top()),
@@ -362,7 +368,7 @@ impl State {
         let unbodied: BTreeSet<String> =
             board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
         let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &unbodied);
-        pick::pick(origin, direction, self.bodies.as_deref(), &pads, frame.visibility.substrate.then_some(&substrate))
+        pick::pick(origin, direction, self.bodies.as_deref(), &pads, frame.visibility.substrate.then_some(&substrate), openings)
     }
 
     /// The box around each of `footprints` as displayed: its bodies, or its visible lands
@@ -386,7 +392,7 @@ impl State {
         if missing.is_empty() {
             return boxes;
         }
-        let Some((board, frame)) = self.displayed_frame() else { return boxes };
+        let Some((board, frame, _)) = self.displayed_frame() else { return boxes };
         let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &missing);
         pick::footprint_boxes(self.bodies.as_deref(), &pads, footprints)
     }
@@ -543,6 +549,7 @@ fn build_progressive(
     let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
     let thickness = cache.thickness;
     let stock = cache.stock_bounds();
+    let source = FrameSource { project: Arc::clone(project), request, openings: Arc::clone(&cache.openings) };
     let mut last: Option<Instant> = None;
     let bodies = request.visibility.components.then(|| {
         cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
@@ -550,17 +557,16 @@ fn build_progressive(
             if last.is_some_and(|time| time.elapsed() < Duration::from_millis(150)) {
                 return;
             }
-            send(pack_scene(Arc::clone(project), request, bounds, stock, thickness, scene.clone(), Some(Arc::new(partial.clone()))));
+            send(pack_scene(source.clone(), bounds, stock, thickness, scene.clone(), Some(Arc::new(partial.clone()))));
             last = Some(Instant::now());
         })
     });
-    Ok(pack_scene(Arc::clone(project), request, bounds, stock, thickness, scene, bodies))
+    Ok(pack_scene(source, bounds, stock, thickness, scene, bodies))
 }
 
 /// Append component geometry in the same order for intermediate and complete frames.
 fn pack_scene(
-    project: Arc<Project>,
-    request: Request,
+    source: FrameSource,
     mut bounds: Bounds,
     stock: Bounds,
     thickness: Thickness,
@@ -577,7 +583,7 @@ fn pack_scene(
             }
         });
     }
-    Mesh { project, request, bodies, bounds, stock, thickness, scene }
+    Mesh { source, bodies, bounds, stock, thickness, scene }
 }
 
 impl PcbApp {
@@ -750,7 +756,7 @@ impl PcbApp {
                     state.bodies = mesh.bodies;
                     state.empty = mesh.scene.tris.is_empty();
                     state.stock = mesh.stock;
-                    state.frame_source = Some((mesh.project, mesh.request));
+                    state.frame_source = Some(mesh.source);
                     state.copper_pass = pick::CopperPass::Raster;
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
                     state.error = None;
@@ -1989,8 +1995,7 @@ mod tests {
         let frame = || {
             (
                 Mesh {
-                    project: Arc::clone(&project),
-                    request,
+                    source: FrameSource { project: Arc::clone(&project), request, openings: Arc::default() },
                     bodies: None,
                     bounds: Bounds::EMPTY,
                     stock: Bounds::EMPTY,

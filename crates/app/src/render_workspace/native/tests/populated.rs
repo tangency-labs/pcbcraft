@@ -104,7 +104,7 @@ fn bodies_pick_from_their_own_side_of_the_board() {
     assert!(near(b, Vec3::new(20., -10., -5.8)), "{b:?}");
     let pick = |x: f64, y: f64, z: f64, substrate: Option<&Bounds>| {
         let direction = if z > 0. { -Vec3::Z } else { Vec3::Z };
-        pick::pick(Vec3::new(x, y, z), direction, bodies, &[], substrate)
+        pick::pick(Vec3::new(x, y, z), direction, bodies, &[], substrate, &mesh.source.openings)
     };
     assert_eq!(pick(f.x, f.y, 100., Some(&board)), Some(front), "top part from above");
     assert_eq!(pick(b.x, b.y, -100., Some(&board)), Some(back), "bottom part from below");
@@ -131,15 +131,8 @@ fn progressive_preview_picks_and_frames_visible_bodies() {
     let bodies = state.bodies.take().unwrap();
     let part = bodies.footprint_bounds(front);
     let (bounds, thickness, _) = state.mesh.as_ref().unwrap();
-    let frame = pack_scene(
-        app.session.snapshot().unwrap(),
-        request,
-        *bounds,
-        state.stock,
-        *thickness,
-        GpuScene::default(),
-        Some(Arc::new((*bodies).clone())),
-    );
+    let frame =
+        pack_scene(state.frame_source.clone().unwrap(), *bounds, state.stock, *thickness, GpuScene::default(), Some(Arc::new((*bodies).clone())));
     assert!(!frame.scene.tris.is_empty());
     let (_sender, receiver) = mpsc::channel();
     let (frames, partial) = mpsc::sync_channel(1);
@@ -156,7 +149,7 @@ fn progressive_preview_picks_and_frames_visible_bodies() {
     let all_ids: BTreeSet<String> = board.footprint_ids().collect();
     let pads = pick::pad_faces(board, &state.stock, state.copper_pass, request.visible_layers, request.visibility, &all_ids);
     let (origin, direction) = state.camera.ray(400., 300., 800., 600.);
-    assert_eq!(pick::pick(origin, direction, None, &pads, None), None, "between the pads");
+    assert_eq!(pick::pick(origin, direction, None, &pads, None, &state.frame_source.as_ref().unwrap().openings), None, "between the pads");
     pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
     assert_eq!(state.pick_at(canvas, canvas.center()), Some(front));
     assert_eq!(state.selection_boxes(&BTreeSet::from([front])), vec![part]);
@@ -186,7 +179,7 @@ fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
     };
     let pick = |(x, y): (f64, f64), z: f64| {
         let direction = if z > 0. { -Vec3::Z } else { Vec3::Z };
-        pick::pick(Vec3::new(x, y, z), direction, None, &pads, Some(&board))
+        pick::pick(Vec3::new(x, y, z), direction, None, &pads, Some(&board), &mesh.source.openings)
     };
     assert_eq!(pick(land(front), 100.), Some(front));
     assert_eq!(pick(land(front), -100.), None, "a surface land is on one face only");
@@ -307,7 +300,7 @@ fn hidden_lands_do_not_pick_or_outline() {
     };
     let pick_pt = |pads: &[pick::PadFace], (x, y): (f64, f64), z: f64| {
         let dir = if z > 0. { -Vec3::Z } else { Vec3::Z };
-        pick::pick(Vec3::new(x, y, z), dir, None, pads, Some(&board_box))
+        pick::pick(Vec3::new(x, y, z), dir, None, pads, Some(&board_box), &mesh.source.openings)
     };
 
     // Hiding SMD pads suppresses SMD picks and boxes while keeping through-hole picks intact.
@@ -456,7 +449,9 @@ fn pad_fallback_uses_resolved_overrides_and_exact_land_shapes() {
         let pad = fp.pads.iter().find(|pad| pad.number == pad_num).unwrap();
         (pad.center.x_nm as f64 * 1e-6 - center.x, -(pad.center.y_nm as f64) * 1e-6 - center.y)
     };
-    let pick_at = |(x, y): (f64, f64), dx: f64, dy: f64| pick::pick(Vec3::new(x + dx, y + dy, 100.), -Vec3::Z, None, &pads, Some(&board_box));
+    let pick_at = |(x, y): (f64, f64), dx: f64, dy: f64| {
+        pick::pick(Vec3::new(x + dx, y + dy, 100.), -Vec3::Z, None, &pads, Some(&board_box), &mesh.source.openings)
+    };
 
     // 2 mm mounting-side override on SMD pad 1: hits at 0.75 mm, misses in square corner (0.85, 0.85).
     let c1 = pad_center(smd, "1");
@@ -490,7 +485,7 @@ fn pad_fallback_uses_resolved_overrides_and_exact_land_shapes() {
             let oblique = |sign: f64| {
                 let at = Vec3::new(t2.0 + 0.5 + sign * 2. * offset, t2.1, z);
                 let direction = Vec3::new(-4. * sign, 0., -side) * (1. / 17_f64.sqrt());
-                pick::pick(at - direction, direction, None, &faces, None)
+                pick::pick(at - direction, direction, None, &faces, None, &mesh.source.openings)
             };
             assert_eq!(oblique(1.), Some(th), "{pass:?} ring, side {side}");
             assert_eq!(oblique(-1.), None, "{pass:?} opening, side {side}");
@@ -585,8 +580,12 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
         partial_req.revision = app.session.revision();
         state.request = Some(partial_req);
         let (bounds, thickness, _) = state.mesh.as_ref().unwrap();
-        let partial_mesh =
-            pack_scene(Arc::clone(&mid_snapshot), partial_req, *bounds, state.stock, *thickness, GpuScene::default(), state.bodies.clone());
+        let source = FrameSource {
+            project: Arc::clone(&mid_snapshot),
+            request: partial_req,
+            openings: Arc::new(pick::Openings::new(mid_snapshot.board_view(target).unwrap())),
+        };
+        let partial_mesh = pack_scene(source, *bounds, state.stock, *thickness, GpuScene::default(), state.bodies.clone());
         let (_sender, receiver) = mpsc::channel();
         let (frames, partial) = mpsc::sync_channel(1);
         app.render_worker.pending =
@@ -633,12 +632,15 @@ fn picked_parts_follow_a_move_and_its_undo() {
     assert!(near(after.min, before.min + step) && near(after.max, before.max + step), "{before:?} {after:?}");
     let board = substrate(&moved);
     let (c, old) = (after.center(), before.center());
-    assert_eq!(pick::pick(Vec3::new(c.x, c.y, 100.), -Vec3::Z, moved.bodies.as_deref(), &[], Some(&board)), Some(front));
+    assert_eq!(pick::pick(Vec3::new(c.x, c.y, 100.), -Vec3::Z, moved.bodies.as_deref(), &[], Some(&board), &moved.source.openings), Some(front));
     s.execute("edit.undo", &Value::Null).unwrap();
     let undone = preview(&s, &mut cache, true);
     let restored = undone.bodies.as_deref().unwrap().footprint_bounds(front);
     assert!(near(restored.min, before.min) && near(restored.max, before.max), "{restored:?}");
-    assert_eq!(pick::pick(Vec3::new(old.x, old.y, 100.), -Vec3::Z, undone.bodies.as_deref(), &[], Some(&board)), Some(front));
+    assert_eq!(
+        pick::pick(Vec3::new(old.x, old.y, 100.), -Vec3::Z, undone.bodies.as_deref(), &[], Some(&board), &undone.source.openings),
+        Some(front)
+    );
 }
 
 fn last_footprint(s: &Session) -> String {
