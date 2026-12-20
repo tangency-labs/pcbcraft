@@ -611,11 +611,11 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
     let state = h.state_mut().views.active.render.as_mut().unwrap();
     // A partial upload with no visible lands must not consume the zoom. A later upload
     // showing the part resolves it once, at the displayed pad rather than its old position.
-    let layers = state.frame_source.as_ref().unwrap().request.visible_layers;
-    state.frame_source.as_mut().unwrap().request.visible_layers = 0;
+    // This board has no configured copper stack, so hide the 0402 lands via the SMD filter.
+    state.frame_source.as_mut().unwrap().request.visibility.smd = false;
     assert_eq!(state.take_selection_frame(), Ok(None));
     assert_eq!(state.frame, Some(BTreeSet::from([bare])));
-    state.frame_source.as_mut().unwrap().request.visible_layers = layers;
+    state.frame_source.as_mut().unwrap().request.visibility.smd = true;
     assert_ne!(partial_boxes, old_boxes);
     assert_eq!(state.take_selection_frame(), Ok(Some(partial_boxes[0])));
     assert_eq!(state.take_selection_frame(), Ok(None));
@@ -637,7 +637,7 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
     // A completed preview without the part reports failure instead of leaving a stale zoom.
     let state = h.state_mut().views.active.render.as_mut().unwrap();
     state.frame = Some(BTreeSet::from([bare]));
-    state.frame_source.as_mut().unwrap().request.visible_layers = 0;
+    state.frame_source.as_mut().unwrap().request.visibility.smd = false;
     assert!(state.take_selection_frame().unwrap_err().contains("no longer visible"));
     assert_eq!(state.take_selection_frame(), Ok(None));
 }
