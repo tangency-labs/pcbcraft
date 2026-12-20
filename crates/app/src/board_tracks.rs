@@ -174,6 +174,15 @@ pub(super) fn effective_loop_removal(routing: RoutingPreferences, net_override: 
     (remove_loops, routing.remove_loops_with_vias)
 }
 
+/// A later explicit Finish owns its own settings, not the pending leg's history.
+#[derive(Clone, Copy, Default)]
+struct FinishPolicy {
+    automatic: bool,
+    contact_automatic: bool,
+    remove_vias: bool,
+    modifier: bool,
+}
+
 /// An unfinished route captured with its input authority. Segment `i` runs from `points[i]` to
 /// `points[i + 1]` on the layer in effect after every change at or before vertex `i`.
 #[derive(Clone, Debug)]
@@ -299,14 +308,28 @@ impl Draft {
         });
     }
 
-    /// Preview and publication must resolve the same click-time policy, even if a
-    /// shortcut changes the defaults while the planner is still validating this leg.
-    fn pending_cleanup(&self, path: &[Point], modifier: bool) -> (bool, bool) {
-        let preserve = self
-            .pending_contact
-            .as_ref()
-            .filter(|(at, ..)| path.len() > self.points.len() && path.last() == Some(at))
-            .map_or(self.pending_preserve, |(_, preserve, _)| *preserve);
+    fn finish_policy(&self, board: BoardTarget, appearance: &Appearance, routing: RoutingPreferences, held: bool) -> FinishPolicy {
+        let automatic = |id: Option<Uuid>| {
+            let policy = id.map_or(NetLoopOverride::Default, |id| appearance.net_loop_override(board, id));
+            effective_loop_removal(routing, policy, false).0
+        };
+        let destination = self.pending_contact.as_ref().and_then(|(_, _, net)| net.net_id);
+        FinishPolicy {
+            automatic: automatic(self.route_net.net_id),
+            contact_automatic: automatic(self.route_net.net_id.or(destination)),
+            remove_vias: routing.remove_loops_with_vias,
+            modifier: routing.modifier_loop_removal && held,
+        }
+    }
+
+    /// Preview and publication choose the destination override only on a real landing.
+    fn pending_cleanup(&self, path: &[Point], modifier: bool, finish: Option<FinishPolicy>) -> (bool, bool) {
+        let contact = self.pending_contact.as_ref().filter(|(at, ..)| path.len() > self.points.len() && path.last() == Some(at));
+        if let Some(finish) = finish {
+            let automatic = if contact.is_some() { finish.contact_automatic } else { finish.automatic };
+            return (automatic || finish.modifier, finish.remove_vias);
+        }
+        let preserve = contact.map_or(self.pending_preserve, |(_, preserve, _)| *preserve);
         (!preserve || modifier, self.pending_remove_vias)
     }
 
@@ -2299,7 +2322,9 @@ pub(super) fn interact(
         let modifiers = primary_release_modifiers(ui);
         if finish || (response.double_clicked() && !places_next_section(modifiers, routing)) {
             let held = if finish { finish_remove_loops_modifier } else { routing.remove_loops_modifier.matches(modifiers) };
-            state.planning.finish_pending_vertex(routing.modifier_loop_removal && held);
+            if let Some(draft) = &state.draft {
+                state.planning.finish_pending_vertex(draft.finish_policy(view.target, appearance, routing, held));
+            }
         }
         if crate::board_canvas::secondary_pressed_here(response) {
             state.escape();
@@ -2495,7 +2520,6 @@ pub(super) fn interact(
         }
         if (next_section || action == Some(RouteAction::NextSection)) && state.draft.is_some() {
             let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
-            let finish_loops = routing.modifier_loop_removal && finish_remove_loops_modifier;
             if let Some(pointer) = pointer {
                 let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
                 let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
@@ -2515,7 +2539,7 @@ pub(super) fn interact(
                         Some(planning::Action::NextSection { finish_if_single: contacted && routing.auto_finish_on_contact }),
                     );
                     if finish {
-                        state.planning.finish_pending_vertex(finish_loops);
+                        state.planning.finish_pending_vertex(draft.finish_policy(view.target, appearance, routing, finish_remove_loops_modifier));
                     }
                 }
             } else if let Some(draft) = &state.draft {
@@ -2524,9 +2548,9 @@ pub(super) fn interact(
                     if let Some(draft) = &mut state.draft {
                         let (at, contacted) = state.last_preview.unwrap_or((draft.points[0], false));
                         draft.stage_contact(at, contacted.then(|| state.last_preview_net.clone()), view.target, appearance, routing);
-                    }
-                    if finish {
-                        state.planning.finish_pending_vertex(finish_loops);
+                        if finish {
+                            state.planning.finish_pending_vertex(draft.finish_policy(view.target, appearance, routing, finish_remove_loops_modifier));
+                        }
                     }
                 } else {
                     out.error = Some("No previewed section to place.".into());
@@ -2596,7 +2620,7 @@ pub(super) fn interact(
                     (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                     Some(planning::Action::Vertex { finish: true, remove_loops_modifier }),
                 );
-                state.planning.finish_pending_vertex(remove_loops_modifier);
+                state.planning.finish_pending_vertex(draft.finish_policy(view.target, appearance, routing, remove_loops_modifier));
                 return out;
             }
         }
@@ -2672,7 +2696,7 @@ pub(super) fn interact(
                         Some(planning::Action::Vertex { finish: finish_route, remove_loops_modifier: finish_route && remove_loops_modifier }),
                     );
                     if response.double_clicked() {
-                        state.planning.finish_pending_vertex(remove_loops_modifier);
+                        state.planning.finish_pending_vertex(draft.finish_policy(view.target, appearance, routing, remove_loops_modifier));
                     }
                 }
                 state.draft = Some(draft);
@@ -3846,7 +3870,7 @@ pub(super) fn prepare_preview(
                 .unwrap_or_else(|| routing.modifier_loop_removal && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers)));
             // A captured click can outlive the hover, or the planner can stop short of it.
             let (remove_loops, remove_vias) = if state.planning.committing() {
-                draft.pending_cleanup(&path, remove_loops_modifier)
+                draft.pending_cleanup(&path, remove_loops_modifier, state.planning.deferred_finish())
             } else {
                 let destination = state.preview_target.filter(|(at, contact)| *contact && Some(at) == path.last()).and(state.last_preview_net.net_id);
                 let net_override =
@@ -3854,7 +3878,7 @@ pub(super) fn prepare_preview(
                 effective_loop_removal(routing, net_override, remove_loops_modifier)
             };
             apply_loop_params(&mut params, remove_loops, remove_vias);
-            let edit = if state.planning.deferred_finish() {
+            let edit = if state.planning.deferred_finish().is_some() {
                 // Replay the captured click exactly as adoption will, before applying Enter.
                 let mut landed = draft.clone();
                 landed.adopt_path(path, state.width_nm, plan.narrowed);

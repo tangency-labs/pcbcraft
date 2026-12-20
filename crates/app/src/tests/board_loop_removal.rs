@@ -960,6 +960,106 @@ fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
     }
 }
 
+/// A continuing click records its own leg history. Finish captures a separate policy
+/// whether or not that click has made it through the planner yet.
+#[test]
+fn explicit_finish_matches_settled_contact_after_policy_changes() {
+    for settled in [false, true] {
+        for double in [false, true] {
+            for automatic in [true, false] {
+                check_explicit_finish(settled, double, automatic, None);
+            }
+            for remove_vias in [true, false] {
+                check_explicit_finish(settled, double, true, Some(remove_vias));
+            }
+        }
+    }
+}
+
+fn check_explicit_finish(settled: bool, double: bool, automatic: bool, via_policy: Option<bool>) {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    let (a, b, y) = if via_policy.is_some() {
+        add_via_detour(&mut h, a1, a2);
+        h.run();
+        (a1, a2, 5_080_000)
+    } else {
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        (p(2_540_000, -5_080_000), p(12_700_000, -5_080_000), -8_890_000)
+    };
+    let original = tracks(&h);
+    let old_vias = vias(&h);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let routing = &mut h.state_mut().preferences.routing;
+    routing.auto_finish_on_contact = false;
+    routing.auto_remove_loops = automatic;
+    routing.remove_loops_with_vias = via_policy.unwrap_or(true);
+    h.key_press(Key::X);
+    h.run();
+    for point in [a, p(a.x_nm, y), p(b.x_nm, y)] {
+        click_route(&mut h, point);
+    }
+    cold_click(&mut h, b, Modifiers::NONE);
+    assert!(h.state().views.active.board.tracks.committing());
+    if settled {
+        // Keep the second release inside egui's double-click interval even on slow workers.
+        for _ in 0..200 {
+            if !h.state().views.active.board.tracks.committing() {
+                break;
+            }
+            h.input_mut().time = Some(h.ctx.input(|i| i.time) + 0.001);
+            h.step();
+        }
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&b));
+    }
+    if let Some(remove_vias) = via_policy {
+        h.state_mut().preferences.routing.remove_loops_with_vias = !remove_vias;
+    } else {
+        h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key: Key::D, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT });
+        }
+    }
+    h.input_mut().time = Some(h.ctx.input(|i| i.time) + 0.015);
+    if double {
+        cold_click(&mut h, b, Modifiers::NONE);
+    } else {
+        enter_then_change_modifiers(&mut h, Modifiers::NONE, Modifiers::NONE);
+    }
+    h.input_mut().time = None;
+    assert_eq!(h.state().preferences.routing.auto_remove_loops, automatic ^ via_policy.is_none());
+    // Re-enabling automatic must not erase a closure made while disabled.
+    let cleanup = via_policy == Some(false);
+    let case = format!("settled={settled} double={double} automatic={automatic} via={via_policy:?}");
+    let mut painted = false;
+    for _ in 0..300 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        let state = &h.state().views.active.board.tracks;
+        if state.painted_loop_preview() {
+            let preview = state.loop_removal_preview_for_test().unwrap();
+            assert!(cleanup, "{case}");
+            assert_eq!(preview.removed_vias, old_vias.iter().map(|v| v.id).collect(), "{case}");
+            assert!(!preview.removed_segments.is_empty());
+            painted = true;
+        }
+        h.step();
+    }
+    assert_eq!(h.state().session.revision(), revision + 1, "{case}: {:?}", h.state().message);
+    assert_eq!(painted, cleanup, "{case}");
+    if cleanup {
+        assert!(vias(&h).is_empty());
+        assert!(tracks(&h).iter().all(|t| !original.contains(t)));
+    } else {
+        assert_eq!(vias(&h), old_vias);
+        let after = tracks(&h);
+        assert!(original.iter().all(|t| after.contains(t)), "{case}");
+    }
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 #[test]
 fn rounded_replacement_previews_and_commits_in_one_undo() {
     for automatic in [true, false] {
@@ -1217,30 +1317,34 @@ fn post_placement_shortcut_yields_to_an_exact_board_binding() {
     assert!(h.state().loop_notice.is_none());
 }
 
+fn add_via_detour(h: &mut Harness<'_, PcbApp>, a1: Point, a2: Point) {
+    let top = layer_named(h, "Top");
+    let bottom = layer_named(h, "Bottom");
+    let mid_x = a1.x_nm + 5_080_000;
+    let rev = h.state().session.revision();
+    // Existing route: a1 -> (a1.x, -5.08mm) -> (mid_x, -5.08mm) [via to Bottom] -> (a2.x, -5.08mm) [via to Top] -> a2
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": top,
+            "width_nm": 250_000,
+            "points": [a1, p(a1.x_nm, -5_080_000), p(mid_x, -5_080_000), p(a2.x_nm, -5_080_000), a2],
+            "layer_changes": [{"at": 2, "layer": bottom}, {"at": 3, "layer": top}],
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "expected_revision": rev
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    assert_eq!(vias(h).len(), 2);
+}
+
 /// Remove loops with vias OFF preserves an old via loop; ON removes the redundant internal via and span.
 #[test]
 fn remove_loops_with_vias_controls_via_loop_removal() {
     for (remove_vias, test_point, retry) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
         let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
-        let top = layer_named(&h, "Top");
-        let bottom = layer_named(&h, "Bottom");
-        let mid_x = a1.x_nm + 5_080_000;
-        let rev = h.state().session.revision();
-        // Existing route: a1 -> (a1.x, -5.08mm) -> (mid_x, -5.08mm) [via to Bottom] -> (a2.x, -5.08mm) [via to Top] -> a2
-        h.state_mut().run(
-            pcbcraft_engine::ADD_TRACKS,
-            &json!({
-                "layer": top,
-                "width_nm": 250_000,
-                "points": [a1, p(a1.x_nm, -5_080_000), p(mid_x, -5_080_000), p(a2.x_nm, -5_080_000), a2],
-                "layer_changes": [{"at": 2, "layer": bottom}, {"at": 3, "layer": top}],
-                "via_diameter_nm": 600_000,
-                "via_drill_nm": 300_000,
-                "expected_revision": rev
-            }),
-        );
-        assert_eq!(h.state().message, None);
-        assert_eq!(vias(&h).len(), 2);
+        add_via_detour(&mut h, a1, a2);
         if test_point {
             let board = h.state().views.active.board.target.unwrap().board;
             let via = vias(&h)[0].id;

@@ -540,7 +540,7 @@ impl PcbApp {
                             let original = circle_entry.then(|| draft.clone());
                             let fixed_finish = points.len() == draft.points.len();
                             let preserved = draft.preserved_segments.len();
-                            let (remove_loops, remove_vias) = draft.pending_cleanup(&points, action.cleanup_held());
+                            let (remove_loops, remove_vias) = draft.pending_cleanup(&points, action.cleanup_held(), deferred_finish);
                             let preserve = draft.adopt_path(points, sizes.0, narrowed);
                             draft.replacements = replacements;
                             draft.via_moves = via_moves;
@@ -553,13 +553,14 @@ impl PcbApp {
                                     let remove_loops_modifier = action.cleanup_held();
                                     // A later Finish must see the same disabled crossings as if the click
                                     // had already settled. Only a finishing click owns its entire new leg.
-                                    if !deferred_finish {
+                                    if deferred_finish.is_none() {
                                         draft.preserved_segments.truncate(preserved);
                                     }
                                     let edit = if let Some(original) = original {
                                         tracks.prepare_circle_entry(original, draft, (remove_loops, remove_vias))
                                     } else {
-                                        add(tracks, draft, remove_loops, remove_vias, remove_loops_modifier && (fixed_finish || deferred_finish))
+                                        let terminal_only = remove_loops_modifier && (fixed_finish || deferred_finish.is_some());
+                                        add(tracks, draft, remove_loops, remove_vias, terminal_only)
                                     };
                                     if let Some(mut edit) = edit {
                                         if let Some(target) = target {

@@ -57,16 +57,21 @@ struct Wanted {
     generation: u64,
     action: Option<Action>,
     /// Explicit finish arriving while the captured vertex is still validating.
-    finish_requested: bool,
-    /// Modifier held on a route-finishing click/key while the captured vertex is still validating.
-    finish_remove_loops_modifier: bool,
+    finish: Option<FinishPolicy>,
     /// Retargeted to a preview's first leg; only a two-point single-leg plan may adopt.
     first_section_replan: bool,
 }
 impl Wanted {
     fn clear_finish(&mut self) {
-        self.finish_requested = false;
-        self.finish_remove_loops_modifier = false;
+        self.finish = None;
+    }
+
+    fn deferred_finish(&self, adjusted: bool) -> Option<FinishPolicy> {
+        match self.action.as_ref()? {
+            Action::Vertex { finish: false, .. } => self.finish,
+            Action::NextSection { finish_if_single } if adjusted || !finish_if_single => self.finish,
+            _ => None,
+        }
     }
 }
 #[derive(Clone)]
@@ -232,14 +237,7 @@ impl Planning {
         }
         self.queue.cancel();
         self.generation = self.generation.wrapping_add(1);
-        self.wanted = Some(Wanted {
-            key,
-            generation: self.generation,
-            action,
-            finish_requested: false,
-            finish_remove_loops_modifier: false,
-            first_section_replan: false,
-        });
+        self.wanted = Some(Wanted { key, generation: self.generation, action, finish: None, first_section_replan: false });
         self.prepared_generation = None;
         self.submitted = false;
         self.error = None;
@@ -349,27 +347,24 @@ impl Planning {
     pub(super) fn pending_modifier(&self) -> Option<bool> {
         let wanted = self.wanted.as_ref()?;
         let action = wanted.action.as_ref()?;
-        Some(wanted.finish_remove_loops_modifier || action.cleanup_held())
+        Some(self.deferred_finish().map_or_else(|| action.cleanup_held(), |finish| finish.modifier))
     }
     /// An explicit finish after a nonfinishing click revises the terminal contact, not
     /// closures earlier on the captured leg. Keep this distinction through a section replan.
-    pub(super) fn deferred_finish(&self) -> bool {
-        self.wanted.as_ref().is_some_and(|wanted| {
-            wanted.finish_requested
-                && (wanted.first_section_replan || matches!(wanted.action, Some(Action::Vertex { finish: false, .. } | Action::NextSection { .. })))
-        })
+    pub(super) fn deferred_finish(&self) -> Option<FinishPolicy> {
+        let wanted = self.wanted.as_ref()?;
+        let adjusted = self.ready.as_ref().is_some_and(|r| r.key == wanted.key && r.plan.adjusted_target.is_some());
+        wanted.deferred_finish(adjusted)
     }
     /// Retain Enter/double-click finishing while an already captured vertex is still pending.
     /// Via actions keep their separate layer-transition intent.
-    pub(super) fn finish_pending_vertex(&mut self, remove_loops_modifier: bool) {
+    pub(super) fn finish_pending_vertex(&mut self, policy: FinishPolicy) {
         if let Some(wanted) = &mut self.wanted
+            && wanted.finish.is_none()
             && matches!(wanted.action, Some(Action::Vertex { .. } | Action::NextSection { .. }))
         {
-            if remove_loops_modifier && !wanted.finish_remove_loops_modifier {
-                self.prepared_generation = None;
-            }
-            wanted.finish_requested = true;
-            wanted.finish_remove_loops_modifier |= remove_loops_modifier;
+            self.prepared_generation = None;
+            wanted.finish = Some(policy);
         }
     }
     /// Whether the displayed path resolves the current target or its explicit legal adjustment.
@@ -606,17 +601,15 @@ impl Planning {
                 if ready.plan.points.len() >= 3 {
                     // Re-plan and validate only the first previewed leg so later sections, their
                     // displacements and any subsequent via/layer changes are never committed.
-                    let finish = wanted.finish_requested;
-                    let remove_loops_modifier = wanted.finish_remove_loops_modifier;
+                    let finish = wanted.finish;
                     let next_key = ready.first_section_key();
                     self.queue.cancel();
                     self.generation = self.generation.wrapping_add(1);
                     self.wanted = Some(Wanted {
                         key: next_key,
                         generation: self.generation,
-                        action: Some(Action::Vertex { finish, remove_loops_modifier }),
-                        finish_requested: finish,
-                        finish_remove_loops_modifier: remove_loops_modifier,
+                        action: Some(Action::Vertex { finish: false, remove_loops_modifier: false }),
+                        finish,
                         first_section_replan: true,
                     });
                     self.prepared_generation = None;
@@ -669,16 +662,18 @@ impl Planning {
                         Some(Ok(())) => {}
                     }
                 }
+                let deferred = wanted.deferred_finish(adjusted);
                 let mut action = wanted.action.take()?;
-                let remove_loops_modifier = action.cleanup_held() || wanted.finish_remove_loops_modifier;
+                let explicit = wanted.finish.is_some();
+                let remove_loops_modifier = deferred.map_or_else(|| action.cleanup_held(), |finish| finish.modifier);
                 if let Action::NextSection { finish_if_single } = action {
-                    let finish = if adjusted { wanted.finish_requested } else { wanted.finish_requested || finish_if_single };
+                    let finish = explicit || (!adjusted && finish_if_single);
                     action = Action::Vertex { finish, remove_loops_modifier };
                 } else if adjusted {
                     // The actual endpoint is clear of the contacted object, so this fixes a bend
                     // without automatically terminating on copper beneath the blocked cursor.
-                    action = Action::Vertex { finish: wanted.finish_requested, remove_loops_modifier };
-                } else if wanted.finish_requested {
+                    action = Action::Vertex { finish: explicit, remove_loops_modifier };
+                } else if explicit {
                     action = Action::Vertex { finish: true, remove_loops_modifier };
                 }
                 self.wanted = None;
@@ -995,7 +990,8 @@ mod tests {
             Some(Action::Vertex { finish: false, remove_loops_modifier: false }),
         );
         assert_eq!(p.pending_modifier(), Some(false));
-        p.finish_pending_vertex(true);
+        p.finish_pending_vertex(FinishPolicy { modifier: true, ..Default::default() });
+        p.finish_pending_vertex(FinishPolicy::default());
         assert_eq!(p.pending_modifier(), Some(true));
         let adopted = (0..100)
             .find_map(|_| {
@@ -1443,7 +1439,7 @@ mod tests {
         with_enter.retryable = true;
         assert!(with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
         assert!(with_enter.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, true))));
-        with_enter.finish_pending_vertex(false);
+        with_enter.finish_pending_vertex(FinishPolicy::default());
         for _ in 0..100 {
             assert!(with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             if with_enter.current_ready() {
@@ -1557,7 +1553,7 @@ mod tests {
                 sizes,
                 Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
             );
-            p.finish_pending_vertex(true);
+            p.finish_pending_vertex(FinishPolicy { modifier: true, ..Default::default() });
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
             assert!(!p.committing());
 
@@ -1568,7 +1564,7 @@ mod tests {
                 p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, Some(Action::NextSection { finish_if_single: false }));
             }
             if enter {
-                p.finish_pending_vertex(false);
+                p.finish_pending_vertex(FinishPolicy::default());
             }
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             for _ in 0..100 {
@@ -1605,11 +1601,11 @@ mod tests {
             sizes,
             Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
         );
-        p.finish_pending_vertex(false);
+        p.finish_pending_vertex(FinishPolicy::default());
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
 
         assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, false))));
-        p.finish_pending_vertex(true);
+        p.finish_pending_vertex(FinishPolicy { modifier: true, ..Default::default() });
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
         for _ in 0..100 {
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());

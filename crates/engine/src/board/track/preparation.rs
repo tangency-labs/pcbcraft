@@ -364,14 +364,6 @@ impl PreparedCopperEdit {
         }
         preview.has_removals().then_some(preview)
     }
-    /// Newly added track IDs for `pcb.add_tracks`, excluding displaced neighbor tracks.
-    pub fn added_tracks(&self) -> &[Uuid] {
-        &self.added_tracks
-    }
-    /// Newly added via IDs for `pcb.add_tracks`, excluding displaced neighbor vias.
-    pub fn added_vias(&self) -> &[Uuid] {
-        &self.added_vias
-    }
     /// Whether this prepared edit is a dry run that must not publish or touch history.
     pub fn dry_run(&self) -> bool {
         self.dry_run

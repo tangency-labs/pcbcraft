@@ -149,9 +149,12 @@ impl RouteClickModifier {
         mac || self != Self::Command
     }
 
-    /// The modifiers a picker offers on the platform, in display order.
-    pub fn offered(mac: bool) -> impl Iterator<Item = Self> {
-        Self::ALL.into_iter().filter(move |option| option.available(mac))
+    /// Keep an unavailable synced selection visible, but disabled.
+    fn picker_options(self, mac: bool) -> impl Iterator<Item = (Self, bool)> {
+        Self::ALL.into_iter().filter_map(move |option| {
+            let available = option.available(mac);
+            (available || option == self).then_some((option, available))
+        })
     }
 
     /// Whether `modifiers` matches this click modifier unambiguously.
@@ -163,16 +166,6 @@ impl RouteClickModifier {
             Self::Command => cmd_only && !m.alt && !m.shift && !m.ctrl,
             Self::CtrlAlt => m.ctrl && m.alt && !m.shift && !cmd_only,
             Self::CtrlShift => m.ctrl && m.shift && !m.alt && !cmd_only,
-        }
-    }
-
-    pub fn slug(self) -> &'static str {
-        match self {
-            Self::Alt => "alt",
-            Self::AltShift => "alt_shift",
-            Self::Command => "command",
-            Self::CtrlAlt => "ctrl_alt",
-            Self::CtrlShift => "ctrl_shift",
         }
     }
 
@@ -1693,7 +1686,7 @@ fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
 }
 
 /// Combo box for one routing click modifier. Offers only the modifiers the platform can press
-/// (`RouteClickModifier::offered`); the one the other picker uses is shown disabled. A current
+/// (`RouteClickModifier::picker_options`); the one the other picker uses is shown disabled. A current
 /// value the platform cannot press (a macOS-only choice loaded from a synced preferences file)
 /// stays listed, disabled, with a warning so it is never silently non-functional.
 #[allow(clippy::too_many_arguments)]
@@ -1708,11 +1701,7 @@ fn route_modifier_picker(
 ) -> RouteClickModifier {
     let mut chosen = current;
     let combo = egui::ComboBox::from_id_salt(id_salt).selected_text(current.click_label(mac)).show_ui(ui, |ui| {
-        for option in RouteClickModifier::ALL {
-            let available = option.available(mac);
-            if !available && option != current {
-                continue;
-            }
+        for (option, available) in current.picker_options(mac) {
             let collides = option == forbidden;
             let text = if collides { format!("{} ({forbidden_note})", option.click_label(mac)) } else { option.click_label(mac) };
             ui.add_enabled_ui(available && !collides, |ui| {
@@ -3138,11 +3127,11 @@ mod tests {
     fn route_click_modifier_pickers_offer_only_reachable_modifiers_per_platform() {
         for mac in [false, true] {
             let states = platform_modifier_states(mac);
-            let offered: Vec<_> = RouteClickModifier::offered(mac).collect();
+            let offered: Vec<_> = RouteClickModifier::Alt.picker_options(mac).collect();
             for option in RouteClickModifier::ALL {
                 let reachable = states.iter().any(|&m| option.matches(m));
                 assert_eq!(reachable, option.available(mac), "{option:?} on mac={mac}");
-                assert_eq!(offered.contains(&option), reachable, "{option:?} on mac={mac}");
+                assert_eq!(offered.contains(&(option, true)), reachable, "{option:?} on mac={mac}");
                 // Each reachable modifier is unambiguous: no state matches two options.
                 for &m in &states {
                     let hits = RouteClickModifier::ALL.iter().filter(|o| o.matches(m)).count();
@@ -3150,8 +3139,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(RouteClickModifier::offered(true).count(), RouteClickModifier::ALL.len());
-        assert!(!RouteClickModifier::offered(false).any(|o| o == RouteClickModifier::Command));
+        assert_eq!(RouteClickModifier::Alt.picker_options(true).count(), RouteClickModifier::ALL.len());
+        assert!(!RouteClickModifier::Alt.picker_options(false).any(|(o, _)| o == RouteClickModifier::Command));
         // Neither default needs macOS, and a Mac-synced Command choice still loads elsewhere.
         let defaults = RoutingPreferences::default();
         assert!(defaults.continue_past_contact_modifier.available(false));
@@ -3159,6 +3148,8 @@ mod tests {
         let synced = Preferences::parse(r#"{"routing":{"continue_past_contact_modifier":"command"}}"#);
         assert_eq!(synced.routing.continue_past_contact_modifier, RouteClickModifier::Command);
         assert_eq!(RouteClickModifier::Command.label(false), "⌘ (Cmd, macOS only)");
+        let options: Vec<_> = synced.routing.continue_past_contact_modifier.picker_options(false).collect();
+        assert_eq!(options, RouteClickModifier::ALL.map(|o| (o, o != RouteClickModifier::Command)));
     }
 
     #[test]
