@@ -37,7 +37,7 @@ pub extern "C" fn workload(id: i32) -> i32 {
                     "sum(t['length'] for t in board['tracks'] if t['layer'] == 'F' and t['net'] == 3)"
                 }
                 3 => "total = 0\nfor i in range(1000):\n    total += (i * 7) % 31\ntotal",
-                _ => unreachable!(),
+                _ => return -1, // Invalid workload; expected results are nonnegative.
             };
             let value = vm.run_block_expr(scope.clone(), script).unwrap();
             let result = py_serde::PyObjectSerializer::new(vm, &value);
