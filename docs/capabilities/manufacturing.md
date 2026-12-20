@@ -36,7 +36,8 @@
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
   outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
-  page is mirrored and titled as the view from below.
+  page is mirrored and titled as the view from below. Parts that Base or a chosen assembly variant
+  does not fit are crossed out.
 - [**DXF export**](../manufacturing/dxf-export.md) from PCB Layout's **Manufacture** tab and through
   `pcb.export_dxf`: the Board Outline, copper, mask, silkscreen, courtyard and drawing layers and the
   holes as DXF layers for mechanical CAD, in millimeters or inches, with exact arcs.
@@ -67,6 +68,8 @@
   thickness, holes by size, parts per side, object counts and the smallest track, drill, annular
   ring and clearance, saved as CSV or JSON; agents use `pcb.board_statistics`. The clearance
   leaves out zone copper. See [Board statistics](../pcb/board-statistics.md).
+- **Board mass** through `pcb.board_mass`: laminate, copper on each layer and the **Mass** field of
+  each part, for Base or an assembly variant. See [Board mass](../pcb/board-mass.md).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
