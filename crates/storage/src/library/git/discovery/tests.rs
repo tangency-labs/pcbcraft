@@ -1,5 +1,12 @@
 use super::*;
 
+fn init_fixture(git: &Fetch<'_>, command: &mut Command) -> Result<(), String> {
+    // The connector and the raw tree fixture both require 20-byte object IDs.
+    git.configure_command(command, &["init", "--quiet", "--object-format=sha1", "--template=", "--initial-branch=production"], false);
+    assert!(command.status().map_err(|e| e.to_string())?.success());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn peak_kib() -> Result<usize, String> {
     fs::read_to_string("/proc/self/status")
@@ -14,7 +21,7 @@ fn discovery_targets_root_after_manifest_count_or_byte_overflow() -> Result<(), 
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
     let cancel = AtomicBool::new(false);
     let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
-    git.run(&["init", "--quiet", "--template=", "--initial-branch=production"], 1024)?;
+    init_fixture(&git, &mut Command::new("git"))?;
     let manifest = include_str!("../../../../../../examples/native-parts/library.json");
     let symbol = include_str!("../../../../../../examples/native-parts/symbols/resistor.json");
     let write = |path: &str, text: &str| fs::write(root.path().join(path), text).map_err(|e| e.to_string());
@@ -66,7 +73,10 @@ fn discovery_large_library_preview_peak_and_revision_choices() -> Result<(), Str
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
     let cancel = AtomicBool::new(false);
     let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
-    git.run(&["init", "--quiet", "--template=", "--initial-branch=production"], 1024)?;
+    // Exercise alternate host defaults on Git versions that support them, without changing the test process environment.
+    let mut init = Command::new("git");
+    init.args(["-c", "init.defaultObjectFormat=sha256"]).env("GIT_DEFAULT_REF_FORMAT", "reftable");
+    init_fixture(&git, &mut init)?;
     let manifest = include_str!("../../../../../../examples/native-parts/library.json");
     let symbol = include_str!("../../../../../../examples/native-parts/symbols/resistor.json");
     let write = |path: &str, text: &str| fs::write(root.path().join(path), text).map_err(|e| e.to_string());
@@ -123,8 +133,12 @@ fn discovery_large_library_preview_peak_and_revision_choices() -> Result<(), Str
     snapshot.object = "0".repeat(40);
     assert!(!tagged.matches_snapshot(&snapshot));
     // Explicit selection must still work when both automatic listing budgets are exceeded.
-    let tags = (0..4096).map(|i| format!("{} refs/tags/extra-{i:04}\n", commit.trim())).collect::<String>();
-    write(".git/packed-refs", &tags)?;
+    let tags = (0..4096).map(|i| format!("create refs/tags/extra-{i:04} {}\n", commit.trim())).collect::<String>();
+    write("tags.txt", &tags)?;
+    let mut update = Command::new("git");
+    git.configure_command(&mut update, &["update-ref", "--stdin"], false);
+    update.stdin(fs::File::open(root.path().join("tags.txt")).map_err(|e| e.to_string())?);
+    assert!(update.status().map_err(|e| e.to_string())?.success());
     selection.reference.clear();
     assert!(discover(&selection, &cancel).unwrap_err().contains("Too many Git branches"));
     selection.reference = "refs/heads/production".into();
