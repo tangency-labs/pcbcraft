@@ -11,6 +11,17 @@ fn peak_kib() -> Result<usize, String> {
 
 #[test]
 fn discovery_large_library_preview_peak_and_revision_choices() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(origin) = std::env::var_os("PCBCRAFT_PREVIEW_PEAK_FIXTURE") {
+        let selection = Selection { origin: origin.into_string().map_err(|_| "path")?, reference: String::new(), folder: String::new() };
+        let before = peak_kib()?;
+        let result = discover(&selection, &AtomicBool::new(false))?;
+        let after = peak_kib()?;
+        assert_eq!(result.libraries.len(), 2);
+        eprintln!("Preview process peak RSS: {before} -> {after} KiB");
+        assert!(after.saturating_sub(before) < 16 * 1024, "preview peak grew from {before} to {after} KiB");
+        return Ok(());
+    }
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
     let cancel = AtomicBool::new(false);
     let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
@@ -40,15 +51,19 @@ fn discovery_large_library_preview_peak_and_revision_choices() -> Result<(), Str
         git.run(&["update-ref", name, commit.trim()], 1024)?;
     }
     let mut selection = Selection { origin: root.path().to_str().ok_or("path")?.into(), reference: String::new(), folder: String::new() };
-    #[cfg(target_os = "linux")]
-    let before = peak_kib()?;
-    let result = discover(&selection, &cancel)?;
+    // A fresh test process excludes both fixture construction and other tests from VmHWM.
     #[cfg(target_os = "linux")]
     {
-        let after = peak_kib()?;
-        eprintln!("Preview process peak RSS: {before} -> {after} KiB");
-        assert!(after.saturating_sub(before) < 16 * 1024, "preview peak grew from {before} to {after} KiB");
+        let output = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            .args(["--exact", std::thread::current().name().ok_or("missing test name")?, "--nocapture"])
+            .env("PCBCRAFT_PREVIEW_PEAK_FIXTURE", root.path())
+            .output()
+            .map_err(|e| e.to_string())?;
+        let report = String::from_utf8_lossy(&output.stderr);
+        eprintln!("{report}");
+        assert!(output.status.success() && report.contains("Preview process peak RSS:"), "{output:?}");
     }
+    let result = discover(&selection, &cancel)?;
     assert_eq!(result.reference, "refs/heads/production");
     assert_eq!(result.commit, commit.trim());
     assert_eq!(result.references, ["refs/heads/alternate", "refs/heads/production", "refs/tags/v1"]);
@@ -66,6 +81,36 @@ fn discovery_large_library_preview_peak_and_revision_choices() -> Result<(), Str
     assert!(tagged.matches_snapshot(&snapshot));
     snapshot.object = "0".repeat(40);
     assert!(!tagged.matches_snapshot(&snapshot));
+    // Explicit selection must still work when both automatic listing budgets are exceeded.
+    let tags = (0..4096).map(|i| format!("{} refs/tags/extra-{i:04}\n", commit.trim())).collect::<String>();
+    write(".git/packed-refs", &tags)?;
+    selection.reference.clear();
+    assert!(discover(&selection, &cancel).unwrap_err().contains("Too many Git branches"));
+    selection.reference = "refs/heads/production".into();
+    assert_eq!(discover(&selection, &cancel)?.libraries[0].folder, "second");
+
+    // Repeat one subtree under long names to exceed 4 MiB without creating thousands of files.
+    let raw_tree = |id: &str, prefix: &str, count: usize| -> Result<String, String> {
+        let mut data = Vec::new();
+        for i in 0..count {
+            data.extend_from_slice(format!("40000 {prefix}{i:04}\0").as_bytes());
+            for j in (0..40).step_by(2) {
+                data.push(u8::from_str_radix(&id[j..j + 2], 16).map_err(|e| e.to_string())?);
+            }
+        }
+        fs::write(root.path().join("tree.bin"), data).map_err(|e| e.to_string())?;
+        let bytes = git.run(&["hash-object", "-w", "-t", "tree", "tree.bin"], 128)?;
+        Ok(String::from_utf8_lossy(&bytes).trim().into())
+    };
+    let large = raw_tree(tree, &"x".repeat(160), 650)?;
+    write("commit.txt", &format!("tree {large}\nauthor {author}\ncommitter {author}\n\nLarge fixture\n"))?;
+    let large_commit = git.run(&["hash-object", "-w", "-t", "commit", "commit.txt"], 128)?;
+    git.run(&["update-ref", &selection.reference, String::from_utf8_lossy(&large_commit).trim()], 1024)?;
+    selection.folder = format!("{}0000/second", "x".repeat(160));
+    let targeted = discover(&selection, &cancel)?;
+    assert_eq!(targeted.libraries[0].folder, selection.folder);
+    let (_, snapshot) = fetch(&root.path().join("cache"), selection.clone(), None, &cancel, |_| {})?;
+    assert!(targeted.matches_snapshot(&snapshot));
     cancel.store(true, Ordering::Relaxed);
     assert!(discover(&selection, &cancel).is_err());
     Ok(())

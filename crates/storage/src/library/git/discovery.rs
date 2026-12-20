@@ -50,7 +50,13 @@ pub fn discover(selection: &Selection, cancel: &AtomicBool) -> Result<Discovery,
     git.run(&["-c", "init.defaultObjectFormat=sha1", "init", "--quiet", "--bare", "--template="], 1024)?;
     git.check_origin(&selection.origin)?;
     let mut result = Discovery { reference: selection.reference.clone(), ..Default::default() };
-    let refs = git.run(&["ls-remote", "--symref", "--", &selection.origin, "HEAD", "refs/heads/*", "refs/tags/*"], 1 << 20)?;
+    // An explicit ref is fetched directly, even when the repository is too large for the chooser.
+    let refs = if selection.reference.is_empty() {
+        git.run(&["ls-remote", "--symref", "--", &selection.origin, "HEAD", "refs/heads/*", "refs/tags/*"], 1 << 20)?
+    } else {
+        result.references.push(selection.reference.clone());
+        Vec::new()
+    };
     for row in refs.split(|b| *b == b'\n') {
         let Ok(line) = std::str::from_utf8(row) else { continue };
         let Some((value, name)) = line.split_once('\t') else { continue };
@@ -61,7 +67,7 @@ pub fn discover(selection: &Selection, cancel: &AtomicBool) -> Result<Discovery,
             result.reference = branch.into();
         } else if safe_ref(name) && oid(value) {
             if result.references.len() >= 4096 {
-                return Err("Too many Git branches and tags".into());
+                return Err("Too many Git branches and tags; enter a revision under Advanced".into());
             }
             result.references.push(name.into());
         }
@@ -88,22 +94,24 @@ pub fn discover(selection: &Selection, cancel: &AtomicBool) -> Result<Discovery,
     git.check_pack()?;
     result.object = git.resolve("refs/pcbcraft/selected")?;
     result.commit = git.resolve("refs/pcbcraft/selected^{commit}")?;
-    let tree = git.run(&["ls-tree", "-rz", &result.commit], 4 << 20)?;
+    let tree = if selection.folder.is_empty() {
+        git.run(&["ls-tree", "-rz", &result.commit], 4 << 20)?
+    } else {
+        let subtree = format!("{}:{}", result.commit, selection.folder);
+        git.run(&["ls-tree", "-z", &subtree, "--", "library.json"], 4096)?
+    };
     let mut count = 0;
     let mut remaining = MAX_SOURCE_BYTES;
     for row in tree.split(|b| *b == 0) {
         let Ok(line) = std::str::from_utf8(row) else { continue };
         let Some((meta, path)) = line.split_once('\t') else { continue };
         let folder = match path {
-            "library.json" => "",
+            "library.json" => selection.folder.as_str(),
             _ => match path.strip_suffix("/library.json") {
                 Some(folder) => folder,
                 None => continue,
             },
         };
-        if !selection.folder.is_empty() && selection.folder != folder {
-            continue;
-        }
         count += 1;
         if count > 256 {
             return Err("More than 256 manifests; choose a subfolder under Advanced".into());

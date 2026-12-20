@@ -12,9 +12,27 @@ enum Reply {
 #[derive(Debug, Default)]
 pub(in crate::native_sources) struct Picker {
     advanced: bool,
+    pub(in crate::native_sources) slot: Arc<AtomicBool>,
     found: Option<Discovery>,
     selected: Option<usize>,
     task: Option<(Arc<AtomicBool>, mpsc::Receiver<Reply>)>,
+}
+
+// The worker, not the disposable dialog, owns admission until the native picker or Git returns.
+struct Permit(Arc<AtomicBool>);
+
+impl Permit {
+    fn acquire(slot: &Arc<AtomicBool>) -> Result<Self, String> {
+        slot.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| "Finish the previous repository picker or discovery first")?;
+        Ok(Self(slot.clone()))
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for Picker {
@@ -42,8 +60,11 @@ impl Picker {
     pub(in crate::native_sources) fn busy(&self) -> bool {
         self.task.is_some()
     }
-    pub(in crate::native_sources) fn cancel(&self) {
-        if let Some((cancel, _)) = &self.task {
+    pub(in crate::native_sources) fn can_submit(&self) -> bool {
+        !self.busy() && (self.found.is_none() || self.selected.is_some())
+    }
+    pub(in crate::native_sources) fn cancel(&mut self) {
+        if let Some((cancel, _)) = self.task.take() {
             cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -59,6 +80,9 @@ impl Picker {
         if self.busy() {
             return Err("Discovery is already running".into());
         }
+        let permit = Permit::acquire(&self.slot)?;
+        let references = self.found.take().map(|found| found.references);
+        self.selected = None;
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker = cancel.clone();
@@ -68,8 +92,14 @@ impl Picker {
             .spawn(move || {
                 let result = match selection {
                     None => Reply::Folder(rfd::FileDialog::new().set_title("Choose Git repository").pick_folder()),
-                    Some(selection) => Reply::Found(discover(&selection, &worker)),
+                    Some(selection) => Reply::Found(discover(&selection, &worker).map(|mut found| {
+                        if let Some(references) = references {
+                            found.references = references;
+                        }
+                        found
+                    })),
                 };
+                drop(permit);
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
@@ -78,44 +108,40 @@ impl Picker {
         Ok(())
     }
     pub(in crate::native_sources) fn show(&mut self, ui: &mut egui::Ui, form: &mut Selection, enabled: bool, error: &mut Option<String>) {
-        if let Some((cancel, receive)) = &self.task {
+        if let Some((_, receive)) = &self.task {
             match receive.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label("Looking for libraries…");
-                        if controls::named_button(ui, !cancel.load(Ordering::Relaxed), "Cancel fetch", "add_connection:cancel_fetch").clicked() {
+                        if controls::named_button(ui, true, "Cancel fetch", "add_connection:cancel_fetch").clicked() {
                             self.cancel();
+                            *error = Some("Discovery cancelled. Close any open folder picker before trying again.".into());
                         }
                     });
                     return;
                 }
                 result => {
-                    let cancelled = cancel.load(Ordering::Relaxed);
                     self.task = None;
-                    if cancelled {
-                        *error = Some("Discovery cancelled".into());
-                    } else {
-                        match result {
-                            Ok(Reply::Folder(Some(path))) => {
-                                if let Some(path) = path.to_str() {
-                                    form.origin = path.into();
-                                    form.folder.clear();
-                                    form.reference.clear();
-                                    *error = self.start(ui.ctx(), Some(form.clone())).err();
-                                } else {
-                                    *error = Some("Choose a UTF-8 repository path".into());
-                                }
+                    match result {
+                        Ok(Reply::Folder(Some(path))) => {
+                            if let Some(path) = path.to_str() {
+                                form.origin = path.into();
+                                form.folder.clear();
+                                form.reference.clear();
+                                *error = self.start(ui.ctx(), Some(form.clone())).err();
+                            } else {
+                                *error = Some("Choose a UTF-8 repository path".into());
                             }
-                            Ok(Reply::Folder(None)) => (),
-                            Ok(Reply::Found(Ok(found))) => {
-                                self.selected = (found.libraries.len() == 1).then_some(0);
-                                self.found = Some(found);
-                                *error = None;
-                            }
-                            Ok(Reply::Found(Err(message))) => *error = Some(message),
-                            Err(_) => *error = Some("Git discovery worker disconnected".into()),
                         }
+                        Ok(Reply::Folder(None)) => (),
+                        Ok(Reply::Found(Ok(found))) => {
+                            self.selected = (found.libraries.len() == 1).then_some(0);
+                            self.found = Some(found);
+                            *error = None;
+                        }
+                        Ok(Reply::Found(Err(message))) => *error = Some(message),
+                        Err(_) => *error = Some("Git discovery worker disconnected".into()),
                     }
                 }
             }
@@ -132,8 +158,7 @@ impl Picker {
                     }
                 });
                 if reference != found.reference {
-                    let changed = Selection { origin: form.origin.clone(), reference, folder: String::new() };
-                    self.back();
+                    let changed = Selection { origin: form.origin.clone(), reference, folder: form.folder.clone() };
                     *error = self.start(ui.ctx(), Some(changed)).err();
                     return;
                 }
@@ -188,5 +213,29 @@ impl Picker {
             reference: found.reference.clone(),
             folder: found.libraries.get(self.selected?)?.folder.clone(),
         })
+    }
+}
+
+#[test]
+fn cancelling_or_dropping_picker_discards_late_reply_but_retains_worker_limit() {
+    let slot = Arc::new(AtomicBool::new(false));
+    for close in [false, true] {
+        let permit = Permit::acquire(&slot).unwrap();
+        let (send, receive) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut picker = Picker::default();
+        picker.slot.clone_from(&slot);
+        picker.task = Some((cancel.clone(), receive));
+        if close {
+            drop(picker);
+        } else {
+            picker.cancel();
+            assert!(!picker.busy());
+        }
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(send.send(Reply::Folder(None)).is_err());
+        assert!(Permit::acquire(&slot).is_err());
+        drop(permit);
+        assert!(Permit::acquire(&slot).is_ok());
     }
 }

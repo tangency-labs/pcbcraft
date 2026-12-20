@@ -22,6 +22,7 @@ pub(super) enum WorkerMode {
 #[derive(Default, Debug)]
 pub(crate) struct State {
     pub(super) retry_generation: Option<u64>,
+    pub(super) picker_busy: Arc<AtomicBool>,
     lease: Option<CacheLease>,
     protected: Vec<Snapshot>,
     pub(super) staged_preview: Option<Snapshot>,

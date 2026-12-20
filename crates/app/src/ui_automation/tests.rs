@@ -277,6 +277,16 @@ fn add_connection_git_flow_uses_live_handles_and_named_input() {
         &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInitial fixture\n"),
     );
     git(&remote, &["update-ref", "refs/heads/stable", &commit], "");
+    git(&remote, &["symbolic-ref", "HEAD", "refs/heads/stable"], "");
+    std::fs::copy(remote.join("native/library.json"), remote.join("library.json")).unwrap();
+    git(&remote, &["add", "library.json"], "");
+    let tagged_tree = git(&remote, &["write-tree"], "");
+    let tagged = git(
+        &remote,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tagged_tree}\nauthor {author}\ncommitter {author}\n\nTwo libraries\n"),
+    );
+    git(&remote, &["update-ref", "refs/tags/two", &tagged], "");
 
     let mut h = ready();
     h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
@@ -308,6 +318,24 @@ fn add_connection_git_flow_uses_live_handles_and_named_input() {
     assert!(has_enabled(&mut h, "menu:", "menu:Git"));
     assert!(has_enabled(&mut h, "add_connection:provider:", "add_connection:provider:git"));
     click_handle(&mut h, "add_connection:provider:git");
+
+    // Switching from the sole default library to a two-library tag requires a choice.
+    // Test must not silently return to the default branch, and Back must still work.
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    test_and_wait(&mut h);
+    click_handle(&mut h, "field:Revision");
+    h.get_by_label("Tag: two").click();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if has_enabled(&mut h, "field:", "field:Library") {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "waiting for the tag's library choices");
+    }
+    assert!(!has_enabled(&mut h, "add_connection:", "add_connection:test"));
+    assert!(!has_enabled(&mut h, "add_connection:", "add_connection:save"));
+    click_handle(&mut h, "add_connection:back");
 
     // 2. Dialog report and all Git form controls expose stable live MCP targets.
     assert_eq!(

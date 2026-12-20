@@ -278,6 +278,7 @@ impl PcbApp {
             cancel: bool,
         }
         let mut actions = UiAction { picked: None, back: false, test: false, cancel_fetch: false, save: false, cancel_save: false, cancel: false };
+        flow.picker.slot = self.library_sources.git.picker_busy.clone();
         actions.save = std::mem::take(&mut flow.auto_save);
         let active_stage = self.library_sources.git.active.as_ref().map(|progress| {
             let cancelling = progress.cancelled.load(std::sync::atomic::Ordering::Relaxed);
@@ -369,7 +370,7 @@ impl PcbApp {
                             } else {
                                 ("Test & preview", "add_connection:test")
                             };
-                            if controls::named_button(ui, !*testing && !busy && !flow.picker.busy(), label, handle).clicked() {
+                            if controls::named_button(ui, !*testing && !busy && flow.picker.can_submit(), label, handle).clicked() {
                                 actions.test = true;
                             }
                         }
