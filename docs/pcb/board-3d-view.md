@@ -86,8 +86,10 @@ A desktop 3D render pane shares its board's selection with PCB Layout:
 
 - Clicking a part selects its footprint in a PCB Layout pane of the same board,
   through the same selection change as a click on that footprint there. Shift
-  adds the part, Ctrl or Command toggles it, and a click on empty space clears
-  the selection. Dragging still orbits the camera.
+  adds the part to the PCB Layout selection and Ctrl or Command toggles it.
+  These clicks start from the selected footprints, not the parts highlighted
+  by a schematic or report. A plain click on empty space clears the selection;
+  a modified click there leaves it unchanged. Dragging still orbits the camera.
 - The pane outlines the parts that PCB Layout selects on its board. A schematic
   selection outlines its placed parts, and a report row that highlights parts in
   PCB Layout outlines the same parts. Selections on another board are ignored.

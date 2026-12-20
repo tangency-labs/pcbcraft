@@ -716,9 +716,14 @@ impl PcbApp {
             let board = state.target().and_then(|target| self.session.project()?.board_view(target));
             board.and_then(|board| board.footprint_locked(&pick::footprint_id(footprint))).is_some()
         });
-        let current = self.views.render_highlight(id, &self.session);
-        // The highlight can be empty while PCB Layout still has an edit selection.
-        let Some(selection) = pick::clicked_selection(&current, hit, modifiers) else {
+        // A modified miss stays a no-op even when there is no layout open.
+        let empty = BTreeSet::new();
+        let current = if hit.is_some() && (modifiers.shift || modifiers.ctrl || modifiers.command) {
+            self.views.render_edit_selection(id, &self.session)?
+        } else {
+            &empty
+        };
+        let Some(selection) = pick::clicked_selection(current, hit, modifiers) else {
             return Ok(());
         };
         self.views.select_from_render(id, selection, &self.session, self.preferences.selection_follow)?;
@@ -2311,6 +2316,14 @@ mod tests {
         run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[symbol.clone()],"wires":[]}})).unwrap();
         assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
         assert_eq!(selected(app), ids(&[back]), "schematic cross-probe does not change PCB selection");
+        let before = (app.session.inspect(), app.session.revision());
+        app.click_render(&ctx, render, canvas, top, egui::Modifiers::SHIFT).unwrap();
+        assert_eq!(selected(app), ids(&[front, back]), "Shift extends the edit selection, not the schematic highlight");
+        run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[symbol.clone()],"wires":[]}})).unwrap();
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
+        app.click_render(&ctx, render, canvas, top, egui::Modifiers::CTRL).unwrap();
+        assert_eq!(selected(app), ids(&[back]), "Ctrl leaves the other selected placement alone");
+        assert_eq!((app.session.inspect(), app.session.revision()), before);
         run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[],"wires":[]}})).unwrap();
         assert!(app.views.render_highlight(render, &app.session).is_empty());
         let empty = aim(app, front, StandardView::Bottom);
@@ -2337,6 +2350,67 @@ mod tests {
             app.click_render(&ctx, render, canvas, bottom, egui::Modifiers::NONE),
             Err("Open PCB Layout for this board to select its parts from 3D.".to_owned())
         );
+    }
+
+    #[test]
+    fn render_clicks_do_not_import_report_highlights_into_the_edit_selection() {
+        use pcbcraft_engine::persistence::{ENTRY_POINT, decode_documents, encode_documents, project_board_path};
+
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.start_new_project_in(crate::editor_view::Workspace::Board);
+        populated::populate(&mut app.session);
+        let [front, back] = populated::placements(&app.session);
+        // There is no footprint lock command. Open a split board with the front part locked.
+        let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
+        let path = project_board_path(&docs[ENTRY_POINT]).unwrap().unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&docs[&path]).unwrap();
+        document["format"] = json!("pcbcraft-board/34");
+        let footprints = document["footprints"].as_array_mut().unwrap();
+        footprints.iter_mut().find(|part| part["id"] == front).unwrap()["locked"] = json!(true);
+        docs.insert(path, serde_json::to_vec(&document).unwrap());
+        app.session.open_snapshot(decode_documents(&docs).unwrap());
+        app.views.sync(&app.session);
+        let layout = app.views.active.id();
+        let board = app.views.active.board.target.unwrap();
+        let part = app.session.project().unwrap().board_view(board).unwrap().footprint_part(&pick::footprint_id(front)).unwrap();
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        let render = app.views.active.id();
+        wait_for_preview(&mut h);
+        let app = h.state_mut();
+        let before = (app.session.inspect(), app.session.revision());
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+        let bounds = state.mesh.as_ref().unwrap().0;
+        state.camera.set_view(StandardView::Bottom);
+        fit_clear(&mut state.camera, &bounds, canvas, canvas);
+        let body = state.bodies.as_ref().unwrap().footprint_bounds(back);
+        let (x, y, _) = state.camera.to_screen(body.center(), 800., 600., bounds.diagonal()).unwrap();
+        let point = egui::pos2(x as f32, y as f32);
+        assert_eq!(state.pick_at(canvas, point), Some(back));
+        for include_locked in [true, false] {
+            app.views.view_mut(layout).unwrap().filters.include_locked = include_locked;
+            for modifier in [egui::Modifiers::SHIFT, egui::Modifiers::COMMAND] {
+                app.views.probe_update_parts(layout, board, &BTreeSet::from([part]), &app.session);
+                assert_eq!(app.views.render_highlight(render, &app.session), BTreeSet::from([pick::footprint_id(front)]));
+                app.click_render(&ctx, render, canvas, point, modifier).unwrap();
+                let expected = if modifier.shift { BTreeSet::from([pick::footprint_id(back)]) } else { BTreeSet::new() };
+                assert_eq!(app.views.view(layout).unwrap().board.selection, expected);
+            }
+        }
+        let locked = json!({"view":render.0,"footprints":[pick::footprint_id(front)]});
+        assert_eq!(
+            app.run_window_command(&ctx, "view.select_footprints", &locked).unwrap_err(),
+            "Locked footprint selection is disabled in this view"
+        );
+        app.views.view_mut(layout).unwrap().filters.footprints = false;
+        assert_eq!(
+            app.click_render(&ctx, render, canvas, point, egui::Modifiers::SHIFT).unwrap_err(),
+            "Footprint selection is disabled in this view"
+        );
+        assert!(app.views.view(layout).unwrap().board.selection.is_empty());
+        assert_eq!((app.session.inspect(), app.session.revision()), before);
     }
 
     #[test]

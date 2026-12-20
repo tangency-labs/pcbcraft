@@ -1165,6 +1165,14 @@ impl EditorViews {
             .ok_or_else(|| "Open PCB Layout for this board to select its parts from 3D.".to_owned())
     }
 
+    /// Modified picks extend the receiving layout's edit selection, not a report, schematic
+    /// cross-probe or selected reference that happens to highlight a body in 3D.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn render_edit_selection(&self, id: ViewId, session: &Session) -> Result<&BTreeSet<String>, String> {
+        let layout = self.render_layout_view(id, session)?;
+        Ok(&self.view(layout).ok_or("The addressed view closed")?.board.selection)
+    }
+
     /// Select footprints from 3D pane `id` in the PCB Layout view of its board, through the same
     /// checks and selection change as `view.select_footprints` addressed to that view. This is view
     /// state only: the project and its history are unchanged. Returns the view that selected.
