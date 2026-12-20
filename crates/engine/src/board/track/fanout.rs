@@ -420,7 +420,12 @@ impl<'q> Planner<'q> {
             return Ok(false);
         }
         let fill = match &self.fill {
-            Some(fill) => fill.clone().map_err(CommandError::Unavailable)?,
+            Some(Ok(fill)) => fill.clone(),
+            // The board's own fill can have become ready since the worker's attempt failed.
+            Some(Err(error)) => match view.filled_zones() {
+                Some(Ok(fill)) => fill,
+                _ => return Err(CommandError::Unavailable(error.clone())),
+            },
             None => {
                 let fill = match view.filled_zones() {
                     Some(Ok(fill)) => fill,
