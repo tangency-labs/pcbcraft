@@ -960,6 +960,93 @@ fn pending_finish_preview_and_commit_follow_click_not_later_keys() {
     }
 }
 
+#[test]
+fn adjusted_auto_contact_uses_the_subsequent_finish_policy() {
+    for settled in [false, true] {
+        for (toggle, held, via_change) in [(true, false, None), (false, true, None), (false, false, Some(false)), (false, false, Some(true))] {
+            check_adjusted_contact(settled, toggle, held, via_change);
+        }
+    }
+}
+
+fn check_adjusted_contact(settled: bool, toggle: bool, held: bool, via_change: Option<bool>) {
+    let TwoNetBoard { mut h, a: (a, b), .. } = two_net_board();
+    add_via_detour(&mut h, a, b);
+    let top = layer_named(&h, "Top");
+    let target = p(b.x_nm + 3_810_000, 3_810_000);
+    // The thin stub clears the obstacle by 225 µm, but the 250 µm approach would
+    // leave only 175 µm. Walkaround must stop short of the same-net endpoint.
+    let x = b.x_nm + 5_080_000;
+    let y = target.y_nm + 425_000;
+    for (width, points) in [(150_000, vec![b, p(x, 0), p(x, target.y_nm), target]), (250_000, vec![p(target.x_nm - 1_270_000, y), p(x, y)])] {
+        let rev = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width,"points":points,"expected_revision":rev}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let original = tracks(&h);
+    let old_vias = vias(&h);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    assert!(h.state_mut().views.active.board.tracks.select_mode(Mode::Walkaround));
+    h.state_mut().preferences.routing.modifier_loop_removal = true;
+    h.key_press(Key::X);
+    h.run();
+    for point in [a, p(a.x_nm, 5_080_000), p(b.x_nm, 5_080_000)] {
+        click_route(&mut h, point);
+    }
+    click_route_with_modifiers(&mut h, b, Modifiers::ALT);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&b));
+    h.state_mut().preferences.routing.auto_remove_loops = !held;
+    h.state_mut().preferences.routing.remove_loops_with_vias = !via_change.unwrap_or(false);
+    cold_click(&mut h, target, Modifiers::NONE);
+    assert!(h.state().views.active.board.tracks.committing());
+    if settled {
+        h.run_steps(200);
+        let fixed = h.state().views.active.board.tracks.fixed_route_points().unwrap();
+        assert_ne!(fixed.last(), Some(&b));
+        assert_ne!(fixed.last(), Some(&target));
+    }
+    if toggle {
+        h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key: Key::D, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT });
+        }
+    }
+    if let Some(enabled) = via_change {
+        h.state_mut().preferences.routing.remove_loops_with_vias = enabled;
+    }
+    let chord = Modifiers::ALT | Modifiers::SHIFT;
+    enter_then_change_modifiers(&mut h, if held { chord } else { Modifiers::NONE }, Modifiers::NONE);
+    let cleanup = held || via_change == Some(true);
+    let case = format!("settled={settled} toggle={toggle} held={held} vias={via_change:?}");
+    let mut shown = false;
+    for _ in 0..300 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        let state = &h.state().views.active.board.tracks;
+        if state.painted_loop_preview()
+            && let Some(preview) = state.loop_removal_preview_for_test()
+        {
+            shown |= preview.removed_vias.len() == 2 && !preview.removed_segments.is_empty();
+        }
+        h.step();
+    }
+    assert_eq!(h.state().session.revision(), revision + 1, "{case}: {:?}", h.state().message);
+    assert_eq!(shown, cleanup, "{case}");
+    let after = tracks(&h);
+    assert!(after.iter().any(|t| !original.contains(t) && t.end.x_nm > b.x_nm && t.end.y_nm < target.y_nm), "{case}: {after:?}");
+    if cleanup {
+        assert!(vias(&h).is_empty(), "{case}");
+    } else {
+        assert_eq!(vias(&h), old_vias, "{case}");
+        assert!(original.iter().all(|t| after.contains(t)), "{case}");
+    }
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// A continuing click records its own leg history. Finish captures a separate policy
 /// whether or not that click has made it through the planner yet.
 #[test]
@@ -1645,6 +1732,15 @@ fn routing_preview_shows_segments_and_vias_to_remove_and_cancel_leaves_board_unc
     h.run();
     let old_vias: std::collections::BTreeSet<_> = vias(&h).into_iter().map(|v| v.id).collect();
     assert_eq!(old_vias.len(), 2);
+    h.state_mut().views.active.board.hidden_layers.insert(bottom.clone());
+    let hidden_span_ink = |h: &Harness<'_, PcbApp>| {
+        let ends = [at(h, v1), at(h, v2)];
+        let tint = pcbcraft_chrome::canvas_scheme::active().collision.gamma_multiply(0.28);
+        h.output().shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::LineSegment { points, stroke }
+            if stroke.color == tint && (*points == ends || *points == [ends[1], ends[0]]))
+        })
+    };
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let rev0 = h.state().session.revision();
 
@@ -1669,6 +1765,8 @@ fn routing_preview_shows_segments_and_vias_to_remove_and_cancel_leaves_board_unc
     assert_eq!(preview.removed_vias, old_vias, "preview must show both internal old vias");
     assert!(!preview.removed_segments.is_empty(), "preview must show old track segments to remove");
     assert!(!preview.split_tails.is_empty(), "preview must preserve surviving outer split tails");
+    assert!(hidden_span_ink(&h), "the hidden Bottom leg must be drawn before publication");
+    assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
 
     // Turning Auto-clean up tracks off mid-route clears the removal preview immediately.
     h.key_press_modifiers(Modifiers::SHIFT, Key::D);
@@ -1679,6 +1777,7 @@ fn routing_preview_shows_segments_and_vias_to_remove_and_cancel_leaves_board_unc
         "disabling Auto-clean up tracks clears the removal preview"
     );
 
+    assert!(!hidden_span_ink(&h));
     // Turning it back on restores the preview; Escape cancels and leaves the board untouched.
     h.key_press_modifiers(Modifiers::SHIFT, Key::D);
     h.hover_at(at(&h, pt_b));
@@ -1688,6 +1787,17 @@ fn routing_preview_shows_segments_and_vias_to_remove_and_cancel_leaves_board_unc
     h.run();
     assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_none());
     assert_eq!(h.state().session.revision(), rev0);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    assert!(!hidden_span_ink(&h));
+    h.key_press(Key::X);
+    h.run();
+    for point in [pt_a, p(pt_a.x_nm, -8_890_000), p(pt_b.x_nm, -8_890_000), pt_b] {
+        click_route(&mut h, point);
+    }
+    assert_eq!(h.state().session.revision(), rev0 + 1);
+    assert!(vias(&h).is_empty());
+    assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+    h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 

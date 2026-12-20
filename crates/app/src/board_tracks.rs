@@ -2620,7 +2620,7 @@ pub(super) fn interact(
                     (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                     Some(planning::Action::Vertex { finish: true, remove_loops_modifier }),
                 );
-                state.planning.finish_pending_vertex(draft.finish_policy(view.target, appearance, routing, remove_loops_modifier));
+                state.planning.mark_finishing_click();
                 return out;
             }
         }
@@ -2696,7 +2696,7 @@ pub(super) fn interact(
                         Some(planning::Action::Vertex { finish: finish_route, remove_loops_modifier: finish_route && remove_loops_modifier }),
                     );
                     if response.double_clicked() {
-                        state.planning.finish_pending_vertex(draft.finish_policy(view.target, appearance, routing, remove_loops_modifier));
+                        state.planning.mark_finishing_click();
                     }
                 }
                 state.draft = Some(draft);
@@ -3679,30 +3679,19 @@ pub(super) fn paint(
 
 /// Highlight old track spans (including cut spans of split tracks) and vias that automatic
 /// cleanup would remove when the active route or track-shaping edit commits.
-pub(super) fn paint_loop_removal_preview(
-    painter: &egui::Painter,
-    rect: Rect,
-    camera: &Camera,
-    view: BoardView<'_>,
-    state: &mut State,
-    hidden: &BTreeSet<String>,
-) {
+/// Removal ink is independent of ordinary layer visibility: even a hidden detour is at risk.
+pub(super) fn paint_loop_removal_preview(painter: &egui::Painter, rect: Rect, camera: &Camera, view: BoardView<'_>, state: &mut State) {
     let Some(preview) = state.loop_removal_preview() else { return };
-    state.preparation.painted_removals(painter.ctx().cumulative_frame_nr());
     for span in &preview.removed_segments {
-        if !hidden.contains(&span.layer.to_string()) {
-            pcbcraft_chrome::board::removal_track(
-                painter,
-                [camera.screen(span.start, rect), camera.screen(span.end, rect)],
-                width_px(camera, rect, span.width_nm),
-            );
-        }
+        pcbcraft_chrome::board::removal_track(
+            painter,
+            [camera.screen(span.start, rect), camera.screen(span.end, rect)],
+            width_px(camera, rect, span.width_nm),
+        );
     }
     let arcs = view.arc_tracks();
     for id in &preview.removed_arcs {
-        if let Ok(index) = arcs.binary_search_by_key(id, |arc| arc.id)
-            && !hidden.contains(&arcs[index].layer.to_string())
-        {
+        if let Ok(index) = arcs.binary_search_by_key(id, |arc| arc.id) {
             let color = pcbcraft_chrome::canvas_scheme::active().collision;
             paint_arc(
                 painter,
@@ -3713,6 +3702,8 @@ pub(super) fn paint_loop_removal_preview(
                 &mut pcbcraft_chrome::board::TrackLabels::new(painter.clone()),
                 pcbcraft_chrome::board::PreviewState::commit(false),
             );
+        } else {
+            return;
         }
     }
     let vias = view.vias();
@@ -3725,8 +3716,11 @@ pub(super) fn paint_loop_removal_preview(
                 width_px(camera, rect, via.diameter_nm) / 2.,
                 width_px(camera, rect, via.drill_nm) / 2.,
             );
+        } else {
+            return;
         }
     }
+    state.preparation.painted_removals(painter.ctx().cumulative_frame_nr());
 }
 
 /// Paint fixed blockers over the proposal so even a coincident route cannot cover the highlight.

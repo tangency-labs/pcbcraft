@@ -1748,8 +1748,9 @@ three modes is enabled):
 
 - **Automatic loop removal** (default **on**): closing a loop on the same net while routing
   or shaping an existing track (**D** / drag) previews the old segments (including cut spans
-  of split straight tracks) and redundant internal vias that will be removed, and commits the
-  edit and cleanup together in one undo step across Walkaround, Highlight, Shove,
+  of split straight tracks), arcs and redundant internal vias that will be removed. The
+  removal overlay includes affected copper on hidden layers without turning those layers on.
+  The edit and cleanup commit together in one undo step across Walkaround, Highlight, Shove,
   Shove-through-vias, and Stop modes. Canceling (**Esc** or **Cancel**) leaves the board
   unchanged. Press **Shift+D** while routing or shaping (listed in **Preferences → Shortcuts**
   as **Toggle automatic loop removal while routing**) — or use the **Auto-clean up tracks**
@@ -1757,7 +1758,9 @@ three modes is enabled):
   while routing or shaping a track — to change it without leaving the edit; loops closed while
   toggled off stay intact when toggled back on, even if you continued past the contact.
   A finishing click or shape drop uses the cleanup and via settings in effect at that
-  moment, even if you toggle them while validation runs. Backspace past a continued
+  moment, even if you toggle them while validation runs. If Walkaround stops short of a
+  contact, the click places a bend instead. A subsequent **Enter** uses the settings at
+  that keypress, even if the bend is still being validated. Backspace past a continued
   contact to undo the closure. Cleanup follows rounded corners too.
 - **Remove loops when holding modifier during placement** (default **off**): when
   Automatic is off globally, toggled off with **Shift+D**, or overridden to **Allow loops**

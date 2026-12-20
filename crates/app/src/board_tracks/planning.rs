@@ -52,12 +52,18 @@ pub(super) struct Adoption {
     pub via_moves: Vec<ViaMove>,
     pub action: Action,
 }
+#[derive(Clone, Copy)]
+enum ExplicitFinish {
+    /// Double-click or menu Finish owns the whole leg, even at an adjusted endpoint.
+    Placement,
+    /// An independent Finish may arrive before we know if the click reached copper.
+    Later(FinishPolicy),
+}
 struct Wanted {
     key: Key,
     generation: u64,
     action: Option<Action>,
-    /// Explicit finish arriving while the captured vertex is still validating.
-    finish: Option<FinishPolicy>,
+    finish: Option<ExplicitFinish>,
     /// Retargeted to a preview's first leg; only a two-point single-leg plan may adopt.
     first_section_replan: bool,
 }
@@ -67,9 +73,11 @@ impl Wanted {
     }
 
     fn deferred_finish(&self, adjusted: bool) -> Option<FinishPolicy> {
+        let ExplicitFinish::Later(policy) = self.finish? else { return None };
         match self.action.as_ref()? {
-            Action::Vertex { finish: false, .. } => self.finish,
-            Action::NextSection { finish_if_single } if adjusted || !finish_if_single => self.finish,
+            // An automatic finish that fell short is just a continuing bend.
+            Action::Vertex { finish, .. } if adjusted || !finish => Some(policy),
+            Action::NextSection { finish_if_single } if adjusted || !finish_if_single => Some(policy),
             _ => None,
         }
     }
@@ -356,6 +364,11 @@ impl Planning {
         let adjusted = self.ready.as_ref().is_some_and(|r| r.key == wanted.key && r.plan.adjusted_target.is_some());
         wanted.deferred_finish(adjusted)
     }
+    pub(super) fn mark_finishing_click(&mut self) {
+        if let Some(wanted) = &mut self.wanted {
+            wanted.finish = Some(ExplicitFinish::Placement);
+        }
+    }
     /// Retain Enter/double-click finishing while an already captured vertex is still pending.
     /// Via actions keep their separate layer-transition intent.
     pub(super) fn finish_pending_vertex(&mut self, policy: FinishPolicy) {
@@ -364,7 +377,7 @@ impl Planning {
             && matches!(wanted.action, Some(Action::Vertex { .. } | Action::NextSection { .. }))
         {
             self.prepared_generation = None;
-            wanted.finish = Some(policy);
+            wanted.finish = Some(ExplicitFinish::Later(policy));
         }
     }
     /// Whether the displayed path resolves the current target or its explicit legal adjustment.
