@@ -1275,6 +1275,14 @@ fn placement_report_shares_live_and_headless_reports() {
         (Some(1), Some(4_000_000), Some(0))
     );
     assert_eq!(placement["limit"], 3);
+
+    // Identical resistor pins have no declared equivalence. Neither host may infer it.
+    let query = json!({"command":"pcb.propose_swaps","inspect":false,"params":{"limit":3}});
+    let swaps = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query).unwrap(), swaps);
+    assert_eq!(swaps["swap_proposals"]["proposals"]["rows"], json!([]));
+    assert_eq!(swaps["swap_proposals"]["parts"], 0);
+    assert_eq!(live.session.revision(), revision);
 }
 
 /// Route length is one engine command on both hosts: live and headless MCP list it

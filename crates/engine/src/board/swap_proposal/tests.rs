@@ -106,12 +106,14 @@ impl Fixture {
     /// Ask for proposals, checking that the reply edits nothing and repeats exactly.
     fn propose(&mut self, params: Value) -> Value {
         let revision = self.session.revision();
+        let history = (self.session.undo.len(), self.session.redo.len(), self.session.history_root_revision());
         let saved = encode_documents(self.session.snapshot().unwrap()).unwrap();
         let reply = self.session.execute(PROPOSE_SWAPS, &params).unwrap();
         assert_eq!(reply["revision"], revision);
         assert_eq!(self.session.revision(), revision, "a proposal must not edit");
         assert_eq!(encode_documents(self.session.snapshot().unwrap()).unwrap(), saved, "a proposal must not change saved bytes");
         assert_eq!(self.session.execute(PROPOSE_SWAPS, &params).unwrap(), reply, "the same board gives the same proposals");
+        assert_eq!((self.session.undo.len(), self.session.redo.len(), self.session.history_root_revision()), history);
         reply["swap_proposals"].clone()
     }
 
@@ -183,13 +185,18 @@ fn link(session: &mut Session, quad: u64, index: i64, (unit, terminal, target): 
 /// Every unit of one quad amplifier placed with its package at the origin, each link joined
 /// to its own resistor pad, then two copper layers set up and the result accepted.
 fn fixture(links: &[(&str, &str, Point)]) -> Fixture {
+    fixture_with_symbol(links, quad_symbol())
+}
+
+/// Load the supplied equivalent or non-equivalent symbol before placing the same package.
+fn fixture_with_symbol(links: &[(&str, &str, Point)], symbol: Value) -> Fixture {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     session
         .execute(
             "library.load_source",
             &json!({"source":SOURCE,"documents":{
-                "library.json":MANIFEST,"symbols/quad.json":quad_symbol().to_string(),"footprints/quad.json":package().to_string(),
+                "library.json":MANIFEST,"symbols/quad.json":symbol.to_string(),"footprints/quad.json":package().to_string(),
             }}),
         )
         .unwrap();
@@ -261,6 +268,19 @@ fn crosswise_gates_swap_and_total_length_drops_by_twenty_millimetres() {
     // The shared supply terminal 13 stays where it is.
     assert_eq!(swap["terminal_map"], json!([["1", "4"], ["2", "5"], ["3", "6"]]));
     assert_eq!(swap["nets"].as_array().unwrap().len(), 2);
+    assert_eq!(swap["component"], format!("component-{}", fixture.quad));
+    let rows = swap["assignments"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    for pair in rows.chunks_exact(2) {
+        assert_eq!(pair[0]["proposed_net"], pair[1]["old_net"]);
+        assert_eq!(pair[1]["proposed_net"], pair[0]["old_net"]);
+        for row in pair {
+            assert_eq!(row["pads"], json!([row["terminal"]]));
+            assert_ne!(row["terminal"], "13");
+        }
+    }
+    assert!(rows[0]["old_net"].is_number());
+    assert_ne!(rows[0]["old_net"], rows[0]["proposed_net"]);
     assert_eq!(swap["routed"], false);
     assert_eq!(
         (swap["length_before_nm"].as_i64(), swap["length_after_nm"].as_i64(), swap["drop_nm"].as_i64()),
@@ -408,6 +428,51 @@ fn unplaced_parts_are_skipped() {
     assert_eq!(scoped["skipped"]["rows"], json!([]));
     let limited = fixture.propose(json!({"limit":1}));
     assert_eq!(limited["skipped"]["omitted"], 0);
+}
+
+/// Neither a shorter path nor matching terminal types can authorize an exchange.
+#[test]
+fn no_declaration_no_swap() {
+    let mut symbol = quad_symbol();
+    symbol.as_object_mut().unwrap().remove("swap_groups");
+    symbol["format"] = json!(library::SYMBOL_FORMAT_V4);
+    let mut fixture = fixture_with_symbol(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0))], symbol);
+    assert_eq!(fixture.propose(json!({}))["proposals"]["rows"], json!([]));
+}
+
+/// Role order is independent of pad number, symbol drawing order and electrical type.
+#[test]
+fn gate_assignment_respects_explicit_role_order() {
+    let mut symbol = quad_symbol();
+    symbol["swap_groups"]["gates"][0][1]["terminals"] = json!(["4", "6", "5", "13"]);
+    let mut fixture = fixture_with_symbol(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0))], symbol);
+    assert_eq!(fixture.propose(json!({}))["proposals"]["rows"][0]["terminal_map"], json!([["1", "4"], ["2", "6"], ["3", "5"]]));
+}
+
+/// A pending package remap is not the accepted assignment, even when all pads exist.
+#[test]
+fn stale_mapping_is_not_used_for_a_proposal() {
+    let mut fixture = crosswise();
+    let mut mapping: serde_json::Map<String, Value> = (1..=14).map(|n| (n.to_string(), json!(n.to_string()))).collect();
+    mapping.insert("1".into(), json!("4"));
+    mapping.insert("4".into(), json!("1"));
+    fixture.session.apply(ASSIGN_FOOTPRINT,&json!({"component":format!("component-{}",fixture.quad),"library":SOURCE,"definition":"quad-package","definition_revision":1,"mapping":mapping,"expected_revision":fixture.session.revision()})).unwrap();
+    let report = fixture.propose(json!({}));
+    assert_eq!(report["proposals"]["rows"], json!([]));
+    assert_eq!(report["skipped"]["rows"][0]["reason"], "stale_mapping");
+}
+
+/// A missing physical role cannot be dropped from an otherwise profitable gate swap.
+#[test]
+fn incomplete_gate_is_skipped() {
+    let fixture = crosswise();
+    let mut project = fixture.session.project().unwrap().clone();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let index = board.by_component[&fixture.quad];
+    board.footprints[index].mapping.as_mut().unwrap().remove("2");
+    let result = project.board_view(project.board_target().unwrap()).unwrap().propose_swaps(None, false, 20).unwrap();
+    assert!(result.proposals.rows.is_empty());
+    assert_eq!(result.skipped.rows[0].reason, SkipReason::IncompatibleMapping);
 }
 
 /// A search that runs out of work keeps what it found and says it stopped.

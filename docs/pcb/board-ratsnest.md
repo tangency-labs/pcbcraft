@@ -223,45 +223,62 @@ connections, without making them. It only considers exchanges the pinned symbol 
 placed part declares in its swap groups: whole units of a gate group (an amplifier of a
 quad op-amp for another) and terminals of a pin group (two equivalent inputs). It is
 read-only: the revision, Undo and saved bytes stay as they are, and a `--read-only`
-session can run it, headless or live. Applying a proposal is a separate edit.
+session can run it, headless or live. There is no apply, back-annotation or reroute action.
+
+**Electrical contract.** Only the placed component's pinned symbol and its validated
+`swap_groups` grant equivalence. Matching names, numbers, electrical types, drawing,
+pad positions, net labels or a shorter route never authorize an exchange. Without a
+declaration there is no proposal. Each exchange is local to one component and group:
+a pin pair trades only its net assignments; a gate pair trades every role by declared
+position, not physical order. Opposite inputs do not trade places just because both are
+inputs. Shared gate roles and unrelated assignments stay fixed. The command compares
+the accepted symbol and package (including pad mapping) and terminal memberships to
+the current project by identity, not by reference. It skips mismatches and parts on
+nets with unresolved endpoints rather than estimating partial connections.
 
 Connection length is measured per accepted net as the exact Euclidean minimum spanning
 tree over the net's placed pads, each edge rounded to the nearest nanometre before
 summing: the airwires the ratsnest would draw if the board had no copper. Copper never
 counts as joining pads, so a routed net is measured the same way as an unrouted one, and
-clearance or routability is not considered. A terminal with an unplaced or unmapped pad
-adds no point, as in the ratsnest.
+clearance or routability is not considered. This is not a prediction of routed length.
 
 For each placed part with swap groups, the search tries every exchange the groups allow,
 gate groups first and members in declared order, measures the nets the exchange would
 move, and keeps the exchange that saves the most length (the first one on a tie). It
-repeats on the result until no exchange saves at least one nanometre, so proposals are
+removes exchanges touching any terminal already used and repeats on the result until
+no remaining exchange saves at least one nanometre or a limit is reached. Proposals are
 listed in the order they apply, and each one's lengths are measured after the earlier
 ones. A gate exchange trades the nets on matching terminal roles; a role every unit of the
 group shares, such as a supply pin, stays where it is.
 
 A member is left out and listed in `skipped` when one of its pads has routed copper (a
-track, arc or via joins the pad, or copper joins it to another part's pad), unless
+track, arc, via or filled zone joins the pad, or it shares a copper island), unless
 `include_routed` is `true`; when one of its terminals maps to no pad of the footprint; or,
 for a whole part, when it has swap groups but no placement on the board. A proposal that
-moves a routed pin is marked `routed`: its copper then needs rerouting.
+moves a routed pin is marked `routed`: inclusion is for estimation only, and does
+not change copper. If the zone contacts cannot be resolved, the query is unavailable.
 
 The reply's `swap_proposals` holds:
 
-- `proposals`: each with the `footprint` ID, `reference`, `kind` (`gate` or `pin`),
+- `proposals`: each with `component` and `footprint` IDs, `reference`, `kind` (`gate` or `pin`),
   `from` and `to` (unit IDs for a gate swap, terminal IDs for a pin swap),
-  `terminal_map` (pairs of terminals whose nets trade places), `nets` (names of the
-  moved nets whose length changes), `routed`, and `length_before_nm`,
-  `length_after_nm` and `drop_nm` over those nets.
+  `terminal_map` (pairs of terminals whose nets trade places), `assignments` (each
+  `terminal`, its `pads`, `old_net` and `proposed_net`, null for unwired), `net_indices`
+  and corresponding `nets` display names, `routed`, and `length_before_nm`,
+  `length_after_nm` and `drop_nm` over those nets. Net numbers are zero-based accepted
+  net indices scoped to this board and the reply's `revision`, not persistent IDs.
 - `totals`: `nets`, `length_before_nm`, `length_after_nm` and `drop_nm` over every net
   any proposal changes, before the first proposal and after the last, including
   proposals past `limit`.
 - `skipped`: each with `footprint` (or `null` for an unplaced part), `reference`, `unit`
-  or `terminal`, and `reason` (`routed`, `missing_pad` or `unplaced`).
-- `parts`: the placed parts with swap groups in scope of the search (all of them, even
-  when the search stops early).
-- `complete` and `incomplete_reason`: whether the search ran to the end. Each measured
-  net costs the square of its pad count, and the search stops after 50,000,000; the
+  or `terminal`, and `reason` (`routed`, `missing_pad`, `unplaced`, `stale_mapping`
+  for changed symbol, package or connectivity, or `incompatible_mapping` for missing,
+  ambiguous or incompatible counterparts).
+- `parts`: placed parts admitted before candidate expansion stopped.
+- `complete` and `incomplete_reason`: whether the search ran to the end. Expansion
+  reserves up to 16,384 pair slots (one per pin pair or gate-pair role including shared
+  roles). Each evaluation costs one plus the number of terminal pairs, and each measured
+  net costs its pad count squared (minimum one). At 50,000,000 work units, the
   listed proposals still apply in order, but more swaps might save more. Narrow the
   search with `footprints`.
 - `version` (1), `board`, `limit`, `include_routed` and `footprint_filter`.
