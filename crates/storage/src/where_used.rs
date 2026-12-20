@@ -261,24 +261,28 @@ fn target(input: &Path, registered: bool, resolve_parent: impl FnOnce(&Path) -> 
     if !metadata.is_file() {
         return Err("Not a regular project file or folder".into());
     }
-    if name == ENTRY_POINT {
-        return bind_entry(parent, name, None);
-    }
-    if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("pc") || ext.eq_ignore_ascii_case("zip")) {
-        let directory = Directory::open(&parent).map_err(fail)?;
-        let mut file = directory.open_file(name).map_err(fail)?.ok_or("Selected project file is missing")?;
-        if name == "project.pc" {
-            // This filename also served as the previous split layout's JSON entry point.
-            let mut header = [0; 4];
-            file.read_exact(&mut header).map_err(fail)?;
-            if Encoding::detect(&header) == Encoding::Json {
-                return bind_entry(parent, name, Some(&directory));
-            }
-            file.rewind().map_err(fail)?;
+    if !registered {
+        if name == ENTRY_POINT {
+            return bind_entry(parent, name, None);
         }
-        return Ok(Target::Archive(file));
+        let extension = path.extension().and_then(|ext| ext.to_str());
+        if !extension.is_some_and(|ext| ext.eq_ignore_ascii_case("pc") || ext.eq_ignore_ascii_case("zip")) {
+            return Err("Select a project folder, project.json, or a .pc/.zip archive".into());
+        }
     }
-    Err("Select a project folder, project.json, or a .pc/.zip archive".into())
+    // Desktop Open registers archives by encoding, even under a split entry's filename.
+    let directory = Directory::open(&parent).map_err(fail)?;
+    let mut file = directory.open_file(name).map_err(fail)?.ok_or("Selected project file is missing")?;
+    let mut header = [0; 4];
+    file.read_exact(&mut header).map_err(fail)?;
+    if Encoding::detect(&header) == Encoding::Json {
+        if name == ENTRY_POINT || name == "project.pc" {
+            return bind_entry(parent, name, Some(&directory));
+        }
+        return Err("Not a packed project or a split project entry".into());
+    }
+    file.rewind().map_err(fail)?;
+    Ok(Target::Archive(file))
 }
 
 /// Validate the chosen entry even on duplicate paths. If we inspected a header, require that

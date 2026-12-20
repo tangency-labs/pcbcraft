@@ -555,7 +555,9 @@ The reader accepts split folders with either `project.json` or the previous
 `project.pc` entry, but not both. It reads the previous layout without migrating
 it. If a Recent Projects entry still names a missing `project.pc` after migration,
 the search uses that folder's `project.json`. An explicit path must exist.
-A packed `project.pc` is read as an archive, not as a folder entry.
+A packed `project.pc` is read as an archive, not as a folder entry. Recent
+Projects recognizes packed files by their contents even when named `project.json`
+or `Alpha.json`. For explicit archive selections, use `.pc` or `.zip`.
 The reader uses native document and byte limits, refuses linked managed
 files, and does not create locks or recover an incomplete save. A project
 being saved can be unreadable; retry once the save finishes. Results are not an

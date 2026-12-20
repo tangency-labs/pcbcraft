@@ -73,6 +73,31 @@ fn registered_where_used_counts_shared_footprint_in_both_saved_projects() {
     assert_eq!(counts, [("Alpha", 2), ("Unrelated", 0), ("Beta", 1)]);
 }
 
+/// Recent Projects can contain packed files with names outside the explicit archive picker.
+#[test]
+fn registered_where_used_recognizes_archives_by_encoding_like_desktop_open() {
+    use crate::tests::tree;
+    let tmp = tempfile::tempdir().unwrap();
+    let packed = encode_packed(fixture("Alpha", 2).snapshot().unwrap()).unwrap();
+    for name in [ENTRY_POINT, "Alpha.json"] {
+        let file = tmp.path().join(name);
+        fs::write(&file, &packed).unwrap();
+        let (project, baseline) = crate::in_place::open(&file).unwrap();
+        assert_eq!(baseline.encoding(), Encoding::Zip);
+        let before = tree(tmp.path());
+        let path = file.to_str().unwrap().to_owned();
+        let registered = Query::registered(key(), vec![path.clone(), path.clone()]).unwrap();
+        let report = search(registered, || false).unwrap();
+        assert_eq!(report.instance_count, 2);
+        assert!(matches!(&report.inputs[0].outcome, Outcome::Searched { name, instance_count: 2, .. } if name == project.name()));
+        assert!(matches!(report.inputs[1].outcome, Outcome::Duplicate { searched_input: 0 }));
+        let explicit = search(Query::new(key(), vec![path]).unwrap(), || false).unwrap();
+        assert!(matches!(explicit.inputs[0].outcome, Outcome::Unreadable { .. }));
+        assert_eq!(tree(tmp.path()), before);
+        fs::remove_file(file).unwrap();
+    }
+}
+
 /// The previous schematic layout and an archive can both be named project.pc. Only the
 /// split entry shares a filesystem identity with its folder, even after a first-save migration.
 #[test]
