@@ -600,7 +600,7 @@ enum Contents {
 const CUSTOM_FIELD_MARK: &str = " (custom field)";
 
 /// Whether a field ID is a custom field rather than one with a fixed column.
-fn is_custom(id: &str) -> bool {
+pub(super) fn is_custom(id: &str) -> bool {
     !ORDERING.contains(&id) && !NAMED.iter().any(|(named, _)| *named == id)
 }
 

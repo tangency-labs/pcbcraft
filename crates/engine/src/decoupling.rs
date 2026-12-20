@@ -9,7 +9,7 @@
 use crate::{
     CommandError, Project, Session,
     board::{
-        drc::{Kind, Violation},
+        drc::{Kind, Measure, Violation},
         geometry::Contour,
         view::{BoardView, FootprintView, PadView},
     },
@@ -372,24 +372,25 @@ impl<'a> BoardView<'a> {
         for tie in &self.project().decoupling.ties {
             let (Some(row), Some(Placed { view: footprint, .. })) = (self.measure(tie, &placed), placed.get(&tie.capacitor)) else { continue };
             let name = &row.capacitor_reference;
-            let mut push = |kind, message, at, items| found.push(Violation { kind, message, at, items, clearance: None, nets: Vec::new() });
+            let mut push =
+                |kind, message, at, items, measure| found.push(Violation { kind, message, at, items, clearance: None, nets: Vec::new(), measure });
             let own = || vec![footprint.id.clone()];
             // A part that is not placed yet gives no finding, also for its missing pins.
             if !row.missing_pins.is_empty() && !matches!(row.state, State::NotPlaced) {
                 let (noun, part) = (if row.missing_pins.len() == 1 { "pin" } else { "pins" }, row.part_reference.as_deref().unwrap_or_default());
                 let message = format!("{name} is tied to {noun} {} of {part}, which the part does not have", row.missing_pins.join(", "));
-                push(Kind::DecouplingUnavailable, message, footprint.position, own());
+                push(Kind::DecouplingUnavailable, message, footprint.position, own(), None);
             }
             match &row.state {
                 State::PartMissing => {
-                    push(Kind::DecouplingUnavailable, format!("{name} is tied to a part that was deleted"), footprint.position, own());
+                    push(Kind::DecouplingUnavailable, format!("{name} is tied to a part that was deleted"), footprint.position, own(), None);
                 }
                 State::NoSharedNet if row.missing_pins.len() < row.pins.len() => {
-                    push(Kind::DecouplingUnavailable, format!("{name} has no pad on the net of {}", row.target()), footprint.position, own());
+                    push(Kind::DecouplingUnavailable, format!("{name} has no pad on the net of {}", row.target()), footprint.position, own(), None);
                 }
                 State::Unmeasured => {
                     let message = format!("{name} cannot be measured against {}", row.target());
-                    push(Kind::DecouplingUnavailable, message, footprint.position, own());
+                    push(Kind::DecouplingUnavailable, message, footprint.position, own(), None);
                 }
                 State::Measured { distance_nm, capacitor, pin } if row.too_far() => {
                     let message = format!(
@@ -400,7 +401,8 @@ impl<'a> BoardView<'a> {
                         mm(row.max_distance_nm.unwrap_or_default())
                     );
                     let at = Point { x_nm: capacitor.at.x_nm.midpoint(pin.at.x_nm), y_nm: capacitor.at.y_nm.midpoint(pin.at.y_nm) };
-                    push(Kind::DecouplingDistance, message, at, [capacitor, pin].map(|end| format!("{}:{}", end.footprint, end.pad)).into());
+                    let measure = row.max_distance_nm.map(|limit| Measure::new(*distance_nm as f64, limit));
+                    push(Kind::DecouplingDistance, message, at, [capacitor, pin].map(|end| format!("{}:{}", end.footprint, end.pad)).into(), measure);
                 }
                 _ => {}
             }

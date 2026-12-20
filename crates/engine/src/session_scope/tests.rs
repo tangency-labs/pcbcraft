@@ -207,6 +207,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | part_groups::INSPECT_GROUPS
             | part_instances::INSPECT_FIELDS
             | INSPECT_LAYER_GROUPS
+            | board::preroute::PREROUTE_CHECK
             | board::census::CENSUS
             | sources::LIST
             | sources::AVAILABLE_REVISIONS
@@ -232,7 +233,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             crate::review_comments::LIST => json!({}),
             parameters::LIST => json!({"scope":"project"}),
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
-            annotation::PREVIEW => json!({"expected_revision":revision}),
+            annotation::PREVIEW | nets::PROPOSE_PAIRS => json!({"expected_revision":revision}),
             sheet_split::PREVIEW => json!({"items":{"symbols":[symbol.id()],"wires":[]},"name":"Split","expected_revision":revision}),
             sheet_split::PREVIEW_MERGE => {
                 // A read: this one-sheet fixture has no child sheet to merge, so both hosts must
@@ -273,6 +274,18 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 let params = json!({"board":board,"object":"footprint-999","properties":["side"]});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::bus_selection::RESOLVE_BUS => {
+                // A read: this fixture has no accepted board baseline yet, so both hosts give the
+                // same unavailable refusal rather than a scope refusal. Successful runs are in
+                // board::bus_selection::tests.
+                let params = json!({"board":board,"bus":{"name":"REVIEW[0..1]"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::Unavailable, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
                     assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
                 }
@@ -387,6 +400,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
             // A read with a figure or a reason in every field, checked in board::statistics::tests.
             board::statistics::STATISTICS => json!({"board":board}),
+            // The same, checked in board::mass::tests.
+            board::mass::BOARD_MASS => json!({"board":board}),
             board::placement_report::PLACEMENT_REPORT => {
                 // A read: both hosts give the same report or the same refusal, never a scope
                 // refusal. The reported figures are checked in board::placement_report::tests.
@@ -408,6 +423,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
+            sources::PART_PIN_MAP => json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"package":"0603"}),
             sources::REVIEW_PACKAGE_MAP => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
             sources::READ_SYMBOL => json!({"symbol":symbol.id()}),
             sources::PARSE_QUANTITY => json!({"quantity":"resistance","value":"100 mΩ"}),
@@ -417,6 +433,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             sources::PREVIEW_PIN_REMAP => json!({"item":remap_item,"pins":[{"unit":"main","object":"1","number":"7"}]}),
             sources::PREVIEW_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
+            sources::GENERATE_SYMBOL_FROM_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
             sources::GENERATE_LAND_PATTERN_FOOTPRINT => json!({
                 "input": {
                     "family": "chip",
@@ -568,6 +585,13 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 assert!(report.as_object_mut().and_then(|report| report.remove("token")).is_some_and(|token| token.is_string()));
             }
         }
+        if id == sources::GENERATE_SYMBOL_FROM_PIN_TABLE {
+            // Each session creates a fresh symbol. Only its authoring ID may differ.
+            for report in [&mut expected, &mut actual] {
+                assert!(report["item"]["id"].as_str().is_some_and(|id| id.starts_with("item-")));
+                report["item"]["id"] = json!("<new-symbol>");
+            }
+        }
         if matches!(id, clipboard_text::LABELS | clipboard_text::OUTLINE) {
             // These readers create a disposable project to build a fragment with its own IDs.
             assert!(actual["clipboard"].as_str().is_some_and(|text| !text.is_empty()), "{id}");
@@ -597,6 +621,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             assert_eq!(actual["wire_cleanup"]["after"]["bends"], 0);
             assert_eq!(actual["wire_cleanup"]["wires"].as_array().map(Vec::len), Some(1));
         }
+        if id == sources::PART_PIN_MAP {
+            assert_eq!(actual["rows"].as_array().map(Vec::len), Some(2));
+            assert_eq!(actual["rows"][0]["pads"], json!(["1"]));
+            assert_eq!(actual["unconnected_pads"], json!([]));
+        }
         if id == sources::PREVIEW_PIN_REMAP {
             assert_eq!(actual["changes"][0]["after"], "7");
             assert_eq!(actual["saved"], false);
@@ -606,6 +635,13 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             assert_eq!(actual["rows"].as_array().map(Vec::len), Some(1));
             assert_eq!(actual["findings"], json!([]));
             assert_eq!(actual["can_accept"], true);
+            assert_eq!(actual["created"], false);
+            assert_eq!(actual["saved"], false);
+        }
+        if id == sources::GENERATE_SYMBOL_FROM_PIN_TABLE {
+            assert_eq!(actual["findings"], json!([]));
+            assert_eq!(actual["draft"]["unit_order"], json!(["main"]));
+            assert_eq!(actual["draft"]["units"][0]["pins"].as_array().map(Vec::len), Some(1));
             assert_eq!(actual["created"], false);
             assert_eq!(actual["saved"], false);
         }
@@ -629,8 +665,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             // The closed outline drawing supplies the native board datum.
             assert_eq!(actual["features"].as_array().map(Vec::len), Some(1), "{actual}");
         }
-        // Assembly profile preview returns its data only via execute, including in MCP.
-        if id != PREVIEW_ASSEMBLY_PROFILE {
+        // Assembly profile preview and pair suggestions return data only via execute, including in MCP.
+        if id == nets::PROPOSE_PAIRS {
+            let result = reader.apply(id, &params).err().map(|error| error.code());
+            assert_eq!(result, Some(ErrorCode::Unavailable), "{id}");
+        } else if id != PREVIEW_ASSEMBLY_PROFILE {
             assert_eq!(reader.apply(id, &params).unwrap_or_else(|error| panic!("apply {id}: {error}")), revision, "{id}");
         }
     }

@@ -1,5 +1,8 @@
 //! Authored, board-side probe intent on physical pads and vias, independent of net assignment.
 pub mod choose;
+mod faces;
+
+pub use faces::ProbeFaces;
 
 use super::{Board, Pad};
 use crate::{CommandError, Session, schematic::PinNumber};

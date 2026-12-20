@@ -350,3 +350,33 @@ fn ties_and_review_comments_are_saved_together() {
     assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/79"), None));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }
+
+/// A capacitor accepted as too far can be waived. The waiver keeps the measured distance, and the
+/// finding counts again when the limit changes. A tie that cannot be checked cannot be waived.
+#[test]
+fn a_distance_can_be_waived_until_its_limit_changes() {
+    use crate::board::drc::waivers::WAIVE_FINDING;
+    let mut session = routed_fixture();
+    let ids = parts(&session);
+    let tie = json!({"capacitor":ids[1],"part":ids[2],"pins":["2"]});
+    apply(&mut session, EDIT, json!({"ties":[tie],"default_max_distance_nm":1_000_000})).unwrap();
+    let finding = |session: &Session, kind: &str| {
+        let report = session.check_design(&json!({})).unwrap();
+        report["violations"].as_array().unwrap().iter().find(|finding| finding["kind"] == kind).cloned()
+    };
+    let far = finding(&session, "decoupling_distance").unwrap();
+    assert_eq!(far["measure"], json!({"value":rows(&mut session)[0]["distance_nm"],"limit":1_000_000}));
+    let board = view(&session).target.board;
+    apply(&mut session, WAIVE_FINDING, json!({"board":board,"finding":far,"reason":"No room closer"})).unwrap();
+    assert!(finding(&session, "decoupling_distance").is_none());
+
+    apply(&mut session, EDIT, json!({"default_max_distance_nm":900_000})).unwrap();
+    assert!(finding(&session, "decoupling_distance").is_some());
+    let report = session.check_design(&json!({})).unwrap();
+    assert_eq!(report["stale_waivers"][0]["status"], "limit_changed");
+
+    let unusable = json!({"capacitor":ids[1],"part":ids[0],"pins":["2"]});
+    apply(&mut session, EDIT, json!({"ties":[unusable]})).unwrap();
+    let unavailable = finding(&session, "decoupling_unavailable").unwrap();
+    assert!(apply(&mut session, WAIVE_FINDING, json!({"board":board,"finding":unavailable,"reason":"No"})).is_err());
+}
