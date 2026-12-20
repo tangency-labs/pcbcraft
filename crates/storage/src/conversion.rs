@@ -105,6 +105,35 @@ pub(super) fn publish(destination: &Path, documents: Documents, encoding: Encodi
     }
 }
 
+/// Rename the complete folder `staged` to the unused `destination` in one step, refusing with
+/// [`std::io::ErrorKind::AlreadyExists`] rather than replacing a `destination` that exists,
+/// even an empty folder that appeared after an earlier check.
+///
+/// On Linux, Android and Apple systems the rename itself refuses an existing destination
+/// (`renameat2` with `RENAME_NOREPLACE`, or `renameatx_np` with `RENAME_EXCL`). A filesystem
+/// without that flag, and other Unix systems, fall back to a check before an ordinary rename,
+/// which leaves a short window in which an empty folder created by another program is
+/// replaced. On Windows a rename never replaces a folder, so the check only gives the error
+/// its usual kind. `staged` is left in place when the rename fails.
+pub fn publish_folder(staged: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::{
+            fs::{CWD, RenameFlags, renameat_with},
+            io::Errno,
+        };
+        match renameat_with(CWD, staged, CWD, destination, RenameFlags::NOREPLACE) {
+            // The filesystem or kernel does not offer the flag: use the fallback below.
+            Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
+            result => return result.map_err(Into::into),
+        }
+    }
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(staged, destination)
+}
+
 /// Install an already validated archive without re-encoding or replacing an existing file.
 pub(super) fn publish_archive(destination: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = destination.parent().ok_or("Archive destination has no parent")?;

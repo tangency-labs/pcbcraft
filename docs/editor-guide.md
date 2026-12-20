@@ -1721,6 +1721,8 @@ Desktop projects default to a folder containing separate project, schematic,
 board and saved symbol documents. **Save** keeps the opened form, and
 **File → Save As…** offers **Project folder…** and **Packed project (.pc)…**.
 Commit the folder to Git; use the archive to share the complete project.
+To combine two edited copies, such as two branches, use
+[`pcbcraft-cli merge`](automation/command-line-merge.md) instead of a text merge.
 
 [![Save Project As offers Project folder and Packed project (.pc).](book/images/save-as.png)](book/images/save-as.png)
 

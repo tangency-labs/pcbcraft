@@ -451,6 +451,16 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
     })
 }
 
+/// Whether a project of `format` claims the Simulation setup document through its
+/// `simulation_setup` field, true when present: `/75`, `/76`, `/78`, `/79` and `/80`. `/74` claims it without
+/// the field, and other formats cannot hold a setup.
+pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
+    matches!(
+        format,
+        CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT | DECOUPLING_PROJECT_FORMAT
+    )
+}
+
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
 /// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79` and `/80` do when their
 /// `simulation_setup` field is true.
@@ -462,15 +472,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
         simulation_setup: Option<bool>,
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
-        header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (matches!(
-                header.format.as_str(),
-                CLASS_THERMAL_PROJECT_FORMAT
-                    | ALTERNATES_PROJECT_FORMAT
-                    | PAGE_REFERENCE_PROJECT_FORMAT
-                    | COMMENT_PROJECT_FORMAT
-                    | DECOUPLING_PROJECT_FORMAT
-            ) && header.simulation_setup == Some(true))
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT || (simulation_setup_flagged(&header.format) && header.simulation_setup == Some(true))
     })
 }
 
@@ -2991,7 +2993,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         return Err("Project format 19 requires nonempty bounded no-connect intent.".into());
     }
     if let Some(path) = documents.keys().find(|path| !super::assets::is_asset_path(path) && !used.contains(*path)) {
-        return Err(format!("{path}: unexpected or unused project document"));
+        return Err(format!("{path}: {UNUSED_DOCUMENT}"));
     }
     let previous_format = project.format == PREVIOUS_PROJECT_FORMAT;
     let numeric_id_high_water = project.numeric_id_high_water;
@@ -3445,6 +3447,27 @@ fn check_project_field(format: &str, field: &str, required: bool, present: bool)
 fn parse<T: serde::de::DeserializeOwned>(documents: &Documents, path: &str) -> Result<T, String> {
     let bytes = documents.get(path).ok_or_else(|| format!("{path}: missing project document"))?;
     serde_json::from_slice(bytes).map_err(|error| format!("{path}: {error}"))
+}
+
+/// The end of the error for a document that nothing in the project reads, after its path and `: `.
+pub(crate) const UNUSED_DOCUMENT: &str = "unexpected or unused project document";
+
+/// The newest format this version reads of the kind of `format`: `pcbcraft-board/92` for any
+/// `pcbcraft-board/N`, say. `None` for a tag without a number or of another kind than the project,
+/// instances, sheet and board documents.
+pub(crate) fn newest_format(format: &str) -> Option<&'static str> {
+    let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
+    let newest = [ProjectDocument::NEWEST, InstancesDocument::NEWEST, SheetDocument::NEWEST, BoardDocument::NEWEST];
+    family(format).and_then(|wanted| newest.into_iter().find(|tag| family(tag).as_deref() == Some(wanted.as_str())))
+}
+
+/// The oldest format this version writes of the kind of `format`: the header of a project,
+/// instances, sheet or board document without any record that needs a later one. Formats below
+/// it are only read, some with an older vocabulary. `None` as for [`newest_format`].
+pub(crate) fn oldest_written_format(format: &str) -> Option<&'static str> {
+    let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
+    let oldest = [CURRENT_PROJECT_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_SHEET_FORMAT, CURRENT_BOARD_FORMAT];
+    family(format).and_then(|wanted| oldest.into_iter().find(|tag| family(tag).as_deref() == Some(wanted.as_str())))
 }
 
 /// Open the decoupling record: the default limit and, when there are ties, the start of their
