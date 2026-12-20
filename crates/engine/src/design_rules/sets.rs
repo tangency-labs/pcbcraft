@@ -62,6 +62,11 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
+    /// Replace the rule list in an import candidate without discarding its named sets.
+    pub(crate) fn replace_rules(&mut self, rules: Vec<Arc<Rule>>) {
+        self.rules = rules;
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.rules.is_empty() && self.sets.is_empty()
     }

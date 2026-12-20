@@ -1,5 +1,7 @@
 # Schematic keyboard shortcuts
 
+See [platform defaults and delivery limits](../shortcut-platforms.md) for the native and browser keys.
+
 This page inventories the schematic editor's current keyboard bindings and the
 application-level shortcuts that apply while a schematic view is focused. It is a
 record of observed behavior, not a policy: each entry describes what the key
@@ -65,7 +67,7 @@ here.
 | Ctrl+Shift+Z | Redo | Same as Ctrl+Y; never undoes |
 | Ctrl+A | Select all | Idle focused canvas; selects supported items on the current sheet and respects Selection filters |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste | Canvas owns input; uses the OS clipboard, so fields keep normal editing |
-| Ctrl+Alt+F | Find and replace | Idle focused schematic canvas; opens [Find and Replace](find-and-replace.md) |
+| Ctrl+Alt+F (desktop) | Find and replace | Idle focused schematic canvas; opens [Find and Replace](find-and-replace.md). In a browser use Capture → Modify → Find and Replace…; Ctrl+Alt with a letter is kept for AltGr text there |
 | Ctrl+Shift+V | Paste with options | Reference, named-net and original-position choices |
 | Ctrl+D | Duplicate | Duplicates the selection without replacing the clipboard |
 | N / Shift+N | Finer / coarser grid | Applies to the focused pane's snap spacing |
@@ -90,7 +92,7 @@ focus — still apply.
 | W | Draw wire | `begin_wire` resets the draft and replaces any active tool; click to place vertices |
 | T | Place text | `begin_text` clears the selection and opens the Place text form; **Place** then follows the pointer and a click places the note. See [text notes](sheet-text.md) |
 | L | Place local label | `begin_net_label` clears the selection and tool, then opens the net-label form for a wire-local name |
-| Ctrl+L | Place global label | Same path producing a project-wide net name |
+| Ctrl+L (desktop) | Place global label | In a browser use L and set Scope to Global; Ctrl/Cmd+L belongs to the address bar |
 | H | Place hierarchical label | `begin_hierarchy` replaces the tool with label placement; names a net exported to the parent sheet |
 | S | Place hierarchical sheet | Same path; draws a subsheet symbol on the canvas |
 

@@ -176,7 +176,7 @@ fn entries_reach_members_without_merging_nets() {
     let members: Vec<_> = reply["entries"].as_array().unwrap().iter().map(|entry| entry["member"].as_str().unwrap().to_owned()).collect();
     assert_eq!(members, ["D0", "D1", "D2", "D3"]);
     assert_eq!(reply["entries"][0]["id"], json!(entries[0]));
-    assert_eq!(s.project().unwrap().check_buses().total_findings, 0);
+    assert_eq!(s.project().unwrap().check_buses(&mut Default::default()).total_findings, 0);
 
     let with = s.project().unwrap().netlist().unwrap().netlist;
     let mut bare = (*s.snapshot().unwrap()).clone();
@@ -196,7 +196,7 @@ fn label_rename_drops_a_member() {
     let at = s.project().unwrap().net_labels().iter().find(|l| l.object_id() == label).unwrap().at;
     apply(&mut s, net_labels::SET, json!({"id":label,"name":"D[0..2]","style":"bus","x_nm":at.x_nm,"y_nm":at.y_nm}));
     assert_eq!(statuses(&mut s), ["connected", "connected", "connected", "not_member"]);
-    let report = s.project().unwrap().check_buses();
+    let report = s.project().unwrap().check_buses(&mut Default::default());
     assert_eq!(report.total_findings, 1);
     let finding = &report.findings[0];
     assert_eq!((finding.rule, finding.severity, finding.object.as_str()), ("bus_entry_not_member", "error", entries[3].as_str()));
@@ -218,7 +218,7 @@ fn conflicting_labels_are_reported_once() {
     assert_eq!(reply["groups"][0]["status"], "label_conflict");
     assert_eq!(reply["groups"][0]["members"], json!([]));
     assert!(statuses(&mut s).iter().all(|status| status == "bus_conflict"));
-    let report = s.project().unwrap().check_buses();
+    let report = s.project().unwrap().check_buses(&mut Default::default());
     assert_eq!(report.total_findings, 1);
     assert_eq!(report.findings[0].rule, "bus_label_conflict");
     assert_eq!(report.findings[0].names, [label, other.object_id()]);
@@ -231,13 +231,13 @@ fn unnamed_bus_is_one_warning() {
     apply(&mut s, net_labels::DELETE, json!({"id":label}));
     assert_eq!(inspect(&mut s)["groups"][0]["status"], "unnamed");
     assert!(statuses(&mut s).iter().all(|status| status == "bus_unnamed"));
-    let report = s.project().unwrap().check_buses();
+    let report = s.project().unwrap().check_buses(&mut Default::default());
     assert_eq!(report.findings.iter().map(|f| (f.rule, f.severity)).collect::<Vec<_>>(), [("bus_unnamed", "warning")]);
     let erc = erc::run(s.project().unwrap(), s.revision());
     assert_eq!(erc.bus().unwrap().total_findings, 1);
     assert_eq!(
         erc.rules.iter().map(|run| run.rule).collect::<Vec<_>>(),
-        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict"]
+        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "voltage_rating"]
     );
 }
 
@@ -260,7 +260,7 @@ fn entry_problems_have_their_own_rules() {
     assert_eq!(&statuses[base..], ["off_bus", "several_buses", "unconnected"].map(str::to_owned).as_slice(), "{statuses:?}");
     let reply = inspect(&mut s);
     assert_eq!(reply["groups"].as_array().unwrap().len(), 2, "the extension joins the main bus, the crossing bus does not");
-    let rules: Vec<_> = s.project().unwrap().check_buses().findings.iter().map(|f| f.rule).collect();
+    let rules: Vec<_> = s.project().unwrap().check_buses(&mut Default::default()).findings.iter().map(|f| f.rule).collect();
     assert_eq!(rules, ["bus_unnamed", "bus_entry_off_bus", "bus_entry_several_buses", "bus_entry_unconnected"]);
 }
 
@@ -279,7 +279,7 @@ fn unlabeled_and_ambiguous_entries() {
     let reply = inspect(&mut s);
     assert_eq!(reply["entries"][0]["status"], "ambiguous");
     assert_eq!(reply["entries"][0]["names"], json!(["D0", "D1"]));
-    let rules: Vec<_> = s.project().unwrap().check_buses().findings.iter().map(|f| f.rule).collect();
+    let rules: Vec<_> = s.project().unwrap().check_buses(&mut Default::default()).findings.iter().map(|f| f.rule).collect();
     assert!(rules.contains(&"bus_entry_unlabeled") && rules.contains(&"bus_entry_ambiguous"), "{rules:?}");
 }
 
@@ -378,7 +378,7 @@ fn an_entry_on_two_nets_is_not_connected() {
     assert_eq!(reply["entries"][0]["status"], "several_nets", "{reply}");
     assert_eq!(reply["entries"][0]["names"], json!(["D0", "X"]));
     assert!(reply["entries"][0].get("member").is_none(), "{reply}");
-    let rules: Vec<_> = s.project().unwrap().check_buses().findings.iter().map(|f| f.rule).collect();
+    let rules: Vec<_> = s.project().unwrap().check_buses(&mut Default::default()).findings.iter().map(|f| f.rule).collect();
     assert_eq!(rules, ["bus_entry_several_nets"]);
 }
 
@@ -551,4 +551,67 @@ fn pdf_draws_buses_and_entries() {
     assert_eq!(heavy(&s), before + 1);
     let after = String::from_utf8_lossy(&schematic_pdf::export(s.project().unwrap(), sheet).unwrap()).matches(" w\n").count();
     assert_eq!(after, plain + 2);
+}
+
+/// A bus finding is waived with its sheet. A new label on the bus changes what the entry misses.
+#[test]
+fn a_waived_bus_finding_names_its_sheet() {
+    let (mut s, label, entries) = fixture();
+    let at = s.project().unwrap().net_labels().iter().find(|l| l.object_id() == label).unwrap().at;
+    let rename = |s: &mut Session, name: &str| {
+        apply(s, net_labels::SET, json!({"id":label,"name":name,"style":"bus","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    };
+    rename(&mut s, "D[0..2]");
+    let key = format!("bus_entry_not_member/{}", entries[3]);
+    let waive = |s: &Session, finding: Value| json!({"finding":finding,"reason":"Spare","expected_revision":s.revision()});
+    let params = waive(&s, json!({"key":key}));
+    let refused = s.apply(crate::erc::waivers::WAIVE, &params).unwrap_err().to_string();
+    assert!(refused.contains("needs its sheet"), "{refused}");
+    let sheet = s.project().unwrap().check_buses(&mut Default::default()).findings[0].sheet.sheet;
+    let params = waive(&s, json!({"key":key,"sheet":sheet}));
+    s.apply(crate::erc::waivers::WAIVE, &params).unwrap();
+    let totals = |s: &Session| {
+        let report = crate::erc::run(s.project().unwrap(), s.revision());
+        (report.bus().unwrap().total_findings, report.waived.len(), report.stale_waivers.len())
+    };
+    assert_eq!(totals(&s), (0, 1, 0));
+    rename(&mut s, "D[0..1]");
+    assert_eq!(totals(&s), (2, 0, 1));
+}
+
+/// Wire names and bus members that join to the same text still give different waiver circuits
+/// when a name moves from one list to the other.
+#[test]
+fn a_bus_waiver_circuit_keeps_names_apart_from_members() {
+    let text = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+    let before = waiver_circuit(&text(&["D0", "D1"]), text(&["D2"]));
+    let after = waiver_circuit(&text(&["D0"]), text(&["D1", "D2"]));
+    assert_eq!(before[1..], after[1..], "the joined lists are the same");
+    let fingerprint = crate::erc::waivers::fingerprint;
+    assert_ne!(fingerprint(&before), fingerprint(&after));
+    assert_eq!(fingerprint(&before), fingerprint(&waiver_circuit(&text(&["D0", "D1"]), text(&["D2"]))));
+}
+
+/// A waiver of an entry off every bus depends on the names on its wire: renaming them makes the
+/// waiver stale as changed, although the finding lists no names.
+#[test]
+fn an_off_bus_entry_waiver_follows_its_wire_names() {
+    let (mut s, _, _) = fixture();
+    let (pin, at) = resistor(&mut s, 200 * G);
+    apply(&mut s, net_labels::ADD, json!({"name":"SPARE","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    let label = s.project().unwrap().net_labels().last().unwrap().object_id();
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":at.x_nm - 2 * G,"y_nm":-60 * G,"direction":"down_right"}));
+    let entry = s.project().unwrap().bus_entries().last().unwrap().object_id();
+    apply(&mut s, DRAW_WIRE, json!({"from":point(at.x_nm, -58 * G),"to":pin.inspect(),"bends":[]}));
+    let finding = s.project().unwrap().check_buses(&mut Default::default()).findings.into_iter().find(|f| f.object == entry).unwrap();
+    assert_eq!((finding.rule, finding.names.len()), ("bus_entry_off_bus", 0));
+    let params = json!({"finding":{"key":finding.key,"sheet":finding.sheet.sheet},"reason":"Spare","expected_revision":s.revision()});
+    s.apply(crate::erc::waivers::WAIVE, &params).unwrap();
+    let stale = |s: &Session| {
+        let report = crate::erc::run(s.project().unwrap(), s.revision());
+        (report.waived.len(), report.stale_waivers.iter().map(|stale| stale.status).collect::<Vec<_>>())
+    };
+    assert_eq!(stale(&s), (1, vec![]));
+    apply(&mut s, net_labels::SET, json!({"id":label,"name":"OTHER","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    assert_eq!(stale(&s), (0, vec![crate::erc::waivers::Stale::Changed]));
 }

@@ -12,6 +12,8 @@
 //! Pads, circular arcs and locked copper stay fixed. Each through-via move is checked on every
 //! copper layer. A via touching current filled copper of its own net stays fixed (see the
 //! `pours` module).
+//! In trace mode ([`trace()`]) the route follows a recorded pointer trace in 45° legs with mitred
+//! corners, walking round copper the trace crosses at the effective clearance.
 use super::clearance::ClearanceQuery;
 use crate::{CommandError, Session, schematic::Point};
 use serde::Serialize;
@@ -30,8 +32,10 @@ pub use shove::{FixedCopper, Mode, ShoveStats};
 pub(crate) use shove::{fixed_schema, valid_fixed};
 #[cfg(test)]
 mod tests;
+mod trace;
 mod walkaround;
 pub use preparation::{PlanningContext, PlanningJob};
+pub use trace::{trace, trace_guide};
 
 pub use posture::Posture;
 pub(in crate::board) use posture::elbow;
@@ -240,7 +244,8 @@ impl Session {
     /// explicit width must satisfy board and applicable class minimums. A given `expected_revision` that
     /// is not current gives a stale outcome instead of a plan. The default mode is walkaround;
     /// the default budget is 4,096 for walkaround or 65,536 for shove. Same-net merging is off
-    /// by default. The first fixed segment in gesture order supplies the original pickup.
+    /// by default. The first fixed segment in gesture order supplies the original pickup. A
+    /// `trace` of pointer samples between `from` and `to` plans in trace mode instead.
     pub(crate) fn route_plan_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -259,6 +264,7 @@ impl Session {
         let merge_same_net = params.get("merge_same_net").and_then(Value::as_bool).unwrap_or(false);
         let fixed: Vec<FixedCopper> = params.get("fixed").map(|_| field(params, "fixed")).transpose()?.unwrap_or_default();
         let origin = fixed.iter().find_map(FixedCopper::origin);
+        let trace: Option<Vec<Point>> = params.get("trace").map(|_| field(params, "trace")).transpose()?;
         let request = Request { mode, merge_same_net, fixed, head, target: goal, layer, origin, width_nm, posture, flipped, previous };
         let stale = params.get("expected_revision").is_some_and(|revision| revision.as_u64() != Some(self.revision()));
         let plan = if stale {
@@ -278,7 +284,10 @@ impl Session {
             }
         } else {
             let query = self.clearance_query_with_rules(target, &json!({}))?;
-            self.plan_route(&query, &request, budget, &|| false)?
+            match &trace {
+                Some(samples) => self.plan_trace(&query, &request, samples, budget, &|| false)?,
+                None => self.plan_route(&query, &request, budget, &|| false)?,
+            }
         };
         let mut result = json!({"revision":self.revision(),"route_plan":{
             "board":target.board,"layer":layer,"mode":mode,"merge_same_net":merge_same_net,"width_nm":width_nm,"posture":posture,"flipped":flipped,"budget":budget,

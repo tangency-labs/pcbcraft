@@ -77,8 +77,8 @@ pub struct Options {
     /// Remove filled islands that touch no pad, via or track of the zone's net.
     #[serde(default)]
     pub remove_unconnected_islands: bool,
-    /// Minimum copper width of the fill in nanometres; 0 (the default, omitted when saved)
-    /// keeps every feature. When set, the fill drops necks, slivers and spikes narrower than
+    /// Minimum copper width of the fill in nanometres; 0 (also when absent, and omitted when
+    /// saved) keeps every feature. When set, the fill drops necks, slivers and spikes narrower than
     /// this width, and islands with no part at least this wide.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_width_nm: i64,
@@ -115,6 +115,10 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 fn clearance<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
     i64::deserialize(de).map(Some)
 }
+/// Minimum width of a new zone's fill: the built-in minimum track width. Without one, a fill keeps
+/// slivers between clearances that nearly touch, which fabrication export refuses.
+pub const DEFAULT_MIN_WIDTH_NM: i64 = 150_000;
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -132,6 +136,12 @@ impl Default for Options {
     }
 }
 impl Options {
+    /// The settings of a zone created without any: the defaults with a minimum width of
+    /// [`DEFAULT_MIN_WIDTH_NM`]. An absent minimum width in saved or submitted settings is 0.
+    pub fn new_zone() -> Self {
+        Self { min_width_nm: DEFAULT_MIN_WIDTH_NM, ..Self::default() }
+    }
+
     /// Refuse unbounded/unsupported fill intent before a transaction can publish it. Both island
     /// area limits are bounded by [`MAX_ISLAND_AREA_NM2`], and the unconnected-island area limit
     /// must be zero while `remove_unconnected_islands` removes every unconnected island.
@@ -827,7 +837,7 @@ impl Session {
                         .map(|v| serde_json::from_value(v.clone()))
                         .transpose()
                         .map_err(|e| CommandError::InvalidParams(e.to_string()))?
-                        .unwrap_or_default(),
+                        .unwrap_or_else(Options::new_zone),
                 };
                 require_hatch_width(&next, params["board"].as_str(), z.options.hatch)?;
                 created =

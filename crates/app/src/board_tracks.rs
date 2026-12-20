@@ -310,6 +310,8 @@ pub(super) struct State {
     merge_same_net: bool,
     pub(super) drag_policy: DragPolicy,
     preview_target: Option<(Point, bool)>,
+    /// The end pad's centre that the previewed free point lies level with.
+    lined_up: Option<Point>,
     /// Last hovered route preview target and whether it snapped to copper, kept across pointer
     /// exit so clicking the status-bar Place next section button acts on that preview.
     last_preview: Option<(Point, bool)>,
@@ -403,6 +405,7 @@ impl Default for State {
             merge_same_net: false,
             drag_policy: DragPolicy::Route(Mode::Highlight),
             preview_target: None,
+            lined_up: None,
             last_preview: None,
             snap: None,
             snap_source: None,
@@ -972,6 +975,22 @@ impl State {
         self.draft.is_some() && !self.pair.tool && !self.via_tool && (draft_pointer(response).is_some() || self.next_section_hovered)
     }
 
+    /// The end pad's centre and the previewed point of a single track that lies level with it, while
+    /// [`paint_draft`] shows the dashed line between them: not with the pointer outside the canvas or
+    /// with the route menu open, nor while an arc around a circle is drawn or a clicked point awaits its
+    /// plan, as the pointer may have moved on from that point. The canvas then leaves out the airwire from the route's head to that pad.
+    pub(super) fn alignment(&self, response: &Response) -> Option<[Point; 2]> {
+        if self.draft.is_none()
+            || self.radius.active
+            || self.planning.committing()
+            || menu_anchor(response).is_some()
+            || draft_pointer(response).is_none()
+        {
+            return None;
+        }
+        Some([self.lined_up?, self.preview_target?.0])
+    }
+
     /// Current live route preview geometry for recomputing the routed net's MST ratsnest while
     /// routing. A blocked guide contributes neither a tail nor a pending via. With no fixed
     /// segment behind it, leave the accepted tree in place.
@@ -1066,9 +1085,25 @@ impl State {
     fn shift(&self) -> Option<(i64, i64)> {
         self.moving.as_ref().map(|moving| moving.offset).or(self.committed_move)
     }
+
+    /// Where the canvas draws `via`: where a drag or shove previews it, else where it is.
+    pub(super) fn shown_via(&self, via: &Via) -> Point {
+        if let Some(moved) = self.displacements().1.iter().find(|moved| moved.via == via.id) {
+            return moved.at;
+        }
+        match self.shift().filter(|_| self.selected.contains(&via.id)) {
+            Some((dx, dy)) => Point { x_nm: via.at.x_nm.saturating_add(dx), y_nm: via.at.y_nm.saturating_add(dy) },
+            None => via.at,
+        }
+    }
 }
 
 impl State {
+    /// The previewed point and the end pad's centre it is level with.
+    #[cfg(test)]
+    pub(crate) fn lined_up_for_test(&self) -> (Option<Point>, Option<Point>) {
+        (self.preview_target.map(|(at, _)| at), self.lined_up)
+    }
     /// A retained contact cannot survive an edit, reopen or input-owner replacement.
     fn sync_snap_source(&mut self, source: Option<ViewInput>) {
         if self.last_route_head.as_ref().is_some_and(|(captured, _, _)| Some(*captured) != source) {
@@ -1323,6 +1358,42 @@ fn route_target(
         );
     }
     (grid_target(pointer, camera, rect, snap_to_grid), None)
+}
+
+/// The target of the next click: [`route_target`], with a free point of a route in progress moved onto
+/// the horizontal or vertical line through the centre of a pad it can end on when the pointer is within
+/// [`SNAP_PX`] of that line, so the track runs straight into the pad. Also returns that centre. Held
+/// Ctrl, a pane with snapping off and copper under the pointer leave the target as it is.
+fn draft_target(
+    draft: Option<&Draft>,
+    pointer: Pos2,
+    camera: &Camera,
+    rect: Rect,
+    view: BoardView<'_>,
+    (layer, snap_to_grid): (&str, bool),
+) -> ((Point, Option<RouteContact>), Option<Point>) {
+    let (at, contact) = route_target(pointer, camera, rect, view, layer, snap_to_grid, draft.is_none());
+    if contact.is_some() || !snap_to_grid || !camera.snap_enabled() {
+        return ((at, contact), None);
+    }
+    let Some(centre) = draft.and_then(|draft| end_pad(draft, pointer, camera, rect, view, layer)) else { return ((at, None), None) };
+    let (aligned, (level, upright)) = pair::to_middles(pointer, camera, rect, at, (&[], &[centre]));
+    ((aligned, None), (level || upright).then_some(centre))
+}
+
+/// The centre of the visible pad nearest the pointer that a route started on a pad can end on: one of
+/// the same net with copper on `layer`, other than its start. `None` for a route that started on a
+/// track, a via or a pad without a net.
+fn end_pad(draft: &Draft, pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, layer: &str) -> Option<Point> {
+    let Some(RouteContact::Pad { membership: Some(net), footprint: from, number: start, .. }) = &draft.contact else { return None };
+    let layer = Uuid::try_parse(layer).ok()?;
+    let distance = |point: Point| camera.screen(point, rect).distance(pointer);
+    view.footprints()
+        .flat_map(|footprint| footprint.pads.into_iter().map(move |pad| (footprint.id.clone(), pad)))
+        .filter(|(footprint, pad)| pad.net_membership == Some(*net) && (footprint != from || pad.number != *start))
+        .filter_map(|(_, pad)| pad.contact_on(layer))
+        .filter(|centre| rect.contains(camera.screen(*centre, rect)))
+        .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
 }
 
 /// The KiCad-style two-leg posture from `a` to `b`: one straight run along the major axis and one
@@ -1925,7 +1996,7 @@ pub(super) fn interact(
         if (next_section || action == Some(RouteAction::NextSection)) && state.draft.is_some() {
             let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
             if let Some(pointer) = pointer {
-                let candidate = route_target(pointer, camera, rect, view, layer, snap_to_grid, false);
+                let candidate = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid)).0;
                 let (at, contact) = state.snap_target(candidate, pointer, camera, rect, layer);
                 state.preview_target = Some((at, contact.is_some()));
                 state.last_preview = Some((at, contact.is_some()));
@@ -1960,7 +2031,7 @@ pub(super) fn interact(
             && next != draft.layer
         {
             let layer = draft.layer.clone();
-            let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, false);
+            let candidate = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid)).0;
             let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
             state.preview_target = Some((at, contact.is_some()));
             let bend = state.bend();
@@ -1994,7 +2065,7 @@ pub(super) fn interact(
         {
             // The menu was opened on the canvas preview. Use the same target and
             // validation as a finishing click before adopting any displacements.
-            let candidate = route_target(pointer, camera, rect, view, layer, snap_to_grid, false);
+            let candidate = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid)).0;
             let (at, _) = state.snap_target(candidate, pointer, camera, rect, layer);
             if let Some(draft) = &state.draft
                 && draft.points.last() != Some(&at)
@@ -2036,7 +2107,7 @@ pub(super) fn interact(
         if action.is_some() || !place {
             return out;
         }
-        let (at, contact) = route_target(pointer, camera, rect, view, layer, snap_to_grid, state.draft.is_none());
+        let ((at, contact), _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid));
         let (at, contact) = state.snap_target((at, contact), pointer, camera, rect, layer);
         match state.draft.take() {
             None => match state.new_draft(view, source, layer, at, contact) {
@@ -2906,6 +2977,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     if !state.radius.active {
         state.preview_target = None;
+        state.lined_up = None;
     }
     let rect = response.rect;
     let Some(draft) = &state.draft else {
@@ -2915,9 +2987,10 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|p| rect.contains(*p)) {
             let layer = draft.layer.clone();
             let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
-            let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, false);
+            let (candidate, middle) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid));
             let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
             state.preview_target = Some((at, contact.is_some()));
+            state.lined_up = middle.filter(|_| contact.is_none());
             state.last_preview = Some((at, contact.is_some()));
             if let Some(draft) = &state.draft {
                 state.planning.request(draft, view.target, at, state.bend(), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), None);
@@ -3216,6 +3289,9 @@ pub(super) fn paint_draft(
     if menu_anchor.is_none()
         && let Some((pointer, at, contacted)) = cursor_target
     {
+        if let Some(points) = state.alignment(response) {
+            pcbcraft_chrome::board::drawing_alignment(painter, points.map(|point| camera.screen(point, rect)));
+        }
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(at, rect), contacted);
         state.note.paint(painter, pointer);

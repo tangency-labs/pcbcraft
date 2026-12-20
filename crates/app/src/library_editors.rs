@@ -409,7 +409,7 @@ impl Editors {
                 entry
             })
             .collect();
-        json!({"part_documents":self.parts.iter().map(|(id, doc)|json!({"document":id,"state":doc.session.inspect(),"pending_fields":doc.pending,"source":doc.source})).collect::<Vec<_>>(),"active":self.active,"file_operation":self.busy(),"publication":self.publisher.inspect(),"pin_remap":pin_remap,"notice":self.notice,"documents":documents})
+        json!({"part_documents":self.parts.iter().map(|(id, doc)|json!({"document":id,"state":doc.session.inspect(),"pending_fields":doc.pending,"pin_map_review":doc.pin_map_review(),"source":doc.source})).collect::<Vec<_>>(),"active":self.active,"file_operation":self.busy(),"publication":self.publisher.inspect(),"pin_remap":pin_remap,"notice":self.notice,"documents":documents})
     }
     /// Admit a validated item with fresh runtime identity; duplicate portable IDs never replace
     /// unsaved open documents. Opening files and forks use this same ownership boundary.
@@ -610,12 +610,16 @@ impl Document {
     /// Validate a shared transaction and invalidate cached forms/tools after an effective edit.
     /// Only an unchanged RemapPins transaction preserves UI state; legacy no-op actions still
     /// invalidate their cached forms/tools. Selecting a unit clears primitive selection rather
-    /// than treating its existing objects as inserts.
+    /// than treating its existing objects as inserts. Generating a symbol from a pin table
+    /// replaces every object with a fresh ID, so it clears primitive and vertex selections in
+    /// every pane of the document while preserving other panes' navigation and unapplied fields.
     fn execute(&mut self, revision: u64, action: Action) -> Result<(), String> {
         if self.pending() {
             return Err("Apply or reset the property fields before editing the document.".into());
         }
-        let selecting_unit = matches!(&action, Action::SelectUnit { .. } | Action::AddUnit { .. });
+        let history = matches!(&action, Action::Undo | Action::Redo);
+        let replaces_every_object = matches!(&action, Action::GenerateFromPinTable { .. });
+        let clears_selection = replaces_every_object || matches!(&action, Action::SelectUnit { .. } | Action::AddUnit { .. });
         let remapping = matches!(&action, Action::RemapPins { .. });
         let transforming = matches!(&action, Action::Transform { .. });
         let previous_selected = self.selected;
@@ -630,7 +634,7 @@ impl Document {
         }
         let inserted: std::collections::BTreeSet<_> = next.objects.keys().filter(|id| !old.objects.contains_key(id)).copied().collect();
         self.selection.retain(|id| next.objects.contains_key(id));
-        if selecting_unit {
+        if clears_selection {
             self.selection.clear();
         } else if !inserted.is_empty() {
             self.selection = inserted;
@@ -646,6 +650,9 @@ impl Document {
             self.selected_vertex = None;
         }
         self.remap_selected_vertex_after(&old, transforming);
+        if replaces_every_object || history {
+            self.reconcile_retained_selections(&next, replaces_every_object);
+        }
         self.error = None;
         Ok(())
     }
@@ -1990,6 +1997,9 @@ impl PcbApp {
         let (target, kind, body) = if let Some(doc) = self.library_editors.parts.get(&id) {
             if doc.has_unapplied() {
                 return Err("Apply or reset part fields before saving.".into());
+            }
+            if doc.has_pending_pin_map() {
+                return Err("Apply or cancel the pending pin-map remap before saving.".into());
             }
             let record = doc.session.record();
             (doc.local.as_ref(), record.kind(), serde_json::to_value(record).map_err(|e| e.to_string())?)

@@ -564,6 +564,7 @@ fn data_name(data: BoardData) -> &'static str {
         BoardData::Setup => "layers and stackup",
         BoardData::Rules => "design rules",
         BoardData::MatchingGroups => "length-matching groups",
+        BoardData::Waivers => "waived findings",
         BoardData::PourKeepouts => "pour keepouts",
         BoardData::ViaProtection => "via protection",
         BoardData::SilkscreenStyle => "silkscreen style",

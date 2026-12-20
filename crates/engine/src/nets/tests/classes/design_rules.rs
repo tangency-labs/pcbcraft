@@ -44,6 +44,55 @@ fn specificity_beats_priority_for_each_pair_and_uses_current_bindings() {
 }
 
 #[test]
+fn rule_set_round_trip_keeps_net_scope_and_refuses_an_unresolved_destination() {
+    use crate::rule_set::{EXPORT, IMPORT, PREVIEW, RuleSet};
+
+    let (mut s, pins) = circuit(4, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    connect(&mut s, &pins[2], &pins[3]);
+    let net = promote(&mut s, &pins[0]);
+    let other = promote(&mut s, &pins[2]);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let export = |s: &mut Session| s.execute(EXPORT, &json!({"name":"Shared rules"})).unwrap()["rule_set"].clone();
+    assert_eq!(export(&mut s)["format"], "pcbcraft-rule-set/1");
+    add(&mut s, &json!({"boards":[board],"nets":[net]}), 1, true, true);
+    let document = export(&mut s);
+    assert_eq!(document["format"], "pcbcraft-rule-set/2");
+    let set = RuleSet::decode(&serde_json::to_vec(&document).unwrap()).unwrap();
+    assert_eq!(RuleSet::decode(&set.encode().unwrap()).unwrap(), set);
+    let mut mislabeled = document.clone();
+    mislabeled["format"] = json!(crate::rule_set::FORMAT);
+    assert!(RuleSet::decode(&serde_json::to_vec(&mislabeled).unwrap()).is_err());
+
+    apply(&mut s, "edit.undo", json!({}));
+    assert!(s.project().unwrap().design_rules().is_empty());
+    let review = s.execute(PREVIEW, &json!({"document":document})).unwrap();
+    assert!(review["acceptance"].is_string());
+    apply(&mut s, IMPORT, json!({"document":document,"acceptance":review["acceptance"]}));
+    assert_eq!(export(&mut s), document);
+    for id in [net, other] {
+        let query = json!({"resolve":{"board":board,"net":id,"kind":"clearance_nm","mode":"live"}});
+        assert_eq!(s.execute(INSPECT, &query).unwrap()["winner"].is_object(), id == net);
+    }
+
+    let (mut destination, _) = circuit(2, true);
+    let before = destination.snapshot().unwrap();
+    let revision = destination.revision();
+    let refused = destination.execute(PREVIEW, &json!({"document":document})).unwrap();
+    assert!(refused["acceptance"].is_null());
+    let missing = &refused["unresolved"][0];
+    assert_eq!(missing["field"], "scope.nets");
+    assert_eq!(missing["reference"], json!(net));
+    assert_eq!(missing["name"], "Gap");
+    assert!(missing["message"].as_str().unwrap().contains(&net.to_string()));
+    let params = json!({"document":document,"expected_revision":revision,"acceptance":review["acceptance"]});
+    let error = destination.apply(IMPORT, &params).unwrap_err();
+    assert!(error.to_string().contains(&net.to_string()), "{error}");
+    assert_eq!(destination.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+}
+
+#[test]
 fn unrelated_paste_preserves_net_rule_and_winner_after_reopen() {
     let (mut s, pins) = circuit(3, true);
     connect(&mut s, &pins[0], &pins[1]);

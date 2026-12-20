@@ -751,6 +751,7 @@ fn board_format_23_carries_zone_outlines() {
             crate::board::zones::ADD_ZONE,
             json!({
                 "layer":layer,
+                "options":crate::board::zones::Options::default(),
                 "points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}],
                 "target":{"kind":"derived","anchor":anchor}
             }),
