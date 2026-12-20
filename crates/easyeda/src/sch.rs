@@ -334,10 +334,12 @@ pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
             other => *page.unsupported.entry(other.to_owned()).or_default() += 1,
         }
     }
-    // A live `LINE` whose `WIRE` row is gone would otherwise vanish without trace (and skip the
-    // geometry checks), so name the group and refuse.
-    if let Some(group) = pieces.keys().next() {
-        return Err(Error::InvalidRecord(format!("wire segment group {group:?} has no live WIRE row")));
+    // A `LINE` whose `WIRE` row is gone has no owner: EasyEDA Pro keeps such leftovers in saved
+    // files after a wire is deleted. They are not wires of this page, so they are counted and
+    // reported as left out instead of refusing the page.
+    let orphans: usize = pieces.values().map(Vec::len).sum();
+    if orphans > 0 {
+        page.unsupported.insert("LINE (wire segment without a live WIRE row)".into(), orphans);
     }
     Ok(page)
 }
@@ -385,6 +387,29 @@ mod tests {
         assert!(matches!(part.graphics[0], SymbolGraphic::Rect { filled: false, .. }));
         assert!(matches!(part.graphics[1], SymbolGraphic::Poly { closed: false, .. }));
         assert_eq!(part.unsupported.get("IMAGE"), Some(&1));
+    }
+
+    /// Wire segments whose `WIRE` row is gone (left behind by EasyEDA Pro after a deletion) are
+    /// counted as left out and do not refuse the page or join another wire.
+    #[test]
+    fn wire_segments_without_a_wire_row_are_reported_not_refused() {
+        let page = concat!(
+            r#"{"type":"DOCHEAD","ticket":1}||{"docType":"SCH_PAGE","uuid":"page"}|"#,
+            "\n",
+            r#"{"type":"WIRE","ticket":2,"id":"w1"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":3,"id":"l1"}||{"lineGroup":"w1","startX":0,"startY":0,"endX":10,"endY":0}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":4,"id":"l2"}||{"lineGroup":"gone","startX":0,"startY":5,"endX":10,"endY":5}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":5,"id":"l3"}||{"lineGroup":"gone","startX":10,"startY":5,"endX":10,"endY":9}|"#,
+            "\n",
+        );
+        let project = read_epru(page).unwrap();
+        let page = page_document(&project.documents[0]).unwrap();
+        assert_eq!(page.wires.len(), 1);
+        assert_eq!(page.wires[0].pieces.len(), 1);
+        assert_eq!(page.unsupported.get("LINE (wire segment without a live WIRE row)"), Some(&2));
     }
 
     /// Many distinct part ids keep first-seen order, and a mistyped wire group is refused.

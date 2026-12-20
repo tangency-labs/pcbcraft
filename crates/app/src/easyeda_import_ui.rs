@@ -81,10 +81,21 @@ impl PcbApp {
         let dismissed = shell::dialog(ctx, "easyeda_import", title, |ui| {
             match &status {
                 Status::Loading => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Waiting for the file picker or import to finish.");
-                    });
+                    // A bar once the import knows its size; until then, the picker or reading the file.
+                    match self.files.easyeda_progress.as_ref().and_then(|progress| progress.fraction()) {
+                        Some(fraction) => {
+                            ui.label("Converting the EasyEDA project…");
+                            ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Waiting for the file picker or the import to start.");
+                            });
+                            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                    }
                     if let Some(error) = &self.message {
                         ui.label(shell::error(error.as_str()));
                     }

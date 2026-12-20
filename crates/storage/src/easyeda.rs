@@ -34,6 +34,11 @@ fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 /// The format and project name come from the name the user supplied, before any link is
 /// resolved; the resolved path is used only to read the file, which must be a regular file.
 pub fn import_project(source: &Path) -> Result<Imported, String> {
+    import_project_with_progress(source, &pcbcraft_engine::easyeda_import::Progress::default())
+}
+
+/// [`import_project`], counting the conversion's steps into `progress` for a caller that shows it.
+pub fn import_project_with_progress(source: &Path, progress: &pcbcraft_engine::easyeda_import::Progress) -> Result<Imported, String> {
     let archive = source.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epro2"));
     if !archive && !source.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epru")) {
         return Err(format!("{}: select an EasyEDA Pro .epru or .epro2 file", source.display()));
@@ -45,14 +50,14 @@ pub fn import_project(source: &Path) -> Result<Imported, String> {
         if bytes.len() as u64 > MAX_EPRO2_BYTES {
             return Err(format!("{}: EasyEDA archive exceeds {} MiB", source.display(), MAX_EPRO2_BYTES >> 20));
         }
-        pcbcraft_engine::easyeda_import::import_archive(&name, &bytes).map_err(|error| error.to_string())
+        pcbcraft_engine::easyeda_import::import_archive_with_progress(&name, &bytes, progress).map_err(|error| error.to_string())
     } else {
         let bytes = read_regular(&resolved, MAX_EPRU_BYTES)?;
         if bytes.len() as u64 > MAX_EPRU_BYTES {
             return Err(format!("{}: EasyEDA row database exceeds {} MiB", source.display(), MAX_EPRU_BYTES >> 20));
         }
         let text = String::from_utf8(bytes).map_err(|_| format!("{}: EasyEDA row database is not UTF-8 text", source.display()))?;
-        pcbcraft_engine::easyeda_import::import_standalone(&name, &text).map_err(|error| error.to_string())
+        pcbcraft_engine::easyeda_import::import_standalone_with_progress(&name, &text, progress).map_err(|error| error.to_string())
     }
 }
 

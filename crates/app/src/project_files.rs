@@ -158,6 +158,8 @@ pub(super) struct ProjectFiles {
     pub(super) kicad_import_schematic: Option<std::path::PathBuf>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) easyeda_import_source: Option<std::path::PathBuf>,
+    /// How far the running EasyEDA import has come; the dialog polls it for its progress bar.
+    pub(super) easyeda_progress: Option<pcbcraft_engine::easyeda_import::Progress>,
 }
 
 /// A save waiting for a test to say how the person answered the picker.
@@ -781,6 +783,8 @@ impl ProjectFiles {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
         let ctx = ctx.clone();
+        let progress = pcbcraft_engine::easyeda_import::Progress::default();
+        self.easyeda_progress = Some(progress.clone());
         let destination = match &input {
             EasyedaInput::Picker => None,
             EasyedaInput::Paths { source } => Some(source.display().to_string()),
@@ -807,7 +811,7 @@ impl ProjectFiles {
                     if cancelled.load(Ordering::Relaxed) {
                         return Ok(Outcome::Cancelled);
                     }
-                    pcbcraft_storage::easyeda::import_project(&path)
+                    pcbcraft_storage::easyeda::import_project_with_progress(&path, &progress)
                         .map(|data| Outcome::EasyEDAImported { data })
                         .map_err(|error| format!("Could not import {}: {error}", path.display()))
                 })();

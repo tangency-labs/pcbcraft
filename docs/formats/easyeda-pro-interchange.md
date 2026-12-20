@@ -15,10 +15,16 @@ archives. This page is the entry point; each direction has its own contract.
 - **Reader is independent.** `crates/easyeda` decodes the files and knows nothing of
   the native model. The engine converts; storage writes; the CLI, desktop app and MCP
   only call them.
-- **Refuse, don't guess.** Data that would change connectivity, copper or an exact
-  fabrication feature, or whose meaning is not confirmed, refuses the whole
-  operation with addressed reasons and publishes or writes nothing partial.
-  Everything else that is left out or approximated is listed in the report.
+- **Import what can be imported, report the rest.** An import never fails as a whole
+  because one item can't be represented. That item (a footprint and the components
+  that use it, a pad, a track, a wire page, a symbol) is left out and listed in the
+  report as `left out: ...` with the reason. Only failures that can't be tied to one
+  item (an unreadable file, an unsupported layer stack, or a board that fails native
+  validation as a whole) refuse the import.
+- **Export refuses, doesn't guess.** Data that would change connectivity, copper or an
+  exact fabrication feature, or whose meaning is not confirmed, refuses the whole
+  export with addressed reasons and writes nothing partial. Everything else that is
+  left out or approximated is listed in the report.
 - **Read-only inputs, new outputs.** Imports never modify the source. Exports never
   overwrite an existing file. A failed CLI import can leave a destination to verify or
   recover; see [CLI project creation and recovery](easyeda-pro-reader.md#cli-project-creation-and-recovery).

@@ -197,16 +197,43 @@ soldering/floating), additional PCB documents, board fills and text on
 non-silkscreen technical layers, unmapped board artwork, and missing default
 expansion rules.
 
-The whole import is refused with addressed reasons when data that would change
-connectivity, copper or an exact supported fabrication feature cannot be
-represented: unsupported pads (polygon, special layer-specific shapes, non-normal
+An item that cannot be represented exactly is left out and listed in the report
+as `left out: <reason>`; the rest of the board or schematic still imports. This
+covers a refused footprint (its placed components are left out too, each named),
+a component, a standalone pad, track, via, arc or outline piece, a symbol, a wire
+page and the wire-contact cases below. Wire segments whose `WIRE` row is gone
+(leftovers of a deleted wire) are counted as left out. A plated round hole with
+no annular ring (pad no larger than the hole) becomes a non-plated mechanical
+hole and the report says its plating is not kept. A pad-hole offset under 0.02 mil
+(0.5 µm), which EasyEDA writes as drawing noise, is treated as centered and reported; a
+larger offset leaves that pad out. A pad that can't be represented is left out by itself
+and reported with its footprint; a footprint with no usable pad is left out with its components.
+
+Also converted instead of refused:
+
+- **Polygon pads** become native polygon lands relative to the pad center, flattened to
+  chords within 10 µm and, above 32 points, simplified by at most 25 µm (reported). Pads
+  on the opposite copper layer are still left out.
+- **Multi-layer (layer 12) fills** are holes through the board: each closed contour is drawn on
+  the outline layer, where the native outline reads a contour inside the board as a cutout.
+  A rotated rectangle contour is left out.
+- **Wire names** that no power or net port carries become local net labels at a wire end. A
+  name EasyEDA wrote as a zero-length wire on a pin is labeled at that point.
+
+The desktop import shows a progress bar once conversion starts, counting components placed
+and wire routes drawn. Only failures that cannot be
+tied to one item refuse the whole import: an unreadable document, an unsupported
+layer stack, a paper-size overflow, or an invalid native validation result.
+The reasons below are the ones that now appear as `left out:` lines unless noted.
+
+Data that would change connectivity, copper or an exact supported fabrication feature
+and cannot be represented: unsupported pads (polygon, special layer-specific shapes, non-normal
 function, opposite-layer footprint pads, offset holes, non-round hole shapes,
 unsupported pad layers), invalid component identities or duplicate/missing
 footprints, footprint primitives on copper layers, unsupported board copper
-polylines/arcs/fills/slots/cutouts, plated holes without an annular ring, board
+polylines/arcs/fills/slots/cutouts, board
 outline lines that cannot be represented, fractional/unsupported stack
-configurations, and invalid native validation results. A refused import publishes
-no partial project.
+configurations, and invalid native validation results.
 
 Also refused, because the native format cannot hold them exactly:
 

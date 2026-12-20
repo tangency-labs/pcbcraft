@@ -459,6 +459,8 @@ struct Builder {
     library: String,
     high: u64,
     digests: BTreeMap<String, Value>,
+    /// Counts the import's steps for whoever shows its progress.
+    progress: super::Progress,
 }
 
 /// Wrap a command error with what the import was doing.
@@ -490,7 +492,7 @@ impl Builder {
 }
 
 /// Import the schematic pages of an EasyEDA project as a new native project.
-pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, CommandError> {
+pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Progress) -> Result<Imported, CommandError> {
     let mut report = Report::default();
     let mut refusals = Refusals::default();
     let mut symbols = BTreeMap::<String, SymbolDocument>::new();
@@ -502,10 +504,10 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
                 Ok(symbol) => {
                     let uuid = symbol.uuid.clone();
                     if symbols.insert(uuid.clone(), symbol).is_some() {
-                        refusals.add(format!("symbol {uuid} appears in two SYMBOL documents; which one a component uses is unknown"));
+                        refusals.skip(format!("symbol {uuid} appears in two SYMBOL documents; which one a component uses is unknown"));
                     }
                 }
-                Err(error) => refusals.add(format!("symbol {}: {error}", document.uuid)),
+                Err(error) => refusals.skip(format!("symbol {}: {error}", document.uuid)),
             },
             "DEVICE" => {
                 if let Ok(device) = pcb_reader::device_document(document) {
@@ -514,14 +516,14 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
             }
             "SCH_PAGE" => match sch::page_document(document) {
                 Ok(page) => pages.push(page),
-                Err(error) => refusals.add(format!("schematic page {}: {error}", document.uuid)),
+                Err(error) => refusals.skip(format!("schematic page {}: {error}", document.uuid)),
             },
             "PCB" | "FOOTPRINT" => {}
             "SCH" | "BLOB" | "PANEL" | "PANEL_LIB" | "CBB" => {}
             other => report.note(&format!("EasyEDA documents of type {other:?} left out")),
         }
     }
-    refusals.check(super::SCHEMATIC_REFUSED, &report)?;
+    refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
     if pages.is_empty() {
         return Err(CommandError::InvalidParams("The EasyEDA Pro project contains no schematic page.".into()));
     }
@@ -543,7 +545,7 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
     for page in &pages {
         for component in &page.components {
             let Some(symbol_uuid) = symbol_uuid(component, &by_part) else {
-                refusals.add(format!(
+                refusals.skip(format!(
                     "component {} on page {:?} names no symbol, and no single symbol has part {}",
                     component.id, page.title, component.part_id
                 ));
@@ -554,11 +556,11 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
                 continue;
             }
             let Some(document) = symbols.get(&symbol_uuid) else {
-                refusals.add(format!("component {} on page {:?}: symbol {symbol_uuid} is missing", component.id, page.title));
+                refusals.skip(format!("component {} on page {:?}: symbol {symbol_uuid} is missing", component.id, page.title));
                 continue;
             };
             let Some(part) = document.parts.iter().find(|part| part.id == component.part_id) else {
-                refusals.add(format!(
+                refusals.skip(format!(
                     "component {} on page {:?}: part {} is missing from symbol {:?}",
                     component.id, page.title, component.part_id, document.title
                 ));
@@ -574,24 +576,21 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
                 Ok(symbol) => {
                     converted.insert(key, symbol);
                 }
-                Err(why) => refusals.add(format!("symbol `{}`: {why}", document.title)),
+                Err(why) => refusals.skip(format!("symbol `{}`: {why}", document.title)),
             }
         }
     }
-    refusals.check(super::SCHEMATIC_REFUSED, &report)?;
+    refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
 
     for page in &pages {
         check_wire_pieces(page)?;
     }
+    // A wire's name with no port to carry it becomes a local net label on that wire, so the
+    // net keeps its name.
+    let mut wire_names: Vec<Vec<(String, String)>> = Vec::new();
     for page in &pages {
         let ports = page_ports(page, &converted, &by_part, &symbols);
-        for (wire, net) in lost_wire_names(page, &ports) {
-            refusals.add(format!(
-                "page {:?}: wire {wire} is named {:?}, but no power or net port with that name is connected to it; the name would be lost",
-                page.title,
-                net.chars().take(64).collect::<String>()
-            ));
-        }
+        wire_names.push(lost_wire_names(page, &ports));
     }
     let layouts = pages.iter().map(|page| page_layout(page, &converted, &by_part, &symbols)).collect::<Result<Vec<_>, _>>()?;
     for (page, layout) in pages.iter().zip(&layouts) {
@@ -599,9 +598,12 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
             refusals.add(format!("page {:?}: its content is larger than the largest paper (A0) a sheet can take", page.title));
         }
     }
-    refusals.check(super::SCHEMATIC_REFUSED, &report)?;
+    refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
 
     let mut builder = start(name, &converted)?;
+    // One step per component placed and per wire piece, an upper bound on the routes drawn.
+    progress.set_total(pages.iter().map(|page| page.components.len() + page.wires.iter().map(|wire| wire.pieces.len()).sum::<usize>()).sum());
+    builder.progress = progress.clone();
     let mut references = BTreeSet::new();
     let mut targets = Vec::new();
     for (index, title) in sheet_titles(&pages, &mut report).iter().enumerate() {
@@ -638,9 +640,9 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
     }
     for (index, page) in pages.iter().enumerate() {
         builder.sheet = targets[index];
-        wire_page(&mut builder, page, &placed[index], shifts[index], &mut refusals, &mut report)?;
+        wire_page(&mut builder, page, &placed[index], shifts[index], &wire_names[index], &mut refusals, &mut report)?;
     }
-    refusals.check(super::SCHEMATIC_REFUSED, &report)?;
+    refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
     Ok(Imported { project, report })
 }
@@ -884,9 +886,9 @@ fn start(name: &str, converted: &BTreeMap<VariantKey, Converted>) -> Result<Buil
             refusals.add(format!("symbol {}: {why}", symbol.id));
         }
     }
-    refusals.check(super::SCHEMATIC_REFUSED, &Report::default())?;
+    refusals.check(super::SCHEMATIC_REFUSED, &mut Report::default())?;
     let sheet = session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?.sheet_target();
-    Ok(Builder { session, sheet, library, high: 0, digests })
+    Ok(Builder { session, sheet, library, high: 0, digests, progress: super::Progress::default() })
 }
 
 impl Builder {
@@ -1067,12 +1069,12 @@ fn place_components(
         }
         let rotation = component.rotation.rem_euclid(360.0);
         if rotation.fract() != 0.0 || ![0.0, 90.0, 180.0, 270.0].contains(&rotation) {
-            refusals.add(format!("component {} is turned {} degrees; only quarter turns are imported", component.id, component.rotation));
+            refusals.skip(format!("component {} is turned {} degrees; only quarter turns are imported", component.id, component.rotation));
             continue;
         }
         let turns = rotation as i64;
         if component.mirror && turns % 180 != 0 {
-            refusals.add(format!("component {} is mirrored and turned a quarter; the order of the two isn't known", component.id));
+            refusals.skip(format!("component {} is mirrored and turned a quarter; the order of the two isn't known", component.id));
             continue;
         }
         let at = point_of(component.x, component.y, shift)?;
@@ -1086,7 +1088,7 @@ fn place_components(
             match net_name(component, part_of(symbols, &symbol_uuid, component)) {
                 Some(net) if crate::schematic::check_value(&net).is_ok() => params["value"] = json!(net),
                 _ => {
-                    refusals.add(format!(
+                    refusals.skip(format!(
                         "component {} on page {:?}: its net name is missing, or isn't 1 to {} characters on one line without surrounding spaces",
                         component.id,
                         page.title,
@@ -1108,6 +1110,7 @@ fn place_components(
             }
         }
         builder.apply(PLACE_SYMBOL, params, &format!("placing component {}", component.id))?;
+        builder.progress.advance();
         let project = builder.project()?;
         let native = newest(project.symbols(), |s| s.ordinal, builder.high)
             .ok_or_else(|| step("placing a symbol")(CommandError::NotFound("symbol".into())))?;
@@ -1194,6 +1197,7 @@ fn wire_page(
     page: &PageDocument,
     placed: &[Placed],
     shift: (i64, i64),
+    names: &[(String, String)],
     refusals: &mut Refusals,
     report: &mut Report,
 ) -> Result<(), CommandError> {
@@ -1208,7 +1212,7 @@ fn wire_page(
         Ok(segments) => segments,
         Err(diagonal) => {
             for (a, b) in diagonal.iter().take(8) {
-                refusals.add(format!(
+                refusals.skip(format!(
                     "page {:?}: a diagonal wire from ({:.2}, {:.2}) to ({:.2}, {:.2}) mm can't be drawn",
                     page.title,
                     a.x_nm as f64 / 1e6,
@@ -1234,7 +1238,7 @@ fn wire_page(
     for p in placed {
         for ((terminal, source), (_, native)) in p.source_pins.iter().zip(&p.pins) {
             if ends.contains(source) != ends.contains(native) || (ends.contains(source) && source != native) {
-                refusals.add(format!(
+                refusals.skip(format!(
                     "page {:?}: pin {terminal} of symbol {} is at ({:.2}, {:.2}) mm in the EasyEDA source and at ({:.2}, {:.2}) mm on the placed sheet, but the wire-end contacts differ; the contact cannot be represented exactly",
                     page.title,
                     crate::schematic::symbol_id(p.symbol),
@@ -1257,7 +1261,7 @@ fn wire_page(
         };
         if !ends.contains(at) && segments.iter().any(inside) {
             let what = if here.iter().any(|(_, _, power)| *power) { "a power or net port" } else { "a pin" };
-            refusals.add(format!(
+            refusals.skip(format!(
                 "page {:?}: {what} at ({:.2}, {:.2}) mm sits on the middle of a wire, which would join it to that wire",
                 page.title,
                 at.x_nm as f64 / 1e6,
@@ -1280,6 +1284,7 @@ fn wire_page(
             .collect();
         let bends: Vec<Value> = route.bends.iter().map(|b| json!({"x_nm": b.x_nm, "y_nm": b.y_nm})).collect();
         builder.apply(DRAW_WIRE, json!({"from": anchors[0], "to": anchors[1], "bends": bends, "auto_heal": false}), "drawing a wire")?;
+        builder.progress.advance();
         let project = builder.project()?;
         let wire = newest(project.wires(), crate::schematic::Wire::ordinal, builder.high)
             .ok_or_else(|| step("drawing a wire")(CommandError::NotFound("wire".into())))?;
@@ -1306,7 +1311,7 @@ fn wire_page(
     }
     for (at, (sources, symbols)) in &native_sources {
         if sources.len() > 1 && symbols.len() > 1 {
-            refusals.add(format!(
+            refusals.skip(format!(
                 "page {:?}: pins of multiple symbols meet at ({:.2}, {:.2}) mm on the placed sheet but not at one point in the EasyEDA source; rounding would join them, so the contact cannot be represented exactly",
                 page.title,
                 at.x_nm as f64 / 1e6,
@@ -1316,7 +1321,7 @@ fn wire_page(
     }
     for (source, (natives, symbols)) in &source_natives {
         if natives.len() > 1 && symbols.len() > 1 {
-            refusals.add(format!(
+            refusals.skip(format!(
                 "page {:?}: pins of multiple symbols meet at ({:.2}, {:.2}) mm in the EasyEDA source but not at one point on the placed sheet; rounding would separate them, so the contact cannot be represented exactly",
                 page.title,
                 source.x_nm as f64 / 1e6,
@@ -1338,10 +1343,51 @@ fn wire_page(
             }
         }
     }
-    let loose = ends.iter().filter(|end| !pins_at.contains_key(end) && !junctions.contains_key(end)).count();
-    let _ = loose;
-    let _ = report;
+    place_wire_name_labels(builder, page, shift, names, &ends, refusals, report);
     Ok(())
+}
+
+/// Place a local net label for each wire name no port carries, at an end of that wire.
+///
+/// `names` holds `(wire id, net name)`; `ends` the drawn wire ends on the sheet. A name that
+/// can't be placed (no usable end, the per-sheet label limit, or a name the label command
+/// refuses) is left out and reported with its wire, so the net is unnamed but still connected.
+fn place_wire_name_labels(
+    builder: &mut Builder,
+    page: &PageDocument,
+    shift: (i64, i64),
+    names: &[(String, String)],
+    ends: &BTreeSet<Point>,
+    refusals: &mut Refusals,
+    report: &mut Report,
+) {
+    let mut placed = 0usize;
+    for (wire_id, net) in names {
+        let clipped: String = net.chars().take(64).collect();
+        // EasyEDA writes a name sitting on a pin as a zero-length wire; its point is where the
+        // label goes, and the label touches whatever is there. Otherwise use a wire end.
+        let at = page.wires.iter().find(|wire| &wire.id == wire_id).and_then(|wire| {
+            let end =
+                wire.pieces.iter().flat_map(|(a, b)| [*a, *b]).filter_map(|(x, y)| point_of(x, y, shift).ok()).find(|point| ends.contains(point));
+            end.or_else(|| wire.pieces.iter().filter(|(a, b)| a == b).find_map(|(a, _)| point_of(a.0, a.1, shift).ok()))
+        });
+        let outcome = match at {
+            Some(at) if placed < crate::net_labels::MAX_LABELS => builder
+                .apply(
+                    crate::net_labels::ADD,
+                    json!({"name": net.trim(), "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "rotation": 0}),
+                    "placing a net label",
+                )
+                .map_err(|error| error.to_string()),
+            Some(_) => Err(format!("a sheet takes at most {} net labels", crate::net_labels::MAX_LABELS)),
+            None => Err("the wire has no end to put the label on".to_owned()),
+        };
+        match outcome {
+            Ok(()) => placed += 1,
+            Err(why) => refusals.skip(format!("page {:?}: wire {wire_id} is named {clipped:?}; the name is left out: {why}", page.title)),
+        }
+    }
+    report.add("EasyEDA wire names placed as local net labels", placed);
 }
 
 #[cfg(test)]
@@ -1349,6 +1395,14 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::super::import_standalone;
     use std::collections::BTreeSet;
+
+    /// The refusal text, or the import report's lines when the item was left out and the rest imported.
+    fn outcome(result: Result<crate::easyeda_import::Imported, crate::CommandError>) -> String {
+        match result {
+            Err(error) => error.to_string(),
+            Ok(imported) => imported.report.notes().map(|(what, count)| format!("{what} ({count}x)")).collect::<Vec<_>>().join("\n"),
+        }
+    }
 
     /// A two-pin resistor symbol and a one-pin ground symbol that names its own net.
     const SYMBOLS: &str = concat!(
@@ -1503,8 +1557,8 @@ mod tests {
             r#"{"type":"LINE","ticket":51,"id":"l9"}||{"lineGroup":"w9","startX":0,"startY":0,"endX":10,"endY":10}|"#,
             "\n",
         ));
-        let error = import_standalone("Demo", &text).unwrap_err().to_string();
-        assert!(error.contains("schematic can't be imported exactly") && error.contains("diagonal wire"), "{error}");
+        let error = outcome(import_standalone("Demo", &text));
+        assert!(error.contains("left out: ") && error.contains("diagonal wire"), "{error}");
     }
 
     #[test]
@@ -1513,14 +1567,14 @@ mod tests {
             r#""partId":"R.1","x":160,"y":100,"rotation":0,"isMirror":false"#,
             r#""partId":"R.1","x":160,"y":100,"rotation":90,"isMirror":true"#,
         );
-        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &text));
         assert!(error.contains("mirrored and turned a quarter"), "{error}");
     }
 
     #[test]
     fn a_component_with_no_symbol_is_refused() {
         let text = page("").replace(r#""parentId":"c1","key":"Symbol","value":"sym-res""#, r#""parentId":"c1","key":"Symbol","value":"missing""#);
-        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &text));
         assert!(error.contains("symbol missing is missing"), "{error}");
     }
 
@@ -1606,7 +1660,7 @@ mod tests {
     fn a_power_net_name_the_native_value_would_change_is_refused() {
         let long = "N".repeat(70);
         let text = page("").replace(r#""key":"Global Net Name","value":"GND""#, &format!(r#""key":"Global Net Name","value":"{long}""#));
-        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &text));
         assert!(error.contains("net name"), "{error}");
     }
 
@@ -1626,7 +1680,7 @@ mod tests {
             ));
             extra.push('\n');
         }
-        let error = import_standalone("Demo", &page(&extra)).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &page(&extra)));
         assert!(error.contains("wire pieces"), "{error}");
     }
 
@@ -1638,7 +1692,7 @@ mod tests {
             r#"{"type":"ATTR","ticket":51,"id":"w9n"}||{"parentId":"w9","key":"NET","value":"SIG"}|"#,
             "\n",
         );
-        let error = import_standalone("Demo", &page(extra)).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &page(extra)));
         assert!(error.contains("wire w9") && error.contains("SIG"), "{error}");
     }
 
@@ -1658,14 +1712,14 @@ mod tests {
             r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":100,"endX":140,"endY":100}|"#,
             r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":300.000004,"endX":140,"endY":300.000004}|"#,
         );
-        let error = import_standalone("Demo", &removed).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &removed));
         assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
         // A wire end at the native terminal rounds from source as no contact, creating one natively.
         let created = rounded_pin.replace(
             r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":100,"endX":140,"endY":100}|"#,
             r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":300.000006,"endX":140,"endY":300.000006}|"#,
         );
-        let error = import_standalone("Demo", &created).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &created));
         assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
         // Wire ends at both the source and native points touch different wires and must not pass.
         let mut both = removed.clone();
@@ -1675,7 +1729,7 @@ mod tests {
             r#"{"type":"LINE","ticket":46,"id":"l3"}||{"lineGroup":"w3","startX":160,"startY":300.000006,"endX":120,"endY":300.000006}|"#,
             "\n",
         ));
-        let error = import_standalone("Demo", &both).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &both));
         assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
     }
 
@@ -1695,14 +1749,14 @@ mod tests {
                 r#"{"type":"COMPONENT","ticket":35,"id":"c2"}||{"partId":"R.1","x":140,"y":300.000006,"rotation":0,"isMirror":false}|"#,
             );
         // R1.2 and R2.1 share a native point but have different source points.
-        let error = import_standalone("Demo", &rounded).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &rounded));
         assert!(error.contains("rounding would join them") && error.contains("contact cannot be represented"), "{error}");
         // R1.2 and R2.1 share a source point but round to different native points.
         let separated = rounded.replace(
             r#"{"type":"PIN","ticket":4,"id":"p1"}||{"partId":"R.1","x":-20,"y":0,"length":10,"rotation":0}|"#,
             r#"{"type":"PIN","ticket":4,"id":"p1"}||{"partId":"R.1","x":-20,"y":-0.000002,"length":10,"rotation":0}|"#,
         );
-        let error = import_standalone("Demo", &separated).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &separated));
         assert!(error.contains("rounding would separate them") && error.contains("contact cannot be represented"), "{error}");
     }
 
@@ -1713,7 +1767,7 @@ mod tests {
             r#"{"type":"DOCHEAD","ticket":20}||{"docType":"SYMBOL","uuid":"sym-gnd"}|"#,
             1,
         );
-        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &text));
         assert!(error.contains("sym-gnd") && error.contains("two SYMBOL documents"), "{error}");
     }
 
@@ -1738,7 +1792,7 @@ mod tests {
             r#"{"type":"ATTR","ticket":9001,"id":"cbs"}||{"parentId":"cb","key":"Symbol","value":"sym-big"}|"#,
             "\n",
         );
-        let error = import_standalone("Demo", &(symbol + &page(extra))).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &(symbol + &page(extra))));
         assert!(error.contains("1100 pins"), "{error}");
     }
 
@@ -1754,13 +1808,11 @@ mod tests {
                 ),
             )
         };
-        let error = import_standalone("Demo", &named("w1", 42, "SIG")).unwrap_err().to_string();
-        assert!(error.contains("wire w1") && error.contains("SIG"), "{error}");
-        let error = import_standalone("Demo", &named("w1", 42, "GND")).unwrap_err().to_string();
-        assert!(
-            error.contains("wire w1") && error.contains("GND") && error.contains("connected"),
-            "a GND port on another net must not count: {error}"
-        );
+        // A name no port carries becomes a local net label on its wire instead of being lost.
+        let report = outcome(import_standalone("Demo", &named("w1", 42, "SIG")));
+        assert!(report.contains("wire names placed as local net labels (1x)") && !report.contains("left out: page"), "{report}");
+        let report = outcome(import_standalone("Demo", &named("w1", 42, "GND")));
+        assert!(report.contains("wire names placed as local net labels (1x)"), "a GND port on another net must not count: {report}");
         import_standalone("Demo", &named("w2", 44, "GND")).unwrap();
         import_standalone("Demo", &named("w1", 42, "$1N5")).unwrap();
     }
@@ -1893,7 +1945,7 @@ mod tests {
             r#"{"type":"LINE","ticket":73,"id":"l7"}||{"lineGroup":"w7","startX":250,"startY":300,"endX":350,"endY":300}|"#,
             "\n",
         ));
-        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &text));
         assert!(error.contains("a pin at") && error.contains("middle of a wire"), "{error}");
     }
 
@@ -1909,7 +1961,7 @@ mod tests {
             r#"{"type":"LINE","ticket":73,"id":"l7"}||{"lineGroup":"w7","startX":280,"startY":300,"endX":320,"endY":300}|"#,
             "\n",
         ));
-        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        let error = outcome(import_standalone("Demo", &text));
         assert!(error.contains("middle of a wire"), "{error}");
     }
 
