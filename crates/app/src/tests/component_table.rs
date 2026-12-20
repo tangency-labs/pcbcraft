@@ -45,10 +45,10 @@ fn editor() -> Harness<'static, PcbApp> {
     h
 }
 
-/// Open the table from Analyze > Reports, where the sibling review tools live.
+/// Open the Modify menu on the schematic's Capture ribbon.
 fn open(h: &mut Harness<'_, PcbApp>) {
-    click(h, "Analyze");
-    click(h, "Review and edit component fields in a table");
+    click(h, "Capture");
+    click_ribbon(h, "Review and edit component fields in a table", "Modify", "Edit Component Fields");
 }
 
 /// Click a table row by its reference, with real modifier state for Shift and Ctrl.
@@ -237,6 +237,66 @@ fn fill_and_replace_keep_optional_field_whitespace() {
     assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some(" ACME2 "));
 }
 
+/// A secondary click on the range endpoint keeps the anchor and uses the clicked column,
+/// even if the grouped field picker points elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn selected_cell_menu_previews_fill_and_set_without_reselecting() {
+    use super::assembly_export::live_click;
+
+    let mut h = editor();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    let rows = h.state().session.project().unwrap().component_rows();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        "part.set_fields",
+        &json!({"edits":[
+            {"component":rows[0].component,"value":"1.23k"}, {"component":rows[1].component,"value":"2.34k"}
+        ],"expected_revision":revision}),
+    );
+    h.run();
+    let before = bytes(&h);
+    open(&mut h);
+    row(&mut h, "1.23k", Modifiers::NONE);
+    row(&mut h, "2.34k", Modifiers::SHIFT);
+    for action in ["fill", "set"] {
+        field(&mut h, "Manufacturer");
+        let pos = h.get_by_label("2.34k").rect().center();
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run();
+        h.get_by_label("5 components · 5 shown · 2 selected");
+        live_click(&mut h, &format!("component_table:{}/value:menu:{action}", rows[1].component));
+        let expected = if action == "set" {
+            h.event(egui::Event::Text("3k".into()));
+            h.run();
+            h.key_press(Key::Enter);
+            h.run();
+            h.get_by_label("2 field changes on 2 components");
+            "3k"
+        } else {
+            h.get_by_label("1 field changes on 1 components");
+            assert_eq!(h.query_all_by_label("1.23k").count(), 2);
+            "1.23k"
+        };
+        assert_eq!(bytes(&h), before);
+        click(&mut h, "Apply");
+        let edited = h.state().session.project().unwrap().component_rows();
+        assert_eq!(edited[0].value, expected);
+        assert_eq!(edited[1].value, expected);
+        assert_eq!(edited[2].value, rows[2].value);
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(bytes(&h), before);
+    }
+}
+
 /// Named clicks select an idle cell, then focus the two replacement inputs independently.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -254,6 +314,15 @@ fn named_cell_and_replacement_targets_edit_the_chosen_column() {
     let cell = format!("component_table/{}/field:manufacturer", part.component);
     let find = "dialog:component_table:find";
     let replace = "dialog:component_table:replace";
+    let toggle = "dialog:component_table:toggle_replace";
+    live_click(&mut h, toggle);
+    assert!(h.query_by_label("Find").is_none());
+    h.get_by_label("Find and Replace · All shown rows (5), regardless of selection");
+    live_click(&mut h, toggle);
+    let y = h.get_by_label("Find").rect().center().y;
+    for label in ["Replace with", "Preview replacements in shown rows"] {
+        assert!((h.get_by_label(label).rect().center().y - y).abs() <= 1., "{label} is misaligned");
+    }
     for name in [cell.as_str(), find, replace] {
         let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":name})).unwrap();
         assert!(handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == name && item["enabled"] == true), "{handles}");
@@ -296,6 +365,7 @@ fn replacement_scope_updates_on_the_filter_input_frame() {
     h.event(egui::Event::Text("R2".into()));
     h.step();
     h.get_by_label("5 components · 1 shown · 0 selected");
+    h.get_by_label("Find and Replace · All shown rows (1), regardless of selection");
     click(&mut h, "Preview replacements in shown rows");
     h.get_by_label("1 field changes on 1 components");
     click(&mut h, "Apply");
