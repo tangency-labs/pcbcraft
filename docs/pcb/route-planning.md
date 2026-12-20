@@ -638,7 +638,7 @@ route, and the command turns it into two coupled tracks and checks them.
   footprint has several lands with the same number on the route's layer, add `at` to the pad, a
   point on the copper of the land you mean: `{"footprint": "footprint-1", "pad": "2", "at":
   {"x_nm": 5525000, "y_nm": 5000000}}`. Without it, preview and commit refuse the number and list
-  a point for each land. On the canvas, the land you click is the one used.
+  a point for each of the first eight lands. On the canvas, the land you click is the one used.
 - **Layer changes.** `layer_changes` lists centerline vertices, after the first and in
   increasing order, where both tracks change copper layer, in the same `{"at", "layer"}` form
   as [`pcb.add_tracks`](#command): the route starts on `layer` and continues on each change's

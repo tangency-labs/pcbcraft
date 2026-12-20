@@ -117,6 +117,8 @@ impl Candidates {
         Self::collect(view, layer, |net, pad| !pad.repeated && allowed(net, pad))
     }
 
+    /// The lands that a track on `layer` can end on and whose net and pad `allowed` accepts, in the
+    /// order of their net membership, as [`Self::nearest`] needs.
     fn collect(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
         let mut pads = Vec::new();
         for footprint in view.footprints() {
@@ -478,10 +480,11 @@ pub(super) fn distance2(a: Point, b: Point) -> i128 {
 }
 
 /// The pad with copper on `layer` under the pointer, or else the pad whose contact point is nearest within the
-/// snap radius. Pad copper actually under the pointer wins, as for single-track routing.
+/// snap radius. Pad copper actually under the pointer wins, as for single-track routing, and where
+/// lands overlap, the one whose contact point is nearest.
 pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, layer: Uuid) -> Option<Hit> {
     let free = camera.unsnapped(pointer, rect);
-    let mut best: Option<(f32, Hit)> = None;
+    let mut best: Option<((bool, f32), Hit)> = None;
     for footprint in view.footprints() {
         for (land, pad) in lands(&footprint, layer) {
             let over = land.copper_land_on(layer).is_some_and(|land| {
@@ -489,7 +492,7 @@ pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView
                 egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free)
             });
             let distance = camera.screen(pad.center, rect).distance(pointer);
-            let rank = if over { 0. } else { distance };
+            let rank = (!over, distance);
             if (over || distance <= SNAP_PX) && best.as_ref().is_none_or(|(nearest, _)| rank < *nearest) {
                 let hit = Hit { pad, membership: land.net_membership, over };
                 best = Some((rank, hit));

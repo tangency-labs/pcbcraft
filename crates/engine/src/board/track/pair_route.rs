@@ -366,8 +366,10 @@ fn obstacle(
 fn measured(candidate: &Project, board: Uuid, target: &Value, member: &Member) -> Value {
     let mut query = json!({"board": board, "target": target});
     if let Some((_, end)) = &member.end {
-        query["from"] = member.start.1.clone();
-        query["to"] = end.clone();
+        // The query addresses pads by number alone, without the point that names one land.
+        let pad = |address: &Value| json!({"footprint": address["footprint"], "pad": address["pad"]});
+        query["from"] = pad(&member.start.1);
+        query["to"] = pad(end);
     }
     match route_length::measure_routes(candidate, &query) {
         Ok(report) => {

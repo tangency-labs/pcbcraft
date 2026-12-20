@@ -741,6 +741,10 @@ fn a_point_names_one_of_several_lands() {
             // Anywhere on the copper will do; the track still meets the land at its contact point.
             params[parameter]["at"] = json!(p(land.x_nm + 50_000, land.y_nm));
             let reply = route(&mut f.s, params.clone()).unwrap();
+            for member in ["positive", "negative"] {
+                let routed = &reply["route_pair"][member]["routed"];
+                assert!(routed["net_length_nm"].is_i64() && routed["error"].is_null(), "{member}: {routed}");
+            }
             let track = points(&reply, "negative");
             assert_eq!(if member == 0 { track.first() } else { track.last() }, Some(&land));
         }
