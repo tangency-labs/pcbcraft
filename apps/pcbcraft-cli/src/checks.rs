@@ -228,7 +228,7 @@ pub fn export(project: &Path, recipe: &OsStr, output: &Path) -> Result<(), Strin
 /// the file leaves out. The shared `pcb.export_easyeda_pro` command runs in a read-only session;
 /// its refusal says which footprint or pad cannot be written exactly, and nothing is written then.
 pub fn export_easyeda(project: &Path, output: &Path) -> Result<(), String> {
-    let (mut session, folder) = open(project)?;
+    let (mut session, folder) = open(&crate::resolve_folder_input(project)?)?;
     let destination = NewOutput::bind(output, folder.as_ref(), "export output")?;
     let reply = session.execute(EXPORT_EASYEDA_PRO, &json!({})).map_err(|error| error.to_string())?;
     let export = &reply["easyeda_pro"];

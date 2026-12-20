@@ -779,7 +779,9 @@ fn import_easyeda(source: &Path, destination: &Path) -> Result<(), String> {
 /// without a lock and never changed. What was left out is printed.
 fn export_easyeda_schematic(project: &Path, destination: &Path) -> Result<(), String> {
     // The folder root lets the export refuse a destination inside the project's own folder.
-    let (project, folder) = pcbcraft_storage::preview_with_folder_root(project)?;
+    let resolved = resolve_folder_input(project)?;
+    let (project, folder) =
+        pcbcraft_storage::preview_with_folder_root(&resolved).map_err(|error| format!("could not open {}: {error}", project.display()))?;
     let report = pcbcraft_storage::easyeda::export_schematic_outside(&project, destination, folder.as_ref())?;
     report_import("EasyEDA Pro schematic", destination, report.notes())
 }
@@ -907,6 +909,17 @@ fn open_for_edit(path: &Path) -> Result<Opened, String> {
 enum Loaded {
     Netlist(Box<Netlist>),
     Project(usize),
+}
+
+/// A project input with a folder resolved to its canonical path. A folder may be named without a
+/// file name, such as `.` or `..`, which the preview reader cannot place; a file is returned as
+/// given. Errors name the path as the caller wrote it.
+pub(crate) fn resolve_folder_input(path: &Path) -> Result<PathBuf, String> {
+    if path.is_dir() {
+        std::fs::canonicalize(path).map_err(|error| format!("could not open {}: {error}", path.display()))
+    } else {
+        Ok(path.to_path_buf())
+    }
 }
 
 /// Read one comparison input. A folder, a `.pc` package or a file named `project.json` is a

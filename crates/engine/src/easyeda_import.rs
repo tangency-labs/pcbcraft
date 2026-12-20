@@ -497,6 +497,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     let mut local_pad_nets: Vec<(u64, String, String)> = Vec::new();
     // Net already assigned to a placed footprint's pad, for conflict checks without rescanning.
     let mut assigned_pad_nets: BTreeMap<(u64, String), String> = BTreeMap::new();
+    // Pads whose source rows name different nets: none of those nets is assigned, so file order
+    // doesn't decide connectivity.
+    let mut disputed_pads: BTreeSet<(u64, String)> = BTreeSet::new();
     // Resolve component attributes and referenced footprint documents.
     let mut attrs_by_parent = BTreeMap::<String, BTreeMap<String, Attr>>::new();
     for attr in &board_doc.attrs {
@@ -729,9 +732,16 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
                     imported.report.note(&format!("left out: component {designator:?}: net assignments to pads that were left out of its footprint"));
                     continue;
                 };
+                if disputed_pads.contains(&(next_id, native_number.clone())) {
+                    continue;
+                }
                 if let Some(previous) = assigned_pad_nets.get(&(next_id, native_number.clone())) {
                     if previous != net_name {
-                        refusals.skip(format!("component {designator:?}: pad {native_number} has conflicting nets {previous:?} and {net_name:?}"));
+                        refusals.skip(format!(
+                            "component {designator:?}: pad {native_number} has conflicting nets {previous:?} and {net_name:?}; neither is assigned"
+                        ));
+                        local_pad_nets.retain(|(id, number, _)| !(*id == next_id && *number == native_number));
+                        disputed_pads.insert((next_id, native_number));
                     }
                     continue;
                 }
@@ -3089,6 +3099,23 @@ mod tests {
         );
         let error = outcome(import_standalone("Dup", &text));
         assert!(error.contains("duplicate footprint UUID"), "{error}");
+    }
+
+    #[test]
+    fn a_pad_with_conflicting_net_rows_gets_neither_net() {
+        let conflicting = PLACED_FOOTPRINT.replace(
+            r#"{"type":"DOCHEAD","ticket":10}"#,
+            concat!(
+                r#"{"type":"PAD_NET","ticket":6,"id":"[\"PAD_NET\",\"comp1\",\"1\",\"other\"]"}||{"padNet":"OTHER"}|"#,
+                "\n",
+                r#"{"type":"DOCHEAD","ticket":10}"#
+            ),
+        );
+        let imported = import_standalone("Conflict", &conflicting).unwrap();
+        let report = outcome(Ok(imported));
+        assert!(report.contains("conflicting nets") && report.contains("neither is assigned"), "{report}");
+        let single = outcome(import_standalone("Single", PLACED_FOOTPRINT));
+        assert!(!single.contains("conflicting nets"), "{single}");
     }
 
     #[test]

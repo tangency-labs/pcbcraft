@@ -139,15 +139,17 @@ hands over only the finished project.
   A name EasyEDA wrote as a zero-length wire on a pin is labeled at that point. A label is
   skipped, and the name listed as `left out:`, when the sheet already has 256 net labels, the
   native label command refuses the name, or the run has no usable point; the net then stays
-  connected but unnamed.
+  unnamed, and separate runs that relied on that name to be one net may stay apart, so check
+  the net's connectivity as well as its name. Names are worked out on the wires that are drawn:
+  a wire left out for a pin on its middle, and a diagonal piece, carry no label.
 - **Wires**: horizontal and vertical wires, split where another wire ends on them and
   joined at pins that meet a wire end. A source wire end that touches a pin is refused when
   the rounded wire endpoint and the native placed terminal differ, because the contact
   cannot be preserved exactly. A pin under the middle of a wire does not connect in EasyEDA
   and the native wire would connect it, so the wire through that pin is left out. Pins of two
-  parts at one point connect without a wire only when rounding neither creates nor removes that
-  contact. A contact that rounding moves is reported, but the placed symbols and drawn wires stay,
-  so check those nets in the imported sheet.
+  parts at one point connect without a wire. Rounding to native units can join pins the source
+  kept apart or separate pins it joined; such a contact is reported, but the placed symbols
+  and drawn wires stay, so check the reported contacts and those nets in the imported sheet.
 
 Left out and reported: sheet frames and title blocks (symbols with no pins), page text,
 graphics, images and other page records, symbol primitives with no counterpart, and text
@@ -245,14 +247,17 @@ polylines/arcs/fills/slots/cutouts, board
 outline lines that cannot be represented, fractional/unsupported stack
 configurations, and invalid native validation results.
 
-Also refused, because the native format cannot hold them exactly:
+Also left out, because the native format cannot hold them exactly. Each appears as a
+`left out:` line and does not block an otherwise valid import:
 
 - a fractional pad or placement rotation (whole degrees only; slot axes keep
   millidegree precision);
 - layer-12 (slot/cutout) lines, arcs and polylines, as for fills;
 - a cubic curve in the board outline (circular arcs stay exact; cubic edges on
   decorative layers become chords within 10 µm and are reported);
-- a `PAD_NET` row with a net for a component that does not exist.
+- a `PAD_NET` row with a net for a component that does not exist;
+- a pad whose rows name different nets: neither net is assigned, so file order does not
+  decide connectivity.
 
 A schematic `LINE` segment group whose `WIRE` row is gone is counted as left out. Two
 `FOOTPRINT` documents with one UUID are not kept, and the components that name that UUID are

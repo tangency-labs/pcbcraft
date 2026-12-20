@@ -599,11 +599,7 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     }
     // A wire's name with no port to carry it becomes a local net label on that wire, so the
     // net keeps its name.
-    let mut wire_names: Vec<Vec<LostName>> = Vec::new();
-    for page in &pages {
-        let ports = page_ports(page, &converted, &by_part, &symbols);
-        wire_names.push(lost_wire_names(page, &ports));
-    }
+    let port_sets: Vec<BTreeSet<(String, Point)>> = pages.iter().map(|page| page_ports(page, &converted, &by_part, &symbols)).collect();
     let layouts = pages.iter().map(|page| page_layout(page, &converted, &by_part, &symbols)).collect::<Result<Vec<_>, _>>()?;
     for (page, layout) in pages.iter().zip(&layouts) {
         if !layout.holds {
@@ -651,7 +647,7 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     }
     for (index, page) in pages.iter().enumerate() {
         builder.sheet = targets[index];
-        wire_page(&mut builder, page, &placed[index], shifts[index], &wire_names[index], &mut refusals, &mut report)?;
+        wire_page(&mut builder, page, &placed[index], shifts[index], &port_sets[index], &mut refusals, &mut report)?;
     }
     refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
@@ -714,15 +710,34 @@ type LostName = (String, String, Vec<Point>);
 /// a matching port elsewhere on the page doesn't count. Pieces connect where they share an end
 /// or one's end lies on another; a wire group made of several unconnected runs needs a port on
 /// every run, and a named wire with no pieces has no run to carry its name. Automatic names
-/// (starting with `$`) are never refused. A page with a diagonal wire or an unusable coordinate
-/// reports nothing here: those are refused with their own reason.
-fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>) -> Vec<LostName> {
+/// (starting with `$`) are never refused. A page with an unusable coordinate reports nothing
+/// here: that is refused with its own reason.
+///
+/// Only the wire that import draws counts: diagonal pieces and pieces inside one of `removed`
+/// (source-space segments left out because a pin sits on their middle) are ignored, so a run
+/// they used to join is labeled on each side.
+fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>, removed: &[(Point, Point)]) -> Vec<LostName> {
+    let inside = |(a, b): &(Point, Point), (p, q): &(Point, Point)| {
+        let between = |v: i64, s: i64, t: i64| v >= s.min(t) && v <= s.max(t);
+        let on = |point: &Point| {
+            (p.x_nm == q.x_nm && p.x_nm == point.x_nm && between(point.y_nm, p.y_nm, q.y_nm))
+                || (p.y_nm == q.y_nm && p.y_nm == point.y_nm && between(point.x_nm, p.x_nm, q.x_nm))
+        };
+        on(a) && on(b)
+    };
+    // The drawn form of a source piece, or none when import leaves it out.
+    let drawn = |a: &(f64, f64), b: &(f64, f64)| -> Option<Result<(Point, Point), ()>> {
+        let (Ok(a), Ok(b)) = (point_of(a.0, a.1, (0, 0)), point_of(b.0, b.1, (0, 0))) else { return Some(Err(())) };
+        let piece = (a, b);
+        (!(a.x_nm != b.x_nm && a.y_nm != b.y_nm) && !removed.iter().any(|segment| inside(&piece, segment))).then_some(Ok(piece))
+    };
     let mut polylines: Vec<Vec<Point>> = Vec::new();
     for wire in &page.wires {
         for (a, b) in &wire.pieces {
-            match (point_of(a.0, a.1, (0, 0)), point_of(b.0, b.1, (0, 0))) {
-                (Ok(a), Ok(b)) => polylines.push(vec![a, b]),
-                _ => return Vec::new(),
+            match drawn(a, b) {
+                Some(Ok((a, b))) => polylines.push(vec![a, b]),
+                Some(Err(())) => return Vec::new(),
+                None => {}
             }
         }
     }
@@ -760,6 +775,9 @@ fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>) -> Ve
         // One anchor per connected run of the wire, in first-seen order.
         let mut runs: BTreeMap<usize, Point> = BTreeMap::new();
         for (a, b) in &wire.pieces {
+            if !matches!(drawn(a, b), Some(Ok(_))) {
+                continue;
+            }
             let found = [(a.0, a.1), (b.0, b.1)]
                 .into_iter()
                 .filter_map(|(x, y)| point_of(x, y, (0, 0)).ok())
@@ -996,8 +1014,14 @@ fn page_layout(
     }
     for wire in &page.wires {
         for (a, b) in &wire.pieces {
-            include_point(&mut bounds, (checked_nm(a.0).ok_or_else(out_of_range)?, checked_nm(a.1).ok_or_else(out_of_range)?));
-            include_point(&mut bounds, (checked_nm(b.0).ok_or_else(out_of_range)?, checked_nm(b.1).ok_or_else(out_of_range)?));
+            let a = (checked_nm(a.0).ok_or_else(out_of_range)?, checked_nm(a.1).ok_or_else(out_of_range)?);
+            let b = (checked_nm(b.0).ok_or_else(out_of_range)?, checked_nm(b.1).ok_or_else(out_of_range)?);
+            // A diagonal piece is left out by `wire_page`, so it doesn't size the paper.
+            if a.0 != b.0 && a.1 != b.1 {
+                continue;
+            }
+            include_point(&mut bounds, a);
+            include_point(&mut bounds, b);
         }
     }
     let Some((min, max)) = bounds else { return Ok(Layout { shift: (0, 0), page: None, holds: true }) };
@@ -1224,7 +1248,7 @@ fn wire_page(
     page: &PageDocument,
     placed: &[Placed],
     shift: (i64, i64),
-    names: &[LostName],
+    ports: &BTreeSet<(String, Point)>,
     refusals: &mut Refusals,
     report: &mut Report,
 ) -> Result<(), CommandError> {
@@ -1310,14 +1334,23 @@ fn wire_page(
             joined.extend(segments.iter().enumerate().filter(|(_, segment)| inside(segment)).map(|(index, _)| index));
         }
     }
+    let mut removed: Vec<(Point, Point)> = Vec::new();
     if !joined.is_empty() {
         let mut index = 0;
-        segments.retain(|_| {
+        let unshift = |p: Point| Point { x_nm: p.x_nm - shift.0, y_nm: p.y_nm - shift.1 };
+        segments.retain(|segment| {
             index += 1;
-            !joined.contains(&(index - 1))
+            let gone = joined.contains(&(index - 1));
+            if gone {
+                removed.push((unshift(segment.0), unshift(segment.1)));
+            }
+            !gone
         });
         ends = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
     }
+    // Names are worked out on the wire that is actually drawn, so a run the removal cut apart
+    // gets a label on each side.
+    let names = lost_wire_names(page, ports, &removed);
     let cuts: BTreeSet<Point> = pins_at.keys().filter(|point| ends.contains(point)).copied().collect();
     let pieces = wiring::split(&segments, &cuts);
     let routes = wiring::plan(&pieces, &cuts);
@@ -1399,7 +1432,7 @@ fn wire_page(
             }
         }
     }
-    place_wire_name_labels(builder, page, shift, names, refusals, report);
+    place_wire_name_labels(builder, page, shift, &names, refusals, report);
     Ok(())
 }
 
@@ -2013,6 +2046,37 @@ mod tests {
         ));
         let error = outcome(import_standalone("Demo", &text));
         assert!(error.contains("a pin at") && error.contains("middle of a wire"), "{error}");
+    }
+
+    #[test]
+    fn a_diagonal_wire_does_not_size_the_paper() {
+        // A diagonal piece is left out, so one running far off the page can't overflow A0.
+        let text = page(concat!(
+            r#"{"type":"WIRE","ticket":50,"id":"w9"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":51,"id":"l9"}||{"lineGroup":"w9","startX":0,"startY":0,"endX":100000,"endY":100000}|"#,
+            "\n",
+        ));
+        let report = outcome(import_standalone("Demo", &text));
+        assert!(report.contains("diagonal wire") && !report.contains("larger than the largest paper"), "{report}");
+    }
+
+    #[test]
+    fn a_named_wire_left_out_for_a_pin_on_its_middle_does_not_crash_or_join() {
+        let text = page(concat!(
+            r#"{"type":"COMPONENT","ticket":70,"id":"g2"}||{"partId":"GND.1","x":300,"y":300,"rotation":0,"isMirror":false}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":71,"id":"g2s"}||{"parentId":"g2","key":"Symbol","value":"sym-gnd"}|"#,
+            "\n",
+            r#"{"type":"WIRE","ticket":72,"id":"w7"}||{}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":73,"id":"w7n"}||{"parentId":"w7","key":"NET","value":"SIG"}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":74,"id":"l7"}||{"lineGroup":"w7","startX":280,"startY":300,"endX":320,"endY":300}|"#,
+            "\n",
+        ));
+        let report = outcome(import_standalone("Demo", &text));
+        assert!(report.contains("middle of a wire") && !report.contains("local net labels (1x)"), "{report}");
     }
 
     #[test]
