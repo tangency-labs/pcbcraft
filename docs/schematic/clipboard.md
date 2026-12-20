@@ -45,7 +45,9 @@ including descendant sheets. Explicit wire attachments
 inside the copied group stay attached to the copies. Endpoints whose owners are
 not selected become free endpoints at the same coordinates, while shared
 endpoints remain shared. Wire copies include the complete selected route.
-Pasting does not auto-heal copied geometry into existing wires. Net labels and
+Pasting does not auto-heal copied geometry into existing wires. A pasted pin that lands
+exactly on another part's pin connects to it, as when [placing a part](../editor-guide.md#moving-symbols);
+nets are joined only after you confirm. Net labels and
 native power-symbol names retain their ordinary named-net/contact semantics.
 Project-owned [part groups](../formats/part-groups.md) and memberships are excluded from flat
 and hierarchical fragments. Independent copies start ungrouped; existing source

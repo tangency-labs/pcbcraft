@@ -121,7 +121,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         package, and list what changed. A refused import writes nothing and exits
                         with 3. --remove-missing also removes net classes and design rules the file
                         does not have. --looser applies limits looser than the project's, which are
-                        kept otherwise.
+                        kept otherwise, and lets --remove-missing remove design rules that limit
+                        something.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]

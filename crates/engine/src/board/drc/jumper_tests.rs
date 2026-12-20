@@ -329,6 +329,17 @@ fn jumper_waiver_and_blind_via_share_one_board_format() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
     let reopened = s.check_design(&json!({})).unwrap();
     assert_eq!(reopened["waived"][0]["finding"], *finding);
+    let mut limited = Session::default();
+    limited.open_snapshot(decode_documents(&saved).unwrap());
+    let rules = crate::board::rules::Values { min_plated_drill_nm: 300_000, ..Default::default() };
+    let params = json!({"board":board,"rules":rules,"expected_revision":limited.revision()});
+    limited.apply(crate::SET_RULES, &params).unwrap();
+    let combined = encode_documents(limited.snapshot().unwrap()).unwrap();
+    let record: Value = serde_json::from_slice(&combined[&path]).unwrap();
+    assert_eq!(record["format"], "pcbcraft-board/100");
+    assert_eq!(record["rules"]["format"], "pcbcraft-rules/2");
+    assert_eq!(encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
+
     let id = &reopened["waived"][0]["waiver"];
     s.apply(waivers::REMOVE_WAIVER, &json!({"board":board,"waiver":id,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);

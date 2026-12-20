@@ -108,7 +108,8 @@ snapshot or undo copy is retained by the parser.
 circular copper arcs and through vias on the named project and physical board.
 It returns the board address, source revision and matched native object UUIDs
 without changing selection, saved bytes, revision or undo. A track or circular
-arc occupies one copper layer; a through via matches each copper layer and
+arc occupies one copper layer; a through via matches each copper layer, a blind or
+buried one each layer it reaches, and it
 appears at most once per result. After parsing and binding, a board with via
 teardrops returns `Error::UnsupportedTeardrops`, while unsupported circular
 copper or compound pad geometry returns `Error::UnsupportedGeometry`, instead
