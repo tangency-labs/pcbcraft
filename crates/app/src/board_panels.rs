@@ -40,6 +40,7 @@ impl PcbApp {
         let input = self.views.active.input(&self.session);
         let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
         let can_close_project = self.can_close_document();
+        let comments_enabled = self.comments_enabled();
         let can_renumber = crate::board_renumber::source_available(&self.views.active);
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
@@ -86,11 +87,11 @@ impl PcbApp {
         if collapse {
             state.browser_collapsed = !state.browser_collapsed;
         }
-        // The Net Inspector takes a right-docked Properties slot while open, as in the schematic,
+        // The Net Inspector or Comments takes a right-docked Properties slot while open, as in the schematic,
         // so a floating Properties card neither gives it the whole canvas nor lets it overlap
         // the cards below. The saved Properties position is untouched and returns when it closes.
         let mut slot_panels = self.views.active.panels.clone();
-        if self.net_inspector.open {
+        if self.net_inspector.open || self.comments.open {
             slot_panels[crate::workspace_panels::PROPERTIES] = workspace::panels::Panel::new(workspace::panels::Position::Right);
         }
         let slots = crate::workspace_panels::areas(
@@ -211,6 +212,12 @@ impl PcbApp {
             || !state.tracks.selected.is_empty()
             || pad.is_some()
             || self.net_inspector.open;
+        let properties_dock = {
+            use crate::workspace_panels::{LAYERS, PROPERTIES, follow, on_side};
+            let side = slot_panels[PROPERTIES].position();
+            follow(slots[PROPERTIES], [on_side(&slot_panels, LAYERS, side, layers)], compact)
+        };
+        let unit = self.preferences.units;
         let net_presentation = state.copper_connectivity(target, input, with_net_ids);
         let net_presentation = match net_presentation {
             Ok(value) => value,
@@ -229,8 +236,15 @@ impl PcbApp {
                 if setup_open {
                     self.begin_board_setup(view_id);
                 }
+                // Comments need no connectivity.
+                let mut comments = Rect::NOTHING;
+                if self.comments.open && !self.net_inspector.open {
+                    let author = &mut self.preferences.comment_author;
+                    self.comments.show(ui, view_id, properties_dock, author, unit, comments_enabled);
+                    comments = self.comments.rect;
+                }
                 let router = self.router_settings_panel(ui, area, slots[crate::workspace_panels::ROUTER]);
-                return ([browser, layers, Rect::NOTHING, router], Rect::NOTHING);
+                return ([browser, layers, comments, router], Rect::NOTHING);
             }
         };
         let names_pending = net_presentation.names_pending;
@@ -242,7 +256,6 @@ impl PcbApp {
         } else {
             None
         };
-        let unit = self.preferences.units;
         let revision = self.session.revision();
         if target.vias().iter().any(|v| state.tracks.selected.contains(&v.id)) {
             state.tracks.refresh_net_choices(target, revision);
@@ -257,12 +270,8 @@ impl PcbApp {
         let mut net_rules = false;
         let mut via_net_pick = None;
         let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
-        let properties_dock = {
-            use crate::workspace_panels::{LAYERS, PROPERTIES, follow, on_side};
-            let side = slot_panels[PROPERTIES].position();
-            follow(slots[PROPERTIES], [on_side(&slot_panels, LAYERS, side, layers)], compact)
-        };
-        // The Net Inspector takes the Properties slot while open, as it does in the schematic.
+        let mut decoupling_edit: Option<serde_json::Value> = None;
+        // The Net Inspector or Comments takes the Properties slot while open, as in the schematic.
         let mut inspector_action = None;
         let (properties, collapse) = if self.net_inspector.open {
             inspector_action = self.net_inspector.show_board(
@@ -276,6 +285,10 @@ impl PcbApp {
                 properties_dock,
             );
             (self.net_inspector.rect, false)
+        } else if self.comments.open {
+            let author = &mut self.preferences.comment_author;
+            self.comments.show(ui, view_id, properties_dock, author, unit, comments_enabled);
+            (self.comments.rect, false)
         } else {
             self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
                 ui,
@@ -299,11 +312,7 @@ impl PcbApp {
                         if let (Some(footprint), Some(number)) = (address["footprint"].as_str(), address["pad"].as_str())
                             && target.pad_properties(footprint, number).is_some()
                         {
-                            if let Some(params) =
-                                crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, revision, settings_enabled)
-                            {
-                                copper_edit = Some((pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES, params));
-                            }
+                            copper_edit = crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, settings_enabled);
                             return;
                         }
                     }
@@ -508,6 +517,21 @@ impl PcbApp {
                         }
                         items => property(ui, "Selected footprints", &items.len().to_string()),
                     });
+                    if let [footprint] = selected.as_slice() {
+                        let enabled = settings_enabled && !state.editing_footprint();
+                        decoupling_edit =
+                            crate::decoupling_ties::placement_constraints(ui, &project, target, footprint, (unit, view_id, revision), enabled);
+                    }
+                    if selected.is_empty()
+                        && let Some(via) = properties::sole_via(target, &state.tracks.selected)
+                    {
+                        let enabled = settings_enabled && !state.tracks.committing();
+                        let object = crate::board_test_points::marks::Object::Via(via);
+                        let field = |ui: &mut Ui| crate::board_test_points::marks::field(ui, view_id, &object, target, &[]);
+                        let mark = ui.add_enabled_ui(enabled, field).inner.map(|params| (pcbcraft_engine::SET_TEST_POINT, params));
+                        // A size committed earlier in this frame is published first.
+                        copper_edit = copper_edit.take().or(mark);
+                    }
                     if names_pending {
                         property(ui, "Net names", "Schematic update pending");
                     }
@@ -574,6 +598,12 @@ impl PcbApp {
         }
         if let Some(request) = outline_corners_pick {
             self.begin_outline_corners(request);
+        }
+        // Placement constraints edit through the Decoupling form's command, one undo step each.
+        if let Some(mut params) = decoupling_edit {
+            params["expected_revision"] = serde_json::json!(revision);
+            self.run(pcbcraft_engine::decoupling::EDIT, &params);
+            self.repaint_editors(ui.ctx());
         }
         if let Some((ids, selection)) = via_net_pick
             && let Some(source) = input

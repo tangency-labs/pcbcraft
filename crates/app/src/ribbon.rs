@@ -774,6 +774,15 @@ impl PcbApp {
 mod tests {
     use super::*;
 
+    /// The browser help names the ribbon path that replaces Ctrl+Alt+F there.
+    #[test]
+    fn browser_find_and_replace_help_names_the_capture_modify_menu() {
+        let modify = CAPTURE.iter().find(|group| group.title == "Modify").expect("Capture has a Modify group");
+        let tool = modify.tools.iter().chain(modify.extras).find(|tool| tool.action == Action::ReplaceText).expect("Modify offers Find and Replace");
+        let path = format!("{} → {} → {}", crate::RIBBON_TABS[0], modify.title, tool.label);
+        assert!(crate::preferences::BROWSER_SHORTCUT_HELP.contains(&path), "{path}");
+    }
+
     /// Editing and project actions have one tab owner, even when planned controls are disabled.
     #[test]
     fn actions_are_not_repeated_across_tabs() {

@@ -48,6 +48,8 @@ pub(super) struct Drc {
     pub(super) rect: Rect,
     result: Option<Ran>,
     focus: Option<usize>,
+    /// The selected row of the waived and stale waiver lists.
+    waiver: Option<Uuid>,
     queue: jobs::Queue,
     generation: u64,
     waiting: bool,
@@ -68,6 +70,7 @@ impl Default for Drc {
             rect: Rect::NOTHING,
             result: None,
             focus: None,
+            waiver: None,
             queue: Default::default(),
             generation: 0,
             waiting: false,
@@ -91,6 +94,20 @@ pub(super) enum Action {
         board: BoardTarget,
         index: usize,
     },
+    /// Select and frame the objects of a waived finding.
+    FocusItems {
+        at: Point,
+        board: BoardTarget,
+        items: Vec<String>,
+    },
+    /// Ask for a reason to accept the finding at this global position.
+    Waive {
+        index: usize,
+    },
+    RemoveWaiver {
+        board: BoardTarget,
+        waiver: Uuid,
+    },
     Rerun,
     /// An outstanding check was canceled; callers cancel any DRC-owned deferred camera frame so
     /// newly uncovered canvas space does not frame the cleared finding.
@@ -110,7 +127,7 @@ pub(super) enum Action {
 }
 
 /// A short human label for each finding kind.
-fn label(kind: Kind) -> &'static str {
+pub(super) fn label(kind: Kind) -> &'static str {
     match kind {
         Kind::ZoneNetUnavailable => "Zone net unavailable",
         Kind::ZoneDisconnected => "Disconnected zone island",
@@ -143,6 +160,8 @@ fn label(kind: Kind) -> &'static str {
         Kind::MaskSliverUnavailable => "Solder mask sliver check unavailable",
         Kind::ParallelRun => "Parallel run",
         Kind::ParallelRunUnavailable => "Parallel run check unavailable",
+        Kind::DecouplingDistance => "Decoupling distance",
+        Kind::DecouplingUnavailable => "Decoupling tie not checked",
         Kind::RuleArea => "Rule area",
     }
 }
@@ -184,6 +203,7 @@ impl Drc {
         self.waiting = true;
         self.notice = None;
         self.focus = None;
+        self.waiver = None;
         self.clear_focus_hints();
         self.open = true;
         self.collapsed = false;
@@ -262,6 +282,12 @@ impl Drc {
         self.hidden_layers_hint = hidden_layers_hint;
         self.hidden_layers_synced = Some(hidden_layers.clone());
         self.deferred_frame_hint = deferred_frame_hint;
+    }
+
+    /// Record whether the frame of a waived finding waits for uncovered canvas, so that closing,
+    /// rerunning or invalidating the report cancels it as it does for a focused finding.
+    pub(super) fn set_deferred_frame_hint(&mut self, deferred: bool) {
+        self.deferred_frame_hint = deferred;
     }
 
     /// Whether DRC currently owns a deferred narrow-view frame request.
@@ -355,7 +381,9 @@ impl Drc {
         self.waiting
     }
 
-    /// A status-bar summary: not run, clean, the finding count, or out of date after an edit.
+    /// A status-bar summary: not run, clean or the finding count, with the number of waived
+    /// findings when there are any. A result that is out of date or for another board reads as
+    /// not run.
     pub(super) fn status(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session) -> String {
         if self.waiting {
             return "DRC checking…".into();
@@ -364,11 +392,17 @@ impl Drc {
             return format!("DRC: {notice}");
         }
         match &self.result {
-            Some(ran) if ran.current(session, board) => match ran.report.total {
-                0 => "DRC clean".into(),
-                1 => "DRC 1 issue".into(),
-                total => format!("DRC {total} issues"),
-            },
+            Some(ran) if ran.current(session, board) => {
+                let waived = match ran.report.waived.len() {
+                    0 => String::new(),
+                    count => format!(", {count} waived"),
+                };
+                match ran.report.total {
+                    0 => format!("DRC clean{waived}"),
+                    1 => format!("DRC 1 issue{waived}"),
+                    total => format!("DRC {total} issues{waived}"),
+                }
+            }
             _ => "DRC not run".into(),
         }
     }
@@ -397,6 +431,21 @@ impl Drc {
         Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
     }
 
+    /// Start a waiver for the finding at a global position of the current result for `board`,
+    /// from the card of `view`. `None` when the result is out of date or for another board, does
+    /// not list the position or the finding cannot be waived.
+    pub(super) fn waive_draft(
+        &self,
+        session: &pcbcraft_engine::Session,
+        board: Option<BoardTarget>,
+        index: usize,
+        view: crate::ViewId,
+    ) -> Option<crate::board_waivers::Draft> {
+        let ran = self.result.as_ref().filter(|ran| ran.current(session, board))?;
+        let finding = ran.report.violations.get(index.checked_sub(ran.report.offset)?).filter(|finding| finding.can_be_waived())?;
+        Some(crate::board_waivers::Draft::new(view, ran.source.target(), ran.source.revision(), finding, &ran.report))
+    }
+
     /// Float the results card inside `area`. Only current findings appear.
     /// Run again requests a fresh check from the
     /// first page. Each listed finding publishes the live target
@@ -405,7 +454,8 @@ impl Drc {
     /// names the same finding on every page. When the findings
     /// span more than one page, a wrapping row shows the listed range and total with Previous
     /// and Next page buttons, published as `board_drc:{view}:page:previous` and `:next`; they are
-    /// disabled at the ends and while a check is running.
+    /// disabled at the ends and while a check is running. A focused finding that can be waived
+    /// offers `board_drc:{view}:waive`; the waived findings and stale waivers follow the findings.
     pub(super) fn show(
         &mut self,
         ui: &Ui,
@@ -521,8 +571,25 @@ impl Drc {
                     automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
                     if row.clicked() {
                         self.focus = Some(index);
+                        self.waiver = None;
                         action = Action::Focus { at: violation.at, board: ran.source.target(), index };
                     }
+                    if self.focus == Some(index)
+                        && violation.can_be_waived()
+                        && pcbcraft_chrome::controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0)).clicked()
+                    {
+                        action = Action::Waive { index };
+                    }
+                }
+                let usable = !self.waiting;
+                let before = self.waiver;
+                let picked = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver);
+                // Selecting any waiver row, stale ones included, ends the finding's focus and its Waive… control.
+                if picked.is_some() || self.waiver != before {
+                    self.focus = None;
+                }
+                if let Some(picked) = picked {
+                    action = picked;
                 }
             });
         });

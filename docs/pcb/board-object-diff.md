@@ -65,7 +65,7 @@ moving a via reports its `at` point, with coordinates in nanometres. Turning a
 part that was not turned before reports `rotation` with only `after`.
 
 `also_changed` names other board data that differs, without details: `setup`
-(layers and stackup), `rules`, `matching_groups`, `pour_keepouts`,
+(layers and stackup), `rules`, `matching_groups`, `waivers`, `pour_keepouts`,
 `via_protection`, `silkscreen_style`, `placement_origin`, `placement_dimensions`,
 `reference_intent`, `assembly_profiles`, `board_nets`, `accepted_connections`,
 `package_choices`, `footprint_definitions`, `drawing_layers` and `board_name`. An
@@ -77,7 +77,30 @@ Callers can request 0 to 256 changes. The report keeps the first in ID order,
 placements last, and sets `truncated` if any were left out. A limit of zero asks
 for counts only. Larger limits are refused.
 
-The comparison does not resolve geometry or connectivity, so it does not say
+The object comparison does not resolve geometry or connectivity, so it does not say
 which net a track belongs to. It does not compute copper fill or routed length, or
 compare the schematic. It cannot open a Git commit yet
 ([#1457](https://github.com/tangency-labs/pcbcraft/issues/1457)).
+
+## Routed length and connectivity (engine only)
+
+`board::diff::electrical::compare(before, after, board)` takes the same two
+project revisions and board address. It pairs nets by persistent net ID, not
+by name or pad overlap. When a baseline exists, accepted schematic terminal
+groups must still match current board-eligible intent. Pad-only and unknown
+baseline rows cannot establish a match. See `unmatched` for the reasons.
+
+For each changed net the report gives lengths in millimetres and counts
+islands that split or joined among pads present in both revisions. Pads are
+tracked by component counter, terminal and pad name; divergent copies can
+reuse counters. Direct pad contacts count except for declared net ties.
+Each stored straight segment contributes its full centreline length, even if
+stacked on another segment. Net totals are rounded to the nearest nanometre.
+Detached or ambiguously assigned copper appears separately in `physical_only`.
+An unmapped pad in a verified internal jumper set inherits the net of the set's
+mapped pads for length attribution, only when they all share that net.
+Board-local pad, track and via assignments can conflict with schematic intent
+but never establish a match across revisions.
+The comparison excludes zone fill and via barrel length. It refuses arc tracks,
+via teardrops, unsupported post-machining, unresolved pad artwork and unresolved
+compound lands in either revision.

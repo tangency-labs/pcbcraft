@@ -93,6 +93,27 @@ impl PcbApp {
         self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::MERGE_TRACKS, params));
     }
 
+    /// Preview the same selection and revision that confirmation will commit.
+    fn set_outline_from_selection(&mut self) {
+        let Some(target) = self.views.active.board.target else { return };
+        let drawings = self.views.active.board.drawing.selection();
+        if drawings.is_empty() {
+            return;
+        }
+        let mut params = serde_json::json!({"board":target.board,"drawings":drawings,"expected_revision":self.session.revision(),"dry_run":true});
+        match self.session.execute(pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS, &params) {
+            Ok(reply) => {
+                let report = &reply["outline_from_drawings"];
+                let loops = report["loops"].as_array().map_or(0, Vec::len);
+                let replaced = report["replaced"].as_array().map_or(0, Vec::len);
+                params["dry_run"] = false.into();
+                self.message = None;
+                self.dialog = Dialog::OutlinePreview { view: self.views.active.id(), params, loops, replaced };
+            }
+            Err(error) => self.message = Some(error.to_string()),
+        }
+    }
+
     /// Present the requested document here, beside it, or directly in a native window. Target
     /// changes cancel old input and retain each workspace's camera without creating document edits.
     pub(super) fn open_workspace(&mut self, workspace: Workspace, placement: Placement, ctx: &egui::Context) {
@@ -345,6 +366,15 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::StraightenTracks(_)),
             menu_check: None,
         };
+        let set_outline = RibbonTool {
+            icon: ToolIcon::Zone,
+            label: "Set Board Outline from Selection",
+            description: "Replace the board outline with the selected graphics",
+            shortcut: "",
+            enabled: idle && !editing && !self.views.active.board.drawing.selection().is_empty(),
+            active: false,
+            menu_check: None,
+        };
         let count = self.views.active.board.selection.len();
         let aligns: Vec<RibbonTool> = ALIGNMENTS
             .iter()
@@ -394,7 +424,17 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::CopyLayout(_)),
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout]).collect();
+        let decoupling = RibbonTool {
+            icon: ToolIcon::Align,
+            label: "Decoupling…",
+            description: "Tie selected capacitors to the supply pins they serve and set how near they must be",
+            shortcut: "",
+            enabled: enabled && !editing && self.can_tie_capacitors(),
+            active: matches!(self.dialog, Dialog::Decoupling(_)),
+            menu_check: None,
+        };
+        let menu: Vec<_> =
+            [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout, set_outline, decoupling]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -407,6 +447,8 @@ impl PcbApp {
             Some(index) if index == 7 + ALIGNMENTS.len() => self.swap_footprints(),
             Some(index) if index == 8 + ALIGNMENTS.len() => self.tidy_reference_text(),
             Some(index) if index == 9 + ALIGNMENTS.len() => self.begin_copy_layout(),
+            Some(index) if index == 10 + ALIGNMENTS.len() => self.set_outline_from_selection(),
+            Some(index) if index == 11 + ALIGNMENTS.len() => self.begin_decoupling(),
             _ => {}
         }
     }
@@ -976,6 +1018,7 @@ impl PcbApp {
             self.bom_tool(),
             self.variants_tool(),
             self.statistics_tool(),
+            self.mass_tool(),
             self.fabrication_check_tool(),
             #[cfg(not(target_arch = "wasm32"))]
             RibbonTool {
@@ -992,16 +1035,17 @@ impl PcbApp {
             Some(0) => self.open_bom(),
             Some(1) => self.open_variants(),
             Some(2) => self.open_statistics(),
-            Some(3) => self.open_fabrication_check(),
+            Some(3) => self.open_mass(),
+            Some(4) => self.open_fabrication_check(),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(4) => {
+            Some(5) => {
                 self.message = self.compare_board(ui.ctx(), view, None).err();
             }
             _ => {}
         }
     }
 
-    /// Expose setup, package review and saved output recipes from the PCB Layout workspace.
+    /// Expose setup, DXF export, package review and saved output recipes from the PCB Layout workspace.
     fn board_manufacture_tab(&mut self, ui: &mut Ui) {
         let board = self.views.active.board.target.map(|target| target.board);
         let setup_tool = self.output_setup_tool();
@@ -1062,12 +1106,13 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::TestPoints(_)),
             menu_check: None,
         };
-        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, review, test_points], &recipe_tools) {
+        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, self.dxf_tool(), review, test_points], &recipe_tools) {
             Some(0) => self.begin_output_setup(),
-            Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
-            Some(2) => self.begin_choose_test_points(),
+            Some(1) => self.begin_dxf(),
+            Some(2) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
+            Some(3) => self.begin_choose_test_points(),
             Some(index) => {
-                if let Some((recipe, _, _, _)) = recipes.get(index - 3) {
+                if let Some((recipe, _, _, _)) = recipes.get(index - 4) {
                     self.export_fabrication_recipe(ui.ctx(), *recipe);
                 }
             }
@@ -1541,6 +1586,10 @@ impl PcbApp {
                 Dialog::TestPoints(edit) if edit.view == id => Some(edit),
                 _ => None,
             },
+            fanout: match &self.dialog {
+                Dialog::Fanout(edit) if source == Some(edit.source) && edit.current(&self.session) => Some(edit),
+                _ => None,
+            },
             straighten: match &self.dialog {
                 // A proposal made from an earlier project snapshot is not drawn.
                 Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {
@@ -1607,7 +1656,8 @@ impl PcbApp {
         {
             self.message = None;
         }
-        if (pick.properties.is_some()
+        if (pick.fanout.is_some()
+            || pick.properties.is_some()
             || pick.library_footprint.is_some()
             || pick.inspection.is_some()
             || pick.clipboard.is_some()
@@ -1625,7 +1675,8 @@ impl PcbApp {
             || pick.placement.is_some())
             && (enabled
                 || owner_enabled
-                    && (pick.properties.is_some()
+                    && (pick.fanout.is_some()
+                        || pick.properties.is_some()
                         || pick.library_footprint.is_some()
                         || pick.clipboard.is_some()
                         || pick.track_edit.is_some()
@@ -1640,6 +1691,10 @@ impl PcbApp {
             }
             if let Some(request) = pick.outline_corners {
                 self.begin_outline_corners(request);
+                self.repaint_editors(ui.ctx());
+            }
+            if let Some(params) = pick.fanout {
+                self.begin_fanout(params);
                 self.repaint_editors(ui.ctx());
             }
             if let Some(target) = pick.properties {

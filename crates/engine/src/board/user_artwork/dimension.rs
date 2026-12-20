@@ -51,8 +51,11 @@ impl Note {
         });
         Text { at: Point { x_nm: 0, y_nm: 0 }, style, content: Content::Literal { value: "M".into() } }.validate(&[])?;
         let geometry = self.dimension.geometry(style.height_nm)?;
-        let mut paths: Vec<_> =
-            geometry.lines.into_iter().map(|points| Path { points, closed: false, stroke_nm: style.stroke_nm, triangles: Vec::new() }).collect();
+        let mut paths: Vec<_> = geometry
+            .lines
+            .into_iter()
+            .map(|points| Path { points, closed: false, stroke_nm: style.stroke_nm, triangles: Vec::new(), curve: None })
+            .collect();
         if let Some(label) = geometry.label {
             let units = self.units.unwrap_or_default();
             let precision = self.precision.unwrap_or(3);

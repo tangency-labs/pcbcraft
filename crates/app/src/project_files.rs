@@ -301,7 +301,6 @@ pub(super) enum Update {
 
 impl ProjectFiles {
     /// Open recovered work as a new, unsaved history root, with no previous destination.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn adopt_recovery(&mut self, session: &mut Session, prepared: pcbcraft_engine::PreparedOpen) -> bool {
         if !session.open_prepared_if_empty(prepared) {
             return false;

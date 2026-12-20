@@ -78,6 +78,9 @@ pub struct Problem {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
+    /// The measured value and its limit, for problems that have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure: Option<super::drc::waivers::Measure>,
 }
 
 /// One retained material island with exact geometry and display-only triangles.
@@ -165,12 +168,13 @@ struct Obstacle {
     pad: bool,
     process: Process,
     through_hole: bool,
+    classes: Vec<Uuid>,
     clearance_nm: i64,
 }
 
 /// Convert the existing physical core plus radius, without approximating pad shapes a second
 /// time or rounding odd copper widths. All generation and contact checks call this adapter.
-fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
+pub(super) fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
     if let Some(material) = contour.resolved_regions() {
         if material.is_empty() {
             return Err("Compound material could not be placed in the board coordinate range.".into());
@@ -312,7 +316,8 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
             let spacing_nets = geometry.spacing_memberships(node);
             let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(spacing_nets)).max(object.local_clearance_nm);
             let (process, through_hole) = process.get(&object.name).copied().unwrap_or_default();
-            Obstacle { object, net, pad, process, through_hole, clearance_nm }
+            let classes = class_rules.as_ref().map_or_else(Vec::new, |rules| rules.classes(spacing_nets));
+            Obstacle { object, net, pad, process, through_hole, classes, clearance_nm }
         })
         .collect())
 }
@@ -393,6 +398,8 @@ type Solids = BTreeMap<(Uuid, Uuid), Vec<Regions>>;
 
 struct ZoneSources<'a> {
     objects: &'a [Obstacle],
+    pairs: &'a super::class_rules::PairRules,
+    zone_rules: &'a BTreeMap<Uuid, (i64, Vec<Uuid>)>,
     /// Pour exclusions on placed footprints, each with the nets it lets through.
     footprint_keepouts: &'a [(PourKeepout, BTreeSet<Uuid>)],
     /// Other zones keep clear of a hatched zone as a whole and never pour into its openings.
@@ -417,9 +424,14 @@ fn zone_fill(
     canceled: Option<&AtomicBool>,
 ) -> Result<(ZoneFill, Vec<Problem>, Vec<Regions>), String> {
     let mut problems = Vec::new();
-    let ZoneSources { objects, footprint_keepouts, solids } = *sources;
+    let ZoneSources { objects, footprint_keepouts, pairs, zone_rules, solids } = *sources;
     let rules = view.effective_rules().values;
-    let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
+    let (minimum, classes) = &zone_rules[&zone.net];
+    let clearance = zone.options.clearance_nm.unwrap_or_default().max(*minimum) + CLEARANCE_RESERVE_NM;
+    let zone_margin = |net: Uuid, local: i64| {
+        let (other, theirs) = &zone_rules[&net];
+        clearance.max(pairs.between(classes, theirs, *other) + CLEARANCE_RESERVE_NM).max(local)
+    };
     let outline = zone_material(zone)?;
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
@@ -434,7 +446,7 @@ fn zone_fill(
     }
     for other in objects.iter().filter(|o| o.object.layers.contains(&layer) && o.net != Some(zone.net)) {
         check_cancel(canceled)?;
-        let margin = clearance.max(other.clearance_nm + CLEARANCE_RESERVE_NM);
+        let margin = clearance.max(pairs.between(classes, &other.classes, other.clearance_nm) + CLEARANCE_RESERVE_NM);
         if bounds.is_some_and(|b| near(b, other.object.contour.bounds(), margin as f64 + cuts::BOUND_RESERVE_NM)) {
             cuts.push(Keepout::physical(&other.object.contour, margin, memo)?);
         }
@@ -458,7 +470,7 @@ fn zone_fill(
         let filled = other.islands.iter().map(|island| &island.region).filter(|_| solid.is_empty());
         for region in solid.iter().chain(filled) {
             check_cancel(canceled)?;
-            let margin = clearance.max(other.clearance_nm);
+            let margin = zone_margin(other.net, other.clearance_nm);
             if let (Some(base), Some(foreign)) = (bounds, region.bounds_nm())
                 && !near(base, foreign, margin as f64 + cuts::BOUND_RESERVE_NM)
             {
@@ -481,14 +493,15 @@ fn zone_fill(
     for other in peers {
         check_cancel(canceled)?;
         let polygon = zone_material(other)?;
-        let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
+        let pair_clearance = zone_margin(other.net, other.options.clearance_nm.unwrap_or_default() + CLEARANCE_RESERVE_NM);
         cuts.push(Keepout::plane(keep_away(&polygon, pair_clearance)?));
     }
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
     let mut thermal_pads = Vec::new();
     // Net-class thermal intent replaces the zone's own connection, gap and spoke width; pad and
-    // footprint overrides still win in `Process::resolve`. Clearances above are unaffected.
+    // footprint overrides still win in `Process::resolve`, which also raises every spoke to the
+    // zone's minimum width so the trim below keeps it. Clearances above are unaffected.
     let thermal_options = view.project().effective_zone_options(zone)?;
     let scope =
         objects.iter().enumerate().filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&layer) && obstacle.pad);
@@ -590,6 +603,7 @@ fn zone_fill(
                     message: layer_message(view, zone, layer, "Minimum-area island removal disconnected pads.".into()),
                     at: zone.points[0],
                     items,
+                    measure: None,
                 });
             }
         } else if contacts.is_empty() && (zone.options.remove_unconnected_islands || area_nm2 < zone.options.min_unconnected_island_area_nm2 as f64) {
@@ -781,6 +795,13 @@ fn starved_thermals<'a>(
                 ),
                 at: pad.object.at,
                 items: vec![pad.object.name.clone()],
+                measure: Some(super::drc::waivers::Measure {
+                    value: found as i64,
+                    limit: MIN_THERMAL_SPOKES as i64,
+                    gap_limit: None,
+                    layer: Some(layer),
+                    crosses: false,
+                }),
             });
         }
     }
@@ -824,6 +845,17 @@ pub(in crate::board) fn compute_cancellable(
             (placed.area, allowed)
         })
         .collect();
+    // Zones address persistent nets directly, even when no pad or via projects that net.
+    let project = view.project();
+    let pairs = super::class_rules::PairRules::new(project);
+    let mut zone_rules = BTreeMap::new();
+    for zone in view.zones() {
+        if zone_rules.contains_key(&zone.net) || project.zone_net_state(zone.net) != "active" {
+            continue;
+        }
+        let rules = super::class_rules::zone_clearance_rules(view, zone.net).map_err(|error| error.to_string())?;
+        zone_rules.insert(zone.net, rules);
+    }
     let mut solids = Solids::new();
     let board = board_region(view)?;
     let inset = std::sync::OnceLock::new();
@@ -838,7 +870,8 @@ pub(in crate::board) fn compute_cancellable(
     for priority in zones.chunk_by(|a, b| a.options.priority == b.options.priority) {
         for group in batch::zone_groups(priority) {
             // A group sees the hatched outlines of the groups before it, like their fills.
-            let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, solids: &solids };
+            let sources =
+                ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, pairs: &pairs, zone_rules: &zone_rules, solids: &solids };
             let results = batch::ordered(group, |&zone| {
                 check_cancel(canceled)?;
                 if view.project().zone_net_state(zone.net) != "active" {
@@ -883,6 +916,7 @@ pub(in crate::board) fn compute_cancellable(
                         message: format!("Zone net is {}.", names.inactive_detail(zone.net)),
                         at: zone.points[0],
                         items: Vec::new(),
+                        measure: None,
                     });
                 }
                 completed += 1;
@@ -1100,6 +1134,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                         message: layer_message(view, authored, zone.layer, "Filled copper violates the board-edge clearance.".into()),
                         at: authored.points[0],
                         items: Vec::new(),
+                        measure: None,
                     });
                 }
                 // Check in the same deterministic priority order used to build the cuts.
@@ -1118,6 +1153,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                                 message: layer_message(view, authored, zone.layer, "Filled copper violates another zone's clearance.".into()),
                                 at: authored.points[0],
                                 items: vec![other.id.to_string()],
+                                measure: None,
                             });
                         }
                     }
@@ -1139,7 +1175,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             ),
                         ),
                         at: refusal.at,
-                        items: Vec::new(),
+                        items: Vec::new(), measure: None
                     });
                 }
                 let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
@@ -1156,6 +1192,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             message: layer_message(view, authored, zone.layer, "Filled copper violates another net's clearance.".into()),
                             at: other.object.at,
                             items: vec![other.object.name.clone()],
+                            measure: None,
                         });
                     }
                 }
@@ -1176,6 +1213,6 @@ pub(super) fn unavailable(view: BoardView<'_>, message: String) -> Vec<Problem> 
     named
         .and_then(|id| zones.iter().find(|zone| zone.id == id))
         .or_else(|| zones.first())
-        .map(|zone| vec![Problem { kind: ProblemKind::Unavailable, zone: zone.id, message, at: zone.points[0], items: Vec::new() }])
+        .map(|zone| vec![Problem { kind: ProblemKind::Unavailable, zone: zone.id, message, at: zone.points[0], items: Vec::new(), measure: None }])
         .unwrap_or_default()
 }

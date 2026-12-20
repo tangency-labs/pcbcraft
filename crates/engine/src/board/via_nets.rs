@@ -104,11 +104,16 @@ impl BoardView<'_> {
     /// to `geometry_error` and reports the error, while keeping every authored field.
     /// A board with no routed copper resolves nothing.
     pub fn inspect_routed(self) -> RoutedInspection {
+        self.inspect_routed_from(self.filled_zones().and_then(Result::ok).as_deref())
+    }
+
+    /// Project the exact fill observation used to key a paged inspection, without rereading the slot.
+    pub(crate) fn inspect_routed_from(self, fill: Option<&super::fill::Fill>) -> RoutedInspection {
         let (tracks, arcs, vias) = (self.tracks(), self.arc_tracks(), self.vias());
         if tracks.is_empty() && arcs.is_empty() && vias.is_empty() {
             return RoutedInspection::default();
         }
-        match self.copper_presentation(false) {
+        match self.copper_presentation_from(fill) {
             Ok(p) => {
                 let net = super::track::NetPresentation {
                     names: p.names,

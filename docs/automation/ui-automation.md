@@ -236,10 +236,19 @@ Over a pad, copper or airwire with a persistent net, the `board` menu also has
 `ratsnest:hide` or `ratsnest:show`, `ratsnest:only` and `ratsnest:all`, for
 example `canvas_menu:VIEW_ID:board:ratsnest:only`; `all` is disabled while the
 view's filter is in its default state, with no net hidden and no show-only choice.
+Over a pad or via it has `test_point:mark`, or `test_point:remove` for one that is
+[marked](../pcb/test-points.md#mark-a-single-pad-or-via).
 In PCB Layout the Net Inspector publishes `net_inspector:VIEW_ID:net:NET` for each
 row and, once the board has accepted connectivity, `net_inspector:VIEW_ID:ratsnest:NET`
 for its ratsnest eye, keyed by persistent net UUID, and
 `net_inspector:VIEW_ID:ratsnest:all` while the filter is not in its default state.
+The Comments card publishes `comments:VIEW_ID:comment:COMMENT` for each listed comment,
+`filter:open`, `filter:resolved`, `filter:all`, `markers` and `add` under the same
+`comments:VIEW_ID:` prefix, `new_text`, `author`, `create` and `cancel` while a comment is
+written, and `reply_text`, `reply`, `resolve` and `delete` for the chosen thread. A bubble on
+the canvas is `comment_marker:VIEW_ID:COMMENT`. When several comments are on one point, their bubble
+is `comment_markers:VIEW_ID:COMMENT`, named after the oldest, and its menu rows have the
+`comment_marker` names.
 Net labels, text, and hierarchy objects expose the same view and object
 scoping. Hierarchy menus use `canvas_menu:VIEW_ID:schematic:hierarchy:OBJECT`,
 where `OBJECT` is `sheet-symbol-N`, or `label-N` for a hierarchical label and
@@ -329,7 +338,10 @@ name, such as `copper:mounting:mode` or `opening:mounting_mask:width`.
 Custom dimensions appear after choosing Custom. The pad modal also exposes
 `cancel`. The inline footprint inspector uses
 `footprint_transform:VIEW_ID:FOOTPRINT_ID:KEY` for pose controls and
-`silkscreen`.
+`silkscreen`. For one selected capacitor, its **Placement constraints** publish
+`properties:decoupling:VIEW_ID:KEY` with `pin`, `limit` and `clear`. Open `pin`
+before clicking `pin:component-N:PIN` for a pin of part `component-N`; see
+[decoupling distance](../pcb/decoupling.md#in-properties).
 
 Selected tracks and vias expose the editable fields under
 `copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
@@ -342,7 +354,10 @@ clicking a choice: `via_protection:board_default` or
 value such as `via_protection:filled_capped`. Selected circular arcs add
 `arc_width` and `arc_layer`; open `arc_layer` before clicking
 `arc_layer:LAYER_ID` for a copper layer. After changing the selection,
-discover its handles again.
+discover its handles again. A single selected via or pad also has a
+[test point](../pcb/test-points.md#mark-a-single-pad-or-via) side for each purpose under
+`test_point:VIEW_ID:VIA_ID` or `test_point:VIEW_ID:FOOTPRINT_ID:PAD`, such as
+`assembly`; open it before clicking a choice such as `assembly:top`.
 
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
 `toolbar:Checks:Voltage Drop`. The trial publishes named controls under

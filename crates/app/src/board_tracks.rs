@@ -1066,6 +1066,17 @@ impl State {
     fn shift(&self) -> Option<(i64, i64)> {
         self.moving.as_ref().map(|moving| moving.offset).or(self.committed_move)
     }
+
+    /// Where the canvas draws `via`: where a drag or shove previews it, else where it is.
+    pub(super) fn shown_via(&self, via: &Via) -> Point {
+        if let Some(moved) = self.displacements().1.iter().find(|moved| moved.via == via.id) {
+            return moved.at;
+        }
+        match self.shift().filter(|_| self.selected.contains(&via.id)) {
+            Some((dx, dy)) => Point { x_nm: via.at.x_nm.saturating_add(dx), y_nm: via.at.y_nm.saturating_add(dy) },
+            None => via.at,
+        }
+    }
 }
 
 impl State {
