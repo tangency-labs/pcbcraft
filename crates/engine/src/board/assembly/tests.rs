@@ -572,8 +572,9 @@ fn two_placed_resistors() -> Session {
     s
 }
 
-/// Deleting a symbol leaves its accepted label on the board until Update PCB. A lone
-/// pending removal is harmless; only an actual collision needs the update guidance.
+/// Deleting a symbol leaves its accepted label on the board until Update PCB. A collision
+/// names the duplicate; a lone pending removal is refused as removed, since the drawing could
+/// call that part neither fitted nor left out, and draws once Update PCB removes it.
 #[test]
 fn drawing_rechecks_duplicate_labels_until_pending_removal_is_applied() {
     let draw = super::drawing::EXPORT_ASSEMBLY_DRAWING;
@@ -592,6 +593,9 @@ fn drawing_rechecks_duplicate_labels_until_pending_removal_is_applied() {
     let mut unique = base;
     let symbol = last_symbol(&unique);
     apply(&mut unique, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    let error = unique.execute(draw, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("R6 removed") && error.contains("Update PCB") && !error.contains("Duplicate"), "{error}");
+    update(&mut unique);
     unique.execute(draw, &json!({})).unwrap();
 }
 

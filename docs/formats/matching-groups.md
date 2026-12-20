@@ -9,8 +9,9 @@ storage and inspection, and a read-only
 [Length tuning](../pcb/length-tuning.md#tuning-to-a-matching-group) can bring a
 net or path member to its group's target, and a
 [pair member](../pcb/length-tuning.md#differential-pairs) with both tracks together. DRC and the router do not read groups.
-There is no editor panel; groups are authored through the shared commands below,
-from headless or live MCP.
+Groups are authored through the shared commands below, from headless or live MCP, or in the
+PCB editor's [Matching groups window](../pcb/net-class-editor.md#matching-groups), which issues
+the same commands.
 
 ## The record
 
@@ -364,5 +365,6 @@ makes a saved board unreadable. See
 ## Next steps
 
 Members measured between chosen pads of a branched net, path members with
-explicitly named series parts, skew limits from pair classes, DRC findings, pair classes
-and an editor panel are separate work.
+explicitly named series parts, skew limits from pair classes, DRC findings and pair
+classes are separate work. The Matching groups window does not yet add path members or
+highlight a member's copper on the canvas.

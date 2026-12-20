@@ -329,6 +329,13 @@ impl ProjectFiles {
             .map(|saved| saved.target.path())
     }
 
+    /// The folder or archive the open project was opened from or saved to.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn saved_path(&self, session: &Session) -> Option<&std::path::Path> {
+        let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
+        Some(saved.target.path())
+    }
+
     /// Supply a local-copy discriminator only after a project has a successfully adopted file.
     pub(super) fn arrangement_location(&self, session: &Session) -> Option<String> {
         let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;

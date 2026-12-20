@@ -291,10 +291,15 @@ impl State {
         *self = Self::default();
     }
 
+    /// Earlier remains selected while a replacement comparison has no report to draw.
+    pub(crate) fn earlier_selected(&self) -> bool {
+        self.open && self.shown == Shown::Earlier
+    }
+
     /// Whether the canvas shows the earlier board in place of the current one. Editing waits
     /// for that view to end.
     pub(crate) fn shows_earlier(&self) -> bool {
-        self.open && self.shown == Shown::Earlier && self.report.is_some()
+        self.earlier_selected() && self.report.is_some()
     }
 
     /// The marks for a canvas that shows `target`.

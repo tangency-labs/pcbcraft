@@ -266,6 +266,7 @@ orientation and label settings, and
 A footprint with filled silkscreen artwork uses `pcbcraft-footprint/23` instead, and one with a rule area that
 [allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-footprint/24`.
 A [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-footprint/25`.
+A [castellated pad](footprint-schema.md#castellated-pads) selects `pcbcraft-footprint/26` instead.
 Existing files retain their original format
 (including historical `pcbcraft-footprint/8` for opposite-face lands,
 `pcbcraft-footprint/9` for per-layer copper or process openings,

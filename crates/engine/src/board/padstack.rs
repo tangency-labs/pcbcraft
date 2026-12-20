@@ -546,6 +546,9 @@ pub(crate) fn validate_footprint(
     }
     for (number, pad) in &footprint.pad_overrides {
         let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
+        if pad.castellated || default.is_some_and(|pad| pad.castellated) {
+            return Err(format!("Footprint {} pad {number}: board-local pad overrides do not support castellated pads", footprint.id));
+        }
         if !default.is_some_and(|default| {
             let mut default = default.clone();
             default.process = None;
