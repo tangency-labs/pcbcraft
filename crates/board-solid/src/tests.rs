@@ -1005,7 +1005,10 @@ fn blind_and_buried_via_holes_stop_at_their_layers() {
     let depths = copper_depths_nm(board, thickness);
     let holes = depth_drills(board, thickness);
     let depth = |index: usize| depths.iter().find(|(layer, _)| *layer == stack[index]).unwrap().1;
-    assert_eq!(holes.iter().map(|hole| (hole.top_nm, hole.bottom_nm)).collect::<Vec<_>>(), [(0, depth(1)), (depth(1), depth(2))]);
+    // Via IDs are random, so the holes come in no fixed order.
+    let mut spans: Vec<_> = holes.iter().map(|hole| (hole.top_nm, hole.bottom_nm)).collect();
+    spans.sort_unstable();
+    assert_eq!(spans, [(0, depth(1)), (depth(1), depth(2))]);
     let (mesh, _) = display_board(board, 5_000).unwrap();
     let [blind, buried] = [10_000_000, 20_000_000].map(|x| board1_xy(Point { x_nm: x, y_nm: 10_000_000 }));
     assert_eq!(surface_hits(&mesh, blind, thickness), [true, false], "the blind hole opens the top face only");
