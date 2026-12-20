@@ -100,6 +100,20 @@ impl Snapshot {
         self.read_cache_checked(cache, Some(cancel)).map(|(source, _)| source)
     }
 
+    /// Explicit desktop acquisition only. Never follow a branch when rebuilding a missing
+    /// cache entry, and never repair an edited cache or discard prior revision history.
+    pub fn fetch_exact(&self, cache: &Path, cancel: &AtomicBool) -> Result<NativeSource, String> {
+        match self.reopen_cancellable(cache, cancel) {
+            Ok(source) => return Ok(source),
+            Err(error)
+                if error == "Git snapshot unavailable"
+                    && cache.join(&self.digest).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let (source, _) = acquire(cache, self.selection.clone(), None, cancel, |_| {}, &mut None, Some(self))?;
+        Ok(source)
+    }
+
     /// Read, hash-verify, decode and history-check a cached snapshot file, optionally aborting on
     /// `cancel` between bounded read chunks and decode stages.
     fn read_cache_checked(&self, cache: &Path, cancel: Option<&AtomicBool>) -> Result<(NativeSource, GitHistory), String> {
@@ -365,6 +379,18 @@ pub fn fetch_with_cache_status(
     progress: impl Fn(&str),
     previous_cache_verified: &mut Option<bool>,
 ) -> Result<(NativeSource, Snapshot), String> {
+    acquire(cache, selection, previous, cancel, progress, previous_cache_verified, None)
+}
+
+fn acquire(
+    cache: &Path,
+    selection: Selection,
+    previous: Option<&Snapshot>,
+    cancel: &AtomicBool,
+    progress: impl Fn(&str),
+    previous_cache_verified: &mut Option<bool>,
+    exact: Option<&Snapshot>,
+) -> Result<(NativeSource, Snapshot), String> {
     *previous_cache_verified = None;
     selection.validate()?;
     progress("Checking Git cache");
@@ -400,13 +426,16 @@ pub fn fetch_with_cache_status(
             "--depth=128",
             "--",
             &selection.origin,
-            &format!("{}:refs/pcbcraft/selected", selection.reference),
+            &format!("{}:refs/pcbcraft/selected", exact.map_or(&selection.reference, |pin| &pin.commit)),
         ],
         1024,
     )?;
     git.check_pack()?;
     let object = git.resolve("refs/pcbcraft/selected")?;
     let commit = git.resolve("refs/pcbcraft/selected^{commit}")?;
+    if exact.is_some_and(|pin| pin.commit != commit) {
+        return Err("The repository did not return the saved Git commit".into());
+    }
     if let Some(last) = previous {
         if last.selection.origin != selection.origin || last.selection.folder != selection.folder || last.selection.reference != selection.reference {
             return Err("Git selection changed".into());
@@ -474,6 +503,9 @@ pub fn fetch_with_cache_status(
         return Err("Git snapshot exceeds cache limit".into());
     }
     snapshot.digest = format!("{:x}", Sha256::digest(&bytes));
+    if exact.is_some_and(|pin| !pin.same_file(&snapshot)) {
+        return Err("Cannot reproduce saved Git records and revision history; restore the original cache".into());
+    }
     git.checkpoint()?;
     let mut file = tempfile::NamedTempFile::new_in(cache).map_err(|e| e.to_string())?;
     file.write_all(&bytes).map_err(|e| e.to_string())?;

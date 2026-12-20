@@ -1,0 +1,209 @@
+//! Explicit desktop fetch. The saved connections, not URLs in library records, authorize transport.
+use super::*;
+use pcbcraft_engine::Session;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Debug)]
+struct Worker {
+    cancel: Arc<AtomicBool>,
+    receive: Receiver<Result<sources::PartPreview, String>>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct State {
+    chosen: BTreeSet<String>,
+    registrations: String,
+    worker: Option<Worker>,
+    preview: Option<sources::PartPreview>,
+    part: usize,
+    message: String,
+}
+
+impl State {
+    pub(super) fn running(&self) -> bool {
+        self.worker.is_some()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Sources {
+    fn start_part_fetch(&mut self, session: &Session, ctx: &egui::Context) -> Result<(), String> {
+        if self.busy() || self.mutating() {
+            return Err("Finish the current library operation first".into());
+        }
+        let cache = self.git.cache_root()?;
+        let mut connections = Vec::new();
+        for id in &self.fetch.chosen {
+            let snapshot = self
+                .registered
+                .iter()
+                .find(|r| &r.source == id)
+                .and_then(|r| git::snapshot_details(&r.path))
+                .ok_or_else(|| format!("Missing Git connection {id}; use Add connection and retry"))?;
+            connections.push((id.clone(), snapshot));
+        }
+        if connections.is_empty() || connections.len() > 32 {
+            return Err("Choose 1–32 saved Git connections. Use Add connection for missing sources.".into());
+        }
+        let job = session.begin_part_fetch();
+        let (send, receive) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("fetch-part".into())
+            .spawn(move || {
+                let result = (|| {
+                    let mut providers = BTreeMap::new();
+                    for (id, snapshot) in connections {
+                        let source = snapshot.fetch_exact(&cache, &flag).map_err(|error| format!("{id} @ {}: {error}", snapshot.commit))?;
+                        providers.insert(id, Arc::new(source));
+                    }
+                    if flag.load(Ordering::Relaxed) {
+                        return Err("Fetch cancelled".into());
+                    }
+                    job.preview(providers)
+                })();
+                let _ = send.send(result);
+                repaint.request_repaint();
+            })
+            .map_err(|e| e.to_string())?;
+        self.fetch.registrations = self.storage_text();
+        self.fetch.preview = None;
+        self.fetch.message.clear();
+        self.fetch.worker = Some(Worker { cancel, receive });
+        Ok(())
+    }
+
+    pub(super) fn poll_part_fetch(&mut self, ctx: &egui::Context) {
+        let Some(worker) = &self.fetch.worker else { return };
+        let result = match worker.receive.try_recv() {
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err("Part reader disconnected".into()),
+            Ok(result) => result,
+        };
+        if worker.cancel.load(Ordering::Relaxed) {
+            self.fetch.message = "Fetch cancelled".into();
+        } else if self.fetch.registrations != self.storage_text() {
+            self.fetch.message = "Connections changed; fetch again".into();
+        } else {
+            match result {
+                Ok(preview) => {
+                    self.fetch.part = 0;
+                    self.fetch.preview = Some(preview);
+                }
+                Err(error) => self.fetch.message = error,
+            }
+        }
+        self.fetch.worker = None;
+        ctx.request_repaint();
+    }
+
+    fn accept_part(&mut self, session: &mut Session) -> Result<(), String> {
+        let preview = self.fetch.preview.take().ok_or("Fetch again")?;
+        if self.busy() || self.mutating() || self.fetch.registrations != self.storage_text() {
+            return Err("Connections changed or busy; fetch again".into());
+        }
+        let key = preview.parts().get(self.fetch.part).ok_or("Choose a fetched part")?.clone();
+        session.accept_part_fetch(preview, &key)?;
+        for id in &self.fetch.chosen {
+            self.deferred.remove(id);
+            self.pending.retain(|r| &r.source != id);
+            self.git.cache_unverified.remove(id);
+            self.statuses.insert(id.clone(), "Available".into());
+        }
+        self.fetch.message = format!("{}/{} r{} available in Parts Catalog", key.library, key.id, key.revision);
+        Ok(())
+    }
+}
+
+impl PcbApp {
+    pub(super) fn part_fetch_panel(&mut self, ui: &mut egui::Ui) {
+        let idle = !self.library_mutation_busy() && !self.library_sources.busy();
+        let manager = &mut self.library_sources;
+        if !manager.fetch.running() && !manager.registered.iter().any(|r| r.path.starts_with(git::PREFIX)) {
+            return;
+        }
+        ui.collapsing("Fetch part with dependencies", |ui| {
+            if let Some(worker) = &manager.fetch.worker {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking saved commits and packages…");
+                    if ui.button("Cancel fetch").clicked() {
+                        worker.cancel.store(true, Ordering::Relaxed);
+                    }
+                });
+                return;
+            }
+            ui.label("Select the part and dependency connections. Missing one? Use Add connection, then retry.");
+            egui::ScrollArea::vertical().id_salt("part-connections").max_height(110.).show(ui, |ui| {
+                manager.fetch.chosen.retain(|id| manager.registered.iter().any(|r| &r.source == id && r.path.starts_with(git::PREFIX)));
+                for r in &manager.registered {
+                    let Some(pin) = git::snapshot_details(&r.path) else { continue };
+                    let mut checked = manager.fetch.chosen.contains(&r.source);
+                    if ui
+                        .checkbox(
+                            &mut checked,
+                            format!("{} ({}) · {} / {} @ {}", r.name, r.source, pin.selection.origin, pin.selection.folder, pin.commit),
+                        )
+                        .changed()
+                    {
+                        if checked {
+                            manager.fetch.chosen.insert(r.source.clone());
+                        } else {
+                            manager.fetch.chosen.remove(&r.source);
+                        }
+                        manager.fetch.preview = None;
+                        manager.fetch.message.clear();
+                    }
+                }
+            });
+            if ui.add_enabled(idle, egui::Button::new("Fetch and preview")).clicked()
+                && let Err(error) = manager.start_part_fetch(&self.session, ui.ctx())
+            {
+                manager.fetch.message = error;
+            }
+            if let Some(preview) = &manager.fetch.preview {
+                let parts = preview.parts();
+                let row = ui.text_style_height(&egui::TextStyle::Body);
+                egui::ScrollArea::vertical().id_salt("fetched-parts").max_height(80.).show_rows(ui, row, parts.len(), |ui, range| {
+                    for i in range {
+                        let key = &parts[i];
+                        ui.selectable_value(&mut manager.fetch.part, i, format!("{}/{} r{}", key.library, key.id, key.revision));
+                    }
+                });
+                match preview.records(&parts[manager.fetch.part]) {
+                    Err(error) => {
+                        ui.label(error);
+                    }
+                    Ok(rows) => {
+                        egui::ScrollArea::vertical().id_salt("fetched-records").max_height(120.).show(ui, |ui| {
+                            for row in rows {
+                                ui.label(row);
+                            }
+                        });
+                        if ui.add_enabled(idle, egui::Button::new("Use connections in Parts Catalog")).clicked()
+                            && let Err(error) = manager.accept_part(&mut self.session)
+                        {
+                            manager.fetch.message = error;
+                        }
+                    }
+                }
+            }
+            if !manager.fetch.message.is_empty() {
+                ui.label(&manager.fetch.message);
+            }
+        });
+    }
+}

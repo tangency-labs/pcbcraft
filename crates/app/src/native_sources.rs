@@ -3,6 +3,8 @@ use crate::PcbApp;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod connection;
 #[cfg(not(target_arch = "wasm32"))]
+mod fetch_part;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod git;
 pub(crate) mod items;
 pub(super) mod lifecycle;
@@ -88,6 +90,8 @@ pub(super) struct Sources {
     job: Option<Job>,
     #[cfg(not(target_arch = "wasm32"))]
     git: git::State,
+    #[cfg(not(target_arch = "wasm32"))]
+    fetch: fetch_part::State,
     pub(super) statuses: std::collections::BTreeMap<String, String>,
     /// Display names for sources whose first read failed before they were registered.
     pub(super) failed_names: std::collections::BTreeMap<String, String>,
@@ -385,6 +389,10 @@ impl Sources {
     }
 
     pub(super) fn busy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fetch.running() {
+            return true;
+        }
         self.job.is_some()
     }
 
@@ -498,6 +506,11 @@ impl Sources {
     /// availability. Refreshes never change pinned project copies or project history.
     /// Cancelled pickers restore their prior status only while the source request remains current.
     fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fetch.running() {
+            self.poll_part_fetch(ctx);
+            return;
+        }
         let result = self.job.as_ref().map(|job| job.receive.try_recv());
         if let Some(result) = result {
             #[cfg(not(target_arch = "wasm32"))]

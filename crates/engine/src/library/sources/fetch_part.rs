@@ -1,0 +1,120 @@
+//! A host fetch stages immutable Git sources off-thread. Only the catalog can be committed.
+use super::*;
+
+/// Catalog ownership captured before the first host read.
+#[derive(Debug)]
+pub struct PartFetch(Arc<Catalog>);
+
+/// Validated candidate, never visible to placement until accepted by the same session.
+#[derive(Debug)]
+pub struct PartPreview {
+    base: Arc<Catalog>,
+    candidate: Arc<Catalog>,
+    selected: BTreeSet<String>,
+    ambiguous: BTreeSet<Key>,
+    parts: Vec<Key>,
+}
+
+impl Session {
+    /// No project snapshot or filesystem access is needed for a fetch.
+    pub fn begin_part_fetch(&self) -> PartFetch {
+        PartFetch(self.libraries.clone())
+    }
+
+    /// Publish one complete catalog, leaving the open project and its pins untouched.
+    pub fn accept_part_fetch(&mut self, preview: PartPreview, part: &Key) -> Result<(), String> {
+        if !Arc::ptr_eq(&self.libraries, &preview.base) {
+            return Err("Library sources changed; fetch the part again".into());
+        }
+        preview.records(part)?;
+        self.libraries = preview.candidate;
+        Ok(())
+    }
+}
+
+impl PartFetch {
+    /// Stage all chosen providers together so mutually dependent snapshots can validate.
+    pub fn preview(self, providers: BTreeMap<String, Arc<NativeSource>>) -> Result<PartPreview, String> {
+        let mut candidate = self.0.clone();
+        let mut parts = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut ambiguous = BTreeSet::new();
+        for (id, source) in &providers {
+            let origin = source.git.as_ref().ok_or("Choose a Git connection")?;
+            if candidate.has_available_source(id) {
+                if candidate.sources[id].git.as_ref() != Some(origin) {
+                    return Err(format!("A different live source occupies {id}; reconnect and retry"));
+                }
+            } else {
+                Arc::make_mut(&mut candidate).install_inner(id, source.clone()).map_err(|e| e.to_string())?;
+            }
+            for item in &source.items {
+                if !seen.insert(&item.key) {
+                    ambiguous.insert(item.key.clone());
+                }
+                if item.key.kind == Kind::Part {
+                    parts.insert(item.key.clone());
+                }
+            }
+        }
+        self.0.check_git_consumers("", &candidate).map_err(|e| e.to_string())?;
+        for id in providers.keys() {
+            candidate.validate_git(&candidate.sources[id]).map_err(|e| format!("{id}: {e}"))?;
+        }
+        if parts.is_empty() {
+            return Err("Choose a connection containing a native part".into());
+        }
+        Ok(PartPreview { base: self.0, candidate, selected: providers.into_keys().collect(), ambiguous, parts: parts.into_iter().collect() })
+    }
+}
+
+impl PartPreview {
+    /// Exact generic parts in the selected connections, including older revisions.
+    pub fn parts(&self) -> &[Key] {
+        &self.parts
+    }
+
+    /// Match exact native addresses, never descriptive links. The winning source must
+    /// also be the one placement will use for provenance, even for identical copies.
+    pub fn records(&self, part: &Key) -> Result<Vec<String>, String> {
+        if self.parts.binary_search(part).is_err() {
+            return Err(format!("Not a fetched part: {}", part.describe()));
+        }
+        let definition = self.candidate.item(part)?.part().ok_or("Expected a part")?;
+        let resolved = self.candidate.resolve_part(&definition.reference())?;
+        let mut keys = BTreeSet::from([part.clone()]);
+        let mut add = |kind, r: &Reference| {
+            keys.insert(Key { library: r.library.clone(), kind, id: r.id.clone(), revision: r.revision });
+        };
+        if let Some(symbol) = &definition.symbol {
+            add(Kind::Symbol, symbol);
+        }
+        if let Some(category) = &definition.category {
+            add(Kind::Category, &category.definition);
+        }
+        for package in definition.packages.values() {
+            add(Kind::Footprint, &package.footprint);
+            if let Some(model) = package.model.as_ref().and_then(|m| m.definition()) {
+                add(Kind::Model, model);
+            }
+        }
+        let mut rows = Vec::new();
+        for key in keys {
+            let item = self.candidate.item(&key)?;
+            let (id, _) = &self.candidate.index[&key];
+            let name = key.describe();
+            if self.ambiguous.contains(&key) {
+                return Err(format!("Ambiguous connections for {name}; choose just one provider"));
+            }
+            if !self.selected.contains(id) {
+                return Err(format!("Select the connection for {name} (catalog source {id})"));
+            }
+            let git = self.candidate.sources[id].git.as_ref().ok_or("Expected Git provenance")?;
+            rows.push(format!("{name} · {id} @ {} · {} · {:x}", git.commit, item.file, item.digest));
+        }
+        for (id, package) in &resolved.definition.packages {
+            rows.push(format!("Package {id}: {}/{} r{}", package.footprint.library, package.footprint.id, package.footprint.revision));
+        }
+        Ok(rows)
+    }
+}

@@ -539,6 +539,7 @@ impl PcbApp {
         if matches!(self.dialog, crate::Dialog::AddConnection(_)) {
             return;
         }
+        self.part_fetch_panel(ui);
         if let Some(active) = &self.library_sources.git.active {
             let cancelling = active.cancelled.load(Ordering::Relaxed);
             ui.horizontal(|ui| {

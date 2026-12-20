@@ -2,6 +2,8 @@
 mod compare;
 mod deletion;
 mod export;
+mod fetch_part;
+pub use fetch_part::{PartFetch, PartPreview};
 pub mod inventory;
 pub mod lifecycle;
 mod local_footprint;
