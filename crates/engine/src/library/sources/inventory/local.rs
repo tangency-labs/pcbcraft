@@ -38,7 +38,7 @@ pub(crate) struct LocalLibrary {
     items: Vec<Revision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     git_pins: Vec<GitPin>,
-    // Unlike a resolved part, a standalone symbol stores only a binding, not its schema.
+    // Symbols store only a binding. Keep schemas not already carried by their resolved part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     symbol_categories: Vec<Category>,
     /// Byte counts keyed by digest for external footprint assets. Locators stay on the bodies.
@@ -105,16 +105,18 @@ impl Catalog {
         let mut inventory = Inventory::from_project(next)?;
         let prior = before.and_then(|p| Inventory::from_project(p).ok());
         let mut categories = BTreeMap::new();
-        for component in next.components().filter(|c| c.part.is_none()) {
+        for component in next.components() {
             let Some(binding) = &component.definition.category else { continue };
             let reference = &binding.definition;
+            if component.part.as_ref().and_then(|part| part.resolved.category.as_ref()).is_some_and(|category| category.reference() == *reference) {
+                continue;
+            }
             let key = category_key(reference);
             // Reuse the project copy even offline or after its source has moved on. Never
             // attach a newly registered source to an old placement on an unrelated edit.
             let existing = inventory.item(&key).or_else(|| prior.as_ref()?.item(&key)).and_then(Item::category);
-            let unchanged = before
-                .and_then(|p| p.components.get(&component.ordinal))
-                .is_some_and(|old| old.part.is_none() && old.definition.category == component.definition.category);
+            let unchanged =
+                before.and_then(|p| p.components.get(&component.ordinal)).is_some_and(|old| old.definition.category == component.definition.category);
             let Some(category) = existing.or_else(|| (acquire && !unchanged).then(|| self.category(reference).ok()).flatten()) else { continue };
             if binding.validate_category(&category).is_ok() && inventory.insert(Definition::Category(category.clone()), component.reference()).is_ok()
             {

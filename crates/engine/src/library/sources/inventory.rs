@@ -101,7 +101,8 @@ impl Inventory {
                 if let Some(manufacturer) = &selection.manufacturer {
                     inventory.insert(Definition::ManufacturerPart(manufacturer.clone()), used_by)?;
                 }
-            } else if let Some(binding) = &component.definition.category
+            }
+            if let Some(binding) = &component.definition.category
                 && let Some(category) = categories.get(&binding.definition)
                 && binding.validate_category(category).is_ok()
             {

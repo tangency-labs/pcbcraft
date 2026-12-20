@@ -96,6 +96,18 @@ fn refresh_removing_record(manager: &mut Sources, root: &Path) -> String {
     b
 }
 
+fn place_resistor(app: PcbApp) -> Harness<'static, PcbApp> {
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 1000.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.key_press(egui::Key::A);
+    h.run();
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Generic resistor");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    h
+}
+
 fn round_trip(split: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -140,19 +152,13 @@ fn round_trip(split: bool) {
     let params = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
     let resolved = app.session.execute("library.resolve_part", &params).unwrap();
     assert_eq!(resolved["footprints"].as_object().unwrap().len(), 2);
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 1000.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
-    h.run();
-    h.key_press(egui::Key::A);
-    h.run();
-    click(&mut h, "Native Parts Demo");
-    click(&mut h, "Generic resistor");
-    click(&mut h, "Place");
-    click(&mut h, "Schematic canvas");
+    let mut h = place_resistor(app);
     let app = h.state_mut();
     let saved = encode_documents(app.session.snapshot().unwrap()).unwrap();
     let local: serde_json::Value = serde_json::from_slice(&saved["library/project-items.json"]).unwrap();
     let pins = local["git_pins"].as_array().unwrap();
     assert_eq!(pins.len(), 5);
+    assert!(local.get("symbol_categories").is_none());
     for pin in pins {
         let expected = if pin["key"]["kind"] == "symbol" { &symbol } else { &part };
         assert_eq!(pin["repository"]["commit"].as_str(), Some(expected.as_str()));
@@ -213,13 +219,20 @@ fn missing_or_unsupported_unselected_footprint_and_conflicting_sources_do_not_pu
 fn symbol_category_needs_its_own_selected_provider() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut manager = Sources::default();
-    let mut session = Session::default();
+    let mut app = PcbApp::default();
+    app.parts.set_repeat(false);
+    app.run("project.new", &json!({"create_board":true}));
+    let manager = &mut app.library_sources;
+    let session = &mut app.session;
+    manager.git.test_cache = Some(root.join("cache"));
     manager.git.lease = Some(git::CacheLease::open(root.join("cache")).unwrap());
-    register(&mut manager, root, "parts", false, true);
+    let part_commit = register(manager, root, "parts", false, true);
     let mut symbol: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/symbols/resistor.json")).unwrap();
     symbol["category"]["definition"]["id"] = json!("drawing");
-    let category = include_str!("../../../../../examples/native-parts/categories/resistor.json").replace("resistor", "drawing");
+    let resistor = include_str!("../../../../../examples/native-parts/categories/resistor.json");
+    let category = resistor.replace("resistor", "drawing");
+    let drawing = pcbcraft_engine::library::parts::Category::read(&category).unwrap();
+    let resistor = pcbcraft_engine::library::parts::Category::read(resistor).unwrap();
     for (id, path, text) in [("symbols", "symbols/resistor.json", symbol.to_string()), ("categories", "categories/drawing.json", category)] {
         let repo = root.join(id);
         fs::create_dir(&repo).unwrap();
@@ -234,16 +247,35 @@ fn symbol_category_needs_its_own_selected_provider() {
         let path = format!("git-snapshot:{}", serde_json::to_string(&pin).unwrap());
         manager.registered.push(Registration { source: id.into(), path, name: id.into(), writable: false });
         manager.fetch.chosen.insert(id.into());
-        run_fetch(&mut manager, &session, false);
+        run_fetch(manager, session, false);
         if id == "symbols" {
-            assert!(manager.accept_part(&mut session).unwrap_err().contains("drawing"));
+            assert!(manager.accept_part(session).unwrap_err().contains("drawing"));
             assert!(!session.libraries().has_available_source("parts"));
         }
     }
     let preview = manager.fetch.preview.as_ref().unwrap();
     let rows = preview.records(&preview.parts()[0]).unwrap();
     assert!(rows.iter().any(|row| row.contains("drawing") && row.contains("categories @")));
-    manager.accept_part(&mut session).unwrap();
+    let drawing_commit = git::snapshot_details(&manager.registered[2].path).unwrap().commit;
+    manager.accept_part(session).unwrap();
+    let mut h = place_resistor(app);
+    let saved = encode_documents(h.state_mut().session.snapshot().unwrap()).unwrap();
+    drop(h);
+    dir.close().unwrap();
+    let project = decode_documents(&saved).unwrap();
+    let inventory = sources::inventory::Inventory::for_browser(&project).unwrap();
+    let offline = encode_documents(project).unwrap();
+    assert_eq!(offline, saved);
+    let local: serde_json::Value = serde_json::from_slice(&offline["library/project-items.json"]).unwrap();
+    let pins = local["git_pins"].as_array().unwrap();
+    assert_eq!(pins.len(), 6);
+    for (expected, commit) in [(drawing, drawing_commit), (resistor, part_commit)] {
+        let key =
+            sources::Key { library: expected.library.clone(), kind: sources::Kind::Category, id: expected.id.clone(), revision: expected.revision };
+        assert_eq!(inventory.item(&key).unwrap().category().as_deref(), Some(&expected));
+        let pin = pins.iter().find(|pin| pin["key"] == json!(key)).unwrap();
+        assert_eq!(pin["repository"]["commit"], commit);
+    }
 }
 
 #[test]
