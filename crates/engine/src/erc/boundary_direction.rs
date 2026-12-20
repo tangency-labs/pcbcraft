@@ -469,6 +469,10 @@ pub fn check_with(project: &Project, revision: u64, table: &ConflictTable) -> Re
             let Some(at) = placed.get(&terminal.symbol) else {
                 continue;
             };
+            // A power symbol names and joins the rail but is not a physical load.
+            if at.symbol.definition.power_terminal() == Some(terminal.number()) {
+                continue;
+            }
             let defs =
                 pin_defs.entry(at.part.ordinal).or_insert_with(|| at.part.definition.pins().iter().map(|pin| (pin.number.as_str(), pin)).collect());
             let Some(&definition) = defs.get(terminal.number()) else {

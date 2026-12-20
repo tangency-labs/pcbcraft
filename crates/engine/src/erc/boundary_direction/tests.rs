@@ -163,8 +163,8 @@ fn input_label_feeding_only_an_output_is_one_error_and_an_ok_cell_clears_it() {
 }
 
 /// An output label is a driver seen from the parent: a parent output on that sheet pin is one
-/// parent-side error, while the child's input behind the label is allowed. Reading the child
-/// label with an input pin and driving the sheet pin with an input pin are both clean.
+/// parent-side error, while the child's input behind the label is allowed. Input pins on both
+/// sides of an input boundary produce no boundary-direction conflict.
 #[test]
 fn output_sheet_pin_against_a_parent_output_is_a_parent_side_error() {
     let (mut s, main, child) = hierarchy(&[]);
@@ -191,7 +191,7 @@ fn output_sheet_pin_against_a_parent_output_is_a_parent_side_error() {
 }
 
 /// A warning cell gives a warning: a tri-state child pin behind an input label meets
-/// `tri_state:interface_output`. Unwired boundaries and projects without sheets are clean.
+/// `tri_state:interface_output`. The unused SPARE boundary and a flat project add no boundary findings.
 #[test]
 fn warning_cells_report_warnings_and_unwired_boundaries_are_clean() {
     let (mut s, _, child) = hierarchy(&[("1", "tri_state")]);

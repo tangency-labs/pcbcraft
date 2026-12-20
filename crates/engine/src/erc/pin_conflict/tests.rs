@@ -469,6 +469,9 @@ fn power_symbols_act_as_net_labels_not_power_in_pins() {
     let clean = session.project().unwrap().check_pin_conflicts(session.revision());
     assert_eq!(clean.total_findings, 0, "power symbols must not produce power_in:tri_state warnings: {:?}", clean.findings);
 
+    let initial = run(session.project().unwrap(), session.revision());
+    assert_eq!(initial.boundary_direction().unwrap().total_findings, 0);
+
     // 3) Connect a real component `power_in` pin (`op-amp` V-) onto `GND` via a second `GND`
     //    power symbol -> `power_in:tri_state` warning with exact count 2 (only the 2 real pins).
     let opamp_idx = session.project().unwrap().for_sheet(parent).unwrap().symbols().len();
@@ -496,6 +499,21 @@ fn power_symbols_act_as_net_labels_not_power_in_pins() {
             other => panic!("expected component pin endpoint, got {other:?}"),
         }
     }
+
+    // 4) A second +3V3 symbol joins V+ to the sheet pin. Only the physical input conflicts.
+    let rail = place_power_symbol(&mut session, parent, "3v3", "+3V3", 25_400_000, 45_720_000);
+    let vpos = pin_of(&session, parent, opamp_idx, "V+");
+    let anchor = pin_of(&session, parent, rail, "1");
+    wire_endpoints(&mut session, parent, WireEndpoint::Terminal(vpos), WireEndpoint::Terminal(anchor));
+    let project = session.project().unwrap();
+    let checked = run(project, session.revision());
+    let boundary = checked.boundary_direction().unwrap();
+    assert_eq!((boundary.total_findings, boundary.total_errors), (1, 0));
+    let warning = &boundary.findings[0];
+    assert_eq!(warning.severity, "warning");
+    assert_eq!(warning.cell, "power_in:interface_tri_state");
+    assert_eq!(warning.part, project.for_sheet(parent).unwrap().symbols()[opamp_idx].component_id());
+    assert_eq!(warning.terminal, "V+");
 }
 
 /// The same logical terminal placed across multiple units of one part counts once (no false
