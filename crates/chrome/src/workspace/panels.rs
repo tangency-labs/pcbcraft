@@ -879,10 +879,11 @@ mod tests {
             let canvas = Rect::from_min_size(pos2(40., 80.), vec2(width, 700.));
             let mut rect = Rect::NOTHING;
             for _ in 0..3 {
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     PanelStyle::Compact.publish(ui.ctx());
                     rect = panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", |_| {}).0;
                 });
+                output.textures_delta.clear();
             }
             rect
         };
