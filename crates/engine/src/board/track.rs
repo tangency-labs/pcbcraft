@@ -2361,7 +2361,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 return Err(CommandError::Unavailable(super::teardrop::EXPLICIT_DIMENSIONS.into()));
             }
             let found = if command == ADD_VIA {
-                view.via_rules_at(at, super::via_span::param(&project, params)?.as_ref())?
+                view.via_rules_at(at, super::via_span::param(project, params)?.as_ref())?
             } else {
                 view.route_rules_at(at, layer)?
             };
