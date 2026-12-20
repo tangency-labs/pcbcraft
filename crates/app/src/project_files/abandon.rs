@@ -10,13 +10,22 @@ use super::{Job, Outcome, ProjectFiles, inspection::Finished};
 /// file system; past this many, abandoning is refused until one of them ends.
 const MAX_STALLED: usize = 4;
 
+/// The jobs that only read, so nothing is lost when their result is dropped.
+const ABANDONABLE: [&str; 4] = ["open", "import_kicad", "pick_template", "new_from_template"];
+
 /// The workers of abandoned opens and imports, kept only to count those still running.
 pub(super) type Stalled = Vec<Receiver<Result<Outcome, String>>>;
 
 impl ProjectFiles {
     /// Whether the running job is an open or import, which [`Self::abandon`] can release.
     pub(crate) fn abandonable(&self) -> bool {
-        self.job.as_ref().is_some_and(|job| matches!(job.operation, "open" | "import_kicad"))
+        self.job.as_ref().is_some_and(|job| ABANDONABLE.contains(&job.operation))
+    }
+
+    /// The `file.operation.id` of the running open or import that [`Self::abandon`] would
+    /// release, or `None` when no job runs or the running job is a save.
+    pub(crate) fn abandonable_operation(&self) -> Option<u64> {
+        self.abandonable().then_some(self.completed + 1)
     }
 
     /// Stop waiting for the running open or import and return the notice to show. Its receiver moves to
@@ -33,7 +42,7 @@ impl ProjectFiles {
             Some(_) if expected.is_some_and(|id| id != self.completed + 1) => {
                 return Err(format!("File operation {} is no longer running.", expected.unwrap_or_default()));
             }
-            Some(job) if !matches!(job.operation, "open" | "import_kicad") => {
+            Some(job) if !ABANDONABLE.contains(&job.operation) => {
                 return Err(
                     "A save can't be abandoned while it may still be writing. Wait for it, or close PCBCraft without waiting in the editor.".into()
                 );
@@ -42,13 +51,12 @@ impl ProjectFiles {
         }
         self.release_stalled();
         if self.stalled.len() >= MAX_STALLED {
-            return Err("Too many earlier opens or imports are still stalled. Wait for one to end, or restart PCBCraft.".into());
+            return Err("Too many earlier opens, imports or template reads are still stalled. Wait for one to end, or restart PCBCraft.".into());
         }
         let Job { receiver, operation, destination, .. } = self.job.take().ok_or("No file operation is running.")?;
         #[cfg(not(target_arch = "wasm32"))]
-        if operation == "import_kicad"
-            && let Some(cancel) = self.import_cancel.take()
-        {
+        if let Some(cancel) = self.picker_cancel.take() {
+            self.import_progress = None;
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.stalled.push(receiver);
@@ -58,7 +66,8 @@ impl ProjectFiles {
             "Stopped waiting for the open. The current project is unchanged."
         };
         self.completed += 1;
-        self.last = Some(Finished { operation, status: "abandoned", path: destination, error: Some(notice.to_owned()) });
+        self.last =
+            Some(Finished { operation, status: "abandoned", path: destination, error: Some(notice.to_owned()), duplicate_references: Vec::new() });
         Ok(notice.to_owned())
     }
 

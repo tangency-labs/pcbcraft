@@ -1,11 +1,18 @@
 //! Convert KiCad's resolved process clearances into native aperture shapes.
 
-use super::{LandGeometry, LayerFeature, PadShape, shape};
-use crate::board::definition::MAX_OFFSET_NM;
-use pcbcraft_kicad::{MAX_NM, board::ProcessClearances};
+use super::{LandGeometry, LayerFeature, shape};
+use crate::board::{
+    definition::{MAX_OFFSET_NM, PadShape},
+    pad_process::{edge_delta, offset_aperture},
+};
+use pcbcraft_kicad::board::ProcessClearances;
 
 /// First board format where a written zero overrides an inherited clearance.
 const EXPLICIT_ZERO: u32 = 20240202;
+
+pub(super) fn has_explicit_zero(version: u32) -> bool {
+    version >= EXPLICIT_ZERO
+}
 
 /// Effective signed mask and paste margins for one source pad.
 #[derive(Clone, Copy, Default)]
@@ -20,7 +27,7 @@ impl Clearances {
     pub(super) fn resolve(version: u32, board: ProcessClearances, footprint: ProcessClearances, pad: ProcessClearances) -> Self {
         /// Legacy zero overrides inherit. Board setup remains the fallback in every version.
         fn effective<T: Copy + Default + PartialEq>(version: u32, board: Option<T>, footprint: Option<T>, pad: Option<T>) -> T {
-            let written = |value: &T| version >= EXPLICIT_ZERO || *value != T::default();
+            let written = |value: &T| has_explicit_zero(version) || *value != T::default();
             pad.filter(written).or_else(|| footprint.filter(written)).or(board).unwrap_or_default()
         }
         Self {
@@ -28,6 +35,21 @@ impl Clearances {
             paste_nm: effective(version, board.paste_nm, footprint.paste_nm, pad.paste_nm),
             paste_ratio: effective(version, board.paste_ratio, footprint.paste_ratio, pad.paste_ratio),
         }
+    }
+
+    /// A relative offset needs the source anchor even when copper can use a simpler shape.
+    pub(super) fn has_relative_paste(self) -> bool {
+        self.paste_ratio != 0.
+    }
+
+    /// A negative mask margin cannot erode beyond half the written custom anchor.
+    pub(super) fn clamp_custom_mask(&mut self, [width, height]: [i64; 2]) {
+        self.mask_nm = self.mask_nm.max(-width.min(height) / 2);
+    }
+
+    /// Identify a resolved offset that changes the size of a mask aperture.
+    pub(super) fn has_mask_margin(self) -> bool {
+        self.mask_nm != 0
     }
 
     /// Flag omitted clearances only where the source pad actually has a process layer.
@@ -41,72 +63,91 @@ impl Clearances {
         aperture(present, inherited, geometry, self.mask_nm, 0.)
     }
 
-    /// Convert the stencil opening by adding absolute and relative offsets per axis.
-    pub(super) fn paste(self, present: bool, inherited: bool, geometry: LandGeometry) -> Result<Option<LayerFeature>, &'static str> {
-        aperture(present, inherited, geometry, self.paste_nm, self.paste_ratio)
+    /// KiCad applies a single radial delta to a custom outline, with relative
+    /// clearance measured from the written anchor width.
+    pub(super) fn custom_circle_paste(
+        self,
+        present: bool,
+        inherited: bool,
+        geometry: LandGeometry,
+        anchor_width_nm: i64,
+    ) -> Result<Option<LayerFeature>, &'static str> {
+        if !present {
+            return Ok(inherited.then_some(LayerFeature::Omitted));
+        }
+        let margin = edge_delta(anchor_width_nm, self.paste_nm, self.paste_ratio)?;
+        aperture(true, inherited, geometry, margin, 0.0)
+    }
+
+    /// Convert the stencil outline using the source shape's dimensional or radial convention.
+    pub(super) fn paste(self, present: bool, inherited: bool, mut geometry: LandGeometry) -> Result<Option<LayerFeature>, &'static str> {
+        if !present {
+            return aperture(present, inherited, geometry, self.paste_nm, self.paste_ratio);
+        }
+        match &geometry.shape {
+            PadShape::ChamferedRectangle { .. } => {
+                let dx = edge_delta(geometry.width_nm, self.paste_nm, self.paste_ratio)?;
+                let dy = edge_delta(geometry.height_nm, self.paste_nm, self.paste_ratio)?;
+                if dx == dy && dx >= 0 {
+                    return aperture(true, inherited, geometry, dx, 0.);
+                }
+                // Asymmetric margins resize the source shape before its corner ratios
+                // turn into physical dimensions. The original copper land stays pinned.
+                geometry.width_nm += 2 * dx;
+                geometry.height_nm += 2 * dy;
+                if geometry.width_nm <= 0 || geometry.height_nm <= 0 {
+                    return Ok(inherited.then_some(LayerFeature::Omitted));
+                }
+                if geometry.width_nm.max(geometry.height_nm) > MAX_OFFSET_NM {
+                    return Err("opening exceeds native pad dimensions");
+                }
+                Ok(Some(shape(geometry)))
+            }
+            PadShape::Compound { geometry: compound, .. }
+                if self.paste_ratio != 0.
+                    && geometry.width_nm != geometry.height_nm
+                    && compound.anchor == crate::board::compound_pad::Anchor::Rectangle =>
+            {
+                let dx = edge_delta(geometry.width_nm, self.paste_nm, self.paste_ratio)?;
+                let dy = edge_delta(geometry.height_nm, self.paste_nm, self.paste_ratio)?;
+                let height = geometry.height_nm + 2 * dy;
+                if dx < 0 && dy > dx && geometry.width_nm + 2 * dx > 0 && height > 0 {
+                    if height > MAX_OFFSET_NM {
+                        return Err("opening exceeds native pad dimensions");
+                    }
+                    geometry.shape = PadShape::Compound { geometry: compound.clone(), offset_nm: dx, paste_anchor_height_nm: Some(height) };
+                    geometry
+                        .shape
+                        .analytic_material([geometry.width_nm, geometry.height_nm])
+                        .map_err(|_| "compound paste opening cannot be resolved at native precision")?;
+                    return Ok(Some(shape(geometry)));
+                }
+                aperture(true, inherited, geometry, dx, 0.)
+            }
+            PadShape::Trapezoid { .. } => {
+                let dx = edge_delta(geometry.width_nm, self.paste_nm, self.paste_ratio)?;
+                let dy = edge_delta(geometry.height_nm, self.paste_nm, self.paste_ratio)?;
+                if geometry.width_nm + 2 * dx <= 0 || geometry.height_nm + 2 * dy <= 0 {
+                    return Ok(inherited.then_some(LayerFeature::Omitted));
+                }
+                // The native trapezoid follows the X delta once both dimensions are open.
+                aperture(true, inherited, geometry, dx, 0.)
+            }
+            _ => aperture(true, inherited, geometry, self.paste_nm, self.paste_ratio),
+        }
     }
 }
 
-/// Preserve layer membership and create an override only when the native default would differ.
-fn aperture(present: bool, inherited: bool, mut geometry: LandGeometry, margin: i64, ratio: f64) -> Result<Option<LayerFeature>, &'static str> {
+/// Preserve membership and write an override when the default opening would differ.
+fn aperture(present: bool, inherited: bool, geometry: LandGeometry, margin: i64, ratio: f64) -> Result<Option<LayerFeature>, &'static str> {
     if !present {
         return Ok(inherited.then_some(LayerFeature::Omitted));
     }
-    if ratio != 0. && geometry.shape.is_polygon() {
-        return Err("relative paste clearance on a custom polygon cannot be represented exactly");
+    match offset_aperture(geometry.clone(), margin, ratio)? {
+        Some(opening) if !inherited || opening != geometry => Ok(Some(shape(opening))),
+        None if inherited => Ok(Some(LayerFeature::Omitted)),
+        _ => Ok(None),
     }
-    let dx = edge_delta(geometry.width_nm, margin, ratio)?;
-    let dy = edge_delta(geometry.height_nm, margin, ratio)?;
-    if dx == 0 && dy == 0 {
-        return Ok((!inherited).then(|| shape(geometry)));
-    }
-    let old_min = geometry.width_nm.min(geometry.height_nm);
-    geometry.width_nm += 2 * dx;
-    geometry.height_nm += 2 * dy;
-    if geometry.width_nm <= 0 || geometry.height_nm <= 0 {
-        return if geometry.shape.is_polygon() {
-            Err("polygon erosion cannot be represented exactly")
-        } else {
-            Ok(inherited.then_some(LayerFeature::Omitted))
-        };
-    }
-    if geometry.width_nm.max(geometry.height_nm) > MAX_OFFSET_NM {
-        return Err("opening exceeds native pad dimensions");
-    }
-    match &mut geometry.shape {
-        PadShape::Rectangle | PadShape::RoundedRectangle => {
-            let new_min = geometry.width_nm.min(geometry.height_nm);
-            geometry.corner_radius_nm = corner_radius(geometry.corner_radius_nm, [dx, dy], old_min, new_min);
-            geometry.shape = if geometry.corner_radius_nm == 0 { PadShape::Rectangle } else { PadShape::RoundedRectangle };
-        }
-        PadShape::Polygon { stroke_nm, .. } => {
-            *stroke_nm += 2 * dx;
-            if *stroke_nm < 0 {
-                return Err("polygon erosion past its stroke cannot be represented exactly");
-            }
-            if *stroke_nm > MAX_OFFSET_NM {
-                return Err("opening exceeds native polygon stroke limits");
-            }
-        }
-        PadShape::Circle | PadShape::Oval => {}
-    }
-    Ok(Some(shape(geometry)))
-}
-
-/// A sharp pad uses its local X offset for rounding. Uniform offsets grow or shrink an
-/// existing corner directly, while asymmetric offsets retain its ratio to the smaller side.
-fn corner_radius(radius: i64, [dx, dy]: [i64; 2], old_min: i64, new_min: i64) -> i64 {
-    let adjusted = if radius == 0 || dx == dy { radius + dx } else { (radius as f64 * new_min as f64 / old_min as f64).round() as i64 };
-    adjusted.clamp(0, new_min / 2)
-}
-
-/// Return one edge's signed delta in nanometres before expanding the full dimension.
-fn edge_delta(dimension: i64, margin: i64, ratio: f64) -> Result<i64, &'static str> {
-    let delta = (dimension as f64 * ratio + margin as f64).round();
-    if delta.abs() > MAX_NM as f64 || !delta.is_finite() {
-        return Err("clearance exceeds supported geometry limits");
-    }
-    Ok(delta as i64)
 }
 
 #[cfg(test)]
@@ -147,6 +188,119 @@ mod tests {
         project.board_view(project.board_target().unwrap()).unwrap().fabrication_outputs().unwrap()
     }
 
+    /// Compare the aperture conventions seen in a KiCad 10.0.8 Gerber export.
+    #[test]
+    fn mask_uses_the_custom_anchor_and_paste_resizes_or_closes() {
+        let mut margin = Clearances { mask_nm: -400_000, ..Clearances::default() };
+        margin.clamp_custom_mask([400_000, 400_000]);
+        let circle = LandGeometry { width_nm: 2_100_000, height_nm: 2_100_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+        let Some(LayerFeature::Shape { land }) = margin.mask(true, true, circle).unwrap() else { panic!("missing custom mask") };
+        assert_eq!((land.geometry.width_nm, land.geometry.height_nm), (1_700_000, 1_700_000));
+
+        let chamfer = LandGeometry {
+            width_nm: 4_000_000,
+            height_nm: 4_000_000,
+            rotation: 0,
+            corner_radius_nm: 0,
+            shape: PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 250_000, chamfered: [true, false, true, false], offset_nm: 0 },
+        };
+        let margin = Clearances { paste_nm: -500_000, ..Clearances::default() };
+        let Some(LayerFeature::Shape { land }) = margin.paste(true, true, chamfer).unwrap() else { panic!("missing resized paste") };
+        assert_eq!((land.geometry.width_nm, land.geometry.height_nm), (3_000_000, 3_000_000));
+        assert!(matches!(land.geometry.shape, PadShape::ChamferedRectangle { offset_nm: 0, .. }));
+
+        let trapezoid = LandGeometry {
+            width_nm: 8_000_000,
+            height_nm: 2_000_000,
+            rotation: 0,
+            corner_radius_nm: 0,
+            shape: PadShape::Trapezoid { delta_nm: [1_000_000, 0], offset_nm: 0 },
+        };
+        let margin = Clearances { paste_nm: -2_000_000, paste_ratio: 0.25, ..Clearances::default() };
+        assert_eq!(margin.paste(true, true, trapezoid).unwrap(), Some(LayerFeature::Omitted));
+    }
+
+    #[test]
+    fn relative_paste_uses_the_plotted_tapered_pad_conventions() {
+        // An independent KiCad plot uses the width for trapezoid offsets and
+        // resizes chamfered pads on each axis, including their corner geometry.
+        for (kind, details, ratio, reference_size, reference_margin) in [
+            ("trapezoid", "(rect_delta 1 0)", 0.1, "4 2", 0.45),
+            ("trapezoid", "(rect_delta 0 0.5)", -0.1, "4 2", -0.35),
+            ("roundrect", "(roundrect_rratio 0) (chamfer_ratio 0.25) (chamfer top_left bottom_right)", 0.1, "4.9 2.5", 0.0),
+            ("roundrect", "(roundrect_rratio 0.15) (chamfer_ratio 0.25) (chamfer top_left bottom_right)", -0.1, "3.3 1.7", 0.0),
+        ] {
+            let pad = |size, ratio, margin| {
+                format!(
+                    r#"(pad "1" smd {kind} (at 0 0) (size {size}) {details} (layers "F.Cu" "F.Paste")
+                (solder_paste_margin_ratio {ratio}) (solder_paste_margin {margin}))"#
+                )
+            };
+            let source = fixture(20260206, "", "", &pad("4 2", ratio, 0.05)).unwrap();
+            let expected = fixture(20260206, "", "", &pad(reference_size, 0., reference_margin)).unwrap();
+            let archive = encode_packed(source.project).unwrap();
+            let source = decode_packed(&archive).unwrap().project;
+            assert_eq!(artwork(&files(&source), "-Paste_Top.gbr"), artwork(&files(&expected.project), "-Paste_Top.gbr"), "{details}");
+        }
+    }
+
+    #[test]
+    fn compound_relative_paste_preserves_the_eroded_outline_and_resized_anchor() {
+        use crate::board::setup::Side;
+
+        let pad = |size, ratio, margin| {
+            format!(
+                r#"(pad "1" smd custom (at 0 0) (size {size}) (layers "F.Cu" "F.Paste")
+              (solder_paste_margin_ratio {ratio}) (solder_paste_margin {margin})
+              (options (clearance outline) (anchor rect))
+              (primitives (gr_line (start 0 0) (end 1 0.22) (width 0.35))))"#
+            )
+        };
+        // Independent KiCad plots support a radial offset followed by the signed per-axis
+        // anchor addition for erosion. These cases vary the wider side and the margin signs.
+        for (size, ratio, margin, dx, anchor_height) in [
+            ("0.8 0.3", -0.1, 0., -80_000, Some(240_000)),
+            ("0.8 0.3", -0.1, 0.05, -30_000, Some(340_000)),
+            ("0.3 0.8", 0.1, -0.04, -10_000, Some(880_000)),
+            ("0.3 0.8", -0.1, 0., -30_000, None),
+            ("0.8 0.3", 0.1, 0., 80_000, None),
+        ] {
+            let source = fixture(20260206, "", "", &pad(size, ratio, margin)).unwrap();
+            let archive = encode_packed(source.project).unwrap();
+            let project = decode_packed(&archive).unwrap().project;
+            let footprint = project.boards().next().unwrap().footprints().next().unwrap();
+            let land = footprint.pads[0].aperture_override(Side::Front, true).flatten().unwrap();
+            let PadShape::Compound { offset_nm, paste_anchor_height_nm, .. } = land.shape else {
+                panic!("expected analytic paste opening");
+            };
+            assert_eq!(offset_nm, dx);
+            assert_eq!(paste_anchor_height_nm, anchor_height);
+            let baseline = fixture(20260206, "", "", &pad(size, 0., dx as f64 / 1_000_000.)).unwrap().project;
+            let output = |project: &crate::Project, model| {
+                project
+                    .boards()
+                    .next()
+                    .unwrap()
+                    .fabrication_outputs()
+                    .unwrap_or_else(|error| panic!("{size}, ratio {ratio}, margin {margin}, {model}: {error}"))
+            };
+            let actual = output(&project, "relative");
+            let reference = output(&baseline, "uniform");
+            assert_eq!(artwork(&actual, "-Top.gbr"), artwork(&reference, "-Top.gbr"));
+            if let Some(height) = anchor_height {
+                let x = if size == "0.8 0.3" { -250_000 } else { -100_000 };
+                let at = Point { x_nm: land.center.x_nm + x, y_nm: land.center.y_nm + height / 2 - 1_000 };
+                let original = baseline.boards().next().unwrap().footprints().next().unwrap();
+                let eroded = original.pads[0].aperture_override(Side::Front, true).flatten().unwrap();
+                assert!(land.contains_point(at));
+                assert!(!eroded.contains_point(at));
+                assert_ne!(artwork(&actual, "-Paste_Top.gbr"), artwork(&reference, "-Paste_Top.gbr"));
+            } else {
+                assert_eq!(artwork(&actual, "-Paste_Top.gbr"), artwork(&reference, "-Paste_Top.gbr"));
+            }
+        }
+    }
+
     /// The 1 mm fiducial keeps its copper diameter and gets a 2 mm mask flash after offline reopen.
     #[test]
     fn fiducial_mask_clearance_round_trips_to_gerber() {
@@ -161,6 +315,41 @@ mod tests {
         let mask = artwork(&outputs, "-Mask_Top.gbr");
         assert!(mask.contains("%ADD10C,2.000000*%"));
         assert!(mask.contains("X5000000Y-5000000D03*"));
+    }
+
+    #[test]
+    fn native_mask_and_paste_override_inheritance_survives_reopen_and_flip() {
+        use crate::board::{definition::USER_ARTWORK_FORMAT, pad_process::Process, setup::Side};
+        use std::sync::Arc;
+
+        let mut project = fixture(20260206, "", "", CIRCLE).unwrap().project;
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let definition = Arc::make_mut(board.definitions.values_mut().next().unwrap());
+        definition.format = USER_ARTWORK_FORMAT.into();
+        definition.process = Some(Process { mask_margin_nm: Some(200_000), paste_ratio_ppm: Some(-100_000), ..Process::default() });
+        definition.pads[0].process = Some(Process { paste_margin_nm: Some(-50_000), ..Process::default() });
+        let bytes = encode_packed(project).unwrap();
+        let project = decode_packed(&bytes).unwrap().project;
+        let outputs = files(&project);
+        assert!(artwork(&outputs, "-Mask_Top.gbr").contains("%ADD10C,1.400000*%"));
+        assert!(artwork(&outputs, "-Paste_Top.gbr").contains("%ADD10C,0.700000*%"));
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let footprint = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+        let id = footprint.id.clone();
+        assert_eq!(footprint.pads[0].aperture_override(Side::Front, false).flatten().unwrap().size_nm, (1_400_000, 1_400_000));
+        session
+            .apply(
+                crate::SET_FOOTPRINT_TRANSFORM,
+                &serde_json::json!({
+                    "footprint": id, "x_nm": 5_000_000, "y_nm": 5_000_000, "rotation": 90, "side": "back",
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        let placed = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+        assert_eq!(placed.pads[0].aperture_override(Side::Back, true).flatten().unwrap().size_nm, (700_000, 700_000));
+        assert!(placed.pads[0].aperture_override(Side::Front, true).is_none());
     }
 
     /// Match the KiCad export at each inheritance level and on both sides of the zero-format boundary.

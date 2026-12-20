@@ -1,5 +1,6 @@
-//! Prepare one all-or-nothing edit for a selection of non-geometric library updates.
-use super::{Catalog, Inventory, Key, Kind, inspect_revision, latest_key};
+//! Prepare one all-or-nothing edit for a selection of library updates that keep every connection.
+use super::{Catalog, Inventory, Key, Kind, inspect_revision};
+use crate::library::sources::{ResolvedPart, symbol_digest};
 use crate::{CommandError, Project, Session, board::assignment::component_ids, part_instances::Selection, schematic::SymbolDefinition};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -8,9 +9,10 @@ use std::{
     sync::Arc,
 };
 
-/// A generic part keeps its exact dependency closure; a plain symbol replaces its drawing pin.
+/// A generic part keeps its exact dependency closure, and also replaces the drawing pin when its
+/// new revision names a redrawn symbol; a plain symbol replaces its drawing pin.
 enum Replacement {
-    Part(Selection),
+    Part(Selection, Option<Arc<SymbolDefinition>>),
     Symbol(Arc<SymbolDefinition>),
 }
 
@@ -38,6 +40,7 @@ pub(in crate::library::sources) fn run(session: &mut Session, params: &Value, ap
 /// Derive an immutable replacement plan before touching even a candidate snapshot. Reject the
 /// entire batch if a selection cannot be adopted or if its final project pins disagree.
 fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(Project, Vec<Value>), String> {
+    let catalog = &*project.library_updates(catalog)?;
     let inventory = Inventory::from_project(project)?;
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::new();
@@ -64,7 +67,7 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
         if discovery["status"] != "Update available" {
             return Err(invalid(discovery["diagnostic"].as_str().or_else(|| discovery["status"].as_str()).unwrap_or("No update available.")));
         }
-        let target = latest_key(&key, catalog).ok_or("No loaded revision to adopt.")?;
+        let target = inventory.latest_key(&key, catalog).ok_or("No loaded revision to adopt.")?;
         let loaded = catalog.item(target)?;
         if let Some(existing) = inventory.item(target)
             && existing.canonical != loaded.canonical
@@ -75,15 +78,13 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
             let part = loaded.part().ok_or("The candidate is not a generic part.")?;
             let resolved = catalog.resolve_part(&part.reference())?;
             let old = &selection.resolved;
+            let symbol = redrawn_symbol(old, resolved).map_err(|reason| invalid(&reason))?;
             let mut comparable = (*part).clone();
             comparable.name.clone_from(&old.definition.name);
             comparable.revision = old.definition.revision;
-            if comparable != *old.definition
-                || resolved.symbol != old.symbol
-                || resolved.category != old.category
-                || resolved.footprints != old.footprints
-            {
-                return Err(invalid("The update changes part semantics or exact dependencies; only a name change is supported."));
+            comparable.symbol.clone_from(&old.definition.symbol);
+            if comparable != *old.definition || resolved.category != old.category || resolved.footprints != old.footprints {
+                return Err(invalid("The update changes part semantics or exact dependencies; only the name and a redrawn symbol may change."));
             }
             if selection.manufacturer.is_some() {
                 return Err(invalid("The orderable selection names the old exact generic part revision; it cannot be carried forward."));
@@ -91,18 +92,34 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
             let mut next = selection.clone();
             next.resolved = Arc::new(resolved.clone());
             next.validate().map_err(|reason| invalid(&reason))?;
-            (Replacement::Part(next), changed_text([("name", &old.definition.name, &part.name)]))
+            let mut fields = changed_text([("name", &old.definition.name, &part.name)]);
+            if let Some(symbol) = &symbol {
+                let before = &instance.definition;
+                fields.extend(changed_text([("symbol_name", &before.name, &symbol.name), ("default_value", &before.value, &symbol.value)]));
+            }
+            (Replacement::Part(next, symbol), fields)
         } else {
             let next = loaded.symbol().ok_or("The candidate is not a symbol.")?;
             let old = &instance.definition;
-            if !same_symbol_structure(old, &next) {
-                return Err(invalid("The update changes symbol structure or electrical semantics; only name and default value are supported."));
+            if let Some(reason) = old.connection_change(&next) {
+                return Err(invalid(&format!("The update changes connections: {reason}.")));
+            }
+            if let Some(part) = metadata_change(old, &next) {
+                return Err(invalid(&format!("The update changes {part}; only the drawing, name and default value may change.")));
             }
             let fields = changed_text([("name", &old.name, &next.name), ("default_value", &old.value, &next.value)]);
             (Replacement::Symbol(next), fields)
         };
-        changes.push(json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
-            "digest":discovery["latest_digest"],"fields":fields}));
+        let drawing_changed = matches!(&replacement, Replacement::Symbol(next) | Replacement::Part(_, Some(next))
+            if drawing_changed(&instance.definition, next));
+        let mut change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
+            "digest":discovery["latest_digest"],"fields":fields,"drawing_changed":drawing_changed});
+        if let Replacement::Part(_, Some(symbol)) = &replacement {
+            // The part digest covers only the part document. Binding the redrawn symbol's content
+            // into the preview makes Apply refuse a different drawing loaded at the same address.
+            change["symbol_digest"] = json!(symbol_digest(symbol)?);
+        }
+        changes.push(change);
         replacements.insert(id, replacement);
     }
 
@@ -112,7 +129,13 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
     for (id, replacement) in replacements {
         let component = components.get_mut(&id).ok_or("Part instance disappeared during preparation.")?;
         match replacement {
-            Replacement::Part(selection) => component.part = Some(selection),
+            Replacement::Part(selection, symbol) => {
+                component.part = Some(selection);
+                if let Some(symbol) = symbol {
+                    component.definition = symbol.clone();
+                    drawings.insert(id, symbol);
+                }
+            }
             Replacement::Symbol(symbol) => {
                 component.definition = symbol.clone();
                 drawings.insert(id, symbol);
@@ -134,17 +157,57 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
     Ok((candidate, changes))
 }
 
-/// Require structural and semantic equality aside from the revision, name and default value.
-/// Even a default change leaves the instance's already-authored value alone.
-fn same_symbol_structure(old: &SymbolDefinition, next: &SymbolDefinition) -> bool {
-    old.format_version == next.format_version
-        && old.provenance == next.provenance
-        && old.behavior == next.behavior
-        && old.defaults == next.defaults
-        && old.category == next.category
-        && old.reference_prefix == next.reference_prefix
-        && old.pins == next.pins
-        && old.units == next.units
+/// The symbol a newer part revision brings when it names a newer revision of the same symbol
+/// that only redraws it, `None` when both revisions name the same exact symbol, or why the
+/// symbol change can't be adopted. A redrawn
+/// symbol must keep every connection and all metadata, exactly as a symbol-only update must; the
+/// caller still checks that the rest of the part, its category and its footprints are unchanged.
+fn redrawn_symbol(old: &ResolvedPart, next: &ResolvedPart) -> Result<Option<Arc<SymbolDefinition>>, String> {
+    let (Some(before), Some(after)) = (&old.symbol, &next.symbol) else {
+        return if old.symbol == next.symbol { Ok(None) } else { Err("The update adds or removes the part's symbol.".into()) };
+    };
+    if before == after {
+        return Ok(None);
+    }
+    if before.library != after.library || before.id != after.id {
+        return Err("The update replaces the part's symbol with a different one.".into());
+    }
+    if after.revision() <= before.revision() {
+        return Err("The update returns the part's symbol to an older revision.".into());
+    }
+    if let Some(reason) = before.connection_change(after) {
+        return Err(format!("The update changes connections: {reason}."));
+    }
+    if let Some(part) = metadata_change(before, after) {
+        return Err(format!("The update changes {part}; only the drawing, name and default value may change."));
+    }
+    Ok(Some(after.clone()))
+}
+
+/// Which part of the definition outside its connections and drawing differs, or `None` when only
+/// the revision, format, name or default value does. Attribution includes the symbol's own
+/// `source`. Expects definitions that passed [`SymbolDefinition::connection_change`], so their
+/// pins pair up. Even a default change leaves the instance's already-authored value alone.
+fn metadata_change(old: &SymbolDefinition, next: &SymbolDefinition) -> Option<&'static str> {
+    let same_pin_names = old.pins.iter().map(|pin| &pin.name).eq(next.pins.iter().map(|pin| &pin.name));
+    let parts = [
+        (same_pin_names, "pin names"),
+        (old.reference_prefix == next.reference_prefix, "the reference prefix"),
+        (old.defaults == next.defaults, "the default fields"),
+        (old.category == next.category, "the category"),
+        (old.swap_groups == next.swap_groups, "the swap groups"),
+        (old.simulation == next.simulation, "the simulation model"),
+        (old.provenance == next.provenance && old.source == next.source, "the attribution"),
+    ];
+    parts.into_iter().find_map(|(same, part)| (!same).then_some(part))
+}
+
+/// Whether the symbol looks different on the sheet: its strokes, or a pin's lead and labels.
+fn drawing_changed(old: &SymbolDefinition, next: &SymbolDefinition) -> bool {
+    old.units
+        .iter()
+        .zip(&next.units)
+        .any(|(old, next)| old.drawing != next.drawing || !old.pins.iter().map(|pin| &pin.appearance).eq(next.pins.iter().map(|pin| &pin.appearance)))
 }
 
 /// Include only text that actually changes; exact from/to pins describe a revision-only update.

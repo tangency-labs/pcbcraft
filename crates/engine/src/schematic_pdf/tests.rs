@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
@@ -41,7 +41,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
 
 /// Follow the trailer's xref offsets and validate that every stream's declared byte count ends
 /// at its actual delimiter. Read the PDF rather than using any writer state as the oracle.
-fn objects(bytes: &[u8]) -> Vec<&str> {
+pub(crate) fn objects(bytes: &[u8]) -> Vec<&str> {
     let file = std::str::from_utf8(bytes).unwrap();
     let (xref, _) = file.rsplit_once("startxref\n").unwrap().1.split_once('\n').unwrap();
     let mut entries = file[xref.parse::<usize>().unwrap()..].lines();
@@ -77,7 +77,7 @@ fn runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 2])> {
 
 /// Decode each PDF text object of the one-based page object with its full 6-number text
 /// matrix (`a b c d e f Tm`).
-fn text_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 6])> {
+pub(crate) fn text_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 6])> {
     let object = objects[page - 1];
     let contents = reference(object, "/Contents ").unwrap();
     let resources = object.split_once("/Font << ").unwrap().1.split_once(">>").unwrap().0;
@@ -425,7 +425,7 @@ fn hierarchy_fixture() -> (std::sync::Arc<Project>, SheetTarget, SheetTarget, Sh
 }
 
 /// Follow the page tree's actual references and verify their page-tree parent and distinctness.
-fn kids(objects: &[&str]) -> Vec<usize> {
+pub(crate) fn kids(objects: &[&str]) -> Vec<usize> {
     let tree = reference(objects[0], "/Pages ").unwrap();
     let node = objects[tree - 1];
     let refs = node.split_once("/Kids [").unwrap().1.split_once(']').unwrap().0;
@@ -539,7 +539,7 @@ fn reverse_sibling_placement_numbers_pdf_pages_and_bookmarks_together() {
 }
 
 /// The page content outside text objects, independent of that page's font codes.
-fn vector_ink<'a>(objects: &[&'a str], page: usize) -> Vec<&'a str> {
+pub(crate) fn vector_ink<'a>(objects: &[&'a str], page: usize) -> Vec<&'a str> {
     let id = reference(objects[page - 1], "/Contents ").unwrap();
     let (_, stream) = objects[id - 1].split_once("\nstream\n").unwrap();
     let mut sections = stream.split("BT\n");
@@ -556,9 +556,9 @@ fn repeated_definition_has_two_destinations_and_reproducible_bytes() {
     let parent = records.iter().find(|r| r.definition == right.id()).unwrap().id;
     let id = (1..).map(uuid::Uuid::from_u128).find(|id| records.iter().all(|r| r.id != *id)).unwrap();
     records.push(crate::instances::SheetOccurrence { id, parent: Some(parent), parent_slot: Some(1), ..shared_occurrence.clone() });
-    let bytes = export_occurrences(&project, &records).unwrap();
+    let bytes = export_occurrences(&project, &records, PrintStyle::Monochrome.into()).unwrap();
     records.reverse();
-    assert_eq!(bytes, export_occurrences(&project, &records).unwrap());
+    assert_eq!(bytes, export_occurrences(&project, &records, PrintStyle::Monochrome.into()).unwrap());
     let objects = objects(&bytes);
     let pages = kids(&objects);
     assert_eq!(pages.len(), 6);
@@ -598,7 +598,7 @@ fn hierarchy_export_refuses_an_incomplete_document() {
     let root = records.iter_mut().find(|r| r.definition == root.id()).unwrap();
     root.parent = Some(leaf);
     root.parent_slot = Some(1);
-    assert_eq!(export_occurrences(&project, &records), Err(PdfError::InvalidHierarchy));
+    assert_eq!(export_occurrences(&project, &records, PrintStyle::Monochrome.into()), Err(PdfError::InvalidHierarchy));
     let mut active = project.for_sheet(shared).unwrap();
     active.sheet_mut().page = None;
     assert_eq!(export_project(&active), Err(PdfError::MissingPaper));
@@ -693,6 +693,36 @@ fn saved_net_label_text_keeps_180_rotation_and_start_alignment() {
         (tx - anchor_x).abs() < 1e-4 && (ty - expected_ty).abs() < 1e-4,
         "expected Start-aligned anchor ({anchor_x}, {expected_ty}), got ({tx}, {ty})"
     );
+    apply(
+        &mut session,
+        crate::net_labels::ADD,
+        json!({"sheet":target.id(),"name":"~{RESET}","style":"local","x_nm":x,"y_nm":y + 4*GRID_NM,"rotation":0,"text":text}),
+    );
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let runs = text_runs(&objects(&bytes), 3);
+    let (_, [a, b, c, d, tx, _]) = *runs.iter().find(|(name, _)| name == "RESET").unwrap();
+    assert!((a + 1.).abs() < 1e-5 && b.abs() < 1e-5 && c.abs() < 1e-5 && (d + 1.).abs() < 1e-5);
+    assert!((tx - anchor_x).abs() < 1e-4);
+    let pdf_objects = objects(&bytes);
+    let formatted_y = anchor_y - (4 * GRID_NM) as f64 * PT_PER_NM;
+    let text_height = text.height_nm as f64 * PT_PER_NM;
+    let visible: Vec<_> = vector_ink(&pdf_objects, 3)
+        .iter()
+        .flat_map(|ink| ink.lines())
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let x: f64 = parts.next()?.parse().ok()?;
+            let y: f64 = parts.next()?.parse().ok()?;
+            matches!(parts.next()?, "m" | "l").then_some((x, y))
+        })
+        .filter(|(x, y)| {
+            *x >= anchor_x - 12. * text_height
+                && *x <= anchor_x + text_height
+                && *y < formatted_y - 0.45 * text_height
+                && *y > formatted_y - 1.0 * text_height
+        })
+        .collect();
+    assert!(visible.iter().any(|(x, _)| *x < anchor_x - text_height), "missing flipped overbar ink: {visible:?}");
 }
 
 /// Build a net that spans three pages, alongside a disconnected local label with the same
@@ -772,6 +802,71 @@ fn connects_sheet_symbols_and_cycles_net_pages_without_name_matching() {
     assert!(annotations(&self::objects(&single), 3).is_empty());
 }
 
+/// Page references print beside labels once the project shows them, each place linking to its page.
+#[test]
+fn page_references_print_and_link_to_their_pages() {
+    let (mut session, root) = navigation_fixture();
+    apply(&mut session, crate::page_references::SET, json!({"show":true}));
+    let bytes = export_project(session.project().unwrap()).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let project = session.project().unwrap();
+    let main = project.for_sheet(root).unwrap();
+    let shown = project.page_references();
+    let shown = shown.at(WireEndpoint::NetLabel(main.net_labels()[0].id), 5).unwrap();
+    assert_eq!(shown.places.iter().map(|place| place.page).collect::<Vec<_>>(), [2, 4]);
+    let runs = runs(&objects, pages[0]);
+    let (_, [x, _]) = runs.iter().find(|(text, _)| *text == shown.text()).unwrap();
+    // The net link of BUS, its two places, the sheet symbol and the place of its pin.
+    let links = annotations(&objects, pages[0]);
+    assert_eq!(links.iter().map(|(page, _)| *page).collect::<Vec<_>>(), [pages[1], pages[1], pages[3], pages[1], pages[1]]);
+    assert!(links[0].1[2] <= *x && links[1].1[0] > *x && links[1].1[2] < links[2].1[0], "{links:?} {x}");
+    let single = export(project, root).unwrap();
+    assert!(self::runs(&self::objects(&single), 3).iter().any(|(text, _)| *text == shown.text()));
+}
+
+/// A project PDF may order sheets differently from the Browser. Its references then name and link
+/// to its own pages, while a single sheet and the editor keep the Browser's numbers.
+#[test]
+fn page_references_number_the_exported_pages() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let main = session.project().unwrap().sheet_target();
+    let [a, b] = ["A", "B"].map(|name| {
+        apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":name}));
+        session.project().unwrap().sheets().last().unwrap().target
+    });
+    for (child, x) in [(b, 20 * GRID_NM), (a, 60 * GRID_NM)] {
+        apply(&mut session, crate::hierarchy::PLACE_SHEET, json!({"sheet":main.id(),"child":child.id(),"x_nm":x,"y_nm":20*GRID_NM}));
+    }
+    for (sheet, name) in [(main, "TO_B"), (b, "TO_B"), (main, "BOTH"), (b, "BOTH"), (a, "BOTH")] {
+        let y = if name == "BOTH" { 40 } else { 50 } * GRID_NM;
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":sheet.id(),"name":name,"style":"global","x_nm":40 * GRID_NM,"y_nm":y}));
+    }
+    apply(&mut session, crate::page_references::SET, json!({"show":true}));
+    let project = session.project().unwrap();
+    assert_eq!(project.page_order(), [main, a, b]);
+    let texts = |bytes: &[u8], page: usize| {
+        let objects = objects(bytes);
+        let pages = kids(&objects);
+        let mut found: Vec<_> = runs(&objects, pages[page]).into_iter().map(|(text, _)| text).filter(|text| text.starts_with('[')).collect();
+        found.sort();
+        found
+    };
+    let page = |text: &str| text[1..].split(&['/', ']']).next().unwrap().to_owned();
+    let exported = export_project(project).unwrap();
+    let on_main = texts(&exported, 0);
+    assert_eq!(on_main.len(), 2, "{on_main:?}");
+    assert!(on_main.iter().all(|text| page(text) == "2"), "B is page 2 of the PDF: {on_main:?}");
+    let on_main = texts(&export(project, main).unwrap(), 0);
+    assert_eq!(on_main.iter().map(|text| page(text)).collect::<BTreeSet<_>>(), BTreeSet::from(["2".to_owned(), "3".to_owned()]), "{on_main:?}");
+    // The links of TO_B's place and of BOTH's first place go where the number says.
+    let objects = objects(&exported);
+    let pages = kids(&objects);
+    let links = annotations(&objects, pages[0]);
+    assert!(links.iter().filter(|(page, _)| *page == pages[1]).count() >= 3 && links.iter().any(|(page, _)| *page == pages[2]), "{links:?}");
+}
+
 /// A partly visible annotation is clipped to the media box; a wholly invisible one is omitted.
 #[test]
 fn link_rectangles_are_clipped_to_paper() {
@@ -846,9 +941,144 @@ fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
     assert!(!other.contains("Fit before power-up"));
 }
 
+/// Standalone drawings are drawn on their sheet's page with their own width, also below the
+/// minimum print stroke: a solid line as one path from end to end, a dashed rectangle as one
+/// round-capped path per dash.
+#[test]
+fn sheet_drawings_are_drawn_with_their_width_and_pattern() {
+    let (mut session, target) = fixture();
+    let id = target.id();
+    let point = |x: i64, y: i64| json!({"x_nm":x * GRID_NM,"y_nm":y * GRID_NM});
+    let line = json!({"kind":"line","points":[point(80, 40), point(90, 40)]});
+    apply(&mut session, crate::sheet_graphics::ADD, json!({"sheet":id,"shape":line,"stroke_width_nm":300_000}));
+    let rectangle = json!({"kind":"rectangle","start":point(20, 30),"end":point(60, 50)});
+    apply(&mut session, crate::sheet_graphics::ADD, json!({"sheet":id,"shape":rectangle,"stroke_width_nm":500_000,"style":"dashed"}));
+    let thin = json!({"kind":"line","points":[point(80, 60), point(90, 60)]});
+    apply(&mut session, crate::sheet_graphics::ADD, json!({"sheet":id,"shape":thin,"stroke_width_nm":10_000}));
+    let project = prepare_opened(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap()).unwrap();
+    let bytes = export(&project, target).unwrap();
+    let objects = objects(&bytes);
+    let page = |x: i64, y: i64| ((x * GRID_NM) as f64 * PT_PER_NM, (210_000_000 - y * GRID_NM) as f64 * PT_PER_NM);
+    let ((x1, y1), (x2, y2)) = (page(80, 40), page(90, 40));
+    let solid = format!("{:.5} w\n{x1:.5} {y1:.5} m\n{x2:.5} {y2:.5} l\nS\n", 300_000. * PT_PER_NM);
+    assert!(objects[3].contains(&solid), "the solid line is one stroke");
+    let ((x1, y1), (x2, y2)) = (page(80, 60), page(90, 60));
+    let thin = format!("{:.5} w\n{x1:.5} {y1:.5} m\n{x2:.5} {y2:.5} l\nS\n", 10_000. * PT_PER_NM);
+    assert!(objects[3].contains(&thin), "a thin drawing keeps its saved width");
+    let dashes = project.for_sheet(target).unwrap().graphics()[1].strokes().len();
+    assert!(dashes > 10);
+    assert_eq!(objects[3].matches(&format!("{:.5} w\n", 500_000. * PT_PER_NM)).count(), dashes, "one path per dash");
+    let first = session.project().unwrap().sheets().next().unwrap().target;
+    let other = export(&project, first).unwrap();
+    assert!(!self::objects(&other)[3].contains(&solid), "drawings stay on their own sheet");
+    // Colour print draws them in the note/label ink, then switches to wire ink.
+    let colour = export_with_style(&project, target, PrintStyle::Color).unwrap();
+    let colour = self::objects(&colour)[3];
+    let ink = |[r, g, b]: [u8; 3]| format!("{:.5} {:.5} {:.5} RG\n", f64::from(r) / 255., f64::from(g) / 255., f64::from(b) / 255.);
+    let (label, drawing, wire) = (colour.find(&ink(LABEL_INK)).unwrap(), colour.find(&solid).unwrap(), colour.find(&ink(WIRE_INK)).unwrap());
+    assert!(label < drawing && drawing < wire, "drawings in label ink before the wires: {colour}");
+}
+
+/// Each line of a multi-line note is its own text run where the canvas draws it: one line
+/// pitch apart, below the first line upright and to its right at a quarter turn (#897).
+#[test]
+fn every_line_of_a_multi_line_note_is_drawn() {
+    let (mut session, target) = fixture();
+    let id = target.id();
+    apply(&mut session, "schematic.place_text", json!({"sheet":id,"text":"Upright one\n\nUpright three","x_nm":30*GRID_NM,"y_nm":40*GRID_NM}));
+    apply(
+        &mut session,
+        "schematic.place_text",
+        json!({"sheet":id,"text":"Turned one\nTurned two","x_nm":80*GRID_NM,"y_nm":40*GRID_NM,"rotation":90}),
+    );
+    let project = prepare_opened(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap()).unwrap();
+    let pdf = export(&project, target).unwrap();
+    let objects = objects(&pdf);
+    let runs = text_runs(&objects, 3);
+    let run = |name: &str| runs.iter().find(|(text, _)| text == name).unwrap_or_else(|| panic!("{name} is drawn: {runs:?}")).1;
+    let mm = |pt: f64| pt * 25.4 / 72.;
+    let pitch = crate::sheet_text::line_pitch_nm(crate::sheet_text::DEFAULT_HEIGHT_NM) as f64 / 1e6;
+    let (one, three) = (run("Upright one"), run("Upright three"));
+    // PDF y grows upward: the third line is two pitches lower, at the same x.
+    assert!((mm(one[5] - three[5]) - 2. * pitch).abs() < 0.01 && (one[4] - three[4]).abs() < 1e-6, "{one:?} {three:?}");
+    let (first, second) = (run("Turned one"), run("Turned two"));
+    assert!((mm(second[4] - first[4]) - pitch).abs() < 0.01 && (first[5] - second[5]).abs() < 1e-6, "{first:?} {second:?}");
+    assert!(!runs.iter().any(|(text, _)| text.contains('\n')), "each line is its own run: {runs:?}");
+}
+
 /// The extracted text of the one page an export of a single sheet writes.
 fn objects_text(bytes: &[u8]) -> String {
     extract(&objects(bytes), 3)
+}
+
+/// Follow page font references to self-contained Type 3 subsets. Each code has an embedded
+/// drawing program and a Unicode mapping, with no need for a reader's installed fonts.
+fn embedded_fonts(objects: &[&str], page: usize) -> Vec<usize> {
+    let resources = objects[page - 1].split_once("/Font << ").unwrap().1.split_once(">>").unwrap().0;
+    let words: Vec<_> = resources.split_whitespace().collect();
+    assert_eq!(words.len() % 4, 0);
+    words
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|r| {
+            assert_eq!(r[2..], ["0", "R"]);
+            let id: usize = r[1].parse().unwrap();
+            let font = objects[id - 1];
+            assert!(font.starts_with("<< /Type /Font /Subtype /Type3 "));
+            let last: usize = font.split_once("/LastChar ").unwrap().1.split_whitespace().next().unwrap().parse().unwrap();
+            let programs = font.split_once("/CharProcs << ").unwrap().1.split_once(">>").unwrap().0;
+            let map = reference(font, "/ToUnicode ").unwrap();
+            let cmap = objects[map - 1];
+            assert!(cmap.contains("begincmap"));
+            for code in 1..=last {
+                let program = reference(programs, &format!("/g{code} ")).unwrap();
+                assert!(objects[program - 1].contains(" d1\n"));
+                assert!(cmap.contains(&format!("\n<{code:02X}> <")));
+            }
+            id
+        })
+        .collect()
+}
+
+/// Ordinary project output keeps all page text self-contained, including non-ASCII text
+/// resolved from the command-built fixture's frame parameters.
+#[test]
+fn ordinary_pdf_embeds_searchable_regular_text() {
+    let (session, target) = fixture();
+    let project = session.project().unwrap();
+    let bytes = export_project(project).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    assert_eq!(pages.len(), 2);
+    for &page in &pages {
+        assert!(!embedded_fonts(&objects, page).is_empty());
+    }
+    let labels = extract(&objects, pages[1]);
+    assert!(labels.lines().any(|line| line == "Révision (B)"));
+    let bytes = export(project, target).unwrap();
+    assert!(!embedded_fonts(&self::objects(&bytes), 3).is_empty());
+}
+
+/// Identical glyph-code orders share an indirect font object; reversed code orders are
+/// not aliased, even though both subsets draw the same glyphs.
+#[test]
+fn identical_codebooks_share_embedded_objects() {
+    let mut document = pdf::Document::new();
+    for text in ["Aµ", "Aµ", "µA"] {
+        let mut page = pdf::Page::new([80., 60.]);
+        page.text([15., 15.], 4., 0., TextAlign::Start, text).unwrap();
+        document.add_page(page);
+    }
+    let bytes = document.finish(&[]).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let fonts: Vec<_> = pages.iter().map(|&page| embedded_fonts(&objects, page)).collect();
+    assert_eq!(fonts[0], fonts[1]);
+    assert_ne!(fonts[1], fonts[2]);
+    for (page, text) in pages.into_iter().zip(["Aµ", "Aµ", "µA"]) {
+        assert_eq!(extract(&objects, page).trim_end(), text);
+    }
 }
 
 /// Lettering over a Solid rectangle is printed black, then again in white clipped to the
@@ -884,8 +1114,195 @@ fn lettering_on_a_solid_fill_prints_white() {
     let clips: Vec<_> = ink.split("re W n\n").collect();
     assert_eq!(clips.len(), 4, "paper, Solid rectangle, and covering Background clips: {ink}");
     let base = clips[1];
-    assert!(base.find("1 g B 0 g").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
+    assert!(base.find("B\nQ\n").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
     assert!(!base.contains("1 g 1 G"), "{ink}");
-    assert!(clips[2].starts_with("1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
+    assert!(clips[2].starts_with("q\n1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
     assert!(clips[3].starts_with("BT\n"), "black lettering across the covering Background: {ink}");
+}
+
+/// Both entry points stay monochrome by default. Colour adds only print-ink selections to
+/// the command-built drawing; extracted content and drawing coordinates must stay identical.
+#[test]
+fn print_styles_change_ink_not_the_drawing() {
+    let (session, target) = fixture();
+    let project = session.project().unwrap();
+    let mono = export_with_style(project, target, PrintStyle::Monochrome).unwrap();
+    let colour = export_with_style(project, target, PrintStyle::Color).unwrap();
+    assert_eq!(export(project, target).unwrap(), mono);
+    assert_eq!(export_project(project).unwrap(), export_project_with_style(project, PrintStyle::Monochrome).unwrap());
+    let mono = objects(&mono);
+    let colour = objects(&colour);
+    let ink_change = |line: &str| line.ends_with(" RG") || line.ends_with(" rg");
+    assert!(mono[3].lines().all(|line| !ink_change(line)));
+    let inks: Vec<_> = colour[3].lines().filter(|line| ink_change(line)).collect();
+    assert_eq!(inks.len(), 6);
+    assert_eq!(inks.iter().map(|line| line.rsplit_once(' ').unwrap().0).collect::<std::collections::BTreeSet<_>>().len(), 3);
+    // Compare the stream bodies: the `/Length` headers differ by exactly the added ink lines.
+    let body = |object: &str| object.split_once("\nstream\n").unwrap().1.to_owned();
+    let (mono_body, colour_body) = (body(mono[3]), body(colour[3]));
+    assert!(mono_body.lines().eq(colour_body.lines().filter(|line| !ink_change(line))));
+    let length = |object: &str| -> usize { object.split_once("/Length ").unwrap().1.split_once(' ').unwrap().0.parse().unwrap() };
+    assert_eq!(length(colour[3]) - length(mono[3]), inks.iter().map(|line| line.len() + 1).sum::<usize>());
+    assert_eq!(extract(&mono, 3), extract(&colour, 3));
+}
+
+/// A white knockout scopes its paper fill around the path, preserving both the coloured
+/// outline and the ink used by the next text object.
+#[test]
+fn paper_fill_does_not_leak_into_the_next_object() {
+    let mut page = pdf::Page::new([80., 60.]);
+    page.set_ink([255, 0, 0]);
+    page.path([[1., 2.], [3., 2.], [3., 4.]], 1., true, Fill::Background);
+    page.text([5., 7.], 2., 0., TextAlign::Start, "After").unwrap();
+    let data = page.finish().unwrap();
+    let objects = objects(&data);
+    let content = objects[3];
+    assert!(content.contains("1.00000 0.00000 0.00000 RG\n1.00000 0.00000 0.00000 rg\nq\n1 g\n1.00000 w\n"));
+    assert!(content.contains("h\nB\nQ\nBT\n"));
+    assert_eq!(extract(&objects, 3).trim_end(), "After");
+}
+
+/// White knockout lettering over a Solid fill scopes its paper-white ink so colour print
+/// mode restores the active symbol ink rather than leaking black into later text or paths.
+#[test]
+fn white_knockout_lettering_preserves_color_ink() {
+    use crate::{library_graphics::Geometry, schematic::Shape};
+    let (session, target) = fixture();
+    let sheet = session.project().unwrap().for_sheet(target).unwrap();
+    let symbol = sheet.symbols()[0].clone();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let text = |x_nm, label: &str| {
+        Shape::Graphic(Graphic {
+            geometry: Geometry::Text { at: point(x_nm, 0), text: label.into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            stroke_nm: 120_000,
+            fill: Fill::None,
+        })
+    };
+    let solid =
+        Shape::Graphic(Graphic { geometry: Geometry::Circle { center: point(0, 0), radius_nm: 2_540_000 }, stroke_nm: 100_000, fill: Fill::Solid });
+    let mut page = Drawing::new(sheet.page().unwrap());
+    page.pdf.set_ink(SYMBOL_INK);
+    draw_shapes(&mut page, &symbol, vec![solid, text(0, "IN"), text(5_080_000, "OUT")], &mut [0; 2]).unwrap();
+    let ink = page.pdf.ink();
+    assert!(ink.contains("q\n1 g 1 G\nBT\n"), "{ink}");
+    assert!(ink.contains("ET\nQ\nBT\n"), "{ink}");
+    assert!(!ink.contains("0 g 0 G"), "{ink}");
+    let data = page.pdf.finish().unwrap();
+    let objects = objects(&data);
+    assert_eq!(extract(&objects, 3).trim_end(), "IN\nOUT");
+}
+
+/// Each sheet pin draws its stub into the box from the edge it sits on, and its name past the
+/// stub inside the box, whichever edge the pin was moved to and whatever its label direction.
+#[test]
+fn sheet_pins_draw_into_the_box_from_their_own_edge() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let main = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::hierarchy::CREATE_CHILD, json!({"sheet":main.id(),"name":"Child","x_nm":40*GRID_NM,"y_nm":30*GRID_NM}));
+    let child = session.project().unwrap().sheets().last().unwrap().target;
+    let names = ["LEFT_IN", "RIGHT_IN", "TOP_IN", "BOTTOM_OUT"];
+    for (index, name) in names.into_iter().enumerate() {
+        let direction = if index == 3 { "output" } else { "input" };
+        let y = (10 + 4 * index as i64) * GRID_NM;
+        apply(&mut session, crate::hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":name,"direction":direction,"x_nm":10*GRID_NM,"y_nm":y}));
+    }
+    let project = session.project().unwrap().for_sheet(main).unwrap();
+    let block = project.sheet_symbols()[0].clone();
+    let size = project.sheet_symbol_size(&block);
+    let (x, y, w, h) = (block.at.x_nm, block.at.y_nm, size.x_nm, size.y_nm);
+    let ids: Vec<_> = project.sheet_pins(&block).map(|pin| (pin.label.name.clone(), pin.label.id)).collect();
+    // Edge point and the inward stub direction for each pin; the bottom pin sits near the right corner.
+    let targets = [(x, y + 2 * GRID_NM, 1, 0), (x + w, y + 2 * GRID_NM, -1, 0), (x + 2 * GRID_NM, y, 0, 1), (x + w - 2 * GRID_NM, y + h, 0, -1)];
+    for (name, (px, py, _, _)) in names.into_iter().zip(targets) {
+        let pin = ids.iter().find(|(n, _)| n == name).unwrap().1;
+        apply(
+            &mut session,
+            crate::hierarchy::MOVE_SHEET_PIN,
+            json!({"sheet":main.id(),"id":format!("sheet-symbol-{}",block.id),"pin":format!("label-{pin}"),"x_nm":px,"y_nm":py}),
+        );
+    }
+    let project = session.project().unwrap().for_sheet(main).unwrap();
+    let [top_left, bottom_right] = project.page().unwrap().corners();
+    let page = |px: i64, py: i64| ((px - top_left.x_nm) as f64 * PT_PER_NM, (bottom_right.y_nm - py) as f64 * PT_PER_NM);
+    let bytes = export(&project, main).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let ink = objects[reference(objects[pages[0] - 1], "/Contents ").unwrap() - 1];
+    let runs = runs(&objects, pages[0]);
+    let (left, top) = page(x, y);
+    let (right, bottom) = page(x + w, y + h);
+    for (name, (px, py, ix, iy)) in names.into_iter().zip(targets) {
+        let (a, b) = (page(px, py), page(px + ix * GRID_NM, py + iy * GRID_NM));
+        let stub = format!("{:.5} {:.5} m\n{:.5} {:.5} l\nS\n", a.0, a.1, b.0, b.1);
+        assert!(ink.contains(&stub), "{name} stub does not run into the box from its edge");
+        let (_, [tx, ty]) = runs.iter().find(|(text, _)| text == name).unwrap();
+        assert!(*tx > left && *tx < right && *ty > bottom && *ty < top, "{name} text is outside the box");
+        match (ix, iy) {
+            (1, 0) => assert!(*tx >= b.0, "{name} text overlaps its stub"),
+            (-1, 0) => assert!(*tx < b.0, "{name} text overlaps its stub"),
+            (0, 1) => assert!(*ty < b.1 && *tx >= b.0, "{name} text is not below its stub, toward the far side"),
+            _ => assert!(*ty > b.1 && *tx < b.0, "{name} text is not above its stub, toward the far side"),
+        }
+    }
+}
+
+/// A searchable blank subset must never supply the visible glyphs of a later page.
+#[test]
+fn blank_and_visible_font_subsets_stay_distinct_across_pages() {
+    let mut doc = pdf::Document::new();
+    for visible in [false, true, false] {
+        let mut page = pdf::Page::new([80., 60.]);
+        if visible {
+            page.text([15., 15.], 4., 0., TextAlign::Start, "RESET").unwrap();
+        } else {
+            page.searchable_text([15., 15.], 4., 0., TextAlign::Start, "RESET").unwrap();
+        }
+        doc.add_page(page);
+    }
+    let bytes = doc.finish(&[]).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let fonts: Vec<_> = pages.iter().map(|&page| embedded_fonts(&objects, page)).collect();
+    assert_ne!(fonts[0], fonts[1]);
+    assert_eq!(fonts[0], fonts[2]);
+    for page in pages {
+        assert_eq!(extract(&objects, page).trim_end(), "RESET");
+    }
+}
+
+/// All field views omit an empty resolved value and bound the complete displayed string.
+#[test]
+fn field_display_shares_empty_and_bounded_caption_rules() {
+    let (mut session, target) = fixture();
+    for (name, value) in
+        [("LongA", "A".repeat(1000)), ("LongB", "B".repeat(1000)), ("LongC", "C".repeat(48)), ("Long", "${LongA}${LongB}${LongC}".into())]
+    {
+        apply(&mut session, crate::parameters::SET, json!({"scope":"project","name":name,"value":value}));
+    }
+    let project = session.project().unwrap().for_sheet(target).unwrap();
+    let symbol = &project.symbols()[0];
+    let layout = Layout { visible: true, show_name: true, ..Layout::default() };
+    let display = |name, value| crate::schematic::fields::shown_text(Some(&project), symbol, &layout, name, value);
+    assert_eq!(display("Manufacturer", "${Missing}").as_deref(), Some("Manufacturer: ${Missing}"));
+    assert_eq!(display("Manufacturer", "@project.DrawnBy"), None);
+    assert_eq!(display("N", "${Long}").as_deref(), Some("N: ${Long}"));
+    assert_eq!(display("${PROJECTNAME}", "x"), Some(format!("{}: x", project.name)));
+}
+
+/// At the minimum note height, formatted strokes retain their proportional width in the PDF.
+#[test]
+fn small_formatted_notes_keep_their_proportional_pdf_strokes() {
+    let (mut session, target) = fixture();
+    let height = 100_000;
+    apply(
+        &mut session,
+        crate::sheet_text::ADD,
+        json!({"sheet":target.id(),"text":"~{RESET}","x_nm":30*GRID_NM,"y_nm":40*GRID_NM,"height_nm":height}),
+    );
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let objects = objects(&bytes);
+    let width = format!("{:.5} w", pt(height / 8));
+    assert!(vector_ink(&objects, 3).iter().flat_map(|ink| ink.lines()).any(|line| line == width));
+    assert!(extract(&objects, 3).lines().any(|line| line == "RESET"));
 }

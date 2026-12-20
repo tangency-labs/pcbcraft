@@ -46,6 +46,7 @@ struct Edit {
     use_width: bool,
     color: [u8; 3],
     width_cp: u16,
+    editing_width: bool,
 }
 
 impl Edit {
@@ -61,6 +62,7 @@ impl Edit {
             use_width: width.is_some(),
             color: color.unwrap_or([ink.r(), ink.g(), ink.b()]),
             width_cp: width.unwrap_or(DEFAULT_WIDTH_CP),
+            editing_width: false,
         }
     }
 
@@ -95,14 +97,17 @@ impl Edit {
             controls::named_checkbox(ui, &mut self.use_color, "Set wire color", format!("{handle}:color:enabled"));
             ui.add_enabled_ui(self.use_color, |ui| settings::named_color(ui, "Wire color", &mut self.color, &format!("{handle}:color:value")));
         });
+        let mut enter_width = false;
         ui.horizontal(|ui| {
             controls::named_checkbox(ui, &mut self.use_width, "Set wire width", format!("{handle}:width:enabled"));
-            let response = ui.add_enabled_ui(self.use_width, |ui| width_field(ui, &mut self.width_cp)).inner;
+            let (response, enter) = ui.add_enabled_ui(self.use_width, |ui| width_field(ui, &mut self.width_cp)).inner;
+            self.editing_width = self.use_width && response.has_focus();
+            enter_width = enter;
             automation::publish(ui, &response, format!("{handle}:width:value"));
         });
         if self.appearance() != self.saved {
             let (apply, reset) = ui.horizontal(|ui| draft_actions(ui, handle)).inner;
-            if apply {
+            if apply || enter_width {
                 return Some(self.patch());
             }
             if reset {
@@ -115,8 +120,10 @@ impl Edit {
     }
 }
 
-/// Edit a displayed percentage while preserving the native stroke-width representation.
-fn width_field(ui: &mut egui::Ui, width_cp: &mut u16) -> egui::Response {
+/// Edit a percentage and report Enter committed from this field, capturing the key before the
+/// DragValue text editor consumes it. Focus loss from another control does not submit the form.
+fn width_field(ui: &mut egui::Ui, width_cp: &mut u16) -> (egui::Response, bool) {
+    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
     let percent_per_cp = 100.0 / f64::from(DEFAULT_WIDTH_CP);
     let mut percent = f64::from(*width_cp) * percent_per_cp;
     let response = ui
@@ -132,7 +139,8 @@ fn width_field(ui: &mut egui::Ui, width_cp: &mut u16) -> egui::Response {
     if response.changed() {
         *width_cp = (percent / percent_per_cp).round() as u16;
     }
-    response
+    let commit = ui.is_enabled() && enter && response.lost_focus();
+    (response, commit)
 }
 
 /// Apply and reset are scoped to the exact single or bulk net selection.
@@ -144,14 +152,34 @@ fn draft_actions(ui: &mut egui::Ui, handle: &str) -> (bool, bool) {
 }
 
 impl Inspector {
+    /// A hidden width field no longer owns focus. Keep unapplied appearance values intact.
+    pub(super) fn clear_width_focus(&mut self) {
+        if let Ok(Some(Fields::Single(edit))) = &mut self.edit {
+            edit.editing_width = false;
+        }
+    }
+
+    /// Count only changes still applicable to this input, including mixed-selection assignments.
+    pub(super) fn has_pending_edit(&self, source: ViewInput, selection: &Selection) -> bool {
+        if self.source != source || &self.selection != selection {
+            return false;
+        }
+        match &self.edit {
+            Ok(Some(Fields::Single(edit))) => edit.editing_width || edit.appearance() != edit.saved,
+            Ok(Some(Fields::Bulk(edit))) => edit.changed(),
+            Ok(None) | Err(_) => false,
+        }
+    }
+
     /// Bulk selections edit assignments here and use the Rules window to manage class definitions.
     pub(super) fn is_bulk(&self) -> bool {
         matches!(self.edit, Ok(Some(Fields::Bulk(_))))
     }
 
-    /// Present cached data and carry the captured revision with any requested edit.
+    /// Scope widget editing state to the captured net selection, and carry its revision with
+    /// any requested edit. Switching nets must not reuse the previous field's focus or draft text.
     pub(super) fn show(&mut self, ui: &mut egui::Ui) -> Option<(&'static str, Value)> {
-        match &mut self.edit {
+        ui.push_id(&self.handle, |ui| match &mut self.edit {
             Ok(Some(Fields::Single(edit))) => edit
                 .show(ui, &self.handle)
                 .map(|appearance| (SET_APPEARANCE, json!({"target":edit.target,"appearance":appearance,"expected_revision":self.source.revision}))),
@@ -163,7 +191,8 @@ impl Inspector {
                 ui.label(shell::dim(error.as_str()));
                 None
             }
-        }
+        })
+        .inner
     }
 }
 

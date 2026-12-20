@@ -8,6 +8,11 @@ use pcbcraft_engine::authoring::{
 };
 use std::sync::Arc;
 
+/// The Cancel target `pin_remap:<document>:cancel` of the pin remap dialog for `document`.
+pub(crate) fn dismiss_target(document: u64) -> String {
+    format!("pin_remap:{document}:cancel")
+}
+
 /// A review binds one immutable report to both document and project runtime authority.
 #[derive(Debug)]
 pub(super) struct Review {
@@ -51,6 +56,12 @@ struct Row {
     name: String,
 }
 impl Draft {
+    /// The dialog's Cancel target `pin_remap:<document>:cancel`, which `editor.inspect` reports
+    /// as its dismiss. Cancelling also releases a pending review token.
+    pub(crate) fn dismiss_target(&self) -> String {
+        dismiss_target(self.document)
+    }
+
     /// Tests can distinguish an unreviewed form from one that captured a token without exposing it.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn has_captured_review(&self) -> bool {
@@ -325,7 +336,7 @@ impl PcbApp {
         let review = Review { token, document, revision, project, project_revision: self.session.revision(), source, pins, report };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let inspection = crate::window_commands::inspect_editor_with_remap(self, Some(review.inspect()), true);
+            let inspection = crate::window_commands::inspect_editor_with_remap(self, Some((document, review.inspect())));
             pcbcraft_mcp::live::check_reply_size(&inspection).map_err(|error| format!("Pin remap review cannot be captured: {error}"))?;
         }
         self.library_editors.pin_remap = Some(review);
@@ -423,7 +434,7 @@ impl PcbApp {
                 preview = pcbcraft_chrome::controls::named_button(ui, true, "Preview current nets", format!("{scope}:preview")).clicked();
                 apply =
                     pcbcraft_chrome::controls::named_button(ui, draft.token.is_some() && !changed, "Apply remap", format!("{scope}:apply")).clicked();
-                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", draft.dismiss_target()).clicked();
             });
         });
         if changed {

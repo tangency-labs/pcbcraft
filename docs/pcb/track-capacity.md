@@ -48,8 +48,9 @@ Coverage limits are explicit, never silent:
 
 The request takes an addressed board, one scoped net target — persistent or
 derived, as the [net-class chooser](../formats/net-class-assignments.md)
-accepts — a current in exact amperes and a temperature rise in exact kelvin;
-both quantities use their base-unit spelling:
+accepts — a current in exact amperes and a temperature rise in exact kelvin.
+Use the same [canonical quantity input](voltage-drop.md#commands) as for voltage
+drop; `library.parse_quantity` converts padded or SI-prefixed input before use.
 
 ```json
 {

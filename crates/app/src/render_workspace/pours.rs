@@ -33,14 +33,35 @@ pub(super) fn visit(
     for ([x, y], diameter) in copper::round_drills(board, &footprints) {
         openings.push(Regions::circle([x, -y], diameter).map_err(|error| error.to_string())?);
     }
-    for slot in footprints.iter().flat_map(|footprint| footprint.pads.iter().filter_map(|pad| pad.plated_slot)) {
+    let slots = footprints
+        .iter()
+        .flat_map(|footprint| footprint.pads.iter().filter_map(|pad| pad.plated_slot).chain(footprint.mechanical_slots.iter().copied()));
+    for slot in slots {
         let ends = slot.cap_centres().map(|Point { x_nm, y_nm }| [x_nm, y_nm]);
         openings.push(Regions::rounded_core(&ends, slot.width_nm() as f64 * 0.5).map_err(|error| error.to_string())?);
     }
     let openings: Vec<_> = openings.into_iter().filter_map(|hole| hole.bounds_nm().map(|bounds| (bounds, hole))).collect();
+    let recesses: Vec<_> = board.machined_recesses().collect();
     for (zone, face) in zones {
+        let depth = copper::face_depth(face, thickness_nm);
+        let cutouts;
+        let openings = if recesses.is_empty() {
+            openings.as_slice()
+        } else {
+            let mut combined = openings.clone();
+            for recess in &recesses {
+                if let Some(diameter) = recess.diameter_at_depth(depth, thickness_nm) {
+                    let hole = Regions::circle([recess.center.x_nm, recess.center.y_nm], diameter).map_err(|error| error.to_string())?;
+                    if let Some(bounds) = hole.bounds_nm() {
+                        combined.push((bounds, hole));
+                    }
+                }
+            }
+            cutouts = combined;
+            cutouts.as_slice()
+        };
         for island in &zone.islands {
-            let mesh = clip_drills(island, &openings)?;
+            let mesh = clip_drills(island, openings)?;
             let mesh = mesh.as_ref().unwrap_or(&island.mesh);
             for &[a, b, c] in &mesh.triangles {
                 let indices = if face.side == Side::Back { [a, b, c] } else { [a, c, b] };

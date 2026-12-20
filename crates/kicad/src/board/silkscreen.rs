@@ -26,17 +26,34 @@ pub struct SilkText {
     pub mirrored: bool,
 }
 
+enum TextKind {
+    Board,
+    SingleLine,
+    Property,
+}
+
+/// Only standalone board labels can expand into multiple native drawing records.
+pub(super) fn board_text(node: &Node<'_>, bottom: bool) -> Result<SilkText, &'static str> {
+    text_with_content(node, bottom, 0, TextKind::Board)
+}
+
 /// Preserve supported effects and give names to styling that would change the text.
 pub(super) fn text(node: &Node<'_>, bottom: bool) -> Result<SilkText, &'static str> {
-    let content = node.text(0).ok_or("missing text")?;
-    if content.trim().is_empty() || content.chars().count() > 128 || content.chars().any(char::is_control) {
-        return Err("empty, multiline, or over-limit text");
-    }
-    if content.contains("${") {
-        return Err("text variable expansion is unsupported");
-    }
-    if ["~{", "^{", "_{"].iter().any(|marker| content.contains(marker)) {
-        return Err("overbar, superscript, and subscript markup is unsupported");
+    text_with_content(node, bottom, usize::from(node.head() == Some("fp_text")), TextKind::SingleLine)
+}
+
+/// A footprint property carries its value in the second position and may be hidden.
+pub(super) fn property_text(node: &Node<'_>) -> Result<SilkText, &'static str> {
+    text_with_content(node, false, 1, TextKind::Property)
+}
+
+/// Decode text layout, including the stored layout of a hidden footprint property.
+fn text_with_content(node: &Node<'_>, bottom: bool, content_index: usize, kind: TextKind) -> Result<SilkText, &'static str> {
+    let content = node.text(content_index).ok_or("missing text")?;
+    let allow_hidden = matches!(kind, TextKind::Property);
+    let multiline = matches!(kind, TextKind::Board);
+    if content.trim().is_empty() || content.chars().take(129).count() > 128 || content.chars().any(|c| c.is_control() && !(multiline && c == '\n')) {
+        return Err("empty, over-limit text or unsupported control character");
     }
     let layer = unique(node, "layer")?.ok_or("missing text layer")?;
     if layer.args().len() != 1 {
@@ -53,8 +70,10 @@ pub(super) fn text(node: &Node<'_>, bottom: bool) -> Result<SilkText, &'static s
         _ => return Err("invalid text anchor"),
     };
     let effects = unique(node, "effects")?.ok_or("missing text effects")?;
-    if (node.child("hide").is_some() || node.args().iter().skip(1).any(|part| part.word() == Some("hide")))
-        || effects.args().iter().any(|entry| !matches!(entry.head(), Some("font" | "justify")))
+    let hidden = node.child("hide").is_some_and(|hide| hide.text(0) != Some("no"))
+        || node.args().iter().skip(content_index + 1).any(|part| part.word() == Some("hide"));
+    if (!allow_hidden && hidden)
+        || effects.args().iter().any(|entry| !matches!(entry.head(), Some("font" | "justify")) && !(allow_hidden && entry.word() == Some("hide")))
     {
         return Err("hidden text or unsupported text effects");
     }
@@ -108,6 +127,25 @@ pub(super) fn polygon(node: &Node<'_>, bottom: bool) -> Option<SilkPolygon> {
         None | Some("no" | "none") => false,
         _ => return None,
     };
+    let width = stroke_width(node, filled)?;
+    let stroke_nm = (width != 0).then_some(width);
+    let vertices = unique(node, "pts").ok()??;
+    if !(3..=2049).contains(&vertices.args().len()) {
+        return None;
+    }
+    let mut points = vertices
+        .args()
+        .iter()
+        .map(|item| if item.head() == Some("xy") && item.args().len() == 2 { point(item) } else { None })
+        .collect::<Option<Vec<_>>>()?;
+    if points.first() == points.last() {
+        points.pop();
+    }
+    (3..=2048).contains(&points.len()).then_some(SilkPolygon { bottom, filled, stroke_nm, points })
+}
+
+/// Read a supported solid outline, including a fill with no outline stroke.
+pub(super) fn stroke_width(node: &Node<'_>, filled: bool) -> Option<i64> {
     let stroke = unique(node, "stroke").ok()?;
     let legacy_width = unique(node, "width").ok()?;
     if stroke.is_some() && legacy_width.is_some() {
@@ -122,29 +160,16 @@ pub(super) fn polygon(node: &Node<'_>, bottom: bool) -> Option<SilkPolygon> {
         }
         None => legacy_width,
     };
-    let stroke_nm = match width {
+    match width {
         Some(width) if width.args().len() == 1 => {
             let value = nm(width.number(0)?)?;
             match value {
-                0 if filled => None,
+                0 if filled => Some(0),
                 1.. => Some(value),
-                _ => return None,
+                _ => None,
             }
         }
-        None if filled => None,
-        _ => return None,
-    };
-    let vertices = unique(node, "pts").ok()??;
-    if !(3..=2049).contains(&vertices.args().len()) {
-        return None;
+        None if filled => Some(0),
+        _ => None,
     }
-    let mut points = vertices
-        .args()
-        .iter()
-        .map(|item| if item.head() == Some("xy") && item.args().len() == 2 { point(item) } else { None })
-        .collect::<Option<Vec<_>>>()?;
-    if points.first() == points.last() {
-        points.pop();
-    }
-    (3..=2048).contains(&points.len()).then_some(SilkPolygon { bottom, filled, stroke_nm, points })
 }
