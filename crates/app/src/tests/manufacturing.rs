@@ -880,6 +880,22 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     assert!(h.state().fabrication_exports.busy());
     let warning = "Fabrication package published, but syncing the destination directory failed: io".to_owned();
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::SavedWithWarning(warning.clone()))).unwrap();
+    // A hidden window can start and finish a live save before it paints the warning.
+    let ctx = egui::Context::default();
+    assert!(h.state().files.dirty(&h.state().session));
+    h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+    assert!(!h.state().fabrication_exports.busy());
+    h.state_mut().run_window_command(&ctx, "file.save", &json!({})).unwrap();
+    assert!(h.state().files.busy());
+    for _ in 0..200 {
+        h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+        if !h.state().files.busy() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!h.state().files.busy());
+    assert!(!h.state().files.dirty(&h.state().session), "{:?}", h.state().message);
     h.run();
     assert_eq!(h.state().message, None);
     let notice = h.state().file_notice.as_deref().expect("warning notice");
@@ -891,8 +907,10 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     click(&mut h, "Fabrication");
     click(&mut h, "Publish as folder…");
     h.state_mut().fabrication_exports.complete_captured(Err("Fabrication package not published: permission denied".into())).unwrap();
+    h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+    h.state_mut().message = Some("Project save failed".into());
     h.run();
-    assert_eq!(h.state().message.as_deref(), Some("Fabrication package not published: permission denied"));
+    assert_eq!(h.state().message.as_deref(), Some("Project save failed · Fabrication package not published: permission denied"));
 }
 
 /// Undoable project replacement (`project.new`) keeps `history_root_revision` and the active

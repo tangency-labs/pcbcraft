@@ -610,6 +610,9 @@ pub struct PcbApp {
     fabrication_exports: board_outputs::Exports,
     #[cfg(not(target_arch = "wasm32"))]
     pending_package: Option<Box<output_setup::ReplacePackage>>,
+    // Only Output Setup can dispatch a folder job, so another cannot start before paint.
+    #[cfg(not(target_arch = "wasm32"))]
+    package_status: Option<Result<String, String>>,
     /// Fabrication profiles the fabrication check window last had open, kept until the app closes.
     fabrication_profiles: Vec<Arc<pcbcraft_engine::board::fabrication_profile::FabricationProfile>>,
     /// The one profile check that may be running at a time.
@@ -4499,6 +4502,14 @@ impl PcbApp {
     /// a logic-only tick must not open a modal.
     fn collect_export_completion(&mut self) {
         match self.fabrication_exports.poll() {
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(board_outputs::Completed { kind: kind @ board_outputs::Kind::FabricationPackage, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
+                self.package_status = Some(Ok(format!("Saved {}", kind.label())));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(board_outputs::Completed { kind: board_outputs::Kind::FabricationPackage, result: Err(error) }) => {
+                self.package_status = Some(Err(error));
+            }
             Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
                 // A later save replaces the previous review status, not unrelated errors.
                 self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
@@ -4506,8 +4517,7 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::SavedWithWarning(warning)) }) => {
-                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
-                self.file_notice = Some(format!("Saved {}. {warning}", kind.label()));
+                self.package_status = Some(Ok(format!("Saved {}. {warning}", kind.label())));
             }
             #[cfg(not(target_arch = "wasm32"))]
             Some(board_outputs::Completed {
@@ -4522,6 +4532,24 @@ impl PcbApp {
             }
             Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
             Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
+        }
+    }
+
+    /// Publish folder status after file and live commands have updated their own notices.
+    /// The status bar shows errors instead of notices, so include both when they coincide.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn present_package_status(&mut self) {
+        let Some(status) = self.package_status.take() else { return };
+        if status.is_ok() {
+            self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+        }
+        match (&mut self.message, status) {
+            (Some(message), Ok(text) | Err(text)) => {
+                message.push_str(" · ");
+                message.push_str(&text);
+            }
+            (None, Ok(notice)) => self.file_notice = Some(notice),
+            (None, Err(error)) => self.message = Some(error),
         }
     }
 
@@ -4572,6 +4600,8 @@ impl PcbApp {
             self.poll_live_control(&ctx);
         }
         self.poll_route_previews();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.present_package_status();
         if self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
             self.editor_host_frame(ui, self.integrated_titlebar);
             let loading = self.startup_loading();
