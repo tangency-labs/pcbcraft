@@ -496,6 +496,9 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     let mut report = Report::default();
     let mut refusals = Refusals::default();
     let mut symbols = BTreeMap::<String, SymbolDocument>::new();
+    // A UUID in two SYMBOL documents can't say which one a component uses: neither is kept, so
+    // its components are left out and the unique-part lookup can't pick it.
+    let mut ambiguous_symbols = BTreeSet::<String>::new();
     let mut devices = BTreeMap::<String, DeviceDocument>::new();
     let mut pages = Vec::<PageDocument>::new();
     for document in &source.documents {
@@ -503,8 +506,9 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
             "SYMBOL" => match sch::symbol_document(document) {
                 Ok(symbol) => {
                     let uuid = symbol.uuid.clone();
-                    if symbols.insert(uuid.clone(), symbol).is_some() {
+                    if ambiguous_symbols.contains(&uuid) || symbols.insert(uuid.clone(), symbol).is_some() {
                         refusals.skip(format!("symbol {uuid} appears in two SYMBOL documents; which one a component uses is unknown"));
+                        ambiguous_symbols.insert(uuid);
                     }
                 }
                 Err(error) => refusals.skip(format!("symbol {}: {error}", document.uuid)),
@@ -523,6 +527,7 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
             other => report.note(&format!("EasyEDA documents of type {other:?} left out")),
         }
     }
+    symbols.retain(|uuid, _| !ambiguous_symbols.contains(uuid));
     refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
     if pages.is_empty() {
         return Err(CommandError::InvalidParams("The EasyEDA Pro project contains no schematic page.".into()));
@@ -587,7 +592,7 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     }
     // A wire's name with no port to carry it becomes a local net label on that wire, so the
     // net keeps its name.
-    let mut wire_names: Vec<Vec<(String, String)>> = Vec::new();
+    let mut wire_names: Vec<Vec<LostName>> = Vec::new();
     for page in &pages {
         let ports = page_ports(page, &converted, &by_part, &symbols);
         wire_names.push(lost_wire_names(page, &ports));
@@ -600,7 +605,7 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     }
     refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
 
-    let mut builder = start(name, &converted)?;
+    let mut builder = start(name, &mut converted, &mut report)?;
     // One step per component placed and per wire piece, an upper bound on the routes drawn.
     progress.set_total(pages.iter().map(|page| page.components.len() + page.wires.iter().map(|wire| wire.pieces.len()).sum::<usize>()).sum());
     builder.progress = progress.clone();
@@ -663,8 +668,13 @@ fn page_ports(
         let part = part_of(symbols, &uuid, component);
         let Some(symbol) = converted.get(&variant_key(&uuid, component, part)).filter(|symbol| symbol.power) else { continue };
         let Some(name) = net_name(component, part) else { continue };
+        // Only a port placement will keep carries a name: the same checks as `place_components`.
         let rotation = component.rotation.rem_euclid(360.0);
-        if rotation.fract() != 0.0 {
+        if rotation.fract() != 0.0
+            || ![0.0, 90.0, 180.0, 270.0].contains(&rotation)
+            || (component.mirror && (rotation as i64) % 180 != 0)
+            || crate::schematic::check_value(&name).is_err()
+        {
             continue;
         }
         for local in &symbol.units {
@@ -686,7 +696,13 @@ fn find_root(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
-/// The named wire groups whose name no port connected to them would carry, as `(wire id, net)`.
+/// A wire name no port carries: the wire, the name and a point on each run that lacks a port.
+///
+/// The points are source positions before any shift. A wire with no connected run (a name
+/// EasyEDA wrote as a zero-length stub) has none.
+type LostName = (String, String, Vec<Point>);
+
+/// The named wire groups whose name no port connected to them would carry.
 ///
 /// A name survives only through a power or net port on the same electrical net as the wire, so
 /// a matching port elsewhere on the page doesn't count. Pieces connect where they share an end
@@ -694,7 +710,7 @@ fn find_root(parent: &mut [usize], mut x: usize) -> usize {
 /// every run, and a named wire with no pieces has no run to carry its name. Automatic names
 /// (starting with `$`) are never refused. A page with a diagonal wire or an unusable coordinate
 /// reports nothing here: those are refused with their own reason.
-fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>) -> Vec<(String, String)> {
+fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>) -> Vec<LostName> {
     let mut polylines: Vec<Vec<Point>> = Vec::new();
     for wire in &page.wires {
         for (a, b) in &wire.pieces {
@@ -735,15 +751,19 @@ fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>) -> Ve
     let mut lost = Vec::new();
     for wire in &page.wires {
         let Some(net) = wire.net.as_deref().map(str::trim).filter(|net| !net.is_empty() && !net.starts_with('$')) else { continue };
-        let mut roots = BTreeSet::new();
+        // One anchor per connected run of the wire, in first-seen order.
+        let mut runs: BTreeMap<usize, Point> = BTreeMap::new();
         for (a, b) in &wire.pieces {
-            let Some(node) = [(a.0, a.1), (b.0, b.1)].into_iter().filter_map(|(x, y)| point_of(x, y, (0, 0)).ok()).find_map(&node_of) else {
-                continue;
-            };
-            roots.insert(find_root(&mut parent, node));
+            let found = [(a.0, a.1), (b.0, b.1)]
+                .into_iter()
+                .filter_map(|(x, y)| point_of(x, y, (0, 0)).ok())
+                .find_map(|point| node_of(point).map(|node| (node, point)));
+            let Some((node, point)) = found else { continue };
+            runs.entry(find_root(&mut parent, node)).or_insert(point);
         }
-        if roots.is_empty() || roots.iter().any(|root| !carried.contains(&(net, *root))) {
-            lost.push((wire.id.clone(), net.to_owned()));
+        let uncovered: Vec<Point> = runs.iter().filter(|(root, _)| !carried.contains(&(net, **root))).map(|(_, point)| *point).collect();
+        if runs.is_empty() || !uncovered.is_empty() {
+            lost.push((wire.id.clone(), net.to_owned(), uncovered));
         }
     }
     lost
@@ -849,7 +869,7 @@ fn designator_of(component: &PageComponent, devices: &BTreeMap<String, DeviceDoc
 }
 
 /// A scratch session holding a new project and the converted symbols as one library source.
-fn start(name: &str, converted: &BTreeMap<VariantKey, Converted>) -> Result<Builder, CommandError> {
+fn start(name: &str, converted: &mut BTreeMap<VariantKey, Converted>, report: &mut Report) -> Result<Builder, CommandError> {
     let mut session = Session::default();
     // The same name policy as the board import, so one name is kept or refused alike by both.
     let title = super::clip_name(name);
@@ -877,16 +897,16 @@ fn start(name: &str, converted: &BTreeMap<VariantKey, Converted>) -> Result<Buil
             Some((inspected["key"]["id"].as_str()?.to_owned(), inspected["digest"].clone()))
         })
         .collect();
-    let mut refusals = Refusals::default();
+    // A symbol the loader refuses is left out with the components that use it; the others stay.
     let diagnostics = session.execute(crate::library::sources::LIST, &json!({})).unwrap_or(Value::Null);
-    for symbol in converted.values() {
-        if !digests.contains_key(&symbol.id) {
+    let rejected: Vec<VariantKey> = converted.iter().filter(|(_, symbol)| !digests.contains_key(&symbol.id)).map(|(key, _)| key.clone()).collect();
+    for key in rejected {
+        if let Some(symbol) = converted.remove(&key) {
             let why =
                 loader_problem(&diagnostics, &format!("symbols/{}.json", symbol.id)).unwrap_or_else(|| "it was refused by the symbol loader".into());
-            refusals.add(format!("symbol {}: {why}", symbol.id));
+            report.note(&format!("left out: symbol {} and its components: {why}", symbol.id));
         }
     }
-    refusals.check(super::SCHEMATIC_REFUSED, &mut Report::default())?;
     let sheet = session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?.sheet_target();
     Ok(Builder { session, sheet, library, high: 0, digests, progress: super::Progress::default() })
 }
@@ -953,12 +973,13 @@ fn page_layout(
         let Some(symbol) = converted.get(&variant_key(&symbol_uuid, component, part_of(symbols, &symbol_uuid, component))) else {
             continue;
         };
-        let (x, y) = (checked_nm(component.x).ok_or_else(out_of_range)?, checked_nm(component.y).ok_or_else(out_of_range)?);
-        include_point(&mut bounds, (x, y));
+        // A component placement won't keep (odd turn, mirrored quarter turn) doesn't size the paper.
         let rotation = component.rotation.rem_euclid(360.0);
         if rotation.fract() != 0.0 || ![0.0, 90.0, 180.0, 270.0].contains(&rotation) || (component.mirror && (rotation as i64) % 180 != 0) {
             continue;
         }
+        let (x, y) = (checked_nm(component.x).ok_or_else(out_of_range)?, checked_nm(component.y).ok_or_else(out_of_range)?);
+        include_point(&mut bounds, (x, y));
         let turns = (rotation as i64 / 90) as u8;
         if let Some(((min_x, min_y), (max_x, max_y))) = symbol.bounds {
             for local in [(min_x, min_y), (min_x, max_y), (max_x, min_y), (max_x, max_y)] {
@@ -1197,7 +1218,7 @@ fn wire_page(
     page: &PageDocument,
     placed: &[Placed],
     shift: (i64, i64),
-    names: &[(String, String)],
+    names: &[LostName],
     refusals: &mut Refusals,
     report: &mut Report,
 ) -> Result<(), CommandError> {
@@ -1343,7 +1364,7 @@ fn wire_page(
             }
         }
     }
-    place_wire_name_labels(builder, page, shift, names, &ends, refusals, report);
+    place_wire_name_labels(builder, page, shift, names, refusals, report);
     Ok(())
 }
 
@@ -1356,35 +1377,42 @@ fn place_wire_name_labels(
     builder: &mut Builder,
     page: &PageDocument,
     shift: (i64, i64),
-    names: &[(String, String)],
-    ends: &BTreeSet<Point>,
+    names: &[LostName],
     refusals: &mut Refusals,
     report: &mut Report,
 ) {
     let mut placed = 0usize;
-    for (wire_id, net) in names {
+    for (wire_id, net, anchors) in names {
         let clipped: String = net.chars().take(64).collect();
-        // EasyEDA writes a name sitting on a pin as a zero-length wire; its point is where the
-        // label goes, and the label touches whatever is there. Otherwise use a wire end.
-        let at = page.wires.iter().find(|wire| &wire.id == wire_id).and_then(|wire| {
-            let end =
-                wire.pieces.iter().flat_map(|(a, b)| [*a, *b]).filter_map(|(x, y)| point_of(x, y, shift).ok()).find(|point| ends.contains(point));
-            end.or_else(|| wire.pieces.iter().filter(|(a, b)| a == b).find_map(|(a, _)| point_of(a.0, a.1, shift).ok()))
-        });
-        let outcome = match at {
-            Some(at) if placed < crate::net_labels::MAX_LABELS => builder
-                .apply(
-                    crate::net_labels::ADD,
-                    json!({"name": net.trim(), "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "rotation": 0}),
-                    "placing a net label",
-                )
-                .map_err(|error| error.to_string()),
-            Some(_) => Err(format!("a sheet takes at most {} net labels", crate::net_labels::MAX_LABELS)),
-            None => Err("the wire has no end to put the label on".to_owned()),
-        };
-        match outcome {
-            Ok(()) => placed += 1,
-            Err(why) => refusals.skip(format!("page {:?}: wire {wire_id} is named {clipped:?}; the name is left out: {why}", page.title)),
+        // One label for each run of the wire that no port names. A name EasyEDA wrote as a
+        // zero-length wire on a pin has no run: its point is where the label goes, and the label
+        // touches whatever is there.
+        let shifted = |point: &Point| Some(Point { x_nm: point.x_nm.checked_add(shift.0)?, y_nm: point.y_nm.checked_add(shift.1)? });
+        let mut targets: Vec<Option<Point>> = anchors.iter().map(shifted).collect();
+        if targets.is_empty() {
+            let stub = page
+                .wires
+                .iter()
+                .find(|wire| &wire.id == wire_id)
+                .and_then(|wire| wire.pieces.iter().filter(|(a, b)| a == b).find_map(|(a, _)| point_of(a.0, a.1, shift).ok()));
+            targets.push(stub);
+        }
+        for at in targets {
+            let outcome = match at {
+                Some(at) if placed < crate::net_labels::MAX_LABELS => builder
+                    .apply(
+                        crate::net_labels::ADD,
+                        json!({"name": net.trim(), "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "rotation": 0}),
+                        "placing a net label",
+                    )
+                    .map_err(|error| error.to_string()),
+                Some(_) => Err(format!("a sheet takes at most {} net labels", crate::net_labels::MAX_LABELS)),
+                None => Err("the wire has no end to put the label on".to_owned()),
+            };
+            match outcome {
+                Ok(()) => placed += 1,
+                Err(why) => refusals.skip(format!("page {:?}: wire {wire_id} is named {clipped:?}; the name is left out: {why}", page.title)),
+            }
         }
     }
     report.add("EasyEDA wire names placed as local net labels", placed);

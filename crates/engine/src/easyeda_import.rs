@@ -325,12 +325,15 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
 
     let mut refusals = Refusals::default();
     let mut footprints = BTreeMap::<String, FootprintDocument>::new();
+    // A UUID shared by two documents can't say which land geometry a component means, so it is
+    // unusable: neither document is kept and the components that name it are left out.
+    let mut ambiguous_footprints = BTreeSet::<String>::new();
     for document in source.documents.iter().filter(|document| document.doc_type == "FOOTPRINT") {
         match pcb::footprint_document(document) {
             Ok(footprint) => {
-                // A repeated UUID would silently keep the later land geometry.
-                if footprints.contains_key(&footprint.uuid) {
+                if footprints.contains_key(&footprint.uuid) || ambiguous_footprints.contains(&footprint.uuid) {
                     refusals.skip(format!("footprint document {}: duplicate footprint UUID {:?}", document.uuid, footprint.uuid));
+                    ambiguous_footprints.insert(footprint.uuid.clone());
                 } else {
                     footprints.insert(footprint.uuid.clone(), footprint);
                 }
@@ -338,6 +341,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
             Err(error) => refusals.skip(format!("footprint document {}: {}", document.uuid, error)),
         }
     }
+    footprints.retain(|uuid, _| !ambiguous_footprints.contains(uuid));
     let mut devices = BTreeMap::<String, DeviceDocument>::new();
     // Device UUIDs shared by documents that name different footprints cannot be resolved for
     // footprint lookup. The last document still supplies field-expression attributes as before;
@@ -508,12 +512,15 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     let mut definition_layer4: BTreeMap<DefinitionKey, FootprintLayer4> = BTreeMap::new();
     // Build each referenced footprint definition once.
     let mut referenced_footprints = BTreeSet::new();
+    // Components left out because their footprint can't be told apart; placement skips them too.
+    let mut excluded_components = BTreeSet::<String>::new();
     for component in &board_doc.components {
         let attrs = attrs_by_parent.get(&component.id).cloned().unwrap_or_default();
         let explicit = attrs.get("Footprint").is_some_and(|attr| !attr.value.trim().is_empty());
         if !explicit && let Some(device) = attrs.get("Device").filter(|attr| ambiguous_devices.contains(&attr.value)) {
             refusals
                 .skip(format!("component {}: device UUID {:?} is shared by DEVICE documents with different footprints", component.id, device.value));
+            excluded_components.insert(component.id.clone());
             continue;
         }
         if let Some(fp) = resolve_component_footprint(&attrs, &devices) {
@@ -549,6 +556,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     // Discover placement reference print settings before moving definitions into the board.
     let mut reference_styles = BTreeMap::<String, (board::reference::Text, Option<Point>)>::new();
     for component in &board_doc.components {
+        if excluded_components.contains(&component.id) {
+            continue;
+        }
         let Some((designator, _, fp_uuid, _)) = component_identity(component, &attrs_by_parent, &devices) else {
             continue;
         };
@@ -588,6 +598,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     progress.set_total(board_doc.components.len());
     for component in &board_doc.components {
         progress.advance();
+        if excluded_components.contains(&component.id) {
+            continue;
+        }
         let Some((designator, _, fp_uuid, _)) = component_identity(component, &attrs_by_parent, &devices) else {
             refusals.skip(format!("component {}: missing designator or footprint", component.id));
             continue;

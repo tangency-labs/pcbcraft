@@ -131,11 +131,12 @@ hands over only the finished project.
   a one-pin component with `Name` alone is indistinguishable from an ordinary part and is
   placed as one. A power or net port or an ordinary pin that lies on the middle of a wire
   is refused, because the native wire would join it to that wire; a pin at a wire end is kept.
-- **Named wires**: a wire group's `NET` name is kept only through a power or net port that
-  carries the same name and is connected to the wire's own net; a name no such port carries
-  (other than automatic names starting with `$`) would be lost, so the import is refused
-  naming the wire. A named wire with no pieces has no run to carry its name and is refused
-  too. A port of that name on a different net does not count.
+- **Named wires**: a wire group's `NET` name is kept through a power or net port that
+  carries the same name, is connected to the wire's own net and that placement keeps (a
+  quarter-turn, not mirrored-and-turned, with a name the native value accepts). Any run of the
+  wire that no such port reaches (other than for automatic names starting with `$`) gets a local
+  net label with that name, one per run. A port of that name on a different net does not count.
+  A name EasyEDA wrote as a zero-length wire on a pin is labeled at that point.
 - **Wires**: horizontal and vertical wires, split where another wire ends on them and
   joined at pins that meet a wire end. A source wire end that touches a pin is refused when
   the rounded wire endpoint and the native placed terminal differ, because the contact
@@ -145,12 +146,13 @@ hands over only the finished project.
 
 Left out and reported: sheet frames and title blocks (symbols with no pins), page text,
 graphics, images and other page records, symbol primitives with no counterpart, and text
-that is multi-line or longer than 128 characters. Refused: diagonal wires, other than
-quarter-turn rotations, a mirror with a quarter turn, a component with no or an unknown
-symbol, two `SYMBOL` documents with one UUID, a symbol with more pins than the native
-limit (1024), pin numbers the native format cannot hold, a power or net port on the middle
-of a wire, a wire endpoint contact whose placed pin terminal rounds apart from it, a wire
-name no port carries, and anything the symbol loader refuses.
+that is multi-line or longer than 128 characters. Each of these is also left out, listed as
+`left out: ...`, while the rest imports: diagonal wires, other than quarter-turn rotations, a
+mirror with a quarter turn, a component with no or an unknown symbol, two `SYMBOL`
+documents with one UUID (neither is kept, so their components are left out), a symbol with
+more pins than the native limit (1024), pin numbers the native format cannot hold, a power or
+net port on the middle of a wire, a wire endpoint contact whose placed pin terminal rounds
+apart from it, and a symbol the symbol loader refuses (left out with its components).
 
 The connectivity was compared with the file's own geometry on two private multi-page
 projects (72 and 66 nets): every net matched. Those projects are not committed; the tests
@@ -223,7 +225,9 @@ Also converted instead of refused:
 The desktop import shows a progress bar once conversion starts, counting components placed
 and wire routes drawn. Only failures that cannot be
 tied to one item refuse the whole import: an unreadable document, an unsupported
-layer stack, a paper-size overflow, or an invalid native validation result.
+layer stack, a paper-size overflow, a coordinate that can't be held in nanometres (such as
+`-1e20`), a component or wire-piece count over the native cap, or an invalid native
+validation result.
 The reasons below are the ones that now appear as `left out:` lines unless noted.
 
 Data that would change connectivity, copper or an exact supported fabrication feature
@@ -242,8 +246,12 @@ Also refused, because the native format cannot hold them exactly:
 - layer-12 (slot/cutout) lines, arcs and polylines, as for fills;
 - a cubic curve in the board outline (circular arcs stay exact; cubic edges on
   decorative layers become chords within 10 µm and are reported);
-- a `PAD_NET` row with a net for a component that does not exist;
-- a schematic `LINE` segment group whose `WIRE` row is gone.
+- a `PAD_NET` row with a net for a component that does not exist.
+
+A schematic `LINE` segment group whose `WIRE` row is gone is counted as left out. Two
+`FOOTPRINT` documents with one UUID are not kept, and the components that name that UUID are
+left out; a device UUID shared by documents that name different footprints leaves out the
+components that rely on it.
 
 Where a value cannot be shared safely it is kept apart rather than merged: dielectric
 materials with the same name but different permittivity or loss tangent become
@@ -252,11 +260,11 @@ footprint's definition, and the mounting-face mask and paste expansions of a bot
 placement are taken from the pad's bottom overrides as well as the board's bottom
 rules.
 
-Re-importing through the engine command (`project.import_easyeda_board`, headless or live
-MCP) replaces the open project as one undoable change and marks the session as replaced
+Re-importing through the engine command (`project.import_easyeda_board`) replaces the open project as one undoable change and marks the session as replaced
 (`Session::project_was_replaced`), so a host retires the previous saved location even though
-the same source regenerates the same identities; save the replacement with Save As. A
-desktop import (Home or File → Import EasyEDA Pro…) is different: it opens the converted
+the same source regenerates the same identities; save the replacement with Save As. That
+command is headless-only: a live editor omits it and refuses it, and `file.import_easyeda` is
+the separate live entry point. A desktop import (Home or File → Import EasyEDA Pro…) is different: it opens the converted
 project through `open_snapshot` as a new unsaved project with a new history root, not as an
 undoable replacement.
 

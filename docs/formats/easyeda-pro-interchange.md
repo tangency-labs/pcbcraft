@@ -19,8 +19,9 @@ archives. This page is the entry point; each direction has its own contract.
   because one item can't be represented. That item (a footprint and the components
   that use it, a pad, a track, a wire page, a symbol) is left out and listed in the
   report as `left out: ...` with the reason. Only failures that can't be tied to one
-  item (an unreadable file, an unsupported layer stack, or a board that fails native
-  validation as a whole) refuse the import.
+  item (an unreadable file, an unsupported layer stack, a coordinate that can't be held in
+  nanometres, a component or wire-piece count over the native cap, or a board that fails
+  native validation as a whole) refuse the import.
 - **Export refuses, doesn't guess.** Data that would change connectivity, copper or an
   exact fabrication feature, or whose meaning is not confirmed, refuses the whole
   export with addressed reasons and writes nothing partial. Everything else that is
