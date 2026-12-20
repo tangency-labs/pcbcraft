@@ -671,7 +671,11 @@ fn import_kicad_with_models(arguments: &[std::ffi::OsString]) -> Result<(), Stri
     while let [flag, folder, after @ ..] = rest
         && flag == "--models"
     {
-        directories.push(std::fs::canonicalize(folder).map_err(|error| format!("{}: {error}", Path::new(folder).display()))?);
+        let directory = std::fs::canonicalize(folder).map_err(|error| format!("{}: {error}", Path::new(folder).display()))?;
+        if !directory.is_dir() {
+            return Err(format!("{}: --models needs a folder", Path::new(folder).display()));
+        }
+        directories.push(directory);
         rest = after;
     }
     if directories.len() > pcbcraft_storage::kicad::MAX_DIRECTORIES {
