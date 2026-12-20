@@ -903,7 +903,12 @@ impl BoardView<'_> {
             }
         }
 
-        let ratsnest = self.ratsnest();
+        // The captured fill's copper, as the resumable job uses: a peer replacing the live fill
+        // slot during this check cannot change which nets this report calls complete.
+        let ratsnest = match &fill {
+            Some(fill) => self.ratsnest_with_copper(&fill.copper),
+            None => self.ratsnest(),
+        };
         push_unrouted(self, &ratsnest, &mut found);
         let ratsnest_summary = via_count::RatsnestSummary::from_ratsnest(self, &ratsnest);
 
