@@ -724,6 +724,11 @@ fields; each page's Save/Apply action saves that page and keeps other drafts.
 Cancel discards fields that have not been saved. The dialog stays in its originating
 window.
 
+To review name-based differential pair suggestions, open **Analyze → Rules →
+Differential pairs…**, then **Review pair suggestions… → Build review list**. No
+pairs are created by this review. See [Differential pairs](pcb/net-class-editor.md#differential-pairs)
+for suffix patterns and manual creation.
+
 **Board defaults…** in Rules opens the board form with the same bounded fields and
 dimension drawings as the class editor. Clear **Use built-in
 defaults** to author values, then Apply; checking it restores built-in values.
