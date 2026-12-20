@@ -902,10 +902,11 @@ address (replace these example values with your library item's address):
 {"command":"library.where_used","params":{"library":"parts-demo","kind":"footprint","definition":"resistor-0603","definition_revision":1},"inspect":false}
 ```
 
-On desktop, choose **Where used in saved projects…** → **Count uses in all
-Recent Projects** to see counts by saved project without switching projects.
-Alternatively, select files or folders. In native external or headless MCP, pass those
-absolute paths as `project_paths`. See
+On desktop, expand **Search in**, select projects, Recent or remembered folders,
+then choose **Search saved projects**. Expand a project, board and revision to
+inspect uses. In native external or headless MCP, pass explicit absolute project
+paths as `project_paths`. Choose **All revisions** or pass `"all_revisions": true`
+to include other revisions of the same item. See
 [where-used](libraries/native-library-sources.md#find-where-a-revision-is-used) for what
 counts as a use and how to distinguish assignments from board placements.
 

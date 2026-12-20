@@ -553,12 +553,13 @@ pub(crate) const COMMANDS: [Command; 26] = [
     Command {
         id: WHERE_USED,
         title: "Find library item uses",
-        summary: "List instances of one exact native item revision in the open project or selected saved projects (native MCP).",
+        summary: "List uses of one or all revisions of an item in the open project or selected saved projects (native MCP).",
         params: &[
             Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "kind", summary: "Native item kind", required: true, kind: ParamKind::LibraryKind },
             Param { name: "definition", summary: "Exact item identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition_revision", summary: "Exact item revision", required: true, kind: ParamKind::DefinitionRevision },
+            Param { name: "all_revisions", summary: "Include other revisions of this item (default false)", required: false, kind: ParamKind::Flag },
             Param {
                 name: "project_paths",
                 summary: "Native host only: explicit absolute saved project files or folders; omission searches only the open project",
@@ -1960,7 +1961,7 @@ impl Session {
                 if params.get("project_paths").is_some() {
                     return Err(CommandError::Unavailable("Selected saved projects require a native filesystem host".into()));
                 }
-                serde_json::to_value(self.library_where_used(&where_used::key_from_params(params)?)?)
+                serde_json::to_value(self.library_item_uses(&where_used::key_from_params(params)?, params["all_revisions"] == true)?)
                     .map_err(|error| CommandError::InvalidParams(error.to_string()))
             }
             PREVIEW_FOOTPRINT_REVISION => {

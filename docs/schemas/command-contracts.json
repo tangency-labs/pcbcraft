@@ -2516,6 +2516,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "all_revisions": {
+            "type": "boolean"
+          },
           "definition": {
             "maxLength": 64,
             "minLength": 1,

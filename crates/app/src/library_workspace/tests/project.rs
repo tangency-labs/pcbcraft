@@ -87,7 +87,8 @@ fn where_used_preview_is_read_only_and_does_not_show_stale_rows() {
     h.state_mut().run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"scope":"project","type":1,"item":"resistor"})).unwrap();
     h.run();
     assert!(h.query_all_by_label("Instances: 1").next().is_none());
-    h.get_by_label("Where used in saved projects…");
+    h.get_by_label("Search in");
+    h.get_by_label("All revisions");
     click(&mut h, "Where used");
     h.get_by_label("Instances: 1");
     h.get_by_label("R1 · Schematic only");

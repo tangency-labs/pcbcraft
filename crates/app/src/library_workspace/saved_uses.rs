@@ -1,37 +1,54 @@
 //! Native picker and view-local presentation for the shared saved-project query.
 
-use super::{Key, State, controls, menu};
+use super::{Key, State, controls};
+use crate::recent_projects::RecentProjects;
 use pcbcraft_engine::library::sources::where_used::MAX_PROJECT_PATHS;
 use pcbcraft_storage::where_used::{Outcome, Query, Report};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
 };
 
-enum Selection {
-    Registered(Vec<String>),
-    Pick { folders: bool },
+#[derive(Clone, Debug, Default)]
+pub(super) struct Scope {
+    projects: Vec<String>,
+    folders: Vec<String>,
+    recent: bool,
 }
 
-/// Freeze the whole workspace list on click; never enumerate the user's directories.
+#[derive(Debug, Clone, Copy)]
+enum Pick {
+    Files,
+    Roots,
+    Directories,
+}
+
+/// Freeze the desktop history on click; never treat Recent as a complete inventory.
 fn registered_paths(entries: &[crate::recent_projects::RecentProject]) -> Vec<String> {
     entries.iter().map(|entry| entry.path.to_string_lossy().into_owned()).collect()
 }
 
-impl Selection {
-    /// Both modes run on a worker without opening a project in the editor.
-    fn search(self, key: Key, cancelled: impl Fn() -> bool) -> Result<Option<Report>, String> {
-        match self {
-            Self::Registered(paths) => {
-                Query::registered(key, paths).and_then(|query| query.search(cancelled)).map(Some).map_err(|error| error.to_string())
-            }
-            Self::Pick { folders } => pick_and_search(key, folders, cancelled),
-        }
-    }
+enum Action {
+    Pick(Pick),
+    Search(Query),
 }
 
-type WorkerOutcome = Result<Option<Arc<Report>>, String>;
-type Answer = Option<WorkerOutcome>;
+#[derive(Debug)]
+enum Answer {
+    Picked(Pick, Vec<String>),
+    Report(Arc<Report>),
+}
+
+#[derive(Debug, Default)]
+struct Worker {
+    answer: Mutex<Option<Result<Option<Answer>, String>>>,
+    cancelled: AtomicBool,
+    done: AtomicUsize,
+    total: AtomicUsize,
+}
 
 /// Only one native chooser may be open at a time, even across copied library panes.
 static PICKER: Mutex<()> = Mutex::new(());
@@ -39,7 +56,7 @@ static PICKER: Mutex<()> = Mutex::new(());
 /// The worker holds a weak result slot; dropping the pane or changing item cancels delivery.
 #[derive(Debug)]
 enum Search {
-    Pending(Arc<Mutex<Answer>>),
+    Pending(Arc<Worker>),
     Complete(Result<Arc<Report>, String>),
 }
 
@@ -60,12 +77,24 @@ impl Clone for SavedUses {
 impl SavedUses {
     /// Detect completion without waiting for a filesystem operation or keeping the window awake.
     /// Dismissing the native chooser clears the request instead of leaving an empty result state.
-    fn poll(&mut self) {
+    fn poll(&mut self, scope: &mut Scope, recent: &mut RecentProjects) {
         let Some(Search::Pending(slot)) = &self.0 else { return };
-        let answer = slot.try_lock().ok().and_then(|answer| answer.clone());
+        let answer = slot.answer.try_lock().ok().and_then(|mut answer| answer.take());
         if let Some(answer) = answer {
             self.0 = match answer {
-                Ok(Some(report)) => Some(Search::Complete(Ok(report))),
+                Ok(Some(Answer::Report(report))) => Some(Search::Complete(Ok(report))),
+                Ok(Some(Answer::Picked(kind, paths))) => {
+                    if !slot.cancelled.load(Ordering::Relaxed) {
+                        match kind {
+                            Pick::Directories => {
+                                recent.remember_search_folders(&paths);
+                                scope.folders = paths;
+                            }
+                            Pick::Files | Pick::Roots => scope.projects = paths,
+                        }
+                    }
+                    None
+                }
                 Ok(None) => None,
                 Err(error) => Some(Search::Complete(Err(error))),
             };
@@ -74,14 +103,27 @@ impl SavedUses {
 
     /// Pick one explicit set for this query. A dismissed native dialog starts no read; a pane
     /// that no longer owns the request drops its result and stops before the next project file.
-    fn start(&mut self, ctx: &egui::Context, key: Key, selection: Selection) {
-        let slot = Arc::new(Mutex::new(None));
+    fn start(&mut self, ctx: &egui::Context, action: Action) {
+        let slot = Arc::new(Worker::default());
         let weak = Arc::downgrade(&slot);
         let ctx = ctx.clone();
         let started = thread::Builder::new().name("pcbcraft-pick-saved-projects".into()).spawn(move || {
-            let result = selection.search(key, || weak.strong_count() == 0).map(|report| report.map(Arc::new));
+            let cancelled = || weak.upgrade().is_none_or(|slot| slot.cancelled.load(Ordering::Relaxed));
+            let result = match action {
+                Action::Pick(kind) => pick(kind, cancelled),
+                Action::Search(query) => query
+                    .search_with_progress(cancelled, |done, total| {
+                        if let Some(slot) = weak.upgrade() {
+                            slot.total.store(total, Ordering::Relaxed);
+                            slot.done.store(done, Ordering::Relaxed);
+                            ctx.request_repaint();
+                        }
+                    })
+                    .map(|report| Some(Answer::Report(Arc::new(report))))
+                    .map_err(|error| error.to_string()),
+            };
             if let Some(slot) = weak.upgrade()
-                && let Ok(mut answer) = slot.lock()
+                && let Ok(mut answer) = slot.answer.lock()
             {
                 *answer = Some(result);
             }
@@ -95,51 +137,98 @@ impl SavedUses {
 }
 
 /// A canceled dialog has no report; no loading path runs without the person's explicit choice.
-fn pick_and_search(key: Key, folders: bool, cancelled: impl Fn() -> bool) -> Result<Option<Report>, String> {
+fn pick(kind: Pick, cancelled: impl Fn() -> bool) -> Result<Option<Answer>, String> {
     let paths = {
         let _picker = PICKER.try_lock().map_err(|_| "A saved-project picker is already open")?;
         if cancelled() {
             return Ok(None);
         }
-        let dialog = rfd::FileDialog::new().set_title(format!("Select up to {MAX_PROJECT_PATHS} saved projects"));
-        if folders { dialog.pick_folders() } else { dialog.add_filter("PCBCraft project", &["pc", "zip", "json"]).pick_files() }
+        let dialog = rfd::FileDialog::new().set_title(match kind {
+            Pick::Directories => "Choose folders containing projects",
+            Pick::Files | Pick::Roots => "Choose saved projects",
+        });
+        match kind {
+            Pick::Files => dialog.add_filter("PCBCraft project", &["pc", "zip", "json"]).pick_files(),
+            _ => dialog.pick_folders(),
+        }
     };
     let Some(paths) = paths else { return Ok(None) };
     let paths = paths
         .into_iter()
         .map(|path| path.into_os_string().into_string().map_err(|_| "Project paths must be UTF-8"))
         .collect::<Result<Vec<_>, _>>()?;
-    Query::new(key, paths).and_then(|query| query.search(cancelled)).map(Some).map_err(|error| error.to_string())
+    if paths.len() > MAX_PROJECT_PATHS {
+        return Err(format!("Select up to {MAX_PROJECT_PATHS} paths"));
+    }
+    Ok(Some(Answer::Picked(kind, paths)))
 }
 
 /// Present saved project queries independently of the open-project where-used report. Only ordinary
 /// human input may open a native file chooser; external clients supply paths to MCP instead.
-pub(super) fn show(ui: &mut egui::Ui, state: &mut State, key: &Key, recent: &[crate::recent_projects::RecentProject]) {
+pub(super) fn show(ui: &mut egui::Ui, state: &mut State, key: &Key, recent: &mut RecentProjects) {
     let saved = &mut state.saved_where_used;
-    saved.poll();
+    let scope = &mut state.search_scope;
+    saved.poll(scope, recent);
+    scope.folders.retain(|path| recent.search_folders().contains(path));
     let pending = matches!(&saved.0, Some(Search::Pending(_)));
     let human = pcbcraft_chrome::automation::human_input(ui.ctx());
-    let response = controls::enabled_button(ui, human && !pending, "Where used in saved projects…");
-    egui::Popup::menu(&response).frame(menu::frame()).show(|ui| {
-        if menu::MenuItem::new("Count uses in all Recent Projects").enabled(!recent.is_empty() && !pending && human).show(ui)
-            && pcbcraft_chrome::automation::human_input(ui.ctx())
-        {
-            saved.start(ui.ctx(), key.clone(), Selection::Registered(registered_paths(recent)));
-        }
-        for (label, folders) in [("Choose project files…", false), ("Choose project folders…", true)] {
-            if menu::MenuItem::new(label).enabled(!pending && human).show(ui) && pcbcraft_chrome::automation::human_input(ui.ctx()) {
-                saved.start(ui.ctx(), key.clone(), Selection::Pick { folders });
+    ui.collapsing("Search in", |ui| {
+        ui.add_enabled_ui(human && !pending, |ui| {
+            for (label, kind) in
+                [("Choose project files…", Pick::Files), ("Choose project roots…", Pick::Roots), ("Remember folders…", Pick::Directories)]
+            {
+                if controls::small_button(ui, label).clicked() && human {
+                    saved.start(ui.ctx(), Action::Pick(kind));
+                }
             }
-        }
+            scope.projects.retain(|path| {
+                let mut selected = true;
+                ui.checkbox(&mut selected, path.as_str());
+                selected
+            });
+            ui.checkbox(&mut scope.recent, "Recent (up to 12)");
+            for path in recent.search_folders() {
+                let mut selected = scope.folders.contains(path);
+                if ui.checkbox(&mut selected, path.as_str()).changed() {
+                    if selected {
+                        scope.folders.push(path.clone());
+                    } else {
+                        scope.folders.retain(|old| old != path);
+                    }
+                }
+            }
+            if !recent.search_folders().is_empty() && controls::small_button(ui, "Forget folders").clicked() && human {
+                recent.forget_search_folders();
+                scope.folders.clear();
+            }
+            let selected = !scope.projects.is_empty() || !scope.folders.is_empty() || (scope.recent && !recent.entries().is_empty());
+            if controls::enabled_button(ui, selected, "Search saved projects").clicked() && human {
+                let paths = if scope.recent { registered_paths(recent.entries()) } else { vec![] };
+                match Query::desktop(key.clone(), scope.projects.clone(), paths, scope.folders.clone()) {
+                    Ok(query) => saved.start(ui.ctx(), Action::Search(query.with_all_revisions(state.all_revisions))),
+                    Err(error) => saved.0 = Some(Search::Complete(Err(error.to_string()))),
+                }
+            }
+        });
     });
-    if saved.0.is_some() && controls::small_button(ui, if pending { "Cancel saved-project search" } else { "Clear saved-project results" }).clicked()
-    {
+    if matches!(saved.0, Some(Search::Complete(_))) && controls::small_button(ui, "Clear saved-project results").clicked() {
         saved.0 = None;
         return;
     }
     match &saved.0 {
-        Some(Search::Pending(_)) => {
-            ui.label("Selecting or reading saved projects…");
+        Some(Search::Pending(slot)) => {
+            let done = slot.done.load(Ordering::Relaxed);
+            let total = slot.total.load(Ordering::Relaxed);
+            if total == 0 {
+                ui.label("Selecting saved projects…");
+            } else {
+                ui.label(format!("Processed {done} of {total} inputs"));
+            }
+            if slot.cancelled.load(Ordering::Relaxed) {
+                ui.label("Cancelling…");
+            } else if controls::small_button(ui, "Cancel saved-project search").clicked() {
+                slot.cancelled.store(true, Ordering::Relaxed);
+            }
         }
         Some(Search::Complete(Err(error))) => {
             ui.label(crate::shell::error(error.as_str()));
@@ -158,10 +247,15 @@ fn project_heading(name: &str, instance_count: usize) -> String {
 /// Keep one visible summary for every input, including empty and unreadable projects. Expand
 /// the searched project to see exact references and board names, as in the open-project query.
 fn show_report(ui: &mut egui::Ui, report: &Report) {
+    if report.cancelled {
+        ui.label("Cancelled · partial results");
+    } else if report.incomplete {
+        ui.label("Incomplete · partial results");
+    }
     ui.label(format!("Instances in saved projects: {}", report.instance_count));
     for (index, input) in report.inputs.iter().enumerate() {
         ui.push_id(index, |ui| match &input.outcome {
-            Outcome::Searched { name, instance_count, instances, .. } => {
+            Outcome::Searched { name, instance_count, instances, boards, .. } => {
                 let heading = project_heading(name, *instance_count);
                 if instances.is_empty() {
                     ui.add(egui::Label::new(&heading).truncate()).on_hover_text(heading);
@@ -182,21 +276,36 @@ fn show_report(ui: &mut egui::Ui, report: &Report) {
                     })
                     .inner;
                 header.show_body_indented(&response, ui, |ui| {
-                    let height = ui.text_style_height(&egui::TextStyle::Body);
-                    egui::ScrollArea::vertical().id_salt("saved_uses_instances").max_height(144.).show_rows(
-                        ui,
-                        height,
-                        instances.len(),
-                        |ui, range| {
-                            for row in &instances[range] {
-                                let label = super::project::use_label(row);
-                                ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
+                    for board in boards {
+                        egui::CollapsingHeader::new(project_heading(&board.name, board.instance_count)).id_salt(&board.id).show(ui, |ui| {
+                            for revision in &board.revisions {
+                                ui.collapsing(project_heading(&format!("Revision {}", revision.revision), revision.instance_count), |ui| {
+                                    let height = ui.text_style_height(&egui::TextStyle::Body);
+                                    egui::ScrollArea::vertical().id_salt("saved_uses_instances").max_height(144.).show_rows(
+                                        ui,
+                                        height,
+                                        revision.indices.len(),
+                                        |ui, range| {
+                                            for &index in &revision.indices[range] {
+                                                let label = super::project::use_label(&instances[index]);
+                                                ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
+                                            }
+                                        },
+                                    );
+                                });
                             }
-                        },
-                    );
+                        });
+                    }
                 });
             }
+            Outcome::Directory { candidates } => {
+                ui.label(format!("Folder · {candidates} candidates"));
+            }
+            Outcome::Skipped { reason } => {
+                ui.label(format!("Skipped: {reason}"));
+            }
             Outcome::Unreadable { reason } => {
+                ui.label("Unreadable");
                 ui.label(crate::shell::error(reason.as_str()));
             }
             Outcome::Duplicate { searched_input } => {
@@ -221,6 +330,7 @@ mod tests {
 
     fn sample_instance(reference: &str) -> Instance {
         Instance {
+            definition_revision: 4,
             part_instance: format!("part-{reference}"),
             reference: Some(reference.into()),
             part: None,
@@ -233,9 +343,10 @@ mod tests {
     fn harness(saved: SavedUses, width: f32) -> Harness<'static, State> {
         let state = State { saved_where_used: saved, ..State::default() };
         let key = sample_key();
+        let mut recent = RecentProjects::default();
         let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(width, 600.)).build_ui_state(
             move |ui, state: &mut State| {
-                show(ui, state, &key, &[]);
+                show(ui, state, &key, &mut recent);
             },
             state,
         );
@@ -259,10 +370,31 @@ mod tests {
         }
     }
 
+    /// Restore remembered folders separately from Recent and require an explicit new selection.
+    #[test]
+    fn saved_uses_remembers_directories_without_registering_or_auto_selecting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec![dir.path().to_str().unwrap().to_owned()];
+        let slot = Arc::new(Worker { answer: Mutex::new(Some(Ok(Some(Answer::Picked(Pick::Directories, paths.clone()))))), ..Default::default() });
+        let mut owner = SavedUses(Some(Search::Pending(slot)));
+        let mut recent = RecentProjects::default();
+        let mut scope = Scope::default();
+        owner.poll(&mut scope, &mut recent);
+        assert_eq!(scope.folders, paths);
+        assert!(recent.take_changed());
+        let mut restored = RecentProjects::default();
+        restored.restore_search_folders(&serde_json::to_string(recent.search_folders()).unwrap());
+        assert_eq!(restored.search_folders(), paths);
+        assert!(restored.entries().is_empty());
+        assert!(Scope::default().folders.is_empty());
+        restored.forget_search_folders();
+        assert!(restored.search_folders().is_empty());
+    }
+
     /// A fork stays idle and cannot prevent cancellation when the owning pane closes.
     #[test]
     fn fork_does_not_retain_pending_saved_search() {
-        let slot = Arc::new(Mutex::new(None));
+        let slot = Arc::new(Worker::default());
         let worker = Arc::downgrade(&slot);
         let owner = SavedUses(Some(Search::Pending(slot)));
         let fork = owner.clone();
@@ -275,7 +407,7 @@ mod tests {
     /// Dismissing the native chooser clears pending state so no empty Clear button remains.
     #[test]
     fn saved_uses_dismissed_picker_clears_state_and_hides_clear_button() {
-        let slot = Arc::new(Mutex::new(Some(Ok(None))));
+        let slot = Arc::new(Worker { answer: Mutex::new(Some(Ok(None))), ..Default::default() });
         let h = harness(SavedUses(Some(Search::Pending(slot))), 260.);
         assert!(h.state().saved_where_used.0.is_none());
         assert!(h.query_by_label("Clear saved-project results").is_none());
@@ -285,7 +417,7 @@ mod tests {
     /// Worker errors render the message with a Clear action that resets to the idle state.
     #[test]
     fn saved_uses_error_shows_message_and_clear_resets_state() {
-        let slot = Arc::new(Mutex::new(Some(Err("A saved-project picker is already open".into()))));
+        let slot = Arc::new(Worker { answer: Mutex::new(Some(Err("A saved-project picker is already open".into()))), ..Default::default() });
         let mut h = harness(SavedUses(Some(Search::Pending(slot))), 260.);
         h.get_by_label("A saved-project picker is already open");
         h.get_by_label("Clear saved-project results").click();
@@ -302,6 +434,9 @@ mod tests {
         let long_name = "Very Long Synthetic Saved Project Name For Narrow Library Preview";
         let report = Arc::new(Report {
             item: sample_key(),
+            all_revisions: true,
+            incomplete: true,
+            cancelled: false,
             instance_count: 3,
             inputs: vec![
                 Input {
@@ -310,6 +445,7 @@ mod tests {
                         project: "00000000-0000-0000-0000-000000000001".into(),
                         name: long_name.into(),
                         instance_count: 1,
+                        boards: pcbcraft_storage::where_used::group_instances(&[sample_instance("R1")]),
                         instances: vec![sample_instance("R1")],
                     },
                 },
@@ -319,6 +455,7 @@ mod tests {
                         project: "00000000-0000-0000-0000-000000000002".into(),
                         name: "Alpha".into(),
                         instance_count: 2,
+                        boards: pcbcraft_storage::where_used::group_instances(&[sample_instance("R2"), sample_instance("R3")]),
                         instances: vec![sample_instance("R2"), sample_instance("R3")],
                     },
                 },
@@ -340,6 +477,10 @@ mod tests {
         assert!(h.query_by_label("R1 · Schematic only").is_none());
 
         h.get_by_label(&singular).click();
+        h.run();
+        h.get_by_label("Schematic only · 1 instance").click();
+        h.run();
+        h.get_by_label("Revision 4 · 1 instance").click();
         h.run();
         h.get_by_label("R1 · Schematic only");
 

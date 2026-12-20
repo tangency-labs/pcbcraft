@@ -1,4 +1,6 @@
-//! Bounded native I/O for exact where-used across an explicit, request-local selection.
+//! Read-only where-used across an explicit selection or a desktop search scope.
+
+mod discovery;
 
 use crate::{
     bound::{Directory, file_filesystem_identity},
@@ -22,7 +24,7 @@ use std::{
     sync::{Arc, Mutex, TryLockError},
 };
 
-/// The maximum total returned instances; a larger result is refused, never silently truncated.
+/// Above this total, skip overflowing projects and flag the report as incomplete.
 pub const MAX_INSTANCES: usize = 4096;
 
 /// The desktop workspace retains at most this many registered project paths.
@@ -35,13 +37,18 @@ static SEARCH: Mutex<()> = Mutex::new(());
 pub struct Query {
     key: Key,
     paths: Vec<String>,
-    registered: bool,
+    recent: Vec<String>,
+    folders: Vec<String>,
+    all_revisions: bool,
 }
 
 /// The saved-project result, independent of any editor session or loaded catalog.
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub item: Key,
+    pub all_revisions: bool,
+    pub incomplete: bool,
+    pub cancelled: bool,
     pub inputs: Vec<Input>,
     pub instance_count: usize,
 }
@@ -59,9 +66,46 @@ pub struct Input {
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Outcome {
-    Searched { project: String, name: String, instance_count: usize, instances: Vec<Instance> },
+    Searched { project: String, name: String, instance_count: usize, instances: Vec<Instance>, boards: Vec<BoardGroup> },
+    Directory { candidates: usize },
+    Skipped { reason: String },
     Unreadable { reason: String },
     Duplicate { searched_input: usize },
+}
+
+/// Provider-independent index into a project's flat instances. None denotes schematic-only uses.
+#[derive(Debug, Serialize)]
+pub struct BoardGroup {
+    pub id: Option<String>,
+    pub name: String,
+    pub instance_count: usize,
+    pub revisions: Vec<RevisionGroup>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RevisionGroup {
+    pub revision: u32,
+    pub instance_count: usize,
+    pub indices: Vec<usize>,
+}
+
+/// Keep the flat MCP rows available without copying instance data into the drill-down tree.
+pub fn group_instances(rows: &[Instance]) -> Vec<BoardGroup> {
+    let mut groups = BTreeMap::<_, BTreeMap<u32, Vec<usize>>>::new();
+    for (index, row) in rows.iter().enumerate() {
+        let board = row.board.as_ref().map(|board| board.id.to_string());
+        groups.entry(board).or_default().entry(row.definition_revision).or_default().push(index);
+    }
+    groups
+        .into_iter()
+        .map(|(id, by_revision)| {
+            let revisions: Vec<_> =
+                by_revision.into_iter().map(|(revision, indices)| RevisionGroup { revision, instance_count: indices.len(), indices }).collect();
+            let instance_count = revisions.iter().map(|group| group.instance_count).sum();
+            let name = rows[revisions[0].indices[0]].board.as_ref().map_or_else(|| "Schematic only".into(), |board| board.name.clone());
+            BoardGroup { id, name, instance_count, revisions }
+        })
+        .collect()
 }
 
 impl Query {
@@ -69,7 +113,7 @@ impl Query {
     pub fn from_params(params: &Value) -> Result<Self, CommandError> {
         let key = key_from_params(params)?;
         let paths = params["project_paths"].as_array().ok_or_else(|| CommandError::InvalidParams("Missing project_paths".into()))?;
-        Self::new(key, paths.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        Ok(Self::new(key, paths.iter().filter_map(Value::as_str).map(str::to_owned).collect())?.with_all_revisions(params["all_revisions"] == true))
     }
 
     /// Validate typed GUI input with the same bounds and path rules as MCP. An invalid list is an
@@ -82,25 +126,47 @@ impl Query {
         for path in &paths {
             validate_path(path).map_err(CommandError::InvalidParams)?;
         }
-        Ok(Self { key, paths, registered: false })
+        Ok(Self { key, paths, recent: vec![], folders: vec![], all_revisions: false })
     }
 
     /// Count uses across a snapshot of desktop registrations. Unlike explicit requests, an
     /// unsupported history path is reported individually and cannot hide valid neighbours.
-    /// Searched rows carry counts only (empty `instances`), independent of the detail limit.
     pub fn registered(key: Key, paths: Vec<String>) -> Result<Self, CommandError> {
         validate_key(&key)?;
         if paths.len() > MAX_REGISTERED_PROJECTS {
             return Err(CommandError::InvalidParams("Too many registered projects".into()));
         }
-        Ok(Self { key, paths, registered: true })
+        Ok(Self { key, paths: vec![], recent: paths, folders: vec![], all_revisions: false })
+    }
+
+    /// Combine human-selected inputs in one deduplication domain. MCP never calls this constructor.
+    pub fn desktop(key: Key, paths: Vec<String>, recent: Vec<String>, folders: Vec<String>) -> Result<Self, CommandError> {
+        let mut query = Self::registered(key, recent)?;
+        if !paths.is_empty() {
+            query.paths = Self::new(query.key.clone(), paths)?.paths;
+        }
+        if folders.len() > MAX_PROJECT_PATHS {
+            return Err(CommandError::InvalidParams("Select at most eight search directories".into()));
+        }
+        query.folders = folders;
+        Ok(query)
+    }
+
+    pub fn with_all_revisions(mut self, enabled: bool) -> Self {
+        self.all_revisions = enabled;
+        self
     }
 
     /// Search serially, dropping each decoded snapshot before opening the next. Only one scan per
     /// process is admitted, without waiting. Cancel between inputs; an OS read already in flight
-    /// may finish, but cancellation prevents producing a result or opening the next input.
+    /// may finish, but cancellation prevents opening the next input.
     pub fn search(self, cancelled: impl Fn() -> bool) -> Result<Report, CommandError> {
         self.search_in(&SEARCH, cancelled, |parent| fs::canonicalize(parent))
+    }
+
+    /// Progress is delivered on the worker; discovery may increase the total.
+    pub fn search_with_progress(self, cancelled: impl Fn() -> bool, progress: impl Fn(usize, usize)) -> Result<Report, CommandError> {
+        self.scan(&SEARCH, cancelled, |parent| fs::canonicalize(parent), progress)
     }
 
     /// Keep production admission nonblocking; functional tests can use their own slot and
@@ -111,47 +177,81 @@ impl Query {
         cancelled: impl Fn() -> bool,
         resolve_parent: impl Fn(&Path) -> io::Result<PathBuf>,
     ) -> Result<Report, CommandError> {
+        check_cancelled(&cancelled)?;
+        self.scan(slot, cancelled, resolve_parent, |_, _| {})
+    }
+
+    fn scan(
+        self,
+        slot: &Mutex<()>,
+        cancelled: impl Fn() -> bool,
+        resolve_parent: impl Fn(&Path) -> io::Result<PathBuf>,
+        progress: impl Fn(usize, usize),
+    ) -> Result<Report, CommandError> {
+        use discovery::Source;
         let _slot = match slot.try_lock() {
             Ok(slot) => slot,
             Err(TryLockError::WouldBlock) => return Err(CommandError::Unavailable("A saved-project where-used search is already running".into())),
             Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("The saved-project search worker failed".into())),
         };
         let mut seen = BTreeMap::new();
-        let mut inputs = Vec::with_capacity(self.paths.len());
+        let mut inputs = Vec::new();
         let mut instance_count = 0;
-        for path in self.paths {
-            check_cancelled(&cancelled)?;
-            let bound = validate_path(&path).and_then(|()| target(Path::new(&path), self.registered, &resolve_parent));
-            let outcome = match bound.and_then(|target| target.identity().map(|identity| (target, identity))) {
-                Ok((target, identity)) => {
-                    if let Some(&searched_input) = seen.get(&identity) {
-                        Outcome::Duplicate { searched_input }
-                    } else {
-                        match target.read() {
-                            Ok(project) => {
-                                let instances = instances(&project, &self.key);
-                                instance_count += instances.len();
-                                if !self.registered && instance_count > MAX_INSTANCES {
-                                    return Err(CommandError::CapExceeded(format!("More than {MAX_INSTANCES} uses; select fewer projects")));
-                                }
-                                seen.insert(identity, inputs.len());
-                                Outcome::Searched {
-                                    project: project.id().to_string(),
-                                    name: project.name().into(),
-                                    instance_count: instances.len(),
-                                    instances: if self.registered { Vec::new() } else { instances },
-                                }
-                            }
-                            Err(reason) => unreadable(&reason),
-                        }
+        let mut stopped = false;
+        let mut pending = discovery::queue(self.paths, self.recent, self.folders);
+        progress(0, pending.len());
+        let mut remaining = discovery::MAX_CANDIDATES;
+        while let Some((path, source)) = pending.pop_front() {
+            stopped |= cancelled();
+            let outcome = if stopped {
+                Outcome::Skipped { reason: "Cancelled".into() }
+            } else if matches!(source, Source::Directory) {
+                match discovery::expand(&path, &mut pending, &mut remaining, &cancelled) {
+                    Ok(candidates) => Outcome::Directory { candidates },
+                    Err(reason) => {
+                        stopped |= cancelled();
+                        if stopped { Outcome::Skipped { reason: "Discovery cancelled".into() } } else { unreadable(&reason) }
                     }
                 }
-                Err(reason) => unreadable(&reason),
+            } else {
+                let bound = match source {
+                    Source::Discovered(target) => target,
+                    _ => validate_path(&path).and_then(|()| target(Path::new(&path), matches!(source, Source::Recent), &resolve_parent)),
+                };
+                match bound.and_then(|target| target.identity().map(|identity| (target, identity))) {
+                    Ok((target, identity)) => {
+                        if let Some(&searched_input) = seen.get(&identity) {
+                            Outcome::Duplicate { searched_input }
+                        } else {
+                            match target.read() {
+                                Ok(project) => {
+                                    let instances = instances(&project, &self.key, self.all_revisions);
+                                    if instances.len() > MAX_INSTANCES - instance_count {
+                                        Outcome::Skipped { reason: format!("More than {MAX_INSTANCES} uses; narrow the search") }
+                                    } else {
+                                        instance_count += instances.len();
+                                        seen.insert(identity, inputs.len());
+                                        Outcome::Searched {
+                                            project: project.id().to_string(),
+                                            name: project.name().into(),
+                                            instance_count: instances.len(),
+                                            boards: group_instances(&instances),
+                                            instances,
+                                        }
+                                    }
+                                }
+                                Err(reason) => unreadable(&reason),
+                            }
+                        }
+                    }
+                    Err(reason) => unreadable(&reason),
+                }
             };
             inputs.push(Input { path, outcome });
+            progress(inputs.len(), inputs.len() + pending.len());
         }
-        check_cancelled(&cancelled)?;
-        Ok(Report { item: self.key, inputs, instance_count })
+        let incomplete = inputs.iter().any(|input| matches!(input.outcome, Outcome::Unreadable { .. } | Outcome::Skipped { .. }));
+        Ok(Report { item: self.key, all_revisions: self.all_revisions, incomplete, cancelled: stopped, inputs, instance_count })
     }
 }
 
@@ -168,7 +268,7 @@ fn validate_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A disconnected consumer gets no partial report.
+/// Reject commands cancelled before admission without resolving their inputs.
 fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), CommandError> {
     if cancelled() { Err(CommandError::Unavailable("Saved-project where-used was canceled".into())) } else { Ok(()) }
 }

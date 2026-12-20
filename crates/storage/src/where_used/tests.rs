@@ -64,13 +64,87 @@ fn registered_where_used_counts_shared_footprint_in_both_saved_projects() {
         .iter()
         .filter_map(|input| match &input.outcome {
             Outcome::Searched { name, instance_count, instances, .. } => {
-                assert!(instances.is_empty());
+                assert_eq!(instances.len(), *instance_count);
                 Some((name.as_str(), *instance_count))
             }
             _ => None,
         })
         .collect();
     assert_eq!(counts, [("Alpha", 2), ("Unrelated", 0), ("Beta", 1)]);
+}
+
+/// Discovery is repeated on each search and combines with picks and Recent without double counting.
+#[test]
+fn saved_where_used_rediscovers_revisions_and_keeps_partial_results() {
+    use crate::tests::tree;
+    use std::cell::Cell;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let root = dir.to_str().unwrap().to_owned();
+    let alpha = dir.join("Alpha.pc");
+    let beta = dir.join("Beta");
+    let broken = dir.join("broken.zip");
+    let build = |name: &str, revision: u32| {
+        let mut session = fixture(name, 0);
+        let mut footprint: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+        footprint["revision"] = json!(revision);
+        let documents = json!({"library.json":include_str!("../../../../examples/native-parts/library.json"), "footprints/resistor-0603.json":footprint.to_string()});
+        session.execute(pcbcraft_engine::library::sources::LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().next().unwrap().id();
+        session.apply(ASSIGN_FOOTPRINT, &json!({"component":component,"library":"parts-demo","definition":"resistor-0603","definition_revision":revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()})).unwrap();
+        session.snapshot().unwrap()
+    };
+    let item = Key { library: "parts-demo".into(), kind: Kind::Footprint, id: "resistor-0603".into(), revision: 1 };
+    fs::write(&alpha, encode_packed(build("Alpha", 1)).unwrap()).unwrap();
+    let desktop =
+        || Query::desktop(item.clone(), vec![alpha.to_str().unwrap().into()], vec![alpha.to_str().unwrap().into()], vec![root.clone()]).unwrap();
+    assert_eq!(search(desktop(), || false).unwrap().instance_count, 1);
+    crate::save(&beta, None, &encode_documents(build("Beta", 2)).unwrap(), &mut |_| Ok(())).unwrap();
+    fs::write(&broken, b"not a project").unwrap();
+    let before = tree(dir);
+    for all in [false, true] {
+        let params = json!({"library":item.library,"definition":item.id,"kind":"footprint","definition_revision":1,"all_revisions":all,"project_paths":[alpha,beta,broken]});
+        for query in [Query::from_params(&params).unwrap(), desktop().with_all_revisions(all)] {
+            let report = search(query, || false).unwrap();
+            assert!(report.incomplete && !report.cancelled);
+            assert_eq!(report.instance_count, if all { 2 } else { 1 });
+            assert!(report.inputs.iter().any(|row| matches!(row.outcome, Outcome::Unreadable { .. })));
+            let rows: Vec<_> = report
+                .inputs
+                .iter()
+                .filter_map(|row| match &row.outcome {
+                    Outcome::Searched { boards, .. } => Some(boards),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0][0].revisions[0].revision, 1);
+            if all {
+                assert_eq!(rows[1][0].revisions[0].revision, 2);
+                assert_eq!(rows[1][0].revisions[0].indices, [0]);
+            } else {
+                assert!(rows[1].is_empty());
+            }
+        }
+    }
+    let done = Cell::new(0);
+    let report = Query::registered(item, vec![alpha.to_str().unwrap().into(), beta.to_str().unwrap().into()])
+        .unwrap()
+        .scan(
+            &Mutex::new(()),
+            || done.get() == 1,
+            |path| fs::canonicalize(path),
+            |n, total| {
+                assert_eq!(total, 2);
+                done.set(n);
+            },
+        )
+        .unwrap();
+    assert!(report.cancelled && report.incomplete);
+    assert_eq!(report.instance_count, 1);
+    assert!(matches!(report.inputs[1].outcome, Outcome::Skipped { .. }));
+    assert_eq!(tree(dir), before);
 }
 
 /// Recent Projects can contain packed files with names outside the explicit archive picker.

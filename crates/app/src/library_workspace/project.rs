@@ -73,8 +73,10 @@ impl PcbApp {
             state.where_used = None;
         }
         if controls::small_button(ui, "Where used").clicked() {
-            state.where_used =
-                Some(WhereUsedPreview { version, report: self.session.library_where_used(key).map(Arc::new).map_err(|error| error.to_string()) });
+            state.where_used = Some(WhereUsedPreview {
+                version,
+                report: self.session.library_item_uses(key, state.all_revisions).map(Arc::new).map_err(|error| error.to_string()),
+            });
         }
         let Some(result) = &state.where_used else { return };
         let report = match &result.report {
@@ -92,13 +94,16 @@ impl PcbApp {
         chrome::detail(ui, "Newest loaded revision", latest);
         let count = report.instances.len();
         if count == 0 {
-            ui.label("No instances use this revision");
+            ui.label(if report.all_revisions { "No instances use this item" } else { "No instances use this revision" });
         } else {
             ui.label(format!("Instances: {count}"));
             let height = ui.text_style_height(&egui::TextStyle::Body);
             egui::ScrollArea::vertical().id_salt("library_where_used_rows").max_height(144.).show_rows(ui, height, count, |ui, range| {
                 for row in &report.instances[range] {
-                    let label = use_label(row);
+                    let mut label = use_label(row);
+                    if report.all_revisions {
+                        label = format!("r{} · {label}", row.definition_revision);
+                    }
                     ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
                 }
             });
@@ -523,6 +528,7 @@ mod filter_tests {
             Some(BoardUse { id: uuid::Uuid::nil(), name: "Synthetic Board".into(), footprint: footprint.map(str::to_owned), pending_removal })
         };
         let row = |reference: Option<&str>, assigned: bool, assignment_excluded: bool, board: Option<BoardUse>| Instance {
+            definition_revision: 1,
             part_instance: "synthetic-instance".into(),
             reference: reference.map(str::to_owned),
             part: None,

@@ -116,6 +116,11 @@ fn where_used_counts_exact_package_instances_across_parts_without_editing() {
     let latest = session.execute(WHERE_USED, &params(&Key { revision: 2, ..key.clone() })).unwrap();
     assert_eq!(latest["newest_revision"], true);
     assert_eq!(latest["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(command["all_revisions"], false);
+    let mut expanded = params(&key);
+    expanded["all_revisions"] = json!(true);
+    let all = session.execute(WHERE_USED, &expanded).unwrap();
+    assert_eq!(all["instances"].as_array().unwrap().iter().map(|row| row["definition_revision"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 1, 1, 2]);
     for (kind, id, count) in [(Kind::Symbol, "drawing", 5), (Kind::Part, "alpha", 2), (Kind::Symbol, "package", 0)] {
         let result = session.library_where_used(&Key { kind, id: id.into(), ..key.clone() }).unwrap();
         assert_eq!(result.instances.len(), count);

@@ -52,6 +52,9 @@ pub(super) struct State {
     preview_width: chrome::ColumnWidth,
     preview_key: Option<Key>,
     where_used: Option<project::WhereUsedPreview>,
+    all_revisions: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    search_scope: saved_uses::Scope,
     #[cfg(not(target_arch = "wasm32"))]
     saved_where_used: saved_uses::SavedUses,
     symbol_camera: crate::library_preview::Camera,
@@ -135,6 +138,7 @@ impl State {
         if self.preview_key != self.selected {
             self.preview_binding = None;
             self.preview_key = self.selected.clone();
+            self.all_revisions = false;
             self.where_used = None;
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -1527,9 +1531,16 @@ impl PcbApp {
             }
             let imported = inventory.as_ref().and_then(|inv| inv.imported_part(&item.key));
             if imported.is_none() && !inventory.as_ref().is_some_and(|inv| inv.grouped_definition(&item.key)) {
+                if ui.checkbox(&mut state.all_revisions, "All revisions").changed() {
+                    state.where_used = None;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        state.saved_where_used = Default::default();
+                    }
+                }
                 self.where_used_preview(ui, state, &item.key);
                 #[cfg(not(target_arch = "wasm32"))]
-                saved_uses::show(ui, state, &item.key, self.files.recent.entries());
+                saved_uses::show(ui, state, &item.key, &mut self.files.recent);
             }
             if let Some(symbol) = item.symbol() {
                 crate::library_preview::workspace_symbol(ui, &symbol, &mut state.symbol_camera);

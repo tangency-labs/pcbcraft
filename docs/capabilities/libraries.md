@@ -230,9 +230,10 @@ changes nothing and does not relax loading or publication; see
 Parts Library Preview and `library.where_used` list actual instances of an exact
 native item revision in the open project, separating footprint assignments from
 physical placements and showing whether a newer loaded revision exists. The
-desktop Preview can count uses across all saved projects registered in Recent
-Projects. The desktop picker and native external/headless MCP can also query
-explicitly selected saved projects without reading the workspace history.
+desktop Preview can also search selected projects, Recent or remembered folders
+in the background, with cancellation and counts by project, board and revision.
+Native external/headless MCP accepts explicit saved project paths. Both interfaces
+can include all revisions of the selected item.
 See [where-used](../libraries/native-library-sources.md#find-where-a-revision-is-used) for the
 read-only results and limits.
 

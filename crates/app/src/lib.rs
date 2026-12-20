@@ -202,6 +202,8 @@ const PREFERENCES_KEY: &str = "pcbcraft.preferences";
 #[cfg(not(target_arch = "wasm32"))]
 const RECENT_PROJECTS_KEY: &str = "pcbcraft.recent_projects";
 #[cfg(not(target_arch = "wasm32"))]
+const SEARCH_FOLDERS_KEY: &str = "pcbcraft.where_used_folders";
+#[cfg(not(target_arch = "wasm32"))]
 const OPEN_PROJECT_DIRECTORY_KEY: &str = "pcbcraft.open_project_directory";
 #[cfg(not(target_arch = "wasm32"))]
 const TEMPLATE_DIRECTORY_KEY: &str = "pcbcraft.template_directory";
@@ -874,6 +876,9 @@ impl PcbApp {
                     cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
                     cc.storage.and_then(|storage| storage.get_string(TEMPLATE_DIRECTORY_KEY)),
                 );
+                if let Some(text) = cc.storage.and_then(|storage| storage.get_string(SEARCH_FOLDERS_KEY)) {
+                    files.recent.restore_search_folders(&text);
+                }
                 files.model_directory = model_directory;
                 files
             },
@@ -4921,6 +4926,7 @@ impl eframe::App for PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             storage.set_string(RECENT_PROJECTS_KEY, self.files.recent.to_text());
+            storage.set_string(SEARCH_FOLDERS_KEY, serde_json::to_string(self.files.recent.search_folders()).unwrap_or_default());
             if let Some(directory) = self.files.open_picker_directory.as_deref().and_then(std::path::Path::to_str) {
                 storage.set_string(OPEN_PROJECT_DIRECTORY_KEY, directory.to_owned());
             }

@@ -480,11 +480,15 @@ accepted history that no longer has a placement.
 `definition_revision`; `kind` is `symbol`, `footprint`, `part`, `category`,
 `manufacturer_part` or `model`. This is the same read-only query in live or headless MCP,
 including with `inspect: false` and in read-only headless sessions. The item
-address includes its exact revision; a later revision is not substituted. An unused or unknown address has no
-instances. The query does not refresh sources or change project state or Undo.
+address includes its exact revision. By default only that revision matches.
+Choose **All revisions** or add `"all_revisions": true` to include older and newer
+uses of the same library, kind and definition. Each row gives its actual
+`definition_revision`. Source comparison still describes the selected revision.
+An unused or unknown item has no instances. The query does not refresh sources or change project state or Undo.
 
-`instances` has one row per matching logical instance, even when multiple units
-are placed or a footprint is both assigned and placed. Each row includes the
+`instances` has one row per matching logical instance per revision, even when multiple units
+are placed or a footprint is both assigned and placed. An old placement awaiting
+replacement and its new assignment can therefore appear under different revisions. Each row includes the
 stable `part_instance` ID, display `reference`, optional generic `part` address,
 and optional `board` with its `id`, `name`, `footprint` placement ID (or null)
 and `pending_removal` flag. For footprint queries, `assigned` distinguishes a
@@ -507,20 +511,23 @@ establish either status. This is not a compatibility or adoption decision.
 
 ### Search saved projects
 
-On desktop, select an item revision and choose **Where used in saved projects…**
-in Preview. **Count uses in all Recent Projects** searches the workspace's
-registered paths: up to twelve successful opens or saves, newest first, as shown
-on Home. Removing a project from that list removes it from the next search.
-The result shows a count for each readable project, including zero, and notes
-unreadable or duplicate paths separately. This summary does not load the projects
-into the editor or return individual references. Missing or unsupported paths
-(including direct Windows network shares) do not prevent other counts.
+**Where used** still searches the open project. On desktop, expand **Search in**
+in Preview and choose one or more sources, then **Search saved projects**:
 
-For individual references and board names, choose up to eight project files
-(`project.json`, `.pc` or `.zip`) or up to eight project folders instead, then
-expand a project with matches. Both modes read saved data, not unsaved changes.
-The report is temporary; neither mode changes project history or Recent Projects.
-These actions are not available in the browser.
+- Choose up to eight project files (`project.json`, `.pc` or `.zip`) or project roots.
+- Include **Recent** for up to twelve successful opens or saves, not a complete inventory.
+- **Remember folders** keeps up to eight locations in desktop settings. Select them
+  again on a future visit to discover immediate child project directories and `.pc`
+  or `.zip` archives. Discovery is not recursive. It checks up to 4096 entries per
+  folder and includes up to 128 candidates total; exceeding a limit marks the
+  search incomplete. **Forget folders** removes the locations without deleting files.
+
+Watch progress as the background search discovers and processes inputs. Cancel
+keeps completed inputs and marks remaining work skipped; an active read may finish.
+Expand a matching project, then a board (or **Schematic only**) and revision to
+inspect references and counts. Unreadable or skipped inputs mean totals are partial.
+Only saved data is inspected, without opening projects in the editor, saving,
+migrating or changing Recent. Results are temporary.
 
 In headless or opted-in external live MCP, add `project_paths` to the same
 `library.where_used` parameters, with one to eight explicit absolute paths on
@@ -531,10 +538,13 @@ registration, or fetches a library.
 The in-app Assistant has only current-project access for this query; use the
 human picker or a trusted external MCP client for other saved projects.
 
-The saved report has `item`, `instance_count` (total) and an `inputs` array in
+The saved report has `item`, `all_revisions`, `incomplete`, `cancelled`,
+`instance_count` (total for searched projects) and an `inputs` array in
 request order. Every input echoes its `path`: `searched` entries contain the
 saved project UUID (`project`), `name`, `instance_count` and `instances` in the
-same row format as above; `unreadable` entries give a `reason` but no count;
+same row format as above. Their `boards` contain `revisions`, both with
+`instance_count`; revision `indices` address the project's zero-based `instances`.
+`unreadable` and `skipped` entries give a `reason` but no count;
 `duplicate` entries give the zero-based `searched_input` index and are not
 counted twice. The reader compares the filesystem IDs of the opened folders and
 archives. A folder and its `project.json` refer to one target, as do two names
@@ -563,9 +573,8 @@ files, and does not create locks or recover an incomplete save. A project
 being saved can be unreadable; retry once the save finishes. Results are not an
 atomic snapshot of the set. Relative paths, parent traversal, control
 characters, paths over 4096 UTF-8 bytes and lists outside the input limit are
-refused before reads for explicit selections. Detailed results above 4096 matching
-instances are refused rather than truncated. Recent Projects counts do not have
-this detail limit. If a search is already running, wait before starting another.
+refused before reads for explicit selections. A project that would take the report over 4096 matching
+instances is marked skipped rather than silently truncated; narrow the selection. If a search is already running, wait before starting another.
 
 ## Check library items
 

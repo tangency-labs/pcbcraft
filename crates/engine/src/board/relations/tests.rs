@@ -2256,9 +2256,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
                 }
             }
-            // Optional saved-project paths searched by where-used; nothing else changes.
+            // Optional saved-project paths and revision scope; omission keeps exact local lookup.
             crate::library::sources::WHERE_USED => {
                 assert!(props.remove("project_paths").is_some());
+                assert_eq!(props.remove("all_revisions"), Some(json!({"type":"boolean"})));
             }
             // Optional recorded pointer samples for trace-mode routing; shares the `previous`
             // path schema, and omission keeps ordinary walkaround/shove planning.
