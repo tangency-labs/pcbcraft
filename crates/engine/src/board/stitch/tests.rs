@@ -498,13 +498,17 @@ fn stitch_groups_coexist_with_driving_relations() {
     assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
     assert!(refuses_stitch_groups(relabel(&grouped, "pcbcraft-board/80")));
 
-    // Removing the group leaves a reference dimension and a multi-layer zone: format 70.
+    // Removing the group leaves a reference dimension and a multi-layer zone: format 96.
+    // Removing the reference dimension too returns the board to format 70.
     run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
     let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
     let (_, board) = board_document(&after_remove);
-    assert_eq!(board["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
+    assert_eq!(board["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
     assert!(!stores_driving(&after_remove) && !stores_stitch_group(&board));
     assert_eq!(encode_documents(decode_documents(&after_remove).unwrap()).unwrap(), after_remove);
+    relations::run(&mut s, crate::board::relations::commands::DELETE, json!({"ids": [dimension]})).unwrap();
+    let without_relation = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&without_relation).1["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
 }
 
 /// A zone's unconnected-island area limit needs format 73 (81 with a multi-layer zone, 82 with a

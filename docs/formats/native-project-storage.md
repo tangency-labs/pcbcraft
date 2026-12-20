@@ -498,6 +498,10 @@ same historical records.
 
 ### Current board records
 
+[Reference-only dimensions](#reference-only-board-relations) select `pcbcraft-board/96`
+unless another feature already selects formats 83–95 or 97. Boards without dimensions
+keep their existing header and bytes.
+
 Boards with a zone that sets a fill
 [minimum width](../pcb/copper-zone-outlines.md#shared-commands) use
 `pcbcraft-board/69` unless another feature needs a newer header, and store
@@ -1107,12 +1111,51 @@ registry's retained identities.
 
 ### Reference-only board relations
 
-Any supported board header may carry a nonempty `relations` record for stored
-reference-only dimensions. The record is omitted when the last relation is
-removed and does not select a format. Native folder and packed saves use the
-current board write format, and a board can store both `relations` and `test_points`.
-Readers without relation support reject the unknown field rather than dropping
-it. The single-document diagnostic encoder also refuses relations. As with other
+Native folder and packed saves use `pcbcraft-board/96` for a nonempty `relations`
+record containing only reference dimensions. Formats 83–95 and 97 still take precedence
+when their features are present, including slanted witnesses, readable text and hatched zones. Format 96 accepts
+zone minimum widths, island area limits, multi-layer zones, matching groups,
+solder mask entries and test-point marks without requiring them. It preserves the
+`pad_override_format` marker when the last pad override was cleared. It refuses
+driving rows, slanted witnesses and a missing or empty `relations` record.
+Deleting the last dimension drops the record and restores the header selected
+by the board's other features.
+
+For compatibility with boards saved since #506, the reader accepts reference-only
+records under formats 59–73, 75, 79 and 81. Format 82 already supports these
+records and requires an island area limit and a zone minimum width when no row
+is driving. These boards open with their dimensions intact and upgrade on the
+next save.
+
+The earlier specification allowed reference dimensions under any supported
+header, but this reader refuses `relations` under headers before 59. To migrate
+such a project, open a copy in a release that supports reference dimensions
+but predates format 96 and save it there first. That writer selects a supported
+header starting at 59. Reopen the saved copy in the new release. Do not edit the
+header by hand: other fields depend on it.
+
+A reader supporting only formats through 95 reports format 96 as saved by a
+newer release. This also applies during [folder recovery](#folder-publication-and-recovery):
+if a save was interrupted after the journal was published, recovery validates
+the proposed project even when the visible board still has an older header.
+Leave the journal intact and reopen the folder with a format-96-capable build
+to finish the save. To return to an older build, use a separate pre-upgrade backup.
+
+The separate [unsaved-work recovery store](#unsaved-work-recovery-store) uses
+the same split codec. When desktop **Recovery snapshots** is enabled, opening
+or editing a board whose encoded state selects format 96 can record a format-96
+snapshot or edit before the first Save. Restarting in an older build refuses to
+replay that entry even while the saved project and any backup remain readable.
+A decode refusal leaves the entry intact. Choose **Keep for later** rather
+than **Discard**: the backup does not include those unsaved edits.
+
+Before opening another project, recover the entry with a build that reads
+format 96 or copy the recovery files to a separate location. **Keep for later**
+does not prevent automatic cleanup. Opening another project with recovery
+enabled can delete an unlocked entry without asking if it is more than 14 days
+old or falls outside the newest 16 entries.
+
+The single-document diagnostic encoder still refuses relations. As with other
 non-teardrop board edits, relation edits are refused while teardrops exist.
 
 Board format `pcbcraft-board/80` accepts every format 75 and 79 record (zone
@@ -1122,14 +1165,14 @@ only when at least one relation is driving, no zone sets an
 unconnected-island area limit and the board has no drawing arcs, and it requires
 a driving row. A board with a driving row and an island area limit uses
 `pcbcraft-board/82` (see the island area limit above), and a board with drawing
-arcs keeps [format 85](#curved-board-drawings); both accept driving rows without
-requiring one. Other headers, including formats 75 and 79, refuse a driving
-row. Only `horizontal`
+arcs keeps [format 85](#curved-board-drawings). Formats 82–95 and 97 accept driving
+rows without requiring one. Other headers, including formats 75, 79 and 96,
+refuse a driving row. Only `horizontal`
 and `vertical` rows can be driving, each placement axis takes at most one live
 driving row as its second pick, and the live driving rows of an axis must not
 form a loop. A driving row in the lost state does not count for either rule.
-Making the last driving row a reference returns the board to its earlier
-header. A board with a driving relation and a
+Making the last driving row a reference selects format 96 unless another
+feature selects formats 83–95 or 97. A board with a driving relation and a
 [via stitch group](#via-stitch-groups) uses format 86, which accepts driving
 rows without requiring one. See [Placement dimensions](../pcb/placement-dimensions.md).
 
@@ -1142,8 +1185,7 @@ adds segments on slanted edges: both ends differ in x and in y. It is written
 only when a stored witness is slanted, in any row state, and it requires one.
 [Format 88](#solder-mask-rules) and [format 89](#matching-group-path-members),
 [format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 97](#waivers) accept slanted witnesses without requiring one.
-Every other header refuses a slanted witness. A board whose dimensions use only
-axis edges keeps its earlier header and bytes.
+Every other header, including format 96, refuses a slanted witness.
 
 ### Test-point records
 
@@ -1249,7 +1291,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `comments/<comment-uuid>.json` | `pcbcraft-comment/1` (accepted only with `pcbcraft-project/79`, and with `/80` when its `comments` is `true`) | One [review comment](../review-comments.md#storage) with its replies. `project.json` does not list them. |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries, `/12` with a locked wire, `/16` with a locked wire and a multi-line note, `/17` with a locked wire and buses or bus entries, `/18` with drawings, `/19` with drawings and buses or bus entries, `/20` with drawings and a locked wire; `/13` is unassigned) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59`–`/73`, `/75`, `/79`–`/97` (`/73` with an unconnected island area limit; `/81` when it also has multilayer zones but no zone minimum width or driving dimension; `/82` when it also has a zone minimum width or a driving dimension; `/83` with reference intent; `/84` with exact reviewed lineage; `/85` whenever a board drawing has circular-arc edges; `/86` with via stitch groups; `/87` when a dimension stores a slanted edge; `/88` with a solder mask rule; `/89` with a matching-group path member; `/90` when dimensions keep the layout; `/91` with a QR code; `/92` with a parallel run limit; `/93` with a matching-group pair member or pair skew limit; `/94` with readable reference text; `/95` with a hatched zone; `/97` with waived findings; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds board-local footprint pad overrides; version 61 adds board-only footprints; version 62 adds filled silkscreen polygons; version 63 adds zone holes; version 64 adds copper-pour keepouts; version 65 adds standalone silkscreen text; version 66 adds local nets; version 67 adds windowed paste openings in pad overrides; version 68 adds via protection; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 73 adds a zone's unconnected-island area limit; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 adds driving board relations with the version 75 and 79 records optional; version 81 carries that island area limit with multi-layer zones; version 82 carries island area limits together with zone fill minimum widths or driving relations; version 83 adds reference intent (plane defaults, profiles and reviewed net lineage) carrying the whole ladder below; version 84 records exact branch fingerprints in reviewed lineage; version 85 adds circular-arc edges on non-copper board drawings; version 86 adds via stitch groups with every version 85 record optional; version 87 adds relation witnesses on slanted edges with every version 86 record optional |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59`–`/73`, `/75`, `/79`–`/97` (`/73` with an unconnected island area limit; `/81` when it also has multilayer zones but no zone minimum width or driving dimension; `/82` when it also has a zone minimum width or a driving dimension; `/83` with reference intent; `/84` with exact reviewed lineage; `/85` whenever a board drawing has circular-arc edges; `/86` with via stitch groups; `/87` when a dimension stores a slanted edge; `/88` with a solder mask rule; `/89` with a matching-group path member; `/90` when dimensions keep the layout; `/91` with a QR code; `/92` with a parallel run limit; `/93` with a matching-group pair member or pair skew limit; `/94` with readable reference text; `/95` with a hatched zone; `/96` with reference-only dimensions unless formats 83–95 or 97 apply; `/97` with waived findings; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds board-local footprint pad overrides; version 61 adds board-only footprints; version 62 adds filled silkscreen polygons; version 63 adds zone holes; version 64 adds copper-pour keepouts; version 65 adds standalone silkscreen text; version 66 adds local nets; version 67 adds windowed paste openings in pad overrides; version 68 adds via protection; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 73 adds a zone's unconnected-island area limit; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 adds driving board relations with the version 75 and 79 records optional; version 81 carries that island area limit with multi-layer zones; version 82 carries island area limits together with zone fill minimum widths or driving relations; version 83 adds reference intent (plane defaults, profiles and reviewed net lineage) carrying the whole ladder below; version 84 records exact branch fingerprints in reviewed lineage; version 85 adds circular-arc edges on non-copper board drawings; version 86 adds via stitch groups with every version 85 record optional; version 87 adds relation witnesses on slanted edges with every version 86 record optional |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/76`, `/78`, `/79` or `/80`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
@@ -1797,8 +1839,8 @@ drawing color and nominal stroke width of that net's schematic wires. `color` is
 RGB triple of integers from 0 to 255. `width_cp` is an integer from 50 to 800
 hundredths of a point at 100% drawing zoom. The renderer scales the width with
 zoom, with a minimum visible stroke when zoomed out. The object must specify at least one channel. Missing
-channels use the theme default. The default width is 97 hundredths of a point
-(0.97 pt), matching a standard 120 µm pin lead at the nominal drawing scale.
+channels use the theme default. The default width is 96 hundredths of a point
+(0.96 pt), matching a standard 120 µm pin lead at the nominal drawing scale.
 
 Schematic-only projects store the registry in `project.json`. Registered boards
 store it in `instances.json`. The current project/68 and instances/12 envelopes
