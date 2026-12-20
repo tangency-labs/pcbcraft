@@ -1192,6 +1192,82 @@ fn a_foreign_assigned_via_gets_the_effective_clearance_from_the_fill() {
     }
 }
 
+/// Each stub and its assigned via reach a pad only through the zone. Completing a pending
+/// slot and removing the pour both change the projection without an authored edit.
+#[test]
+fn inspection_pages_follow_fill_completion_and_removal() {
+    let mut s = fixture(Connection::Solid, 0);
+    let v = view(&s);
+    let layer = v.zones()[0].layers[0];
+    let pad = v.ratsnest().unwrap().lines[0].from.clone();
+    let target = v.net_class_target_for_copper(&format!("{}:{}", pad.footprint, pad.pad.number.as_str())).unwrap().unwrap();
+    for x_nm in [12_000_000, 18_000_000] {
+        let at = Point { x_nm, y_nm: 20_000_000 };
+        let end = Point { x_nm, y_nm: 21_000_000 };
+        s.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":s.revision()})).unwrap();
+        s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[at,end],"expected_revision":s.revision()})).unwrap();
+    }
+    // Force a real summary continuation without adding thousands of copper objects.
+    Arc::make_mut(s.project.as_mut().unwrap()).name = "x".repeat(262_144);
+    let revision = s.revision();
+    let mut job = s.prepare_zone_refill(&json!({})).unwrap();
+    let pages = |connected: bool| {
+        assert_eq!(s.revision(), revision);
+        let mut page = s.inspect_page(&json!({"kind":"summary"})).unwrap();
+        let summary = page["next_cursor"].clone();
+        assert!(summary.is_object());
+        let mut bytes = Vec::new();
+        loop {
+            let hex = page["chunk_hex"].as_str().unwrap();
+            let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+            assert!(remainder.is_empty());
+            bytes.extend(pairs.iter().map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()));
+            if page["next_cursor"].is_null() {
+                break;
+            }
+            page = s.inspect_page(&json!({"kind":"summary","cursor":page["next_cursor"]})).unwrap();
+        }
+        let inspection = s.inspect();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), inspection);
+        // Assert the existing whole-project contract independently of the paged encoder.
+        let board = &inspection["project"]["boards"][0];
+        assert_eq!(board["vias"], json!(view(&s).inspect_vias()));
+        for kind in ["tracks", "vias"] {
+            let rows = board[kind].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row["connected_to_pad"] == connected));
+        }
+        let routed = |kind: &str| {
+            let first = s.inspect_page(&json!({"kind":kind,"page_size":1})).unwrap();
+            let cursor = &first["next_cursor"];
+            assert!(cursor.is_object());
+            let second = s.inspect_page(&json!({"kind":kind,"cursor":cursor})).unwrap();
+            assert_eq!(first["items"][0]["connected_to_pad"], connected);
+            assert_eq!(second["items"][0]["connected_to_pad"], connected);
+            cursor.clone()
+        };
+        [("summary", summary), ("track", routed("track")), ("via", routed("via"))]
+    };
+    let terminal = s.inspect_page(&json!({"kind":"terminal","page_size":1})).unwrap();
+    assert!(terminal["next_cursor"].is_object());
+    let mut previous = pages(false);
+    for ready in [true, false] {
+        if ready {
+            assert!(job.step(1));
+            assert!(job.take_result().unwrap().is_some());
+        } else {
+            s.unfill_zones(&json!({})).unwrap();
+        }
+        for (kind, cursor) in previous {
+            assert!(
+                matches!(s.inspect_page(&json!({"kind":kind,"cursor":cursor})), Err(CommandError::InvalidParams(message)) if message.contains("restart"))
+            );
+        }
+        s.inspect_page(&json!({"kind":"terminal","cursor":terminal["next_cursor"]})).unwrap();
+        previous = pages(ready);
+    }
+}
+
 /// The shared route command replaces tracks atomically. Refill uses the resulting copper
 /// and keeps an explicitly assigned plane via connected throughout the authored history.
 #[test]
