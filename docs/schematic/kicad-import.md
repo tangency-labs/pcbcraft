@@ -494,7 +494,9 @@ What blocks and what is left out:
   power symbol, local power symbol), such as a global label `+3V3` beside a
   `+3V3` power symbol.
   PCBcraft joins every marker of a name on a sheet; KiCad's rule across those
-  kinds isn't confirmed.
+  kinds isn't confirmed. A local label beside a power symbol of the same name
+  imports: KiCad 10.0.9 netlists join the two on that sheet, and keep the label
+  a separate net on a sheet without the power symbol.
 - In a file that doesn't say it comes from KiCad 8 or later (through its
   `generator_version`), a power symbol whose Value differs from its power pin's
   name: KiCad 6 and 7 name the net after the pin, KiCad 8 and later after the

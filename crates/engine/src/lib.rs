@@ -50,6 +50,7 @@ pub mod pin_functions;
 pub mod plugin_host;
 pub mod project_merge;
 pub mod query;
+pub mod recovery_journal;
 pub mod review_comments;
 pub mod schematic;
 pub mod schematic_pdf;
