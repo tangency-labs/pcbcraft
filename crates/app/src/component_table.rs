@@ -634,7 +634,15 @@ impl PcbApp {
                                 table.preview = Some(Preview { edits: params["edits"].clone(), revision, changes, inputs: table.inputs(&targets) });
                             }
                         }
-                        Err(error) => table.error = Some(error.to_string()),
+                        Err(error) => {
+                            table.error = Some(error.to_string());
+                            if let Operation::Inline(mut draft) = operation {
+                                // Enter surrendered focus. Reopen the same draft without rebasing its revision.
+                                draft.opening = true;
+                                table.draft = Some(draft);
+                                ctx.request_repaint();
+                            }
+                        }
                     }
                 }
                 Err(error) => table.error = Some(error),
