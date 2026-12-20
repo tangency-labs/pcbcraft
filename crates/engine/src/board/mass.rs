@@ -6,12 +6,14 @@
 
 use super::{
     assembly::{is_custom, variants::Variant},
+    fill::{board_region, clip},
     layer_copper::{joined, layer_copper},
     setup::Stratum,
     statistics::Figure,
     view::BoardView,
 };
 use crate::{CommandError, PartInstance, Session};
+use pcbcraft_geometry::planar::{Operation, Regions};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -170,16 +172,30 @@ fn part_mass(base: &PartInstance, variant: Option<&Variant>) -> Result<Option<Pa
     }))
 }
 
+/// The area of `piece` that lies on `board`, or all of it when the material of the board is not known.
+fn area_on_board(piece: &Regions, board: Option<&Regions>) -> Result<f64, String> {
+    let area = |regions: &Regions| regions.area().map(|area| area.value_nm2).map_err(|error| error.to_string());
+    let (Some(board), Some(bounds)) = (board, piece.bounds_nm()) else { return area(piece) };
+    if board.covers_box(bounds).map_err(|error| error.to_string())? {
+        return area(piece);
+    }
+    if !board.may_intersect_box(bounds).map_err(|error| error.to_string())? {
+        return Ok(0.);
+    }
+    area(&clip(piece, board, Operation::Intersection)?)
+}
+
 impl BoardView<'_> {
     /// Weigh the laminate and the copper of each layer. The laminate fills the Board Outline less its
     /// cutouts over the thickness of the dielectric layers, or of the finished board less its
-    /// copper when a dielectric has no thickness. Drilled holes are not taken out. Copper is
-    /// counted as drawn, so copper that the design check reports off the board or inside a
-    /// cutout still adds to its layer. A layer whose copper or thickness is unknown carries the
+    /// copper when a dielectric has no thickness. Drilled holes are not taken out. Copper
+    /// off the board or inside a cutout does not count, except on a board whose outline has no exact
+    /// material, such as a curved one, where copper counts as drawn. A layer whose copper or thickness is unknown carries the
     /// reason, and so does the bare board's total.
     fn bare_board(self, laminate_density_kg_m3: i64) -> BareBoard {
         let strata = self.setup().map_or(&[][..], |setup| &setup.stackup().strata);
         let layers = self.layers();
+        let board = board_region(self).ok();
         let copper: Vec<_> = strata
             .iter()
             .filter_map(|stratum| match stratum {
@@ -188,9 +204,9 @@ impl BoardView<'_> {
             })
             .map(|(layer, thickness_nm)| {
                 let name = layers.iter().find(|entry| entry.id == layer).map_or_else(String::new, |entry| entry.name.clone());
-                let area = layer_copper(self, layer, "estimating the mass").and_then(joined).and_then(|pieces| {
-                    pieces.iter().map(|piece| piece.area().map(|area| area.value_nm2).map_err(|error| error.to_string())).sum::<Result<f64, _>>()
-                });
+                let area = layer_copper(self, layer, "estimating the mass")
+                    .and_then(joined)
+                    .and_then(|pieces| pieces.iter().map(|piece| area_on_board(piece, board.as_ref())).sum::<Result<f64, _>>());
                 // Likewise for a layer without copper.
                 let area = area.map(|area| area + 0.);
                 let mass = area.clone().and_then(|area| match thickness_nm {
