@@ -40745,6 +40745,58 @@
       },
       "scope": "window"
     },
+    "app.library_import_kicad_symbols": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "symbols": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "copy_as": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "source",
+          "symbols"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "app.library_import_model": {
       "params": {
         "additionalProperties": false,

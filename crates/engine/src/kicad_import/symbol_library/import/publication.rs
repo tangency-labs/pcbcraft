@@ -14,6 +14,7 @@ use crate::library::parts::Reference;
 use crate::library::sources::{Documents, Kind, NativeSource};
 use crate::library::{self, file_names};
 use crate::schematic::SymbolDefinition;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -21,14 +22,50 @@ use std::sync::Arc;
 /// The `source.kind` an imported symbol records.
 pub const SOURCE_KIND: &str = "kicad-symbol";
 
+/// The most symbols one import takes. Each new symbol is published on its own, after the
+/// destination is checked again, so a much larger import would hold the library for long.
+pub const MAX_CHOICES: usize = 500;
+
+/// The longest KiCad symbol name a choice takes, in characters.
+const MAX_NAME_CHARS: usize = 1024;
+
 /// A symbol chosen for import, by its name in the KiCad library.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Choice {
     /// The symbol's name in the KiCad library.
     pub name: String,
     /// A new native ID to import the symbol under, as a copy, when the destination already
     /// holds a different symbol under its own ID. `None` imports it under its own ID.
+    #[serde(default)]
     pub copy_as: Option<String>,
+}
+
+/// The JSON schema of the `symbols` an import takes: 1 to [`MAX_CHOICES`] choices, each a
+/// symbol `name` and an optional `copy_as` native ID.
+pub fn choices_schema() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":MAX_CHOICES,"items":{"type":"object","additionalProperties":false,"required":["name"],
+        "properties":{"name":{"type":"string","minLength":1,"maxLength":MAX_NAME_CHARS},
+            "copy_as":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"}}}})
+}
+
+/// Reads the `symbols` of an import. Refuses anything [`choices_schema`] doesn't allow and a
+/// symbol named twice; whether a `copy_as` is a valid ID is judged per symbol by [`prepare`].
+pub fn parse_choices(value: &Value) -> Result<Vec<Choice>, String> {
+    let choices: Vec<Choice> = serde_json::from_value(value.clone()).map_err(|error| format!("symbols: {error}"))?;
+    if choices.is_empty() || choices.len() > MAX_CHOICES {
+        return Err(format!("symbols: choose 1 to {MAX_CHOICES} symbols"));
+    }
+    let mut names = BTreeSet::new();
+    for choice in &choices {
+        if choice.name.is_empty() || choice.name.chars().count() > MAX_NAME_CHARS {
+            return Err(format!("symbols: a name has 1 to {MAX_NAME_CHARS} characters"));
+        }
+        if !names.insert(choice.name.as_str()) {
+            return Err(format!("symbols: `{}` is chosen twice", choice.name));
+        }
+    }
+    Ok(choices)
 }
 
 /// What importing one chosen symbol comes to.
@@ -66,12 +103,18 @@ pub struct Prepared {
     manifest: String,
     library: String,
     id: String,
+    name: String,
 }
 
 impl Prepared {
     /// The destination-relative path of the record, such as `symbols/lm317-r1.json`.
     pub fn path(&self) -> &str {
         self.documents.keys().next().map(String::as_str).unwrap_or_default()
+    }
+
+    /// The native symbol's display name.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -186,6 +229,7 @@ impl Batch {
             manifest: manifest.to_owned(),
             library: target(manifest)?,
             id,
+            name,
         })))
     }
 }

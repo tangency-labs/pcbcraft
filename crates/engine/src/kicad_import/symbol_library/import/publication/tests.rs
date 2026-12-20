@@ -176,3 +176,16 @@ fn the_same_symbol_from_a_renamed_file_is_available() {
     let again = prepare(&library, FILE, &[choose("R_TEST")], &destination, &manifest).unwrap();
     assert!(matches!(&again[0].1, Outcome::Available { id } if id == "r-test"), "{:?}", again[0].1);
 }
+
+/// The `symbols` parameter takes names with optional copy IDs, and refuses an empty or too long
+/// list, unknown fields and a name chosen twice.
+#[test]
+fn choices_are_read_and_bounded() {
+    let read = parse_choices(&json!([{"name":"R_TEST"},{"name":"C","copy_as":"c-kicad"}])).unwrap();
+    assert_eq!(read, vec![choose("R_TEST"), Choice { name: "C".into(), copy_as: Some("c-kicad".into()) }]);
+    assert!(parse_choices(&json!([])).unwrap_err().contains("1 to 500"));
+    assert!(parse_choices(&json!([{"name":"R","as":"x"}])).is_err());
+    assert!(parse_choices(&json!([{"name":"R"},{"name":"R"}])).unwrap_err().contains("chosen twice"));
+    let many: Vec<Value> = (0..=MAX_CHOICES).map(|n| json!({"name":format!("S{n}")})).collect();
+    assert!(parse_choices(&Value::from(many)).is_err());
+}

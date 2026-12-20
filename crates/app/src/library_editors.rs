@@ -1893,6 +1893,7 @@ impl PcbApp {
             }
             "app.library_import_model" => self.import_library_model(ctx, params)?,
             "app.library_verify_model_import" => self.verify_model_import(ctx)?,
+            "app.library_import_kicad_symbols" => self.import_kicad_symbols(ctx, params)?,
             _ => return Err("Unknown library command.".into()),
         }
         self.sync_library_bindings();

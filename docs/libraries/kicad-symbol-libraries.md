@@ -1,12 +1,13 @@
 # KiCad symbol libraries
 
-PCBcraft can read KiCad symbol libraries, index them for search and convert
-their symbols one at a time into native symbols. This is the engine side of
-importing KiCad symbols into a native library
-([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). It has no UI or
-MCP commands so far. Choosing symbols in an **Import from KiCad…** window and
-publishing them into a native library follow in later steps. Persistent
-connections to external sources are left to a later connector framework; see the
+PCBcraft can read KiCad symbol libraries, index them for search, convert their
+symbols one at a time into native symbols and import chosen symbols into a
+writable native library
+([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). The import runs
+through the `app.library_import_kicad_symbols` command; see
+[importing symbols](#importing-symbols). Choosing symbols in an
+**Import from KiCad…** window follows in a later step. Persistent connections to
+external sources are left to a later connector framework; see the
 [library sources model](../design/library-sources.md#kicad-libraries-and-vendor-downloads).
 
 The original files are only read, never changed.
@@ -139,6 +140,53 @@ A symbol is refused, with a reason that names what stopped it, when:
   [what refuses a file](../schematic/kicad-import.md#what-refuses-a-file):
   pins the native format can't hold, hidden power pins on ordinary symbols,
   alternate body styles that connect differently, or a symbol too large.
+
+## Importing symbols
+
+`app.library_import_kicad_symbols` imports chosen symbols of a KiCad library into
+a registered writable native library, in the desktop app:
+
+| Parameter | Value |
+| --- | --- |
+| `source` | The destination's source ID |
+| `path` | Absolute path of a `.kicad_sym` file or `.kicad_symdir` folder |
+| `symbols` | 1 to 500 symbols by KiCad name, each with an optional `copy_as` native ID |
+| `dry_run` | `true` reports what the import would do and writes nothing |
+
+The library is read and the symbols are converted and written on a worker. Each
+chosen symbol gets one status in `library_editors.publication.kicad_import`:
+
+| Status | Meaning |
+| --- | --- |
+| `new` | Dry run only: the import would publish it |
+| `imported` | Published as revision 1 of a new native symbol |
+| `available` | The destination already has a symbol with this ID and the same content |
+| `differs` | The destination has a symbol with this ID and other content; skipped |
+| `refused` | Not imported, with the `reason` |
+| `not_written` | Its write failed before it became visible, with the `reason`; the import went on |
+| `unconfirmed` | It may be visible, but its write isn't confirmed; the import stopped there |
+| `not_attempted` | Chosen after an `unconfirmed` symbol |
+
+Each imported symbol is an ordinary native symbol in format
+`pcbcraft-symbol/9`. Its `source` record keeps where it came from: `kind` is
+`kicad-symbol`, `reference` the [content revision](#content-revision) and
+`locator` the KiCad file or folder name and the symbol's name, such as
+`Device.kicad_sym:R`. The path is never stored. Like every native symbol, it
+takes the destination library's license, so choose a destination whose license
+fits the KiCad library's.
+
+An existing symbol never gets a new revision from an import, so changes made to
+it after an earlier import are kept. Two symbols count as the same when only
+their published revision and their `source` record differ; a changed name or
+any other change makes them differ. To import a symbol that differs anyway,
+give it a `copy_as` ID that the destination doesn't use yet.
+
+A symbol is also refused when the KiCad library has no symbol of that name,
+when its `copy_as` isn't a valid native ID or is already used in the
+destination, and when another chosen symbol is imported under the same ID.
+
+While a symbol is `unconfirmed`, the next call verifies that symbol and imports
+nothing else, and other publications are refused until it is verified.
 
 ## Coverage
 
