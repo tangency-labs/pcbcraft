@@ -384,6 +384,47 @@ fn a_shortcut_divides_no_zone_that_joins_other_copper() {
     assert!(joined(&s));
 }
 
+/// In the browser a worker fills the zones in the middle of planning, and the plan is the same as
+/// when they are filled in place. The board keeps showing no fill.
+#[test]
+fn a_worker_fills_the_zones_during_planning() {
+    let mut s = routed_fixture();
+    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+    let (_, _, target) = net_pads(&s);
+    let front = copper_layers(&s)[0];
+    for x in [0, 20] {
+        run(&mut s, crate::ADD_VIA, json!({"at":p(x, 40),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    }
+    let outline = [p(-2, 38), p(22, 38), p(22, 42), p(-2, 42)];
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":front,"target":target,"points":outline}));
+    let tracks = route(&mut s, &[p(10, 34), p(26, 34), p(26, 46), p(10, 46)]);
+    let params = json!({"tracks":tracks,"dry_run":true,"expected_revision":s.revision()});
+    let finish = |mut job: crate::board::track::preparation::CopperEditJob, answer: &dyn Fn(&str) -> String| {
+        let mut requests = 0;
+        while !job.step(64) {
+            if let Some(request) = job.next_browser_fill_request() {
+                requests += 1;
+                job.accept_browser_fill(&answer(&request))?;
+            }
+        }
+        Ok::<_, String>((requests, job.take_result().unwrap().unwrap().report().unwrap().clone()))
+    };
+    let worker = |request: &str| crate::board::fill::worker::execute(request);
+    let prepare = |s: &Session| s.prepare_copper_edit(STRAIGHTEN_TRACKS, &params).unwrap();
+    // A host that serves no fills is asked for none.
+    let (requests, expected) = finish(prepare(&s), &worker).unwrap();
+    assert_eq!((requests, &expected["straighten_tracks"]["skipped"][0]["reason"]), (0, &json!("divides_zone")), "{expected}");
+
+    let mut job = prepare(&s);
+    assert!(job.browser_fill_request().is_none());
+    assert_eq!(finish(job, &worker).unwrap(), (2, expected), "one fill of the board and one with the shorter route");
+    assert!(view(&s).filled_zones().is_none());
+
+    let mut job = prepare(&s);
+    assert!(job.browser_fill_request().is_none());
+    assert!(finish(job, &|_| "{}".to_owned()).is_err());
+}
+
 /// A route that holds back a zone stays when that zone would grow and separate the vias that a zone
 /// of lower priority joins, although the shorter path reaches neither zone.
 #[test]
