@@ -20,32 +20,40 @@ pub(crate) fn in_units<S: AsRef<str>>(text: &str, unit: Unit, names: &[S]) -> St
     out
 }
 
-/// The byte ranges of `text` that hold a whole-word name from `names`, in order and not
-/// overlapping; names that overlap are kept together as one range. Only names that the conversion
-/// would change on their own are kept, so that a net named `0` leaves `near (2540000, 0)` free.
+/// Words after which a refusal names a net: `net CLK`, `the track of CLK`, `CLK and DATA`,
+/// `the pair's nets P and N`, `differential pair USB`.
+const NAME_FIELDS: [&str; 5] = ["net ", "nets ", "of ", "and ", "pair "];
+
+/// The byte ranges of `text` that hold a net name, in order and not overlapping. A name counts
+/// where it follows one of [`NAME_FIELDS`], so that a net named `100 nm` keeps its name while a
+/// `100 nm` clearance elsewhere converts; a name that overlaps one of these is kept with it. Only
+/// names that the conversion would change on their own are kept, so that a net named `0` leaves
+/// `near (2540000, 0)` free.
 fn kept_spans<S: AsRef<str>>(text: &str, names: &[S]) -> Vec<(usize, usize)> {
     let boundary = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-    let mut spans: Vec<(usize, usize)> = Vec::new();
     let changes = |name: &str| {
         // As if the name followed another word, where a position after `near` would convert.
         let mut alone = String::from("x ");
         convert(&mut alone, name, Unit::Mm);
         alone[2..] != *name
     };
+    let mut spans: Vec<(usize, usize, bool)> = Vec::new();
     for name in names.iter().map(AsRef::as_ref).filter(|name| !name.is_empty() && changes(name)) {
         for (start, _) in text.match_indices(name) {
             let end = start + name.len();
             if boundary(text[..start].chars().next_back()) && boundary(text[end..].chars().next()) {
-                spans.push((start, end));
+                let field = NAME_FIELDS.iter().any(|word| text[..start].ends_with(word));
+                spans.push((start, end, field));
             }
         }
     }
     spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut kept: Vec<(usize, usize)> = Vec::new();
-    for span in spans {
+    for (start, end, field) in spans {
         match kept.last_mut() {
-            Some(last) if span.0 < last.1 => last.1 = last.1.max(span.1),
-            _ => kept.push(span),
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ if field => kept.push((start, end)),
+            _ => {}
         }
     }
     kept
@@ -200,6 +208,11 @@ mod tests {
             in_units("touch near (2540000, 0), inside the 150000 nm clearance", Unit::Mm, &["0"]),
             "touch near (2.540, 0.000) mm, inside the 0.15 mm clearance",
             "a net named 0 leaves the position alone"
+        );
+        assert_eq!(
+            in_units("the track of 100 nm would come 100 nm from pad 1 of R5 (net X), inside the 100 nm clearance", Unit::Mm, &["100 nm"]),
+            "the track of 100 nm would come 0.0001 mm from pad 1 of R5 (net X), inside the 0.0001 mm clearance",
+            "a net named like a length keeps its name where the message names a net"
         );
         assert_eq!(in_units("net X 7 500 nm", Unit::Mm, &["X 7", "7 500 nm"]), "net X 7 500 nm", "overlapping names stay together");
         let mut cache = Cache::default();
