@@ -27,29 +27,26 @@ impl Bodies {
         // Submit at most two imports concurrently. Consume them in placement order
         // so scheduling cannot affect which occurrences fit the triangle budget.
         let mut pending_count: usize = models.iter().map(|m| m.placements.len()).sum();
-        let mut jobs = models
-            .into_iter()
-            .map(|model| {
-                let cached = PREVIOUS.with_borrow(|old| old.get(&model.group_key()).cloned());
-                let job = if cached.is_none() && model.is_embedded() && model.record.geometry.size_bytes <= 16 * 1024 * 1024 {
-                    model.read(&catalog).ok().and_then(|bytes| {
-                        read.call2(&JsValue::UNDEFINED, &JsValue::from_str(&model.record.geometry.sha256), &Uint8Array::from(bytes.as_ref()))
-                            .ok()?
-                            .dyn_into::<Promise>()
-                            .ok()
-                    })
-                } else {
-                    None
-                };
-                (model, cached, job)
-            })
-            .peekable();
-        while let Some((model, cached, job)) = jobs.next() {
+        let mut jobs = models.into_iter().map(|model| {
+            let cached = PREVIOUS.with_borrow(|old| old.get(&model.group_key()).cloned());
+            let job = if cached.is_none() && model.is_embedded() && model.record.geometry.size_bytes <= 16 * 1024 * 1024 {
+                model.read(&catalog).ok().and_then(|bytes| {
+                    read.call2(&JsValue::UNDEFINED, &JsValue::from_str(&model.record.geometry.sha256), &Uint8Array::from(bytes.as_ref()))
+                        .ok()?
+                        .dyn_into::<Promise>()
+                        .ok()
+                        .map(JsFuture::from)
+                })
+            } else {
+                None
+            };
+            (model, cached, job)
+        });
+        let mut prefetched = None;
+        let mut status = Ok(());
+        while remaining > 0 {
+            let Some((model, cached, job)) = prefetched.take().or_else(|| jobs.next()) else { break };
             let count = model.placements.len();
-            if remaining == 0 {
-                result.skipped += pending_count;
-                break;
-            }
             pending_count -= count;
             let key = model.group_key();
             let local = if let Some(local) = cached {
@@ -59,8 +56,14 @@ impl Bodies {
                     result.skipped += count;
                     continue;
                 };
-                let _ = jobs.peek();
-                let data = JsFuture::from(job).await?;
+                prefetched = jobs.next();
+                let data = match job.await {
+                    Ok(data) => data,
+                    Err(error) => {
+                        status = Err(error);
+                        break;
+                    }
+                };
                 let Ok(data) = data.dyn_into::<Float64Array>() else {
                     result.skipped += count;
                     continue;
@@ -80,6 +83,13 @@ impl Bodies {
                 result.groups.insert(key, Group { local, placements: model.placements[..kept].to_vec() });
             }
         }
+        // The next import may already be running when this model fills the budget
+        // or fails. Drain only that job, without advancing the lazy iterator.
+        if let Some((_, _, Some(job))) = prefetched {
+            let _ = job.await;
+        }
+        status?;
+        result.skipped += pending_count;
         PREVIOUS.set(next);
         Ok(result)
     }

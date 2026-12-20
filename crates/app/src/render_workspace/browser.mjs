@@ -133,7 +133,7 @@ async function remember(key, data) {
 
 // The board worker queues at most two independent models in placement order.
 // Each import has its own kernel instance so a trap cannot affect the board.
-const lanes = [];
+const lanes = [{}, {}];
 let compiled;
 async function compileStep(url) {
     const response = await fetch(new URL('pcbcraft-step_bg.wasm', url));
@@ -169,10 +169,14 @@ async function importModel(url, bytes) {
         compiled = undefined;
         throw error;
     }));
-    const lane = lanes.find(l => !l.busy) ?? {worker: createLane(url)};
-    if (!lanes.includes(lane)) lanes.push(lane);
-    lane.busy = true;
-    const {worker} = lane;
+    // Recheck after waking because several queued imports may see the same release.
+    let lane;
+    while (!(lane = lanes.find(l => !l.busy))) {
+        await Promise.race(lanes.map(l => l.busy));
+    }
+    const worker = lane.worker ??= createLane(url);
+    let release;
+    lane.busy = new Promise(resolve => { release = resolve; });
     try {
         return await new Promise((resolve, reject) => {
             worker.onmessage = event => event.data === false ? reject() : resolve(event.data);
@@ -181,11 +185,12 @@ async function importModel(url, bytes) {
         });
     } catch {
         worker.terminate();
-        lanes.splice(lanes.indexOf(lane), 1);
+        lane.worker = undefined;
         return null;
     } finally {
         worker.onmessage = worker.onerror = worker.onmessageerror = null;
-        lane.busy = false;
+        lane.busy = undefined;
+        release();
     }
 }
 
