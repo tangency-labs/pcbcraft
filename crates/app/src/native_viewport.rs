@@ -8,6 +8,8 @@ use solidcraft_viewport_gpu::view::{Frame, SceneSlot};
 use solidcraft_viewport_gpu::view::{GpuTarget, Renderer};
 #[cfg(target_arch = "wasm32")]
 mod browser;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod transparency;
 #[cfg(target_arch = "wasm32")]
 use browser::Renderer;
 use std::sync::{Arc, Mutex};

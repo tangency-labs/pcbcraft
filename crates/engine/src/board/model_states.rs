@@ -137,7 +137,8 @@ enum Bytes {
     Library,
 }
 
-/// A pinned record still to read, where its bytes come from, and the rows it decides.
+/// A pinned record still to read, where its bytes come from, and the rows it decides. A record that
+/// some packages are assigned and others get as a footprint default makes two of these.
 pub struct PlacedModel {
     pub record: Arc<ModelRecord>,
     bytes: Bytes,
@@ -148,8 +149,8 @@ pub struct PlacedModel {
 #[derive(Clone, Copy)]
 pub struct ModelPlacement {
     row: usize,
-    /// The placed footprint's numeric ID.
-    footprint: u64,
+    /// The board placement this occurrence belongs to, addressed as `footprint-{id}`.
+    pub footprint: u64,
     pub position: super::Point,
     pub rotation: u16,
     pub bottom: bool,
@@ -168,7 +169,7 @@ impl ModelPlacement {
 }
 
 /// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ModelGroupKey(Reference, String, u64, bool, Option<SourceFrame>);
 
 impl ModelGroupKey {
@@ -229,16 +230,34 @@ pub(crate) fn imported_record(asset: &super::footprint_assets::Asset, size: u64)
     }
 }
 
+/// Models to read, with those assigned to a package before footprint defaults, so that a 3D view
+/// that can't show everything leaves out defaults first.
+type Reads = BTreeMap<(bool, ModelGroupKey), PlacedModel>;
+
+/// The leading key of an assigned model in [`Reads`], and of a footprint default.
+const ASSIGNED: bool = false;
+const DEFAULT: bool = true;
+
+/// Join the two entries of a record used both ways from the same bytes, so that a check reads and
+/// counts it once. An embedded copy and a library file stay apart: either can be missing or differ,
+/// and each row reports its own.
+fn one_per_record(reads: Reads) -> Vec<PlacedModel> {
+    let mut records: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
+    for ((_, key), mut model) in reads {
+        match records.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().placements.append(&mut model.placements),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(model);
+            }
+        }
+    }
+    records.into_values().collect()
+}
+
 impl Project {
     /// Group visible footprint bodies by digest while retaining each independent transform.
     /// A native binding or explicitly selected library default takes precedence.
-    fn place_imported(
-        &self,
-        fp: &super::definition::FootprintDefinition,
-        placement: ModelPlacement,
-        reads: &mut BTreeMap<ModelGroupKey, PlacedModel>,
-        row: &mut Row,
-    ) {
+    fn place_imported(&self, fp: &super::definition::FootprintDefinition, placement: ModelPlacement, reads: &mut Reads, row: &mut Row) {
         for body in &fp.imported_body_models {
             use super::footprint_assets::{MediaType, Storage};
             if body.visible == Some(false) || body.opacity_ppm == Some(0) {
@@ -255,7 +274,7 @@ impl Project {
             };
             let record = imported_record(asset, bytes.len() as u64);
             row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
-            let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
+            let group = reads.entry((DEFAULT, ModelGroupKey::new(&record, embedded))).or_insert_with(|| PlacedModel {
                 record: Arc::new(record),
                 bytes: if embedded { Bytes::Embedded(bytes.clone()) } else { Bytes::Linked(bytes.clone()) },
                 placements: Vec::new(),
@@ -280,25 +299,27 @@ impl Project {
     }
 
     /// Resolve the board's package bindings once per exact record. Missing records
-    /// and unavailable embedded assets have no geometry to draw.
+    /// and unavailable embedded assets have no geometry to draw. Assigned models come before
+    /// footprint defaults, and a record used both ways comes twice with the same group key.
     pub fn placed_models(&self) -> Vec<PlacedModel> {
-        self.model_rows(None, true).1
+        self.model_rows(None, true).1.into_values().collect()
     }
 
     /// Include linked footprint defaults when a library catalog is available.
     pub fn placed_models_with_catalog(&self, catalog: &Catalog) -> Vec<PlacedModel> {
-        self.model_rows(Some(catalog), true).1
+        self.model_rows(Some(catalog), true).1.into_values().collect()
     }
 
-    /// The placed models of [`Project::placed_models_with_catalog`] (or of
-    /// [`Project::placed_models`] without a catalog), with every placed footprint's row as far
+    /// Visible placements grouped once per record across assignments and defaults,
+    /// with every placed footprint's row as far
     /// as the snapshot can classify it. A footprint with no placed model keeps the state and
     /// reason that leave it without one: `no_body`, `unbound`, `record_missing`,
     /// `geometry_unavailable` or `hash_mismatch`. An imported footprint missing a visible STEP
     /// asset is `geometry_unavailable` even if other bodies are placed. Otherwise placed rows
     /// stay `unbound` until their bytes are read.
     pub fn placed_models_and_rows(&self, catalog: Option<&Catalog>) -> (Vec<Row>, Vec<PlacedModel>) {
-        self.model_rows(catalog, true)
+        let (rows, reads) = self.model_rows(catalog, true);
+        (rows, one_per_record(reads))
     }
 
     /// Remember embedded model assets an open found with bytes that differ from the record.
@@ -309,9 +330,9 @@ impl Project {
     /// Classify each placed footprint as far as the snapshot can: every state except those that
     /// need bytes read. Returns the rows and, for each pinned record whose bytes must be read,
     /// where they come from and the rows that wait for it.
-    fn model_rows(&self, catalog: Option<&Catalog>, include_packaged: bool) -> (Vec<Row>, Vec<PlacedModel>) {
+    fn model_rows(&self, catalog: Option<&Catalog>, include_packaged: bool) -> (Vec<Row>, Reads) {
         let mut rows = Vec::new();
-        let mut reads: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
+        let mut reads = Reads::new();
         for footprint in self.board.footprints() {
             let owner = footprint.schematic_owner();
             // A footprint whose component was deleted keeps its owner and accepted reference
@@ -338,7 +359,7 @@ impl Project {
                 scale_ppm: None,
                 kicad_rotation: false,
             };
-            let (record, alignment, embedded) = match package.and_then(|p| p.model.as_ref()) {
+            let (record, alignment, embedded, rank) = match package.and_then(|p| p.model.as_ref()) {
                 Some(ModelBinding::NoBody {}) => {
                     row.state = State::NoBody;
                     rows.push(row);
@@ -353,7 +374,7 @@ impl Project {
                         continue;
                     };
                     let embedded = self.model_storage.mode(model) == ModelMode::Embed && record.redistribution == Redistribution::Allowed;
-                    (record.clone(), *alignment, embedded)
+                    (record.clone(), *alignment, embedded, ASSIGNED)
                 }
                 None => {
                     let Some(fp) = footprint.key().and_then(|k| self.board.definitions.get(&k)) else {
@@ -373,7 +394,7 @@ impl Project {
                     row.model = Some(link.model.clone());
                     row.mode = Some(ModelMode::Link);
                     match link.resolve(catalog) {
-                        Ok(record) => (record, link.alignment, false),
+                        Ok(record) => (record, link.alignment, false, DEFAULT),
                         Err(reason) => {
                             row.state = State::RecordMissing;
                             row.reason = Some(reason);
@@ -385,7 +406,7 @@ impl Project {
             };
             row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
             let mut place = |bytes| {
-                let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
+                let group = reads.entry((rank, ModelGroupKey::new(&record, embedded))).or_insert_with(|| PlacedModel {
                     record: record.clone(),
                     bytes,
                     placements: Vec::new(),
@@ -418,7 +439,7 @@ impl Project {
             }
             rows.push(row);
         }
-        (rows, reads.into_values().collect())
+        (rows, reads)
     }
 }
 
@@ -438,6 +459,7 @@ impl Session {
         let target = snapshot.resolve_board(params["board"].as_str())?;
         let effective = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?.effective_rules();
         let (rows, pending) = snapshot.model_rows(Some(self.libraries()), false);
+        let pending = one_per_record(pending);
         let total = pending.len();
         Ok(Job {
             source: Source {
@@ -531,11 +553,12 @@ fn verdict(catalog: &Catalog, cache: &ReadCache, model: &PlacedModel) -> Verdict
     verdict
 }
 
-/// Run the STEP reader on verified bytes. A partial read is never used: one refused solid makes
+/// Run the STEP reader of the 3D views on verified bytes, which may fit an edge trim within the
+/// file's tolerance. A partial read is never used: one refused solid makes
 /// the whole model `unreadable`, and the reason names each refused entity.
 fn read(bytes: &[u8]) -> Verdict {
     let unreadable = |reason: String| Verdict { state: State::Unreadable, reason: Some(reason) };
-    match pcbcraft_geometry::read_step(bytes) {
+    match pcbcraft_geometry::read_step_preview(bytes) {
         Err(error) if error.code() == pcbcraft_geometry::ErrorCode::KernelUnavailable => Verdict { state: State::KernelUnavailable, reason: None },
         Err(error) => unreadable(error.to_string()),
         Ok(read) if !read.refused.is_empty() => {
@@ -550,6 +573,13 @@ fn read(bytes: &[u8]) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pin cut at an angle has an elliptic edge on its side, which the 3D views can show.
+    #[test]
+    fn a_model_the_3d_views_can_show_is_bound() {
+        let verdict = read(include_bytes!("../../../geometry/tests/fixtures/step-fitted/slanted_pin.step"));
+        assert!(matches!(verdict.state, State::Bound), "{:?}", verdict.reason);
+    }
 
     #[test]
     fn read_groups_distinguish_origin_declared_size_and_source_frame() {
