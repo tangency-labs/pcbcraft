@@ -148,7 +148,7 @@ impl Catalog {
                 key: key.clone(),
                 repository: repository.clone(),
                 path: item.file.clone(),
-                definition_sha256: format!("{:x}", entry.item.digest),
+                definition_sha256: entry.item.digest().to_owned(),
                 provenance_sha256: String::new(),
             };
             pin.provenance_sha256 = pin.fingerprint();

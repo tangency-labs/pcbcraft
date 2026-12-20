@@ -462,8 +462,9 @@ On desktop, revision discovery, reload, Preview and Apply prepare against a
 captured project and catalog on a worker. In the browser, the same work-metered
 preparation resumes on later frames; headless sessions drain it synchronously.
 The browser checks for cancellation between steps, not during a step. Grouping
-imported records, rebuilding the project’s temporary catalog and encoding a
-large document can each delay a frame. **Cancel preparation**, going to Home, collapsing or hiding
+imported records, rebuilding the project’s temporary catalog, pinning Git
+provenance, embedding new models and encoding a large document can each
+delay a frame. **Cancel preparation**, going to Home, collapsing or hiding
 the review pane, or leaving the review discards its pending action without
 editing the project or replacing the last completed list or preview. Returning
 from Home or restoring a collapsed pane does not restart or publish a canceled

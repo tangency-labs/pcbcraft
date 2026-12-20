@@ -1292,7 +1292,7 @@ impl NativeSource {
     /// conflicting revision history of the same library. This snapshot is indexed once, so one
     /// closure can compare it with many others. Field identities are shared across libraries.
     fn git_dispute(&self) -> impl Fn(&Self) -> Option<String> + '_ {
-        let keys: BTreeMap<_, _> = self.items.iter().map(|item| (&item.key, item.digest)).collect();
+        let keys: BTreeMap<_, _> = self.items.iter().map(|item| (&item.key, item.digest_bytes())).collect();
         let assertions: BTreeMap<_, _> = self.assertions.iter().map(|(_, a)| (&a.address, a)).collect();
         let mut fields = BTreeMap::new();
         for category in self.items.iter().filter_map(Item::category) {
@@ -1310,7 +1310,7 @@ impl NativeSource {
                 return Some(format!("lifecycle assertion {}/{} r{}", a.address.library, a.address.id, a.address.revision));
             }
             other.items.iter().find_map(|item| {
-                if keys.get(&item.key).is_some_and(|digest| *digest != item.digest) {
+                if keys.get(&item.key).is_some_and(|digest| *digest != item.digest_bytes()) {
                     return Some(item.key.describe());
                 }
                 let category = item.category()?;
@@ -1355,7 +1355,7 @@ impl NativeSource {
             }
         }
         for item in &self.items {
-            let digest = format!("{:x}", item.digest);
+            let digest = item.digest().to_owned();
             if history.entry(item.key.clone()).or_insert_with(|| digest.clone()) != &digest {
                 return Err("Conflicting Git revision; publish a new revision".into());
             }
@@ -2264,7 +2264,8 @@ impl Catalog {
         }
         for item in &source.items {
             if self.conflicting(&item.key) {
-                let holder = self.git_holder(source, |peer| peer.items.iter().any(|other| other.key == item.key && other.digest != item.digest));
+                let holder = self
+                    .git_holder(source, |peer| peer.items.iter().any(|other| other.key == item.key && other.digest_bytes() != item.digest_bytes()));
                 let holder =
                     holder.or_else(|| self.observed.iter().find(|(_, history)| matches!(history.get(&item.key), Some(None))).map(|(id, _)| id));
                 return Err(CommandError::InvalidParams(format!("Conflicting Git revision {}{}", item.key.describe(), in_source(holder))));
