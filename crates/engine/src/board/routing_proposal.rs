@@ -11,9 +11,11 @@ use std::{
     sync::Arc,
 };
 
+use serde::Serialize;
 use uuid::Uuid;
 
 use super::{
+    census::ApplyCensusGate,
     clearance::{Authority, BindingMismatch, BoardGeometry, ClearanceQuery, ObjectKind, Overlay, OverlayDecision, OverlayResults, QueryBinding},
     drc::{Kind, Page, Report as DrcReport, Violation as DrcViolation},
     footprint_rule_area,
@@ -21,6 +23,9 @@ use super::{
     track::{self, Track, Via},
 };
 use crate::{ADD_TRACKS, CommandError, Project, Session, schematic::Point};
+
+mod report;
+pub use report::{ReferenceLimits, RoutingJobOutcome, RoutingJobReport, RoutingRun, RoutingWorkload, UnresolvedConnection, UnresolvedReason};
 
 #[cfg(test)]
 mod tests;
@@ -64,20 +69,23 @@ impl ProposalOverlayReport {
 }
 
 /// In-memory DRC comparison between the captured baseline snapshot and the proposed candidate.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct ProposalDrcReport {
     pub baseline: DrcReport,
     pub candidate: DrcReport,
     pub new_violations: Vec<DrcViolation>,
+    connectivity_before_after: [Option<super::drc::ConnectivityCounts>; 2],
 }
 
 impl ProposalDrcReport {
     /// True when the proposal introduces zero DRC findings beyond the captured baseline.
     ///
-    /// Fails closed when either report is truncated past the single-page listing limit or when
-    /// any per-kind count exceeds the baseline count, so a new finding past the listed page
-    /// cannot be reported as clean.
+    /// A clean candidate needs no baseline listing. Otherwise require both full listings
+    /// and compare per-kind counts so a new finding past the page cannot pass.
     pub fn introduces_no_new_findings(&self) -> bool {
+        if self.candidate.total == 0 {
+            return true;
+        }
         self.new_violations.is_empty()
             && self.baseline.next.is_none()
             && self.candidate.next.is_none()
@@ -445,12 +453,12 @@ impl RoutingProposal {
         let project = self.build_candidate(&source)?;
         let check = |snapshot: &Project| {
             let view = snapshot.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
-            Ok::<_, CommandError>(view.check_design_resolved(self.authority.rules().clone(), Page::default()))
+            Ok::<_, CommandError>(view.check_design_with_connectivity(self.authority.rules().clone(), Page::default()))
         };
-        let baseline = check(&source)?;
-        let candidate = check(&project)?;
+        let (baseline, before) = check(&source)?;
+        let (candidate, after) = check(&project)?;
         let new_violations = diff_new_violations(&baseline.violations, &candidate.violations);
-        Ok((project, ProposalDrcReport { baseline, candidate, new_violations }))
+        Ok((project, ProposalDrcReport { baseline, candidate, new_violations, connectivity_before_after: [before, after] }))
     }
 
     /// DRC exempts same-island pairs. Test against the original pads before a new contact
@@ -501,6 +509,13 @@ fn diff_new_violations(baseline: &[DrcViolation], candidate: &[DrcViolation]) ->
     added
 }
 
+/// Result of applying a [`RoutingProposal`] through the pre/post board census gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProposalApplyReport {
+    pub revision: u64,
+    pub census: ApplyCensusGate,
+}
+
 /// Clearance messages include mutable display names and rounded distances. Compare the
 /// canonical object pair and the exact measured and required distances instead.
 fn violation_key(violation: &DrcViolation) -> String {
@@ -514,30 +529,74 @@ impl Session {
     /// Atomically apply every track and via in `proposal` as a single undo step.
     ///
     /// Refuses read-only sessions, stale authority (any edit, undo/redo, reopen or pour change
-    /// after capture), locked-copper tampering and net shorts, without silently rebasing.
+    /// after capture), locked-copper tampering, net shorts and any pre/post census mismatch,
+    /// without silently rebasing or publishing partial edits.
     pub fn apply_routing_proposal(&mut self, proposal: &RoutingProposal) -> Result<u64, CommandError> {
-        self.apply_routing_proposal_checked(proposal, || {})
+        self.apply_routing_proposal_with_census(proposal).map(|report| report.revision)
     }
 
+    /// Atomically apply `proposal` and return the verified pre/post [`ApplyCensusGate`] proof.
+    pub fn apply_routing_proposal_with_census(&mut self, proposal: &RoutingProposal) -> Result<ProposalApplyReport, CommandError> {
+        self.apply_routing_proposal_inner(proposal, || {}, |prepared| prepared)
+    }
+
+    #[cfg(test)]
     fn apply_routing_proposal_checked(&mut self, proposal: &RoutingProposal, before_publish: impl FnOnce()) -> Result<u64, CommandError> {
+        self.apply_routing_proposal_inner(
+            proposal,
+            || {},
+            |prepared| {
+                before_publish();
+                prepared
+            },
+        )
+        .map(|report| report.revision)
+    }
+
+    #[cfg(test)]
+    fn apply_routing_proposal_with_prepared_transform(
+        &mut self,
+        proposal: &RoutingProposal,
+        transform: impl FnOnce(&mut Project),
+    ) -> Result<ProposalApplyReport, CommandError> {
+        self.apply_routing_proposal_inner(
+            proposal,
+            || {},
+            |mut prepared| {
+                transform(Arc::make_mut(&mut prepared.snapshot));
+                prepared
+            },
+        )
+    }
+
+    fn apply_routing_proposal_inner(
+        &mut self,
+        proposal: &RoutingProposal,
+        after_census: impl FnOnce(),
+        transform_prepared: impl FnOnce(super::relations::Prepared) -> super::relations::Prepared,
+    ) -> Result<ProposalApplyReport, CommandError> {
         self.authorize_command(ADD_TRACKS)?;
         proposal.check_capacity(0)?;
-        if !proposal.is_current(self) {
-            return Err(CommandError::StaleRevision { current: self.revision() });
-        }
-        let source = self.clearance_query_with_rules(proposal.authority.target(), &serde_json::json!({}))?;
-        let live = source.authority().rules();
-        let captured = proposal.authority.rules();
-        // An explicit request for the same value has different provenance but identical limits.
-        if captured.values != live.values
-            || captured.hole_spacing != live.hole_spacing
-            || captured.solder_mask != live.solder_mask
-            || captured.parallel_runs != live.parallel_runs
-        {
-            return Err(CommandError::InvalidParams("Proposal rules differ from the current board rules.".into()));
-        }
+        let source = self.routing_proposal_source(proposal)?;
+        let target = proposal.authority.target();
+        let current = self.revision();
+        let before_view = self
+            .project()
+            .and_then(|project| project.board_view(target))
+            .ok_or_else(|| CommandError::NotFound("captured board is no longer available".into()))?;
+        // The census verifies authored copper, not the shared pour policy. Make the final
+        // freshness decision after traversal, while a published edit can still roll back.
+        let accept_census = |census| {
+            after_census();
+            if !proposal.authority.fill_is_current() {
+                return Err(CommandError::StaleRevision { current });
+            }
+            Ok(census)
+        };
+        let before_census = before_view.capture_for_apply_gate(current)?;
         if proposal.is_empty() {
-            return Ok(self.revision());
+            let census = before_census.verify_add_only_apply(before_view, current, &[], &[])?;
+            return Ok(ProposalApplyReport { revision: current, census: accept_census(census)? });
         }
         source.complete_view()?.profile_drawings().map_err(CommandError::InvalidParams)?;
         proposal.refuse_unassigned_contacts(&source)?;
@@ -547,26 +606,8 @@ impl Session {
         if !report.introduces_no_new_findings() {
             return Err(CommandError::InvalidParams("Routing proposal introduces design violations or exceeds the DRC page limit.".into()));
         }
-        for result in [&report.baseline, &report.candidate] {
-            if result.counts.keys().any(|kind| {
-                matches!(
-                    kind,
-                    Kind::NoOutline
-                        | Kind::AmbiguousOutline
-                        | Kind::UnsupportedGeometry
-                        | Kind::UnsupportedNetClasses
-                        | Kind::NetClassConflict
-                        | Kind::ZoneFillUnavailable
-                        | Kind::ZoneNetUnavailable
-                        | Kind::ViaNetUnresolved
-                        | Kind::UnconnectedUnavailable
-                        | Kind::SilkscreenUnavailable
-                        | Kind::MaskSliverUnavailable
-                        | Kind::ParallelRunUnavailable
-                )
-            }) {
-                return Err(CommandError::Unavailable("Routing proposal requires a complete design check.".into()));
-            }
+        if !report.checks_complete() {
+            return Err(CommandError::Unavailable("Routing proposal requires a complete design check.".into()));
         }
         // Keep Remove pours shared across undo/redo. The live cache keys completed fills by
         // board source, so the new board cannot reuse a result from before the additions.
@@ -574,25 +615,35 @@ impl Session {
         // After arc-aware connectivity and DRC checks, use ordinary lock and relation validation.
         let prepared = self.prepare_with(candidate, &super::relations::RelationInput::default())?;
         prepared.disclosure.require_no_decisions()?;
-        before_publish();
-        // Another session sharing the source can change pour policy during DRC or preparation.
-        // Check after adoption while history and previews can still be restored exactly.
-        let current = self.revision();
-        self.publish_checked(prepared, |_| {
+        let prepared = transform_prepared(prepared);
+        let proposed_tracks: Vec<&Track> = proposal.tracks().collect();
+        let proposed_vias: Vec<&Via> = proposal.vias().collect();
+        // Another session sharing the source can change pour policy during DRC or preparation,
+        // and the census gate proves on the actual published snapshot that only the declared
+        // tracks and vias were added while every existing record and resolved net stayed intact.
+        let mut gate = None;
+        self.publish_checked(prepared, |published| {
             if !proposal.authority.fill_is_current() {
                 return Err(CommandError::StaleRevision { current });
             }
+            let after_view = published
+                .project()
+                .and_then(|project| project.board_view(target))
+                .ok_or_else(|| CommandError::NotFound("captured board is no longer available".into()))?;
+            let census = before_census.verify_add_only_apply(after_view, published.revision(), &proposed_tracks, &proposed_vias)?;
+            gate = Some(accept_census(census)?);
             Ok(())
         })?;
+        let census = gate.ok_or_else(|| CommandError::Unavailable("Census gate did not complete.".into()))?;
         if self.observer.is_some() {
             let params = serde_json::json!({
-                "target": proposal.authority.target(),
+                "target": target,
                 "expected_revision": proposal.authority.revision(),
-                "tracks": proposal.tracks().collect::<Vec<_>>(),
-                "vias": proposal.vias().collect::<Vec<_>>(),
+                "tracks": proposed_tracks,
+                "vias": proposed_vias,
             });
             self.report_committed("pcb.apply_routing_proposal", &params);
         }
-        Ok(self.revision())
+        Ok(ProposalApplyReport { revision: self.revision(), census })
     }
 }
