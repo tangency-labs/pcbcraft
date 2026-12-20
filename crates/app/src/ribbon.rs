@@ -260,9 +260,9 @@ const CAPTURE: &[Group] = &[
         extras: &[
             tool(Action::Cut, "Cut", Icon::Sheet, "Cut selected items", Some(keymap::EDIT_CUT)),
             tool(Action::PasteOptions, "Paste Options…", Icon::Sheet, "Choose paste options", Some(keymap::EDIT_PASTE_OPTIONS)),
-            tool(Action::Duplicate, "Duplicate", Icon::Sheet, "Duplicate selected items", Some(keymap::EDIT_DUPLICATE)),
-            tool(Action::SaveBlock, "Save as Block…", Icon::Sheet, "Save selection or sheet as a reusable block (.pcblock)", None),
+            tool(Action::SaveBlock, "Save as Block…", Icon::Sheet, "Save selection as a reusable block (.pcblock)", None),
             tool(Action::InsertBlock, "Insert Block…", Icon::Sheet, "Insert a reusable block (.pcblock) into this sheet", None),
+            tool(Action::Duplicate, "Duplicate", Icon::Sheet, "Duplicate selected items", Some(keymap::EDIT_DUPLICATE)),
         ],
     },
     Group {

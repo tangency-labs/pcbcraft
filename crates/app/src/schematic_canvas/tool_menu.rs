@@ -119,9 +119,9 @@ pub(super) fn clipboard(
         ("Cut", cut_key.as_str(), Action::Cut, selected),
         ("Paste", paste_key.as_str(), Action::Paste, true),
         ("Paste Options…", paste_options_key.as_str(), Action::PasteOptions, true),
-        ("Duplicate", duplicate_key.as_str(), Action::Duplicate, selected),
         ("Save as Block…", "", Action::SaveBlock, can_save_block),
         ("Insert Block…", "", Action::InsertBlock(insert_at), can_insert_block),
+        ("Duplicate", duplicate_key.as_str(), Action::Duplicate, selected),
     ]
     .into_iter()
     .find_map(|(label, key, action, enabled)| {
