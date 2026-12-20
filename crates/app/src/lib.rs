@@ -116,6 +116,7 @@ mod net_appearance;
 mod net_class_editor;
 mod net_highlight;
 mod net_inspector;
+mod net_join;
 mod net_labels;
 mod no_connect;
 #[cfg(not(target_arch = "wasm32"))]
@@ -428,6 +429,8 @@ enum Dialog {
     MergeSheet(Box<sheet_split::MergeEdit>),
     /// A captured before/after review of rerouting the selected schematic wires.
     WireCleanup(Box<wire_cleanup::Edit>),
+    /// The nets that a refused placement or move would join, before it is accepted.
+    NetJoin(Box<net_join::Review>),
     /// A search through schematic text with the changes it would make, before they are applied.
     ReplaceText(Box<replace_text::Edit>),
     /// Labels for the pins of one symbol, reviewed before they are added.
@@ -1026,8 +1029,11 @@ impl PcbApp {
     /// deletes likewise take the keep-wires preference unless `keep_wires` is given. On the
     /// desktop, a command that changes the session and ran for a long time requests a recovery
     /// snapshot on the next frame.
+    /// A schematic edit refused because it joins nets opens the review that can accept it.
     fn run(&mut self, id: &str, params: &Value) {
-        self.run_project_command(id, params, None);
+        if let Some(error) = self.run_project_command(id, params, None) {
+            self.review_net_joins(id, params, &error);
+        }
     }
 
     /// Share command errors, recovery and view synchronization with immediate canvas nudges.
@@ -4030,6 +4036,7 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
             Dialog::MergeSheet(edit) => self.merge_sheet_dialog(ctx, edit),
             Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
+            Dialog::NetJoin(review) => self.net_join_dialog(ctx, review),
             Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
             Dialog::LabelPins(edit) => self.label_pins_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),

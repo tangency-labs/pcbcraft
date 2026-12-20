@@ -154,16 +154,20 @@ impl Connections {
         if landing.join_nets || self.merges.is_empty() {
             return Ok(());
         }
+        let part = |pin| self.project.terminal_symbol(pin).map_or_else(String::new, |symbol| self.project.reference(symbol));
         let pairs: Vec<_> = self
             .merges
             .iter()
             .map(|merge| {
                 let [a, b] = merge.nets.each_ref().map(|net| net.as_deref().unwrap_or("an unnamed net"));
-                let part = self.project.terminal_symbol(merge.pin).map_or_else(String::new, |symbol| self.project.reference(symbol).to_owned());
-                format!("{a} and {b} at pin {} of {part}", merge.pin.number())
+                format!("{a} and {b} at pin {} of {}", merge.pin.number(), part(merge.pin))
             })
             .collect();
-        let merges: Vec<_> = self.merges.iter().map(|merge| json!({"nets": merge.nets, "pin": merge.pin.inspect(), "at": merge.at})).collect();
+        let merges: Vec<_> = self
+            .merges
+            .iter()
+            .map(|merge| json!({"nets": merge.nets, "pin": merge.pin.inspect(), "part": part(merge.pin), "at": merge.at}))
+            .collect();
         Err(CommandError::JoinsNets {
             message: format!("This would join nets: {}", pairs.join("; ")),
             details: json!({"reason": "joins_nets", "merges": merges}),
