@@ -972,9 +972,22 @@ mod live {
                     name: "action",
                     summary: "Source operation",
                     required: true,
-                    kind: Kind::Choice(&["new", "add", "refresh", "relocate", "remove", "delete", "export"]),
+                    kind: Kind::Choice(&["new", "add", "refresh", "relocate", "remove", "delete", "export", "git", "cancel_git"]),
                 },
                 Param { name: "source", summary: "Registration ID, defaults to selected source", required: false, kind: Kind::Name },
+                Param {
+                    name: "origin",
+                    summary: "git: credential-free HTTPS URL or absolute repository path",
+                    required: false,
+                    kind: Kind::Text(1024),
+                },
+                Param {
+                    name: "reference",
+                    summary: "git: refs/heads/name or refs/tags/name; refresh fetches the same selection",
+                    required: false,
+                    kind: Kind::Text(256),
+                },
+                Param { name: "folder", summary: "git: optional relative native library subfolder", required: false, kind: Kind::Text(512) },
                 Param {
                     name: "path",
                     summary: "Desktop only: absolute library folder for new, add or relocate, used instead of the picker; at most 4096 UTF-8 bytes. New, as the folder picker, makes an empty folder the library and refuses an occupied one",
@@ -2671,6 +2684,7 @@ mod live {
             "library_editors":pin_remap.map_or_else(|| app.library_editors.inspect(), |(_, review)| app.library_editors.inspect_with_remap(review)),
             "library_destinations":app.inspect_library_destinations(),
             "library_item_deletion":app.inspect_library_item_deletion(),
+            "library_git":app.library_sources.git_status(),
             "part_dependency_updates":app.part_updates,
             "views": views,
             "arrangements": {
