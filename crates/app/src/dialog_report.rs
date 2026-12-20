@@ -156,6 +156,7 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 /// than close: `copper_pour` cancels the running pour (derived fill only, no project edit),
 /// `board_color` and `agent` return to the Rules or Preferences dialog they were opened from,
 /// and `library_pin_table` names Discard while its discard question replaces the footer.
+/// Package replacement reports Cancel for the originating view, not the destructive action.
 fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
@@ -243,6 +244,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::ReplacePackage(replace) => ("replace_package", Some("Replace fabrication package"), owned(replace.dismiss_target())),
         Dialog::Dxf(draft) => ("export_dxf", Some("Export DXF"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
@@ -485,7 +488,8 @@ mod tests {
             | Dialog::BrowseRenderBoard(_)
             | Dialog::Agent { .. }
             | Dialog::FootprintModel(_)
-            | Dialog::ModelImport(_) => Checked::Source,
+            | Dialog::ModelImport(_)
+            | Dialog::ReplacePackage(_) => Checked::Source,
         }
     }
 
