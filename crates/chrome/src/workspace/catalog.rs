@@ -43,7 +43,7 @@ impl PanelState {
 pub struct Panel {
     position: Position,
     at: Option<Pos2>,
-    dragging: Option<(Pos2, Pos2, Position)>,
+    dragging: Option<(Pos2, Pos2, PanelState)>,
     dropped: bool,
     collapsed: bool,
 }
@@ -69,6 +69,9 @@ impl Panel {
 
     /// Capture presentation without preserving an in-progress drag.
     pub fn saved_state(&self) -> PanelState {
+        if let Some((_, _, before)) = &self.dragging {
+            return before.clone();
+        }
         PanelState { position: self.position, at: self.at.map(|at| [at.x, at.y]), collapsed: self.collapsed }
     }
 
@@ -105,9 +108,9 @@ impl Panel {
 
     /// Restore the pre-drag position on Escape. Returns whether a panel drag was cancelled.
     pub fn cancel_drag(&mut self) -> bool {
-        if let Some((_, at, position)) = self.dragging.take() {
-            self.at = Some(at);
-            self.position = position;
+        if let Some((_, _, before)) = self.dragging.take() {
+            self.at = before.at.map(|[x, y]| pos2(x, y));
+            self.position = before.position;
             return true;
         }
         false
@@ -172,7 +175,7 @@ impl Panel {
         if response.drag_started()
             && let Some(origin) = response.ctx.input(|i| i.pointer.press_origin())
         {
-            self.dragging = Some((origin, rect.min, self.position));
+            self.dragging = Some((origin, rect.min, self.saved_state()));
         }
         if (response.dragged() || response.drag_stopped())
             && let Some((origin, at, _)) = self.dragging
@@ -194,13 +197,13 @@ impl Panel {
     }
 
     /// Apply the shared placement rule once after an ordinary floating drop.
-    pub fn settle_drop(&mut self, canvas: Rect, rect: Rect, others: &[Rect]) {
+    pub fn settle_drop(&mut self, canvas: Rect, rect: Rect, others: impl Iterator<Item = Rect>) {
         if std::mem::take(&mut self.dropped)
             && rect.is_positive()
             && self.position == Position::Floating
             && let Some(at) = self.at
         {
-            self.at = Some(super::placement::floating_drop(canvas, Rect::from_min_size(at, rect.size()), others.iter().copied()));
+            self.at = Some(super::placement::floating_drop(canvas, Rect::from_min_size(at, rect.size()), others));
         }
     }
 

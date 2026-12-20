@@ -121,9 +121,12 @@ impl Panel {
         Self { state, drag: None, dropped: false, column: false, insertion: None, resize: None, wanted: None, full_height: false }
     }
 
-    /// Save only presentation data, with no pending drag authority.
+    /// Checkpoints taken during a gesture must restore its last committed placement.
     pub fn saved_state(&self) -> PanelState {
-        self.state
+        if let Some(drag) = &self.drag {
+            return drag.before;
+        }
+        self.resize.as_ref().map_or(self.state, |resize| resize.before)
     }
 
     /// Inspect the anchor used by the caller's stacking layout.

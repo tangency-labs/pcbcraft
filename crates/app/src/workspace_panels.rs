@@ -181,18 +181,33 @@ pub(super) fn insert_card(
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const WIDE_VERIFICATION: f32 = 1200.;
 
+/// Keep the verification header and a scrollable body reachable even when a
+/// floating inspector leaves only a thin strip of uncovered canvas.
+pub(super) fn verification_space(canvas: Rect, covered: &[Rect]) -> Option<Rect> {
+    let clear = pcbcraft_chrome::workspace::catalog::uncovered(canvas, covered);
+    verification_fits(clear).then_some(clear)
+}
+
+fn verification_fits(rect: Rect) -> bool {
+    rect.width() >= 320. && rect.height() >= 180.
+}
+
 /// A large floating panel can leave an uncovered strip too small for verification controls.
 /// Prefer clear space, then the right dock, and finally overlay the canvas if both are exhausted.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn verification_area(canvas: Rect, dock: Rect, covered: &[Rect]) -> Rect {
-    let fits = |rect: Rect| rect.width() >= 320. && rect.height() >= 180.;
-    if canvas.width() >= WIDE_VERIFICATION {
-        let clear = pcbcraft_chrome::workspace::catalog::uncovered(canvas, covered);
-        if fits(clear) {
-            return clear;
-        }
+    if canvas.width() >= WIDE_VERIFICATION
+        && let Some(clear) = verification_space(canvas, covered)
+    {
+        return clear;
     }
-    if fits(dock) { dock } else { canvas }
+    if verification_fits(dock) { dock } else { canvas }
+}
+
+/// Narrow schematic docks occupy the same horizontal space. A deferred Browser
+/// needs a shared vertical allocation because its measured bottom is not available yet.
+pub(super) fn shared_stack(canvas: Rect, schematic: bool, deferred: bool) -> bool {
+    schematic && deferred && canvas.width() < pcbcraft_chrome::workspace::panels::COMPACT_HOST_WIDTH
 }
 
 /// Allocate slots in the saved order.
@@ -207,11 +222,21 @@ pub(super) fn areas(
     catalog: Option<(Position, Rect)>,
 ) -> [Rect; PANEL_COUNT] {
     let mut result = [canvas; PANEL_COUNT];
+    let deferred = browser.is_positive() && deferred_browser(panels);
+    let shared = shared_stack(canvas, schematic, deferred);
     for side in [Position::Left, Position::Right] {
-        let deferred = browser.is_positive() && deferred_browser(panels);
+        if shared && side == Position::Right {
+            break;
+        }
         let bottom = if side == Position::Right { canvas.bottom() - reserve_right } else { canvas.bottom() };
-        let members: Vec<_> =
-            order(panels).into_iter().filter(|&i| panels[i].position() == side && if i == BROWSER { deferred } else { visible[i] }).collect();
+        let members: Vec<_> = order(panels)
+            .into_iter()
+            .filter(|&i| {
+                let position = panels[i].position();
+                let shown = if i == BROWSER { deferred } else { visible[i] };
+                shown && position != Position::Floating && (shared || position == side)
+            })
+            .collect();
         if members.is_empty() {
             continue;
         }
@@ -224,7 +249,7 @@ pub(super) fn areas(
         } else {
             canvas.top()
         };
-        let top = catalog.filter(|(edge, rect)| *edge == side && rect.is_positive()).map_or(top, |(_, rect)| top.max(rect.bottom()));
+        let top = catalog.filter(|(edge, rect)| (shared || *edge == side) && rect.is_positive()).map_or(top, |(_, rect)| top.max(rect.bottom()));
         let height = (bottom - top).max(0.0);
         let filter_limit = if members.len() == 1 { height } else { height * 0.45 };
         let wanted: Vec<_> = members
@@ -412,6 +437,14 @@ mod tests {
     use super::*;
     use egui::pos2;
 
+    #[test]
+    fn verification_controls_reject_a_shallow_uncovered_strip() {
+        let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1400., 400.));
+        let inspector = Rect::from_min_max(canvas.min, pos2(1400., 370.));
+        assert_eq!(verification_space(canvas, &[inspector]), None);
+        assert_eq!(verification_space(canvas, &[]), Some(canvas));
+    }
+
     /// Short cards keep their own height and the rest share what they leave.
     #[test]
     fn a_column_gives_spare_room_to_the_cards_that_need_it() {
@@ -433,6 +466,25 @@ mod tests {
         assert_eq!(slots[FILTERS].bottom(), canvas.bottom());
         let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, false, true, false, false, false, false], false, 0., None);
         assert_eq!(slots[FILTERS].height(), pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT);
+    }
+
+    #[test]
+    fn deferred_browser_and_opposite_inspector_share_only_narrow_schematic_slots() {
+        let mut panels = defaults();
+        panels[NETS].set_dock_index(0);
+        panels[BROWSER].set_dock_index(1);
+        panels[BROWSER].set_position(Position::Left, None);
+        for width in [420., 1200.] {
+            let canvas = Rect::from_min_max(pos2(0., 0.), pos2(width, 800.));
+            let slots = areas(canvas, canvas, &panels, [false, false, false, false, true, false, false], true, 0., None);
+            if width < 600. {
+                assert!(slots[NETS].is_positive() && slots[BROWSER].is_positive());
+                assert_eq!(slots[NETS].bottom(), slots[BROWSER].top());
+            } else {
+                assert_eq!(slots[NETS], canvas);
+                assert_eq!(slots[BROWSER], canvas);
+            }
+        }
     }
 
     /// Compact columns close up under the card drawn above; Floating keeps the shared split.

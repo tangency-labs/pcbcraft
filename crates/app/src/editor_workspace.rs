@@ -1945,9 +1945,11 @@ impl PcbApp {
         );
         let mut cards = board_panel.as_ref().map_or([Rect::NOTHING; crate::workspace_panels::PANEL_COUNT], |drawn| drawn.cards);
         let compact = self.preferences.panel_style == pcbcraft_chrome::workspace::PanelStyle::Compact;
+        // In a shared stack, following a same-side neighbour could skip an opposite-side slot.
+        let shared = crate::workspace_panels::shared_stack(area, !board, defer_browser);
         // A card's slot, closed up beneath the cards drawn above it in Compact style.
         let dock = |index: usize, cards: &[Rect; crate::workspace_panels::PANEL_COUNT]| {
-            crate::workspace_panels::follow(slots[index], crate::workspace_panels::above(&slot_panels, index, cards), compact)
+            crate::workspace_panels::follow(slots[index], crate::workspace_panels::above(&slot_panels, index, cards), compact && !shared)
         };
         #[cfg(not(target_arch = "wasm32"))]
         let assistant = if self.views.host != self.views.main { Rect::NOTHING } else { self.assistant.covered_rect(workspace) };
@@ -2009,7 +2011,7 @@ impl PcbApp {
         }
         // Filters always follow the last visible card. The panel frame adds the style's gap.
         let filters = crate::workspace_panels::FILTERS;
-        let filters_area = crate::workspace_panels::follow(slots[filters], crate::workspace_panels::above(&slot_panels, filters, &cards), true);
+        let filters_area = crate::workspace_panels::follow(slots[filters], crate::workspace_panels::above(&slot_panels, filters, &cards), !shared);
         // Filters are drawn before DRC so a Compact DRC card can start below a right-docked
         // Selection filters card, which stacks directly under Properties.
         let filters_rect = if project_focus && self.views.active.filters_open {
@@ -2023,7 +2025,9 @@ impl PcbApp {
         if defer_browser {
             let side = slot_panels[BROWSER].position();
             let mut slot = slots[BROWSER];
-            slot.min.y = area.top();
+            if !shared {
+                slot.min.y = area.top();
+            }
             for i in crate::workspace_panels::order(&slot_panels).into_iter().take_while(|&i| i != BROWSER) {
                 if slot_panels[i].position() == side && cards[i].is_positive() {
                     slot.min.y = slot.top().max(cards[i].bottom());
@@ -2044,6 +2048,8 @@ impl PcbApp {
             };
         }
         cards[BROWSER] = covered[0];
+        // Everything appended after the movable cards is reserved workspace UI.
+        let reserved_start = covered.len();
 
         #[cfg(not(target_arch = "wasm32"))]
         let mut reference_focus = None;
@@ -2122,7 +2128,7 @@ impl PcbApp {
 
             if self.views.active.board.voltage_drop.open {
                 // Keep the trial next to the board without covering Width, Layers or DRC.
-                let trial_area = workspace::catalog::uncovered(area, &covered);
+                let trial_area = crate::workspace_panels::verification_space(area, &covered).unwrap_or(area);
                 covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
             }
         }
@@ -2149,12 +2155,13 @@ impl PcbApp {
         if project_focus {
             crate::workspace_panels::insert_card(ui, area, &mut self.views.active.panels, &cards, catalog);
             let parts = if board { Rect::NOTHING } else { self.parts.rect() };
+            let reserved = std::iter::once(assistant).chain(covered[reserved_start..].iter().copied());
             for (i, panel) in self.views.active.panels.iter_mut().enumerate() {
-                let others = cards.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, r)| *r).chain([parts]);
+                let others = cards.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, r)| *r).chain([parts]).chain(reserved.clone());
                 panel.settle_drop(area, cards[i], others);
             }
             if !board {
-                self.parts.settle_drop(area, &cards);
+                self.parts.settle_drop(area, cards.iter().copied().chain(reserved));
             }
         }
         // Floating cards still block canvas input and Fit, but never anchor canvas controls.

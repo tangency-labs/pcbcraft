@@ -249,6 +249,7 @@ fn header_drag_cancellation_and_edge_drop_keep_selection() {
     let mut h = fixture(false);
     let before = document(&h);
     let selection = h.state().views.active.schematic.selection.clone();
+    let committed = crate::workspace_panels::SavedPanels::capture(&h.state().views.active.panels);
     let from = h.get_by_label("Move Selection filters").rect().center();
     let to = h.get_by_label("Schematic canvas").rect().center();
     h.drag_at(from);
@@ -256,6 +257,7 @@ fn header_drag_cancellation_and_edge_drop_keep_selection() {
     h.hover_at(to);
     h.run();
     assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Floating);
+    assert_eq!(crate::workspace_panels::SavedPanels::capture(&h.state().views.active.panels), committed);
     h.key_press(Key::Escape);
     h.run();
     h.drop_at(to);
@@ -624,6 +626,7 @@ fn automatic_review_waits_for_a_panel_drag_and_resize() {
     click(&mut h, "Preview position");
     click(&mut h, "Float");
     let before = h.get_by_label("Resize Preview width").rect().right() - h.get_by_label("Resize Preview width from left").rect().left();
+    let committed = h.state().views.active.panels[PROPERTIES].saved_state();
     let edge = h.get_by_label("Resize Preview width").rect().center();
     let target = edge - egui::vec2(80., 0.);
     h.drag_at(edge);
@@ -631,6 +634,7 @@ fn automatic_review_waits_for_a_panel_drag_and_resize() {
     h.hover_at(target);
     h.run();
     assert!(h.state().views.active.panels[PROPERTIES].is_dragging());
+    assert_eq!(h.state().views.active.panels[PROPERTIES].saved_state(), committed);
     manufacturing::finish_canvas_export(&mut h, dir.path());
     assert!(h.state().views.active.panels[PROPERTIES].is_dragging());
     h.drop_at(target);
@@ -974,4 +978,24 @@ fn browser_can_dock_between_filters_and_layers_on_the_left() {
     let layers = card_rect(&h, "Move Layers");
     assert!(filters.bottom() < browser.top() && browser.bottom() < layers.top(), "{filters:?} {browser:?} {layers:?}");
     assert_eq!(document(&h), before);
+}
+
+#[test]
+fn floating_filters_clear_reserved_drc_controls() {
+    let mut h = fixture(true);
+    h.state_mut().views.active.board.drc.open = true;
+    h.state_mut().views.active.panels[FILTERS].set_position(Position::Floating, Some([400., 100.]));
+    h.run();
+    let drc = card_rect(&h, "Collapse DRC");
+    let start = h.get_by_label("Move Selection filters").rect().center();
+    let target = egui::pos2(drc.left() - 30., drc.top() + 36.);
+    h.drag_at(start);
+    h.run();
+    h.hover_at(target);
+    h.run();
+    assert!(card_rect(&h, "Move Selection filters").intersects(drc));
+    h.drop_at(target);
+    h.run();
+    assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Floating);
+    assert!(!card_rect(&h, "Move Selection filters").intersects(card_rect(&h, "Collapse DRC")));
 }

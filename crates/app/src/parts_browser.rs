@@ -344,7 +344,7 @@ impl PartsBrowser {
         if self.open && self.mode == Mode::Compact { self.rect } else { Rect::NOTHING }
     }
     /// Finish a catalog header drop against this view's visible cards.
-    pub(super) fn settle_drop(&mut self, canvas: Rect, cards: &[Rect]) {
+    pub(super) fn settle_drop(&mut self, canvas: Rect, cards: impl Iterator<Item = Rect>) {
         self.panel.settle_drop(canvas, self.rect(), cards);
     }
 
