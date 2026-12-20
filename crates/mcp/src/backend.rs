@@ -166,7 +166,7 @@ impl Catalog {
 }
 
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
-/// `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
+/// `project.inspect_page`, `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
 pub trait Backend {
     /// Run an engine or project operation and return its result or a coded tool error.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure>;
@@ -639,6 +639,8 @@ pub struct Headless {
     session: Session,
     api_version: u32,
     deprecations: &'static [Deprecation],
+    #[cfg(not(target_arch = "wasm32"))]
+    check: crate::design_check::HeadlessJob,
     save_as: Option<SaveAs>,
     save: Option<Save>,
     versions: Option<ProjectVersions>,
@@ -653,6 +655,8 @@ impl Default for Headless {
             session: Session::default(),
             api_version: COMMAND_API_VERSION,
             deprecations: DEPRECATIONS,
+            #[cfg(not(target_arch = "wasm32"))]
+            check: Default::default(),
             save_as: None,
             save: None,
             versions: None,
@@ -789,6 +793,14 @@ impl Headless {
 impl Backend for Headless {
     /// Apply the requested command and return either inspection or the resulting revision.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.check.discard_expired();
+            if method == crate::design_check::METHOD {
+                self.last_timing = None;
+                return self.check.call(&self.session, &params);
+            }
+        }
         if !self.timing_enabled {
             return self.call_untimed(method, params);
         }
@@ -813,6 +825,8 @@ impl Backend for Headless {
     /// Execute as [`Headless::execute_unwarned`] does; an edit adds its warnings about models it
     /// newly pins in Embed without their bytes.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check.discard_expired();
         let revision = self.session.revision();
         let (result, mut warnings) = self.execute_unwarned(request)?;
         if self.session.revision() != revision {
@@ -1005,6 +1019,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
+                | pcbcraft_engine::decoupling::EDIT
+                | pcbcraft_engine::decoupling::INSPECT
                 | pcbcraft_engine::CHECK_DESIGN
                 | pcbcraft_engine::CHECK_ASSEMBLY
                 | pcbcraft_engine::CHECK_HEIGHTS
@@ -1013,11 +1029,13 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::UNFILL_ZONES
                 | pcbcraft_engine::board::fill::INSPECT_FILL
                 | pcbcraft_engine::EXPORT_FABRICATION
+                | pcbcraft_engine::board::dxf::EXPORT_DXF
                 | pcbcraft_engine::INSPECT_PAD_OPENINGS
                 | pcbcraft_engine::board::arc::SET_ARCS
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::board::round_corners::ROUND_CORNERS
                 | pcbcraft_engine::MERGE_TRACKS
+                | pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                 | pcbcraft_engine::CHOOSE_TEST_POINTS
                 | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
@@ -1102,6 +1120,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             let (projection, effective_fields) = inspect_options(params)?;
             Ok(session.inspect_with(projection, effective_fields))
         }
+        "project.inspect_page" => session.inspect_page(params).map_err(Failure::from),
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
             let source = pcbcraft_engine::board::correspondence::Source::parse(&params["source"])
@@ -1205,6 +1224,12 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
 
             let started = Instant::now();
             let result = Ok(session.inspect_with(projection, effective_fields));
+            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
+            result
+        }
+        "project.inspect_page" => {
+            let started = Instant::now();
+            let result = session.inspect_page(params).map_err(Failure::from);
             timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
             result
         }

@@ -185,6 +185,7 @@
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
+  the distance from [decoupling capacitors](../pcb/decoupling.md) to the pins they are tied to,
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.census` counts footprints, pads, tracks, vias, drawings and zones without editing the board.
   Layer counts cover pads, tracks, vias, drawings and zones; net counts cover pads, tracks, vias
@@ -221,8 +222,12 @@
   embedded microstrip (which needs the other side's dielectric model) return `unsupported` with
   `reasons`, no `estimate` or `cross_section`, and never reach a solver. For single-ended
   [`symmetric_stripline` and `asymmetric_stripline`](../pcb/board-materials.md#single-ended-stripline),
-  use `forward` with `width_nm` or `inverse_width` with `target_z0_milliohm`. Other complete
-  structures return `unsupported`. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
+  use `forward` with `width_nm` or `inverse_width` with `target_z0_milliohm`. For
+  [`edge_coupled_stripline`](../pcb/board-materials.md#edge-coupled-stripline), use `forward` with
+  `width_nm` and `gap_nm` or `inverse_gap` with `width_nm` and `target_zdiff_milliohm` to obtain
+  `estimate.zdiff_ohms`, `estimate.even_ohms`, `estimate.odd_ohms` and `estimate.gap_nm`. Other
+  complete structures—including `edge_coupled_microstrip` (unsupported until follow-up work builds
+  on #1235's single-ended microstrip model)—return `unsupported`. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
   dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
   back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
   replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs.
@@ -299,6 +304,12 @@
   arcs about one centre, and a segment can step sideways. **Route › Track group** (Shift+X) drives it
   from the canvas: pick the pads, click centerline vertices and finish on the far pads. No layer
   changes yet. See [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
+- `pcb.resolve_bus_connections` resolves a schematic bus label by name (or sheet and label ID) to
+  its board-side member airwires (`{footprint, pad, at}`) and pads (`{footprint, pad}`) in written
+  bus order so callers can orient and project chosen endpoints to `{footprint, pad}` for
+  `pcb.route_bundle`, reporting unmatched members with an explicit status and excluding all nets
+  outside the bus. It is read-only. See
+  [Select a bus for routing](../pcb/route-planning.md#select-a-bus-for-routing).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
   layer and via pairs that hop to another layer and back, each with object IDs and a location.

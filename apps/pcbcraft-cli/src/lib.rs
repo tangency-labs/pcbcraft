@@ -37,6 +37,7 @@ const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
 
 mod checks;
 mod inspection;
+mod merge;
 mod new_output;
 mod recovery;
 
@@ -90,6 +91,13 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli export PROJECT RECIPE OUTPUT.zip
                         Write the files of a saved output recipe, named by its name or ID, to a new
                         ZIP. Copper zones are poured in memory first. The project is never changed.
+       pcbcraft-cli merge BASE OURS THEIRS OUTPUT [--ours|--theirs]
+                        Merge two edited copies of a project from the version both started with, and
+                        write the result to OUTPUT, a new folder or .pc package. The inputs are
+                        folders or packages and are never changed, except that OUTPUT may name the
+                        package OURS to replace it. When both copies changed the same thing, the
+                        conflicts are listed, nothing is written and the exit status is 3; --ours or
+                        --theirs takes that side's version instead.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli --help, -h
@@ -132,6 +140,15 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             }
         }
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
+        [command, base, ours, theirs, output, options @ ..] if command == "merge" => {
+            let Some(prefer) = merge::preference(options) else {
+                return usage_error();
+            };
+            match merge::merge([base, ours, theirs].map(Path::new), Path::new(output), prefer) {
+                Ok(outcome) => return ExitCode::from(merge_exit(&outcome, &mut io::stderr())),
+                Err(error) => Err(error),
+            }
+        }
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
@@ -185,6 +202,35 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The exit status of a finished merge: 0 when the project was written, 3 when conflicts stopped
+/// it. The renumbering notes and conflict list go to `report` on a best-effort basis; a failed
+/// write can't change the status, because the outcome on disk is already settled.
+fn merge_exit(outcome: &merge::Outcome, report: &mut impl Write) -> u8 {
+    match outcome {
+        merge::Outcome::Merged(notes) => {
+            let _ = report_merge(report, "", notes);
+            0
+        }
+        merge::Outcome::Conflicts(conflicts) => {
+            let heading = "Both copies changed the same things, so nothing was written. Add --ours or --theirs to take that side's version.\n";
+            let _ = report_merge(report, heading, conflicts);
+            checks::FINDINGS_EXIT
+        }
+    }
+}
+
+/// Write what a merge reports, a heading and indented lines, in one write. On stderr Git shows
+/// it beside its own messages.
+fn report_merge(report: &mut impl Write, heading: &str, lines: &[String]) -> io::Result<()> {
+    let mut text = heading.to_owned();
+    for line in lines {
+        text.push_str("  ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    report.write_all(text.as_bytes())
 }
 
 /// Show the usage for arguments that were not understood and give exit status 2. A failed write
@@ -1014,6 +1060,33 @@ mod tests {
         assert_eq!(headless_options(&options(&["--connection-file", "editor.json"])), None);
     }
 
+    /// A stderr that refuses writes.
+    struct ClosedStderr;
+
+    impl Write for ClosedStderr {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    /// A merge already published, or stopped by conflicts, keeps its status when its report
+    /// can't be written: 0 for a written project and 3 for conflicts.
+    #[test]
+    fn merge_status_survives_a_failed_report() {
+        let notes = vec!["R2 renumbered to R3".to_owned()];
+        assert_eq!(merge_exit(&merge::Outcome::Merged(notes.clone()), &mut ClosedStderr), 0);
+        assert_eq!(merge_exit(&merge::Outcome::Conflicts(notes.clone()), &mut ClosedStderr), checks::FINDINGS_EXIT);
+        let mut written = Vec::new();
+        assert_eq!(merge_exit(&merge::Outcome::Conflicts(notes), &mut written), checks::FINDINGS_EXIT);
+        let text = String::from_utf8_lossy(&written);
+        assert!(text.starts_with("Both copies changed the same things"), "{text}");
+        assert!(text.ends_with("  R2 renumbered to R3\n"), "{text}");
+    }
+
     /// A snapshot takes a named view and an optional size, and refuses anything else.
     #[test]
     fn snapshot_takes_a_named_view_and_an_optional_size() {
@@ -1200,6 +1273,8 @@ mod tests {
                 .current_dir(&root)
                 .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
                 .args(["-c", "core.autocrlf=false"])
+                // Keep post-commit maintenance locks out of the byte-for-byte repository snapshots.
+                .args(["-c", "maintenance.auto=false"])
                 .args(arguments)
                 .status()
                 .unwrap();
