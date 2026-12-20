@@ -389,6 +389,24 @@ fn publish_distinguishes_rename_refusal_from_post_commit_sync_failure() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+/// Model a child holding an inherited descriptor before exec. The lock must last
+/// through cleanup and the sync interval, but a duplicate must not block the retry.
+#[cfg(target_os = "linux")]
+#[test]
+fn duplicate_parent_descriptor_does_not_extend_publication_lock() -> io::Result<()> {
+    let dir = private_parent()?;
+    let destination = dir.path().join("fab");
+    let stage = Stage::begin(dir.path(), &destination)?;
+    let inherited = stage.parent_fd().try_clone()?;
+    let (cleanup, guard) = stage.clean();
+    cleanup?;
+    assert!(Stage::begin(dir.path(), &destination).is_err());
+    drop(guard);
+    let retry = Stage::begin(dir.path(), &destination)?;
+    drop(inherited);
+    retry.clean().0
+}
+
 /// Stage with the real marker and writer, then intentionally omit cleanup. Dropping the file
 /// lock simulates the state observable after writer interruption without spawning a process.
 #[cfg(target_os = "linux")]

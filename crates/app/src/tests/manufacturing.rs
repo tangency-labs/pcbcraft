@@ -1920,13 +1920,16 @@ fn automatic_review_waits_for_a_catalog_drop() {
         h.run();
         h.hover_at(to);
         h.run();
-        let revision = h.state().session.revision();
+        let parts = h.state().session.project().unwrap().components().count();
         finish_canvas_export(&mut h, dir.path());
         assert_eq!(h.state().parts.open, compact);
         assert!(egui::DragAndDrop::payload::<crate::PartDrag>(&h.ctx).is_some());
         h.drop_at(to);
         assert_canvas_review(&mut h, editor);
-        assert_eq!(h.state().session.revision(), revision + 1);
+        assert_eq!(h.state().session.project().unwrap().components().count(), parts + 1);
+        // One edit: the part, with the wire to a pin that it landed on.
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(h.state().session.project().unwrap().components().count(), parts);
     }
 }
 

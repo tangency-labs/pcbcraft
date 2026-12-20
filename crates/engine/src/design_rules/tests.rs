@@ -402,8 +402,12 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
             assert!(crate::command(command).is_some());
         }
     }
-    for property in Property::ALL {
+    for property in RULE_KINDS {
         assert_eq!(owners.remove(property.as_str()), Some("design_rule"));
+    }
+    // Plated drill and slot limits are not rule kinds, so discovery does not offer them.
+    for property in Property::ALL.into_iter().filter(|property| !RULE_KINDS.contains(property)) {
+        assert!(!owners.contains_key(property.as_str()), "{}", property.as_str());
     }
     for (owner, kinds) in [
         ("matching_group", &["tolerance", "max_pair_skew_nm"][..]),
@@ -518,6 +522,11 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
 /// per-kind value ranges, including last accepted and first refused values for every kind.
 #[test]
 fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
+    fn published_kinds(cmd: &crate::Command) -> Vec<Value> {
+        let schema = crate::command_api::contract_of(&cmd.to_json());
+        schema["params"]["properties"]["definition"]["properties"]["kind"]["enum"].as_array().unwrap().clone()
+    }
+
     let mut session = board_fixture();
     let rule = create(&mut session, definition("Range check", "clearance_nm", json!({}), 0));
     let create_cmd = crate::command(CREATE).unwrap();
@@ -538,8 +547,8 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
             }
         }
         let all_of = published["allOf"].as_array().unwrap();
-        assert_eq!(all_of.len(), Property::ALL.len());
-        for property in Property::ALL {
+        assert_eq!(all_of.len(), RULE_KINDS.len());
+        for property in RULE_KINDS {
             let (min, max) = property.range();
             let entry = all_of.iter().find(|item| item["if"]["properties"]["kind"]["const"] == json!(property.as_str())).unwrap();
             assert_eq!(entry["if"]["required"], json!(["kind"]));
@@ -548,8 +557,21 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
         }
     }
 
-    // Exercise exact min/max boundaries and first out-of-range values for every Property kind.
-    for property in Property::ALL {
+    // Net-class properties outside the rule vocabulary are refused as kinds, whatever the value.
+    for property in Property::ALL.into_iter().filter(|property| !RULE_KINDS.contains(property)) {
+        let kind = property.as_str();
+        assert!(!published_kinds(create_cmd).contains(&json!(kind)), "{kind}");
+        let saved = session.snapshot().unwrap();
+        let bad = definition("Plated", kind, json!({}), property.range().1);
+        let create_params = json!({"expected_revision":session.revision(),"definition":bad});
+        assert!(matches!(crate::check_params(create_cmd, &create_params), Err(CommandError::InvalidParams(_))), "{kind}");
+        assert!(matches!(edit(&mut session, CREATE, json!({"definition":bad})), Err(CommandError::InvalidParams(_))), "{kind}");
+        assert!(matches!(edit(&mut session, UPDATE, json!({"rule":rule,"definition":bad})), Err(CommandError::InvalidParams(_))), "{kind}");
+        assert!(Arc::ptr_eq(&saved, &session.snapshot().unwrap()));
+    }
+
+    // Exercise exact min/max boundaries and first out-of-range values for every rule kind.
+    for property in RULE_KINDS {
         let (min, max) = property.range();
         let kind = property.as_str();
         for accepted in [min, max] {

@@ -329,9 +329,12 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
 - **Not on crates.io.** `solidcore-step`, `solidcore-ops` and `solidcore-convert`
   are marked `publish = false`, and `solidcore-record` is unpublished, so the git
   pin is the only source today.
-- **Reader coverage.** Faces whose edges have no closed-form parameter curve on
-  their surface are refused with their solid; the kernel can make those curves
-  but is not asked to yet. Names of assembly occurrences and colours are not
+- **Reader coverage.** `read_step` refuses a solid when an edge has no
+  closed-form parameter curve on its surface; the kernel can make those curves
+  but is not asked to yet. `read_step_preview`, used by model import and the 3D
+  views, fits them with straight segments within the accuracy the file states. It
+  stops at 1,024 segments per edge, so a curved edge is still refused when that
+  accuracy is very fine: a 2 mm pin cut at 30° is read at 10 nm and refused at 1 nm. Names of assembly occurrences and colours are not
   read yet, and the writer writes no colours.
 - **Assembly size.** A STEP file whose assembly places more than 100,000 bodies,
   exceeds its work budget, or nests deeper than 32 combined occurrence/mapping

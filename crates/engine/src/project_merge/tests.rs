@@ -788,6 +788,73 @@ fn assembly_variants_of_both_copies_are_kept() {
     assert_eq!(variants, [(first, "Lite"), (second, "Full")]);
 }
 
+#[test]
+fn a_first_comment_merges_with_a_first_class_drill_limit() {
+    let base = base();
+    let comments = edited(&base, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    let limits = edited(&base, |session| {
+        apply(session, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":400_000}}));
+    });
+    assert_eq!(parse(&comments).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/79");
+    for (ours, theirs) in [(&comments, &limits), (&limits, &comments)] {
+        let merged = merge(&base, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!(entry["format"], "pcbcraft-project/84");
+        assert_eq!(entry["comments"], true);
+        assert_eq!(entry["net_classes"], parse(&limits).unwrap()[ENTRY_POINT]["net_classes"]);
+        let session = open(&merged);
+        assert_eq!(session.project().unwrap().review_comments().len(), 1);
+        assert_eq!(save(&session), merged);
+    }
+}
+
+#[test]
+fn merged_disjoint_drill_resets_restore_the_core_rule_format() {
+    check_drill_resets(false);
+    check_drill_resets(true);
+}
+
+fn check_drill_resets(pad_history: bool) {
+    use crate::board::rules::{SET_RULES, Values};
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let set = |session: &mut Session, rules: Values| apply(session, SET_RULES, json!({"board":board,"rules":rules}));
+    let core = Values { clearance_nm: 240_000, ..Values::default() };
+    set(&mut session, core);
+    if pad_history {
+        let mut project = session.snapshot().unwrap();
+        Arc::make_mut(&mut Arc::make_mut(&mut project).board).pad_override_format = true;
+        session.open_snapshot(project);
+    }
+    let plain = save(&session);
+    set(&mut session, Values { min_non_plated_drill_nm: 300_000, max_plated_drill_nm: 5_000_000, ..core });
+    let base = save(&session);
+    let ours = edited(&base, |s| set(s, Values { max_plated_drill_nm: 5_000_000, ..core }));
+    let theirs = edited(&base, |s| set(s, Values { min_non_plated_drill_nm: 300_000, ..core }));
+    let merged = merge(&base, &ours, &theirs, None).unwrap().documents;
+    let path = crate::persistence::test_board_path(&merged);
+    let record = &parse(&merged).unwrap()[&path];
+    assert_eq!(record["rules"]["format"], "pcbcraft-rules/1");
+    assert_eq!(record, &parse(&plain).unwrap()[&path]);
+    assert_eq!(save(&open(&merged)), merged);
+    if pad_history {
+        assert_eq!(record["format"], "pcbcraft-board/60");
+    }
+}
+
+#[test]
+fn waiver_items_keep_suffixes_and_sort_after_renumbering() {
+    let new = Renumber { after: 8, last: 9, shift: 1 };
+    let mut board =
+        json!({"waivers":[{"items":["footprint-8:1","footprint-9:A:1","footprint-9:np_slot:2","footprint-9:npth:1"],"reason":"footprint-9"}]});
+    new.document("board.json", &mut board).unwrap();
+    assert_eq!(board["waivers"][0]["items"], json!(["footprint-10:A:1", "footprint-10:np_slot:2", "footprint-10:npth:1", "footprint-8:1"]));
+    assert_eq!(board["waivers"][0]["reason"], "footprint-9");
+}
+
 /// Add a review comment and return its ID.
 fn comment(session: &mut Session, mut params: Value) -> uuid::Uuid {
     params["text"] = json!("Check this");

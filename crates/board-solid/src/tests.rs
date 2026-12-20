@@ -940,3 +940,18 @@ fn section_tilt_refused_out_of_range() {
     let negative = Plane::new(Axis::Z, 0, 0.0, Keep::Negative).unwrap();
     assert!(negative.keeps([0.0, 0.0, -1.0]) && negative.keeps([0.0, 0.0, 0.0]) && !negative.keeps([0.0, 0.0, 1.0]));
 }
+
+/// Only vias through the whole board drill it; a blind one leaves the solid closed.
+#[test]
+fn a_blind_via_does_not_drill_through_the_board() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    let project = session.project().unwrap();
+    let stack: Vec<_> = project.board_setup().unwrap().copper_stack().map(|copper| copper.layer).collect();
+    apply(&mut session, "pcb.add_via", json!({"at":{"x_nm":0,"y_nm":0}}));
+    apply(&mut session, "pcb.add_via", json!({"at":{"x_nm":5_000_000,"y_nm":0},"span":{"start":stack[0],"end":stack[1]}}));
+    let board = session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.vias().len(), 2);
+    assert_eq!(round_drills(board).iter().map(|drill| drill.center).collect::<Vec<_>>(), [board1_point(Point { x_nm: 0, y_nm: 0 })]);
+}

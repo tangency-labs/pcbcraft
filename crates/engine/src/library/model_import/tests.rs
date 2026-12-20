@@ -106,6 +106,17 @@ fn unreadable_files_and_refused_solids_are_refused() {
     assert!(error.contains("unreadable") && error.contains("#900"), "{error}");
 }
 
+/// A pin cut at an angle, whose elliptic edge has no closed-form curve on its side, is imported: the
+/// 3D views can show it, though the exact reader refuses it.
+#[test]
+fn a_file_the_3d_views_can_show_is_imported() {
+    let pin: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step-fitted/slanted_pin.step");
+    assert_eq!(pcbcraft_geometry::read_step(pin).unwrap().refused.len(), 1);
+    let meta = Metadata::parse(&metadata(json!({}))).unwrap();
+    let prepared = prepare(pin, &meta, &destination(&Documents::new()), &manifest(), 0, None, false).unwrap();
+    assert_eq!(prepared.record().geometry.size_bytes, pin.len() as u64);
+}
+
 /// Metadata is required and checked: redistribution and source have no default, text and IDs
 /// follow the record rules, and frame values stay within their bounds.
 #[test]

@@ -114,11 +114,14 @@ mod native_part_properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_picker;
 mod native_sources;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_sources::git::CacheLease as GitCacheLease;
 mod native_viewport;
 mod net_appearance;
 mod net_class_editor;
 mod net_highlight;
 mod net_inspector;
+mod net_join;
 mod net_labels;
 mod no_connect;
 #[cfg(not(target_arch = "wasm32"))]
@@ -417,6 +420,8 @@ enum Dialog {
     /// Lists a junction's branches and previews detaching the chosen one, for its opening view and revision.
     DetachBranch(Box<junction_detach::Edit>),
     AddLibrary(Option<String>),
+    #[cfg(not(target_arch = "wasm32"))]
+    AddConnection(Box<native_sources::connection::Flow>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
     DeleteLibraryItem(Box<native_sources::items::Draft>),
@@ -440,6 +445,8 @@ enum Dialog {
     MergeSheet(Box<sheet_split::MergeEdit>),
     /// A captured before/after review of rerouting the selected schematic wires.
     WireCleanup(Box<wire_cleanup::Edit>),
+    /// The nets that a refused placement or move would join, before it is accepted.
+    NetJoin(Box<net_join::Review>),
     /// A search through schematic text with the changes it would make, before they are applied.
     ReplaceText(Box<replace_text::Edit>),
     /// Labels for the pins of one symbol, reviewed before they are added.
@@ -875,7 +882,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             home_open_path: None,
             properties_open: true,
-            arrangements: arrangements::Arrangements::from_storage(cc.storage.and_then(|storage| storage.get_string(arrangements::STORAGE_KEY))),
+            arrangements: cc.storage.map(arrangements::load).unwrap_or_default(),
             preferences,
             keymap,
             library_preferences: placement_filters::Settings::parse(cc.storage.and_then(|s| s.get_string(placement_filters::STORAGE_KEY))),
@@ -1050,8 +1057,11 @@ impl PcbApp {
     /// deletes likewise take the keep-wires preference unless `keep_wires` is given. On the
     /// desktop, a command that changes the session and ran for a long time requests a recovery
     /// snapshot on the next frame.
+    /// A schematic edit refused because it joins nets opens the review that can accept it.
     fn run(&mut self, id: &str, params: &Value) {
-        self.run_project_command(id, params, None);
+        if let Some(error) = self.run_project_command(id, params, None) {
+            self.review_net_joins(id, params, &error);
+        }
     }
 
     /// Share command errors, recovery and view synchronization with immediate canvas nudges.
@@ -2162,8 +2172,8 @@ impl PcbApp {
                 label: "Properties",
                 description: "Toggle Properties",
                 shortcut: "",
-                enabled: has_project && schematic,
-                active: self.properties_open,
+                enabled: has_project && (schematic || board_nets),
+                active: self.panel_open(Panel::Properties),
                 menu_check: Some(CheckKind::Toggle),
             },
             RibbonTool {
@@ -2184,6 +2194,15 @@ impl PcbApp {
                 active: has_project && board_nets && self.views.active.board.pour_inspector.open,
                 menu_check: Some(CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Sheet,
+                label: "Layers",
+                description: "Toggle Layers",
+                shortcut: "",
+                enabled: has_project && board_nets,
+                active: board_nets && !self.views.active.board.layers_panel_hidden,
+                menu_check: Some(CheckKind::Toggle),
+            },
         ];
         let toggled = match workspace::ribbon_group(ui, "Panels", &panels) {
             Some(0) => Some(Panel::Browser),
@@ -2192,12 +2211,8 @@ impl PcbApp {
             Some(3) => Some(Panel::Comments),
             Some(4) => Some(Panel::Properties),
             Some(5) => Some(Panel::Filters),
-            Some(6) => {
-                let next = !self.views.active.board.pour_inspector.open;
-                self.views.active.board.pour_inspector.set_open(next);
-                self.repaint_editors(ui.ctx());
-                None
-            }
+            Some(6) => Some(Panel::Pours),
+            Some(7) => Some(Panel::Layers),
             _ => None,
         };
         if let Some(panel) = toggled
@@ -3960,6 +3975,8 @@ impl PcbApp {
             Dialog::DetachBranch(edit) => self.detach_branch_dialog(ctx, *edit),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::AddConnection(flow) => self.add_connection_dialog(ctx, *flow),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::DeleteLibraryItem(draft) => self.delete_library_item_dialog(ctx, *draft),
@@ -4091,6 +4108,7 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
             Dialog::MergeSheet(edit) => self.merge_sheet_dialog(ctx, edit),
             Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
+            Dialog::NetJoin(review) => self.net_join_dialog(ctx, review),
             Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
             Dialog::LabelPins(edit) => self.label_pins_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
@@ -5056,6 +5074,8 @@ impl eframe::App for PcbApp {
     /// Persist presentation state and desktop history; unsupported arrangement records stay intact.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(native_sources::STORAGE_KEY, self.library_sources.storage_text());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.library_sources.saving_git_sources();
         self.checkpoint_arrangements();
         if let Some(text) = self.arrangements.storage_text() {
             storage.set_string(arrangements::STORAGE_KEY, text);
