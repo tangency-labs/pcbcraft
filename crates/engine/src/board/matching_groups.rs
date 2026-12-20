@@ -1020,10 +1020,10 @@ impl Session {
         addressed_board(project, params)?;
         let Planned { candidate, report } = plan(project, None, command, params)?;
         let dry_run = params["dry_run"].as_bool().unwrap_or(false);
-        if let Some(candidate) = candidate {
-            if !dry_run {
-                self.adopt_change(Arc::new(candidate), 0);
-            }
+        if let Some(candidate) = candidate
+            && !dry_run
+        {
+            self.adopt_change(Arc::new(candidate), 0);
         }
         Ok(json!({"revision":self.revision(),"board":null,"dry_run":dry_run,"matching_group":report}))
     }
