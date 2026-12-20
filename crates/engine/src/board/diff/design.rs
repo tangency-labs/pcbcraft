@@ -67,6 +67,7 @@ pub struct Uncertain {
 #[derive(Debug, Serialize)]
 pub struct Matching {
     pub basis: &'static str,
+    pub shared_history: bool,
     pub board_watermark: Option<u64>,
     pub selected_watermark: Option<u64>,
     pub divergence_detected: Option<bool>,
@@ -118,12 +119,52 @@ pub enum ExactPin {
 pub struct DesignDiff {
     pub board: BoardTarget,
     pub accepted_source: SourceCapture,
+    pub limitations: Vec<&'static str>,
+    pub unresolved_selected_parts: Rows<PartChange>,
     pub components: Rows<PartChange>,
     pub matching: Matching,
     pub uncertain: Rows<Uncertain>,
     pub unresolved_board_part_instances: Rows<PartChange>,
     pub connections: Connections,
     pub library: Rows<LibraryChange>,
+}
+
+/// Logical comparison is not a measurement of routed copper.
+pub const MEASUREMENT_LIMIT: &str = "No routed length, zone fill, via barrel or copper connectivity measurements.";
+
+/// Exactly the Update PCB review rows, plus display details. No plan or apply token is created.
+#[derive(Debug, Serialize)]
+pub struct Outstanding {
+    pub board: BoardTarget,
+    pub changes: crate::board::update::Preview,
+    pub details: Rows<PartChange>,
+    pub limitations: Vec<&'static str>,
+}
+
+/// Reconcile the current schematic with the actual (possibly partially accepted) board input.
+pub fn outstanding(project: &Project, board: BoardTarget) -> Result<Outstanding, String> {
+    if project.board_view(board).is_none() {
+        return Err("the requested board is absent from the board revision".into());
+    }
+    let (accepted, proposed, changes) = crate::board::update::reconcile(project).map_err(|error| error.to_string())?;
+    let mut limitations = vec![MEASUREMENT_LIMIT, "Live references and values alone are not Update PCB changes."];
+    if project.board.baseline.is_none() {
+        limitations.push("No accepted baseline; Update PCB starts from an empty board.");
+    } else if !accepted.supports_primary_quantity() {
+        limitations.push("The accepted baseline does not record typed quantities.");
+    }
+    let mut details = Rows::default();
+    for change in &changes.components {
+        let id = change.component();
+        details.push(|| PartChange {
+            id,
+            possible_matches: Rows::default(),
+            fields: Vec::new(),
+            before: accepted.components.get(&id).cloned(),
+            after: proposed.components.get(&id).cloned(),
+        });
+    }
+    Ok(Outstanding { board, changes, details, limitations })
 }
 
 /// The accepted addresses on disk before an editor upgrade, tied to the exact upgraded
@@ -181,10 +222,24 @@ pub fn compare_saved(board_revision: &Project, schematic: &Project, board: Board
     if let Some(plan) = migration::plan(board_revision)? {
         migrate_components(&mut Arc::make_mut(&mut accepted).components, &plan);
     }
+    let mut historical = schematic.board.baseline.clone();
     if let Some(plan) = migration::plan(schematic)? {
         migrate_components(&mut desired.components, &plan);
+        if let Some(input) = &mut historical {
+            migrate_components(&mut Arc::make_mut(input).components, &plan);
+        }
     }
-
+    // The same immutable accepted record (including capture UUID, source digest, parts and
+    // nets) anchors the numbers that existed at the fork. A project ID alone cannot do so.
+    let shared_history = historical.as_ref() == Some(&accepted);
+    let mut limitations = vec![MEASUREMENT_LIMIT];
+    if !shared_history {
+        limitations.push("No identical accepted capture. Part identities and connections cannot be verified.");
+    }
+    if !accepted.supports_primary_quantity() {
+        limitations.push("The accepted baseline does not record typed quantities.");
+    }
+    let mut unresolved_selected_parts = Rows::default();
     let mut unresolved = Rows::default();
     let before = &accepted.components;
     let after = &desired.components;
@@ -211,14 +266,20 @@ pub fn compare_saved(board_revision: &Project, schematic: &Project, board: Board
                 let touching = |group: &&Group<'_>| group.iter().any(|&(part, _)| part == id);
                 let both = fields.contains(&"symbol") && fields.contains(&"reference");
                 let changed_group = divergence_detected == Some(true) && changed_members.contains(&id);
-                if fields.is_empty() && !changed_group {
+                if shared_history && fields.is_empty() && !changed_group {
                     continue;
                 }
-                if both || divergence_detected == Some(true) {
+                if !shared_history || both || divergence_detected == Some(true) {
                     excluded.insert(id);
                     uncertain.push(|| Uncertain {
                         candidates: row(fields, Rows::default()),
-                        reason: if both { "symbol_and_reference" } else { "divergent_saves" },
+                        reason: if both {
+                            "symbol_and_reference"
+                        } else if divergence_detected == Some(true) {
+                            "divergent_saves"
+                        } else {
+                            "unverified_history"
+                        },
                         accepted_groups: group_changes(prior.iter().filter(touching)),
                         selected_groups: group_changes(current.iter().filter(touching)),
                     });
@@ -226,7 +287,11 @@ pub fn compare_saved(board_revision: &Project, schematic: &Project, board: Board
                     components.push(|| row(fields, Rows::default()));
                 }
             }
-            (Some(_), None) if !known(id) => {
+            (None, Some(_)) if !shared_history => {
+                excluded.insert(id);
+                unresolved_selected_parts.push(|| row(Vec::new(), Rows::default()));
+            }
+            (Some(_), None) if !shared_history || !known(id) => {
                 excluded.insert(id);
                 unresolved.push(|| row(Vec::new(), Rows::default()));
             }
@@ -249,12 +314,18 @@ pub fn compare_saved(board_revision: &Project, schematic: &Project, board: Board
     prior.retain(certain);
     current.retain(certain);
     let connections = Connections { added: group_changes(current.difference(&prior)), removed: group_changes(prior.difference(&current)) };
+    if !excluded.is_empty() {
+        limitations.push("Groups involving uncertain or unresolved parts are excluded from connection totals.");
+    }
     Ok(DesignDiff {
         board,
+        limitations,
+        unresolved_selected_parts,
         accepted_source: accepted.source.clone(),
         components,
         matching: Matching {
-            basis: "component_number",
+            basis: if shared_history { "accepted_capture_and_component_number" } else { "unverified_candidates_only" },
+            shared_history,
             board_watermark: board_revision.numeric_id_high_water,
             selected_watermark: schematic.numeric_id_high_water,
             divergence_detected,

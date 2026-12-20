@@ -65,6 +65,28 @@ fn click(h: &mut App, handle: &str) {
     h.run_steps(2);
 }
 
+/// The card opens without a picker. Only a saved source needs a file.
+#[test]
+fn schematic_sources_do_not_change_the_open_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    let (ctx, view) = (h.ctx.clone(), h.state().views.active.id());
+    let snapshot = h.state().session.snapshot().unwrap();
+    h.state_mut().compare_board(&ctx, view, None).unwrap();
+    click(&mut h, "board_compare:source");
+    click(&mut h, "board_compare:source:outstanding");
+    let pending = settle(&mut h);
+    assert_eq!(pending["source"], "outstanding");
+    assert!(pending["path"].is_null());
+    assert!(pending["comparison"]["counts"].is_object() || pending["error"].as_str().is_some_and(|error| error.contains("baseline")));
+    click(&mut h, "board_compare:source");
+    click(&mut h, "board_compare:source:saved");
+    h.state_mut().views.active.board.compare.read(&ctx, Some(copy), None).unwrap();
+    let saved = settle(&mut h);
+    assert_eq!(saved["source"], "saved");
+    assert!(saved["comparison"]["counts"].is_object() || saved["error"].as_str().is_some_and(|error| error.contains("baseline")));
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
 /// A copy of the open board has no changes. Each later edit shows up without opening the copy
 /// again, Undo takes it away, and neither version is changed by the comparison.
 #[test]

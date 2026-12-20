@@ -1024,7 +1024,7 @@ impl PcbApp {
             RibbonTool {
                 icon: ToolIcon::SplitView,
                 label: "Compare",
-                description: "Show what changed on the board since an earlier copy of the project",
+                description: "Compare board revisions, outstanding schematic changes or a saved schematic",
                 shortcut: "",
                 enabled,
                 active: self.views.active.board.compare.open,

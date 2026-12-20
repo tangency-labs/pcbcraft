@@ -99,7 +99,7 @@ fn typed_baseline_and_plain_schematic_with_identical_text_differ() {
     let part = baseline.components.values_mut().find(|p| p.reference == "R1").unwrap();
     part.primary_quantity = Some(crate::library::parts::Value::Quantity { value: "4700".into(), unit: "Ohm".into() });
     baseline.validate().unwrap();
-    let report = compare(&before, &plain, before.board_target().unwrap()).unwrap();
+    let report = compare(&before, &before, before.board_target().unwrap()).unwrap();
     assert_eq!(report.components.total, 1);
     let row = &report.components.rows[0];
     assert_eq!(row.fields, ["value"]);
@@ -121,7 +121,9 @@ fn compares_connections_and_saved_library_without_substituting_another_footprint
     place(&mut session, "resistor-0603");
     let symbols = [0, 1].map(|index| symbol_id(session.project().unwrap(), index));
     edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"2"}}));
-    let after = session.snapshot().unwrap();
+    let mut after = (*session.snapshot().unwrap()).clone();
+    // Model a package edit on a copy that retained the accepted capture.
+    Arc::make_mut(&mut after.board).baseline = before.board.baseline.clone();
     let report = compare(&before, &after, before.board_target().unwrap()).unwrap();
     assert_eq!(report.components.total, 2);
     assert!(report.components.rows.iter().all(|row| row.fields == ["footprint"]));
@@ -180,7 +182,9 @@ fn isolated_labels_do_not_change_connections_but_same_name_joins_do() {
         ("join two labeled pins", &singleton_board, &joined_board, (1, 0)),
         ("break a two-pin join", &joined_board, &split, (0, 1)),
     ] {
-        let report = compare(board, schematic, board.board_target().unwrap()).unwrap();
+        let mut selected = (**schematic).clone();
+        Arc::make_mut(&mut selected.board).baseline = board.board.baseline.clone();
+        let report = compare(board, &selected, board.board_target().unwrap()).unwrap();
         assert_eq!(report.components.total, 0, "{case}");
         let nets = report.connections;
         assert_eq!((nets.added.total, nets.removed.total), expected, "{case}");
@@ -251,8 +255,9 @@ fn schematic_only_revision_is_supported_but_another_board_is_not() {
     let accepted = session.snapshot().unwrap();
     let target = accepted.board_target().unwrap();
     let report = compare(&accepted, &schematic, target).unwrap();
-    assert_eq!(report.components.total, 2);
-    assert!(report.components.rows.iter().all(|row| row.fields == ["footprint"]));
+    assert!(!report.matching.shared_history);
+    assert_eq!((report.components.total, report.uncertain.total), (0, 2));
+    assert!(report.uncertain.rows.iter().all(|row| row.reason == "unverified_history"));
     session.open_snapshot(schematic);
     edit(&mut session, "pcb.create_board", json!({}));
     let other = session.snapshot().unwrap();
@@ -282,9 +287,9 @@ fn independently_created_part_instances_are_not_matched_by_counter_or_reference(
     assert_eq!(report.uncertain.total, 1);
     assert_eq!(report.uncertain.rows[0].reason, "divergent_saves");
     assert_eq!(report.uncertain.rows[0].candidates.fields, ["value"]);
-    assert_eq!(report.components.total, 2);
-    assert_eq!(report.components.rows.iter().filter(|row| row.before.is_none()).count(), 1);
-    assert_eq!(report.components.rows.iter().filter(|row| row.after.is_none()).count(), 1);
+    assert_eq!(report.components.total, 0);
+    assert_eq!(report.unresolved_board_part_instances.total, 1);
+    assert_eq!(report.unresolved_selected_parts.total, 1);
 }
 
 /// Opening history must never mask a subsequent board acceptance in the same session.
@@ -322,13 +327,30 @@ fn symbol_and_reference_change_is_uncertain_without_divergence() {
     let part = baseline.components.values_mut().next().unwrap();
     part.reference = "R9".into();
     part.revision += 1;
-    let report = compare(&before, &selected, before.board_target().unwrap()).unwrap();
+    let report = compare(&before, &before, before.board_target().unwrap()).unwrap();
     assert_eq!((report.components.total, report.uncertain.total), (0, 1));
     let pair = &report.uncertain.rows[0];
     assert_eq!(pair.reason, "symbol_and_reference");
     assert_eq!(pair.candidates.before.as_ref().unwrap().reference, "R9");
     assert_eq!(pair.candidates.after.as_ref().unwrap().reference, "R1");
     assert_eq!((pair.accepted_groups.total, pair.selected_groups.total), (1, 1));
+}
+
+/// Even matching project, board, counters, references and source provenance cannot
+/// rescue a conflicting accepted record.
+#[test]
+fn conflicting_capture_with_equal_counters_is_not_an_edit() {
+    let mut session = accepted_board();
+    let before = session.snapshot().unwrap();
+    let symbol = symbol_id(&before, 0);
+    edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"12k"}));
+    let mut selected = (*session.snapshot().unwrap()).clone();
+    let baseline = Arc::make_mut(Arc::make_mut(&mut selected.board).baseline.as_mut().unwrap());
+    baseline.components.values_mut().next().unwrap().value = "10k".into();
+    let report = compare(&before, &selected, before.board_target().unwrap()).unwrap();
+    assert!(!report.matching.shared_history);
+    assert_eq!((report.components.total, report.uncertain.total), (0, 2));
+    assert_eq!(report.uncertain.rows[0].reason, "unverified_history");
 }
 
 /// A reused designator is only a hint, never a pairing key.

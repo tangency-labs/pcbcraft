@@ -887,6 +887,25 @@ fn promotion(accepted: &NetState, from: &str, proposed: &NetState, to: &str) -> 
     })
 }
 
+/// Shared read-only reconciliation. Only Update PCB goes on to create a selectable plan.
+pub(super) fn reconcile(snapshot: &Project) -> Result<(Arc<Baseline>, Baseline, Preview), crate::CommandError> {
+    use crate::CommandError;
+    let source = capture_source(snapshot)?;
+    let accepted = if let Some(baseline) = &snapshot.board.baseline {
+        Arc::clone(baseline)
+    } else if snapshot.board.footprints().is_empty() {
+        let target = snapshot.board_target().ok_or_else(|| CommandError::Unavailable("no physical board is available".into()))?;
+        Arc::new(Baseline::empty(target.project, target.board, source.clone()).map_err(CommandError::InvalidParams)?)
+    } else {
+        return Err(CommandError::Unavailable(
+            "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
+        ));
+    };
+    let proposed = Baseline::proposed(snapshot, &Baseline::current_choices(snapshot), source).map_err(CommandError::InvalidParams)?;
+    let changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
+    Ok((accepted, proposed, changes))
+}
+
 /// Add placement checks to the logical review. Both the cached preview and
 /// candidate construction use this check before accepting a package change.
 fn preview_for_board(board: &Board, accepted: &Baseline, proposed: &Baseline) -> Result<Preview, String> {

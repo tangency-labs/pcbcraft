@@ -619,10 +619,12 @@ fn compare_design_descriptor() -> Value {
     descriptor["id"] = json!(COMPARE_DESIGN);
     descriptor["title"] = json!("Compare Accepted Design");
     descriptor["summary"] = json!(
-        "Compare the open board's accepted baseline with a saved schematic and exact embedded footprint revisions. Reports numbered components, uncertain matches and logical terminal groups. Reads another project copy in edit scope only; changes nothing."
+        "Compare against a saved schematic (path required), or use source=outstanding without a path for Update PCB changes. Edit scope only; changes nothing."
     );
+    descriptor["params"]["required"] = json!([]);
     if let Some(properties) = descriptor["params"]["properties"].as_object_mut() {
         properties.remove("limit");
+        properties.insert("source".into(), json!({"type":"string","enum":["saved","outstanding"],"default":"saved"}));
         properties["path"]["description"] = json!("Absolute path of the selected project folder or archive");
     }
     descriptor
@@ -637,10 +639,17 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
     }
     let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
     let fields = params.as_object().ok_or_else(|| invalid(format!("`{command}` params must be an object")))?;
-    if let Some(key) = fields.keys().find(|key| !matches!((command, key.as_str()), (_, "path" | "board") | (COMPARE_BOARD, "limit"))) {
+    if let Some(key) =
+        fields.keys().find(|key| !matches!((command, key.as_str()), (_, "path" | "board") | (COMPARE_BOARD, "limit") | (COMPARE_DESIGN, "source")))
+    {
         return Err(invalid(format!("`{command}` has no parameter `{key}`")));
     }
-    let path = absolute_path(fields)?;
+    let outstanding = match fields.get("source") {
+        None => false,
+        Some(source) if source == "saved" => false,
+        Some(source) if source == "outstanding" && !fields.contains_key("path") => true,
+        _ => return Err(invalid("Use source=saved with a path or source=outstanding without a path.".into())),
+    };
     let board = match fields.get("board") {
         None => None,
         Some(board) => Some(board.as_str().ok_or_else(|| invalid("`board` must be a board ID".to_owned()))?),
@@ -655,11 +664,16 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
     };
     let after = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
     let target = after.resolve_board(board).map_err(Failure::from)?;
+    if outstanding {
+        let report = diff::design::outstanding(&after, target).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        return Ok(json!({"source":"outstanding", "revision":session.revision(), "comparison":report}));
+    }
+    let path = absolute_path(fields)?;
     if command == COMPARE_DESIGN {
         let before = read.design.as_ref().unwrap_or(&read.board)(&path)?;
         let report = diff::design::compare_saved(&after, &before, target, read.original.as_ref())
             .map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
-        return Ok(json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report}));
+        return Ok(json!({"source":"saved", "path": path.display().to_string(), "revision": session.revision(), "comparison": report}));
     }
     let before = (read.board)(&path)?;
     let report = diff::compare(&before, &after, target, limit).map_err(|error| match error {
@@ -707,6 +721,11 @@ fn compare_design_reads_selected_copy_without_changing_the_session() {
     assert!(host.execute(json!({"command":COMPARE_DESIGN,"params":{"path":"relative"}})).is_err());
     let (result, _) = host.execute(request).unwrap();
     assert_eq!(result["comparison"]["components"]["rows"][0]["after"]["value"], "22k");
+    let outstanding = json!({"command":COMPARE_DESIGN,"params":{"source":"outstanding"}});
+    assert!(restricted.execute(outstanding.clone()).is_err());
+    let (pending, _) = host.execute(outstanding).unwrap();
+    assert_eq!(pending["comparison"]["changes"]["components"], json!([]));
+    assert!(host.execute(json!({"command":COMPARE_DESIGN,"params":{"source":"outstanding","path":"/ignored"}})).is_err());
     assert_eq!(host.session.revision(), revision);
 }
 
