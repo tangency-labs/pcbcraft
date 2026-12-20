@@ -67,6 +67,21 @@ fn overvoltage_in_either_direction_and_independent_waivers() {
 }
 
 #[test]
+fn polarity_needs_a_signed_path_to_a_common_reference() {
+    let mut s = with_parts(&[("electrolytic", None)]);
+    place(&mut s, "electrolytic", 0, ["GND", "VCC"]);
+    let check = |s: &Session| run(s).capacitor_polarity().unwrap().clone();
+    declare(&mut s, "VCC", "12", "dc", None);
+    assert_eq!(check(&s).total_not_checked, 1, "the name GND does not imply zero");
+    declare(&mut s, "GND", "0", "peak_ac", None);
+    assert_eq!(check(&s).total_not_checked, 1, "even zero peak AC is not a DC declaration");
+    declare(&mut s, "VCC", "12", "dc", Some("GND"));
+    assert_eq!(check(&s).total_findings, 1, "shared reference cancels");
+    declare(&mut s, "GND", "-12", "dc", Some("VCC"));
+    assert_eq!(check(&s).not_checked[0].reason, "circular voltage references");
+}
+
+#[test]
 fn a_format_polarized_part_reopens_with_custom_roles_without_a_rating() {
     let mut s = with_parts(&[("tantalum", None), ("ambiguous", None), ("plain", None)]);
     place(&mut s, "tantalum", 0, ["A", "B"]);

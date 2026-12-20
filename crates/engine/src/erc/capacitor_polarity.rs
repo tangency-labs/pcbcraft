@@ -55,7 +55,7 @@ pub struct Report {
 /// The outer option distinguishes an undeclared part from a polarized one without roles.
 fn roles(part: &PartInstance) -> Option<Option<[&str; 2]>> {
     if part.definition.bundled_polarized_capacitor() {
-        return Some(Some(["1", "2"]));
+        return Some((part.definition.pins().len() == 2).then_some(["1", "2"]));
     }
     match part.part.as_ref()?.resolved.definition.capacitor_polarity.as_ref()? {
         CapacitorPolarity::Unknown {} => Some(None),
@@ -72,8 +72,10 @@ pub(super) fn evaluate(project: &Project, revision: u64, screen: &mut Screen) ->
     }
     let graph = project.borrowed_electrical_connectivity();
     let persistent = project.persistent_terminal_nets();
+    // Decoupling banks often repeat the same pair of rails. Follow that pair only once.
+    let mut potentials = std::collections::HashMap::new();
     for (part, roles) in parts {
-        let compare = || {
+        let mut compare = || {
             let [positive, negative] = roles.ok_or("unknown terminal roles")?;
             let connect = |id: &str| {
                 if part.definition.pin_index(id).is_none() || positive == negative {
@@ -89,12 +91,12 @@ pub(super) fn evaluate(project: &Project, revision: u64, screen: &mut Screen) ->
                 Ok((net, key))
             };
             let [(p, a), (n, b)] = [connect(positive)?, connect(negative)?];
-            let [high, low] = dc_potentials(project, [a, b])?;
-            if high >= low {
+            let [plus, minus] = (*potentials.entry([a, b]).or_insert_with(|| dc_potentials(project, [a, b])))?;
+            if plus >= minus {
                 return Ok::<_, &'static str>(None);
             }
-            let positive = Terminal { terminal: positive.into(), net: graph.net_name(p), net_id: a, volts: decimal(high) };
-            let negative = Terminal { terminal: negative.into(), net: graph.net_name(n), net_id: b, volts: decimal(low) };
+            let positive = Terminal { terminal: positive.into(), net: graph.net_name(p), net_id: a, volts: decimal(plus) };
+            let negative = Terminal { terminal: negative.into(), net: graph.net_name(n), net_id: b, volts: decimal(minus) };
             Ok(Some((positive, negative)))
         };
         let reference = part.reference();
