@@ -2596,7 +2596,10 @@ fn opening_keeps_the_size_of_a_clearance_that_just_fits_beside_an_edge() {
         for point in [[2_430_000, 1_500_000], [1_570_000, 1_500_000], [2_000_000, 1_070_000]] {
             assert_eq!(islands[0].contains(point).unwrap(), Some(true), "gap {gap} at {point:?}");
         }
-        assert_eq!(islands[0].contains([2_000_000, 1_500_000]).unwrap(), Some(false));
+        // The middle of the hole, and 0.01 mm inside its top.
+        for y in [1_500_000, 2_000_000 - gap - 10_000] {
+            assert_eq!(islands[0].contains([2_000_000, y]).unwrap(), Some(false), "gap {gap}, hole at {y}");
+        }
         // The strip above the hole is exactly as wide as the setting here: it stays, right down to the hole.
         if gap == 100_000 {
             for y in [1_910_000, 1_950_000] {
