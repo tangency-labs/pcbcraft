@@ -139,6 +139,9 @@ pub(crate) struct State {
     surface_layers: BTreeSet<Uuid>,
     visibility: Visibility,
     use_layout_copper: bool,
+    inspection: super::inspection::Inspection,
+    inspector: super::inspection::Picker,
+    explicit_layers: BTreeSet<Uuid>,
     colors: Arc<super::scene::Colors>,
     color_generation: u64,
     filters_collapsed: bool,
@@ -244,6 +247,8 @@ impl State {
         Self {
             target: self.target,
             layers: self.layers.clone(),
+            inspection: self.inspection.clone(),
+            explicit_layers: self.explicit_layers.clone(),
             surface_layers: self.surface_layers.clone(),
             visibility: self.visibility,
             use_layout_copper: self.use_layout_copper,
@@ -262,6 +267,9 @@ impl State {
         let previous = self.target.replace(target);
         if previous != Some(target) {
             self.layers = None;
+            self.inspection = Default::default();
+            self.inspector = Default::default();
+            self.explicit_layers.clear();
             self.surface_layers.clear();
             self.request = None;
             self.displayed = None;
@@ -288,6 +296,7 @@ impl State {
     /// Change one row without changing another layer, the filters, or the camera.
     fn set_layer(&mut self, layer: Option<Uuid>, visible: bool) {
         let changed = if let Some(layer) = layer {
+            self.explicit_layers.insert(layer);
             let layers = self.layers.get_or_insert_default();
             if visible { layers.insert(layer) } else { layers.remove(&layer) }
         } else {
@@ -307,6 +316,16 @@ impl State {
         self.layers
             .get_or_insert_with(|| catalog.iter().filter(|layer| layer.side.is_some()).map(|layer| layer.id).collect())
             .retain(|id| catalog.iter().any(|layer| layer.id == *id));
+        self.inspection.layers.retain(|id, _| catalog.iter().any(|layer| layer.id == *id));
+        if let Some(layers) = &mut self.layers {
+            for layer in catalog.iter().filter(|l| l.side.is_none() && l.purpose == LayerPurpose::Copper && !self.explicit_layers.contains(&l.id)) {
+                if self.inspection.net.is_some() {
+                    layers.insert(layer.id);
+                } else {
+                    layers.remove(&layer.id);
+                }
+            }
+        }
     }
 
     fn invalidate_scene_if(&mut self, changed: bool) {
@@ -486,13 +505,14 @@ impl State {
             "visible_copper_layers": self.layers.as_ref().map(|layers| layers.difference(&self.surface_layers).collect::<Vec<_>>()),
             "visible_surface_layers": self.layers.as_ref().map(|layers| layers.intersection(&self.surface_layers).collect::<Vec<_>>()),
             "visibility": self.visibility,
+            "inspection":self.inspection,
             "layout_copper_colors": self.use_layout_copper,
             "orientation": self.orientation(),
             "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed},
             "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.request.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
-            "ray_tracing": if !self.trace.enabled {"off"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
+            "ray_tracing": if !self.trace.enabled {"off"} else if self.inspection.active() {"paused"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
             "ray_tracing_error": self.trace.error,
             "ray_tracing_progress": progress,
         })
@@ -681,11 +701,19 @@ fn pack_scene(
 ) -> Mesh {
     if let Some(bodies) = &bodies {
         let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
+        let alpha = scene.palette.get(slot).map_or(255, |rgba| rgba[3]);
         bodies.visit(|points, normal, color| {
-            let slot = color.map_or(slot, |rgba| scene.color(rgba));
+            let slot = color.map_or(slot, |mut rgba| {
+                rgba[3] = alpha;
+                scene.color(rgba)
+            });
             for p in points {
                 bounds.add(p);
-                scene.tri(gpu::vector(p), gpu::vector(normal), slot);
+                match alpha {
+                    0 => {}
+                    255 => scene.tri(gpu::vector(p), gpu::vector(normal), slot),
+                    _ => scene.trans_tri(gpu::vector(p), gpu::vector(normal), slot),
+                }
             }
         });
     }
@@ -787,6 +815,38 @@ impl PcbApp {
             }
             "view.set_render_card" => {
                 state.set_card(params["card"].as_str().unwrap_or_default(), params["collapsed"].as_bool() == Some(true))?;
+            }
+            "view.set_render_opacity" => {
+                let value = params["percent"].as_u64().filter(|n| *n <= 100).ok_or("Choose an opacity from 0 to 100.")? as u8;
+                match (params["layer"].as_str(), params["filter"].as_str()) {
+                    (Some(layer), None) => {
+                        let id = Uuid::parse_str(layer).map_err(|_| "Choose a renderable layer.")?;
+                        let board = state.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("Choose a board to render.")?;
+                        if !super::scene::layers(board).iter().any(|layer| layer.id == id) {
+                            return Err("Unknown renderable layer on this view's board.".into());
+                        }
+                        if value == 100 {
+                            state.inspection.layers.remove(&id);
+                        } else {
+                            state.inspection.layers.insert(id, value);
+                        }
+                    }
+                    (None, Some(filter)) => {
+                        let o = &mut state.inspection.opacity;
+                        *match filter {
+                            "substrate" => &mut o.substrate,
+                            "tracks" => &mut o.tracks,
+                            "pours" => &mut o.pours,
+                            "smd" => &mut o.smd,
+                            "through_hole" => &mut o.through_hole,
+                            "vias" => &mut o.vias,
+                            "plating" => &mut o.plating,
+                            "components" => &mut o.components,
+                            _ => return Err("Unknown 3D visibility filter.".into()),
+                        } = value;
+                    }
+                    _ => return Err("Choose exactly one layer or filter.".into()),
+                }
             }
             "view.set_render_visibility" => {
                 state.set_visibility(params["filter"].as_str().unwrap_or_default(), params["visible"].as_bool() == Some(true))?;
@@ -891,7 +951,7 @@ impl PcbApp {
                     {
                         state.skipped = mesh.skipped;
                     }
-                    state.empty = mesh.scene.tris.is_empty();
+                    state.empty = mesh.scene.tris.is_empty() && mesh.scene.trans.is_empty();
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         // Picking and selection must follow the triangles on screen, even during import.
@@ -1122,6 +1182,8 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let mut clicked = None;
         let mut frame_selection = false;
+        let probe = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership.map(|index| (index, probe.name.clone())));
+        let mut net_choice = None;
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
         let snapshot = self.session.snapshot();
         if let Some(project) = snapshot.as_deref()
@@ -1136,11 +1198,16 @@ impl PcbApp {
         }
         let card_area = window_area.unwrap_or(canvas);
         let panel_id = ui.make_persistent_id(("3d_panels", host, id));
+        state.inspection.net = probe.as_ref().map(|(index, _)| *index);
         let mut browser = Rect::NOTHING;
         if focused {
             let boards: Vec<_> = snapshot.iter().flat_map(|project| project.boards()).map(|board| (board.target, board.name())).collect();
             let (rect, toggle, board_choice) =
-                chrome::boards_card(ui, panel_id.with("browser"), card_area, state.browser_collapsed, &boards, state.target);
+                chrome::boards_card(ui, panel_id.with("browser"), card_area, state.browser_collapsed, &boards, state.target, |ui| {
+                    if let Some(board) = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target))) {
+                        net_choice = state.inspector.show(ui, board, self.session.revision(), probe.as_ref());
+                    }
+                });
             browser = rect;
             state.browser_collapsed ^= toggle;
             if let Some(target) = board_choice {
@@ -1172,15 +1239,24 @@ impl PcbApp {
             // Leave room for the filter card, then let the longer layer list use the rest.
             let filters_height = (available_height * 0.38).clamp(49., 214.);
             layer_area.max.y = layer_area.min.y + (available_height - filters_height).max(49.).min(available_height);
+            let mut opacity_menu = chrome::OpacityMenu {
+                modified: !state.inspection.layers.is_empty() || state.inspection.opacity != chrome::Opacity::default(),
+                reset: false,
+            };
             let visible_layers = state.layers.get_or_insert_default();
             let (rect, toggle, choice) = chrome::layers_card(
                 ui,
                 panel_id.with("layers"),
                 layer_area,
                 state.layers_collapsed,
-                visible_layers,
+                chrome::LayerSettings {
+                    menu: &mut opacity_menu,
+                    visible: visible_layers,
+                    substrate_visible: state.visibility.substrate,
+                    substrate_opacity: &mut state.inspection.opacity.substrate,
+                    opacity: &mut state.inspection.layers,
+                },
                 &layers,
-                state.visibility.substrate,
             );
             layers_panel = rect;
             state.layers_collapsed ^= toggle;
@@ -1199,8 +1275,21 @@ impl PcbApp {
             let filters = &mut state.visibility;
             let previous = *filters;
             let previous_colors = state.use_layout_copper;
-            let (rect, toggle) =
-                chrome::visibility_card(ui, panel_id.with("filters"), panel_area, state.filters_collapsed, filters, &mut state.use_layout_copper);
+            let (rect, toggle) = chrome::visibility_card(
+                ui,
+                panel_id.with("filters"),
+                panel_area,
+                state.filters_collapsed,
+                filters,
+                &mut state.use_layout_copper,
+                &mut state.inspection.opacity,
+                &mut opacity_menu,
+            );
+            if opacity_menu.reset {
+                state.inspection.opacity = Default::default();
+                state.inspection.layers.clear();
+                ui.ctx().request_repaint();
+            }
             filters_panel = rect;
             state.filters_collapsed ^= toggle;
             if previous != *filters || previous_colors != state.use_layout_copper {
@@ -1212,7 +1301,8 @@ impl PcbApp {
             if state.layers.as_ref().is_some_and(|layers| layers.contains(id)) { visible | super::scene::layer_bit(index) } else { visible }
         });
         let completed_fill = board.filter(|_| state.visibility.pours).and_then(|board| board.completed_zone_fill());
-        let colors = super::scene::Colors::from_layout(&catalog, &layers, state.use_layout_copper);
+        let mut colors = super::scene::Colors::from_layout(&catalog, &layers, state.use_layout_copper);
+        colors.1 = state.inspection.clone();
         if *state.colors != colors {
             state.colors = Arc::new(colors);
             state.color_generation = state.color_generation.wrapping_add(1);
@@ -1337,7 +1427,8 @@ impl PcbApp {
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
             #[cfg(not(target_arch = "wasm32"))]
             let has_selection = {
-                state.copper_pass = if !navigating
+                state.copper_pass = if !state.inspection.active()
+                    && !navigating
                     && state.trace.submitted == Some(pose)
                     && let Some(texture) = &state.trace.texture
                 {
@@ -1415,6 +1506,7 @@ impl PcbApp {
             let trace = &mut state.trace;
             #[cfg(not(target_arch = "wasm32"))]
             if trace.enabled
+                && !state.inspection.active()
                 && !updating
                 && !state.empty
                 && trace.error.is_none()
@@ -1472,6 +1564,14 @@ impl PcbApp {
             if window_area.is_some() {
                 host.render_window_cards = Some((id, cards));
             }
+        }
+        if let Some(choice) = net_choice {
+            if let Err(error) =
+                self.views.set_net_probe(id, &self.session, choice.map(crate::net_highlight::Source::Board), self.preferences.selection_follow)
+            {
+                self.message = Some(error);
+            }
+            ui.ctx().request_repaint();
         }
         if let Some(layer) = color_layer {
             self.begin_layer_color(id, layer.to_string());
@@ -2598,6 +2698,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn opacity_menus_reset_one_or_all_without_touching_visibility() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1280., 980.));
+        resistor_with_board_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.session.apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"expected_revision":app.session.revision()})).unwrap();
+        app.place_render(&ctx, Placement::Here).unwrap();
+        let id = app.views.active.id();
+        let board = app.session.project().unwrap().boards().next().unwrap();
+        let layer = super::super::scene::layers(board)[0].id;
+        for params in [json!({"view":id.0,"layer":layer,"percent":50}), json!({"view":id.0,"filter":"tracks","percent":35})] {
+            app.run_window_command(&ctx, "view.set_render_opacity", &params).unwrap();
+        }
+        h.run_steps(5);
+        let before = h.state().views.active.render.as_ref().unwrap().layers.clone();
+        h.get_by_label("Tracks opacity").click();
+        h.run_steps(4);
+        h.get_by_label("Reset").click();
+        h.run_steps(3);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        assert_eq!(state.inspection.opacity.tracks, 100);
+        assert_eq!(state.inspection.layers[&layer], 50);
+        assert!(state.visibility.tracks);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        h.get_by_label("Layers options").click();
+        h.run_steps(4);
+        h.get_by_label("Reset all opacity").click();
+        h.run_steps(4);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        assert_eq!(state.layers, before);
+        assert!(!state.layers_collapsed);
+        assert!(!state.inspection.active());
+    }
+
     /// A 3D swatch edits the shared palette while its row and eye retain their visibility.
     #[test]
     fn layer_swatches_open_the_shared_picker_and_recolor_the_preview() {
@@ -2914,7 +3051,7 @@ mod tests {
         let on_arc = 3. * std::f64::consts::FRAC_1_SQRT_2;
         for (layer_mask, tracks, visible) in [(1, true, true), (2, true, false), (1, false, false)] {
             let mut triangles = Vec::new();
-            copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, copper::CHORD_NM, layer_mask, selection(tracks), |layer, t| {
+            copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, copper::CHORD_NM, layer_mask, selection(tracks), |layer, t, _| {
                 assert_eq!(layer, Some(front));
                 triangles.push(t);
             })
@@ -3104,9 +3241,15 @@ mod tests {
         assert_eq!(h.state().session.inspect(), before);
         let board = h.state().session.project().unwrap().boards().next().unwrap();
         let mut depths = Vec::new();
-        copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, copper::CHORD_NM, 3, Visibility { vias: false, ..Visibility::ALL }, |_, points| {
-            depths.push(points[0].z)
-        })
+        copper::visit(
+            board,
+            1_600_000,
+            copper::RASTER_OFFSET_MM,
+            copper::CHORD_NM,
+            3,
+            Visibility { vias: false, ..Visibility::ALL },
+            |_, points, _| depths.push(points[0].z),
+        )
         .unwrap();
         assert!(depths.iter().any(|&z| (z - copper::RASTER_OFFSET_MM).abs() < 1e-8));
         assert!(depths.iter().any(|&z| (z + 1.6 / 3.).abs() < 1e-8));
@@ -3119,7 +3262,7 @@ mod tests {
             |ui, selected| {
                 let bounds = ui.available_rect_before_wrap();
                 let (rect, _, choice) =
-                    chrome::boards_card(ui, ui.scope_id().with("browser"), bounds, false, &[(1, "Board A"), (2, "Board B")], Some(*selected));
+                    chrome::boards_card(ui, ui.scope_id().with("browser"), bounds, false, &[(1, "Board A"), (2, "Board B")], Some(*selected), |_| {});
                 assert!(rect.right() < bounds.center().x);
                 if let Some(board) = choice {
                     *selected = board;

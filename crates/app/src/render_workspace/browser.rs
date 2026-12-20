@@ -51,7 +51,7 @@ pub(super) async fn build(
     progress: &Progress,
     first: bool,
 ) -> Built {
-    let options = serde_json::to_string(&(request, &input.colors.0)).map_err(|e| e.to_string())?;
+    let options = serde_json::to_string(&(request, input.colors.as_ref())).map_err(|e| e.to_string())?;
     let source = Arc::downgrade(&input.project);
     let reuse = has_snapshot() && SENT.with_borrow(|old| old.ptr_eq(&source));
     let bytes = if reuse { Vec::new() } else { persistence::encode_packed(input.project)? };
@@ -93,6 +93,7 @@ fn unpack(result: JsValue) -> Result<Mesh, String> {
     let colors = result.get(2).dyn_into::<Uint8Array>().map_err(error)?.to_vec();
     let mut scene = GpuScene::with_palette(Palette::with_stable(colors.as_chunks::<4>().0.to_vec()));
     scene.tris = result.get(1).dyn_into::<Uint8Array>().map_err(error)?.to_vec();
+    scene.trans = result.get(3).dyn_into::<Uint8Array>().map_err(error)?.to_vec();
     Ok(Mesh { bounds, thickness, scene, skipped: skipped != 0. })
 }
 
@@ -105,12 +106,12 @@ fn pack(mesh: &Mesh) -> Array {
     let info = Float64Array::from([min.x, min.y, min.z, max.x, max.y, max.z, nm as f64, u8::from(mesh.skipped) as f64].as_slice());
     let triangles = Uint8Array::from(mesh.scene.tris.as_slice());
     let colors = Uint8Array::from(mesh.scene.palette.entries().as_flattened());
-    Array::of3(&info, &triangles, &colors)
+    Array::of4(&info, &triangles, &colors, &Uint8Array::from(mesh.scene.trans.as_slice()))
 }
 
 #[wasm_bindgen]
 pub async fn pcbcraft_board_preview(bytes: Vec<u8>, options: String, publish: Function, load: Function) -> Result<Array, JsValue> {
-    let (request, colors): (Request, _) = serde_json::from_str(&options).map_err(|e| e.to_string())?;
+    let (request, colors): (Request, Colors) = serde_json::from_str(&options).map_err(|e| e.to_string())?;
     let mut snapshot = if bytes.is_empty() {
         LAST.take().ok_or("Missing board worker snapshot.")?
     } else {
@@ -119,7 +120,7 @@ pub async fn pcbcraft_board_preview(bytes: Vec<u8>, options: String, publish: Fu
     };
     drop(bytes);
     let Snapshot { input, generation, cache } = &mut snapshot;
-    input.colors = Arc::new(Colors(colors));
+    input.colors = Arc::new(colors);
     if request.fill_generation.is_none() {
         input.fill = None;
         *generation = None;

@@ -10401,3 +10401,46 @@ fn opposite_silk_precedes_active_track() {
     let silk = order(Point { x_nm: -400_000, y_nm: 650_000 }, Point { x_nm: 400_000, y_nm: 650_000 });
     assert!(silk < order(path[0], path[1]));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn render_workspace_cross_probes_four_layer_net_without_editing() {
+    let mut h = routable_connected("resistor-0402", 10_160_000, &["1"], 4);
+    let ctx = h.ctx.clone();
+    let pcb = h.state().views.active.id();
+    let a = airwires(&h)[0].from.position;
+    let b = Point { x_nm: a.x_nm, y_nm: a.y_nm - 2_540_000 };
+    let layer = layer_named(&h, "Top");
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[a,b],"expected_revision":revision}));
+    h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    h.run_steps(3);
+    let render = h.state().views.active.id();
+    let revision = h.state().session.revision();
+    let opening = h.state().session.history_root_revision();
+    let track = h.state().session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+    let probe = |view, target| json!({"view":view,"target":target,"expected_revision":revision,"history_root_revision":opening});
+    let inspect = |h: &Harness<'_, PcbApp>| {
+        crate::window_commands::inspect_editor(h.state())["views"].as_array().unwrap().iter().find(|v| v["id"] == render.0).unwrap().clone()
+    };
+    assert_eq!(inspect(&h)["render"]["visible_copper_layers"].as_array().unwrap().len(), 2);
+    for source in [pcb, render] {
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &probe(source.0, json!({"kind":"copper","id":track}))).unwrap();
+        h.run_steps(3);
+        let state = inspect(&h);
+        assert_eq!(state["highlighted_net"]["source_view"], source.0);
+        assert!(state["render"]["inspection"]["net"].is_number());
+        assert_eq!(state["render"]["visible_copper_layers"].as_array().unwrap().len(), 4);
+        assert!(h.state().views.net_probe_for(pcb, &h.state().session).is_some());
+    }
+    h.state_mut().run_window_command(&ctx, "view.set_render_opacity", &json!({"view":render.0,"layer":layer,"percent":50})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.set_render_opacity", &json!({"view":render.0,"filter":"tracks","percent":40})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.highlight_net", &probe(render.0, json!({"kind":"clear"}))).unwrap();
+    h.run_steps(3);
+    let state = inspect(&h);
+    assert!(state["highlighted_net"].is_null());
+    assert_eq!(state["render"]["visible_copper_layers"].as_array().unwrap().len(), 2);
+    assert_eq!(state["render"]["inspection"]["opacity"]["tracks"], 40);
+    assert_eq!(state["render"]["inspection"]["layers"][layer.to_string()], 50);
+    assert_eq!(h.state().session.revision(), revision);
+}
