@@ -648,16 +648,21 @@ fn stitching_keeps_shared_fill_cache_across_undo() {
 fn snapshot_drc_report(s: &Session) -> Report {
     let snapshot = s.snapshot().unwrap();
     let target = snapshot.board_target().unwrap();
-    let board = snapshot.board_view(target).unwrap();
-    let effective = board.effective_rules();
-    let fill = crate::board::fill::compute(board).unwrap();
-    let canceled = AtomicBool::new(false);
-    let mut work = std::pin::pin!(diagnostics_for_fill_incremental(board, &fill, &canceled));
-    let mut cx = Context::from_waker(Waker::noop());
-    let problems = loop {
-        if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
-            break result.unwrap();
-        }
+    let (effective, fill, problems) = {
+        let board = snapshot.board_view(target).unwrap();
+        let effective = board.effective_rules();
+        let fill = crate::board::fill::compute(board).unwrap();
+        let canceled = AtomicBool::new(false);
+        let problems = {
+            let mut work = std::pin::pin!(diagnostics_for_fill_incremental(board, &fill, &canceled));
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
+                    break result.unwrap();
+                }
+            }
+        };
+        (effective, fill, problems)
     };
     let mut job = CheckJob::for_snapshot_with_fill(snapshot, target, effective, Some(fill), problems);
     while !job.step(1) {}
