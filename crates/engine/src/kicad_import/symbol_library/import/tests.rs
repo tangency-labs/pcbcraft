@@ -21,10 +21,8 @@ fn position(library: &KicadSymbolLibrary, name: &str) -> usize {
 fn symbols_convert_as_from_the_whole_library() {
     let packed = (KicadSymbolLibrary::packed(KICAD10).unwrap(), read_symbol_library(KICAD10).unwrap());
     let broken = (KicadSymbolLibrary::packed(BROKEN).unwrap(), read_symbol_library(BROKEN).unwrap());
-    let unpacked = (
-        KicadSymbolLibrary::unpacked(DIRECTORY.map(|(file, text)| (file.to_owned(), text))).unwrap(),
-        read_symbol_directory(DIRECTORY).unwrap(),
-    );
+    let unpacked =
+        (KicadSymbolLibrary::unpacked(DIRECTORY.map(|(file, text)| (file.to_owned(), text))).unwrap(), read_symbol_directory(DIRECTORY).unwrap());
     for (library, whole) in [packed, broken, unpacked] {
         for (position, symbol) in whole.symbols.iter().enumerate() {
             let indexed = library.convert(position).map(|converted| (converted.text, converted.revision));

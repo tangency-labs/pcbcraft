@@ -109,5 +109,7 @@ pub(super) fn counted(what: &str, count: usize) -> String {
     if count > 1 { format!("{what} ({count} times)") } else { what.to_owned() }
 }
 
+pub mod publication;
+
 #[cfg(test)]
 mod tests;
