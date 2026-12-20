@@ -1027,7 +1027,7 @@ impl PcbApp {
         };
         self.refresh_block_preview(ctx, &mut draft);
         self.dialog = Dialog::InsertBlock(Box::new(draft));
-        ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.dialog_host()), egui::ViewportCommand::Focus);
     }
 
     /// Schedule or supersede an off-thread dry-run preview `BlockJob` whenever X/Y changes while

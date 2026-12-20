@@ -170,10 +170,10 @@ fn wait_for_block_job(harness: &mut Harness<'_, PcbApp>) {
     harness.run();
 }
 
-/// Read the latest painted named UI handles for the main editor window directly from the
+/// Read the latest painted named UI handles for the bound editor window directly from the
 /// automation observer snapshot (works even while an active block file op blocks external MCP).
 fn ui_handles(harness: &mut Harness<'_, PcbApp>) -> Vec<(String, bool, egui::Pos2)> {
-    let host = harness.state().views.main;
+    let host = harness.state().views.host;
     harness.state().automation.test_targets(host)
 }
 
@@ -718,18 +718,36 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
     click_handle(&mut h, &format!("{insert_scope}:cancel"));
     assert!(matches!(h.state().dialog, Dialog::None));
 
-    // Place reuses the paste cursor; neither entering it nor pressing Escape changes the project.
+    for detached in [false, true] {
+        exercise_block_cursor(&sel_text, detached);
+    }
+    check_invalid_coordinate(&mut h, sel_text, &insert_scope);
+}
+
+/// The preview and paste gesture must share a host, including after the dialog closes.
+fn exercise_block_cursor(text: &str, detached: bool) {
     let mut dest = harness_with_project("Block cursor");
+    if detached {
+        let source = dest.state().views.active.id();
+        let host = dest.state_mut().views.open_window(source).unwrap();
+        dest.state_mut().bind_editor_host(host);
+        dest.run();
+    }
+    let host = dest.state().views.host;
+    assert_eq!(host != dest.state().views.main, detached);
     let target = dest.state().session.project().unwrap().sheet_target();
     let place = format!("insert_block:{}:{}:place", dest.state().views.active.id().0, target.id());
     let before = dest.state().session.snapshot().unwrap();
     for cancel in [true, false] {
         let ctx = dest.ctx.clone();
         dest.state_mut().begin_insert_block_active(&ctx, None);
-        dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: sel_text.clone() })).unwrap();
+        dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: text.to_owned() })).unwrap();
         dest.step();
         wait_for_block_job(&mut dest);
+        assert_eq!(dest.state().dialog_host(), host);
         click_handle(&mut dest, &place);
+        dest.step();
+        assert_eq!(dest.state().views.host, host);
         assert!(dest.state().views.active.schematic.clipboard.active());
         assert!(Arc::ptr_eq(&before, &dest.state().session.snapshot().unwrap()));
         if cancel {
@@ -745,20 +763,22 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
             assert_eq!(dest.state().session.project().unwrap().symbols().len(), 1);
         }
     }
+}
 
-    // Valid `.pcblock` with unparseable X coordinate disables Insert Block button.
+/// Valid `.pcblock` with unparseable X coordinate disables Insert Block button.
+fn check_invalid_coordinate(h: &mut Harness<'_, PcbApp>, sel_text: String, insert_scope: &str) {
     let ctx = h.ctx.clone();
     h.state_mut().begin_insert_block_active(&ctx, None);
     h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: sel_text })).unwrap();
     h.step();
-    wait_for_block_job(&mut h);
+    wait_for_block_job(h);
     if let Dialog::InsertBlock(draft) = &mut h.state_mut().dialog {
         draft.x = "not-a-length".into();
     }
     h.run();
-    let (_, ok_enabled, _) = ui_handles(&mut h).into_iter().find(|(name, _, _)| name == &format!("{insert_scope}:ok")).unwrap();
+    let (_, ok_enabled, _) = ui_handles(h).into_iter().find(|(name, _, _)| name == &format!("{insert_scope}:ok")).unwrap();
     assert!(!ok_enabled, "invalid coordinate must disable Insert Block button");
-    click_handle(&mut h, &format!("{insert_scope}:cancel"));
+    click_handle(h, &format!("{insert_scope}:cancel"));
 }
 
 /// Real UI controls across Ribbon, Project Browser sheet context menu, Schematic canvas context

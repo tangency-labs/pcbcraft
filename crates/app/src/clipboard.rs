@@ -390,6 +390,7 @@ impl PcbApp {
     pub(super) fn paste_options_host(&self) -> Option<crate::editor_layout::HostId> {
         match &self.dialog {
             Dialog::PasteOptions(draft) => self.views.owner(draft.placement.source.view()),
+            Dialog::InsertBlock(draft) => self.views.owner(draft.source.view()),
             _ => None,
         }
     }
