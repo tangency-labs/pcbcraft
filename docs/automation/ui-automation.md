@@ -240,6 +240,13 @@ In PCB Layout the Net Inspector publishes `net_inspector:VIEW_ID:net:NET` for ea
 row and, once the board has accepted connectivity, `net_inspector:VIEW_ID:ratsnest:NET`
 for its ratsnest eye, keyed by persistent net UUID, and
 `net_inspector:VIEW_ID:ratsnest:all` while the filter is not in its default state.
+The Comments card publishes `comments:VIEW_ID:comment:COMMENT` for each listed comment,
+`filter:open`, `filter:resolved`, `filter:all`, `markers` and `add` under the same
+`comments:VIEW_ID:` prefix, `new_text`, `author`, `create` and `cancel` while a comment is
+written, and `reply_text`, `reply`, `resolve` and `delete` for the chosen thread. A bubble on
+the canvas is `comment_marker:VIEW_ID:COMMENT`. When several comments are on one point, their bubble
+is `comment_markers:VIEW_ID:COMMENT`, named after the oldest, and its menu rows have the
+`comment_marker` names.
 Net labels, text, and hierarchy objects expose the same view and object
 scoping. Hierarchy menus use `canvas_menu:VIEW_ID:schematic:hierarchy:OBJECT`,
 where `OBJECT` is `sheet-symbol-N`, or `label-N` for a hierarchical label and
