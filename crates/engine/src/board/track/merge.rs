@@ -48,15 +48,16 @@ impl Planner {
 
     /// Plan [`super::STRAIGHTEN_TRACKS`] over the prepared board query with the same budget,
     /// cancellation and result. `canceled` is the job's flag, which a zone fill samples while it
-    /// keeps one planning unit busy.
+    /// keeps one planning unit busy. `host` calculates those fills in the browser instead.
     pub(super) fn straighten(
         snapshot: Arc<Project>,
         target: BoardTarget,
         query: Arc<clearance::ClearanceQuery>,
         params: Arc<Value>,
         canceled: Arc<AtomicBool>,
+        host: super::host_fill::HostFill,
     ) -> Self {
-        Self { work: Box::pin(async move { super::straighten::prepare(&snapshot, target, &query, &params, &canceled).await }), completed: 0 }
+        Self { work: Box::pin(async move { super::straighten::prepare(&snapshot, target, &query, &params, &canceled, &host).await }), completed: 0 }
     }
 
     /// Consume at most `budget` units, retaining planning state between polls.

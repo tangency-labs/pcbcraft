@@ -2,10 +2,10 @@
 //!
 //! The document carries board limits, net classes and scoped design rules in the fields and
 //! integer nanometres their own commands use, checked by the same functions. It leaves out
-//! class assignments (but retains explicit net IDs in rule scopes), differential pairs, matching groups,
+//! class memberships, differential pairs, matching groups,
 //! zones, keepouts, decoupling and waivers, as well as fabrication profiles and the stackup.
 //! A class's electrical intent, such as its working voltage, is left out too; an import keeps the
-//! value the receiving project has.
+//! value the receiving project has. Net selectors retain the exact persistent net IDs.
 //!
 //! [`plan`] compares a document with a project without changing it, and [`commands`] publishes an
 //! accepted comparison as one undo step.
@@ -33,10 +33,12 @@ mod tests;
 pub use merge::{Change, Row, Section};
 pub use plan::{MappedBy, Mapping, MappingEntry, Options, Unresolved};
 
-/// Rule sets without net scopes retain the original format.
+/// Rule sets without drill or slot extensions or net scopes.
 pub const FORMAT: &str = "pcbcraft-rule-set/1";
-/// Rule sets containing persistent net IDs in rule scopes.
-pub const NET_FORMAT: &str = "pcbcraft-rule-set/2";
+/// Rule sets with board or class drill or slot limits but no net scopes.
+pub const HOLE_FORMAT: &str = "pcbcraft-rule-set/2";
+/// Rule sets with persistent net scopes, with or without drill or slot limits.
+pub const NET_FORMAT: &str = "pcbcraft-rule-set/3";
 /// Largest document in bytes, for input before parsing and for the canonical text.
 pub const MAX_BYTES: usize = 1_048_576;
 /// Return the rule set of one board without changing history.
@@ -55,7 +57,7 @@ const UNSAVED_RULE_ID: Uuid = Uuid::from_u128(1);
 #[serde(deny_unknown_fields)]
 pub struct BoardRules {
     /// Every board default, as `pcb.set_rules` takes them.
-    #[serde(deserialize_with = "keyed")]
+    #[serde(deserialize_with = "crate::board::rules::saved_values")]
     pub values: Values,
     /// Optional drill-spacing minimums; omitted when neither is set.
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
@@ -78,7 +80,7 @@ impl BoardRules {
     /// The board record that saves these rules under `id`.
     fn settings(&self, id: Uuid) -> Settings {
         Settings {
-            format: "pcbcraft-rules/1".into(),
+            format: self.values.saved_format().into(),
             id,
             values: self.values,
             hole_spacing: self.hole_spacing,
@@ -144,7 +146,7 @@ pub struct ScopedRule {
     /// The dimension the rule sets.
     #[serde(deserialize_with = "crate::design_rules::rule_kind")]
     pub kind: Property,
-    /// Board and class IDs in the file and exact persistent net IDs.
+    /// Board and class IDs in this file, and persistent net IDs that must be active at import.
     pub scope: Scope,
     /// The value in integer nanometres.
     pub value_nm: i64,
@@ -235,11 +237,22 @@ impl RuleSet {
         self.write_bounded(std::io::sink()).map(|_| ())
     }
 
+    /// Match the tag to the keys emitted by the scope, board and class serializers.
+    fn required_format(&self) -> &'static str {
+        if self.scoped_rules.iter().flatten().any(|rule| rule.scope.nets.is_some()) {
+            return NET_FORMAT;
+        }
+        let board = self.board.as_ref().is_some_and(|board| board.values.has_hole_limits());
+        let classes = self.net_classes.iter().flatten().any(|class| net_classes::has_hole_limits(&class.rules));
+        if board || classes { HOLE_FORMAT } else { FORMAT }
+    }
+
     /// Check the header and each record on its own with the validators of the saved records.
     fn validate_fields(&self) -> Result<(), String> {
-        let required = content_format(self.scoped_rules.as_deref().unwrap_or_default());
+        let required = self.required_format();
         if self.format != required {
-            return Err(format!("Unsupported rule set format \"{}\"; expected {required} (scope.nets requires {NET_FORMAT}).", self.format));
+            let reason = if required == NET_FORMAT { " for scope.nets" } else { "" };
+            return Err(format!("Rule set format \"{}\" does not match the rules; expected {required}{reason}.", self.format));
         }
         if self.source_board.is_nil() {
             return Err("A rule set needs the ID of the board it came from.".into());
@@ -281,11 +294,6 @@ fn validate_class(class: &ClassRules) -> Result<(), String> {
     net_classes::validate_clearance_lengths(&class.clearance_to)
 }
 
-/// Only a set that names persistent nets needs the newer vocabulary.
-fn content_format(rules: &[ScopedRule]) -> &'static str {
-    if rules.iter().any(|rule| rule.scope.nets.is_some()) { NET_FORMAT } else { FORMAT }
-}
-
 /// Check the number of rules, their IDs and each rule's own fields.
 fn validate_scoped_rules(rules: &[ScopedRule]) -> Result<(), String> {
     if rules.len() > MAX_RULES {
@@ -311,14 +319,15 @@ impl BoardView<'_> {
         classes.sort_by_key(|class| class.id);
         let mut rules: Vec<_> = project.design_rules().iter().map(|rule| ScopedRule::of(rule)).collect();
         rules.sort_by_key(|rule| rule.id);
-        let set = RuleSet {
-            format: content_format(&rules).into(),
+        let mut set = RuleSet {
+            format: String::new(),
             name: name.into(),
             source_board: self.target.board,
             board: self.authored_rules().map(BoardRules::of),
             net_classes: Some(classes),
             scoped_rules: Some(rules),
         };
+        set.format = set.required_format().into();
         set.validate()?;
         Ok(set)
     }
@@ -326,5 +335,9 @@ impl BoardView<'_> {
 
 /// Describe the document for command clients; the decoder checks the rest of it.
 pub(crate) fn document_schema() -> Value {
-    json!({"type":"object","required":["format","name","source_board"],"description":format!("A complete {FORMAT} or {NET_FORMAT} document")})
+    json!({
+        "type":"object", "required":["format","name","source_board"],
+        "properties":{"format":{"type":"string","enum":[FORMAT, HOLE_FORMAT, NET_FORMAT]}},
+        "description":format!("A complete {FORMAT} document, {HOLE_FORMAT} with drill or slot limits, or {NET_FORMAT} with net scopes")
+    })
 }

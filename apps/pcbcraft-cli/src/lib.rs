@@ -79,11 +79,15 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
+       pcbcraft-cli import-altium SCHEMATIC DESTINATION
+                        Import one self-contained Altium ASCII .SchDoc into a new .pc package or folder.
        pcbcraft-cli import-kicad SOURCE DESTINATION
                         Import a KiCad project, root schematic or standalone board as a new project at
                         DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli import-kicad --models FOLDER [--models FOLDER]... [--board BOARD] SOURCE DESTINATION
+                        Link 3D models from these folders first, then from KiCad's configured ones.
        pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
                         Write a PNG of the board in a named 3D view: top, bottom, front, back,
                         left, right, iso or isometric. The project is read without a lock and never changed.
@@ -117,7 +121,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         package, and list what changed. A refused import writes nothing and exits
                         with 3. --remove-missing also removes net classes and design rules the file
                         does not have. --looser applies limits looser than the project's, which are
-                        kept otherwise.
+                        kept otherwise, and lets --remove-missing remove design rules that limit
+                        something.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]
@@ -156,9 +161,11 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 println!("Converted project written to {}", destination.display());
             })
         }
-        [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), None, Path::new(destination)),
+        [command, source, destination] if command == "import-altium" => import_altium(Path::new(source), Path::new(destination)),
+        [command, rest @ ..] if command == "import-kicad" && rest.first().is_some_and(|flag| flag == "--models") => import_kicad_with_models(rest),
+        [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), None, Path::new(destination), Vec::new()),
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
-            import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
+            import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination), Vec::new())
         }
         [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
             Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
@@ -657,11 +664,65 @@ impl Backend for CliHeadless {
     }
 }
 
+/// Read `--models FOLDER` options, in search order, before the usual import arguments. Folders
+/// must exist, so a mistyped path isn't mistaken for models KiCad doesn't have.
+fn import_kicad_with_models(arguments: &[std::ffi::OsString]) -> Result<(), String> {
+    let mut directories = Vec::new();
+    let mut rest = arguments;
+    while let [flag, folder, after @ ..] = rest
+        && flag == "--models"
+    {
+        let directory = std::fs::canonicalize(folder).map_err(|error| format!("{}: {error}", Path::new(folder).display()))?;
+        if !directory.is_dir() {
+            return Err(format!("{}: --models needs a folder", Path::new(folder).display()));
+        }
+        directories.push(directory);
+        rest = after;
+    }
+    if directories.len() > pcbcraft_storage::kicad::MAX_DIRECTORIES {
+        return Err(format!("import-kicad takes at most {} model folders", pcbcraft_storage::kicad::MAX_DIRECTORIES));
+    }
+    match rest {
+        [source, destination] => import_kicad(Path::new(source), None, Path::new(destination), directories),
+        [flag, board, source, destination] if flag == "--board" => {
+            import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination), directories)
+        }
+        _ => Err("import-kicad --models FOLDER needs SOURCE and DESTINATION".into()),
+    }
+}
+
+/// Validate the one-file conversion before asking native storage to create a new destination.
+fn import_altium(source: &Path, destination: &Path) -> Result<(), String> {
+    use pcbcraft_engine::altium_import::{MAX_TEXT_BYTES, import};
+    use std::io::Read;
+
+    if !source.is_file() {
+        return Err("the source must be a regular ASCII schematic file".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(source)
+        .and_then(|file| file.take(MAX_TEXT_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err("An Altium schematic may be at most 8 MiB.".into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "the Altium schematic is not UTF-8 text")?;
+    let name = source.file_stem().and_then(|stem| stem.to_str()).filter(|name| !name.is_empty()).unwrap_or("Imported");
+    let imported = import(text, name).map_err(|error| error.to_string())?;
+    pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
+    println!("Imported project written to {}", destination.display());
+    for (note, count) in imported.report.notes() {
+        println!("  left out or changed: {note} ({count}×)");
+    }
+    Ok(())
+}
+
 /// Import a KiCad schematic file through the shared engine command and write the result as a
 /// new project; what the import left out is printed. Nothing is written when the file is
 /// refused, too large or the destination is taken.
-fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Result<(), String> {
-    let imported = pcbcraft_storage::kicad::import_project(source, board)?;
+fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path, directories: Vec<std::path::PathBuf>) -> Result<(), String> {
+    let models = pcbcraft_storage::kicad::ModelOptions { embed: false, directories };
+    let imported = pcbcraft_storage::kicad::import_with_models(source, board, None, Some(&models))?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
     println!("Imported project written to {}", destination.display());
     for (note, count) in imported.report.notes() {
@@ -799,6 +860,10 @@ enum Loaded {
 /// saved project, opened read-only into `projects`; any other file is a netlist export, read
 /// up to one byte past the size limit and refused before parsing if it exceeds that limit.
 fn load_input(path: &Path, projects: &mut Vec<(Arc<Project>, String)>) -> Result<Loaded, String> {
+    // Unix already checks each component during lookup. Canonicalizing a relative
+    // path there can require access above the process's working directory.
+    #[cfg(windows)]
+    check_parent_traversals(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
     let saved = path.is_dir()
         || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"))
         || path.file_name().is_some_and(|name| name == "project.json");
@@ -830,7 +895,12 @@ fn read_netlist(path: &Path) -> Result<Netlist, String> {
     Netlist::parse(&read_limited(path)?).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Validate all three file paths before Windows can normalize a missing directory away.
 fn twin_report(map: &Path, reference: &Path, twin: &Path) -> Result<Value, String> {
+    #[cfg(windows)]
+    for path in [map, reference, twin] {
+        check_parent_traversals(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    }
     let pins: Vec<TwinPin> = serde_json::from_str(&read_limited(map)?).map_err(|error| format!("{}: {error}", map.display()))?;
     compare_twins(&read_netlist(reference)?, &read_netlist(twin)?, &pins).map_err(|error| error.to_string())
 }
@@ -1008,22 +1078,26 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     path.ancestors().skip(1).find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok()).and_then(|ancestor| std::fs::canonicalize(ancestor).ok())
 }
 
+/// Windows can collapse `..` before the filesystem checks the preceding directory.
+/// Verify each traversal against the original path before classifying or resolving it.
+fn check_parent_traversals(path: &Path) -> io::Result<()> {
+    for ancestor in path.ancestors() {
+        if ancestor.components().next_back() == Some(std::path::Component::ParentDir) {
+            let parent = ancestor.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            if !std::fs::canonicalize(parent)?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve `path` by canonicalizing its closest existing prefix (itself or an ancestor) and
 /// appending any remaining normal components. A `..` after a component that does not exist (or
 /// cannot be canonicalized, such as a broken symlink or unreadable parent) returns `None`
 /// instead of folding lexically across unverified filesystem links.
 fn resolve_path(path: &Path) -> Option<PathBuf> {
-    // Windows can collapse parent components before the filesystem checks the directory.
-    // Verify each parent traversal against the caller's path before any normalization.
-    for ancestor in path.ancestors() {
-        if ancestor.components().next_back() == Some(std::path::Component::ParentDir) {
-            let parent = ancestor.parent()?;
-            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-            if !std::fs::canonicalize(parent).ok()?.is_dir() {
-                return None;
-            }
-        }
-    }
+    check_parent_traversals(path).ok()?;
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
     let (existing, mut resolved) =
         absolute.ancestors().find_map(|ancestor| std::fs::canonicalize(ancestor).ok().map(|canonical| (ancestor, canonical)))?;
