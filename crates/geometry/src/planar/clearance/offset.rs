@@ -23,20 +23,55 @@ impl Regions {
             let mut matched = false;
             let near = index.query(x - g, y - g, u + g, v + g);
             budget = budget.checked_sub(near.len())?;
-            for j in near {
+            for &j in &near {
                 if edge_gap(*e, a[j], eps) < r - tol {
                     return None;
                 }
                 matched = matched || e.covered(a[j], g, 6);
             }
+            // One arc can follow a source arc that is stored in several parts. Each part of it
+            // between their joints must then follow one of them.
             if !matched {
-                return None;
+                let near: Vec<_> = near.iter().map(|&j| a[j]).collect();
+                let parts = e.split_at_joints(&near);
+                budget = budget.checked_sub(parts.len().checked_mul(near.len())?)?;
+                if parts.len() < 2 || !parts.iter().all(|part| near.iter().any(|source| part.covered(*source, g, 6))) {
+                    return None;
+                }
             }
         }
         Some(())
     }
 }
 impl BoundaryEdge {
+    /// This arc cut where the ends of the source arcs lie in direction from its centre; a line
+    /// stays whole.
+    fn split_at_joints(self, sources: &[Self]) -> Vec<Self> {
+        let Self::Arc(arc) = self else { return vec![self] };
+        // Shorter parts than this come from two sources that meet at the same joint.
+        let least = TOLERANCE_MM / arc.radius;
+        let mut cuts: Vec<f64> = sources
+            .iter()
+            .filter(|source| matches!(source, Self::Arc(_)))
+            .flat_map(|source| source.endpoints())
+            .map(|end| {
+                let radial = end - arc.center;
+                ((radial.y.atan2(radial.x) - arc.start) * arc.sweep.signum()).rem_euclid(TAU)
+            })
+            .filter(|turn| (least..arc.sweep.abs() - least).contains(turn))
+            .collect();
+        cuts.push(arc.sweep.abs());
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|next, kept| *next - *kept < least);
+        let mut from = 0.;
+        cuts.into_iter()
+            .map(|to| {
+                let part = Arc { start: arc.start + from * arc.sweep.signum(), sweep: (to - from) * arc.sweep.signum(), ..arc };
+                from = to;
+                Self::Arc(part)
+            })
+            .collect()
+    }
     /// For short arcs whose reconstructed centres differ, bound the distance
     /// between corresponding chords by their endpoint gaps plus both sagittas.
     /// Subdivide only for this proof. The output retains the analytic arc.

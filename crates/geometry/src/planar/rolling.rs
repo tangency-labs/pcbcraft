@@ -272,6 +272,20 @@ mod tests {
         }
     }
 
+    /// The core of a disc is stored as quarter arcs, the disc itself as one arc. Growing the core
+    /// back must be accepted, or a whole plane falls back to the general kernel (#873).
+    #[test]
+    fn offset_checks_accept_one_arc_grown_from_several() {
+        let disk = Regions::circle([0, 0], 2_000_000).unwrap();
+        let core = offset(&disk, -0.05, &|| false).unwrap();
+        assert!(core.regions[0].outer.segs.len() > 1);
+        assert_eq!(disk.regions[0].outer.segs.len(), 1);
+        assert!(core.check_offset(&disk, 0.05).is_some());
+        for radius in [1_999_900, 2_000_100] {
+            assert!(core.check_offset(&Regions::circle([0, 0], radius).unwrap(), 0.05).is_none(), "{radius}");
+        }
+    }
+
     #[test]
     fn offset_checks_reject_a_chord_that_cuts_inside_a_circular_clearance() {
         let disk = Regions::circle([0, 0], 2_000_000).unwrap();
