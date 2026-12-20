@@ -83,7 +83,7 @@ fn a_pin_that_lands_on_a_labelled_pin_is_marked() {
     h.drag_at(from);
     h.drop_at(from);
     h.run();
-    h.key_press(Key::M);
+    h.key_press(egui::Key::M);
     h.run();
     let to = screen(&h, grid(8, 0));
     h.hover_at(to);
