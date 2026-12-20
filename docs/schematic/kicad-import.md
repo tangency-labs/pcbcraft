@@ -336,7 +336,11 @@ Supported copper zone outlines become editable native zones on their declared
 copper layers. KiCad zones spanning multiple layers become one outline per
 layer, sharing a net resolved through verified schematic pad membership.
 The importer preserves priority, clearance, thermal gap and spoke width, pad
-connection style and island removal. KiCad island removal mode 0 (or no mode)
+connection style and island removal. A zone clearance of zero imports as unset,
+so the design rules set the spacing in both programs. An outline that crosses or
+retraces itself imports without the stray loop when that loop fits within the
+zone's minimum fill width, and the report names the zone. A retrace drawn in
+short steps counts by its full extent. A larger crossing leaves the zone out. KiCad island removal mode 0 (or no mode)
 removes every isolated island, and mode 1 keeps them all. Mode 2 removes only
 isolated islands smaller than `island_area_min`, read in mm²; it maps to the
 native [unconnected-island area limit](../pcb/copper-zone-outlines.md#island-removal),

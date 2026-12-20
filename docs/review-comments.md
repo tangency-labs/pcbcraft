@@ -90,7 +90,7 @@ and add two different files, so Git merges them. Two branches that reply to the 
 can still conflict in that comment's file. Deleting the last comment keeps the format, so a
 comment that another branch adds is still there after a merge.
 
-A project that needs a newer format, `pcbcraft-project/80`, has `"comments": true` in
+A project that needs a newer format, `pcbcraft-project/80`, `/81` or `/82`, has `"comments": true` in
 `project.json` from its first saved comment on, also after the last one is deleted. The field is
 omitted while the project does not own the `comments` folder; `false` is refused, and so is the
 field in `/79` and earlier formats.

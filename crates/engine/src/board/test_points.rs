@@ -85,10 +85,13 @@ impl Flags {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+/// Test process a marked pad or via is intended for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Purpose {
+pub enum Purpose {
+    /// Post-assembly in-circuit or functional fixture testing.
     Assembly,
+    /// Bare-board fabrication electrical testing.
     Fabrication,
 }
 

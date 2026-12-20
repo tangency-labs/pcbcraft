@@ -49,6 +49,8 @@ before treating an older plan as implemented behavior.
 | Show the other pages of a signal beside its labels | [Page references](schematic/page-references.md) |
 | Review reference designators | [Schematic annotation preview](schematic/annotation.md) |
 | Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) · [Reusable schematic blocks](schematic/reusable-blocks.md) |
+| Part voltage ratings against net voltages | [Voltage ratings](schematic/voltage-ratings.md) |
+| Accept an ERC finding with a reason | [Waived ERC findings](schematic/erc-waivers.md) |
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |
 | Redraw selected wires around obstacles | [Wire cleanup](schematic/wire-cleanup.md) |
 | Line up or space out symbols with their wiring | [Align and distribute symbols](schematic/align-distribute.md) |
@@ -70,6 +72,7 @@ before treating an older plan as implemented behavior.
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Lengthen a differential pair, both tracks together | [Length tuning: differential pairs](pcb/length-tuning.md#differential-pairs) |
 | Route both tracks of a differential pair along one centerline | [Differential pairs](pcb/route-planning.md#differential-pairs) |
+| Route a differential pair alongside another net | [Track group walkthrough and practice board](pcb/track-group-spacing.md) |
 | Outer-layer trace impedance, effective Dk and delay | [Impedance estimate](pcb/impedance.md) · [Solder mask entries](pcb/board-materials.md#solder-mask-entries) |
 | Review routed copper for detours, loops and avoidable vias | [Route quality report](pcb/route-quality.md) |
 | Read board size, hole and part counts and smallest features for a quote | [Board statistics](pcb/board-statistics.md) |
@@ -89,7 +92,7 @@ before treating an older plan as implemented behavior.
 | Check retained reference copper under a track | [Reference copper check](pcb/reference-copper-check.md) · [Board reference planes](pcb/reference-planes.md) |
 | Import SVG or DXF artwork or a board outline | [Artwork import](pcb/artwork-import.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |
-| Board rules and materials | [Board rules](pcb/board-rules.md) · [Scoped design rules](pcb/design-rules.md) · [Decoupling distance](pcb/decoupling.md) · [Materials and dielectric construction](pcb/board-materials.md) |
+| Board rules and materials | [Board rules](pcb/board-rules.md) · [Scoped design rules](pcb/design-rules.md) · [Reuse rules on another project](formats/rule-sets.md) · [Decoupling distance](pcb/decoupling.md) · [Materials and dielectric construction](pcb/board-materials.md) |
 | Waived design check findings | [Waive a finding, stale waivers and commands](pcb/waivers.md) |
 | Create classes, assign nets and inspect effective rules | [Shared net-class editor](pcb/net-class-editor.md) |
 | Parts, sources and definition editing | [Native library sources](libraries/native-library-sources.md) · [Parts Library workspace](libraries/library-workspace.md) · [Properties and library editors](libraries/properties-and-library-editors.md) |
@@ -116,6 +119,7 @@ supported versions and deferred work before extending a format or consumer.
 | Pin/pad correspondence | [Complete counterparts and unavailable states](formats/pin-pad-correspondence.md) |
 | Dimensional net classes | [Catalog and resolver](formats/net-classes.md) · [Assignments and topology reconciliation](formats/net-class-assignments.md) · [Routing and checking consumers](formats/net-class-consumers.md) · [Authored electrical intent](formats/electrical-intent.md) |
 | Insulation spacing tables | [User-supplied spacing tables](formats/spacing-tables.md) |
+| Rule sets | [Portable board rules, net classes and design rules](formats/rule-sets.md) |
 | Part groups | [Catalog, membership and storage](formats/part-groups.md) |
 | Library records | [Symbol schema](libraries/symbol-schema.md) · [Footprint and placement schema](libraries/footprint-schema.md) · [Parts, categories and manufacturer records](libraries/part-schema.md), with [format-5 descriptive metadata](libraries/part-schema.md#descriptive-metadata-and-search) · [Machine-readable schemas](schemas/) |
 | Typed quantities | [Quantities and units](formats/quantity-units.md) |

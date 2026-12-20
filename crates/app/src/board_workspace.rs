@@ -424,7 +424,17 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::CopyLayout(_)),
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout, set_outline]).collect();
+        let decoupling = RibbonTool {
+            icon: ToolIcon::Align,
+            label: "Decoupling…",
+            description: "Tie selected capacitors to the supply pins they serve and set how near they must be",
+            shortcut: "",
+            enabled: enabled && !editing && self.can_tie_capacitors(),
+            active: matches!(self.dialog, Dialog::Decoupling(_)),
+            menu_check: None,
+        };
+        let menu: Vec<_> =
+            [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout, set_outline, decoupling]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -438,6 +448,7 @@ impl PcbApp {
             Some(index) if index == 8 + ALIGNMENTS.len() => self.tidy_reference_text(),
             Some(index) if index == 9 + ALIGNMENTS.len() => self.begin_copy_layout(),
             Some(index) if index == 10 + ALIGNMENTS.len() => self.set_outline_from_selection(),
+            Some(index) if index == 11 + ALIGNMENTS.len() => self.begin_decoupling(),
             _ => {}
         }
     }
@@ -1575,6 +1586,10 @@ impl PcbApp {
                 Dialog::TestPoints(edit) if edit.view == id => Some(edit),
                 _ => None,
             },
+            fanout: match &self.dialog {
+                Dialog::Fanout(edit) if source == Some(edit.source) && edit.current(&self.session) => Some(edit),
+                _ => None,
+            },
             straighten: match &self.dialog {
                 // A proposal made from an earlier project snapshot is not drawn.
                 Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {
@@ -1641,7 +1656,8 @@ impl PcbApp {
         {
             self.message = None;
         }
-        if (pick.properties.is_some()
+        if (pick.fanout.is_some()
+            || pick.properties.is_some()
             || pick.library_footprint.is_some()
             || pick.inspection.is_some()
             || pick.clipboard.is_some()
@@ -1659,7 +1675,8 @@ impl PcbApp {
             || pick.placement.is_some())
             && (enabled
                 || owner_enabled
-                    && (pick.properties.is_some()
+                    && (pick.fanout.is_some()
+                        || pick.properties.is_some()
                         || pick.library_footprint.is_some()
                         || pick.clipboard.is_some()
                         || pick.track_edit.is_some()
@@ -1674,6 +1691,10 @@ impl PcbApp {
             }
             if let Some(request) = pick.outline_corners {
                 self.begin_outline_corners(request);
+                self.repaint_editors(ui.ctx());
+            }
+            if let Some(params) = pick.fanout {
+                self.begin_fanout(params);
                 self.repaint_editors(ui.ctx());
             }
             if let Some(target) = pick.properties {

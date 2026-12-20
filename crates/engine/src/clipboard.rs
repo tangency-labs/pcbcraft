@@ -228,6 +228,8 @@ impl Fragment {
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
         fragment.decoupling = Arc::new(project.decoupling.within(&components));
+        fragment.rating_rules = Arc::default();
+        fragment.erc_waivers = Arc::default();
         fragment.simulation_setups = Arc::default();
         fragment.review_comments = Arc::default();
         fragment.owns_comments = false;

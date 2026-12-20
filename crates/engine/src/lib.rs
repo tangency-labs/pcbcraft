@@ -11,6 +11,7 @@ pub mod annotation;
 pub mod authoring;
 pub mod board;
 pub mod buses;
+pub mod class_references;
 pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
@@ -52,6 +53,7 @@ pub mod project_merge;
 pub mod query;
 pub mod recovery_journal;
 pub mod review_comments;
+pub mod rule_set;
 pub mod schematic;
 pub mod schematic_pdf;
 pub mod selection;
@@ -69,6 +71,7 @@ pub use board::assembly::bom::{
     check::{CHECK_BOM, Report as BomReport},
     compare::{COMPARE_BOM, Comparison as BomComparison},
 };
+pub use board::assembly::matrix::EXPORT_VARIANT_MATRIX;
 pub use board::assembly::variants::{
     CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, SET_VARIANT_SUBSTITUTION,
 };
@@ -83,6 +86,7 @@ pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
+pub use board::test_point_report::EXPORT_TEST_POINTS;
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
@@ -109,6 +113,28 @@ use serde_json::{Map, Value, json};
 
 /// Undo steps kept. The oldest is dropped past this.
 const MAX_HISTORY: usize = 1000;
+/// Part-group membership bytes (index entries and UUID set payload) that Undo may keep beyond
+/// what the current state shares. A dense rebind can allocate 16 MiB of sets in one step, so
+/// the step count alone does not bound retained memory; the oldest steps are dropped past this.
+const MAX_HISTORY_MEMBERSHIP_BYTES: usize = 256 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller membership budget for history tests on this thread.
+    static HISTORY_MEMBERSHIP_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The membership byte budget for Undo.
+#[cfg(not(test))]
+fn history_membership_budget() -> usize {
+    MAX_HISTORY_MEMBERSHIP_BYTES
+}
+
+/// The membership byte budget for Undo, reduced only in tests that exercise eviction.
+#[cfg(test)]
+fn history_membership_budget() -> usize {
+    HISTORY_MEMBERSHIP_BUDGET.get().unwrap_or(MAX_HISTORY_MEMBERSHIP_BYTES)
+}
 const MAX_REFERENCE_NUMBER: usize = 1_000_000;
 const MAX_OBJECT_ID: u64 = i64::MAX as u64;
 /// Longest project name, in characters.
@@ -234,6 +260,10 @@ enum ParamKind {
     DecouplingTies,
     /// A longest decoupling distance, or null for none.
     DecouplingLimit,
+    /// The project's whole list of voltage rating rules.
+    RatingRules,
+    /// The identity of one ERC finding.
+    ErcFinding,
     Flag,
     /// A terminal, named label or hierarchical port, excluding junction/geometry anchors.
     NetTarget,
@@ -242,6 +272,12 @@ enum ParamKind {
     ExternalText,
     /// A netlist document's text, bounded before it is parsed.
     NetlistText,
+    /// Two to eight comparison inputs, each `"open"` or `{"netlist": text}`.
+    NetlistInputs,
+    /// `summary` or `full`.
+    NetlistReport,
+    /// Declared `{reference, twin}` pin pairs for a two-input mirrored-twin comparison.
+    NetlistPinMap,
     /// The text of a BOM file saved earlier.
     BomText,
     /// BOM columns that every part must fill.
@@ -469,6 +505,8 @@ enum ParamKind {
     TrackPath,
     /// The pads, vias or track ends a bundle route starts from or ends at, one per net.
     BundleJoints,
+    /// Indices of entries in a bundle route's `starts`.
+    BundleStartIndices,
     PreviousRoute,
     TrackWidth,
     TrackSegmentWidths,
@@ -571,11 +609,17 @@ enum ParamKind {
     DxfUnits,
     /// A complete fabrication profile document.
     FabricationProfile,
+    /// A complete rule set document.
+    RuleSet,
     TestPointTarget,
     PlacedPadProperties,
     PhysicalPadId,
     TestPointPurpose,
     TestPointSides,
+    /// Non-negative finite millimeter threshold for probe-access checks.
+    NonNegativeMillimeters,
+    /// Strictly positive finite number for probe-access density and cell sizing.
+    PositiveNumber,
     /// One board face probed for test: top or bottom.
     TestPointFace,
     /// Test points wanted on each net.
@@ -745,6 +789,8 @@ impl ParamKind {
             }
             Self::DecouplingTies => decoupling::ties_schema(),
             Self::DecouplingLimit => json!({"type":["integer","null"],"minimum":1,"maximum":schematic::MAX_CENTER_NM}),
+            Self::RatingRules => erc::voltage_rating::rules_schema(),
+            Self::ErcFinding => erc::waivers::finding_schema(),
             Self::PinFunction => json!({"type":["string","null"],"minLength":1,"maxLength":pin_functions::MAX_NAME}),
             Self::NoConnectTargets => json!({"type":"array","minItems":1,"maxItems":no_connect::MAX_MARKERS,"items":Self::PartTerminal.schema()}),
             Self::PartTerminal => {
@@ -761,6 +807,19 @@ impl ParamKind {
             Self::BomSeverities => board::assembly::bom::check::severity_schema(),
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
+            Self::NetlistInputs => {
+                json!({"type":"array","minItems":netlist::compare::MIN_INPUTS,"maxItems":netlist::compare::MAX_INPUTS,"items":{"oneOf":[
+                    {"type":"string","enum":["open"],"description":"The open project, as it exports now"},
+                    {"type":"object","properties":{"netlist":ParamKind::NetlistText.schema()},"required":["netlist"],"additionalProperties":false}
+                ]}})
+            }
+            Self::NetlistReport => json!({"type":"string","enum":["summary","full"]}),
+            Self::NetlistPinMap => {
+                let pin = json!({"type":"object","properties":{"part":{"type":"string"},"terminal":{"type":"string"}},"required":["part","terminal"],"additionalProperties":false});
+                json!({"type":"array","minItems":1,"maxItems":netlist::compare::MAX_PIN_MAP,"items":{
+                    "type":"object","properties":{"reference":pin,"twin":pin},"required":["reference","twin"],"additionalProperties":false
+                }})
+            }
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
             Self::BoardSelection => json!({"type":"object","properties":{
                 "footprints":{"type":"array","maxItems":4096,"uniqueItems":true,"items":ParamKind::FootprintId.schema()},
@@ -952,6 +1011,7 @@ impl ParamKind {
             Self::TrackId => non_nil_uuid_schema(),
             Self::TrackPath => board::track::path_schema(),
             Self::BundleJoints => board::track::bundle_route::joints_schema(),
+            Self::BundleStartIndices => board::track::bundle_route::start_indices_schema(),
             Self::ArcTracks => board::arc::schema(),
             Self::ArcIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
@@ -1040,6 +1100,7 @@ impl ParamKind {
             }
             Self::DxfUnits => json!({"type":"string","enum":["mm","inch"]}),
             Self::FabricationProfile => board::drc::capability::profile_schema(),
+            Self::RuleSet => rule_set::document_schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
                 json!({"type":["object","null"],"description":"Complete footprint pad properties in native coordinates, or null to reset the placed pad"})
@@ -1047,6 +1108,8 @@ impl ParamKind {
             Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
+            Self::NonNegativeMillimeters => json!({"type":"number","minimum":0,"maximum":1_000_000}),
+            Self::PositiveNumber => json!({"type":"number","exclusiveMinimum":0,"maximum":1_000_000}),
             Self::TestPointFace => json!({"type":"string","enum":["top","bottom"]}),
             Self::TestPointCount => json!({"type":"integer","minimum":1,"maximum":board::test_points::choose::MAX_PER_NET,"default":1}),
             Self::ViaProtection => board::via_protection::schema(),
@@ -1373,6 +1436,44 @@ impl ParamKind {
             Self::BomSeverities => Err("must map BOM check rules to error, warning or off"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::NetlistInputs
+                if value.as_array().is_some_and(|items| {
+                    (netlist::compare::MIN_INPUTS..=netlist::compare::MAX_INPUTS).contains(&items.len())
+                        && items.iter().all(|item| {
+                            item == "open"
+                                || item.as_object().is_some_and(|fields| {
+                                    fields.len() == 1 && fields.get("netlist").is_some_and(|text| Self::NetlistText.validate(text).is_ok())
+                                })
+                        })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::NetlistInputs => Err("must list 2 to 8 inputs, each \"open\" or {\"netlist\": UTF-8 text of at most 8 MiB}"),
+            Self::NetlistReport if matches!(value.as_str(), Some("summary" | "full")) => Ok(()),
+            Self::NetlistReport => Err("must be summary or full"),
+            Self::NetlistPinMap
+                if value.as_array().is_some_and(|items| {
+                    (1..=netlist::compare::MAX_PIN_MAP).contains(&items.len())
+                        && items.iter().all(|item| {
+                            let pin = |value: &Value| {
+                                value.as_object().is_some_and(|fields| {
+                                    fields.len() == 2
+                                        && fields.get("part").is_some_and(Value::is_string)
+                                        && fields.get("terminal").is_some_and(Value::is_string)
+                                })
+                            };
+                            item.as_object().is_some_and(|fields| {
+                                fields.len() == 2
+                                    && fields.get("reference").is_some_and(pin)
+                                    && fields.get("twin").is_some_and(pin)
+                            })
+                        })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::NetlistPinMap => Err("must list 1 to 16384 {reference, twin} pin pairs with string part and terminal"),
             Self::ClipboardUnits => Err("must be mm or mil"),
             Self::BoardSelection if board::clipboard::BoardSelection::parse(value).is_some() => Ok(()),
             Self::SchematicPasteTargets
@@ -1664,6 +1765,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::BundleJoints if board::track::bundle_route::valid_joints(value) => Ok(()),
+            Self::BundleStartIndices if board::track::bundle_route::valid_start_indices(value) => Ok(()),
             Self::PreviousRoute
                 if value
                     .as_array()
@@ -1942,6 +2044,8 @@ impl ParamKind {
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
             Self::FabricationProfile if value.is_object() => Ok(()),
             Self::FabricationProfile => Err("must be a fabrication profile document"),
+            Self::RuleSet if value.is_object() => Ok(()),
+            Self::RuleSet => Err("must be a rule set document"),
             Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
             Self::ParallelRuns => Err("must list at most 64 different limits, each with two classes (UUID or null), layers, gap_nm and length_nm"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
@@ -1968,6 +2072,16 @@ impl ParamKind {
             Self::TestPointPurpose => Err("must be assembly or fabrication"),
             Self::TestPointSides if serde_json::from_value::<Option<board::test_points::Sides>>(value.clone()).is_ok() => Ok(()),
             Self::TestPointSides => Err("must be top, bottom, both or null"),
+            Self::NonNegativeMillimeters
+                if value.as_f64().is_some_and(|n| n.is_finite() && (0.0..=board::test_point_report::MAX_PARAM_VALUE).contains(&n)) =>
+            {
+                Ok(())
+            }
+            Self::NonNegativeMillimeters => Err("must be a finite non-negative number up to 1000000"),
+            Self::PositiveNumber if value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0 && n <= board::test_point_report::MAX_PARAM_VALUE) => {
+                Ok(())
+            }
+            Self::PositiveNumber => Err("must be a finite positive number up to 1000000"),
             Self::TestPointFace if matches!(value.as_str(), Some("top" | "bottom")) => Ok(()),
             Self::TestPointFace => Err("must be top or bottom"),
             Self::TestPointCount if value.as_u64().is_some_and(|count| (1..=board::test_points::choose::MAX_PER_NET).contains(&count)) => Ok(()),
@@ -2164,6 +2278,7 @@ impl ParamKind {
             Self::ViaArrayRadius => Err("must be a positive whole number of nanometers within the board coordinate range"),
             Self::TrackPath => Err("must contain 2–256 bounded vertices"),
             Self::BundleJoints => Err("must list 2 to 32 different pads, vias or track ends"),
+            Self::BundleStartIndices => Err("must list 1 to 32 different indices of entries in starts, counted from 0"),
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackSegmentWidths => Err("must contain 1–255 track widths from 10000 to 10000000 nanometers"),
@@ -2245,6 +2360,10 @@ impl ParamKind {
             Self::DecouplingTies => Err("must be a list of 1 to 4096 decoupling ties"),
             Self::DecouplingLimit if value.is_null() || value.as_i64().is_some_and(|limit| (1..=schematic::MAX_CENTER_NM).contains(&limit)) => Ok(()),
             Self::DecouplingLimit => Err("must be a distance from 1 nm within the coordinate range, or null"),
+            Self::ErcFinding if erc::waivers::valid_finding(value) => Ok(()),
+            Self::ErcFinding => Err("must be a finding's key, with the sheet of a bus finding"),
+            Self::RatingRules if erc::voltage_rating::valid_rules(value) => Ok(()),
+            Self::RatingRules => Err("must contain rating rules, each with a category, a field and a percentage from 1 to 100"),
             Self::PinFunction => Err("must be a trimmed pin function name or null"),
             Self::ParameterValue if value.is_null() || value.as_str().is_some_and(|v| v.len() <= parameters::MAX_VALUE_LEN) => Ok(()),
             Self::ParameterText if value.as_str().is_some_and(|v| v.len() <= parameters::MAX_TEXT_LEN) => Ok(()),
@@ -2613,6 +2732,12 @@ impl Command {
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
+        if self.id == netlist::COMPARE_NETLIST {
+            schema["oneOf"] = json!([{"required":["netlist"]}, {"required":["inputs"]}]);
+            // A pin map compares exactly one pair and has no full report.
+            schema["if"] = json!({"required":["pin_map"]});
+            schema["then"] = json!({"properties":{"inputs":{"maxItems":2},"report":{"const":"summary"}}});
+        }
         if self.id == SET_VIA_STITCH_GROUP {
             schema["oneOf"] = json!([
                 {"required": ["group"], "not": {"required": ["clear"]}},
@@ -2814,6 +2939,19 @@ fn junction_revision(value: &Value) -> Option<u64> {
 
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
+const RULE_SET: Param = Param { required: true, name: "document", summary: "A complete pcbcraft-rule-set/1 document", kind: ParamKind::RuleSet };
+const RULE_SET_REMOVE_MISSING: Param = Param {
+    required: false,
+    name: "remove_missing",
+    summary: "Also remove net classes and scoped rules the document's sections do not have; off when omitted. A class still in use is never removed",
+    kind: ParamKind::Flag,
+};
+const RULE_SET_APPLY_LOOSER: Param = Param {
+    required: false,
+    name: "apply_looser_limits",
+    summary: "Apply limits looser than the board's and its classes' own instead of keeping theirs; off when omitted",
+    kind: ParamKind::Flag,
+};
 const PAIR_REVISION: Param = Param {
     name: "expected_revision",
     kind: ParamKind::PairRevision,
@@ -3026,10 +3164,60 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: erc::voltage_rating::SET,
+        title: "Set Voltage Rating Rules",
+        summary: "Choose, per part category, the field that holds the voltage rating and the percentage of it that may be used. The list replaces the project's earlier rules; an empty list removes them. The electrical rules check compares each part of those categories with the declared working voltages of its nets.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "rules",
+                kind: ParamKind::RatingRules,
+                required: true,
+                summary: "One rule per category: its library and id, the voltage field with the rating, and the usable percentage of the rating, such as 50 for 50 % derating",
+            },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Report without changing the project or history" },
+        ],
+    },
+    Command {
         id: decoupling::INSPECT,
         title: "Inspect Decoupling Ties",
         summary: "List each decoupling capacitor with the pins it serves, its longest allowed distance and the measured one, pad edge to pad edge between pads on the same net.",
         params: &[BOARD],
+    },
+    Command {
+        id: erc::voltage_rating::INSPECT,
+        title: "Inspect Voltage Rating Rules",
+        summary: "List the voltage rating rules and every part category used in the project that has a voltage field, with its fields and part count.",
+        params: &[],
+    },
+    Command {
+        id: erc::waivers::WAIVE,
+        title: "Waive ERC Finding",
+        summary: "Accept one finding of the electrical rules check with a reason, in one undo step. It leaves the counts and is listed under waived. It counts again when the circuit behind it changes, and the waiver is then listed under stale_waivers. Waiving a finding again replaces its reason.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                kind: ParamKind::ErcFinding,
+                required: true,
+                summary: "The finding's key from schematic.run_erc. For a bus finding, also the sheet UUID from its sheet field",
+            },
+            Param { name: "reason", kind: ParamKind::Text, required: true, summary: "Why the finding is accepted, 1 to 500 characters on one line" },
+        ],
+    },
+    Command {
+        id: erc::waivers::REMOVE,
+        title: "Remove ERC Waiver",
+        summary: "Remove one waiver in one undo step, so its finding counts again.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                kind: ParamKind::ErcFinding,
+                required: true,
+                summary: "The id of a waived entry, or the finding of a stale waiver, from schematic.run_erc",
+            },
+        ],
     },
     Command {
         id: no_connect::SET,
@@ -3662,13 +3850,33 @@ const CATALOG: &[Command] = &[
     Command {
         id: netlist::COMPARE_NETLIST,
         title: "Compare Netlist",
-        summary: "Compare a netlist file with the current project. Uses the named board's accepted netlist for a board file. Terminals are matched by part and terminal, never by net name or position; execute returns whether they match, the counts on both sides, connectivity differences (such as a terminal on another net), notes for annotation or net-metadata changes, and net_changes, the terminals each net present on both sides gained or lost. Edits nothing.",
-        params: &[Param {
-            name: "netlist",
-            required: true,
-            summary: "The netlist document's text, as project.export_netlist or pcb.export_netlist writes it",
-            kind: ParamKind::NetlistText,
-        }],
+        summary: "Read a netlist file back and compare it with what the open project exports now: the project netlist, or the named board's accepted netlist for a board file. Or pass `inputs` instead: 2 to 8 netlist files or the open project, each compared with the first. Terminals are matched by part and terminal, never by net name or position; execute returns whether they match, the counts on both sides, connectivity differences (such as a terminal on another net), notes for annotation or net-metadata changes and net_changes for paired nets. A full report also lists every net and terminal with a status per input. With `pin_map` and two inputs, compare only the declared pin pairs by exact net display name. Edits nothing.",
+        params: &[
+            Param {
+                name: "netlist",
+                required: false,
+                summary: "The netlist document's text, as project.export_netlist or pcb.export_netlist writes it; compared with the open project. Give this or `inputs`",
+                kind: ParamKind::NetlistText,
+            },
+            Param {
+                name: "inputs",
+                required: false,
+                summary: "2 to 8 inputs, each \"open\" or {\"netlist\": text}; the first is the reference the others are compared with. Give this or `netlist`",
+                kind: ParamKind::NetlistInputs,
+            },
+            Param {
+                name: "report",
+                required: false,
+                summary: "summary (the default) or full, which adds every net with its terminals and a same, differs or missing status per input",
+                kind: ParamKind::NetlistReport,
+            },
+            Param {
+                name: "pin_map",
+                required: false,
+                summary: "1 to 16384 {reference, twin} pin pairs for a two-input mirrored-twin comparison by exact net display name; not combinable with report: \"full\" or more than two inputs",
+                kind: ParamKind::NetlistPinMap,
+            },
+        ],
     },
     Command {
         id: PLACE_RESISTOR,
@@ -5974,6 +6182,30 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::CopperGap,
             },
             Param {
+                name: "pair_gap_nm",
+                required: false,
+                summary: "Edge-to-edge gap between the two nets of each saved differential pair in the bundle, in integer nanometers; gap_nm then separates the pairs and single tracks. Both nets must lie in neighbouring lanes. Omit to use gap_nm between all neighbours",
+                kind: ParamKind::CopperGap,
+            },
+            Param {
+                name: "wide_starts",
+                required: false,
+                summary: "Nets to lay wide_gap_nm from their neighbours on both sides, such as a clock or strobe: their indices in starts, counted from 0. With pair_gap_nm, either net of a saved differential pair stands for the pair, whose own gap stays pair_gap_nm",
+                kind: ParamKind::BundleStartIndices,
+            },
+            Param {
+                name: "wide_gap_nm",
+                required: false,
+                summary: "Edge-to-edge gap on both sides of each net in wide_starts, in integer nanometers, in place of gap_nm; needs wide_starts",
+                kind: ParamKind::CopperGap,
+            },
+            Param {
+                name: "keep_start_spacing",
+                required: false,
+                summary: "Keep neighbouring tracks as far apart as their starts, measured across the first segment, until they close up for their ends. Starts closer together than the gap asked for spread to that gap, and a pair with pair_gap_nm closes up to it. Omit to close up to the gaps right after the starts",
+                kind: ParamKind::Flag,
+            },
+            Param {
                 name: "width_nm",
                 required: false,
                 summary: "Width of every track in integer nanometers; omit to use each net's preferred width",
@@ -6260,6 +6492,34 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         title: "Inspect Scoped Rules",
         summary: "List the project's design rules. Returns the revision without changing history.",
         params: &[],
+    },
+    Command {
+        id: rule_set::EXPORT,
+        title: "Export Rule Set",
+        summary: "Return a board's limits, the net classes and the scoped rules as one pcbcraft-rule-set/1 document to reuse on another project. Leaves out which nets are in a class. Edits nothing.",
+        params: &[
+            BOARD,
+            Param { name: "name", required: false, summary: "Name of the rule set; the project's name when omitted", kind: ParamKind::Text },
+        ],
+    },
+    Command {
+        id: rule_set::PREVIEW,
+        title: "Preview Rule Set Import",
+        summary: "Compare a rule set with a board and its project without editing. Returns what each ID in the document maps to, every added, changed, removed or kept value, the references without a match, and the acceptance digest rules.import_set needs.",
+        params: &[BOARD, RULE_SET, RULE_SET_REMOVE_MISSING, RULE_SET_APPLY_LOOSER],
+    },
+    Command {
+        id: rule_set::IMPORT,
+        title: "Import Rule Set",
+        summary: "Apply a previewed rule set in one undo step. Give the preview's document, options and acceptance digest. Limits of the board and of classes the project already has are kept where the document would loosen them, unless apply_looser_limits is on. Scoped rules take the document's values.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            RULE_SET,
+            RULE_SET_REMOVE_MISSING,
+            RULE_SET_APPLY_LOOSER,
+            Param { name: "acceptance", required: true, summary: "Acceptance digest from the preview", kind: ParamKind::LibraryDigest },
+        ],
     },
     Command {
         id: SET_PLACEMENT_ORIGIN,
@@ -7229,6 +7489,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     },
     board::assembly::bom::BOM_COMMAND,
     board::assembly::bom::EXPORT_COMMAND,
+    Command {
+        id: EXPORT_VARIANT_MATRIX,
+        title: "Export Assembly Variant Matrix",
+        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
+        params: &[],
+    },
     board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
@@ -7301,6 +7567,57 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "True returns the file name and findings without the file text",
                 kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: EXPORT_TEST_POINTS,
+        title: "Export Test-Point Report",
+        summary: "Export marked test points as CSV and JSON. Includes same-side probe-access checks and staleness metadata; edits nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { name: "purpose", required: true, summary: "Assembly or fabrication test", kind: ParamKind::TestPointPurpose },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "True returns file names, header and findings without file text",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "raw_csv",
+                required: false,
+                summary: "True preserves exact text for interchange; default escapes spreadsheet formulas",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "min_probe_spacing_mm",
+                required: false,
+                summary: "Minimum spacing in mm between probes on the same side (default 1.27)",
+                kind: ParamKind::NonNegativeMillimeters,
+            },
+            Param {
+                name: "min_part_gap_mm",
+                required: false,
+                summary: "Minimum gap in mm from a probe to another same-side part outline (default 0.5)",
+                kind: ParamKind::NonNegativeMillimeters,
+            },
+            Param {
+                name: "allow_under_part",
+                required: false,
+                summary: "True suppresses probe_under_part findings while keeping the under_part column populated (default false)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "max_probes_per_cm2",
+                required: false,
+                summary: "Optional maximum probe density per square centimeter (default off)",
+                kind: ParamKind::PositiveNumber,
+            },
+            Param {
+                name: "density_cell_mm",
+                required: false,
+                summary: "Square grid cell size in mm used for probe density checks (default 10)",
+                kind: ParamKind::PositiveNumber,
             },
         ],
     },
@@ -7656,6 +7973,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Existing replacement class for net assignments and parallel run limits; does not rewrite clearance_to entries",
             },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "List references without removing or rebinding anything" },
         ],
     },
     Command {
@@ -7893,10 +8211,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: part_groups::REMOVE,
         title: "Remove Part Group",
-        summary: "Remove a part group no part instance belongs to; a group with members is refused and its members listed.",
+        summary: "Remove a part group. Preview memberships or rebind them to another group in one undo step.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "group", kind: ParamKind::ClassId, required: true, summary: "Stable part-group UUID from inspection" },
+            Param { name: "rebind", kind: ParamKind::ClassId, required: false, summary: "Different existing group for every membership" },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "List references without removing or rebinding anything" },
         ],
     },
     Command {
@@ -8053,6 +8373,12 @@ pub enum CommandError {
     CopperCollision {
         blockers: std::collections::BTreeSet<String>,
     },
+    /// Removal would leave authored records without their class; rebind them explicitly. Its
+    /// code stays `invalid_params`, with the referencing records in `details.references`.
+    ClassReferenced {
+        message: String,
+        references: Vec<class_references::ClassReference>,
+    },
     /// A copper edit would join two nets. `details` locate the join: the nets, the edited
     /// object (with its route segment or vertex index when known), the obstacle, layer and point.
     JoinsNets {
@@ -8122,6 +8448,8 @@ impl CommandError {
             Self::CapExceeded(_) => ErrorCode::CapExceeded,
             Self::VersionMismatch { .. } => ErrorCode::VersionMismatch,
             Self::OutOfScope { .. } => ErrorCode::OutOfScope,
+            // Published as `invalid_params`, as before; `details.references` is the added part.
+            Self::ClassReferenced { .. } => ErrorCode::InvalidParams,
         }
     }
 
@@ -8135,6 +8463,7 @@ impl CommandError {
             Self::OutOfScope { command } => json!({"command": command, "scope": SessionScope::ReadOnly.as_str()}),
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
+            Self::ClassReferenced { references, .. } => json!({"references": references}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
             Self::JoinsNets { details, .. } => details.clone(),
             Self::ChooseViaNet { choices, .. } => json!({"reason": "choose_via_net", "choices": choices}),
@@ -8144,7 +8473,7 @@ impl CommandError {
 }
 
 impl std::fmt::Display for CommandError {
-    /// The message for people; the stale message names the current revision.
+    /// The message for people, with the current revision or referenced record IDs where relevant.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unknown(id) => write!(f, "unknown command `{id}`"),
@@ -8172,6 +8501,13 @@ impl std::fmt::Display for CommandError {
                     }
                 }
                 Ok(())
+            }
+            Self::ClassReferenced { message, references } => {
+                write!(
+                    f,
+                    "{message} References: {}",
+                    references.iter().map(class_references::ClassReference::record_id).collect::<Vec<_>>().join(", ")
+                )
             }
         }
     }
@@ -8210,6 +8546,10 @@ pub struct Project {
     pin_functions: Arc<pin_functions::Selections>,
     /// Which supply pins each decoupling capacitor serves.
     decoupling: Arc<decoupling::Decoupling>,
+    /// Which category field holds the voltage rating, and how much of it may be used.
+    rating_rules: Arc<erc::voltage_rating::Rules>,
+    /// Accepted ERC findings, in finding order.
+    erc_waivers: Arc<Vec<erc::waivers::Waiver>>,
     /// Derived index of each placed component unit to its symbol ID.
     units: Arc<BTreeMap<(u64, String), u64>>,
     /// Whether labels show the other pages of their signals; none while they do not.
@@ -8652,10 +8992,12 @@ impl Project {
 }
 
 /// A history entry either exchanges an authored snapshot or asks the host to restore local state.
+/// An authored snapshot carries the part-group membership bytes it retains that the next
+/// snapshot toward the current state does not share ([`retained_membership_bytes`]).
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 enum HistoryEntry {
-    Project(Option<Arc<Project>>),
+    Project(Option<Arc<Project>>, usize),
     Local(Arc<dyn std::any::Any + Send + Sync>),
 }
 
@@ -8663,9 +9005,29 @@ impl HistoryEntry {
     /// Save metadata adoption touches authored snapshots only.
     fn project_mut(&mut self) -> Option<&mut Option<Arc<Project>>> {
         match self {
-            Self::Project(project) => Some(project),
+            Self::Project(project, _) => Some(project),
             Self::Local(_) => None,
         }
+    }
+
+    /// Membership bytes only this entry keeps alive; local entries keep none.
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Project(_, bytes) => *bytes,
+            Self::Local(_) => 0,
+        }
+    }
+}
+
+/// Part-group membership bytes `previous` keeps that `next` does not share. Snapshots that share
+/// the membership index cost nothing and need no walk; otherwise one merge walk counts the copied
+/// index and every per-instance set allocation that `next` does not reuse.
+fn retained_membership_bytes(previous: Option<&Project>, next: Option<&Project>) -> usize {
+    let Some(previous) = previous else { return 0 };
+    match next {
+        Some(next) if Arc::ptr_eq(&previous.part_group_memberships, &next.part_group_memberships) => 0,
+        Some(next) => previous.part_group_memberships.unshared_bytes(&next.part_group_memberships),
+        None => previous.part_group_memberships.unshared_bytes(&part_groups::Memberships::default()),
     }
 }
 
@@ -8674,7 +9036,7 @@ impl HistoryEntry {
     /// Access authored snapshots in tests that exercise only the document history.
     fn project(&self) -> Option<&Arc<Project>> {
         match self {
-            Self::Project(project) => project.as_ref(),
+            Self::Project(project, _) => project.as_ref(),
             Self::Local(_) => None,
         }
     }
@@ -8682,8 +9044,8 @@ impl HistoryEntry {
     /// Refused commands must preserve the exact allocations and the kind of every history entry.
     fn same_entry(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Project(Some(a)), Self::Project(Some(b))) => Arc::ptr_eq(a, b),
-            (Self::Project(None), Self::Project(None)) => true,
+            (Self::Project(Some(a), _), Self::Project(Some(b), _)) => Arc::ptr_eq(a, b),
+            (Self::Project(None, _), Self::Project(None, _)) => true,
             (Self::Local(a), Self::Local(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -8742,6 +9104,9 @@ pub struct Session {
     relation_capture: Option<(board::relations::RelationInput, Option<board::relations::Prepared>)>,
     /// Session-local salt for plane reviews, initialized on demand and never persisted or included in history.
     plane_review_identity: std::sync::OnceLock<uuid::Uuid>,
+    /// Session-local salt for test-point report openings, initialized by the first report and
+    /// never persisted or included in history.
+    test_point_report_identity: std::sync::OnceLock<uuid::Uuid>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
@@ -8800,6 +9165,7 @@ impl Session {
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
             plane_review_identity: std::sync::OnceLock::new(),
+            test_point_report_identity: std::sync::OnceLock::new(),
             setup_preview: None,
             annotation_preview: None,
             erc: None,
@@ -8974,6 +9340,7 @@ impl Session {
             }
         }
         if changed {
+            self.recount_history_bytes();
             self.inspection_opening = OnceLock::new();
             self.inspection_summary_cache = std::sync::Mutex::new(None);
             if prior
@@ -9009,7 +9376,7 @@ impl Session {
     /// Local edits do not change the revision, so a host offering Undo for one authored edit
     /// checks both this and the revision.
     pub fn next_undo_is_authored(&self) -> bool {
-        matches!(self.undo.last(), Some(HistoryEntry::Project(_)))
+        matches!(self.undo.last(), Some(HistoryEntry::Project(..)))
     }
 
     /// Whether the command can run now, for greying out a menu item. Setup initialization
@@ -9018,7 +9385,8 @@ impl Session {
     /// and deletion retains one sheet. Package assignment needs only a project; physical
     /// placement and setup still need a board. Unknown IDs are unavailable.
     pub fn available(&self, id: &str) -> bool {
-        if matches!(id, clipboard_text::LABELS | clipboard_text::OUTLINE | sheets::page::LIST_TEMPLATES) {
+        // Comparing files needs no project; the comparison itself refuses `"open"` without one.
+        if matches!(id, clipboard_text::LABELS | clipboard_text::OUTLINE | sheets::page::LIST_TEMPLATES | netlist::COMPARE_NETLIST) {
             return true;
         }
         if board::relations::commands::handles(id) {
@@ -9092,7 +9460,6 @@ impl Session {
             | parameters::RESOLVE
             | "project.rename"
             | netlist::EXPORT_NETLIST
-            | netlist::COMPARE_NETLIST
             | library::sources::AVAILABLE_REVISIONS
             | library::sources::PREVIEW_ADOPTION
             | library::sources::APPLY_ADOPTION
@@ -9111,6 +9478,10 @@ impl Session {
             | pin_functions::SET
             | decoupling::EDIT
             | decoupling::INSPECT
+            | erc::voltage_rating::SET
+            | erc::voltage_rating::INSPECT
+            | erc::waivers::WAIVE
+            | erc::waivers::REMOVE
             | no_connect::SET
             | no_connect::CHECK
             | erc::RUN
@@ -9213,6 +9584,7 @@ impl Session {
             | part_instances::model_storage::SET_MODEL_STORAGE
             | BOM
             | EXPORT_BOM
+            | EXPORT_VARIANT_MATRIX
             | CHECK_BOM
             | COMPARE_BOM
             | PREVIEW_ASSEMBLY_PROFILE
@@ -9267,6 +9639,7 @@ impl Session {
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
+            | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -9342,7 +9715,11 @@ impl Session {
             | board::matching_groups::UPDATE
             | board::matching_groups::REMOVE
             | board::matching_groups::INSPECT
-            | board::matching_groups::report::REPORT => self.project.as_ref().is_some_and(|p| p.board_target().is_some()),
+            | board::matching_groups::report::REPORT
+            // A rule set belongs to one board as well.
+            | rule_set::EXPORT
+            | rule_set::PREVIEW
+            | rule_set::IMPORT => self.project.as_ref().is_some_and(|p| p.board_target().is_some()),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
             SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
@@ -9451,6 +9828,8 @@ impl Session {
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if let Some(settings) = p.page_reference_settings { inspected["page_references"] = json!(settings); }
             if !p.decoupling.is_empty() { inspected["decoupling"] = json!(p.decoupling()); }
+            if !p.rating_rules.is_empty() { inspected["rating_rules"] = json!(p.rating_rules); }
+            if !p.erc_waivers.is_empty() { inspected["erc_waivers"] = json!(p.erc_waivers); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
@@ -9515,6 +9894,8 @@ impl Session {
     /// With `remove_loops` or `dry_run`, `pcb.add_tracks` returns its authored diff and the IDs
     /// created on apply. Library queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
+    /// Removal previews collect authored references once, checking the source and replacement
+    /// but not simulating eventual edit validation.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
@@ -9569,6 +9950,10 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(result);
+        }
+        if matches!(id, net_classes::REMOVE | part_groups::REMOVE) && params["dry_run"].as_bool() == Some(true) {
+            let removal = self.prepare_class_removal(id, params)?;
+            return Ok(json!({"revision":self.revision(),"references":removal.references}));
         }
         if id == ADD_TRACKS
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
@@ -9736,6 +10121,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.preview_variant(id, params);
         }
+        if id == EXPORT_VARIANT_MATRIX {
+            self.validate_project_command(id, params)?;
+            return self.export_variant_matrix();
+        }
         if id == BOM || id == EXPORT_BOM {
             self.validate_project_command(id, params)?;
             return self.bom_report(id, params);
@@ -9752,6 +10141,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
+        }
+        if id == EXPORT_TEST_POINTS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"test_points":self.test_point_report(params, true)?}));
         }
         if id == board::impedance::CALCULATE_IMPEDANCE {
             self.validate_project_command(id, params)?;
@@ -9947,6 +10340,14 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.design_rule_query();
         }
+        if id == rule_set::EXPORT {
+            self.validate_project_command(id, params)?;
+            return self.export_rule_set(params);
+        }
+        if id == rule_set::PREVIEW {
+            self.validate_project_command(id, params)?;
+            return self.preview_rule_set(params);
+        }
         if id == board::census::CENSUS {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"census":self.board_census(params)?}));
@@ -9988,6 +10389,19 @@ impl Session {
             self.validate_project_command(id, params)?;
             let before = self.revision;
             let report = self.edit_decoupling(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
+        }
+        if id == erc::voltage_rating::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.rating_rules_query(params);
+        }
+        if id == erc::voltage_rating::SET {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.set_rating_rules(params)?;
             if self.revision != before {
                 self.report_committed(id, params);
             }
@@ -10372,7 +10786,8 @@ impl Session {
 
     /// Run the shared command without building an inspection snapshot. Returns the current
     /// revision, which remains unchanged on a no-op. Failed commands leave the project intact.
-    /// Preview commands may replace runtime-only cached authority without an authored edit.
+    /// Class-removal previews use the same read-only validation as `execute`. Other previews
+    /// may replace runtime-only cached authority without an authored edit.
     /// `pcb.preview_relation` requires [`Self::execute`] to return its token; `apply` refuses
     /// it without replacing the current preview.
     /// Property and package dry runs validate a candidate without notifying the edit observer.
@@ -10413,6 +10828,10 @@ impl Session {
         }
         if id == board::clipboard::CUT {
             self.cut_board(params)?;
+            return Ok(self.revision);
+        }
+        if matches!(id, net_classes::REMOVE | part_groups::REMOVE) && params["dry_run"].as_bool() == Some(true) {
+            self.prepare_class_removal(id, params)?;
             return Ok(self.revision);
         }
         if is_document_preview(id, params) {
@@ -10600,6 +11019,12 @@ impl Session {
             check_params(command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?, params)?;
             return Ok(self.revision);
         }
+        // A read-only comparison; with `inputs` naming only files it needs no open project.
+        if id == netlist::COMPARE_NETLIST {
+            self.validate_project_command(id, params)?;
+            self.compare_netlist(params)?;
+            return Ok(self.revision);
+        }
         if id.starts_with("library.") {
             self.library_command(id, params)?;
             return Ok(self.revision);
@@ -10638,9 +11063,10 @@ impl Session {
     /// must see the arcs. Copper commands other than the copper edits refuse active teardrops.
     /// Track merge, straightening and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
-    /// the writer because a configured run can leave copper out. The Specctra export writes no
-    /// routed copper and reports arcs and teardrops among what it leaves out, so it runs on any
-    /// board. State-specific setup diagnostics remain with handlers.
+    /// the writer because a configured run can leave copper out, and the test-point report checks
+    /// copper only when it needs to resolve a marked via. The Specctra export writes no routed
+    /// copper and reports arcs and teardrops among what it leaves out, so it runs on any board.
+    /// State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
@@ -10657,6 +11083,7 @@ impl Session {
                     | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
+                    | EXPORT_TEST_POINTS
                     | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -10797,6 +11224,7 @@ impl Session {
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
+                | EXPORT_TEST_POINTS
                 | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -10861,6 +11289,9 @@ impl Session {
                 | board::matching_groups::REMOVE
                 | board::matching_groups::INSPECT
                 | board::matching_groups::report::REPORT
+                | rule_set::EXPORT
+                | rule_set::PREVIEW
+                | rule_set::IMPORT
                     if self.project.is_some() =>
                 {
                     "no physical board exists; create a board first".to_owned()
@@ -10876,10 +11307,13 @@ impl Session {
                 | sheets::DELETE_SHEET
                 | "project.rename"
                 | netlist::EXPORT_NETLIST
-                | netlist::COMPARE_NETLIST
                 | pin_functions::SET
                 | decoupling::EDIT
                 | decoupling::INSPECT
+                | erc::voltage_rating::SET
+                | erc::voltage_rating::INSPECT
+                | erc::waivers::WAIVE
+                | erc::waivers::REMOVE
                 | no_connect::SET
                 | no_connect::CHECK
                 | erc::RUN
@@ -10894,6 +11328,9 @@ impl Session {
                 | design_rules::REMOVE
                 | design_rules::INSPECT
                 | design_rules::KINDS
+                | rule_set::EXPORT
+                | rule_set::PREVIEW
+                | rule_set::IMPORT
                 | net_classes::RESOLVE
                 | nets::CREATE_PAIR
                 | nets::UPDATE_PAIR
@@ -11038,6 +11475,8 @@ impl Session {
                     components: Arc::default(),
                     pin_functions: Arc::default(),
                     decoupling: Arc::default(),
+                    rating_rules: Arc::default(),
+                    erc_waivers: Arc::default(),
                     units: Arc::default(),
                     page_reference_settings: None,
                     page_references: Arc::default(),
@@ -11089,6 +11528,14 @@ impl Session {
             }
             decoupling::INSPECT => {
                 self.decoupling_query(params)?;
+            }
+            erc::waivers::WAIVE => self.waive_erc_finding(params)?,
+            erc::waivers::REMOVE => self.remove_erc_waiver(params)?,
+            erc::voltage_rating::SET => {
+                self.set_rating_rules(params)?;
+            }
+            erc::voltage_rating::INSPECT => {
+                self.rating_rules_query(params)?;
             }
             pin_functions::SET => {
                 self.set_pin_function(params)?;
@@ -11161,9 +11608,6 @@ impl Session {
             }
             netlist::EXPORT_NETLIST => {
                 self.export_netlist()?;
-            }
-            netlist::COMPARE_NETLIST => {
-                self.compare_netlist(params)?;
             }
             net_labels::ADD | net_labels::SET | net_labels::DELETE => self.edit_net_label(id, params)?,
             sheet_text::ADD | sheet_text::SET | sheet_text::DELETE => self.edit_text(id, params)?,
@@ -11346,6 +11790,13 @@ impl Session {
             design_rules::INSPECT => {
                 self.design_rule_query()?;
             }
+            rule_set::EXPORT => {
+                self.export_rule_set(params)?;
+            }
+            rule_set::PREVIEW => {
+                self.preview_rule_set(params)?;
+            }
+            rule_set::IMPORT => self.import_rule_set(params)?,
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
@@ -11355,6 +11806,9 @@ impl Session {
             part_instances::model_storage::SET_MODEL_STORAGE => self.set_model_storage(params)?,
             INSPECT_VARIANTS => {
                 self.inspect_variants()?;
+            }
+            EXPORT_VARIANT_MATRIX => {
+                self.export_variant_matrix()?;
             }
             BOM | EXPORT_BOM => {
                 self.bom_report(id, params)?;
@@ -11495,6 +11949,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            EXPORT_TEST_POINTS => {
+                self.test_point_report(params, false)?;
             }
             INSPECT_PAD_OPENINGS => {
                 self.pad_opening_report(params)?;
@@ -12649,10 +13106,11 @@ impl Session {
         let redo = std::mem::take(&mut self.redo);
         let revision = self.revision;
         let previous = self.project.replace(project);
-        self.undo.push(HistoryEntry::Project(previous));
+        let retained = retained_membership_bytes(previous.as_deref(), self.project.as_deref());
+        self.undo.push(HistoryEntry::Project(previous, retained));
         self.revision = (revision + 1).max(highest);
         if let Err(error) = check(self) {
-            if let Some(HistoryEntry::Project(previous)) = self.undo.pop() {
+            if let Some(HistoryEntry::Project(previous, _)) = self.undo.pop() {
                 self.project = previous;
             }
             self.revision = revision;
@@ -12664,14 +13122,12 @@ impl Session {
         }
         let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let previous = match self.undo.last() {
-            Some(HistoryEntry::Project(previous)) => previous.as_deref(),
+            Some(HistoryEntry::Project(previous, _)) => previous.as_deref(),
             _ => None,
         };
         let notices = part_instances::model_storage::notices(previous, self.project.as_deref(), &refused);
         self.model_notices = (self.revision, notices);
-        if self.undo.len() > MAX_HISTORY {
-            self.undo.remove(0);
-        }
+        self.trim_history();
         Ok(())
     }
 
@@ -12691,10 +13147,36 @@ impl Session {
     /// Both kinds of new edits share the history bound and clear the same redo stack.
     fn new_history_entry(&mut self, entry: HistoryEntry) {
         self.undo.push(entry);
-        if self.undo.len() > MAX_HISTORY {
-            self.undo.remove(0);
-        }
+        self.trim_history();
         self.redo.clear();
+    }
+
+    /// Drop the oldest Undo entries while more than [`MAX_HISTORY`] remain or the membership
+    /// bytes that only history keeps exceed [`MAX_HISTORY_MEMBERSHIP_BYTES`]. The newest entry
+    /// always stays, so the edit just made can be undone. Undo and Redo only move existing
+    /// snapshots and never add retained bytes, so only new entries need this.
+    fn trim_history(&mut self) {
+        let budget = history_membership_budget();
+        let mut retained = self.undo.iter().map(HistoryEntry::retained_bytes).fold(0usize, usize::saturating_add);
+        let mut dropped = 0;
+        while self.undo.len() - dropped > 1 && (self.undo.len() - dropped > MAX_HISTORY || retained > budget) {
+            retained -= self.undo[dropped].retained_bytes();
+            dropped += 1;
+        }
+        self.undo.drain(..dropped);
+    }
+
+    /// Recount what each Undo and Redo snapshot retains after snapshots were replaced in place.
+    fn recount_history_bytes(&mut self) {
+        for stack in [&mut self.undo, &mut self.redo] {
+            let mut next = self.project.clone();
+            for entry in stack.iter_mut().rev() {
+                if let HistoryEntry::Project(project, retained) = entry {
+                    *retained = retained_membership_bytes(project.as_deref(), next.as_deref());
+                    next = project.clone();
+                }
+            }
+        }
     }
 
     /// Move through authored snapshots and local changes in order. Only authored changes advance
@@ -12707,7 +13189,7 @@ impl Session {
                 self.local_history_step = Some(edits::LocalHistoryStep { edit: edit.clone(), forward });
                 to.push(HistoryEntry::Local(edit));
             }
-            Some(HistoryEntry::Project(state)) => {
+            Some(HistoryEntry::Project(state, _)) => {
                 self.update_plan = None;
                 self.setup_preview = None;
                 self.inspection_summary_cache = std::sync::Mutex::new(None);
@@ -12718,7 +13200,8 @@ impl Session {
                     let project = Project::with_allocation_watermark(project.clone(), previous.numeric_id_high_water);
                     self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
                 }
-                to.push(HistoryEntry::Project(prior));
+                let retained = retained_membership_bytes(prior.as_deref(), self.project.as_deref());
+                to.push(HistoryEntry::Project(prior, retained));
                 self.revision += 1;
             }
             None => {}

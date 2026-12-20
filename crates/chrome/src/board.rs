@@ -399,6 +399,32 @@ pub fn placement_relation(p: &Painter, a: Pos2, b: Pos2) {
     p.extend(relation_dashes(a, b, p.clip_rect()));
 }
 
+/// Join each decoupling capacitor's pad to the pin it serves: the ends, the distance and whether the
+/// capacitor is too far away. The line is dashed and takes the error colour when it is. A strip in the
+/// canvas background lies behind the dashes and each label has an opaque chip, so both can be read over
+/// copper of the same colour. Labels go on top of every line, as ties to one pin run close together.
+pub fn decoupling_ties(p: &Painter, ties: &[([Pos2; 2], String, bool)]) {
+    let t = Tokens::plain();
+    let scheme = canvas_scheme::active();
+    let color = |too_far: bool| if too_far { scheme.drc_error } else { scheme.text };
+    for ([a, b], _, too_far) in ties {
+        if let Some((start, end)) = clip_span(*a, *b, p.clip_rect()) {
+            let [dash, gap] = RELATION_DASH;
+            let ends = [*a + (*b - *a) * start, *a + (*b - *a) * end];
+            p.line_segment(ends, Stroke::new(5., scheme.background));
+            p.extend(Shape::dashed_line(&ends, Stroke::new(2., color(*too_far)), dash, gap));
+        }
+    }
+    for ([a, b], label, too_far) in ties {
+        let color = color(*too_far);
+        let galley = p.layout_no_wrap(label.clone(), FontId::proportional(t.font_small), color);
+        let middle = *a + (*b - *a) / 2.;
+        let rect = Rect::from_center_size(middle - vec2(0., galley.size().y / 2. + t.space_4), galley.size() + vec2(t.space_8, t.space_4));
+        p.rect(rect, t.radius_sm, scheme.background, Stroke::new(1., color), egui::StrokeKind::Inside);
+        p.galley(rect.center() - galley.size() / 2., galley, color);
+    }
+}
+
 /// The dashes of the relation line `a`-`b` that can show in `clip`. The kept part starts on a
 /// whole dash period from `a`, so every dash stays where the unclipped line puts it.
 fn relation_dashes(a: Pos2, b: Pos2, clip: Rect) -> Vec<Shape> {
@@ -501,7 +527,8 @@ pub fn drawing_target(p: &Painter, point: Pos2) {
     p.circle_stroke(point, 5., Stroke::new(1., canvas_scheme::active().selection));
 }
 
-/// Indicate the reference for a snapped outline axis using the canvas selection accent.
+/// Draw the dashed line that a snapped point shares with its reference `points[0]`, which gets a ring,
+/// in the canvas selection accent. Outline points and free points of a route use it.
 pub fn drawing_alignment(p: &Painter, points: [Pos2; 2]) {
     let extension = (points[1] - points[0]).normalized() * 16.;
     let stroke = Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.7));

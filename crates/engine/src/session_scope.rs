@@ -1,9 +1,9 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_JUNCTION,
-    INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard,
-    clipboard_text, command, design_rules, erc,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, EXPORT_TEST_POINTS,
+    INSPECT_JUNCTION, INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation,
+    board, clipboard, clipboard_text, command, design_rules, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -88,6 +88,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::clipboard::COPY
             | sheets::page::LIST_TEMPLATES
             | crate::decoupling::INSPECT
+            | crate::erc::voltage_rating::INSPECT
             | crate::review_comments::LIST
             | parameters::LIST
             | parameters::RESOLVE
@@ -137,6 +138,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::height::CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
+            | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -148,11 +150,14 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
+            | crate::EXPORT_VARIANT_MATRIX
             | crate::CHECK_BOM
             | crate::COMPARE_BOM
             | net_classes::INSPECT
             | design_rules::INSPECT
             | design_rules::KINDS
+            | crate::rule_set::EXPORT
+            | crate::rule_set::PREVIEW
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES

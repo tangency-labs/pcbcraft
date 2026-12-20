@@ -2056,6 +2056,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Composed pin-number column list and optional separator (#916).
             crate::library::sources::PREVIEW_PIN_TABLE => {
+                // Optional captured symbol for the pin-table re-import difference preview.
+                assert_eq!(props.remove("item"), Some(json!({"type": "object"})), "{name}");
                 let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
                 assert_eq!(mapping.remove("number_separator"), Some(json!({"type": "string", "maxLength": 8})));
                 let col = json!({"type": "integer", "minimum": 0, "maximum": 63});
@@ -2083,6 +2085,17 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
                 assert!(props.remove("exclude_changes").is_some());
+            }
+            crate::netlist::COMPARE_NETLIST => {
+                assert!(props.remove("inputs").is_some());
+                assert!(props.remove("pin_map").is_some());
+                assert!(props.remove("report").is_some());
+                let params = now["params"].as_object_mut().unwrap();
+                assert_eq!(params.remove("oneOf"), Some(json!([{"required":["netlist"]}, {"required":["inputs"]}])));
+                assert_eq!(params.remove("if"), Some(json!({"required":["pin_map"]})));
+                assert_eq!(params.remove("then"), Some(json!({"properties":{"inputs":{"maxItems":2},"report":{"const":"summary"}}})));
+                assert_eq!(now["params"]["required"], json!([]));
+                now["params"]["required"] = json!(["netlist"]);
             }
             board::track::ADD_TRACKS => {
                 for flag in ["remove_loops", "remove_vias", "dry_run"] {
@@ -2242,6 +2255,14 @@ fn a_eco_compat_exact_base_command_contracts() {
                     },
                 });
                 assert_eq!(props.remove("thermal"), Some(thermal), "{name}");
+            }
+            // Optional removal reference preview and part-group rebind; nothing else changes.
+            crate::net_classes::REMOVE => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+            }
+            crate::part_groups::REMOVE => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+                assert_eq!(props.remove("rebind"), Some(json!({"type": "string", "format": "uuid"})), "{name}");
             }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {

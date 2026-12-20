@@ -186,6 +186,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                     "version_date":"2026-12-13","provenance":{"document":"Synthetic"},"units":{"length":"nm","ratio":"1"},
                     "constraints":{"holes":{"min_finished_plated_hole_nm":200_000}}}})
             }
+            crate::rule_set::EXPORT => json!({"board":board,"name":"Review rules"}),
+            crate::rule_set::PREVIEW => {
+                let document = control.execute(crate::rule_set::EXPORT, &json!({})).unwrap()["rule_set"].clone();
+                json!({"board":board,"document":document})
+            }
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
                 // A read: both hosts check the same generated files and give the same report.
                 json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})
@@ -221,8 +226,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | crate::schematic::sheet_inspect::INSPECT_SHEET
             | crate::BOM
             | crate::CHECK_BOM
+            | crate::EXPORT_VARIANT_MATRIX
             | crate::COMPARE_BOM
-            | crate::decoupling::INSPECT => json!({}),
+            | crate::decoupling::INSPECT
+            | crate::erc::voltage_rating::INSPECT => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
@@ -267,6 +274,29 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
+            EXPORT_TEST_POINTS => {
+                // A read: both hosts give the same report or the same refusal, never a scope
+                // refusal. The read-only report of marked points is in board::test_point_report::tests.
+                let params = json!({"board":board,"purpose":"assembly"});
+                // Each session has its own report opening identity; compare everything else.
+                let outcome = |result: Result<Value, CommandError>| {
+                    result
+                        .map(|reply| {
+                            let text = reply.to_string();
+                            let opening = reply["test_points"]["header"]["opening"].as_str().unwrap_or("<opening>");
+                            serde_json::from_str::<Value>(&text.replace(opening, "<opening>")).unwrap()
+                        })
+                        .map_err(|error| (error.code(), error.to_string()))
+                };
+                let expected = outcome(control.execute(id, &params));
+                assert_eq!(outcome(reader.execute(id, &params)), expected, "{id}");
+                let applied = reader.apply(id, &params).map_err(|error| (error.code(), error.to_string()));
+                match &expected {
+                    Ok(_) => assert_eq!(applied, Ok(revision), "{id}"),
+                    Err(error) => assert_eq!(applied.err().as_ref(), Some(error), "{id}"),
+                }
+                continue;
+            }
             board::matching_objects::FIND_MATCHING => {
                 // A read: this fixture has no copper or placed footprint to compare with, so both
                 // hosts give the same lookup failure. The successful runs are in the module's tests.
@@ -754,6 +784,46 @@ fn read_only_sessions_compare_a_netlist_without_changing_the_project() {
     assert!(result["comparison"].get("files").is_none());
     assert_eq!(reader.apply(netlist::COMPARE_NETLIST, &params).unwrap(), revision);
 
+    assert_eq!(reader.revision(), revision);
+    assert_eq!(reader.inspect(), before);
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
+/// Read-only sessions also support multi-input and full-tree comparisons without altering the
+/// revision, snapshot or encoded project documents, and refuse invalid input combinations.
+#[test]
+fn read_only_sessions_compare_inputs_and_full_without_changing_the_project() {
+    let project = fixture().snapshot().unwrap();
+    let documents = encode_documents(project.clone()).unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let before = reader.inspect();
+    let revision = reader.revision();
+    let exported = reader.execute(netlist::EXPORT_NETLIST, &json!({})).unwrap();
+    let text = exported["netlist"]["files"][0]["contents"].clone();
+    let params = json!({"inputs":["open",{"netlist":text}],"report":"full"});
+
+    let result = reader.execute(netlist::COMPARE_NETLIST, &params).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(result["revision"], json!(revision));
+    assert_eq!(result["comparison"]["matches"], true);
+    assert_eq!(result["comparison"]["identical"], true);
+    assert_eq!(result["comparison"]["comparisons"].as_array().unwrap().len(), 1);
+    assert!(result["comparison"]["nets"].is_array());
+    assert_eq!(reader.apply(netlist::COMPARE_NETLIST, &params).unwrap(), revision);
+
+    let doc: Value = serde_json::from_str(text.as_str().unwrap()).unwrap();
+    let part = doc["components"][0]["id"].as_str().unwrap();
+    let term = doc["components"][0]["terminals"][0]["terminal"].as_str().unwrap();
+    let twin_params =
+        json!({"inputs":["open",{"netlist":text}],"pin_map":[{"reference":{"part":part,"terminal":term},"twin":{"part":part,"terminal":term}}]});
+    let twin = reader.execute(netlist::COMPARE_NETLIST, &twin_params).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(twin["comparison"]["matches"], true);
+    assert_eq!(reader.apply(netlist::COMPARE_NETLIST, &twin_params).unwrap(), revision);
+
+    let both = json!({"netlist":text,"inputs":["open","open"]});
+    assert!(reader.execute(netlist::COMPARE_NETLIST, &both).is_err());
+    assert!(reader.execute(netlist::COMPARE_NETLIST, &json!({})).is_err());
     assert_eq!(reader.revision(), revision);
     assert_eq!(reader.inspect(), before);
     assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
