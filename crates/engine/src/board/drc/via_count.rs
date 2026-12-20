@@ -365,7 +365,15 @@ impl ViaCountCheck {
         let short_net = ShortNet { net: target.membership, name: target.name.clone(), terminals: target.terminals.clone() };
         let unavailable = |message: String, found: &mut Findings| {
             let (at, items) = self.representative_copper(geometry, target.membership);
-            found.push(Violation { kind: Kind::ViaCountUnavailable, message, at, items, clearance: None, nets: vec![short_net.clone()], measure: None });
+            found.push(Violation {
+                kind: Kind::ViaCountUnavailable,
+                message,
+                at,
+                items,
+                clearance: None,
+                nets: vec![short_net.clone()],
+                measure: None,
+            });
         };
 
         if let Some(message) = self.blocked(target) {
