@@ -1630,6 +1630,7 @@ impl PcbApp {
                         &self.keymap,
                         Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
                         outline_preview.as_ref(),
+                        self.preferences.hatch_unconfirmed_previews,
                     )
                 })
             })

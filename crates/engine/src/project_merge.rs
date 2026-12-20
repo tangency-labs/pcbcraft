@@ -18,8 +18,8 @@ use crate::{
     Project,
     board::update::{self, Baseline, Package},
     persistence::{
-        Documents, SIMULATION_SETUP_PATH, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format, oldest_written_format,
-        simulation_setup_flagged,
+        COMMENT_FLAG_FORMATS, Documents, SIMULATION_SETUP_PATH, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format,
+        oldest_written_format, simulation_setup_flagged,
     },
 };
 use serde_json::{Value, json};
@@ -387,24 +387,20 @@ fn drop_exhausted_setup(merged: &mut Parsed) -> bool {
     exhausted
 }
 
-/// Make the project header's `simulation_setup` field fit its format: true in a format that
-/// claims the setup document through it while the merged project keeps one (`has_setup`), and
-/// absent otherwise, as in `/74`, which claims the document without the field. Copies that save
-/// `/74` with a setup and `/75` without one each omit it, so the merged header can lack it.
-/// Likewise `/79` owns comments implicitly, while later formats need an explicit claim.
+/// Rebuild ownership markers for the candidate format before decoding. Neither copy need
+/// have a marker: /74 claims the setup document implicitly and /79 claims the comments folder
+/// implicitly, even when its last comment has been deleted.
 fn project_markers(entry: &mut Value, has_setup: bool, owns_comments: bool) {
-    let flagged = entry["format"].as_str().is_some_and(simulation_setup_flagged);
-    let comment_flag = entry["format"].as_str().is_some_and(|format| crate::persistence::COMMENT_FLAG_FORMATS.contains(&format));
+    let format = entry["format"].as_str().unwrap_or_default();
+    let setup = has_setup && simulation_setup_flagged(format);
+    let comments = owns_comments && COMMENT_FLAG_FORMATS.contains(&format);
     let Some(fields) = entry.as_object_mut() else { return };
-    if comment_flag && owns_comments {
-        fields.insert("comments".into(), json!(true));
-    } else {
-        fields.remove("comments");
-    }
-    if flagged && has_setup {
-        fields.insert("simulation_setup".into(), json!(true));
-    } else {
-        fields.remove("simulation_setup");
+    for (key, required) in [("simulation_setup", setup), ("comments", comments)] {
+        if required {
+            fields.insert(key.into(), json!(true));
+        } else {
+            fields.remove(key);
+        }
     }
 }
 

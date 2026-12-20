@@ -341,7 +341,7 @@ fn class_hole_limits_preserve_ratings_and_erc_waivers() {
         let opened = decode_documents(&saved).unwrap();
         assert!(crate::persistence::has_current_write_formats(&saved, &opened));
         assert_eq!(encode_documents(opened).unwrap(), saved);
-        if format == "pcbcraft-project/83" && ratings {
+        if format == "pcbcraft-project/84" && ratings {
             let mut older = entry;
             older["format"] = json!(if waivers { "pcbcraft-project/82" } else { "pcbcraft-project/81" });
             let mut invalid = saved;
@@ -356,18 +356,18 @@ fn class_hole_limits_preserve_ratings_and_erc_waivers() {
     let update = |session: &mut Session, limits: Json| {
         apply(session, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":limits})).unwrap();
     };
-    check(&session, "pcbcraft-project/83", true, false);
+    check(&session, "pcbcraft-project/84", true, false);
     update(&mut session, json!({}));
     check(&session, "pcbcraft-project/81", true, false);
     update(&mut session, holes);
     apply(&mut session, SET, json!({"rules":[]})).unwrap();
-    check(&session, "pcbcraft-project/83", false, false);
+    check(&session, "pcbcraft-project/84", false, false);
     apply(&mut session, SET, rules(50)).unwrap();
     let key = report(&session).findings[0].key.clone();
     apply(&mut session, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Short pulses only"})).unwrap();
-    check(&session, "pcbcraft-project/83", true, true);
+    check(&session, "pcbcraft-project/84", true, true);
     apply(&mut session, SET, json!({"rules":[]})).unwrap();
-    check(&session, "pcbcraft-project/83", false, true);
+    check(&session, "pcbcraft-project/84", false, true);
     update(&mut session, json!({}));
     check(&session, "pcbcraft-project/82", false, true);
 }

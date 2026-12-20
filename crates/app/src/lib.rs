@@ -3017,6 +3017,8 @@ impl PcbApp {
                             edited.as_ref(),
                             &self.keymap,
                             Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
+                            false,
+                            &Default::default(),
                         );
                         #[cfg(not(target_arch = "wasm32"))]
                         if let Some(flow) = &self.views.active.simulation {

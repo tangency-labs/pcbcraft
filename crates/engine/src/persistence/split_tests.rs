@@ -662,24 +662,79 @@ fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
     }
 }
 
+/// A project saved with custom placement columns writes `pcbcraft-project/83`, so a reader that
+/// stops at `pcbcraft-project/82` refuses it as saved by a newer PCBCraft before inspecting the
+/// unknown `placement_columns` recipe field.
+#[test]
+fn a_format_placement_columns_is_refused_by_a_reader_up_to_82() {
+    use super::documents::{PLACEMENT_COLUMNS_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"PlacementFormat", "create_board":true})).unwrap();
+    let (board_id, layer) = {
+        let board = s.project().unwrap().boards().next().unwrap();
+        (board.target.board, board.layers()[0].id)
+    };
+    apply(
+        &mut s,
+        crate::board::output_recipe::SET_OUTPUT_RECIPE,
+        json!({
+            "recipe": Uuid::from_u128(0x80),
+            "content": {
+                "name": "JLC",
+                "board": board_id,
+                "units": "mm",
+                "file_stem": "jlc",
+                "gerber_layers": [layer],
+                "drill": true,
+                "placement_columns": [{"field": "reference", "title": "Designator"}],
+            },
+        }),
+    );
+    let saved = documents(&s);
+    let format = document_format(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!(format, PLACEMENT_COLUMNS_PROJECT_FORMAT);
+    assert_eq!(format, "pcbcraft-project/83");
+    assert_eq!(WAIVER_PROJECT_FORMAT, "pcbcraft-project/82");
+    let refused = refuse_newer_format(ENTRY_POINT, &format, WAIVER_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, PLACEMENT_COLUMNS_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT));
+
+    // Project merge and folder ownership share the same flag rule for this format.
+    assert!(!super::documents::project_owns_simulation_setup(&saved[ENTRY_POINT]));
+    let target = s.project().unwrap().sheet_target();
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":target.id(), "configuration":{"playback_speed":2.0}}));
+    let with_setup = documents(&s);
+    assert_eq!(document_format(&with_setup[ENTRY_POINT]).unwrap(), PLACEMENT_COLUMNS_PROJECT_FORMAT);
+    assert!(super::documents::project_owns_simulation_setup(&with_setup[ENTRY_POINT]));
+    assert!(with_setup.contains_key(SIMULATION_SETUP_PATH));
+    decode_documents(&with_setup).unwrap();
+
+    // A class limit raises the format without losing either the layout or setup ownership.
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":500_000}}));
+    let combined = documents(&s);
+    assert_eq!(document_format(&combined[ENTRY_POINT]).unwrap(), "pcbcraft-project/84");
+    assert!(super::documents::project_owns_simulation_setup(&combined[ENTRY_POINT]));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
+}
+
 /// The refusal for a document written by a newer release, naming the found and newest formats.
 fn newer(path: &str, found: &str, newest: &str) -> String {
     format!("{path}: saved by a newer PCBCraft in format {found}; this version reads formats up to {newest}.")
 }
 
-/// A reader that supports ERC waivers but not class hole limits must refuse the saved entry.
+/// A reader that supports placement columns but not class hole limits must refuse the saved entry.
 #[test]
-fn a_format_83_project_with_class_hole_limits_is_refused_by_a_format_82_reader() {
-    use super::documents::{WAIVER_PROJECT_FORMAT, refuse_newer_format};
+fn a_format_84_project_with_class_hole_limits_is_refused_by_a_format_83_reader() {
+    use super::documents::{PLACEMENT_COLUMNS_PROJECT_FORMAT, refuse_newer_format};
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":500_000}}));
     let saved = documents(&s);
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
     let format = entry["format"].as_str().unwrap();
-    assert_eq!(format, "pcbcraft-project/83");
-    let refused = refuse_newer_format(ENTRY_POINT, format, WAIVER_PROJECT_FORMAT).unwrap_err();
-    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/83", "pcbcraft-project/82"));
+    assert_eq!(format, "pcbcraft-project/84");
+    let refused = refuse_newer_format(ENTRY_POINT, format, PLACEMENT_COLUMNS_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/84", "pcbcraft-project/83"));
 }
 
 /// Each versioned document saved by a newer release is refused as newer before any field or
