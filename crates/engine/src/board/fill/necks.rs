@@ -185,8 +185,9 @@ fn slots(opened: &Regions, radius: f64, narrowest: f64) -> Vec<Slot> {
                 continue;
             }
             let reach = p.radius + gap / 2.;
-            // Far enough sideways for the round ends to recede by the slot's half width.
-            let half = (2. * radius * margin).sqrt().min(radius);
+            // Far enough sideways for the round ends to recede by the slot's half width, and past the
+            // walls beside them as for a neck.
+            let half = (2. * radius * margin).sqrt().min(radius) + 1.1 * margin;
             add(Slot { middle: [p.center[0] + x * reach, p.center[1] + y * reach], across: [-y, x], half });
         }
     }
