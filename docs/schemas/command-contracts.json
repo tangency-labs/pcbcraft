@@ -22382,6 +22382,31 @@
         "type": "object"
       }
     },
+    "pcb.remove_waiver": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "waiver": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "waiver"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.replace_track_path": {
       "params": {
         "additionalProperties": false,
@@ -31491,6 +31516,122 @@
         "required": [
           "board",
           "track"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.waive_finding": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding": {
+            "additionalProperties": true,
+            "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
+              "items": {
+                "items": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "minItems": 1,
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "zone_disconnected",
+                  "thermal_spokes",
+                  "short",
+                  "clearance",
+                  "track_width",
+                  "via_diameter",
+                  "via_drill",
+                  "annular_ring",
+                  "hole_to_hole",
+                  "hole_to_copper",
+                  "unconnected",
+                  "outside_board",
+                  "edge_clearance",
+                  "courtyard_overlap",
+                  "silkscreen_clearance",
+                  "solder_mask_bridge",
+                  "mask_sliver",
+                  "parallel_run",
+                  "decoupling_distance",
+                  "rule_area"
+                ]
+              },
+              "measure": {
+                "additionalProperties": false,
+                "properties": {
+                  "crosses": {
+                    "type": "boolean"
+                  },
+                  "gap_limit": {
+                    "type": "integer"
+                  },
+                  "layer": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "limit": {
+                    "type": "integer"
+                  },
+                  "value": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "value",
+                  "limit"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind",
+              "items",
+              "at"
+            ],
+            "type": "object"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "replaces": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "finding",
+          "reason"
         ],
         "type": "object"
       }

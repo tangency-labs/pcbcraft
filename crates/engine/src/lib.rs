@@ -493,6 +493,8 @@ enum ParamKind {
     MatchingPairMember,
     /// A matching-group length tolerance; its sign and bound are checked by the command.
     MatchingTolerance,
+    /// One finding of a design check report, passed back unchanged.
+    Finding,
     /// An optional matching-group intra-pair skew limit, or null; its sign and bound are checked by the command.
     MatchingPairSkew,
     TrackReplacements,
@@ -959,6 +961,7 @@ impl ParamKind {
             Self::MatchingMember => board::matching_groups::member_schema(),
             Self::MatchingPairMember => board::matching_groups::pair_member_schema(),
             Self::MatchingTolerance => board::matching_groups::tolerance_schema(),
+            Self::Finding => board::drc::waivers::finding_schema(),
             Self::MatchingPairSkew => board::matching_groups::pair_skew_schema(),
             Self::PreviousRoute => {
                 let mut schema = board::track::path_schema();
@@ -1830,6 +1833,8 @@ impl ParamKind {
             Self::MatchingMember => board::matching_groups::validate_member_param(value),
             Self::MatchingPairMember => board::matching_groups::validate_pair_member_param(value),
             Self::MatchingTolerance => board::matching_groups::validate_tolerance_param(value),
+            Self::Finding if board::drc::waivers::valid_finding(value) => Ok(()),
+            Self::Finding => Err("must be one waivable entry of a report's violations"),
             Self::MatchingPairSkew => board::matching_groups::validate_pair_skew_param(value),
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
                 .map_err(|_| "must contain complete zone options")
@@ -6846,6 +6851,38 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::drc::waivers::WAIVE_FINDING,
+        title: "Waive Finding",
+        summary: "Accept one finding of the design check with a reason, in one undo step. It leaves the counts and is listed under waived. It counts again when it gets worse, its limit changes or one of its objects is gone, and the waiver is then listed under stale_waivers.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                required: true,
+                summary: "One entry of the violations list of pcb.check_design, unchanged",
+                kind: ParamKind::Finding,
+            },
+            Param { name: "reason", required: true, summary: "Why the finding is accepted, 1 to 500 characters on one line", kind: ParamKind::Text },
+            Param {
+                name: "replaces",
+                required: false,
+                summary: "Waiver UUID to remove in the same step, to change its reason or accept its finding again",
+                kind: ParamKind::ClassId,
+            },
+        ],
+    },
+    Command {
+        id: board::drc::waivers::REMOVE_WAIVER,
+        title: "Remove Waiver",
+        summary: "Remove one waiver in one undo step, so its finding counts again.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "waiver", required: true, summary: "Waiver UUID from the waived or stale_waivers list", kind: ParamKind::ClassId },
+        ],
+    },
+    Command {
         id: board::census::CENSUS,
         title: "Board Census",
         summary: "Count board objects without editing. Reports SHA-256 digests of footprints, tracks, vias, drawings and zones, plus pad counts. Layer counts exclude footprints, net counts exclude footprints and drawings, and lock counts cover footprints, tracks and vias.",
@@ -9190,6 +9227,8 @@ impl Session {
             | SET_VIA_STITCH_GROUP
             | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
+            | board::drc::waivers::WAIVE_FINDING
+            | board::drc::waivers::REMOVE_WAIVER
             | DRAW_WIRE
             | DELETE_WIRE
             | SLICE_WIRE
@@ -10556,6 +10595,9 @@ impl Session {
                     | board::impedance::ESTIMATE_IMPEDANCE
                     // Adds board drawings only, and refuses outlines on teardrop boards itself.
                     | board::artwork_import::IMPORT_ARTWORK
+                    // Edit only the waiver list, which never changes copper, so teardrops never block them.
+                    | board::drc::waivers::WAIVE_FINDING
+                    | board::drc::waivers::REMOVE_WAIVER
             );
         if board::arc::lacks_support(id)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -10704,6 +10746,8 @@ impl Session {
                 | SET_VIA_STITCH_GROUP
                 | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
+                | board::drc::waivers::WAIVE_FINDING
+                | board::drc::waivers::REMOVE_WAIVER
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
@@ -11395,6 +11439,8 @@ impl Session {
                 self.choose_test_points(params)?;
             }
             SET_VIA_PROTECTION => self.set_via_protection(params)?,
+            board::drc::waivers::WAIVE_FINDING => self.waive_finding(params)?,
+            board::drc::waivers::REMOVE_WAIVER => self.remove_waiver(params)?,
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
             }
@@ -12320,7 +12366,7 @@ impl Session {
     }
 
     /// The teardrop guard rejects all other board changes, because it cannot revalidate
-    /// existing teardrop geometry. Reference intent, the dimension follow setting and
+    /// existing teardrop geometry. Reference intent, the dimension follow setting, DRC waivers and
     /// parallel run limits do not affect physical copper, so compare the complete candidate with
     /// only those fields temporarily restored to their old values. Saving a first limit also
     /// writes board defaults; they count as unchanged while they equal the built-in ones.
@@ -12329,12 +12375,17 @@ impl Session {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow && before.rules == after.rules {
+        if before.reference_intent == after.reference_intent
+            && before.dimension_follow == after.dimension_follow
+            && before.rules == after.rules
+            && before.waivers == after.waivers
+        {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.dimension_follow = before.dimension_follow;
+        candidate.waivers = Arc::clone(&before.waivers);
         let copper = |rules: &Option<board::rules::Settings>| {
             let rules = rules.as_ref();
             (

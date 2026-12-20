@@ -130,7 +130,8 @@ project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
 
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
-representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
+representative `at` point and `items`), `counts` per kind and the `total`.
+[Waived findings](../pcb/waivers.md) are listed in `waived` and are not counted. `counts` and
 `total` always cover every finding, while `violations` lists one page of them in a
 deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
 sets the page size. The report gives `next`, an opaque cursor for the last listed finding,

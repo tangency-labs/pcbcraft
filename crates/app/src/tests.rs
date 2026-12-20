@@ -46,6 +46,7 @@ mod board_tracks;
 mod board_update;
 mod board_via_nets;
 pub(super) mod board_views;
+mod board_waivers;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
