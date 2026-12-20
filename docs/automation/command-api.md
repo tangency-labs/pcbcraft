@@ -297,6 +297,38 @@ without warnings keep their previous execution reply shape. The
 `deprecation_warnings` capability indicates support. No production command or
 parameter is deprecated yet.
 
+## TypeScript clients
+
+Import [`CommandSignatures`](../schemas/pcbcraft_commands.d.ts) as a type.
+The keys are command IDs, not MCP tool names. Use the single options object
+as `params` for `execute`, even for an empty schema (`{}`). For example,
+from the repository root:
+
+```ts
+import type { CommandSignatures } from "./docs/schemas/pcbcraft_commands";
+
+type ListComments = CommandSignatures["comment.list"];
+const params: Parameters<ListComments>[0] = { resolved: false };
+const request = { name: "execute", arguments: { command: "comment.list", params } };
+```
+
+Pass `request` to your MCP client's tool caller. `ReturnType<ListComments>`
+describes the command payload, not the transport promise or MCP envelope.
+It is `unknown` when the snapshot supplies no response schema. The file
+provides no runtime implementation. Use strict null checks and
+`exactOptionalPropertyTypes` to distinguish omitted fields from `null`.
+
+Check `list_commands` and `describe_command` for the connected session first.
+The snapshot includes project and window commands; window commands require a
+live editor, and the build and session permissions may further restrict calls.
+The types describe structure, not runtime validation of bounds, patterns,
+conditional requirements or arbitrary `oneOf` exclusivity.
+
+After updating `docs/schemas/command-contracts.json`, run
+`python scripts/generate_command_types.py` from the repository root and commit
+both files. CI runs `python scripts/generate_command_types.py --check` to
+compare bytes and type-checks `scripts/test_command_types.ts` without emitting JavaScript.
+
 ## Error codes
 
 A tool call that fails after its arguments were accepted is still a result with
