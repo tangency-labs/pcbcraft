@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 mod allocation_tests;
+pub mod altium_import;
 pub mod annotation;
 pub mod authoring;
 pub mod board;
@@ -27,6 +28,7 @@ pub mod hierarchy;
 pub mod id_entropy;
 #[cfg(test)]
 mod identity_tests;
+mod import_report;
 pub mod inspection_page;
 pub mod instances;
 pub mod kicad_import;
@@ -286,6 +288,7 @@ enum ParamKind {
     BomSeverities,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
+    AltiumSchematicText,
     ClipboardUnits,
     BoardSelection,
     SchematicPasteTargets,
@@ -805,6 +808,8 @@ impl ParamKind {
             }
             Self::BomFieldNames => board::assembly::bom::check::names_schema(),
             Self::BomSeverities => board::assembly::bom::check::severity_schema(),
+            Self::AltiumSchematicText => json!({"type":"string","maxLength":altium_import::MAX_TEXT_BYTES,
+                "description":"An Altium ASCII .SchDoc's text, at most 8 MiB when encoded as UTF-8."}),
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
             Self::NetlistInputs => {
@@ -1435,6 +1440,8 @@ impl ParamKind {
             Self::BomFieldNames => Err("must be at most 64 different names of 1 to 128 characters"),
             Self::BomSeverities if board::assembly::bom::check::is_severity(value) => Ok(()),
             Self::BomSeverities => Err("must map BOM check rules to error, warning or off"),
+            Self::AltiumSchematicText if value.as_str().is_some_and(|s| s.len() <= altium_import::MAX_TEXT_BYTES) => Ok(()),
+            Self::AltiumSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::NetlistInputs
@@ -3722,6 +3729,15 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Explicitly create the first PCB along with this project; defaults to schematic-only.",
             },
+        ],
+    },
+    Command {
+        id: altium_import::IMPORT,
+        title: "Import Altium ASCII Schematic",
+        summary: "Import one Altium ASCII schematic. Replaces the open project after validation. Reports omissions and refuses ambiguous connectivity. Undoable. Headless sessions only.",
+        params: &[
+            NEW_NAME,
+            Param { name: "text", kind: ParamKind::AltiumSchematicText, required: true, summary: "The ASCII schematic's UTF-8 text, at most 8 MiB" },
         ],
     },
     Command {
@@ -8326,7 +8342,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
 /// Hosts protect unsaved work and ask for approval before such commands. The KiCad import is
 /// also [`headless_only`], so open editors refuse it before reaching those checks.
 pub fn replaces_project(id: &str) -> bool {
-    matches!(id, "project.new" | kicad_import::IMPORT)
+    matches!(id, "project.new" | kicad_import::IMPORT | altium_import::IMPORT)
 }
 
 /// Whether the synchronous command must stay out of live editor automation. Live hosts leave
@@ -8339,6 +8355,7 @@ pub fn headless_only(id: &str) -> bool {
     matches!(
         id,
         kicad_import::IMPORT
+            | altium_import::IMPORT
             | library::check::CHECK
             | library::sources::PREPARE_MODEL_IMPORT
             | clipboard::blocks::CAPTURE
@@ -9420,7 +9437,7 @@ impl Session {
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
-            kicad_import::IMPORT => true,
+            kicad_import::IMPORT | altium_import::IMPORT => true,
             sheets::CREATE_SHEET => self.project.as_ref().is_some_and(|p| p.sheets.len() < sheets::MAX_SHEETS),
             sheets::DELETE_SHEET => self.project.as_ref().is_some_and(|p| p.sheets.len() > 1),
             net_labels::ADD
@@ -10079,8 +10096,8 @@ impl Session {
             }
             return Ok(result);
         }
-        if id == kicad_import::IMPORT {
-            let report = self.import_kicad(params)?;
+        if matches!(id, kicad_import::IMPORT | altium_import::IMPORT) {
+            let report = self.import_schematic(id, params)?;
             self.report_committed(id, params);
             return Ok(json!({"revision": self.revision, "report": report.to_json()}));
         }
@@ -10959,26 +10976,35 @@ impl Session {
         Some(json!({"component":part.id(),"reference":part.reference(),"units":units}))
     }
 
-    /// Replace the open project with one imported from the KiCad schematic text in `params`, as
-    /// one undoable change. A refused or unreadable file leaves the session unchanged.
-    fn import_kicad(&mut self, params: &Value) -> Result<kicad_import::Report, CommandError> {
-        self.validate_project_command(kicad_import::IMPORT, params)?;
+    /// Adopt a validated schematic import as a single undoable change.
+    fn import_schematic(&mut self, id: &str, params: &Value) -> Result<import_report::Report, CommandError> {
+        self.validate_project_command(id, params)?;
         let name = if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() };
         let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
-        let imported = kicad_import::import(text, &name)?;
-        self.change(Project::clone(&imported.project))?;
+        let (project, report) = match id {
+            kicad_import::IMPORT => {
+                let result = kicad_import::import(text, &name)?;
+                (result.project, result.report)
+            }
+            altium_import::IMPORT => {
+                let result = altium_import::import(text, &name)?;
+                (result.project, result.report)
+            }
+            _ => return Err(CommandError::Unknown(id.to_owned())),
+        };
+        self.change(Project::clone(&project))?;
         self.erc = None;
-        Ok(imported.report)
+        Ok(report)
     }
 
     /// Tell the edit observer that `command` with `params` produced the current project. Large
-    /// payloads (KiCad, artwork and `.pcblock` imports) are reported as their SHA-256
+    /// payloads (KiCad, Altium, artwork and `.pcblock` imports) are reported as their SHA-256
     /// and length: the resulting project already carries everything a journal needs, and the file
     /// itself stays out of recovery records.
     pub(crate) fn report_committed(&self, command: &str, params: &Value) {
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
             let mut params = params.clone();
-            if matches!(command, kicad_import::IMPORT | board::artwork_import::IMPORT_ARTWORK | clipboard::blocks::INSERT)
+            if matches!(command, kicad_import::IMPORT | altium_import::IMPORT | board::artwork_import::IMPORT_ARTWORK | clipboard::blocks::INSERT)
                 && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
             {
                 params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
@@ -11458,7 +11484,7 @@ impl Session {
     fn apply_inner(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         phase_timing::timed("validate", || self.validate_project_command(id, params))?;
         match id {
-            kicad_import::IMPORT => self.import_kicad(params).map(|_| ())?,
+            kicad_import::IMPORT | altium_import::IMPORT => self.import_schematic(id, params).map(|_| ())?,
             "project.new" => {
                 self.change(Project {
                     name: if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() },
