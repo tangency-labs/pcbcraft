@@ -623,7 +623,8 @@ fn meet_in_the_middle(pair: bool) {
     }
 }
 
-/// With the pads' spacing kept, a group finishes on arcs that end exactly as far apart as the pads lie.
+/// With the pads' spacing kept, a group finishes on arcs that end exactly as far apart as the pads lie,
+/// whatever gap is asked for.
 /// An arc only takes a track that runs straight on, so nothing may be left for a fan.
 #[test]
 fn a_group_with_kept_spacing_finishes_on_matching_arc_ends() {
@@ -654,29 +655,36 @@ fn a_group_with_kept_spacing_finishes_on_matching_arc_ends() {
     let open: Vec<Point> = arcs.iter().map(|arc| if arc.start.x_nm > arc.end.x_nm { arc.start } else { arc.end }).collect();
     assert_eq!(open.len(), 2);
 
-    let revision = h.state().session.revision();
-    let tool = &mut h.state_mut().views.active.board.tracks.bundle;
-    tool.select(Size::Gap, gap_nm).unwrap();
-    tool.select(Size::Radius, 0).unwrap();
-    for number in ["1", "2"] {
-        let pad = pad_center(&h, &right, number);
-        click_board(&mut h, pad);
-        assert_eq!(h.state().message, None);
-    }
-    let above = p(PITCH, line);
-    choose(&mut h, above, "Keep pad spacing");
-    click_board(&mut h, above);
-    settled(&mut h);
-    let beside = p((open[0].x_nm + open[1].x_nm) / 2 + 50_000, line + 40_000);
-    previewed(&mut h, beside);
-    assert_eq!(group(&h).requested().unwrap()["keep_start_spacing"], json!(true));
-    click_board(&mut h, beside);
-    published(&mut h, revision);
-    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
-    for end in open {
-        let near = |at: Point| (at.x_nm - end.x_nm).abs() <= 3 && (at.y_nm - end.y_nm).abs() <= 3;
-        let met = tracks(&h).iter().filter(|track| near(track.start) || near(track.end)).count();
-        assert_eq!(met, 1, "a new track ends on the arc at {end:?}");
+    // The pads decide where the tracks lie, also with a much smaller gap asked for. The choice stays on.
+    for asked_nm in [gap_nm, 200_000] {
+        let revision = h.state().session.revision();
+        let tool = &mut h.state_mut().views.active.board.tracks.bundle;
+        tool.select(Size::Gap, asked_nm).unwrap();
+        tool.select(Size::Radius, 0).unwrap();
+        for number in ["1", "2"] {
+            let pad = pad_center(&h, &right, number);
+            click_board(&mut h, pad);
+            assert_eq!(h.state().message, None);
+        }
+        let above = p(PITCH, line);
+        if asked_nm == gap_nm {
+            choose(&mut h, above, "Keep pad spacing");
+        }
+        click_board(&mut h, above);
+        settled(&mut h);
+        let beside = p((open[0].x_nm + open[1].x_nm) / 2 + 50_000, line + 40_000);
+        previewed(&mut h, beside);
+        assert_eq!(group(&h).requested().unwrap()["keep_start_spacing"], json!(true));
+        click_board(&mut h, beside);
+        published(&mut h, revision);
+        assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+        for end in &open {
+            let near = |at: Point| (at.x_nm - end.x_nm).abs() <= 3 && (at.y_nm - end.y_nm).abs() <= 3;
+            let met = tracks(&h).iter().filter(|track| near(track.start) || near(track.end)).count();
+            assert_eq!(met, 1, "gap {asked_nm}: a new track ends on the arc at {end:?}");
+        }
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
     }
 }
 
