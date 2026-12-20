@@ -598,6 +598,8 @@ enum ParamKind {
     BomFormat,
     /// A board statistics file format: csv or json.
     StatisticsFormat,
+    /// The density of the board's laminate in kg/m³.
+    LaminateDensity,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
     VariantPopulation,
     /// Field overrides by component ID: an object of field ID to text or null, or null to clear.
@@ -1048,6 +1050,9 @@ impl ParamKind {
             Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
             Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
             Self::StatisticsFormat => json!({"type":"string","enum":board::statistics::FORMATS}),
+            Self::LaminateDensity => {
+                json!({"type":"integer","minimum":board::mass::LAMINATE_DENSITIES.start(),"maximum":board::mass::LAMINATE_DENSITIES.end()})
+            }
             Self::ModelStorageMode => json!({"type":"string","enum":["link","embed"]}),
             Self::ModelStorageChoices => json!({"type":"array","minItems":1,"maxItems":part_instances::model_storage::MAX_MODEL_CHOICES,
                 "items":{"type":"object","additionalProperties":false,"required":["model","mode"],"properties":{
@@ -1968,6 +1973,8 @@ impl ParamKind {
             Self::BomFormat => Err("must be csv, tsv, xlsx or html"),
             Self::StatisticsFormat if value.as_str().is_some_and(|format| board::statistics::FORMATS.contains(&format)) => Ok(()),
             Self::StatisticsFormat => Err("must be csv or json"),
+            Self::LaminateDensity if value.as_i64().is_some_and(|density| board::mass::LAMINATE_DENSITIES.contains(&density)) => Ok(()),
+            Self::LaminateDensity => Err("must be a density from 100 to 10000 kg/m³"),
             Self::VariantPopulation
                 if value.as_object().is_some_and(|choices| {
                     !choices.is_empty()
@@ -6481,7 +6488,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::power::VOLTAGE_DROP,
         title: "Analyze Voltage Drop",
-        summary: "Report DC voltage drop from a source pad to load pads. Uses the net's routed tree with true straight and arc track lengths and via barrels bounded by the published plating range. Edits nothing. Unknown inputs, parallel copper and zone crossings are explicit statuses with reasons.",
+        summary: "Report DC voltage drop from a source pad to load pads and a via current table for layer transitions. Solves trees and parallel via arrays with true straight and arc track lengths and via barrels bounded by the published plating range, flagging vias over their barrel current limit. Edits nothing. Unknown inputs, copper loops without via barrels and zone crossings are explicit statuses with reasons.",
         params: &[
             BOARD,
             Param {
@@ -6554,6 +6561,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[
             BOARD,
             Param { name: "format", required: false, summary: "Also return the report as a file: csv or json", kind: ParamKind::StatisticsFormat },
+        ],
+    },
+    Command {
+        id: board::mass::BOARD_MASS,
+        title: "Board Mass",
+        summary: "Estimate the mass of the bare board, the parts and the assembled board in mg, without editing, for Base or one assembly variant. The bare board is the laminate and the copper on each layer. A part's mass is its component field named Mass, such as 12 mg or 0.5 g. Parts without one are listed in missing, and complete is false then. Solder and coating are left out.",
+        params: &[
+            BOARD,
+            Param {
+                name: "variant",
+                required: false,
+                summary: "Assembly variant UUID from project.inspect_variants; absent or null estimates Base",
+                kind: ParamKind::VariantSelection,
+            },
+            Param {
+                name: "laminate_density_kg_m3",
+                required: false,
+                summary: "Density of the laminate in kg/m³; default 1850, common for glass-epoxy",
+                kind: ParamKind::LaminateDensity,
+            },
         ],
     },
     Command {
@@ -9119,6 +9146,7 @@ impl Session {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
+            | board::mass::BOARD_MASS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
@@ -9729,6 +9757,10 @@ impl Session {
         if id == board::statistics::STATISTICS {
             self.validate_project_command(id, params)?;
             return self.statistics_query(params);
+        }
+        if id == board::mass::BOARD_MASS {
+            self.validate_project_command(id, params)?;
+            return self.board_mass_query(params);
         }
         // Returns its own report; running it through apply too would read every model twice.
         if id == board::model_states::INSPECT_MODEL_STATES {
@@ -10541,8 +10573,14 @@ impl Session {
             // referenced by an intent without reporting its loss in preview. Refuse them before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
             // edits no copper and stays available, while creation refuses in its own branch.
-            // Statistics edits nothing and gives a reason for each figure teardrops rule out.
-            && !matches!(id, board::plane_zone::PREVIEW_PLANE_ZONE | board::plane_zone::APPLY_PLANE_ZONE | board::statistics::STATISTICS)
+            // The reports edit nothing and give a reason for each figure teardrops rule out.
+            && !matches!(
+                id,
+                board::plane_zone::PREVIEW_PLANE_ZONE
+                    | board::plane_zone::APPLY_PLANE_ZONE
+                    | board::statistics::STATISTICS
+                    | board::mass::BOARD_MASS
+            )
             && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
@@ -10622,6 +10660,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
                 | board::statistics::STATISTICS
+                | board::mass::BOARD_MASS
                 | board::model_states::INSPECT_MODEL_STATES
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
@@ -11284,6 +11323,9 @@ impl Session {
             }
             board::statistics::STATISTICS => {
                 self.statistics_query(params)?;
+            }
+            board::mass::BOARD_MASS => {
+                self.board_mass_query(params)?;
             }
             board::model_states::INSPECT_MODEL_STATES => {
                 self.inspect_model_states(params)?;

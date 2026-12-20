@@ -848,6 +848,7 @@ fn board_cases(coverage: &mut Coverage) {
                 }),
             ),
             ("pcb.board_statistics", Payload("statistics"), json!({"board":board,"format":"csv"})),
+            ("pcb.board_mass", Payload("mass"), json!({"board":board,"laminate_density_kg_m3":1900})),
         ],
     );
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();

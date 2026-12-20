@@ -11001,6 +11001,38 @@
         "type": "object"
       }
     },
+    "pcb.board_mass": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "laminate_density_kg_m3": {
+            "maximum": 10000,
+            "minimum": 100,
+            "type": "integer"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.board_statistics": {
       "params": {
         "additionalProperties": false,
