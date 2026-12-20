@@ -836,6 +836,7 @@ pub(in crate::board) fn compute_cancellable(
         .collect();
     let mut solids = Solids::new();
     let (board, chord_error_nm) = board_with_error(view)?;
+    let original = (chord_error_nm != 0).then(|| view.outline_edges());
     let inset = std::sync::OnceLock::new();
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
@@ -882,6 +883,14 @@ pub(in crate::board) fn compute_cancellable(
                 check_cancel(canceled)?;
                 if let Some(layers) = result? {
                     for (layer, problems, solid) in layers {
+                        if let Some(outline) = &original {
+                            for island in &layer.islands {
+                                check_cancel(canceled)?;
+                                if !outline.clears_copper(&island.region, view.effective_rules().values.edge_clearance_nm)? {
+                                    return Err(format!("Zone {} cannot keep its clearance from the original curved Board Outline.", zone.id));
+                                }
+                            }
+                        }
                         if !solid.is_empty() {
                             solids.insert((zone.id, layer.layer), solid);
                         }
@@ -1090,12 +1099,12 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         let mut problems = fill.problems.clone();
         // A successful, source-matched pour has already applied the authoring clearance
         // and edge inset, including the numerical reserve. Recheck curved edges even at
-        // the authored rule, so a pour touching a flattened cut-out is reported directly.
+        // the authored rule, independently of the polygon used to construct the pour.
         let authored_rules = view.effective_rules().values;
         let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
-        // Measure from the same flattened board as the fill, widened by its chord error.
         let curved = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| d.closed && !d.arcs.is_empty());
-        let inset = (curved || rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
+        let original = curved.then(|| view.outline_edges());
+        let inset = (!curved && rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| {
                 let (board, chord_error_nm) = board_with_error(view)?;
                 board.offset(-(rules.edge_clearance_nm + chord_error_nm)).map_err(|e| e.to_string())
@@ -1108,9 +1117,12 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         for (index, zone) in fill.zones.iter().enumerate() {
             let authored = view.zones().iter().find(|z| z.id == zone.id && z.on_layer(zone.layer)).ok_or("Missing authored fill zone")?;
             for island in &zone.islands {
-                if let Some(inset) = &inset
-                    && !clip(&island.region, inset, Operation::Difference)?.is_empty()
-                {
+                let violates_edge = match (&original, &inset) {
+                    (Some(outline), _) => !outline.clears_copper(&island.region, rules.edge_clearance_nm)?,
+                    (_, Some(inset)) => !clip(&island.region, inset, Operation::Difference)?.is_empty(),
+                    _ => false,
+                };
+                if violates_edge {
                     problems.push(Problem {
                         kind: ProblemKind::BoardEdge,
                         zone: zone.id,

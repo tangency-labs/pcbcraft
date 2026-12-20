@@ -1,6 +1,6 @@
 //! Planar board material for Board Outlines with circular-arc edges.
 //!
-//! Zone fill and its board-edge check work on straight-edged material. Each arc of a closed
+//! Only the fill construction works on straight-edged material. Each arc of a closed
 //! Board Outline contour, including a cut-out, is replaced by chords between points on the arc,
 //! so no flattened edge lies farther than [`OUTLINE_CHORD_ERROR_NM`] from the true curve. The
 //! flattened material reports that distance, and its users keep that much more room from the
@@ -46,6 +46,54 @@ pub(in crate::board) struct FlatMaterial {
 }
 
 impl Outline {
+    /// Validate each connected piece against the original outline, never the pour polygon.
+    /// Since no physical edge may cross the copper, one on-board witness per piece also
+    /// excludes copper wholly outside the board or wholly inside a cut-out.
+    pub(in crate::board) fn clears_copper(&self, copper: &Regions, clearance_nm: i64) -> Result<bool, String> {
+        use crate::board::{arc::geometry::CONTACT_TOLERANCE_NM, geometry::radial_join};
+        use pcbcraft_geometry::planar::Edge;
+
+        let xy = |p: Point| [p.x_nm as f64, p.y_nm as f64];
+        let required = clearance_nm as f64 - CONTACT_TOLERANCE_NM;
+        let line = |a, b| {
+            if clearance_nm == 0 {
+                copper.segment_penetrates(a, b)
+            } else {
+                copper.segment_gap_nm(a, b).map(|gap| gap.is_some_and(|distance| distance < required))
+            }
+        };
+        for edge in self.polygons.iter().flat_map(|p| &p.edges) {
+            let violation = match *edge {
+                ContourEdge::Line(a, b) => line(xy(a), xy(b)),
+                ContourEdge::Arc(arc) => {
+                    if let Some(((x, y), (u, v))) = radial_join(arc)
+                        && line([x, y], [u, v]).map_err(|e| e.to_string())?
+                    {
+                        return Ok(false);
+                    }
+                    let (start, sweep, sign) = arc_angles(arc);
+                    if clearance_nm == 0 {
+                        copper.arc_penetrates(xy(arc.center), arc_radius(arc), start, sign * sweep)
+                    } else {
+                        copper
+                            .arc_gap_nm(xy(arc.center), arc_radius(arc), start, sign * sweep)
+                            .map(|gap| gap.is_some_and(|distance| distance < required))
+                    }
+                }
+            };
+            if violation.map_err(|e| e.to_string())? {
+                return Ok(false);
+            }
+        }
+        for boundary in copper.boundaries().map_err(|e| e.to_string())? {
+            let (Edge::Line { start_nm } | Edge::Arc { start_nm, .. }) = boundary.outer.first().ok_or("Empty copper boundary")?;
+            if !self.on_board(Point { x_nm: start_nm[0].round() as i64, y_nm: start_nm[1].round() as i64 }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Resolve the board material and its enclosed voids like [`Outline::closed_material`], also
     /// when closed contours, including cut-outs, have circular-arc edges. Straight outlines give
     /// exactly the result of [`Outline::closed_material`] and a chord error of zero. With any

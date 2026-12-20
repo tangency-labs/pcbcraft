@@ -238,6 +238,64 @@ fn fill_touching_a_circular_cutout_is_an_edge_violation() {
     assert!(problems.iter().any(|problem| problem.zone == id && problem.kind == ProblemKind::BoardEdge));
 }
 
+/// The exact minimum is legal. A chord-based check would reject the last two cases.
+#[test]
+fn circular_void_clearance_threshold() {
+    let mut s = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+    let v = view(&s);
+    let rules = v.effective_rules().values;
+    let (geometry, _, _) = BoardGeometry::try_with_physical_islands(v).unwrap();
+    let mut fill = compute(v).unwrap();
+    for delta in [-1, 0, 1] {
+        let x = 11_500_000 + rules.edge_clearance_nm + delta;
+        Arc::make_mut(&mut fill).zones[0].islands[0].region = Regions::circle([x, 15_000_000], 1_000_000).unwrap();
+        let findings = diagnostics_for_fill(v, &geometry, rules, &fill);
+        assert_eq!(findings.iter().any(|p| p.kind == ProblemKind::BoardEdge), delta < 0, "{delta}: {findings:?}");
+    }
+}
+
+/// Compare complete refills at the same board extents, including exact validation.
+#[test]
+fn large_circular_board_refill() {
+    let mut measurements = Vec::new();
+    for curved in [false, true] {
+        for count in [1, 2] {
+            let mut s = fixture(Connection::Solid, 0);
+            let drawing = view(&s).drawings().into_iter().find(|d| d.closed).unwrap().id;
+            let zone = view(&s).zones()[0].id;
+            let r = 100_000_000;
+            let square = [[-r, -r], [r, -r], [r, r], [-r, r]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+            let ends = [Point { x_nm: r, y_nm: 0 }, Point { x_nm: -r, y_nm: 0 }];
+            let points = if curved { ends.as_slice() } else { square.as_slice() };
+            let arcs: Vec<_> = (0..if curved { 2 } else { 0 })
+                .map(|edge| DrawingArc { edge, center: Point { x_nm: 0, y_nm: 0 }, direction: Direction::Clockwise })
+                .collect();
+            s.apply(SET_DRAWING, &json!({"drawing":drawing,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+            let layers = &copper_layers(&s)[..count];
+            s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"points":square,"layers":layers,"expected_revision":s.revision()})).unwrap();
+            let v = view(&s);
+            let edges = board_region(v).unwrap().boundary_edge_count().unwrap();
+            let first = compute(v).unwrap();
+            assert_eq!(first.zones.len(), count);
+            let allowed = Regions::circle([0, 0], 2 * (r - v.effective_rules().values.edge_clearance_nm)).unwrap();
+            for zone in &first.zones {
+                assert!(!zone.islands.is_empty());
+                if curved {
+                    for island in &zone.islands {
+                        assert!(clip(&island.region, &allowed, Operation::Difference).unwrap().is_empty());
+                    }
+                }
+            }
+            let start = std::time::Instant::now();
+            let second = compute(v).unwrap();
+            measurements.push((curved, count, edges, start.elapsed()));
+            assert_eq!(island_bytes(&first), island_bytes(&second));
+        }
+    }
+    eprintln!("200 mm refill (circle, layers, edges, elapsed): {measurements:?}");
+}
+
 /// A curved outline that needs more flattened points than the board allows leaves fill
 /// unavailable with the reason, rather than a coarser pour.
 #[test]

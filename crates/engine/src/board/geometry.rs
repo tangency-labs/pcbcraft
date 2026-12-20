@@ -920,7 +920,7 @@ type Witness = (XY, XY);
 
 /// The radial join of an arc edge whose authored end lies off its start-radius circle, from
 /// the sweep's circular end to the authored end; `None` when the end is on the circle.
-fn radial_join(arc: ArcEdge) -> Option<(XY, XY)> {
+pub(super) fn radial_join(arc: ArcEdge) -> Option<(XY, XY)> {
     if squared_distance(arc.center, arc.start) == squared_distance(arc.center, arc.end) {
         return None;
     }
