@@ -65,6 +65,21 @@ fn point_margins_keep_the_sign_on_both_sides_of_the_annulus() {
     }
 }
 
+/// Subtracting translated coordinates in millimetres can round to either side of the radius.
+#[test]
+fn last_ray_contact_keeps_translated_arc_tangencies() {
+    let disk = Regions::circle([200_000, 400_000], 200_000).unwrap();
+    let origin = [0.0, 300_000.0];
+    let right = [1, 0];
+    let contact = |land: &Regions, start| land.last_ray_contact_nm(start, right).unwrap().unwrap();
+    assert!((contact(&disk, origin) - 200_000.0).abs() < 1e-6);
+    assert!((contact(&disk, [0.0, 500_000.0]) - 200_000.0).abs() < 1e-6);
+    assert_eq!(disk.last_ray_contact_nm([0.0, 299_999.0], right).unwrap(), None);
+    let earlier = Regions::circle([0, 300_000], 100_000).unwrap();
+    let compound = Regions::union_all(&[earlier, disk]).unwrap();
+    assert!((contact(&compound, origin) - 200_000.0).abs() < 1e-6);
+}
+
 #[test]
 fn segment_gap_and_penetration_distinguish_tangency_and_boundary_runs() {
     let ring = Regions::circular_ring([0, 0], 2_000_000.0, 500_000.0).unwrap();

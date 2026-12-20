@@ -855,8 +855,8 @@ fn current_format_carries_windowed_paste_openings() {
 }
 
 /// The current format also carries the format 14 records, which a format 14 file keeps without
-/// label settings. The body centre counts fabrication-layer shapes, and non-plated slots when the
-/// footprint has no body or pads.
+/// label settings. The body centre counts mounting-side fabrication-layer shapes, and non-plated
+/// slots when the footprint has no mounting-side body or pads.
 #[test]
 fn current_format_carries_format_14_records_and_bounds_their_body() {
     use crate::{
@@ -897,7 +897,7 @@ fn current_format_carries_format_14_records_and_bounds_their_body() {
     definition.layer_artwork.push(Artwork::Shape {
         layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Opposite },
         shape: Graphic {
-            geometry: Geometry::Rectangle { min: point(-6_000_000, -2_000_000), max: point(-2_000_000, 4_000_000) },
+            geometry: Geometry::Rectangle { min: point(20_000_000, 10_000_000), max: point(24_000_000, 14_000_000) },
             stroke_nm: 100_000,
             fill: Fill::None,
         },
@@ -906,7 +906,24 @@ fn current_format_carries_format_14_records_and_bounds_their_body() {
         layer: LayerRef::User { id: "guide".into() },
         shape: Graphic { geometry: Geometry::Line { from: point(50_000_000, 0), to: point(60_000_000, 0) }, stroke_nm: 100_000, fill: Fill::None },
     });
-    assert_eq!(definition.body_centre(), point(-4_000_000, 1_000_000), "fabrication shapes bound the body; user-layer guides do not");
+    assert_eq!(
+        definition.body_centre(),
+        point(2_000_000, 1_000_000),
+        "opposite-side fabrication shapes and user-layer guides do not bound the mounting-side body"
+    );
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: point(-6_000_000, -2_000_000), max: point(-2_000_000, 4_000_000) },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    });
+    assert_eq!(
+        definition.body_centre(),
+        point(-4_000_000, 1_000_000),
+        "mounting-side fabrication shapes bound the body; opposite-side fabrication shapes and user-layer guides do not"
+    );
 }
 
 /// Omitted settings put the label on the body centre: the middle of the fabrication outline, or
@@ -1834,6 +1851,273 @@ fn reference_preview_warns_without_trimming_the_ink() {
     assert!(!preview(&item).1, "moving out of the clearance clears the warning");
 }
 
+/// Build a 10-hole module footprint through shared authoring commands: ten 0.8 mm circular
+/// plated through-hole pads on a 1.27 mm pitch along `x = 0`.
+fn castellated_module_item(castellated: bool) -> crate::authoring::Item {
+    use crate::authoring::{Action, Item, Kind, Primitive};
+    let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    editor.execute(editor.revision(), Action::Delete { objects: vec![1, 2] }).unwrap();
+    for index in 0..10_i64 {
+        let pad = RectPad {
+            number: (index + 1).to_string(),
+            center: Point { x_nm: 0, y_nm: (index + 1) * 1_270_000 },
+            width_nm: 1_500_000,
+            height_nm: 1_500_000,
+            rotation: 0,
+            shape: PadShape::Circle,
+            copper: CopperBinding::AllCopper,
+            corner_radius_nm: 0,
+            drill_nm: Some(800_000),
+            plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: None,
+            pad_stack: None,
+            process: None,
+            castellated,
+            finished_hole: None,
+        };
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+    }
+    editor.snapshot().as_ref().clone()
+}
+
+/// Run the resumable checker the editor uses to completion and return its report.
+fn design_check_job_report(s: &Session, params: &Value) -> crate::board::drc::Report {
+    let mut job = s.design_check_job(params).unwrap();
+    assert!((0..256).any(|_| job.step(16)), "the synthetic check finishes");
+    job.take_report().unwrap()
+}
+
+/// Place a footprint built through shared commands onto a configured board with a closed
+/// 20 mm x 20 mm rectangular outline whose left edge lies on `x = 0`.
+fn place_castellated_board(item: &crate::authoring::Item, x_nm: i64) -> Session {
+    let y_nm = 0;
+    let definition = item.footprint().unwrap();
+    let mut s = session();
+    let manifest =
+        json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Castellated module fixture","license":definition.license})
+            .to_string();
+    let native = item.export_native().unwrap().to_string();
+    s.execute("library.load_source", &json!({"source":"castellated-fixture","documents":{"library.json":manifest,"footprints/module.json":native}}))
+        .unwrap();
+    symbol(&mut s, "resistor");
+    let component = s.project().unwrap().components().next().unwrap().id();
+    let unused: Vec<_> = definition.pads.iter().skip(2).map(|pad| &pad.number).collect();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"unconnected_pads":unused,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x_nm,"y_nm":y_nm,"expected_revision":s.revision()})).unwrap();
+    let project = s.project().unwrap();
+    let outline_layer = project
+        .board_view(project.board_target().unwrap())
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer": outline_layer,
+            "closed": true,
+            "points": [
+                {"x_nm": 0, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                {"x_nm": 0, "y_nm": 20_000_000}
+            ],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    s
+}
+
+/// Intent alone cannot waive ordinary DRC or authorize fabrication marking.
+#[test]
+fn castellated_role_keeps_ordinary_outline_checks_and_drill_hits() {
+    let item = castellated_module_item(true);
+    assert_eq!(item.format(), "pcbcraft-library-item/19");
+    assert_eq!(item.export_native().unwrap()["format"], CASTELLATED_FORMAT);
+    for x in [0, 400_001, -400_000, 2_000_000] {
+        let flagged = place_castellated_board(&item, x);
+        let ordinary = place_castellated_board(&castellated_module_item(false), x);
+        let report = flagged.check_design(&json!({})).unwrap();
+        assert_eq!(report["counts"], ordinary.check_design(&json!({})).unwrap()["counts"]);
+        assert_eq!(json!(design_check_job_report(&flagged, &json!({}))), report);
+        if x == 0 {
+            assert_eq!(report["counts"]["edge_clearance"], 10);
+            let outputs = flagged.export_fabrication(&json!({})).unwrap();
+            let pth = outputs.iter().find(|file| file.name.ends_with("-PTH.drl")).unwrap();
+            assert!(!pth.contents.contains("CASTELLATED"));
+            let hits: Vec<_> = pth.contents.lines().filter(|line| line.starts_with('X')).collect();
+            let expected: Vec<_> = (1..=10).map(|i| format!("X0.000000Y-{:.6}", f64::from(i) * 1.27)).collect();
+            assert_eq!(hits, expected);
+        }
+    }
+}
+
+/// Validation refuses `castellated: true` on non-plated holes, SMD pads, plated slots, wrong
+/// footprint formats, and board-local pad overrides without altering session state.
+#[test]
+fn castellated_validation_format_and_board_override_refusals() {
+    let mut valid_value = castellated_module_item(true).export_native().unwrap();
+    assert!(read_saved(&serde_json::to_vec(&valid_value).unwrap()).is_ok());
+
+    // The schema and the loader require omission, not explicit false, on ordinary siblings.
+    let mut mixed = valid_value.clone();
+    mixed["pads"][1].as_object_mut().unwrap().remove("castellated");
+    assert!(read_saved(&serde_json::to_vec(&mixed).unwrap()).is_ok());
+    mixed["pads"][1]["castellated"] = json!(false);
+    assert!(read_saved(&serde_json::to_vec(&mixed).unwrap()).unwrap_err().contains("omit castellated"));
+
+    // Wrong format with castellated pad.
+    for wrong in
+        [ORIENTATION_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, ASSEMBLY_LABEL_FORMAT, CURRENT_FORMAT, FILLED_SILK_FORMAT, PAD_NET_AREA_FORMAT]
+    {
+        let mut bad = valid_value.clone();
+        bad["format"] = json!(wrong);
+        let err = read_saved(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+        assert!(err.contains("castellated"), "format {wrong} must reject castellated pad: {err}");
+    }
+
+    // Footprints without castellated pads stay in format 22 (or 23 with filled silkscreen)
+    // and format 26 without a castellated pad is refused.
+    let mut no_cast = castellated_module_item(false).export_native().unwrap();
+    assert_eq!(no_cast["format"], CURRENT_FORMAT);
+    assert!(read_saved(&serde_json::to_vec(&no_cast).unwrap()).is_ok());
+    no_cast["format"] = json!(CASTELLATED_FORMAT);
+    let err = read_saved(&serde_json::to_vec(&no_cast).unwrap()).unwrap_err();
+    assert!(err.contains("requires a castellated pad"), "{err}");
+
+    // Format 26 also allows filled silkscreen artwork alongside castellated pads.
+    let mut cast_and_fill = (*read_saved(&serde_json::to_vec(&valid_value).unwrap()).unwrap()).clone();
+    cast_and_fill.artwork.push(pin_one_mark(crate::library_graphics::Fill::Solid));
+    assert_eq!(write_format(&cast_and_fill.pads, &cast_and_fill.non_plated_holes, &cast_and_fill.artwork, &[]), CASTELLATED_FORMAT);
+    let saved = write_saved(&cast_and_fill).unwrap();
+    assert_eq!(*read_saved(&saved).unwrap(), cast_and_fill);
+    cast_and_fill.pads.iter_mut().for_each(|pad| pad.castellated = false);
+    assert_eq!(write_format(&cast_and_fill.pads, &cast_and_fill.non_plated_holes, &cast_and_fill.artwork, &[]), FILLED_SILK_FORMAT);
+    let stale_err = write_saved(&cast_and_fill).unwrap_err();
+    assert!(stale_err.contains("requires a castellated pad") && stale_err.contains(FILLED_SILK_FORMAT), "{stale_err}");
+
+    // SMD pad marked castellated.
+    let mut smd = valid_value.clone();
+    smd["pads"][0]["copper"] = json!("component_side");
+    smd["pads"][0].as_object_mut().unwrap().remove("drill_nm");
+    let smd_err = read_saved(&serde_json::to_vec(&smd).unwrap()).unwrap_err();
+    assert!(smd_err.contains("rectangle geometry"), "{smd_err}");
+
+    // Plated slot marked castellated.
+    let mut slot = valid_value.clone();
+    slot["pads"][0].as_object_mut().unwrap().remove("drill_nm");
+    slot["pads"][0]["plated_slot"] = json!({"width_nm": 400_000, "length_nm": 800_000, "rotation_mdeg": 0});
+    let slot_err = read_saved(&serde_json::to_vec(&slot).unwrap()).unwrap_err();
+    assert!(slot_err.contains("rectangle geometry"), "{slot_err}");
+
+    // Non-plated hole with castellated field.
+    valid_value["non_plated_holes"] = json!([{"center": {"x_nm": 5_000_000, "y_nm": 5_000_000}, "diameter_nm": 1_000_000, "castellated": true}]);
+    let npth_err = read_saved(&serde_json::to_vec(&valid_value).unwrap()).unwrap_err();
+    assert!(npth_err.contains("unknown field `castellated`"), "{npth_err}");
+
+    for pinned in [false, true] {
+        let mut s = place_castellated_board(&castellated_module_item(pinned), 0);
+        let history = (s.revision(), s.undo.len(), s.redo.len());
+        let before_snapshot = s.snapshot().unwrap();
+        let project = s.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let footprint_id = view.footprints().next().unwrap().id;
+        let mut replacement = view.pad_properties(&footprint_id, "2").unwrap().default.clone();
+        replacement.castellated = !pinned;
+        let err = s
+            .apply(
+                "pcb.set_pad_properties",
+                &json!({"footprint": footprint_id, "pad": "2", "properties": replacement, "expected_revision": history.0}),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::CommandError::InvalidParams(ref reason) if reason.contains("do not support castellated pads")), "{err:?}");
+        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before_snapshot));
+    }
+}
+
+/// Castellated pads combine cleanly with format 22 courtyard height bands and `courtyard_required`,
+/// and support zero-copper plated barrels.
+#[test]
+fn castellated_zero_copper_barrel_and_height_metadata() {
+    use crate::authoring::{Action, Item, Kind, Primitive};
+    use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack};
+
+    let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    editor.execute(editor.revision(), Action::Delete { objects: vec![1, 2] }).unwrap();
+    let barrel_only_stack = Box::new(PadStack {
+        copper: vec![
+            CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted },
+            CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Omitted },
+        ],
+        ..PadStack::default()
+    });
+    for pad in [
+        RectPad {
+            number: "1".into(),
+            center: Point { x_nm: 0, y_nm: 0 },
+            width_nm: 1_500_000,
+            height_nm: 1_500_000,
+            rotation: 0,
+            shape: PadShape::Circle,
+            copper: CopperBinding::AllCopper,
+            corner_radius_nm: 0,
+            drill_nm: Some(800_000),
+            plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: None,
+            pad_stack: Some(barrel_only_stack),
+            process: None,
+            castellated: true,
+            finished_hole: None,
+        },
+        RectPad {
+            number: "2".into(),
+            center: Point { x_nm: -5_000_000, y_nm: 0 },
+            width_nm: 800_000,
+            height_nm: 800_000,
+            rotation: 0,
+            shape: PadShape::Rectangle,
+            copper: CopperBinding::ComponentSide,
+            corner_radius_nm: 0,
+            drill_nm: None,
+            plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: None,
+            pad_stack: None,
+            process: None,
+            castellated: false,
+            finished_hole: None,
+        },
+    ] {
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+    }
+    editor
+        .execute(
+            editor.revision(),
+            Action::Insert { primitive: Primitive::Artwork { artwork: banded(GraphicPurpose::Courtyard, 1_000_000, Some(0), Some(1_200_000)) } },
+        )
+        .unwrap();
+    let mut item = editor.snapshot().as_ref().clone();
+    item.courtyard_required = true;
+    assert_eq!(item.format(), "pcbcraft-library-item/19");
+    let encoded = item.encode().unwrap();
+    assert_eq!(Item::decode(&encoded).unwrap(), item);
+    let native = item.export_native().unwrap();
+    assert_eq!(native["format"], CASTELLATED_FORMAT);
+    assert_eq!(native["courtyard_required"], true);
+    assert_eq!(native["pads"][0]["castellated"], true);
+}
+
 /// A small original pin-1 triangle beside SOT-23 pad 1, as closed silkscreen artwork.
 fn pin_one_mark(fill: crate::library_graphics::Fill) -> Artwork {
     use crate::library_graphics::{Geometry, Graphic};
@@ -1949,4 +2233,134 @@ fn footprint_fill_refusals_name_the_actual_reason() {
             assert_eq!(definition.validate().unwrap_err(), expected, "{format}");
         }
     }
+}
+
+/// The body comes from the first source with geometry: the fabrication outline, else the
+/// courtyard graphics or artwork, else the pads, holes and slots. The default assembly label
+/// follows it, and an empty draft has no body and keeps its label at the origin.
+#[test]
+fn body_source_order_is_fabrication_then_courtyard_then_bounds() {
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let rect = |purpose, center| GraphicRect {
+        purpose,
+        center,
+        width_nm: 2_000_000,
+        height_nm: 1_000_000,
+        rotation: 0,
+        height_min_nm: None,
+        height_max_nm: None,
+    };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.graphics =
+        vec![rect(GraphicPurpose::Courtyard, point(-3_000_000, 2_000_000)), rect(GraphicPurpose::Fabrication, point(1_000_000, -1_000_000))];
+    definition.artwork.clear();
+    assert_eq!(definition.body(), Some((BodySource::Fabrication, [point(0, -1_500_000), point(2_000_000, -500_000)])));
+    assert_eq!(definition.body_centre(), point(1_000_000, -1_000_000), "the fabrication outline beats the courtyard");
+
+    definition.graphics.retain(|graphic| graphic.purpose == GraphicPurpose::Courtyard);
+    assert_eq!(definition.body(), Some((BodySource::Courtyard, [point(-4_000_000, 1_500_000), point(-2_000_000, 2_500_000)])));
+    assert_eq!(definition.body_centre(), point(-3_000_000, 2_000_000), "the courtyard beats the pads");
+    assert_eq!(definition.assembly_label().position, point(-3_000_000, 2_000_000), "an unset label sits on the courtyard");
+
+    definition.graphics.clear();
+    let shape =
+        Graphic { geometry: Geometry::Rectangle { min: point(4_000_000, 0), max: point(6_000_000, 4_000_000) }, stroke_nm: 50_000, fill: Fill::None };
+    definition.artwork.push(Artwork::new(GraphicPurpose::Courtyard, shape));
+    assert_eq!(definition.body(), Some((BodySource::Courtyard, [point(4_000_000, 0), point(6_000_000, 4_000_000)])));
+    assert_eq!(definition.body_centre(), point(5_000_000, 2_000_000), "courtyard artwork counts too");
+
+    definition.artwork.clear();
+    let Some((BodySource::Bounds, [min, max])) = definition.body() else { panic!("the pads bound the body: {:?}", definition.body()) };
+    // Two 0.6 mm square lands 1.05 mm apart.
+    for (got, want) in [min.x_nm, min.y_nm, max.x_nm, max.y_nm].into_iter().zip([-825_000, -300_000, 825_000, 300_000]) {
+        assert!((got - want).abs() <= 2, "{min:?} {max:?}");
+    }
+    assert!(definition.body_centre().x_nm.abs() <= 2 && definition.body_centre().y_nm.abs() <= 2);
+
+    definition.pads.clear();
+    assert_eq!(definition.body(), None, "an empty draft has no body");
+    assert_eq!(definition.body_centre(), point(0, 0));
+    assert_eq!(definition.assembly_label().position, point(0, 0));
+}
+
+/// Fabrication layer artwork on the opposite side never suppresses the courtyard or pad bounds
+/// fallback, and an offset opposite-side fabrication shape never shifts the mounting-side body
+/// centre when mounting-side fabrication geometry exists.
+#[test]
+fn opposite_fabrication_artwork_does_not_suppress_fallback_or_shift_body_centre() {
+    use crate::board::user_artwork::{Artwork as LayerArtwork, LayerRef, LocalSide, TechnicalPurpose};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.graphics = vec![GraphicRect {
+        purpose: GraphicPurpose::Courtyard,
+        center: point(-3_000_000, 2_000_000),
+        width_nm: 2_000_000,
+        height_nm: 1_000_000,
+        rotation: 0,
+        height_min_nm: None,
+        height_max_nm: None,
+    }];
+    definition.artwork.clear();
+    definition.layer_artwork = vec![LayerArtwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Opposite },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: point(20_000_000, 10_000_000), max: point(24_000_000, 14_000_000) },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    }];
+    assert_eq!(definition.body(), Some((BodySource::Courtyard, [point(-4_000_000, 1_500_000), point(-2_000_000, 2_500_000)])));
+    assert_eq!(definition.assembly_label().position, point(-3_000_000, 2_000_000));
+
+    definition.graphics.clear();
+    let Some((BodySource::Bounds, [min, max])) = definition.body() else { panic!("pads bound the body: {:?}", definition.body()) };
+    for (got, want) in [min.x_nm, min.y_nm, max.x_nm, max.y_nm].into_iter().zip([-825_000, -300_000, 825_000, 300_000]) {
+        assert!((got - want).abs() <= 2, "{min:?} {max:?}");
+    }
+    assert!(definition.assembly_label().position.x_nm.abs() <= 2 && definition.assembly_label().position.y_nm.abs() <= 2);
+
+    definition.layer_artwork.push(LayerArtwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: point(-1_000_000, -500_000), max: point(3_000_000, 1_500_000) },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    });
+    assert_eq!(definition.body(), Some((BodySource::Fabrication, [point(-1_000_000, -500_000), point(3_000_000, 1_500_000)])));
+    assert_eq!(definition.assembly_label().position, point(1_000_000, 500_000));
+}
+
+/// When effective placement pads differ from the library pads, `body_with_fabrication_layer`
+/// calculates the `Bounds` fallback from those effective pads together with the definition's
+/// non-plated holes and mechanical slots.
+#[test]
+fn body_with_fabrication_layer_uses_effective_pads_with_holes_and_slots() {
+    use crate::board::slot::MechanicalSlot;
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    definition.layer_artwork.clear();
+    definition.non_plated_holes.push(CircularNpth { center: point(-1_500_000, 0), diameter_nm: 500_000, machining: Vec::new(), finished_hole: None });
+    definition.mechanical_slots.push(MechanicalSlot {
+        center: point(0, 1_000_000),
+        width_nm: 400_000,
+        length_nm: 1_000_000,
+        rotation_mdeg: 0,
+        mounting_mask: false,
+        opposite_mask: false,
+    });
+
+    let mut effective = definition.pads.clone();
+    effective[1].width_nm = 1_200_000;
+    let body = definition.body_with_fabrication_layer(true, effective.iter());
+    let Some((BodySource::Bounds, [min, max])) = body else { panic!("effective pads, hole and slot bound the body: {body:?}") };
+    for (got, want) in [min.x_nm, min.y_nm, max.x_nm, max.y_nm].into_iter().zip([-1_750_000, -300_000, 1_125_000, 1_200_000]) {
+        assert!((got - want).abs() <= 2, "{min:?} {max:?}");
+    }
+    let centre = FootprintDefinition::body_centre_from(body);
+    assert!((centre.x_nm - -312_500).abs() <= 2 && (centre.y_nm - 450_000).abs() <= 2, "{centre:?}");
 }

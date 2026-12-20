@@ -2996,6 +2996,82 @@ fn chamfer_dialog_renders_in_detached_board_window() {
     child_rect(&peer, "Chamfer Outline Corners");
 }
 
+#[test]
+fn outline_preview_closes_only_with_its_owner() {
+    for close_owner in [false, true] {
+        let (mut h, _peer) = multi_window();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "Open PCB Layout in new window");
+        h.run_steps(4);
+        let view = h.state().views.hosts[&HostId(1)].focused;
+        let revision = h.state().session.revision();
+        h.state_mut().dialog = Dialog::OutlinePreview { view, params: json!({}), loops: 1, replaced: 1 };
+        let host = if close_owner { HostId(1) } else { h.state().views.main };
+        let ctx = h.ctx.clone();
+        h.state_mut().close_editor_host(host, &ctx);
+        if close_owner {
+            assert!(matches!(h.state().dialog, Dialog::None));
+        } else {
+            assert!(matches!(h.state().dialog, Dialog::OutlinePreview { .. }));
+            assert_eq!(h.state().dialog_host(), HostId(1));
+        }
+        assert_eq!(h.state().session.revision(), revision);
+    }
+}
+
+/// Statistics opened from a detached board window draw there, and a click on a smallest feature
+/// frames the board in that view, leaving the main window's schematic where it was.
+#[test]
+fn statistics_jump_in_the_window_they_opened_from() {
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let at = json!({"x_nm":30_000_000,"y_nm":0});
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id.to_string();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    h.run_steps(4);
+    let (main, child) = (h.state().views.hosts[&h.state().views.main].focused, h.state().views.hosts[&HostId(1)].focused);
+    let drawn = h.state().views.active.id();
+    h.state_mut().views.bind(child);
+    h.state_mut().open_statistics();
+    h.state_mut().views.bind(drawn);
+    h.run_steps(4);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Board statistics").is_none(), "the report must not render in the main window");
+    child_rect(&peer, "Board statistics");
+
+    let center = |h: &Harness<'_, PcbApp>, view| h.state().views.view(view).unwrap().camera.center();
+    let before = center(&h, main);
+    // The row may be scrolled out of the table, so take its action directly.
+    let Dialog::Statistics(report) = std::mem::replace(&mut h.state_mut().dialog, Dialog::None) else { panic!("no report") };
+    h.state_mut().views.bind(main);
+    let row = report.rows.iter().find(|row| row.key == "smallest_drill").unwrap();
+    assert!(h.state_mut().show_feature(&report, row));
+    h.run_steps(4);
+    assert_eq!(center(&h, main), before, "the schematic stays");
+    let board = &h.state().views.view(child).unwrap().board;
+    assert_eq!(board.tracks.selected.iter().map(ToString::to_string).collect::<Vec<_>>(), [via]);
+
+    // Closing the window closes its report, and the report no longer has a view to change.
+    let drawn = h.state().views.active.id();
+    h.state_mut().views.bind(child);
+    h.state_mut().open_statistics();
+    h.state_mut().views.bind(drawn);
+    let Dialog::Statistics(report) = &h.state().dialog else { panic!("no report") };
+    let report = report.clone();
+    assert_eq!(h.state().window_dialog_host(), Some(HostId(1)), "the other window's commands wait");
+    let ctx = h.ctx.clone();
+    h.state_mut().close_editor_host(HostId(1), &ctx);
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    let row = report.rows.iter().find(|row| row.key == "smallest_drill").unwrap();
+    assert!(!h.state_mut().show_feature(&report, row));
+}
+
 /// A Via tool click inside zones of two nets in a detached PCB window opens the net menu in that
 /// window, at the via's point, and a choice there places the via on that net.
 #[test]

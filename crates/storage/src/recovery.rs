@@ -26,15 +26,26 @@
 //! journal. The same timer paces the opt-in save to the project, which goes through the
 //! ordinary save path and never through this module.
 
-use crate::open_lock_file;
+use crate::{LockedFile, open_lock_file};
 pub mod offer;
 
+/// The format is shared with the browser build, which keeps the same bytes in browser storage.
+pub use pcbcraft_engine::recovery_journal::{FORMAT, Stop, documents_sha256};
 use pcbcraft_engine::{
     Project,
     edits::{CommittedEdit, EditObserver},
-    persistence::{Documents, MAX_ARCHIVE_BYTES, MAX_DOCUMENTS_BYTES, decode_documents, decode_packed, encode_documents, encode_packed_documents},
+    persistence::{Documents, MAX_ARCHIVE_BYTES, decode_documents, encode_documents, encode_packed_documents},
+    recovery_journal::{
+        Header, MAGIC, MAX_FRAME_BYTES, SNAPSHOT_OVERHEAD_BYTES, decode_snapshot, encode_record, frame, journal_start,
+        read_header as read_recovery_header_from, replay,
+    },
 };
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use pcbcraft_engine::{
+    persistence::decode_packed,
+    recovery_journal::{COMMAND_VERSION, MAX_HEADER_BYTES, Record, Written, decode_record, read_frame},
+};
+#[cfg(test)]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -49,20 +60,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// First line of every journal. A reader refuses any other version rather than guess at it.
-pub const FORMAT: &str = "pcbcraft-recovery/2";
-const MAGIC: &[u8] = b"pcbcraft-recovery/2\n";
-/// Room for the version and framed snapshot header, in addition to the bounded project archive.
-const SNAPSHOT_OVERHEAD_BYTES: usize = 4096;
-/// Maximum payload bytes of a framed recovery header within [`SNAPSHOT_OVERHEAD_BYTES`].
-const MAX_HEADER_BYTES: usize = SNAPSHOT_OVERHEAD_BYTES - MAGIC.len() - 36;
 const REMOVED_ENTRY: &str = "The recovery journal was removed; start a new recovery entry to record further edits.";
 /// Overrides the recovery folder, for tests, portable installs and headless runs.
 pub const DIR_VARIABLE: &str = "PCBCRAFT_RECOVERY_DIR";
-/// Version recorded for every command until the catalog versions commands individually.
-const COMMAND_VERSION: u32 = 1;
-/// Larger edits, including embedded models outside the document budget, need a snapshot.
-const MAX_FRAME_BYTES: usize = MAX_DOCUMENTS_BYTES + 16 * 1024 * 1024;
 const MAX_ID_LEN: usize = 64;
 /// A journal is replaced by a new snapshot once it holds more than this many times the bytes of
 /// its snapshot, or [`REBASE_FLOOR_BYTES`] if that is larger. While the project stays about the
@@ -217,170 +217,6 @@ fn entry_file(dir: &Path, id: &str, ext: &str) -> PathBuf {
     dir.join(format!("{id}.{ext}"))
 }
 
-/// Order-sensitive fingerprint of a complete document set, independent of any archive layout.
-pub fn documents_sha256(documents: &Documents) -> String {
-    let mut hasher = Sha256::new();
-    for (path, bytes) in documents {
-        hasher.update(u64::try_from(path.len()).unwrap_or(u64::MAX).to_le_bytes());
-        hasher.update(path.as_bytes());
-        hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-        hasher.update(bytes);
-    }
-    format!("{:x}", hasher.finalize())
-}
-
-/// The snapshot's and journal's first frame. Unknown fields are ignored within format 2.
-#[derive(Deserialize, Serialize)]
-struct Header {
-    /// The snapshot publication, distinct even when its documents have not changed.
-    generation: String,
-    /// Fingerprint of the snapshot documents the journal continues.
-    base_sha256: String,
-}
-
-/// One committed edit. Unknown fields are ignored so later writers can add fields within
-/// format 2; anything a reader must understand needs a new format line.
-#[derive(Deserialize, Serialize)]
-struct Record {
-    command: String,
-    version: u32,
-    params: Value,
-    revision: u64,
-    before_sha256: String,
-    after_sha256: String,
-    /// Documents added or changed by the edit, in the order of their bytes after the metadata.
-    written: Vec<Written>,
-    removed: Vec<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Written {
-    path: String,
-    size: usize,
-}
-
-/// Wrap `payload` in a length and hash so a torn or damaged frame is detected on reading.
-fn frame(payload: &[u8]) -> Result<Vec<u8>, String> {
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err("Recovery record exceeds its size limit.".to_owned());
-    }
-    let length = u32::try_from(payload.len()).map_err(|_| "Recovery record exceeds its size limit.".to_owned())?;
-    let mut bytes = Vec::with_capacity(payload.len() + 36);
-    bytes.extend_from_slice(&length.to_le_bytes());
-    bytes.extend_from_slice(payload);
-    bytes.extend_from_slice(&Sha256::digest(payload));
-    Ok(bytes)
-}
-
-/// Read the next frame. `Ok(None)` is a clean end of file; `Err` is a short, oversized or
-/// damaged frame, which is what a crash during an append leaves behind.
-fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, String> {
-    read_frame_bounded(reader, MAX_FRAME_BYTES)
-}
-
-/// Read the next frame, rejecting any declared payload length above `max_bytes` before allocating.
-fn read_frame_bounded(reader: &mut impl Read, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
-    let mut length = [0; 4];
-    let mut filled = 0;
-    while filled < length.len() {
-        match reader.read(&mut length[filled..]) {
-            Ok(0) if filled == 0 => return Ok(None),
-            Ok(0) => return Err("record is cut short".to_owned()),
-            Ok(read) => filled += read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    let length = usize::try_from(u32::from_le_bytes(length)).map_err(|_| "record exceeds its size limit".to_owned())?;
-    if length > max_bytes {
-        return Err("record exceeds its size limit".to_owned());
-    }
-    let mut payload = vec![0; length];
-    let mut hash = [0; 32];
-    reader.read_exact(&mut payload).and_then(|()| reader.read_exact(&mut hash)).map_err(|_| "record is cut short".to_owned())?;
-    if Sha256::digest(&payload).as_slice() != hash {
-        return Err("record is damaged".to_owned());
-    }
-    Ok(Some(payload))
-}
-
-/// Encode an edit as metadata followed by the bytes of each written document. Documents equal
-/// in `before` and `after` are left out. Return `None` if the payload needs a snapshot,
-/// before copying potentially large model assets into a buffer the reader would reject.
-fn encode_record(
-    edit: &CommittedEdit,
-    before: &Documents,
-    before_sha256: &str,
-    after: &Documents,
-    after_sha256: &str,
-    limit: usize,
-) -> Result<Option<Vec<u8>>, String> {
-    let changed: Vec<(&String, &Vec<u8>)> = after.iter().filter(|(path, bytes)| before.get(*path) != Some(*bytes)).collect();
-    let data_len = changed.iter().fold(4usize, |len, (_, bytes)| len.saturating_add(bytes.len()));
-    if data_len > limit {
-        return Ok(None);
-    }
-    let mut params = edit.params.clone();
-    // Review authority is session-local and already spent. Recovery replays documents, not commands.
-    let spent_token = match edit.command.as_str() {
-        pcbcraft_engine::SET_BOARD_SETUP => Some("plan_token"),
-        pcbcraft_engine::annotation::APPLY => Some("token"),
-        _ => None,
-    };
-    if let (Some(field), Some(params)) = (spent_token, params.as_object_mut()) {
-        params.remove(field);
-    }
-    let record = Record {
-        command: edit.command.clone(),
-        version: COMMAND_VERSION,
-        params,
-        revision: edit.revision,
-        before_sha256: before_sha256.to_owned(),
-        after_sha256: after_sha256.to_owned(),
-        written: changed.iter().map(|(path, bytes)| Written { path: (*path).clone(), size: bytes.len() }).collect(),
-        removed: before.keys().filter(|path| !after.contains_key(*path)).cloned().collect(),
-    };
-    let meta = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-    if meta.len() > limit - data_len {
-        return Ok(None);
-    }
-    let meta_length = u32::try_from(meta.len()).map_err(|_| "Recovery record exceeds its size limit.".to_owned())?;
-    let mut payload = Vec::with_capacity(data_len + meta.len());
-    payload.extend_from_slice(&meta_length.to_le_bytes());
-    payload.extend_from_slice(&meta);
-    for (_, bytes) in changed {
-        payload.extend_from_slice(bytes);
-    }
-    Ok(Some(payload))
-}
-
-/// Paths and bytes of the documents a record writes, in record order.
-type WrittenDocuments = Vec<(String, Vec<u8>)>;
-
-/// Split a record payload into its metadata and the written documents' bytes.
-fn decode_record(payload: &[u8]) -> Result<(Record, WrittenDocuments), String> {
-    let (length, rest) = payload.split_first_chunk::<4>().ok_or("record has no metadata")?;
-    let length = usize::try_from(u32::from_le_bytes(*length)).map_err(|_| "record metadata exceeds its size limit")?;
-    let (meta, mut blobs) = rest.split_at_checked(length).ok_or("record metadata is cut short")?;
-    let record: Record = serde_json::from_slice(meta).map_err(|e| format!("record metadata: {e}"))?;
-    let mut written = Vec::with_capacity(record.written.len());
-    for document in &record.written {
-        if !pcbcraft_engine::persistence::is_document_path(&document.path) {
-            return Err(format!("{}: not a project document", document.path));
-        }
-        let (bytes, rest) = blobs.split_at_checked(document.size).ok_or("record documents are cut short")?;
-        written.push((document.path.clone(), bytes.to_vec()));
-        blobs = rest;
-    }
-    if !blobs.is_empty() {
-        return Err("record has bytes no document claims".to_owned());
-    }
-    if let Some(path) = record.removed.iter().find(|path| !pcbcraft_engine::persistence::is_document_path(path)) {
-        return Err(format!("{path}: not a project document"));
-    }
-    Ok((record, written))
-}
-
 /// Write `bytes` to `path` through a flushed sibling temporary file and an atomic rename, then
 /// flush the folder where the platform allows it, so a reader sees the old or the new file.
 ///
@@ -528,9 +364,7 @@ fn stage_snapshot(dir: &Path, base: &Documents, packed: &[u8]) -> Result<(tempfi
 /// fingerprint, returning the open file and its size in bytes.
 fn publish_journal(dir: &Path, id: &str, header: &Header) -> Result<(File, u64), PublishError> {
     let before = |message: String| PublishError { replaced: false, message };
-    let header = serde_json::to_vec(header).map_err(|e| before(e.to_string()))?;
-    let mut journal = MAGIC.to_vec();
-    journal.extend(frame(&header).map_err(before)?);
+    let journal = journal_start(header).map_err(before)?;
     let file = publish(dir, &entry_file(dir, id, "journal"), &journal)?;
     Ok((file, u64::try_from(journal.len()).unwrap_or(u64::MAX)))
 }
@@ -546,8 +380,8 @@ fn rebase_limit(snapshot_bytes: u64, floor: u64) -> u64 {
 pub struct EditJournal {
     dir: PathBuf,
     id: String,
-    /// Kept open and locked; released when the journal is dropped or the process ends.
-    _lock: File,
+    /// Kept open and locked; explicitly unlocked when the journal is dropped, or released by the OS if the process ends.
+    _lock: LockedFile,
     /// The journal, open for appending. `None` while a snapshot is required, including after
     /// an oversized record, a partial write or a partially published rebase. Entry removal
     /// also closes the journal and prevents reuse.
@@ -606,7 +440,7 @@ impl EditJournal {
             }
         }
         let lock = open_entry_lock(&entry_file(dir, id, "lock"), fresh).map_err(|e| e.to_string())?;
-        crate::try_lock(&lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
+        let lock = LockedFile::try_lock(lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
         Ok(Self {
             dir: dir.to_path_buf(),
             id: id.to_owned(),
@@ -658,7 +492,7 @@ impl EditJournal {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let held_meta = self._lock.metadata().map_err(|e| e.to_string())?;
+            let held_meta = self._lock.as_file().metadata().map_err(|e| e.to_string())?;
             if (path_meta.dev(), path_meta.ino()) != (held_meta.dev(), held_meta.ino()) {
                 self.file = None;
                 self.removed = true;
@@ -1320,19 +1154,6 @@ pub fn prune(dir: &Path, retention: Retention) -> Result<usize, String> {
     })
 }
 
-/// Read and verify the versioned recovery header from `reader` within the bounded snapshot
-/// header budget (`SNAPSHOT_OVERHEAD_BYTES` / `MAX_HEADER_BYTES`).
-fn read_recovery_header_from(reader: impl Read) -> Result<Header, String> {
-    let mut reader = reader.take(SNAPSHOT_OVERHEAD_BYTES as u64);
-    let mut magic = [0; MAGIC.len()];
-    reader.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if magic != MAGIC {
-        return Err("not a recovery file".to_owned());
-    }
-    let payload = read_frame_bounded(&mut reader, MAX_HEADER_BYTES)?.ok_or_else(|| "header is missing".to_owned())?;
-    serde_json::from_slice(&payload).map_err(|e| e.to_string())
-}
-
 /// Read and verify the versioned recovery header from a regular `.pc` or `.journal` file.
 /// Returns `Ok(None)` when the path does not exist, `Ok(Some(header))` when the file is a regular
 /// recovery envelope with a valid framed [`Header`], and `Err(())` for ordinary project archives,
@@ -1413,15 +1234,14 @@ fn open_candidate_lock(dir: &Path, path: &Path) -> std::io::Result<File> {
 }
 
 /// Try to acquire candidate `id`'s `.lock` file without following symlinks.
-/// Returns `Some(Some(file))` when locked, `Some(None)` when no `.lock` file exists, or `None`
+/// Returns `Some(Some(lock))` when locked, `Some(None)` when no `.lock` file exists, or `None`
 /// when the entry is busy, non-regular (symlink/directory), or unreadable and should be skipped.
-fn try_lock_candidate(dir: &Path, id: &str) -> Option<Option<File>> {
+fn try_lock_candidate(dir: &Path, id: &str) -> Option<Option<LockedFile>> {
     let lock_path = entry_file(dir, id, "lock");
     match fs::symlink_metadata(&lock_path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Some(None),
         Ok(metadata) if metadata.file_type().is_file() => match open_candidate_lock(dir, &lock_path) {
-            Ok(lock) if crate::try_lock(&lock).is_ok() => Some(Some(lock)),
-            Ok(_) => None,
+            Ok(lock) => LockedFile::try_lock(lock).ok().map(Some),
             Err(error) if error.kind() == ErrorKind::NotFound => Some(None),
             Err(_) => None,
         },
@@ -1467,9 +1287,9 @@ where
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.to_string()),
     };
-    if crate::try_lock(&gate).is_err() {
+    let Ok(gate) = LockedFile::try_lock(gate) else {
         return Ok(0);
-    }
+    };
     let mut ids = std::collections::BTreeSet::new();
     for name in discover(dir)?.into_iter().take(scan_limit) {
         let Some(name) = name else { continue };
@@ -1529,8 +1349,8 @@ where
 }
 
 /// Delete entry `id`, whose lock (if it has one) the caller holds under the folder gate. The lock
-/// is closed before its path is removed, as Windows requires.
-fn remove_unlocked(dir: &Path, id: &str, lock: Option<File>) -> Result<(), String> {
+/// is unlocked and closed before its path is removed, as Windows requires.
+fn remove_unlocked(dir: &Path, id: &str, lock: Option<LockedFile>) -> Result<(), String> {
     for ext in ["pc", "journal"] {
         remove_if_present(&entry_file(dir, id, ext))?;
     }
@@ -1546,10 +1366,9 @@ fn remove_unlocked(dir: &Path, id: &str, lock: Option<File>) -> Result<(), Strin
 /// Reserve lock-path creation and removal within this folder. The gate file stays in place:
 /// closing an entry's lock before deleting it on Windows must not let another writer acquire
 /// that old lock and then lose its path. Contention is refused without waiting.
-fn entry_gate(dir: &Path) -> std::io::Result<File> {
+fn entry_gate(dir: &Path) -> std::io::Result<LockedFile> {
     let gate = open_lock_file(&dir.join(".entries.lock"))?;
-    crate::try_lock(&gate).map_err(|_| std::io::Error::other("Recovery entries are being opened or removed."))?;
-    Ok(gate)
+    LockedFile::try_lock(gate).map_err(|_| std::io::Error::other("Recovery entries are being opened or removed."))
 }
 
 /// On Windows an owned entry lock cannot be unlinked underneath its recorder; when deleting,
@@ -1579,7 +1398,7 @@ fn discard_owned(mut journal: EditJournal, deadline: Instant) -> Result<(), Stri
     {
         use std::os::unix::fs::MetadataExt;
         let actual = fs::metadata(&lock_path).map_err(|e| e.to_string())?;
-        let held = journal._lock.metadata().map_err(|e| e.to_string())?;
+        let held = journal._lock.as_file().metadata().map_err(|e| e.to_string())?;
         if (actual.dev(), actual.ino()) != (held.dev(), held.ino()) {
             return Err("The recovery entry lock was replaced; leaving the entry alone.".into());
         }
@@ -1613,7 +1432,7 @@ pub fn remove_entry(dir: &Path, id: &str) -> Result<(), String> {
     let lock_path = entry_file(dir, id, "lock");
     match open_entry_lock(&lock_path, false) {
         Ok(lock) => {
-            crate::try_lock(&lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
+            let lock = LockedFile::try_lock(lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
             remove_unlocked(dir, id, Some(lock))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -1799,20 +1618,6 @@ fn write(journal: &mut Option<EditJournal>, dir: &Path, id: &str, edit: Option<&
     }
 }
 
-/// Why replay ended before the end of the journal. The recovered state is the last one that
-/// was complete and consistent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Stop {
-    /// The journal header is missing, torn or damaged; the snapshot alone was recovered.
-    Header(String),
-    /// The journal continues a different snapshot, so a newer snapshot replaced it.
-    OtherSnapshot,
-    /// Record `index` (from 0) is torn or unreadable.
-    Unreadable { index: usize, reason: String },
-    /// Record `index` does not start from, or does not produce, the state its hashes name.
-    Mismatch { index: usize, command: String },
-}
-
 /// What [`recover`] found for an entry.
 #[derive(Debug)]
 pub struct Recovered {
@@ -1847,88 +1652,6 @@ pub fn recover(dir: &Path, id: &str) -> Result<Recovered, String> {
     };
     let project = decode_documents(&documents)?;
     Ok(Recovered { documents, project, commands, stop })
-}
-
-/// Decode a versioned recovery snapshot without treating it as a user project archive. Earlier
-/// unwrapped snapshots are explicitly refused, not paired with a generation-less journal.
-fn decode_snapshot(bytes: &[u8]) -> Result<(Header, Documents), String> {
-    if bytes.starts_with(b"PK") {
-        return Err("This recovery entry uses pcbcraft-recovery/1, which this version can't read.".to_owned());
-    }
-    let (magic, mut rest) = bytes.split_at_checked(MAGIC.len()).ok_or("Recovery snapshot is cut short.")?;
-    if magic != MAGIC {
-        let line = magic.split(|byte| *byte == b'\n').next().unwrap_or_default();
-        return Err(format!("Unsupported recovery snapshot format: {}.", String::from_utf8_lossy(line)));
-    }
-    if let Some(length) = rest.first_chunk::<4>()
-        && u64::from(u32::from_le_bytes(*length)) + 36 + MAGIC.len() as u64 > SNAPSHOT_OVERHEAD_BYTES as u64
-    {
-        return Err("Recovery snapshot header exceeds its size limit.".to_owned());
-    }
-    let metadata = read_frame(&mut rest)?.ok_or("Recovery snapshot has no header.")?;
-    let header: Header = serde_json::from_slice(&metadata).map_err(|e| e.to_string())?;
-    let documents = decode_packed(rest)?.documents;
-    if header.base_sha256 != documents_sha256(&documents) {
-        return Err("Recovery snapshot documents do not match its header.".to_owned());
-    }
-    Ok((header, documents))
-}
-
-/// Apply records only if the journal names `generation` and the documents' hash. Only an
-/// unsupported format is an error; every other problem ends replay with its reason.
-fn replay(
-    reader: &mut impl Read,
-    generation: &str,
-    documents: &mut Documents,
-    sha256: &mut String,
-    commands: &mut Vec<String>,
-) -> Result<Option<Stop>, String> {
-    let mut magic = [0; MAGIC.len()];
-    if reader.read_exact(&mut magic).is_err() {
-        return Ok(Some(Stop::Header("journal is cut short".to_owned())));
-    }
-    if magic != MAGIC {
-        let line = magic.split(|byte| *byte == b'\n').next().unwrap_or_default();
-        if line.starts_with(b"pcbcraft-recovery/") {
-            return Err(format!("This recovery entry uses {}, which this version can't read.", String::from_utf8_lossy(line)));
-        }
-        return Ok(Some(Stop::Header("not a recovery journal".to_owned())));
-    }
-    let header: Header = match read_frame(reader) {
-        Ok(Some(payload)) => match serde_json::from_slice(&payload) {
-            Ok(header) => header,
-            Err(error) => return Ok(Some(Stop::Header(error.to_string()))),
-        },
-        Ok(None) => return Ok(Some(Stop::Header("journal has no header".to_owned()))),
-        Err(reason) => return Ok(Some(Stop::Header(reason))),
-    };
-    if header.generation != generation || header.base_sha256 != *sha256 {
-        return Ok(Some(Stop::OtherSnapshot));
-    }
-    let mut index = 0;
-    loop {
-        let (record, written) = match read_frame(reader).and_then(|frame| frame.map(|payload| decode_record(&payload)).transpose()) {
-            Ok(Some(record)) => record,
-            Ok(None) => return Ok(None),
-            Err(reason) => return Ok(Some(Stop::Unreadable { index, reason })),
-        };
-        if record.before_sha256 != *sha256 {
-            return Ok(Some(Stop::Mismatch { index, command: record.command }));
-        }
-        let mut next = documents.clone();
-        for path in &record.removed {
-            next.remove(path);
-        }
-        next.extend(written);
-        let next_sha256 = documents_sha256(&next);
-        if next_sha256 != record.after_sha256 {
-            return Ok(Some(Stop::Mismatch { index, command: record.command }));
-        }
-        *documents = next;
-        *sha256 = next_sha256;
-        commands.push(record.command);
-        index += 1;
-    }
 }
 
 /// Read a regular file of at most `limit` bytes.
