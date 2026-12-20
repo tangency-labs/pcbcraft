@@ -629,6 +629,11 @@ fn only_scoped_rules_that_limit_something_are_kept() {
         let review = import(&mut session, &missing, json!({"remove_missing":true}));
         assert_eq!(rows(&review, if limits { "kept" } else { "removed" }).len(), 1, "{kind} {on}");
         assert_eq!(session.project().unwrap().design_rules().len(), usize::from(limits));
+        let review = preview(&mut session, &missing, &json!({"remove_missing":true,"apply_looser_limits":true}));
+        let removed: Vec<_> = review["rows"].as_array().unwrap().iter().filter(|row| row["change"] == "removed").collect();
+        // Only a rule that limits something says why its removal matters.
+        assert!(removed.iter().all(|row| row["reason"].is_string() == limits), "{review}");
+        assert_eq!(removed.len(), usize::from(limits), "{review}");
         import(&mut session, &missing, json!({"remove_missing":true,"apply_looser_limits":true}));
         assert!(session.project().unwrap().design_rules().is_empty());
     }

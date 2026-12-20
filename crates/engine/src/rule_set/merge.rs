@@ -331,14 +331,16 @@ pub(super) fn rule(mut record: Recorder, current: &Rule, file: &ScopedRule) -> R
 }
 
 /// Decide about a scoped rule the file does not have, when missing rules are to be removed.
-/// Returns whether it stays: one that limits something does, unless looser limits are applied.
+/// Returns whether it stays: one that limits something does, unless looser limits are applied. Only
+/// the row of a rule that limits something gives a reason.
 pub(super) fn keep_missing_rule(mut record: Recorder, current: &Rule) -> bool {
     let rule = json!(ScopedRule::of(current));
     let keep = is_limit(current) && !record.loosen;
     if keep {
         record.push(Change::Kept, None, rule.clone(), rule, Some("The file does not have this rule.".into()));
     } else {
-        record.push(Change::Removed, None, rule, Value::Null, None);
+        let reason = is_limit(current).then(|| "The file does not have this rule.".to_owned());
+        record.push(Change::Removed, None, rule, Value::Null, reason);
     }
     keep
 }
