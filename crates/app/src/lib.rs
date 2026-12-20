@@ -4302,7 +4302,8 @@ impl PcbApp {
     /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
     /// An edit that leaves a named net unlabelled shows its `net_names_lost` status warning.
     #[cfg(not(target_arch = "wasm32"))]
-    fn run_live_request(&mut self, ctx: &egui::Context, mut request: live_control::Request) {
+    fn run_live_request(&mut self, ctx: &egui::Context, request: live_control::Request) {
+        let Some(mut request) = self.handle_check_job(ctx, request, false) else { return };
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;

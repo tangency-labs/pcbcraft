@@ -16,7 +16,8 @@ user and developer guides locally.
 | Simulate a circuit | [Simulate a schematic](schematic/simulation.md) · [Simulation library](../libraries/simulation/README.md) |
 | Edit a PCB | [PCB layout workflow](pcb-layout-workflow.md) and [Editor guide](editor-guide.md), with current limits in [Capabilities](capabilities.md) |
 | Check a board or write outputs in CI | [Checks and outputs from the command line](automation/command-line-checks.md) |
-| Connect an AI agent | [Assistant and MCP](mcp.md) · [Headless MCP](automation/headless-mcp.md) · [UI automation](automation/ui-automation.md) |
+| Merge two edited copies of a project, from Git or by hand | [Merge two copies of a project](automation/command-line-merge.md) |
+| Connect an AI agent | [Assistant and MCP](mcp.md) ([paged inspection](mcp.md#inspecting-large-projects)) · [Headless MCP](automation/headless-mcp.md) · [Cancellable design checks](mcp.md#design-check-progress-and-cancellation) · [UI automation](automation/ui-automation.md) |
 | Share a schematic as a PDF | [Schematic PDF](manufacturing/schematic-pdf.md) |
 | Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Bare-board test netlist](manufacturing/test-netlist.md) · [IPC-2581 export](manufacturing/ipc-2581.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) · [Check a package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic) · [Fabrication drawing](manufacturing/fabrication-drawing.md) · [Assembly drawings](manufacturing/assembly-drawings.md) · [DXF export](manufacturing/dxf-export.md) · [Check against a fabrication profile](manufacturing/fabrication-profile-check.md) |
 | Contribute code or documentation | [Contributing](../CONTRIBUTING.md), [agent instructions](../AGENTS.md) and [Vision](../VISION.md) |

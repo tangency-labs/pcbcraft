@@ -145,7 +145,6 @@ fn a_dimension_on_a_slanted_edge_cannot_drive() {
 #[test]
 fn a_slanted_edge_witness_saves_as_its_own_board_format() {
     let mut s = fixture(false);
-    let plain = board_format(&s);
     turn(&mut s, 1, 30);
     let turned = board_format(&s);
     let point = pick(&mut s, 0, "fp.origin", None);
@@ -169,8 +168,9 @@ fn a_slanted_edge_witness_saves_as_its_own_board_format() {
     let square_edge = pick(&mut s, 2, "pad.edge", Some("1"));
     let square = add(&mut s, "point_edge", point, square_edge);
     let mut axis_only = bytes(&s);
-    assert_eq!(board_format(&s), plain);
-    let text = String::from_utf8(axis_only[&path].clone()).unwrap().replacen(plain.as_str().unwrap(), "pcbcraft-board/87", 1);
+    let reference = crate::persistence::RELATIONS_BOARD_FORMAT;
+    assert_eq!(board_format(&s), reference);
+    let text = String::from_utf8(axis_only[&path].clone()).unwrap().replacen(reference, "pcbcraft-board/87", 1);
     axis_only.insert(path.clone(), text.into_bytes());
     let error = decode_documents(&axis_only).err().unwrap();
     assert!(error.contains("pcbcraft-board/87 requires one"), "{error}");

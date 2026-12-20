@@ -697,6 +697,16 @@ fn a_format_placement_columns_is_refused_by_a_reader_up_to_80() {
     assert_eq!(DECOUPLING_PROJECT_FORMAT, "pcbcraft-project/80");
     let refused = refuse_newer_format(ENTRY_POINT, &format, DECOUPLING_PROJECT_FORMAT).unwrap_err();
     assert_eq!(refused, newer(ENTRY_POINT, PLACEMENT_COLUMNS_PROJECT_FORMAT, DECOUPLING_PROJECT_FORMAT));
+
+    // Project merge and folder ownership share the same flag rule for this format.
+    assert!(!super::documents::project_owns_simulation_setup(&saved[ENTRY_POINT]));
+    let target = s.project().unwrap().sheet_target();
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":target.id(), "configuration":{"playback_speed":2.0}}));
+    let with_setup = documents(&s);
+    assert_eq!(document_format(&with_setup[ENTRY_POINT]).unwrap(), PLACEMENT_COLUMNS_PROJECT_FORMAT);
+    assert!(super::documents::project_owns_simulation_setup(&with_setup[ENTRY_POINT]));
+    assert!(with_setup.contains_key(SIMULATION_SETUP_PATH));
+    decode_documents(&with_setup).unwrap();
 }
 
 /// The refusal for a document written by a newer release, naming the found and newest formats.
@@ -720,7 +730,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => super::documents::PLACEMENT_COLUMNS_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::HATCHED_ZONE_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::RELATIONS_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -755,7 +765,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::HATCHED_ZONE_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::RELATIONS_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
