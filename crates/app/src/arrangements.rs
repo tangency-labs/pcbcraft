@@ -13,7 +13,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub(super) const STORAGE_KEY: &str = "pcbcraft.project_arrangements";
+pub(super) const STORAGE_KEY: &str = "pcbcraft.project_arrangements.v2";
+const LEGACY_STORAGE_KEY: &str = "pcbcraft.project_arrangements";
+
+/// Older editors reject unknown panel fields. Import their layouts without overwriting them.
+pub(super) fn load(storage: &dyn eframe::Storage) -> Arrangements {
+    Arrangements::from_storage(storage.get_string(STORAGE_KEY).or_else(|| storage.get_string(LEGACY_STORAGE_KEY)))
+}
+
 const MAX_STORAGE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]

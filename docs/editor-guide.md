@@ -739,6 +739,10 @@ to give the others more room. Positions belong to the view,
 survive split and detached layouts, and are kept in local project arrangements.
 Floating panels leave the canvas heading, count and zoom toolbar in place.
 Fit still accounts for floating panels when framing the design.
+
+PCBcraft imports arrangements from earlier versions on first use and saves a separate
+copy. If you switch back to an older version, it keeps its original layouts. Later
+changes in either version stay with that version.
 **Preferences → Appearance → Panel style** chooses whether the ribbon, Browser
 and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking

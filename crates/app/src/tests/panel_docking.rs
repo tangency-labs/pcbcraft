@@ -139,6 +139,7 @@ fn contextual_card_menus_and_live_docking_preserve_document_state() {
         &h.state().views.active.panels,
         [true, true, true, false, false, false, false],
         false,
+        0.,
     );
     assert!(slots[LAYERS].bottom() <= slots[PROPERTIES].top());
     assert!(slots[PROPERTIES].bottom() <= slots[FILTERS].top());
@@ -733,4 +734,46 @@ fn floating_panels_do_not_reposition_board_labels_or_navigation() {
         }
         baseline = Some(now);
     }
+}
+
+#[test]
+fn board_verification_follows_each_right_docked_card() {
+    use crate::workspace_panels::{BROWSER, POURS};
+    for style in [PanelStyle::Compact, PanelStyle::Floating] {
+        for (index, label) in [(BROWSER, "Move Browser"), (LAYERS, "Move Layers"), (POURS, "Move Pour Inspector")] {
+            let mut h = fixture(true);
+            let app = h.state_mut();
+            app.preferences.panel_style = style;
+            app.browser.open = index == BROWSER;
+            let v = &mut app.views.active;
+            v.board.properties_panel_hidden = true;
+            v.filters_open = false;
+            v.board.drc.open = true;
+            v.board.pour_inspector.open = index == POURS;
+            v.panels[index].set_position(Position::Right, None);
+            h.run();
+            let card = card_rect(&h, label);
+            let drc = card_rect(&h, "Collapse DRC");
+            assert!(drc.top() >= card.bottom() - 0.5, "{label}: {card:?} {drc:?}");
+        }
+    }
+}
+
+#[test]
+fn saving_new_panel_layouts_preserves_the_legacy_arrangement_store() {
+    use eframe::{App, Storage};
+    let mut storage = MemoryStorage::default();
+    let legacy = "pcbcraft.project_arrangements";
+    let original = r#"{"version":1,"projects":{"legacy":{}}}"#;
+    storage.set_string(legacy, original.to_owned());
+    let mut app = PcbApp { arrangements: crate::arrangements::load(&storage), ..Default::default() };
+    assert!(app.arrangements.storage_text().unwrap().contains("legacy"));
+    app.save(&mut storage);
+    assert_eq!(storage.get_string(legacy).as_deref(), Some(original));
+    assert!(storage.get_string(crate::arrangements::STORAGE_KEY).is_some());
+    storage.set_string(legacy, "bad".into());
+    assert!(crate::arrangements::load(&storage).storage_text().unwrap().contains("legacy"));
+    storage.set_string(crate::arrangements::STORAGE_KEY, "bad".into());
+    storage.set_string(legacy, original.into());
+    assert!(crate::arrangements::load(&storage).storage_text().is_none());
 }

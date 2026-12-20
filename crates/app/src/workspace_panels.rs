@@ -116,6 +116,10 @@ pub(super) fn above(panels: &[Panel; PANEL_COUNT], index: usize, drawn: &[Rect; 
     before.into_iter().map(|i| on_side(panels, i, side, drawn[i])).collect()
 }
 
+/// On wide boards the verification results can sit beside the dock without squeezing Properties.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const WIDE_VERIFICATION: f32 = 1200.;
+
 /// Split edge slots between visible cards, keeping filters at the bottom and Browser above
 /// cards docked on its edge. Floating cards consume no dock slot and clamp against the full host instead.
 pub(super) fn areas(
@@ -124,6 +128,7 @@ pub(super) fn areas(
     panels: &[Panel; PANEL_COUNT],
     visible: [bool; PANEL_COUNT - 1],
     schematic: bool,
+    reserve_right: f32,
 ) -> [Rect; PANEL_COUNT] {
     let mut result = [canvas; PANEL_COUNT];
     for side in [Position::Left, Position::Right] {
@@ -139,7 +144,8 @@ pub(super) fn areas(
         } else {
             canvas.top()
         };
-        let height = (canvas.bottom() - top).max(0.0);
+        let bottom = if side == Position::Right { canvas.bottom() - reserve_right } else { canvas.bottom() };
+        let height = (bottom - top).max(0.0);
         let filters = members.contains(&FILTERS);
         // Budget the bottom dock first so unused space goes to the final auto-sizing
         // card above it. In a crowded column filters scroll along with the other cards.
@@ -159,7 +165,7 @@ pub(super) fn areas(
             y += each;
         }
         if filters {
-            result[FILTERS] = Rect::from_min_max(egui::pos2(canvas.left(), canvas.bottom() - filter_height), canvas.max);
+            result[FILTERS] = Rect::from_min_max(egui::pos2(canvas.left(), bottom - filter_height), egui::pos2(canvas.right(), bottom));
         }
     }
     result
@@ -337,13 +343,13 @@ mod tests {
     #[test]
     fn filters_leave_room_for_inspector_bodies_in_a_crowded_column() {
         let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1280., 600.));
-        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, true, true, false, true, true, true], false);
+        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, true, true, false, true, true, true], false, 0.);
         for id in [PROPERTIES, NETS, COMMENTS, POURS, FILTERS] {
             assert_eq!(slots[id].height(), 120.);
         }
         assert_eq!(slots[POURS].bottom(), slots[FILTERS].top());
         assert_eq!(slots[FILTERS].bottom(), canvas.bottom());
-        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, false, true, false, false, false, false], false);
+        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, false, true, false, false, false, false], false, 0.);
         assert_eq!(slots[FILTERS].height(), pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT);
     }
 

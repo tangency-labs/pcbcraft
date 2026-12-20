@@ -4718,7 +4718,7 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     }
 
     // Collapse via named header handle: header target stays live while collapsed, body hides.
-    click_handle(&mut h, &collapse);
+    click_handle(&mut h, &format!("{prefix}collapse"));
     assert!(h.state().views.active.board.pour_inspector.collapsed);
     let collapsed = list_handles(&mut h);
     assert!(

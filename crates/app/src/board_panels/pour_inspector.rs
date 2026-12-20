@@ -460,7 +460,9 @@ impl State {
         let mut center_request = None;
         let (rect, toggle, header_close) = ui
             .add_enabled_ui(enabled, |ui| {
-                panel.show_resizable(ui, Id::unique(("pour_inspector", view_id.0)), "Pour Inspector", canvas, dock, self.collapsed, width, |ui| {
+                let id = Id::unique(("pour_inspector", view_id.0));
+                let alias = format!("{scope}:collapse");
+                panel.show_resizable_with_alias(ui, id, "Pour Inspector", canvas, dock, self.collapsed, width, Some(&alias), |ui| {
                     if self.rows.is_empty() {
                         ui.label(shell::dim("No copper pours on this board."));
                     } else {

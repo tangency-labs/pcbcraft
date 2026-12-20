@@ -1868,6 +1868,7 @@ impl PcbApp {
                     &slot_panels,
                     [false, self.properties_open, self.views.active.filters_open, false, self.net_inspector.open, self.comments.open, false],
                     true,
+                    0.,
                 )
             },
             |drawn| drawn.slots,
@@ -1948,20 +1949,25 @@ impl PcbApp {
         } else {
             Rect::NOTHING
         };
+        cards[crate::workspace_panels::BROWSER] = covered[0];
+        cards[crate::workspace_panels::FILTERS] = filters_rect;
+
         #[cfg(not(target_arch = "wasm32"))]
         let mut reference_focus = None;
         #[cfg(not(target_arch = "wasm32"))]
         let mut compare_focus = None;
         if board && board_panel.is_some() {
-            use crate::workspace_panels::{COMMENTS, FILTERS, NETS, POURS, PROPERTIES, ROUTER, follow, on_side};
             use pcbcraft_chrome::workspace::panels::Position;
-            // The DRC card floats on the right below Properties and the right-docked cards, leaving them clear.
             let mut drc_area = area;
-            let right = [ROUTER, NETS, COMMENTS, POURS].map(|i| on_side(&self.views.active.panels, i, Position::Right, cards[i]).bottom());
-            let bottom = right.into_iter().fold(cards[PROPERTIES].bottom(), f32::max);
-            drc_area.min.y = drc_area.min.y.max(bottom + if compact { 0. } else { 8. });
-            // In Compact it also follows a right-docked Selection filters card instead of overlapping it.
-            let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
+            let bottom = slot_panels
+                .iter()
+                .zip(cards)
+                .filter(|(panel, rect)| panel.position() == Position::Right && rect.is_positive())
+                .map(|(_, rect)| rect.bottom())
+                .reduce(f32::max);
+            if let Some(bottom) = bottom {
+                drc_area.min.y = bottom + if compact { 0. } else { 8. };
+            }
             let target = self.views.active.board.target;
             let view = self.views.active.id();
             if self.views.active.board.drc.refresh_hidden_layers_hint(
@@ -1996,12 +2002,20 @@ impl PcbApp {
             }
             covered.push(self.views.active.board.drc.rect);
             #[cfg(not(target_arch = "wasm32"))]
+            let verification_area = if area.width() >= crate::workspace_panels::WIDE_VERIFICATION
+                && (self.views.active.board.reference_check.open || self.views.active.board.compare.open)
+            {
+                workspace::catalog::uncovered(area, &covered)
+            } else {
+                drc_area
+            };
+            #[cfg(not(target_arch = "wasm32"))]
             if self.views.active.board.reference_check.open
                 && let Some(board) = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target))
             {
                 let selection = Self::reference_check_selection(&self.views.active, board);
                 if let Some(location) =
-                    self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, selection, self.preferences.units)
+                    self.views.active.board.reference_check.show(ui, verification_area, &self.session, board, selection, self.preferences.units)
                 {
                     self.views.active.board.set_layer(&location.layer.to_string(), true, Some(true));
                     reference_focus = Some((self.views.active.id(), location.frame_bounds_nm(board)));
@@ -2011,7 +2025,7 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if self.views.active.board.compare.open {
-                compare_focus = self.compare_card(ui, drc_area).map(|bounds| (self.views.active.id(), bounds));
+                compare_focus = self.compare_card(ui, verification_area).map(|bounds| (self.views.active.id(), bounds));
                 covered.extend(self.views.active.board.compare.rect);
             }
 
@@ -2041,8 +2055,6 @@ impl PcbApp {
             covered.push(self.simulation_controls(ui, simulation_area));
         }
         // Floating cards still block canvas input and Fit, but never anchor canvas controls.
-        cards[crate::workspace_panels::BROWSER] = covered[0];
-        cards[crate::workspace_panels::FILTERS] = filters_rect;
         let docked = crate::workspace_panels::docked_cards(&slot_panels, &cards);
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {

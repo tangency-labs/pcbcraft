@@ -866,7 +866,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             home_open_path: None,
             properties_open: true,
-            arrangements: arrangements::Arrangements::from_storage(cc.storage.and_then(|storage| storage.get_string(arrangements::STORAGE_KEY))),
+            arrangements: cc.storage.map(arrangements::load).unwrap_or_default(),
             preferences,
             keymap,
             library_preferences: placement_filters::Settings::parse(cc.storage.and_then(|s| s.get_string(placement_filters::STORAGE_KEY))),

@@ -70,13 +70,12 @@ fn relayout(ctx: &egui::Context) {
 
 /// How a card takes its size from its slot and the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CardKind {
+enum CardKind<'a> {
     /// Fixed width; docked cards fill the slot's height, floating ones fit their content.
     Contextual,
     Dismissible,
     /// The user resizes it: floating in both directions, docked in width only.
-    Resizable,
-    Browser(u64),
+    Resizable(Option<&'a str>),
     /// Fills an exact workspace column when docked; resizable when floating.
     Slot,
 }
@@ -338,7 +337,24 @@ impl Panel {
         width: f32,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable, |_| {}, add)
+        self.show_resizable_with_alias(ui, id, title, canvas, dock, collapsed, width, None, add)
+    }
+
+    /// Publish an existing view-specific collapse handle alongside the shared panel handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_resizable_with_alias(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        title: &str,
+        canvas: Rect,
+        dock: Rect,
+        collapsed: bool,
+        width: f32,
+        collapse_alias: Option<&str>,
+        add: impl FnOnce(&mut Ui),
+    ) -> (Rect, bool, bool) {
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable(collapse_alias), |_| {}, add)
     }
 
     /// Browser keeps its view-specific collapse handle alongside the standard panel controls.
@@ -353,7 +369,19 @@ impl Panel {
         collapsed: bool,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, "Browser", canvas, dock, collapsed, card_width(canvas, false), 0.0, CardKind::Browser(view), |_| {}, add)
+        self.show_card(
+            ui,
+            id,
+            "Browser",
+            canvas,
+            dock,
+            collapsed,
+            card_width(canvas, false),
+            0.0,
+            CardKind::Resizable(Some(&format!("browser:{view}:collapse"))),
+            |_| {},
+            add,
+        )
     }
 
     /// The dock height this card needs to show all of its content, as measured when it was last
@@ -433,12 +461,12 @@ impl Panel {
         collapsed: bool,
         width: f32,
         toolbar_min_height: f32,
-        kind: CardKind,
+        kind: CardKind<'_>,
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
         let slot = kind == CardKind::Slot;
-        let inspector = matches!(kind, CardKind::Resizable | CardKind::Browser(_));
+        let inspector = matches!(kind, CardKind::Resizable(_));
         let resizable = inspector || slot;
         let dismissible = inspector || kind == CardKind::Dismissible;
         let mut close = false;
@@ -491,7 +519,7 @@ impl Panel {
         } else {
             pos2(if self.state.position == Position::Left { area.left() + gap } else { area.right() - width - gap }, area.top() + gap)
         };
-        let visible_height = if resizable && floating {
+        let visible_height = if resizable && floating && !collapsed {
             height
         } else if compact {
             margins.y + FLOATING_HEADER
@@ -583,8 +611,8 @@ impl Panel {
                         let label = format!("{} {title}", if collapsed { "Expand" } else { "Collapse" });
                         let response = solidcraft_ui_kit::panel_host_disclosure(ui, id, rect, &label, ui.is_enabled(), collapsed, true);
                         crate::automation::publish(ui, &response, format!("{scope}:collapse"));
-                        if let CardKind::Browser(view) = kind {
-                            crate::automation::publish(ui, &response, format!("browser:{view}:collapse"));
+                        if let CardKind::Resizable(Some(alias)) = kind {
+                            crate::automation::publish(ui, &response, alias.to_owned());
                         }
                         collapse = response.clicked();
                         if dismissible {
@@ -723,13 +751,13 @@ mod tests {
         ctx.enable_accesskit();
         let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1200., 900.));
         let dock = Rect::from_min_max(pos2(0., 100.), pos2(1200., 700.));
-        let show = |panel: &mut Panel| {
+        let show = |panel: &mut Panel, collapsed| {
             let (mut rect, mut labels) = (Rect::NOTHING, Vec::new());
             for _ in 0..3 {
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     PanelStyle::Compact.publish(ui.ctx());
                     rect = panel
-                        .show_resizable(ui, Id::unique("resizable card"), "Card", canvas, dock, false, 260., |ui| {
+                        .show_resizable(ui, Id::unique("resizable card"), "Card", canvas, dock, collapsed, 260., |ui| {
                             ui.label("body");
                         })
                         .0;
@@ -747,23 +775,28 @@ mod tests {
         let has = |labels: &[String], label: &str| labels.iter().any(|l| l == label);
 
         let mut panel = Panel::new(Position::Right);
-        let (rect, labels) = show(&mut panel);
+        let (rect, labels) = show(&mut panel, false);
         assert!((rect.width() - 260.).abs() <= 1., "the default width applies until resized: {rect:?}");
         assert!(rect.top() >= dock.top() - 0.5 && rect.bottom() <= dock.bottom() + 0.5, "{rect:?} stays in {dock:?}");
         assert!(has(&labels, "Resize Card width from left"), "{labels:?}");
         assert!(!has(&labels, "Resize Card height") && !has(&labels, "Resize Card width"), "{labels:?}");
 
         panel = Panel::from_state(PanelState { position: Position::Right, at: None, size: Some([400., 300.]) });
-        let (rect, _) = show(&mut panel);
+        let (rect, _) = show(&mut panel, false);
         assert!((rect.width() - 400.).abs() <= 1., "a docked card keeps its own width: {rect:?}");
         assert!((rect.right() - dock.right()).abs() <= FLOATING_GAP + 0.5, "{rect:?} stays on the right edge");
 
         panel = Panel::from_state(PanelState { position: Position::Floating, at: Some([100., 50.]), size: Some([420., 500.]) });
-        let (rect, labels) = show(&mut panel);
+        let (rect, labels) = show(&mut panel, false);
         assert!((rect.width() - 420.).abs() <= 1. && (rect.height() - 500.).abs() <= 1., "floating keeps its size: {rect:?}");
         assert!((panel.resizable_height(canvas, dock) - 500.).abs() <= 0.5);
         for label in ["Resize Card width from left", "Resize Card width", "Resize Card height"] {
             assert!(has(&labels, label), "{label} in {labels:?}");
         }
+        panel.set_position(Position::Floating, Some([100., 700.]));
+        let (header, _) = show(&mut panel, true);
+        assert!((header.top() - 700.).abs() <= 1., "{header:?}");
+        let (expanded, _) = show(&mut panel, false);
+        assert!(expanded.bottom() <= canvas.bottom() && (expanded.height() - 500.).abs() <= 1., "{expanded:?}");
     }
 }

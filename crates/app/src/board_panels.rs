@@ -114,6 +114,15 @@ impl PcbApp {
             state.browser_collapsed = !state.browser_collapsed;
         }
         let slot_panels = self.views.active.panels.clone();
+        // DRC, Reference Copper and Compare Boards share the space below the right dock.
+        let reserve = if state.drc.open { (area.height() / 3.).min(280.) } else { 0. };
+        // Reference Copper has layer and net selectors above its scrollable findings.
+        #[cfg(not(target_arch = "wasm32"))]
+        let reserve = if (state.reference_check.open || state.compare.open) && area.width() < crate::workspace_panels::WIDE_VERIFICATION {
+            (area.height() / 2.).min(520.)
+        } else {
+            reserve
+        };
         let slots = crate::workspace_panels::areas(
             area,
             browser,
@@ -128,6 +137,7 @@ impl PcbApp {
                 state.pour_inspector.open,
             ],
             false,
+            reserve,
         );
         let mut cards = [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT];
         let compact = self.preferences.panel_style == workspace::PanelStyle::Compact;

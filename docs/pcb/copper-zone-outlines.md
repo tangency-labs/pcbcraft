@@ -445,7 +445,7 @@ temporarily shown. Stepping to another pour or closing the inspector clears that
 changing layer visibility or the board.
 
 The Pour Inspector has its own panel, so Properties stays visible while it is open. It docks on
-the right below the other side panels by default, and can dock left or float. Drag its edge to
+the right above Selection filters by default, and can dock left or float. Drag its edge to
 make it wider, or float it and drag its edges to resize it; the overview grows with the panel.
 
 ### Fill geometry

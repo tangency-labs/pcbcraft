@@ -266,7 +266,8 @@ Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
 Browser uses these controls and retains `browser:VIEW_ID:collapse` for compatibility.
 Net Inspector, Comments and Pour Inspector use these too. Pour Inspector
-collapses through `panel:Pour Inspector:collapse` and keeps its rows, overview
+collapses through `panel:Pour Inspector:collapse` or the legacy
+`pour_inspector:VIEW_ID:collapse` handle and keeps its rows, overview
 and close under `pour_inspector:VIEW_ID:`. Resizable panels add `:expand` and
 `:reset_size` to the Position menu where they apply.
 Wire appearance and bulk class edits use `net_properties:VIEW_ID:` followed
