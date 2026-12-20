@@ -183,7 +183,7 @@ fn install_library(session: &mut Session) -> Result<String> {
     for model in &MODELS {
         let [x_nm, y_nm, z_nm] = model.offset_nm;
         part["packages"][model.package]["model"] = json!({"kind":"library","definition":{"library":LIBRARY,"id":model.id,"revision":1},
-            "alignment":{"offset":{"x_nm":x_nm,"y_nm":y_nm,"z_nm":z_nm},"rotation_mdeg":{"x":0,"y":0,"z":0}}});
+            "alignment":{"offset":{"x_nm":x_nm,"y_nm":y_nm,"z_nm":z_nm}}});
         documents.insert(
             format!("models/{}.json", model.id),
             json!({"format":"pcbcraft-model/1","library":LIBRARY,"id":model.id,"revision":1,"name":model.name,"license":"CC0-1.0",
