@@ -677,6 +677,10 @@ smallest track, drill, annular ring and clearance with their location and
 objects. `format` (`csv` or `json`) adds the report as file text; see
 [Board statistics](pcb/board-statistics.md).
 
+`pcb.board_mass` estimates the mass of the bare board, its parts and the
+assembled board for Base or one assembly variant. Parts without a mass are
+listed and mark the total incomplete; see [Board mass](pcb/board-mass.md).
+
 `pcb.measure_routes` reports one addressed net's routed length: total and per
 copper layer, track, arc and via counts, and via barrel lengths per layer pair
 from the stackup. Given `from` and `to` pads of the net, it also reports the

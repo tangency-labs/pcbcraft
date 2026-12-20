@@ -368,6 +368,7 @@ fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
         items,
         clearance: None,
         nets: Vec::new(),
+        measure: None,
     }
 }
 
@@ -478,7 +479,15 @@ fn compare(opening: &Shape, clearance: f64, side: usize, ink: &str, stroke: &Con
     listed.insert(Arc::clone(&opening.item));
     let face = if side == 0 { "Front" } else { "Back" };
     let message = format!("{face} silkscreen to solder-mask opening: {:.3} mm, required {:.3} mm", gap.max(0.) * 1e-6, clearance * 1e-6);
-    Some(Violation { kind: Kind::SilkscreenClearance, message, at, items, clearance: None, nets: Vec::new() })
+    Some(Violation {
+        kind: Kind::SilkscreenClearance,
+        message,
+        at,
+        items,
+        clearance: None,
+        nets: Vec::new(),
+        measure: Some(super::Measure::new(gap, clearance.round() as i64)),
+    })
 }
 
 #[cfg(test)]

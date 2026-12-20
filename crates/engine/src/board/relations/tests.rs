@@ -566,9 +566,19 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
         assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 96 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/97"));
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/98"));
             assert!(decode(&raised).unwrap_err().contains("newer"));
         }
+        // The waiver format keeps reference dimensions, and is written ahead of format 96.
+        let waived = edited(&docs, &|board| {
+            board["format"] = json!("pcbcraft-board/97");
+            board["waivers"] = json!([{"id":Uuid::from_u128(7),"kind":"courtyard_overlap","items":["footprint-1","footprint-2"],"at":{"x_nm":0,"y_nm":0},"reason":"Agreed"}]);
+        });
+        let project = decode(&waived).unwrap();
+        assert!(project.board.relations.is_some() && project.board.waivers.len() == 1);
+        let saved = encode_documents(project).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&saved[&path]).unwrap()["format"], "pcbcraft-board/97");
+        assert_eq!(decode(&saved).unwrap().board.relations, s.project().unwrap().board.relations);
     }
 }
 
@@ -2255,6 +2265,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 } else {
                     assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
                 }
+            }
+            // Optional recorded pointer samples for trace-mode routing; shares the `previous`
+            // path schema, and omission keeps ordinary walkaround/shove planning.
+            board::route::PLAN_ROUTE => {
+                assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
             }
             _ => {}
         }

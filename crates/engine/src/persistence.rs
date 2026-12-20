@@ -174,10 +174,19 @@ struct Document {
     #[serde(default, deserialize_with = "present")]
     numeric_id_high_water: Option<u64>,
     /// One saved copy per definition the components use: a symbol file plus its `library`.
+    #[serde(deserialize_with = "read_inline_symbol_json")]
     symbol_definitions: Vec<serde_json::Value>,
     components: Vec<ComponentRecord<'static>>,
     sheet: Sheet,
     board: Option<BoardRecords>,
+}
+
+/// Apply the pinned symbol JSON checks to original bytes in historical inline projects too.
+fn read_inline_symbol_json<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error> {
+    Vec::<&serde_json::value::RawValue>::deserialize(deserializer)?
+        .into_iter()
+        .map(|raw| crate::library::parse_symbol_json(raw.get().as_bytes()).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 /// A format 2 or 3 document, which named starter definitions without saving copies; read only
