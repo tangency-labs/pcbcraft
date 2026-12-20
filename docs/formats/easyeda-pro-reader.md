@@ -75,7 +75,7 @@ retain their counter-clockwise positive convention.
 - **Routed copper**: board `LINE` records on copper become native tracks; two-point
   board `ARC` records with `DOT` geometry are parsed and copper arcs are refused
   because this slice does not preserve full circular copper routing; `VIA` records
-  become through vias. Net names become native local-net rows for pads, tracks and
+  become through vias (no layer span). Net names become native local-net rows for pads, tracks and
   vias.
 - **Outline and artwork**: board `POLY` `BOARD_OUTLINE`/layer-11 paths and `BOARD`
   polygon paths become native Board Outline drawings. Board lines and polylines

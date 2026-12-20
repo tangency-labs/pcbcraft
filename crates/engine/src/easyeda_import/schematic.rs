@@ -713,23 +713,18 @@ type LostName = (String, String, Vec<Point>);
 /// (starting with `$`) are never refused. A page with an unusable coordinate reports nothing
 /// here: that is refused with its own reason.
 ///
-/// Only the wire that import draws counts: diagonal pieces and pieces inside one of `removed`
+/// Only the wire that import draws counts: diagonal pieces and the pieces in `removed`
 /// (source-space segments left out because a pin sits on their middle) are ignored, so a run
 /// they used to join is labeled on each side.
 fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>, removed: &[(Point, Point)]) -> Vec<LostName> {
-    let inside = |(a, b): &(Point, Point), (p, q): &(Point, Point)| {
-        let between = |v: i64, s: i64, t: i64| v >= s.min(t) && v <= s.max(t);
-        let on = |point: &Point| {
-            (p.x_nm == q.x_nm && p.x_nm == point.x_nm && between(point.y_nm, p.y_nm, q.y_nm))
-                || (p.y_nm == q.y_nm && p.y_nm == point.y_nm && between(point.x_nm, p.x_nm, q.x_nm))
-        };
-        on(a) && on(b)
-    };
     // The drawn form of a source piece, or none when import leaves it out.
     let drawn = |a: &(f64, f64), b: &(f64, f64)| -> Option<Result<(Point, Point), ()>> {
         let (Ok(a), Ok(b)) = (point_of(a.0, a.1, (0, 0)), point_of(b.0, b.1, (0, 0))) else { return Some(Err(())) };
         let piece = (a, b);
-        (!(a.x_nm != b.x_nm && a.y_nm != b.y_nm) && !removed.iter().any(|segment| inside(&piece, segment))).then_some(Ok(piece))
+        // A removed segment is one source piece, ordered from its lesser end; a piece that only
+        // lies inside it is still drawn.
+        let ordered = if a < b { (a, b) } else { (b, a) };
+        (!(a.x_nm != b.x_nm && a.y_nm != b.y_nm) && !removed.contains(&ordered)).then_some(Ok(piece))
     };
     let mut polylines: Vec<Vec<Point>> = Vec::new();
     for wire in &page.wires {
@@ -1317,13 +1312,24 @@ fn wire_page(
     // wire through it is left out rather than joined to it. The check uses the native terminal
     // positions.
     let mut joined: BTreeSet<usize> = BTreeSet::new();
+    // Segments indexed by their line, so each pin looks only at the segments on its own row and
+    // column rather than at every segment of the page.
+    let mut on_row: BTreeMap<i64, Vec<(i64, i64, usize)>> = BTreeMap::new();
+    let mut on_column: BTreeMap<i64, Vec<(i64, i64, usize)>> = BTreeMap::new();
+    for (index, (a, b)) in segments.iter().enumerate() {
+        if a.y_nm == b.y_nm {
+            on_row.entry(a.y_nm).or_default().push((a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm), index));
+        } else if a.x_nm == b.x_nm {
+            on_column.entry(a.x_nm).or_default().push((a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm), index));
+        }
+    }
     for (at, here) in &pins_at {
-        let inside = |(a, b): &(Point, Point)| {
-            let between = |v: i64, p: i64, q: i64| v > p.min(q) && v < p.max(q);
-            (a.x_nm == b.x_nm && a.x_nm == at.x_nm && between(at.y_nm, a.y_nm, b.y_nm))
-                || (a.y_nm == b.y_nm && a.y_nm == at.y_nm && between(at.x_nm, a.x_nm, b.x_nm))
+        let through = |lines: &BTreeMap<i64, Vec<(i64, i64, usize)>>, line: i64, along: i64| -> Vec<usize> {
+            lines.get(&line).into_iter().flatten().filter(|(low, high, _)| along > *low && along < *high).map(|(_, _, index)| *index).collect()
         };
-        if !ends.contains(at) && segments.iter().any(inside) {
+        let mut crossed = through(&on_row, at.y_nm, at.x_nm);
+        crossed.extend(through(&on_column, at.x_nm, at.y_nm));
+        if !ends.contains(at) && !crossed.is_empty() {
             let what = if here.iter().any(|(_, _, power)| *power) { "a power or net port" } else { "a pin" };
             refusals.skip(format!(
                 "page {:?}: {what} at ({:.2}, {:.2}) mm sits on the middle of a wire, which would join it to that wire; the wire through it is left out",
@@ -1331,7 +1337,7 @@ fn wire_page(
                 at.x_nm as f64 / 1e6,
                 at.y_nm as f64 / 1e6
             ));
-            joined.extend(segments.iter().enumerate().filter(|(_, segment)| inside(segment)).map(|(index, _)| index));
+            joined.extend(crossed);
         }
     }
     let mut removed: Vec<(Point, Point)> = Vec::new();
@@ -2077,6 +2083,30 @@ mod tests {
         ));
         let report = outcome(import_standalone("Demo", &text));
         assert!(report.contains("middle of a wire") && !report.contains("local net labels (1x)") && report.contains("SIG"), "{report}");
+    }
+
+    #[test]
+    fn a_named_wire_cut_by_a_pin_on_one_piece_is_labeled_on_both_runs() {
+        // Three collinear SIG pieces; an ordinary pin sits on the middle of the second, so only
+        // that piece is left out and each remaining run is labeled.
+        let text = page(concat!(
+            r#"{"type":"COMPONENT","ticket":70,"id":"c3"}||{"partId":"R.1","x":310,"y":300,"rotation":0,"isMirror":false}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":71,"id":"c3s"}||{"parentId":"c3","key":"Symbol","value":"sym-res"}|"#,
+            "\n",
+            r#"{"type":"WIRE","ticket":72,"id":"w7"}||{}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":73,"id":"w7n"}||{"parentId":"w7","key":"NET","value":"SIG"}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":74,"id":"l7"}||{"lineGroup":"w7","startX":300,"startY":300,"endX":320,"endY":300}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":75,"id":"l8"}||{"lineGroup":"w7","startX":320,"startY":300,"endX":340,"endY":300}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":76,"id":"l9"}||{"lineGroup":"w7","startX":340,"startY":300,"endX":360,"endY":300}|"#,
+            "\n",
+        ));
+        let report = outcome(import_standalone("Demo", &text));
+        assert!(report.contains("local net labels (2x)"), "{report}");
     }
 
     #[test]

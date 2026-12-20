@@ -740,13 +740,12 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
                         refusals.skip(format!(
                             "component {designator:?}: pad {native_number} has conflicting nets {previous:?} and {net_name:?}; neither is assigned"
                         ));
-                        local_pad_nets.retain(|(id, number, _)| !(*id == next_id && *number == native_number));
+                        assigned_pad_nets.remove(&(next_id, native_number.clone()));
                         disputed_pads.insert((next_id, native_number));
                     }
                     continue;
                 }
-                assigned_pad_nets.insert((next_id, native_number.clone()), net_name.clone());
-                local_pad_nets.push((next_id, native_number, net_name.clone()));
+                assigned_pad_nets.insert((next_id, native_number), net_name.clone());
             }
         }
         // Convert opposite-side footprint silkscreen (EasyEDA layer 4) to board drawings.
@@ -793,6 +792,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
             }
         }
     }
+
+    // The assignments that no conflict withdrew become the board-local pad nets.
+    local_pad_nets.extend(assigned_pad_nets.iter().map(|((footprint, pad), net)| (*footprint, pad.clone(), net.clone())));
 
     // A net assignment for a component that does not exist would otherwise vanish silently.
     let placed_components: BTreeSet<&str> = board_doc.components.iter().map(|component| component.id.as_str()).collect();

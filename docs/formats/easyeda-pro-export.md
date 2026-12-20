@@ -55,7 +55,9 @@ Copper layers are numbered as EasyEDA does: top 1, bottom 2, inner layer *n* as 
 The export fails, and writes nothing, for a board without setup or a closed Board Outline,
 a curved Board Outline, further closed Board Outline contours (cut-outs or separate pieces),
 a footprint placed on the bottom side, a footprint with non-plated holes or mechanical slots,
-routed circular arcs, more than 34 copper layers (EasyEDA's copper layer codes stop there), a
+routed circular arcs, a blind or buried via (every via is written as `NORMAL`, which spans all
+layers, so the refusal names the first such via; layer-span interchange is not written), more
+than 34 copper layers (EasyEDA's copper layer codes stop there), a
 via whose effective protection requires plugging, filling or capping (set on the via or
 inherited from the board default), any board-local pad override, a board whose copper zones
 would join otherwise separate routed copper islands, a track on a layer that is not copper,
