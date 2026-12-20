@@ -374,6 +374,24 @@ impl Session {
     }
 }
 impl FillJob {
+    /// Fill the board another job captured, unless a calculated fill is already shown. The result
+    /// stays in a private slot, since planning an edit must not publish a fill, a failed worker or
+    /// removed pours for the whole board. A failure recorded on the board does not stop this job.
+    pub(in crate::board) fn for_source(source: &super::super::work::Source) -> Option<Self> {
+        let view = source.snapshot.board_view(source.target)?;
+        if matches!(view.filled_zones(), Some(Ok(_))) {
+            return None;
+        }
+        Some(Self {
+            worker_hash: None,
+            source: super::super::work::Source { fill_slot_stamp: None, ..source.clone() },
+            slot: Slot::default(),
+            output: None,
+            complete: false,
+            canceled: Arc::new(AtomicBool::new(false)),
+            progress: super::super::work::Progress { stage: "Filling copper zones", completed: 0, total: view.zones().len() },
+        })
+    }
     /// A completed source slot needs no browser worker or repeated serialization.
     pub fn is_ready(&self) -> bool {
         self.slot.get().is_some()

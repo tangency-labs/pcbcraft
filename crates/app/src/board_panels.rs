@@ -405,7 +405,7 @@ impl PcbApp {
                                         ui.disable();
                                     }
                                     copper_edit = properties::line_width(ui, &drawing, unit, view_id, revision, state.tracks.width_nm);
-                                    if drawing.closed && drawing.arcs.is_empty() {
+                                    if drawing.closed {
                                         copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision).or(copper_edit.take());
                                     }
                                 });

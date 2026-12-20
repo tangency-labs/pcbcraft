@@ -108,8 +108,8 @@ Each pane's navigation bar publishes `canvas_navigation:VIEW_ID:ACTION`, where
 `ACTION` is `zoom_out`, `zoom_in`, `fit` or `zoom_selection`; a button folded
 into **More** keeps its name and appears once **More**
 (`canvas_navigation:VIEW_ID:more`) is open. **Zoom to selection** exists only on
-schematic and PCB canvases and is reported as disabled while the view has no
-selection. A click acts on that view's camera without focusing its pane.
+schematic, PCB and 3D Render canvases and is reported as disabled while the view
+has no selection; a 3D Render pane counts the parts it outlines. A click acts on that view's camera without focusing its pane.
 
 In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 `board_layer:VIEW_ID:LAYER_ID:visibility` toggles its visibility, and
