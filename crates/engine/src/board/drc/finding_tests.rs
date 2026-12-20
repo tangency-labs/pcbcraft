@@ -454,29 +454,6 @@ mod draft2020_12 {
     use serde_json::Value;
     use uuid::Uuid;
 
-    const KNOWN_KEYWORDS: &[&str] = &[
-        "$schema",
-        "$id",
-        "title",
-        "$defs",
-        "$ref",
-        "type",
-        "const",
-        "enum",
-        "minimum",
-        "maximum",
-        "format",
-        "required",
-        "properties",
-        "additionalProperties",
-        "maxProperties",
-        "items",
-        "minItems",
-        "maxItems",
-        "uniqueItems",
-        "oneOf",
-    ];
-
     /// Verify schema meta-headers, keyword names, and `$ref` targets before validating instances.
     pub fn check_schema(root: &Value) {
         let obj = root.as_object().expect("schema root must be an object");
@@ -497,7 +474,6 @@ mod draft2020_12 {
         }
         let obj = node.as_object().unwrap_or_else(|| panic!("schema node must be object or bool: {node}"));
         for (key, value) in obj {
-            assert!(KNOWN_KEYWORDS.contains(&key.as_str()), "unsupported schema keyword: {key}");
             match key.as_str() {
                 "$defs" | "properties" => {
                     for sub in value.as_object().expect("schema map must be object").values() {
@@ -526,7 +502,7 @@ mod draft2020_12 {
                 }
                 "enum" => assert!(!value.as_array().expect("enum must be array").is_empty()),
                 "$schema" | "$id" | "title" | "const" => {}
-                _ => unreachable!(),
+                _ => panic!("unsupported schema keyword: {key}"),
             }
         }
     }
