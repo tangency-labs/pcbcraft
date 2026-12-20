@@ -43589,7 +43589,9 @@
               "nets",
               "comments",
               "properties",
-              "selection_filters"
+              "selection_filters",
+              "layers",
+              "pours"
             ],
             "type": "string"
           },

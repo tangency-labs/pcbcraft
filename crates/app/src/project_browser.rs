@@ -405,10 +405,13 @@ impl ProjectBrowser {
         }
         let snapshot = session.snapshot()?;
         let mut action = None;
-        let (card, toggle) =
+        let (card, toggle, close) =
             workspace::browser_card(ui, egui::Id::unique("project_browser"), canvas, self.collapsed, &format!("browser:{}:collapse", view.0), |ui| {
                 action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project, true);
             });
+        if close {
+            self.open = false;
+        }
         if toggle {
             self.collapsed = !self.collapsed;
         }

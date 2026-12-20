@@ -192,7 +192,7 @@ impl NetInspector {
         }
         let width = workspace::panels::card_width(canvas, true);
         let mut picked = None;
-        let (rect, collapse) =
+        let (rect, collapse, close) =
             panel.show_resizable(ui, ui.scope_id().with("net_inspector"), "Net Inspector", canvas, dock, self.collapsed, width, |ui| {
                 properties::inspector_body(ui);
                 pcbcraft_chrome::controls::search(
@@ -297,6 +297,9 @@ impl NetInspector {
                 }
             });
         self.rect = rect;
+        if close {
+            self.open = false;
+        }
         if collapse {
             self.collapsed = !self.collapsed;
         }

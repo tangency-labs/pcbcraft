@@ -758,7 +758,7 @@ impl Card {
         let mut action = Action::None;
         let mut close = false;
         let scope = format!("voltage_drop:{}", view.0);
-        let (rect, collapse) = workspace::named_floating_card(
+        let (rect, collapse, header_close) = workspace::named_floating_card(
             ui,
             ui.scope_id().with(("voltage_drop", view.0)),
             "Voltage Drop",
@@ -831,7 +831,7 @@ impl Card {
                 }
             },
         );
-        if close {
+        if close || header_close {
             self.open = false;
             self.picker = Picker::default();
             return (Rect::NOTHING, Action::None);

@@ -72,6 +72,7 @@ fn relayout(ctx: &egui::Context) {
 enum CardKind {
     /// Fixed width; docked cards fill the slot's height, floating ones fit their content.
     Contextual,
+    Dismissible,
     /// The user resizes it: floating in both directions, docked in width only.
     Resizable,
     /// Fills an exact workspace column when docked; resizable when floating.
@@ -295,7 +296,24 @@ impl Panel {
         width: f32,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        self.show_with_toolbar(ui, id, title, canvas, dock, collapsed, width, 0., |_| {}, add)
+        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, width, 0., CardKind::Contextual, |_| {}, add);
+        (rect, toggle)
+    }
+
+    /// Returns the card bounds and independent collapse and close requests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_dismissible(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        title: &str,
+        canvas: Rect,
+        dock: Rect,
+        collapsed: bool,
+        width: f32,
+        add: impl FnOnce(&mut Ui),
+    ) -> (Rect, bool, bool) {
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Dismissible, |_| {}, add)
     }
 
     /// Show a contextual card the user can resize. Floating, it keeps its own width and height
@@ -313,7 +331,7 @@ impl Panel {
         collapsed: bool,
         width: f32,
         add: impl FnOnce(&mut Ui),
-    ) -> (Rect, bool) {
+    ) -> (Rect, bool, bool) {
         self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable, |_| {}, add)
     }
 
@@ -358,8 +376,8 @@ impl Panel {
         toolbar_min_height: f32,
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
-    ) -> (Rect, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, CardKind::Contextual, toolbar, add)
+    ) -> (Rect, bool, bool) {
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, CardKind::Dismissible, toolbar, add)
     }
 
     /// Use an exact, reserved dock slot for a workspace column. Floating remains opt-in
@@ -376,7 +394,8 @@ impl Panel {
         collapsed: bool,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, |_| {}, add)
+        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, |_| {}, add);
+        (rect, toggle)
     }
 
     /// Preserve contextual-card spacing while allowing filled workspace columns to align
@@ -396,9 +415,11 @@ impl Panel {
         kind: CardKind,
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
-    ) -> (Rect, bool) {
+    ) -> (Rect, bool, bool) {
         let slot = kind == CardKind::Slot;
-        let resizable = kind != CardKind::Contextual;
+        let resizable = matches!(kind, CardKind::Resizable | CardKind::Slot);
+        let dismissible = matches!(kind, CardKind::Resizable | CardKind::Dismissible);
+        let mut close = false;
         let cancel = !ui.is_enabled()
             || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
         if cancel && self.cancel_drag() {
@@ -418,7 +439,7 @@ impl Panel {
             if !floating && !collapsed && self.wanted.take().is_some() {
                 relayout(ui.ctx());
             }
-            return (Rect::NOTHING, false);
+            return (Rect::NOTHING, false, false);
         }
         // Floating slot and resizable cards keep their own size; docked resizable cards keep
         // their own width. Docked slot cards always take the column's width.
@@ -481,7 +502,9 @@ impl Panel {
                     let mut collapse = false;
                     ui.horizontal(|ui| {
                         let header_width = (width - margins.x).min(ui.available_width());
-                        let remaining = (header_width - 44.0 - 2.0 * ui.spacing().item_spacing.x).max(1.0);
+                        let spacing = ui.spacing().item_spacing.x;
+                        let close_width = if dismissible { FLOATING_HEADER + spacing } else { 0.0 };
+                        let remaining = (header_width - 44.0 - 2.0 * spacing - close_width).max(1.0);
                         let (id, header) = ui.allocate_space(vec2(remaining, FLOATING_HEADER));
                         let response = super::panel_header_control(ui, id, header, title, true);
                         crate::automation::publish(ui, &response, format!("{scope}:drag"));
@@ -539,6 +562,10 @@ impl Panel {
                         let response = solidcraft_ui_kit::panel_host_disclosure(ui, id, rect, &label, ui.is_enabled(), collapsed, true);
                         crate::automation::publish(ui, &response, format!("{scope}:collapse"));
                         collapse = response.clicked();
+                        if dismissible {
+                            let (_, rect) = ui.allocate_space(vec2(FLOATING_HEADER, FLOATING_HEADER));
+                            close = super::panel_close(ui, title, rect);
+                        }
                     });
                     // How much taller the body would need to be to show everything.
                     let mut hidden = None;
@@ -622,7 +649,10 @@ impl Panel {
                 p.rect_stroke(target, FLOATING_RADIUS, Stroke::new(2.0, t.accent), StrokeKind::Inside);
             }
         }
-        (shown.response.rect, shown.inner)
+        if close {
+            self.cancel_drag();
+        }
+        (shown.response.rect, shown.inner, close)
     }
 }
 

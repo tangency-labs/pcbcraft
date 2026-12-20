@@ -629,3 +629,42 @@ fn automatic_review_waits_for_a_panel_drag_and_resize() {
     assert!(width < before - 40.0, "floating resize must commit before review opens: before={before} width={width}");
     manufacturing::assert_canvas_review(&mut h, editor);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn panel_close_is_independent_of_collapse_and_document_edits() {
+    for board in [false, true] {
+        let mut h = fixture(board);
+        let ctx = h.ctx.clone();
+        let before = document(&h);
+        let mut cards = vec![
+            ("Browser", "browser"),
+            ("Properties", "properties"),
+            ("Selection filters", "selection_filters"),
+            ("Net Inspector", "nets"),
+            ("Comments", "comments"),
+        ];
+        if board {
+            cards.extend([("Layers", "layers"), ("Pour Inspector", "pours")]);
+        }
+        for (title, key) in cards {
+            let open = json!({"window":0,"panel":key,"open":true});
+            h.state_mut().run_window_command(&ctx, "window.set_panel", &open).unwrap();
+            h.run();
+            let close = format!("Close {title}");
+            let collapse = format!("Collapse {title}");
+            assert!(!h.get_by_label(&close).rect().intersects(h.get_by_label(&collapse).rect().shrink(1.)));
+            click(&mut h, &collapse);
+            click(&mut h, &close);
+            assert!(h.query_by_label(&close).is_none(), "{title} stayed open");
+            assert_eq!(crate::window_commands::inspect_editor(h.state())["windows"][0]["panels"][key], false);
+            h.state_mut().run_window_command(&ctx, "window.set_panel", &open).unwrap();
+            h.run();
+            h.get_by_label(&format!("Expand {title}"));
+            click(&mut h, &format!("Expand {title}"));
+            click(&mut h, &close);
+            assert!(h.query_by_label(&close).is_none());
+        }
+        assert_eq!(document(&h), before);
+    }
+}

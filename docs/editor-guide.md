@@ -720,7 +720,12 @@ chevron collapses it to its header; **View → Selection filters** hides or show
 card while retaining its settings.
 
 Net Inspector, Comments and the PCB Pour Inspector each have their own panel.
-Opening one leaves Properties and the other inspectors in place. Drag the edge
+Opening one leaves Properties and the other inspectors in place. Use **×** in
+the header to close a panel, even when folded. **View → Panels** reopens Browser,
+Properties, Selection filters, Nets and Comments, plus Layers and Pours in PCB
+Layout. The chevron folds the panel while leaving its header visible.
+
+Drag the edge
 facing the canvas to change a docked inspector’s width. A floating inspector
 also has a bottom edge for changing its height.
 

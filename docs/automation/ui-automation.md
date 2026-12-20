@@ -259,6 +259,9 @@ In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
 fields for a symbol, text note, net label, or sheet. Sheet parameter fields
 include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
 under the sheet prefix.
+Dismissible workspace cards publish `panel:TITLE:close` on the header ×, including
+when collapsed. Use the displayed title, such as `panel:Browser:close` or
+`panel:Net Inspector:close`. This leaves existing body actions available when expanded.
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
 Net Inspector, Comments and Pour Inspector use these too; Pour Inspector

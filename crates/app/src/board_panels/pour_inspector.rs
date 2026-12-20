@@ -458,7 +458,7 @@ impl State {
         let mut close_clicked = false;
         let mut overview_rect = Rect::NOTHING;
         let mut center_request = None;
-        let (rect, toggle) = ui
+        let (rect, toggle, header_close) = ui
             .add_enabled_ui(enabled, |ui| {
                 panel.show_resizable(ui, Id::unique(("pour_inspector", view_id.0)), "Pour Inspector", canvas, dock, self.collapsed, width, |ui| {
                     if self.rows.is_empty() {
@@ -591,7 +591,7 @@ impl State {
         if enabled && let Some(key) = clicked_row {
             self.highlighted = Some(key);
         }
-        if enabled && close_clicked {
+        if enabled && (close_clicked || header_close) {
             self.set_open(false);
             return (Rect::NOTHING, None);
         }

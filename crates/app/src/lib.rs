@@ -2137,8 +2137,8 @@ impl PcbApp {
                 label: "Properties",
                 description: "Toggle Properties",
                 shortcut: "",
-                enabled: has_project && schematic,
-                active: self.properties_open,
+                enabled: has_project && (schematic || board_nets),
+                active: self.panel_open(Panel::Properties),
                 menu_check: Some(CheckKind::Toggle),
             },
             RibbonTool {
@@ -2159,6 +2159,15 @@ impl PcbApp {
                 active: has_project && board_nets && self.views.active.board.pour_inspector.open,
                 menu_check: Some(CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Sheet,
+                label: "Layers",
+                description: "Toggle Layers",
+                shortcut: "",
+                enabled: has_project && board_nets,
+                active: board_nets && !self.views.active.board.layers_panel_hidden,
+                menu_check: Some(CheckKind::Toggle),
+            },
         ];
         let toggled = match workspace::ribbon_group(ui, "Panels", &panels) {
             Some(0) => Some(Panel::Browser),
@@ -2167,12 +2176,8 @@ impl PcbApp {
             Some(3) => Some(Panel::Comments),
             Some(4) => Some(Panel::Properties),
             Some(5) => Some(Panel::Filters),
-            Some(6) => {
-                let next = !self.views.active.board.pour_inspector.open;
-                self.views.active.board.pour_inspector.set_open(next);
-                self.repaint_editors(ui.ctx());
-                None
-            }
+            Some(6) => Some(Panel::Pours),
+            Some(7) => Some(Panel::Layers),
             _ => None,
         };
         if let Some(panel) = toggled

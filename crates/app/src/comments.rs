@@ -364,11 +364,15 @@ impl Comments {
             return;
         }
         let width = if canvas.width() < workspace::panels::COMPACT_HOST_WIDTH { canvas.width() } else { 280. };
-        let (rect, collapse) = panel.show_resizable(ui, ui.scope_id().with("comments"), "Comments", canvas, dock, self.collapsed, width, |ui| {
-            properties::inspector_body(ui);
-            self.body(ui, view, author, unit, enabled);
-        });
+        let (rect, collapse, close) =
+            panel.show_resizable(ui, ui.scope_id().with("comments"), "Comments", canvas, dock, self.collapsed, width, |ui| {
+                properties::inspector_body(ui);
+                self.body(ui, view, author, unit, enabled);
+            });
         self.rect = rect;
+        if close {
+            self.open = false;
+        }
         if collapse {
             self.collapsed = !self.collapsed;
         }

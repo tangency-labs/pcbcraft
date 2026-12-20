@@ -1567,7 +1567,15 @@ fn docked_card(ui: &mut Ui, panel: Panel, title: &str, bottom_clearance: f32, cl
 /// canvas and below popups, so it takes its own clicks and wheel input. Returns the card's
 /// rectangle and whether the header was clicked, which should toggle `collapsed`. Inherits
 /// the host's enabled state, including when a project dialog lives in another native window.
-pub fn named_floating_card(ui: &Ui, id: egui::Id, title: &str, area: Rect, collapsed: bool, header: &str, add: impl FnOnce(&mut Ui)) -> (Rect, bool) {
+pub fn named_floating_card(
+    ui: &Ui,
+    id: egui::Id,
+    title: &str,
+    area: Rect,
+    collapsed: bool,
+    header: &str,
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, bool, bool) {
     let width = (area.width() * 0.4).min(260.0);
     floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), false, add)
 }
@@ -1575,7 +1583,7 @@ pub fn named_floating_card(ui: &Ui, id: egui::Id, title: &str, area: Rect, colla
 /// Float the project Browser like [`named_floating_card`], with the shared panel header: the
 /// toolkit grip and a semibold title, and the toolkit disclosure at the right, which alone folds
 /// the card and is published as `header`. The card stays anchored; the grip marks the title.
-pub fn browser_card(ui: &Ui, id: egui::Id, area: Rect, collapsed: bool, header: &str, add: impl FnOnce(&mut Ui)) -> (Rect, bool) {
+pub fn browser_card(ui: &Ui, id: egui::Id, area: Rect, collapsed: bool, header: &str, add: impl FnOnce(&mut Ui)) -> (Rect, bool, bool) {
     let width = (area.width() * 0.4).min(260.0);
     floating_card_body(ui, id, "Browser", area, collapsed, false, width, Some(header), true, add)
 }
@@ -1628,7 +1636,8 @@ pub fn floating_card_width(
     width: f32,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool) {
-    floating_card_body(ui, id, title, area, collapsed, right, width, None, false, add)
+    let (rect, toggle, _) = floating_card_body(ui, id, title, area, collapsed, right, width, None, false, add);
+    (rect, toggle)
 }
 
 /// Anchor a sized workspace card with a named collapse/expand action in either orientation.
@@ -1643,7 +1652,7 @@ pub fn named_floating_card_width(
     width: f32,
     header: &str,
     add: impl FnOnce(&mut Ui),
-) -> (Rect, bool) {
+) -> (Rect, bool, bool) {
     floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), false, add)
 }
 
@@ -1661,13 +1670,13 @@ fn floating_card_body(
     header: Option<&str>,
     panel_header: bool,
     add: impl FnOnce(&mut Ui),
-) -> (Rect, bool) {
+) -> (Rect, bool, bool) {
     let t = Tokens::get();
     let compact = PanelStyle::compact(ui.ctx());
     let gap = edge_gap(ui.ctx());
     let width = width.min((area.width() - 2.0 * gap).max(1.0));
     if area.height() < panel_min_height(compact) {
-        return (Rect::NOTHING, false);
+        return (Rect::NOTHING, false, false);
     }
     let height = area.height() - 2.0 * gap;
     // These cards are always anchored to an edge, so they follow the published Panel style.
@@ -1686,7 +1695,16 @@ fn floating_card_body(
             let card = frame.show(ui, |ui| {
                 ui.set_width(width - margins.x);
                 ui.spacing_mut().item_spacing.y = t.space_2;
-                let response = if panel_header { panel_card_header(ui, title, collapsed) } else { card_header(ui, title, collapsed) };
+                let (id, mut rect) = ui.allocate_space(vec2(ui.available_width(), FLOATING_HEADER));
+                let close = if header.is_some() {
+                    let button = Rect::from_min_max(pos2((rect.right() - FLOATING_HEADER).max(rect.left()), rect.top()), rect.max);
+                    rect.max.x = button.left();
+                    panel_close(ui, title, button)
+                } else {
+                    false
+                };
+                let response =
+                    if panel_header { panel_card_header(ui, id, rect, title, collapsed) } else { card_header(ui, id, rect, title, collapsed) };
                 if let Some(header) = header {
                     crate::automation::publish(ui, &response, header);
                 }
@@ -1694,14 +1712,22 @@ fn floating_card_body(
                     ui.separator();
                     ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, add);
                 }
-                response.clicked()
+                (response.clicked(), close)
             });
             if compact {
                 paint_dividers(ui.painter(), card.response.rect, Dividers::edge_card(card.response.rect, area, right));
             }
             card.inner
         });
-    (shown.response.rect, shown.inner)
+    (shown.response.rect, shown.inner.0, shown.inner.1)
+}
+
+/// A separate target keeps dismissal independent of folding and dragging the title.
+fn panel_close(ui: &mut Ui, title: &str, rect: Rect) -> bool {
+    let label = format!("Close {title}");
+    let response = solidcraft_ui_kit::icon_button_at(ui, rect, "close", &label).on_hover_text(label);
+    crate::automation::publish(ui, &response, format!("panel:{title}:close"));
+    response.clicked()
 }
 
 /// The shared six-dot grip marks the title region that can move a floating or docked card.
@@ -1714,9 +1740,8 @@ pub(super) fn drag_grip(ui: &mut Ui, header: Rect) {
 
 /// A floating card's header: its title on the left and a chevron on the right, one button that
 /// collapses or expands the card and is labelled for that.
-fn card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
+fn card_header(ui: &mut Ui, id: egui::Id, rect: Rect, title: &str, collapsed: bool) -> Response {
     let t = Tokens::get();
-    let (id, rect) = ui.allocate_space(vec2(ui.available_width(), FLOATING_HEADER));
     let response = panel_header_control(ui, id, rect, title, false);
     let action = if collapsed { "Expand" } else { "Collapse" };
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), format!("{action} {title}")));
@@ -1733,9 +1758,8 @@ fn card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
 /// An anchored card's header in the shared panel style: the toolkit grip and a semibold title,
 /// which take no input, and the toolkit disclosure at the right. Returns the disclosure, labelled
 /// "Expand …" or "Collapse …", whose click folds the card.
-fn panel_card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
+fn panel_card_header(ui: &mut Ui, id: egui::Id, rect: Rect, title: &str, collapsed: bool) -> Response {
     let t = Tokens::get();
-    let (id, rect) = ui.allocate_space(vec2(ui.available_width(), FLOATING_HEADER));
     let disclosure = Rect::from_min_max(pos2((rect.right() - 22.0).max(rect.left()), rect.top()), rect.max);
     let heading = Rect::from_min_max(rect.min, pos2(disclosure.left(), rect.bottom()));
     drag_grip(ui, heading);

@@ -80,7 +80,7 @@ impl PcbApp {
         let preset_layers = ordered_layers(target);
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
-        let (browser, collapse) = if self.browser.open {
+        let (browser, collapse, close) = if self.browser.open {
             workspace::browser_card(
                 ui,
                 host.with("browser"),
@@ -104,8 +104,11 @@ impl PcbApp {
                 },
             )
         } else {
-            (Rect::NOTHING, false)
+            (Rect::NOTHING, false, false)
         };
+        if close {
+            self.browser.open = false;
+        }
         if collapse {
             state.browser_collapsed = !state.browser_collapsed;
         }
@@ -115,8 +118,8 @@ impl PcbApp {
             browser,
             &slot_panels,
             [
-                true,
-                true,
+                !state.layers_panel_hidden,
+                !state.properties_panel_hidden,
                 self.views.active.filters_open,
                 state.router_settings_open,
                 self.net_inspector.open,
@@ -136,89 +139,97 @@ impl PcbApp {
         let width = workspace::panels::card_width(area, false);
         let panel = &mut self.views.active.panels[crate::workspace_panels::LAYERS];
         let toolbar_height = pcbcraft_chrome::board_setup::layer_actions_height(ui.ctx(), width, panel.position());
-        let (layers, collapse) = panel.show_with_toolbar(
-            ui,
-            host.with("layers"),
-            "Layers",
-            area,
-            slots[crate::workspace_panels::LAYERS],
-            state.layers_collapsed,
-            width,
-            toolbar_height,
-            |ui| {
-                layer_controls(
-                    ui,
-                    |ui| {
-                        let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
-                        pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
-                        setup_open = setup.clicked();
-                    },
-                    |ui| {
-                        preset_action = crate::board_view_presets::menu_button(
-                            ui,
-                            view_id,
-                            &self.view_presets,
-                            current_preset.as_deref(),
-                            &preset_layers,
-                            &self.keymap,
-                        );
-                    },
-                );
-                layer_controls(
-                    ui,
-                    |ui| {
-                        let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
-                        pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
-                        show_all = show.clicked();
-                    },
-                    |ui| {
-                        let isolate_layer = ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
-                        pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
-                        isolate = isolate_layer.clicked();
-                    },
-                );
-            },
-            |ui| {
-                layer_controls(
-                    ui,
-                    |ui| {
-                        pcbcraft_chrome::controls::named_checkbox(
-                            ui,
-                            &mut net_names_visible,
-                            "Net names",
-                            format!("board_layers:{}:net_names", view_id.0),
-                        );
-                    },
-                    |ui| {
-                        pcbcraft_chrome::controls::named_checkbox(
-                            ui,
-                            &mut net_colors_visible,
-                            "Net colors",
-                            format!("board_layers:{}:net_colors", view_id.0),
-                        );
-                    },
-                );
-                layer_controls(
-                    ui,
-                    |ui| {
-                        pcbcraft_chrome::controls::named_checkbox(
-                            ui,
-                            &mut dim_inactive,
-                            "Dim inactive layers",
-                            format!("board_layers:{}:dim_inactive", view_id.0),
-                        );
-                    },
-                    |ui| {
-                        if target.has_accepted_connectivity() {
-                            let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
-                            pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
-                        }
-                    },
-                );
-                ui.separator();
-                layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
-            },
-        );
+        let (layers, collapse, close) = if state.layers_panel_hidden {
+            (Rect::NOTHING, false, false)
+        } else {
+            panel.show_with_toolbar(
+                ui,
+                host.with("layers"),
+                "Layers",
+                area,
+                slots[crate::workspace_panels::LAYERS],
+                state.layers_collapsed,
+                width,
+                toolbar_height,
+                |ui| {
+                    layer_controls(
+                        ui,
+                        |ui| {
+                            let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
+                            pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
+                            setup_open = setup.clicked();
+                        },
+                        |ui| {
+                            preset_action = crate::board_view_presets::menu_button(
+                                ui,
+                                view_id,
+                                &self.view_presets,
+                                current_preset.as_deref(),
+                                &preset_layers,
+                                &self.keymap,
+                            );
+                        },
+                    );
+                    layer_controls(
+                        ui,
+                        |ui| {
+                            let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
+                            pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
+                            show_all = show.clicked();
+                        },
+                        |ui| {
+                            let isolate_layer =
+                                ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
+                            pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
+                            isolate = isolate_layer.clicked();
+                        },
+                    );
+                },
+                |ui| {
+                    layer_controls(
+                        ui,
+                        |ui| {
+                            pcbcraft_chrome::controls::named_checkbox(
+                                ui,
+                                &mut net_names_visible,
+                                "Net names",
+                                format!("board_layers:{}:net_names", view_id.0),
+                            );
+                        },
+                        |ui| {
+                            pcbcraft_chrome::controls::named_checkbox(
+                                ui,
+                                &mut net_colors_visible,
+                                "Net colors",
+                                format!("board_layers:{}:net_colors", view_id.0),
+                            );
+                        },
+                    );
+                    layer_controls(
+                        ui,
+                        |ui| {
+                            pcbcraft_chrome::controls::named_checkbox(
+                                ui,
+                                &mut dim_inactive,
+                                "Dim inactive layers",
+                                format!("board_layers:{}:dim_inactive", view_id.0),
+                            );
+                        },
+                        |ui| {
+                            if target.has_accepted_connectivity() {
+                                let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
+                                pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
+                            }
+                        },
+                    );
+                    ui.separator();
+                    layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
+                },
+            )
+        };
+        if close {
+            state.layers_panel_hidden = true;
+        }
         if collapse {
             state.layers_collapsed = !state.layers_collapsed;
         }
@@ -296,8 +307,8 @@ impl PcbApp {
         let mut via_net_pick = None;
         let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
         let mut decoupling_edit: Option<serde_json::Value> = None;
-        let (properties, collapse) = {
-            self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (properties, collapse, close) = if !state.properties_panel_hidden {
+            self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
                 ui,
                 host.with("properties"),
                 "Properties",
@@ -559,7 +570,12 @@ impl PcbApp {
                     }
                 },
             )
+        } else {
+            (Rect::NOTHING, false, false)
         };
+        if close {
+            state.properties_panel_hidden = true;
+        }
         let key = property_edit_key(ui);
         state.editing_property = ui.data_mut(|data| data.remove_temp::<bool>(key)).unwrap_or_default();
         if collapse {

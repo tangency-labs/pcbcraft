@@ -345,7 +345,7 @@ impl PcbApp {
             let properties = &mut self.views.active.schematic.properties;
             let bulk = properties.wire_appearance.as_ref().is_some_and(crate::net_appearance::Inspector::is_bulk);
             let mut parameter_change = None;
-            let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+            let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
                 ui,
                 egui::Id::unique(("selection_properties", self.views.host)),
                 "Properties",
@@ -378,6 +378,9 @@ impl PcbApp {
                     }
                 },
             );
+            if close {
+                self.properties_open = false;
+            }
             if collapse {
                 self.views.active.schematic.properties.collapsed = !self.views.active.schematic.properties.collapsed;
             }
@@ -451,7 +454,7 @@ impl PcbApp {
         let mut choose = false;
         let can_choose = !edit.changed();
         edit.set_units(units);
-        let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
             ui,
             egui::Id::unique(("selection_properties", self.views.host)),
             "Properties",
@@ -515,6 +518,9 @@ impl PcbApp {
                 more = pcbcraft_chrome::controls::named_button(ui, true, "More properties ↗", format!("{scope}:more")).clicked();
             },
         );
+        if close {
+            self.properties_open = false;
+        }
         if collapse {
             self.views.active.schematic.properties.collapsed = !self.views.active.schematic.properties.collapsed;
         }
