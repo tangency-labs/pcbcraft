@@ -765,7 +765,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     assert!(entry["output_recipes"][0]["content"].get("placement_columns").is_none(), "omitted when default");
     session.open_snapshot(decode_documents(&without_columns).unwrap());
     assert!(session.project().unwrap().output_recipes()[0].content.placement_columns.is_none());
-    let missing = replace_entry(&without_columns, |entry| entry["format"] = json!("pcbcraft-project/81"));
+    let missing = replace_entry(&without_columns, |entry| entry["format"] = json!("pcbcraft-project/83"));
     assert!(decode_documents(&missing).err().unwrap().contains("requires custom placement_columns"));
 
     let mut with_columns = base_content.clone();
@@ -779,13 +779,13 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     set(&mut session, ID, &with_columns).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/81");
+    assert_eq!(entry["format"], "pcbcraft-project/83");
     assert!(entry.get("comments").is_none());
     assert!(!crate::persistence::project_owns_comments(&saved[ENTRY_POINT]));
     assert_eq!(entry["output_recipes"][0]["content"], with_columns);
     for earlier in ["pcbcraft-project/68", "pcbcraft-project/79"] {
         let downgraded = replace_entry(&saved, |entry| entry["format"] = json!(earlier));
-        assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/81"));
+        assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/83"));
     }
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.output_recipes(), session.project().unwrap().output_recipes());
@@ -810,22 +810,22 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
         assert!(decode_documents(&restored).unwrap().output_recipes()[0].content.placement_columns.is_none());
     }
 
-    // Decoupling remains optional in /81 and gets its own header back after reset.
+    // Decoupling remains optional in /83 and gets its own header back after reset.
     let combined = replace_entry(&saved, |entry| entry["decoupling"] = json!({"max_distance_nm":3_000_000}));
     session.open_snapshot(decode_documents(&combined).unwrap());
     let both = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/81");
+    assert_eq!(entry["format"], "pcbcraft-project/83");
     assert_eq!(entry["decoupling"]["max_distance_nm"], 3_000_000);
     let downgraded = replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/80"));
-    assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/81"));
+    assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/83"));
     set(&mut session, ID, &base_content).unwrap();
     let restored = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&restored[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], "pcbcraft-project/80");
     assert_eq!(entry["decoupling"]["max_distance_nm"], 3_000_000);
 
-    // Page references remain optional in /81, and get their own header back after reset.
+    // Page references remain optional in /83, and get their own header back after reset.
     let combined = replace_entry(&saved, |entry| entry["page_references"] = json!({"limit":5}));
     session.open_snapshot(decode_documents(&combined).unwrap());
     set(&mut session, ID, &base_content).unwrap();
@@ -834,9 +834,9 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     assert_eq!(entry["format"], "pcbcraft-project/78");
     assert_eq!(entry["page_references"], json!({"limit":5}));
     let downgraded = replace_entry(&combined, |entry| entry["format"] = json!("pcbcraft-project/78"));
-    assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/81"));
+    assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/83"));
 
-    // Review comments combine with /81 via `"comments": true`, keep comment ownership after reset
+    // Review comments combine with /83 via `"comments": true`, keep comment ownership after reset
     // back to /79, and reject false/null flags or unowned comment documents.
     session.open_snapshot(decode_documents(&saved).unwrap());
     let comment_id = session
@@ -850,7 +850,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
         .to_owned();
     let with_comments = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&with_comments[ENTRY_POINT]).unwrap();
-    assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/81"), &json!(true)));
+    assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/83"), &json!(true)));
     assert!(crate::persistence::project_owns_comments(&with_comments[ENTRY_POINT]));
     let reopened = decode_documents(&with_comments).unwrap();
     assert_eq!(reopened.review_comments().len(), 1);
@@ -863,7 +863,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
         entry.as_object_mut().unwrap().remove("comments");
     });
     assert!(decode_documents(&unowned).err().unwrap().contains("review comments require"));
-    // Resetting custom placement columns returns to /79 without the /81 flag while keeping the comment.
+    // Resetting custom placement columns returns to /79 without the /83 flag while keeping the comment.
     set(&mut session, ID, &base_content).unwrap();
     let comments_only = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&comments_only[ENTRY_POINT]).unwrap();

@@ -662,12 +662,12 @@ fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
     }
 }
 
-/// A project saved with custom placement columns writes `pcbcraft-project/81`, so a reader that
-/// stops at `pcbcraft-project/80` refuses it as saved by a newer PCBCraft before inspecting the
+/// A project saved with custom placement columns writes `pcbcraft-project/83`, so a reader that
+/// stops at `pcbcraft-project/82` refuses it as saved by a newer PCBCraft before inspecting the
 /// unknown `placement_columns` recipe field.
 #[test]
-fn a_format_placement_columns_is_refused_by_a_reader_up_to_80() {
-    use super::documents::{DECOUPLING_PROJECT_FORMAT, PLACEMENT_COLUMNS_PROJECT_FORMAT, refuse_newer_format};
+fn a_format_placement_columns_is_refused_by_a_reader_up_to_82() {
+    use super::documents::{PLACEMENT_COLUMNS_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT, refuse_newer_format};
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"PlacementFormat", "create_board":true})).unwrap();
     let (board_id, layer) = {
@@ -693,10 +693,10 @@ fn a_format_placement_columns_is_refused_by_a_reader_up_to_80() {
     let saved = documents(&s);
     let format = document_format(&saved[ENTRY_POINT]).unwrap();
     assert_eq!(format, PLACEMENT_COLUMNS_PROJECT_FORMAT);
-    assert_eq!(format, "pcbcraft-project/81");
-    assert_eq!(DECOUPLING_PROJECT_FORMAT, "pcbcraft-project/80");
-    let refused = refuse_newer_format(ENTRY_POINT, &format, DECOUPLING_PROJECT_FORMAT).unwrap_err();
-    assert_eq!(refused, newer(ENTRY_POINT, PLACEMENT_COLUMNS_PROJECT_FORMAT, DECOUPLING_PROJECT_FORMAT));
+    assert_eq!(format, "pcbcraft-project/83");
+    assert_eq!(WAIVER_PROJECT_FORMAT, "pcbcraft-project/82");
+    let refused = refuse_newer_format(ENTRY_POINT, &format, WAIVER_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, PLACEMENT_COLUMNS_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT));
 
     // Project merge and folder ownership share the same flag rule for this format.
     assert!(!super::documents::project_owns_simulation_setup(&saved[ENTRY_POINT]));
@@ -730,9 +730,9 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => super::documents::PLACEMENT_COLUMNS_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::RELATIONS_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::WAIVER_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
-        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
+        path if path.starts_with("library/symbols/") => crate::library::SWAP_GROUP_FORMAT,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
     };
@@ -765,7 +765,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::RELATIONS_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::WAIVER_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -2067,6 +2067,7 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
         json!({
             "layer": copper_layer,
             "target": {"kind": "derived", "anchor": net_anchor},
+            "options": crate::board::zones::Options::default(),
             "points": zone_exterior,
             "holes": [zone_hole]
         }),

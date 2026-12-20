@@ -975,6 +975,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::page_references::LIST
                 | pcbcraft_engine::nets::INSPECT_APPEARANCE
                 | pcbcraft_engine::board::class_rules::ROUTE_RULES
+                | pcbcraft_engine::board::preroute::PREROUTE_CHECK
                 | pcbcraft_engine::board::replication::MATCH_BLOCK_TARGETS
                 | pcbcraft_engine::board::power::TRACK_CAPACITY
                 | pcbcraft_engine::board::region::INSPECT_REGION
@@ -982,6 +983,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::statistics::STATISTICS
+                | pcbcraft_engine::board::mass::BOARD_MASS
                 | pcbcraft_engine::board::model_states::INSPECT_MODEL_STATES
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
@@ -1021,6 +1023,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::pin_functions::SET
                 | pcbcraft_engine::decoupling::EDIT
                 | pcbcraft_engine::decoupling::INSPECT
+                | pcbcraft_engine::erc::voltage_rating::SET
+                | pcbcraft_engine::erc::voltage_rating::INSPECT
                 | pcbcraft_engine::CHECK_DESIGN
                 | pcbcraft_engine::CHECK_ASSEMBLY
                 | pcbcraft_engine::CHECK_HEIGHTS
@@ -1035,6 +1039,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::board::round_corners::ROUND_CORNERS
                 | pcbcraft_engine::MERGE_TRACKS
+                | pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                 | pcbcraft_engine::CHOOSE_TEST_POINTS
                 | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
@@ -1072,12 +1077,14 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::RESOLVE_PART
+                | pcbcraft_engine::library::sources::PART_PIN_MAP
                 | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY
                 | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
                 | pcbcraft_engine::library::sources::PREPARE_PUBLICATION
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
+                | pcbcraft_engine::library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE
                 | pcbcraft_engine::library::sources::CHECK_LAND_PATTERN_DEVIATION
                 | pcbcraft_engine::library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
                 | pcbcraft_engine::kicad_import::IMPORT

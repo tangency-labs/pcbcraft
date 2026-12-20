@@ -407,10 +407,12 @@ fn add_zone(session: &mut Session, every_layer: bool, x_nm: i64) -> uuid::Uuid {
     };
     let points = [[0, 0], [4_000_000, 0], [4_000_000, 4_000_000], [0, 4_000_000]].map(|[x, y]| json!({"x_nm":x + x_nm,"y_nm":y}));
     let target = json!({"kind":"derived","anchor":anchor});
+    // Options of its own, as a new zone without them gets a minimum width and the format for that.
+    let options = json!(crate::board::zones::Options::default());
     let zone = if every_layer {
-        json!({"layers":copper,"points":points,"target":target})
+        json!({"layers":copper,"points":points,"target":target,"options":options})
     } else {
-        json!({"layer":copper[0],"points":points,"target":target})
+        json!({"layer":copper[0],"points":points,"target":target,"options":options})
     };
     apply(session, crate::board::zones::ADD_ZONE, zone);
     session.project().unwrap().board.zones.iter().find(|zone| !before.contains(&zone.id)).unwrap().id
@@ -822,7 +824,7 @@ fn first_comment_and_custom_placement_columns_merge_in_either_order() {
     for (ours, theirs) in [(&layout, &commented), (&commented, &layout)] {
         let merged = merge(&base, ours, theirs, None).unwrap().documents;
         let entry = &parse(&merged).unwrap()[ENTRY_POINT];
-        assert_eq!(entry["format"], "pcbcraft-project/81");
+        assert_eq!(entry["format"], "pcbcraft-project/83");
         assert_eq!(entry["comments"], true);
         let project = decode_documents(&merged).unwrap();
         assert_eq!(project.review_comments(), comments.review_comments());
