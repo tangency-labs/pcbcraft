@@ -2539,7 +2539,7 @@ fn opening_between_round_clearances_leaves_no_thin_neck() {
             assert!(removed.is_empty());
             assert_eq!(islands.len(), 1, "the copper still joins around both circles at {offset}");
             for island in &islands {
-                let checked = super::super::fabrication::check_pour_island(island, super::super::fabrication::Frame::BOARD_ZERO);
+                let checked = super::super::fabrication::check_pour_island(island, crate::board::origin::Frame::BOARD_ZERO);
                 assert!(checked.is_ok(), "offset {offset}: {:?}", checked.err());
             }
             // Opening alone leaves less than 0.09 mm of copper here at every one of these spacings.
