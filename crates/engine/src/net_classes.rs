@@ -143,6 +143,24 @@ impl Property {
             Self::PreferredViaDrillNm => values.preferred_via_drill_nm,
         }
     }
+
+    /// Replace the corresponding board default, without checking it.
+    pub(crate) fn set_value(self, values: &mut crate::board::rules::Values, value_nm: i64) {
+        let field = match self {
+            Self::ClearanceNm => &mut values.clearance_nm,
+            Self::MinTrackWidthNm => &mut values.min_track_width_nm,
+            Self::EdgeClearanceNm => &mut values.edge_clearance_nm,
+            Self::MinAnnularRingNm => &mut values.min_annular_ring_nm,
+            Self::MinViaDiameterNm => &mut values.min_via_diameter_nm,
+            Self::MaxViaDiameterNm => &mut values.max_via_diameter_nm,
+            Self::MinViaDrillNm => &mut values.min_via_drill_nm,
+            Self::MaxViaDrillNm => &mut values.max_via_drill_nm,
+            Self::PreferredTrackWidthNm => &mut values.preferred_track_width_nm,
+            Self::PreferredViaDiameterNm => &mut values.preferred_via_diameter_nm,
+            Self::PreferredViaDrillNm => &mut values.preferred_via_drill_nm,
+        };
+        *field = value_nm;
+    }
 }
 
 /// Sparse authored intent. Omission means no opinion; zero is an explicit supported value.
@@ -246,12 +264,12 @@ where
 }
 
 /// Reject repeated dimensional keys before JSON decoding can silently replace authored intent.
-fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rules, D::Error> {
+pub(crate) fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rules, D::Error> {
     unique_map(deserializer, "distinct supported dimensional properties", "Duplicate class property.")
 }
 
 /// Reject a repeated other-class key in a class-to-class clearance map.
-fn unique_clearances<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Clearances, D::Error> {
+pub(crate) fn unique_clearances<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Clearances, D::Error> {
     unique_map(deserializer, "distinct other-class UUIDs", "Duplicate class-to-class clearance.")
 }
 
@@ -279,6 +297,15 @@ pub(crate) fn validate_rules(rules: &Rules) -> Result<(), String> {
     }
     if !resolve::relationships(rules).is_empty() {
         return Err("Class dimensions contain contradictory bounds or preferences.".into());
+    }
+    Ok(())
+}
+
+/// Refuse class-to-class clearances outside the supported clearance range.
+pub(crate) fn validate_clearance_lengths(clearances: &Clearances) -> Result<(), String> {
+    let (min, max) = Property::ClearanceNm.range();
+    if clearances.values().any(|value| !(min..=max).contains(value)) {
+        return Err(format!("Class-to-class clearance must be integer nanometres from {min} to {max}."));
     }
     Ok(())
 }
@@ -346,18 +373,13 @@ impl Catalog {
         }
         crate::named_catalog::validate(&self.format, self.required_format(), "net-class", "class", &self.definitions)?;
         let ids: BTreeSet<Uuid> = self.definitions.iter().map(|class| class.id).collect();
-        let (min, max) = Property::ClearanceNm.range();
         for class in &self.definitions {
             validate_rules(&class.rules)?;
             validate_thermal(&class.thermal)?;
-            for (&other, &value) in &class.clearance_to {
-                if other == class.id || !ids.contains(&other) {
-                    return Err("Class-to-class clearances must name a different existing class.".into());
-                }
-                if !(min..=max).contains(&value) {
-                    return Err(format!("Class-to-class clearance must be integer nanometres from {min} to {max}."));
-                }
+            if class.clearance_to.keys().any(|other| *other == class.id || !ids.contains(other)) {
+                return Err("Class-to-class clearances must name a different existing class.".into());
             }
+            validate_clearance_lengths(&class.clearance_to)?;
         }
         Ok(())
     }

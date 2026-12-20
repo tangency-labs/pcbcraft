@@ -3154,7 +3154,7 @@ mod tests {
 
     /// Windows AltGr characters (normalized to Ctrl+Alt from raw events lacking Ctrl/Alt) must
     /// never duplicate, select all, paste, move, rotate, or open properties in the library canvas,
-    /// while explicit Ctrl+Alt bindings and normal Ctrl chords continue to work.
+    /// even with an explicit Ctrl+Alt binding. Normal Ctrl chords continue to work.
     #[test]
     fn windows_altgr_does_not_duplicate_select_all_paste_or_trigger_canvas_tools() {
         let altgr_raw = |key: egui::Key, shift: bool| egui::RawInput {
@@ -3224,14 +3224,14 @@ mod tests {
                 assert_eq!(doc.session.revision(), rev0, "{kind:?}: AltGr+{key:?} (shift={shift}) must not rotate or edit");
             }
 
-            // Explicit Ctrl+Alt+D binding still fires on Windows AltGr+D.
+            // An explicit Ctrl+Alt+D binding must not fire on Windows AltGr+D.
             let mut explicit = crate::keymap::Keymap::default();
             explicit.bind(crate::keymap::EDIT_DUPLICATE, "Ctrl+Alt+D", false).unwrap();
             let mut output = ctx.run_ui(altgr_raw(egui::Key::D, false), |ui| {
                 doc.dispatch_canvas_keys(ui, &item, &explicit, key_ctx(), true);
             });
             output.textures_delta.clear();
-            assert!(matches!(doc.tool, Tool::Paste { .. }), "{kind:?}: explicit Ctrl+Alt+D binding must match Windows AltGr+D");
+            assert!(matches!(doc.tool, Tool::Select), "{kind:?}: AltGr+D must not duplicate");
 
             // Normal Ctrl+D (without AltGr) still duplicates under the default keymap.
             doc.tool = Tool::Select;

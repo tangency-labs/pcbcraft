@@ -138,6 +138,21 @@ validation and history. This records intent only: no pair classes, suffix
 inference, split/merge repair or differential routing are applied. MCP can route
 a saved pair's tracks with [`pcb.route_pair`](route-planning.md#differential-pairs).
 
+Choose **Review pair suggestions… → Build review list** to inspect current
+names without creating pairs or persistent net IDs. The defaults match `_P`/`_N`,
+`+`/`-` and `_DP`/`_DN` exactly, including case. **Use custom suffixes** replaces
+those defaults with one literal positive/negative suffix pair (1–32 Unicode
+code points, trimmed, control-free, non-overlapping). Local labels and ports
+match within the same sheet occurrence; global names can match across sheets,
+and identical spellings on the same hierarchical nets count as one match. Each
+result shows the exact labels to select in the pair form, even when a different
+spelling matched the suffix. The list shows proposed polarity and explains
+skipped nets, such as a missing partner, ambiguous name, or an existing pair.
+The review builds incrementally in the background, stays cancellable via **Back
+to pairs**, and is discarded when the project revision changes. To keep a
+suggestion, return to the pair form and create it explicitly; there is no bulk
+Apply action.
+
 ## Matching groups
 
 Open **Analyze → Matching Groups** in the PCB editor, or **Analyze → Rules →
