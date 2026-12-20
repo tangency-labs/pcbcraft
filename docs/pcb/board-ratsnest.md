@@ -25,9 +25,14 @@ to route. Each PCB view can hide the airwires of chosen nets while keeping the r
   has accepted connectivity.
 - Right-click a pad, track, via or a drawn airwire and choose **Hide ratsnest for
   NET** or **Show ratsnest for NET**, **Show only ratsnest for NET**, or **Show all
-  ratsnest**. A hidden net's pads and copper still offer **Show ratsnest for NET**.
+  ratsnest**. If a class filter hides the net, the menu explains why instead of
+  offering per-net actions, and the inspector disables that net's eye. Changing or
+  clearing the class filter restores nets hidden only by the class filter without
+  clearing the per-net filter; choose the net-level **Show all ratsnest** to clear
+  both filters.
 - `view.set_ratsnest_net` with `action` `hide`, `show`, `only` or `all` (and `net`,
-  the persistent net UUID, except for `all`) makes the same change from live MCP.
+  the persistent net UUID, except for `all`) changes the net filter from live MCP.
+  Only `all` also clears the class filter; `show` cannot override a hidden class.
   `hide` and `only` need a net with pads on the view's board; `show` also accepts a
   net the filter still lists after it left the board. Unknown views and nets are
   refused without changing the filter. `inspect_editor` reports the filter as
@@ -44,7 +49,7 @@ an Undo that brings a net back restores its setting. **Show only** and **Show al
 ratsnest** replace the whole list, so they drop entries kept for nets that left the
 board. After **Show only**, nets added
 later are hidden too, until **Show all ratsnest**. An airwire whose net has no
-persistent ID is always drawn unless the view shows only chosen nets.
+persistent ID is drawn unless the view shows only chosen nets or only chosen net classes.
 
 Each view keeps its own filter, so a split view can keep the full ratsnest in the
 other pane. A new pane opened beside a PCB view starts as a copy of that view's
@@ -63,6 +68,26 @@ overlay is off, and right-clicking one that resolves to a persistent net offers 
 net's rows.
 The airwires previewed while placing parts from the schematic are not filtered.
 
+## Per-net-class airwire colours and visibility
+
+Each PCB view can also assign a custom airwire colour or hide/show airwires by net class:
+
+- In **View → Nets**, the Net Inspector shows a **Net classes** section above **Board nets**
+  whenever the project defines net classes. Each class row has a colour swatch button (opens the
+  **Ratsnest Class Color** dialog, with **Use default color** to revert) and, once the board has
+  accepted connectivity, an eye toggle that hides or shows that class's airwires.
+- `view.set_ratsnest_class` (`action`: `hide`, `show`, `only` or `all`; `class`: net-class UUID
+  except for `all`) and `view.set_ratsnest_class_color` (`class`: net-class UUID; `color`:
+  `#RRGGBB` or `null` to revert) expose the same per-view settings to live MCP. `inspect_editor`
+  reports them as `board.ratsnest_classes`: `{"only": bool, "classes": [...], "colors": {"<uuid>": "#RRGGBB"}}`.
+- When a net belongs to more than one class with a custom colour, the view chooses deterministically
+  by class name then class UUID. Hiding any of a net's classes hides its airwires (or in **Show only**
+  mode, draws the net only if at least one of its classes is shown); clearing visibility with
+  **Show all ratsnest** or `action: "all"` keeps configured class colours intact.
+- Class colours and visibility are stored in the view's local arrangement setup (plain text,
+  separate from design data) and survive saving and reopening arrangements or switching views.
+  They never modify project files, revisions, DRC checks, outputs or document Undo.
+
 `BoardView::ratsnest()` resolves the accepted baseline's component/terminal groups
 through the actual placed footprints' pin-to-pad mappings and pinned geometry.
 Its endpoint addresses include the project, board, component and terminal, along
@@ -71,22 +96,31 @@ whose schematic source is pending removal keeps its accepted connections until a
 reviewed update accepts that removal. Proposed wire, name and package edits do
 not change accepted membership before Apply.
 
-For each accepted net, the current display approximation sorts available endpoints
-by world X, world Y, component ID and terminal token, then joins consecutive
-endpoints into a spanning chain. There are N−1 lines for N available endpoints,
-including separate endpoint identities at coincident coordinates. Copper tracks
-join pads into islands: a pad and a track connect when they share a copper layer
-and the track's copper overlaps the land, either with an end on the land or with its
-centerline within half its width of a land edge; two tracks on one layer connect when
-their copper overlaps. A through via connects, on every layer, to the tracks, vias and
-pad lands its round pad overlaps. The chain then skips consecutive endpoints whose
-islands are already joined, so a net
-shows one line per island beyond the first and none once fully routed. Sorting costs
-O(T log T) over the accepted terminals rather than constructing every endpoint
-pair. This approximation is deterministic and can be refined independently; it
-is neither a minimum spanning tree nor a clearance or DRC result. Move previews
-keep the committed copper islands until the move is applied.
-Airwire counts do not establish fabrication readiness.
+For each accepted net, the ratsnest computes an exact Euclidean minimum spanning tree
+(MST) over the net's unjoined copper islands. Copper tracks join pads into islands:
+a pad and a track connect when they share a copper layer and the track's copper
+overlaps the land, either with an end on the land or with its centerline within half
+its width of a land edge; two tracks on one layer connect when their copper overlaps.
+A through via connects, on every layer, to the tracks, vias and pad lands its round
+pad overlaps. Prim's algorithm selects the shortest Euclidean pair of pads connecting
+each remaining unjoined island to the growing tree (using exact overflow-free squared
+distance and deterministic `(from, to)` tie-breaking), so K unjoined islands produce
+K−1 shortest airwires and zero once fully routed. For P placed pads on a net this costs
+O(P²) distance comparisons and O(P) working memory.
+
+The ratsnest is recomputed after every committed edit (placement, routing, unrouting,
+accepted updates and Undo/Redo), and updated live while routing a track or dragging a
+footprint. A route that reaches its target merges islands touched by the draft copper
+and rubber-bands the routed net's MST from the moving tip. A blocked guide does not
+connect the destination: the ratsnest uses only the sections already fixed in the
+draft, or the committed tree if there are none. A footprint drag recomputes the
+affected nets' MST topology in real time before commit. Crossing a legacy marker or an
+unconfigured pad with no copper land leaves its airwire outstanding, just as it
+does after commit. Routing follows the snapped pad's net even when pads on
+opposite sides share a center. During a drag, the preview
+checks contacts against the existing ready fill regions without repouring them.
+Airwire counts do not establish
+fabrication readiness.
 
 Unplaced terminals, missing mappings and unavailable physical pads are reported
 separately with their logical addresses. They receive no invented coordinates and
@@ -95,17 +129,24 @@ The board status reports both airwires and unavailable endpoints when present.
 
 The app caches the engine result by view input authority, board target and document
 revision. Placement, accepted updates and Undo invalidate it; panning, zooming and
-visibility changes preserve authored state. Disposable move/rotation previews
-transform the affected line endpoints with the same transform as the footprint.
+visibility changes preserve authored state. Move and rotation previews recompute the
+spanning trees of the footprint’s nets and of nets it may touch or leave. With a
+ready fill, even an unconnected land can bridge two stationary pads on the same
+layer, away from the pour. This also applies after an explicit refill on a board
+with tracks, vias or arcs but no zones. The bridge does not become an airwire
+endpoint. On a board with only pads, the accepted ratsnest and both move and
+route previews ignore fill connectivity. Starting a route therefore keeps the
+accepted airwires until the draft makes contact. Actual lands, including those
+linked by internal jumpers, still count as contacts.
 Thin chrome-owned strokes are painted behind pads, independently of physical
 copper and technical-layer visibility.
 
 ## Placement report
 
 `pcb.placement_report` sums up the airwires the ratsnest draws, so an agent can
-compare two placements before routing. It reads the same lines as the overlay, so a
-routed connection, an unplaced terminal or a change to the display approximation
-changes the report in the same way. It is read-only: the revision, Undo and saved
+compare two placements before routing. It reads the same lines as the overlay — the
+exact Euclidean minimum spanning tree of each net's unjoined copper islands — so a
+routed connection or an unplaced terminal changes the report in the same way. It is read-only: the revision, Undo and saved
 bytes stay as they are, and a `--read-only` session can run it, headless or live.
 
 The reply's `placement_report` holds:

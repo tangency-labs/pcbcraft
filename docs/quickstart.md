@@ -638,16 +638,23 @@ layout use **Layout → Board → Update PCB**. **Create board** explicitly adds
 the first PCB when needed. Existing footprints without recorded accepted state
 first require **Use current state**, which adopts today's schematic, packages and
 connections as the starting point rather than reconstructing earlier history.
-Resolve missing footprint choices in **Changes to Be Applied**, review the report, then
-choose **Update PCB**. The PCB opens with new footprints together on the cursor;
+Review **Changes to Be Applied** and uncheck anything that should wait. Related
+rows are checked together. Missing packages and pad-override conflicts skip only
+the related choices;
+uncheck the removal of a locked footprint, or Update PCB refuses and names it. Choose **Update PCB** to accept the remaining checked changes; reopen
+the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
-**Place footprints** to resume. Package assignment returns directly to the review.
+**Place footprints** to resume. Package assignment returns to the review; if
+changes were unchecked, choose **Review again**. This checks unblocked rows again,
+so uncheck any changes you still want to defer before applying.
 Compatible pad mappings are preselected, including named terminals. The starter
 LED defaults to terminal 1 (Anode) → pad 2 and terminal 2 (Cathode) → pad 1 from
 revision-qualified library data. Saved package mappings take precedence, and
-you can change any default before assigning. Click a change message to reveal its
-parts in open schematic and PCB panes without approving the update. Only existing
+you can change any default before assigning. Use **Reveal affected parts** on a
+selectable change row, or activate the message on non-selectable rows, to reveal
+its parts in open schematic and PCB panes without approving the update; clicking
+a selectable row's text toggles its checkbox. Only existing
 footprints can be highlighted on the PCB. The report includes full mapping and
 connection changes; Show filters control visibility while totals always count
 every warning/error.
@@ -859,6 +866,10 @@ In the live editor the resistor and attached wire move, the project becomes
 unsaved, and GUI **Undo**/**Redo** use the same history. Inspect after each step
 to verify the result. If another edit changed the revision, inspect again before
 retrying. The live editor runs the same project commands as a headless session.
+For a long board design check, the [design check job](mcp.md#design-check-progress-and-cancellation)
+reports progress and lets you cancel without writing the project.
+For a large project, use [paged inspection](mcp.md#inspecting-large-projects)
+to get terminal addresses, tracks or vias without returning the whole project.
 
 To check existing part pins against native libraries already loaded in the session,
 call `execute` with:
@@ -1044,7 +1055,7 @@ In PCB Layout, open **Output Setup** from **Layout → Board** or **Manufacture 
 Fabrication**. Choose what to include and select **Generate ZIP**. You can save
 the settings as a project recipe for later use. The same form is available
 under **Manufacturing → Review → Package**. Gerber profile output uses closed
-Board Outline loops, and the embedded manifest records the byte size and SHA-256
+Board Outline loops, preserving curved edges as circular arcs, and the embedded manifest records the byte size and SHA-256
 of every included file. Desktop asks where to save the ZIP, and the browser
 requests one download.
 

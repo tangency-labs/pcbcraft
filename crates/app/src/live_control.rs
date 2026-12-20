@@ -58,6 +58,8 @@ pub(crate) use crate::live_editor::{WINDOW_CATALOG_BUILDS, live_catalog_revision
 #[cfg(windows)]
 pub(crate) use connection_file::restrict_to_user;
 
+mod design_check;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the copied-configuration endpoint waits for a design or reference check, prepared
@@ -659,12 +661,21 @@ impl LiveControl {
     }
 }
 
-/// One deferred read-only MCP check. The existing endpoint bounds additional peers;
-/// another check is refused while this slot is occupied, rather than growing a queue.
+/// One deferred read-only MCP checker queue, shared by the blocking command and the
+/// opt-in ticketed tool. An uncollected report occupies the same ticket slot.
 #[derive(Debug, Default)]
 pub(super) struct RemoteCheck {
     queue: jobs::Queue<RemoteCheckJob>,
     request: Option<PendingCheck>,
+    ticketed: Option<design_check::TicketedCheck>,
+    stale: std::collections::VecDeque<design_check::StaleTicket>,
+}
+
+#[cfg(test)]
+impl RemoteCheck {
+    pub(super) fn idle(&self) -> bool {
+        self.ticketed.is_none() && self.request.is_none() && !self.queue.busy()
+    }
 }
 
 #[derive(Debug)]
@@ -1095,6 +1106,11 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired"))));
             return;
         }
+        self.retire_check_ticket();
+        if self.remote_check.ticketed.is_some() {
+            request.answer(Err(pcbcraft_mcp::design_check::busy()));
+            return;
+        }
         if self.remote_check.queue.busy() {
             if let Some(started) = dispatch_start {
                 request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
@@ -1140,6 +1156,9 @@ impl PcbApp {
     /// Retire expired/revoked/stale checks without blocking other MCP edits or window input.
     /// In particular, explicit fill invalidation can make a check stale even at the same revision.
     pub(super) fn poll_remote_check(&mut self, ctx: &egui::Context) {
+        if self.poll_check_ticket(ctx) {
+            return;
+        }
         if let Some(pending) = self.remote_check.request.as_ref() {
             let valid = pending.valid(self);
             // The captured source validates its board; MCP does not depend on the focused view.
@@ -1720,9 +1739,15 @@ impl PcbApp {
             let what = request.body()["params"]["command"].as_str().map_or_else(|| "the request".to_owned(), |command| format!("`{command}`"));
             request.answer(Err(Failure::new(ErrorCode::Cancelled, stopped(&what))));
         };
-        let method = request.body()["method"].as_str().unwrap_or_default().to_owned();
-        let command = request.body()["params"]["command"].as_str().map(str::to_owned);
-        let verdict = crate::assistant::gate(self.assistant.mode(), &method, command.as_deref(), |command| self.assistant.always_allowed(command));
+        let method = request.body()["method"].as_str().unwrap_or_default();
+        let params = &request.body()["params"];
+        let (method, command) = if method == pcbcraft_mcp::design_check::METHOD && params["action"] == "start" {
+            ("engine.execute", Some(pcbcraft_engine::CHECK_DESIGN))
+        } else {
+            (method, params["command"].as_str())
+        };
+        let command = command.map(str::to_owned);
+        let verdict = crate::assistant::gate(self.assistant.mode(), method, command.as_deref(), |command| self.assistant.always_allowed(command));
         match (verdict, command) {
             (crate::assistant::Verdict::Ask, Some(command)) if !request.expired() => {
                 let detail = if request.authority.has_setup_upload() {
@@ -1748,10 +1773,11 @@ impl PcbApp {
     /// Run one chat request through the live dispatcher and answer it. An expired request is
     /// dropped unrun: its caller has already given up. An edit that leaves a named net
     /// unlabelled shows its `net_names_lost` status warning, as an editor edit does.
-    fn run_chat_request(&mut self, ctx: &egui::Context, mut request: Request) {
+    fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
         if request.expired() {
             return;
         }
+        let Some(mut request) = self.handle_check_job(ctx, request, true) else { return };
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, true);
             return;

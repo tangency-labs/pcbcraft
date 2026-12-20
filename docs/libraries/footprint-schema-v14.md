@@ -125,7 +125,7 @@ that centered rectangle at its separately calculated height.
 
 An exposed thermal pad usually needs a windowed stencil: several smaller paste
 openings with webs between them instead of one opening over the whole land.
-In `pcbcraft-footprint/15` and `pcbcraft-footprint/21` through `/23`, a pad's `pad_stack` can list them as `mounting_paste_openings` and
+In `pcbcraft-footprint/15` and `pcbcraft-footprint/21` through `/26`, a pad's `pad_stack` can list them as `mounting_paste_openings` and
 `opposite_paste_openings`. Each list holds 2 to 64 openings in the same
 `geometry` and `offset` form as a single `mounting_paste` shape, with the
 offset measured from the pad centre in footprint-local nanometres. The
@@ -160,10 +160,10 @@ it can describe a change to them.
 
 Historical `pcbcraft-footprint/15` keeps every format 14 feature and
 requires a list. Historical `pcbcraft-footprint/21` and newly written
-[`pcbcraft-footprint/22`](footprint-schema.md) and `/23` definitions carry the lists optionally;
+[`pcbcraft-footprint/22`](footprint-schema.md) through `/26` definitions carry the lists optionally;
 existing files keep their format and bytes. The reader refuses a list under
 format 14 or earlier, and refuses format 15 without one. Editor drafts with a list use
-`pcbcraft-library-item/11` (or `/13` when they also carry courtyard height metadata, and `/16` with filled silkscreen artwork). A board-local **Pad Properties** override carries
+`pcbcraft-library-item/11` (or `/13` when they also carry courtyard height metadata, `/16` with filled silkscreen, `/17` with pad-net areas, `/18` with finished-hole metadata or `/19` with castellated pads). A board-local **Pad Properties** override carries
 its own copy of the pad stack, openings included; a board with such an
 override is saved as `pcbcraft-board/67` (see
 [native project storage](../formats/native-project-storage.md#current-board-records)).
@@ -308,7 +308,8 @@ pours on those nets may enter; everything else stays out.
 A footprint with such an area uses
 [`pcbcraft-footprint/24`](../schemas/footprint-v24.schema.json): format 22 plus
 `allow_pad_nets`, with [filled silkscreen](footprint-schema.md#filled-silkscreen-artwork)
-optional. Its editable draft uses `pcbcraft-library-item/17`. Other footprints
+optional. Its editable draft uses `pcbcraft-library-item/17`. With castellated pads,
+the definition uses `/26` and the draft `/19` instead. Other footprints
 keep their format and bytes. KiCad keepouts have no such exception, so an
 imported area starts without one.
 
@@ -340,11 +341,12 @@ Holes of one size with different requirements become
 A pad changed on one board keeps the requirements of its footprint, and
 `pcb.set_pad_properties` refuses to change them there.
 
-A footprint with such a hole uses
+A footprint with such a hole and no castellations uses
 [`pcbcraft-footprint/25`](../schemas/footprint-v25.schema.json): format 24 plus
 `finished_hole`, with filled silkscreen and
 [rule areas that allow pad nets](#allow-the-nets-of-some-pads) optional. Its
-editable draft uses `pcbcraft-library-item/18`. Other footprints keep their
+editable draft uses `pcbcraft-library-item/18`. With [castellated pads](footprint-schema.md#castellated-pads),
+the definition uses `/26` and the draft `/19`, preserving the hole requirements. Other footprints keep their
 format and bytes.
 
 ## Reference assets

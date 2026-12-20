@@ -76,6 +76,7 @@ pub(super) struct EditorViews {
 #[derive(Debug)]
 struct ReportProbe {
     source: ViewInput,
+    drc_finding: Option<usize>,
     board: BoardTarget,
     schematic: HashMap<SheetTarget, (Point, Arc<Selection>)>,
     first_sheet: Option<SheetTarget>,
@@ -258,6 +259,11 @@ impl EditorViews {
     /// Inline drafts own text input until accepted or cancelled, including in a native host.
     pub(super) fn editing_text(&self) -> bool {
         self.active.schematic.text_edit.is_some() || self.rest.values().any(|view| view.schematic.text_edit.is_some())
+    }
+
+    /// Protect unfinished input in the active view and in other native hosts.
+    pub(super) fn has_pending_input(&self, session: &Session) -> bool {
+        self.active.has_pending_input(session) || self.rest.values().any(|view| view.has_pending_input(session))
     }
 
     /// Visit every view, including hidden panes, for shared-project invalidation and preferences.
@@ -803,7 +809,7 @@ impl EditorViews {
     /// placement, or the PCB side alone when a placed part is pending removal.
     pub(super) fn probe_update_parts(&mut self, source: ViewId, board: BoardTarget, parts: &BTreeSet<u64>, session: &Session) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        self.show_report_probe(source, board, parts, view.footprints_for_parts(parts), view, session, true);
+        self.show_report_probe(source, board, parts, view.footprints_for_parts(parts), view, session, None);
     }
 
     /// Project a current finding. The marker, not the owning placement, locates the fault. The
@@ -813,7 +819,7 @@ impl EditorViews {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
         let Some(items) = self.view(source).and_then(|view| view.board.drc.finding_items(session, board, index)) else { return };
         let (parts, footprints) = Self::resolve_drc_items(items, view);
-        self.show_report_probe(source, board, &parts, footprints, view, session, false);
+        self.show_report_probe(source, board, &parts, footprints, view, session, Some(index));
     }
 
     /// Recognize DRC footprint and pad addresses, not track/via IDs, text or coordinates.
@@ -832,7 +838,7 @@ impl EditorViews {
 
     /// Resolve a report once. Work scales with the clicked row's addresses plus at most one
     /// pass over native symbols, not that pass multiplied by the number of open views. With
-    /// `reveal_boards` false, board views highlight the report without panning to it.
+    /// a DRC finding, board views highlight the report without panning to it.
     #[allow(clippy::too_many_arguments)]
     fn show_report_probe(
         &mut self,
@@ -842,7 +848,7 @@ impl EditorViews {
         footprints: BTreeSet<String>,
         project: BoardView<'_>,
         session: &Session,
-        reveal_boards: bool,
+        drc_finding: Option<usize>,
     ) {
         let Some(input) = self.view(source).and_then(|view| view.input(session)) else { return };
         if self.owner(source).is_none() {
@@ -865,11 +871,12 @@ impl EditorViews {
             }
         }
         let schematic = by_sheet.into_iter().map(|(sheet, (at, selection))| (sheet, (at, Arc::new(selection)))).collect();
-        let board_anchor = footprints.first().filter(|_| reveal_boards).and_then(|id| project.footprint_anchor(id));
+        let board_anchor = footprints.first().filter(|_| drc_finding.is_none()).and_then(|id| project.footprint_anchor(id));
         self.selection_source = None;
         self.pending_reveal.clear();
         self.report_probe = Some(ReportProbe {
             source: input,
+            drc_finding,
             board,
             schematic,
             first_sheet,
@@ -889,7 +896,13 @@ impl EditorViews {
 
     /// Do not paint a captured report after an edit, reopen or change of source document.
     fn probe_is_current(&self, probe: &ReportProbe, session: &Session) -> bool {
-        self.owner(probe.source.view()).is_some() && self.view(probe.source.view()).is_some_and(|view| view.accepts(probe.source, session))
+        let source = probe.source.view();
+        self.owner(source).is_some()
+            && self.view(source).is_some_and(|view| {
+                // Fill authority can change without advancing the view's revision.
+                view.accepts(probe.source, session)
+                    && probe.drc_finding.is_none_or(|index| view.board.drc.finding_items(session, probe.board, index).is_some())
+            })
     }
 
     /// A report applies only to a live project pane in its captured opening.
@@ -1842,10 +1855,11 @@ impl PcbApp {
         let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
         let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
         let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
+        self.refresh_comments();
         let board_panel = board.then(|| self.board_panels(ui, area));
         let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
         let mut slot_panels = self.views.active.panels.clone();
-        if self.net_inspector.open {
+        if self.net_inspector.open || self.comments.open {
             slot_panels[crate::workspace_panels::PROPERTIES] =
                 pcbcraft_chrome::workspace::panels::Panel::new(pcbcraft_chrome::workspace::panels::Position::Right);
         }
@@ -1853,7 +1867,7 @@ impl PcbApp {
             area,
             self.browser.rect(),
             &slot_panels,
-            [false, self.properties_open || self.net_inspector.open, self.views.active.filters_open, false],
+            [false, self.properties_open || self.net_inspector.open || self.comments.open, self.views.active.filters_open, false],
             true,
         );
         let properties_area = slots[crate::workspace_panels::PROPERTIES];
@@ -1894,8 +1908,12 @@ impl PcbApp {
                 self.repaint_editors(ui.ctx());
             }
             self.drop_stale_graphic_draft();
+            let enabled = self.comments_enabled();
+            self.comments.show(ui, self.views.active.id(), properties_area, &mut self.preferences.comment_author, self.preferences.units, enabled);
             properties_rect = if self.net_inspector.open {
                 self.net_inspector.rect
+            } else if self.comments.open {
+                self.comments.rect
             } else if self.views.active.is_simulation() && !self.views.active.any_selected() {
                 Rect::NOTHING
             } else {
@@ -1932,7 +1950,7 @@ impl PcbApp {
             drc_area.min.y = drc_area.min.y.max(panels[2].bottom().max(router.bottom()) + if compact { 0. } else { 8. });
             // In Compact it also follows a right-docked Selection filters card instead of overlapping it.
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
-            let revision = self.session.revision();
+            let target = self.views.active.board.target;
             let view = self.views.active.id();
             if self.views.active.board.drc.refresh_hidden_layers_hint(
                 &self.session,
@@ -1941,7 +1959,7 @@ impl PcbApp {
             ) {
                 ui.ctx().request_repaint();
             }
-            match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units, view) {
+            match self.views.active.board.drc.show(ui, drc_area, &self.session, target, self.preferences.units, view) {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
@@ -1979,6 +1997,13 @@ impl PcbApp {
                 // Keep the trial next to the board without covering Width, Layers or DRC.
                 let trial_area = workspace::catalog::uncovered(area, &covered);
                 covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
+            }
+
+            if self.views.active.board.pour_inspector.open {
+                // Keep Pour Inspector clear of existing board cards and consume Up/Down stepping
+                // before the board pane's nudge handler runs in the same frame.
+                let pour_area = workspace::catalog::uncovered(area, &covered);
+                covered.push(self.pour_inspector_panel(ui, pour_area));
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -2259,6 +2284,7 @@ impl PcbApp {
                         });
                     });
                 }
+                self.comment_markers(ui, id);
                 if let Some(bar) = &navigation
                     && let Some(view) = self.views.view(id)
                 {
@@ -2318,6 +2344,7 @@ impl PcbApp {
                 painter.set(slot, egui::Shape::Vec(self.view_background_shapes(&painter, id, area, text_area)));
             }
         }
+        self.apply_comment_action(ui.ctx());
         if let Some((painter, slot, ground)) = background {
             // Generate the focused grid only in the margins, gutters and header bands.
             let mut shapes = Vec::new();
@@ -2465,7 +2492,7 @@ mod tests {
         views.switch_workspace(pcb, Workspace::Board, &session);
         for (name, items, expected) in cases {
             let (parts, footprints) = EditorViews::resolve_drc_items(&items, board_view);
-            views.show_report_probe(pcb, board, &parts, footprints, board_view, &session, true);
+            views.show_report_probe(pcb, board, &parts, footprints, board_view, &session, None);
             let expected_symbols: BTreeSet<_> = expected.iter().map(|&i| symbols[i].clone()).collect();
             let expected_placements: BTreeSet<_> = expected.iter().map(|&i| ids[i].clone()).collect();
             assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, expected_symbols, "{name}");

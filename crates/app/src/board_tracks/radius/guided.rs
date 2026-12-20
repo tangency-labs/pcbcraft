@@ -6,7 +6,9 @@ use pcbcraft_engine::board::circular_guide::{self, Circle, Plan, Spec};
 pub(super) struct Guide {
     catalog: Option<(ViewInput, Vec<Circle>)>,
     selected: Option<(ViewInput, String, Circle)>,
-    from: Option<Point>,
+    /// An explicit pickup is unfinished until placement; a retained guide alone is idle.
+    pub(super) pending_pickup: bool,
+    pub(super) from: Option<Point>,
     landing: Option<Point>,
     offset: Option<(bool, f64)>,
     pub(super) next_start: Option<Point>,
@@ -26,6 +28,7 @@ impl Default for Guide {
         Self {
             catalog: None,
             selected: None,
+            pending_pickup: false,
             from: None,
             landing: None,
             offset: None,
@@ -50,6 +53,7 @@ impl Guide {
         self.temporary = false;
         self.catalog = None;
         self.selected = None;
+        self.pending_pickup = false;
         self.hovered = None;
         self.from = None;
         self.landing = None;
@@ -148,6 +152,7 @@ impl Guide {
             *captured = source;
         }
         self.catalog = None;
+        self.pending_pickup = false;
         self.from = continuation;
         self.next_start = None;
         self.approaching = false;
@@ -158,7 +163,11 @@ impl Guide {
     pub(super) fn escape(&mut self) -> bool {
         self.preview = None;
         self.error = None;
-        self.from.take().is_some() || self.selected.take().is_some()
+        if self.from.take().is_some() {
+            return true;
+        }
+        self.pending_pickup = false;
+        self.selected.take().is_some()
     }
     /// Use the shared length and menu controls, retaining unit meaning on unit changes.
     pub(super) fn controls(&mut self, ui: &mut Ui, unit: units::Unit) {
@@ -289,6 +298,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         if clicked {
             if let Some(circle) = candidate {
                 guide.select(source, layer, circle);
+                guide.pending_pickup = true;
             } else {
                 out.error = Some("Select a circular edge, hole or graphic.".into());
             }

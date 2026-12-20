@@ -170,6 +170,20 @@ pub struct PairResolution {
     pub objects: [Resolution; 2],
     /// Deduplicated conflicts from the two independently resolved objects.
     pub conflicts: Vec<Conflict>,
+    /// Class-to-class entries linking a class of one object to a class of the other, in
+    /// (holder, other) UUID order. They only tighten `clearance_nm`; omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub class_pairs: Vec<ClassPairContribution>,
+}
+
+/// One authored class-to-class clearance: the class holding the entry, its definition
+/// revision, the other class it names and the required spacing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClassPairContribution {
+    pub rule: Uuid,
+    pub revision: u32,
+    pub other: Uuid,
+    pub value_nm: i64,
 }
 
 /// Evaluate relationships only where authored operands exist, except supported geometry bounds.
@@ -369,6 +383,8 @@ impl Project {
     /// Resolve each object's dimensions independently, then take the larger clearance. Sources
     /// and object reports are canonicalized so swapping sides is identical, including conflicts.
     /// Different preferences across objects do not conflict or change either object's route sizes.
+    /// A class-to-class entry from a class on one side naming a class on the other side also
+    /// applies, in either direction; the result is the largest of all of them, so it only tightens.
     pub fn resolve_class_clearance(&self, left: &[Uuid], right: &[Uuid], board: Option<BoardTarget>) -> Result<PairResolution, CommandError> {
         let mut objects = [self.resolve_net_classes(left, board)?, self.resolve_net_classes(right, board)?];
         objects.sort_by(|a, b| a.classes.cmp(&b.classes));
@@ -397,7 +413,26 @@ impl Project {
         let (Some(Some(left)), Some(Some(right))) = (spacing.next(), spacing.next()) else {
             return Err(CommandError::InvalidParams("Missing clearance baseline.".into()));
         };
-        let clearance_nm = pair_clearance(left, right);
-        Ok(PairResolution { board, clearance_nm, contributions, objects, conflicts })
+        // Both traversals may visit one directed entry when class sets overlap. Its UUID
+        // key deduplicates it without scanning the results and retains canonical order.
+        let mut class_pairs = BTreeMap::new();
+        for (holders, others) in [(&objects[0].classes, &objects[1].classes), (&objects[1].classes, &objects[0].classes)] {
+            for holder in holders {
+                let Some(class) = self.net_classes.get(*holder) else { continue };
+                for other in others {
+                    if let Some(&value_nm) = class.clearance_to.get(other) {
+                        class_pairs.entry((class.id, *other)).or_insert_with(|| ClassPairContribution {
+                            rule: class.id,
+                            revision: class.revision,
+                            other: *other,
+                            value_nm,
+                        });
+                    }
+                }
+            }
+        }
+        let class_pairs: Vec<_> = class_pairs.into_values().collect();
+        let clearance_nm = class_pairs.iter().map(|entry| entry.value_nm).fold(pair_clearance(left, right), pair_clearance);
+        Ok(PairResolution { board, clearance_nm, contributions, objects, conflicts, class_pairs })
     }
 }

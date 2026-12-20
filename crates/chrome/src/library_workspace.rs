@@ -295,6 +295,9 @@ pub fn table_with_menus(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], menu
 }
 
 /// Draw the selectable table shared by [`table_with_reveal`] and [`table_with_menus`].
+/// Dragging a header divider sets that column's width and double-clicking it restores the
+/// automatic width. Widths persist across sessions per set of `headers`, and each divider is the
+/// live MCP target `dialog:column_divider:library_items:{index}`.
 /// Returns whether any table row or branch disclosure button currently has keyboard focus.
 fn item_table(
     ui: &mut Ui,
@@ -307,15 +310,25 @@ fn item_table(
 ) -> bool {
     ui.spacing_mut().scroll.floating = false;
     ui.spacing_mut().scroll.bar_width = Tokens::get().space_6;
+    // This function draws the Parts Library item lists and the net choice, pin, statistics,
+    // fabrication check and remap tables. Keying the persisted widths by the column set keeps
+    // each kind of table's widths apart, while copies of one table share them.
+    let widths = egui::Id::unique(("library_items_columns", headers));
+    let dragged: Vec<Option<f32>> = ui.data_mut(|data| data.get_persisted(widths).unwrap_or_default());
     let columns: Vec<_> = headers
         .iter()
         .enumerate()
-        .map(|(i, label)| kit::Column::new(label, if i == 0 { 2.0 } else { 1.0 }).flex().min_content_width(if i == 0 { 160.0 } else { 95.0 }))
+        .map(|(i, label)| {
+            kit::Column::new(label, if i == 0 { 2.0 } else { 1.0 })
+                .flex()
+                .min_content_width(if i == 0 { 160.0 } else { 95.0 })
+                .manual_width(dragged.get(i).copied().flatten())
+        })
         .collect();
     let mut focused = false;
     egui::ScrollArea::vertical().id_salt("library_table_vertical").auto_shrink([false, false]).show(ui, |ui| {
         kit::table_custom(ui, "library_items", &columns, "No matching items", |ui, table| {
-            table.headers(ui, |_, _| false);
+            table.headers_resizable(ui, widths, |_, _| false);
             if rows.is_empty() {
                 // The kit's empty note fills the remaining width. Keep it within the snapped header width.
                 ui.set_max_width(ui.min_size().x);
@@ -916,5 +929,50 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "unexpected horizontal scrollbar behavior at {mismatches:?}");
+    }
+
+    /// Dragging a Parts Library header divider widens that column, another column set keeps its
+    /// own widths, and a double-click restores the automatic width (#1752).
+    #[test]
+    fn dragged_item_table_column_widths_persist_per_column_set() {
+        const PARTS: &[&str] = &["Name", "Type", "Category", "Packages", "Orderable", "Rev"];
+        const PINS: &[&str] = &["Number", "Name", "Type", "Unit", "Side"];
+        let ctx = Context::default();
+        let frame = |headers: &[&str], events: Vec<egui::Event>| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 600.0))), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(900.0);
+                table(ui, headers, &[], |_| {});
+            });
+            output.textures_delta.clear();
+        };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let name = || registry::rect_of("dialog:column:library_items:Name").expect("the Name column is published").width();
+
+        frame(PINS, vec![]);
+        let pins_before = name();
+        frame(PARTS, vec![]);
+        let before = name();
+        let divider = registry::rect_of("dialog:column_divider:library_items:0").expect("the Name divider is a live target").center();
+        let end = divider + vec2(80.0, 0.0);
+        frame(PARTS, vec![egui::Event::PointerMoved(divider), button(divider, true)]);
+        frame(PARTS, vec![egui::Event::PointerMoved(end)]);
+        frame(PARTS, vec![button(end, false)]);
+        frame(PARTS, vec![]);
+        let dragged = name();
+        assert!(dragged > before + 40.0, "Name widened: {before} -> {dragged}");
+
+        frame(PINS, vec![]);
+        assert!((name() - pins_before).abs() <= 1.0, "the pin table keeps its own Name width");
+
+        frame(PARTS, vec![]);
+        let divider = registry::rect_of("dialog:column_divider:library_items:0").unwrap().center();
+        frame(PARTS, vec![egui::Event::PointerMoved(divider), button(divider, true)]);
+        frame(PARTS, vec![button(divider, false)]);
+        frame(PARTS, vec![button(divider, true)]);
+        frame(PARTS, vec![button(divider, false)]);
+        frame(PARTS, vec![]);
+        assert!((name() - before).abs() <= 1.0, "double-click restores the automatic width: {before} -> {}", name());
     }
 }

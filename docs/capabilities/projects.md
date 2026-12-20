@@ -9,6 +9,9 @@
 - [New from Template…](../editor-guide.md#new-project-from-a-template) starts an independent project from any
   saved one on desktop.
 - rename, open, save/save-as folders or `.pc`.
+- `pcbcraft-cli merge` combines two edited copies of a project from their common base, by hand or
+  as a Git merge driver for `.pc` packages. It lists conflicts and can settle them for one side. See
+  [Merge two copies of a project](../automation/command-line-merge.md).
 - Desktop `pcbcraft <path>` opens a project folder, `project.json` or `.pc` at startup and a failed
   open keeps Home usable.
 - Home shows populated board previews for Sensor node, Dual LED flasher and STM32 LED Controller.
@@ -27,6 +30,10 @@
 - Desktop [saved-version
   history](../formats/native-project-storage.md#local-history-of-saved-versions) with headless list,
   restore and export.
+- Desktop Version History has a Local History tab, which lists the saved versions above without Git
+  and restores one as a separate copy, and a Git History tab, which lists the Git commits and tags
+  that changed the project and restores one as an undoable edit, also [without a
+  window](../automation/headless-mcp.md#restore-a-version-from-git).
 - Opt-in timed Save for a dirty project with a destination (off by default).
 - Shared undo/redo.
 - Supported split document schemas remain readable under the [current project

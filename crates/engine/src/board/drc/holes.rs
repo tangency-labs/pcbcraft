@@ -306,13 +306,13 @@ struct Cursor {
 const CANDIDATES_PER_UNIT: usize = 64;
 
 /// A strict minimum: equality passes, while contact or overlap fails even at a zero limit.
-fn violates(gap: f64, limit: i64) -> bool {
+pub(in crate::board) fn violates(gap: f64, limit: i64) -> bool {
     gap <= 0. || gap < limit as f64
 }
 
 /// Copper on the hole owner's physical island, or on its one resolved net, is the same net.
 /// Unknown or conflicting membership never proves it.
-fn same_net(owner: &Item, copper: &Item) -> bool {
+pub(in crate::board) fn same_net(owner: &Item, copper: &Item) -> bool {
     owner.island == copper.island || (owner.intended_nets.len() == 1 && owner.intended_nets == copper.intended_nets)
 }
 
@@ -325,7 +325,7 @@ fn violation(kind: Kind, message: String, a: (&str, &Contour), b: (&str, &Contou
         (Some(arc), None) => arc_gap_midpoint(second.1, arc),
         _ => first.1.gap_midpoint(second.1),
     };
-    Violation { kind, message, at, items: vec![first.0.to_owned(), second.0.to_owned()], nets: Vec::new() }
+    Violation { kind, message, at, items: vec![first.0.to_owned(), second.0.to_owned()], clearance: None, nets: Vec::new() }
 }
 
 /// Mark the middle of the gap between a hole and a circular copper sweep. The hole core is
