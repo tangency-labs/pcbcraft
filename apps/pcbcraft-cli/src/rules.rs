@@ -128,8 +128,8 @@ fn list_values(text: &mut String, path: &str, value: &Value) {
     }
 }
 
-/// The preview as text: each difference, with all values of an added or removed record, then what
-/// stops the import.
+/// The preview as text: each difference, with all values of an added or removed record, the records
+/// matched under another ID, then what stops the import.
 fn describe(review: &Value) -> String {
     let mut text = String::new();
     let rows = review["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -157,6 +157,13 @@ fn describe(review: &Value) -> String {
         if row["field"].is_null() {
             list_values(&mut text, "", if row["after"].is_null() { &row["before"] } else { &row["after"] });
         }
+    }
+    let mapping = &review["mapping"];
+    let classes = mapping["net_classes"].as_array().into_iter().flatten();
+    for entry in std::iter::once(&mapping["board"]).chain(classes).filter(|entry| entry["file"] != entry["project"]) {
+        let holder = entry["name"].as_str().map_or_else(|| "board".to_owned(), |name| format!("net class \"{name}\" by name"));
+        let id = |side: &str| entry[side].as_str().unwrap_or_default().to_owned();
+        let _ = writeln!(text, "matched: {holder}, {} -> {}", id("file"), id("project"));
     }
     let unresolved = review["unresolved"].as_array().into_iter().flatten().filter_map(|entry| entry["message"].as_str());
     let errors = review["errors"].as_array().into_iter().flatten().filter_map(Value::as_str);

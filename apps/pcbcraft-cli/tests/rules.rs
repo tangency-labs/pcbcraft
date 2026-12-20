@@ -117,6 +117,32 @@ fn limits_looser_than_the_defaults_are_listed() {
     assert_eq!(looser, ["changed: board, clearance_nm: 200000 -> 150000 (Looser than the built-in default.)"]);
 }
 
+/// The preview names the records that have another ID in the project than in the file.
+#[test]
+fn records_matched_under_another_id_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    for name in ["source.pc", "target.pc"] {
+        let mut session = project(None);
+        class(&mut session, "Power");
+        save(&session, &path(name));
+    }
+    let mut ids = Vec::new();
+    for (input, output) in [("source.pc", "rules.json"), ("target.pc", "target.json")] {
+        assert!(run(dir.path(), &["rules", "export", input, output]).status.success());
+        let set: Value = serde_json::from_slice(&fs::read(path(output)).unwrap()).unwrap();
+        ids.push([&set["source_board"], &set["net_classes"][0]["id"]].map(|id| id.as_str().unwrap().to_owned()));
+    }
+    let preview = run(dir.path(), &["rules", "preview", "target.pc", "rules.json"]);
+    assert!(preview.status.success(), "{}", text(&preview.stderr));
+    let matched: Vec<_> = text(&preview.stdout).lines().filter(|line| line.starts_with("matched: ")).collect();
+    let expected =
+        [format!("matched: board, {} -> {}", ids[0][0], ids[1][0]), format!("matched: net class \"Power\" by name, {} -> {}", ids[0][1], ids[1][1])];
+    assert_eq!(matched, expected);
+    let own = run(dir.path(), &["rules", "preview", "source.pc", "rules.json"]);
+    assert_eq!(text(&own.stdout), "No differences.\n");
+}
+
 /// Text quoted from a bad file can't control the terminal.
 #[test]
 fn a_bad_file_is_quoted_safely() {
