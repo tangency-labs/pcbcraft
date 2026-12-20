@@ -261,9 +261,10 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `if`/`then`/`else`: adding `if` and `then` together with no `else` is compatible for an
 ///   object schema if the guard requires a name excluded by the old closed schema or restricts
 ///   an old required enum property to new values. Other changes are breaking.
-/// - `allOf`: adding it is compatible when every entry is an `if`/`then` pair (no `else`) whose
-///   guard is disjoint from the old schema by the same rule as a top-level `if`/`then`, so an
-///   operation-specific condition can join a schema that already has one. Other changes are
+/// - `allOf`: adding it, or appending entries to an existing `allOf` while keeping every earlier
+///   entry unchanged, is compatible when every added entry is an `if`/`then` pair (no `else`)
+///   whose guard is disjoint from the old schema by the same rule as a top-level `if`/`then`, so
+///   an operation-specific condition can join a schema that already has one. Other changes are
 ///   breaking.
 /// - a top-level `oneOf` added to a closed object whose alternatives are only `required` lists
 ///   is compatible when one alternative names only old required parameters and every other one
@@ -406,16 +407,22 @@ fn is_disjoint_if_then(old: &Map<String, Value>, new: &Map<String, Value>, close
     is_disjoint_guard(old, if_obj, closed)
 }
 
-/// A new `allOf` is compatible when the old schema had none and each entry is an `if`/`then`
-/// pair without `else` whose guard [`is_disjoint_guard`] cannot match any old input.
+/// Adding or extending `allOf` is compatible when every existing entry is kept unchanged as a
+/// prefix and every added entry is an `if`/`then` pair without `else` whose guard
+/// [`is_disjoint_guard`] cannot match any old input.
 fn is_disjoint_all_of(old: &Map<String, Value>, new: &Map<String, Value>, closed: bool) -> bool {
-    if old.contains_key("allOf") {
-        return false;
-    }
-    let Some(entries) = new.get("allOf").and_then(Value::as_array).filter(|entries| !entries.is_empty()) else {
+    let old_entries = match old.get("allOf") {
+        None => &[][..],
+        Some(Value::Array(entries)) => entries.as_slice(),
+        Some(_) => return false,
+    };
+    let Some(new_entries) = new.get("allOf").and_then(Value::as_array) else {
         return false;
     };
-    entries.iter().all(|entry| {
+    let Some(added) = new_entries.strip_prefix(old_entries).filter(|added| !added.is_empty()) else {
+        return false;
+    };
+    added.iter().all(|entry| {
         let Some(entry) = entry.as_object() else { return false };
         let Some(if_obj) = entry.get("if").and_then(Value::as_object) else { return false };
         entry.len() == 2 && entry.contains_key("then") && is_disjoint_guard(old, if_obj, closed)

@@ -136,11 +136,14 @@ pub(crate) fn check_segments(points: &[Point], steps: impl Fn(usize) -> bool) ->
 /// At the points in `vias`, increasing indices where a via pair takes the route to another layer,
 /// the centerline may also turn straight back, and segments on different layers, as the via points
 /// divide them, may cross. The offending points are named by their `numbers`. A straight-through
-/// interior point is accepted.
+/// interior point is accepted, and so is a 90° turn that rounding to whole nanometres made slightly
+/// sharper, as in a line from [`beside`].
 pub(crate) fn check_turns(points: &[Point], numbers: &[usize], vias: &[usize], layers: &[uuid::Uuid]) -> Result<(), String> {
     for (index, triple) in points.windows(3).enumerate() {
         let turn = dot(direction(triple[0], triple[1]), direction(triple[1], triple[2]));
-        if turn < -1e-9 && !(vias.contains(&(index + 1)) && turns_back(triple[0], triple[1], triple[2])) {
+        // Points half a nanometre off in x and y turn a segment by at most √2 nm over its length.
+        let rounding = std::f64::consts::SQRT_2 * (1. / distance(triple[0], triple[1]) + 1. / distance(triple[1], triple[2]));
+        if turn < -1e-9 - rounding.min(0.1) && !(vias.contains(&(index + 1)) && turns_back(triple[0], triple[1], triple[2])) {
             return Err(format!("the centerline turns by more than 90° at point {}; use 45° or 90° turns", numbers[index + 1]));
         }
     }
@@ -323,6 +326,13 @@ pub(crate) fn mitres(points: &[Point]) -> Vec<Vector> {
             (None, None) => (0., 0.),
         })
         .collect()
+}
+
+/// The line `left` nanometres to the left of `points`, with the same turns. Positions round to whole
+/// nanometres.
+pub(crate) fn beside(points: &[Point], left: f64) -> Vec<Point> {
+    let moved = |at: i64, mitre: f64| at + (mitre * left).round() as i64;
+    points.iter().zip(mitres(points)).map(|(at, mitre)| Point { x_nm: moved(at.x_nm, mitre.0), y_nm: moved(at.y_nm, mitre.1) }).collect()
 }
 
 /// Centerline segment `segment` is too short for a track offset around its bends, and the
