@@ -23,8 +23,9 @@ preview. Leave the mouse button up while you try the spacing controls.
 ## Compare the gaps
 
 Press **Alt+.** to increase **Track gap** or **Alt+,** to decrease it.
-You can also hold **Alt+Shift** and scroll. Try **40 mil** (1.016 mm).
-Watch the space between the middle and bottom tracks. The top two still
+You can also hold **Alt+Shift** and scroll. The gap moves in round steps of
+the display unit. Try **40 mil**, as in these pictures, or **1 mm** when the
+display is in millimetres. Watch the space between the middle and bottom tracks. The top two still
 use **Pair gap**, about 7.87 mil (0.2 mm) in this example.
 
 [![The gap readout shows 40 mil. The lower track pulls away while the top two remain close together.](../book/images/track-group-wide.png)](../book/images/track-group-wide.png)
