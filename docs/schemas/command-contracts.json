@@ -18172,6 +18172,28 @@
         "type": "object"
       }
     },
+    "pcb.preroute_check": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "grid_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.preview_assembly_profile": {
       "params": {
         "additionalProperties": false,

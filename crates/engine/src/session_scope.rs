@@ -109,6 +109,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::impedance::CALCULATE_IMPEDANCE
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::preroute::PREROUTE_CHECK
             | board::census::CENSUS
             | board::circular_guide::INSPECT_GUIDES
             | board::replication::MATCH_BLOCK_TARGETS
