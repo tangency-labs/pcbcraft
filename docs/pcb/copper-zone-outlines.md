@@ -125,9 +125,13 @@ the board-edge clearance plus that 1 µm from the chords, so the clearance holds
 from the authored curve. For edge rules below 1 µm, including zero, the chords
 stay within 498 nm and the board material is inset by 500 nm before applying
 that clearance, so the approximation adds no stock outside the board.
-A cut-out is a void of the board, and fill keeps the
-same clearance around it. DRC's board-edge check of zone copper measures against
-the same flattened board. A curved outline needing more than 4096 chord points
+A cut-out is a void of the board, and fill keeps the same clearance around it.
+Before a curved-board pour becomes available, each retained island is checked
+against the original lines and circular arcs, including the edges of cut-outs.
+Even at zero clearance the pour keeps 1 nm for the containment check. If the
+check fails, the fill is unavailable. DRC measures zone copper against those
+original edges too, not against the chords. The authored and manufacturing
+outlines keep their arcs. A curved outline needing more than 4096 chord points
 in total makes fill unavailable with that reason rather than a coarser pour.
 Curved artwork on other layers does not affect fill.
 **Layout → Board → Remove pours** removes the actual derived copper while

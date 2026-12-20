@@ -122,6 +122,22 @@ fn circular_cutout_is_a_void_with_edge_clearance() {
     assert_eq!(board.contains([center.x_nm, center.y_nm]).unwrap(), Some(false));
 }
 
+/// A narrow ligament between a round hole and the left straight edge still carries copper.
+#[test]
+fn narrow_copper_beside_a_curved_void() {
+    let mut s = fixture(Connection::Solid, 0);
+    let edge = view(&s).effective_rules().values.edge_clearance_nm;
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let center = Point { x_nm: -5_000_000 + 2 * edge + 50_000 + 1_000_000, y_nm: 15_000_000 };
+    let points = [-1_000_000, 1_000_000].map(|dx| Point { x_nm: center.x_nm + dx, ..center });
+    let arcs = [0, 1].map(|edge| DrawingArc { edge, center, direction: Direction::Clockwise });
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    let islands = assert_curved_outline_fills(&mut s);
+    assert_clear_of_disc(&islands, center, 1_000_000 + edge);
+    let midpoint = [-5_000_000 + edge + 25_000, center.y_nm];
+    assert!(islands.iter().any(|island| island.region.contains(midpoint).unwrap() == Some(true)));
+}
+
 /// A shallow circular segment and its straight return still enclose a real cut-out.
 #[test]
 fn shallow_cutout_keeps_its_clearance() {
@@ -252,6 +268,20 @@ fn circular_void_clearance_threshold() {
         Arc::make_mut(&mut fill).zones[0].islands[0].region = Regions::circle([x, 15_000_000], 1_000_000).unwrap();
         let findings = diagnostics_for_fill(v, &geometry, rules, &fill);
         assert_eq!(findings.iter().any(|p| p.kind == ProblemKind::BoardEdge), delta < 0, "{delta}: {findings:?}");
+    }
+}
+
+/// No edge intersection is needed to put an entire island on the wrong side.
+#[test]
+fn copper_inside_a_circular_void_is_not_board_material() {
+    let mut s = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+    let v = view(&s);
+    let outline = v.outline_edges();
+    for center in [[10_000_000, 15_000_000], [30_000_000, 15_000_000]] {
+        let island = Regions::circle(center, 100_000).unwrap();
+        assert!(!outline.clears_copper(&island, 0).unwrap());
+        assert!(!outline.clears_copper(&island, v.effective_rules().values.edge_clearance_nm).unwrap());
     }
 }
 

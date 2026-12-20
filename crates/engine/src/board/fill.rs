@@ -886,7 +886,9 @@ pub(in crate::board) fn compute_cancellable(
                         if let Some(outline) = &original {
                             for island in &layer.islands {
                                 check_cancel(canceled)?;
-                                if !outline.clears_copper(&island.region, view.effective_rules().values.edge_clearance_nm)? {
+                                // At zero rule retain 1 nm of the numerical reserve, so rounding
+                                // the containment witness cannot move it across the boundary.
+                                if !outline.clears_copper(&island.region, view.effective_rules().values.edge_clearance_nm.max(1))? {
                                     return Err(format!("Zone {} cannot keep its clearance from the original curved Board Outline.", zone.id));
                                 }
                             }
