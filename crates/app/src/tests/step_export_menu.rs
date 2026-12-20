@@ -162,7 +162,7 @@ fn unbound_parts_appear_only_after_saving_and_not_after_cancelling() {
     assert!(h.query_by_label_contains("Saved STEP assembly").is_none());
 
     // Save fails: shows only the save error and drops the pending unbound note so a later
-    // board-only save shows plain "Saved STEP assembly".
+    // board-only save shows only its own exclusions, not stale missing-model warnings.
     click(&mut h, "File");
     click_handle(&mut h, "file:export_step");
     click_handle(&mut h, "dialog:step_export:ok");
@@ -183,5 +183,7 @@ fn unbound_parts_appear_only_after_saving_and_not_after_cancelling() {
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
     h.run();
     assert!(h.state().message.is_none());
-    assert!(h.query_by_label("Saved STEP assembly").is_some(), "{:?}", h.state().file_notice);
+    assert!(h.query_by_label_contains("Saved STEP assembly. Left out J1, J2").is_some(), "{:?}", h.state().file_notice);
+    assert!(h.query_by_label_contains("component models disabled").is_some());
+    assert!(h.query_by_label_contains("No 3D model was written").is_none());
 }
