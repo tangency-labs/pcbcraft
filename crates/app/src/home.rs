@@ -38,7 +38,6 @@ enum Action {
     CheckUpdates,
     #[cfg(not(target_arch = "wasm32"))]
     OpenRecent(usize),
-    #[cfg(not(target_arch = "wasm32"))]
     Recovery,
     #[cfg(not(target_arch = "wasm32"))]
     RemoveRecent(usize),
@@ -115,7 +114,6 @@ impl PcbApp {
         let artwork_row = if IN_BROWSER { 3 } else { 6 };
         rows.insert(artwork_row, ("home:import_artwork", "Import Artwork…", String::new(), can_import_artwork, Some(Action::ImportArtwork)));
         let first_save = artwork_row + 1;
-        #[cfg(not(target_arch = "wasm32"))]
         if self.session.project().is_none() {
             rows.push(("home:recovery", "Recover unsaved work…", String::new(), file_ready, Some(Action::Recovery)));
         }
@@ -137,6 +135,10 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(picked, Some(Action::ImportKiCad | Action::ImportEasyEDA | Action::NewFromTemplate | Action::Recovery)) {
+                pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
+            }
+            #[cfg(target_arch = "wasm32")]
+            if picked == Some(Action::Recovery) {
                 pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
             }
             if row.clicked() {
@@ -357,7 +359,6 @@ impl PcbApp {
             Action::ClearRecent => self.files.recent.clear(),
             #[cfg(not(target_arch = "wasm32"))]
             Action::Connect => self.dialog = Dialog::LocalMcp { error: None, copied: false },
-            #[cfg(not(target_arch = "wasm32"))]
             Action::Recovery => self.open_recovery_offer(ctx),
         }
     }
