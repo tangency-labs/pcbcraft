@@ -469,12 +469,12 @@ mod tests {
     #[test]
     fn an_open_blind_via_opens_the_mask_on_its_own_face() {
         let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({"create_board":true})).unwrap();
         let mut run = |command: &str, mut params: serde_json::Value| {
             params["expected_revision"] = session.revision().into();
             session.apply(command, &params).unwrap();
             session.project().unwrap().clone()
         };
-        run("project.new", serde_json::json!({"create_board":true}));
         let project = run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, serde_json::json!({"copper_layers":4}));
         let setup = project.board_setup().unwrap();
         let stack: Vec<_> = setup.copper_stack().map(|copper| copper.layer).collect();

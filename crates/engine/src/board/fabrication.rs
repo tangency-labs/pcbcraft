@@ -1195,6 +1195,8 @@ impl BoardView<'_> {
         self.plotted_fabrication_with_drill_hook(Selection::default(), None, None, drill_hook)
     }
 
+    /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
+    /// with blind or buried vias, or with machining the files cannot describe, before writing any.
     fn plotted_fabrication_with_drill_hook(
         self,
         selection: Selection<'_>,
