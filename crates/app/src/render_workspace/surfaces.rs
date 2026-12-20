@@ -285,7 +285,7 @@ fn visit_mask_over_copper(
         }
     }
     if selection.visibility.vias {
-        for via in board.vias() {
+        for via in board.vias().iter().filter(|via| via.reaches(layer)) {
             tint(Regions::circle(board1_xy(via.at), via.diameter_nm)?)?;
         }
     }

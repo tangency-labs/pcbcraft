@@ -190,15 +190,18 @@ pub(super) fn visit(
     if !visibility.vias {
         return Ok(());
     }
-    let via_faces: Vec<_> = if stack.is_empty() { vec![front, back] } else { faces.into_values().collect() };
+    // Without a board setup every via goes through, and no layer tells its faces apart.
+    let via_faces: Vec<_> =
+        if stack.is_empty() { vec![(None, front), (None, back)] } else { faces.into_iter().map(|(layer, face)| (Some(layer), face)).collect() };
 
     // Reuse the display contour of each via size. Translate every instance before clipping,
     // since overlapping or coincident drills can remove material from a neighboring land.
     let mut meshes = BTreeMap::new();
     for via in board.vias() {
         let at = board1_xy(via.at);
+        let via_faces = || via_faces.iter().filter(|(layer, _)| layer.is_none_or(|layer| via.reaches(layer))).map(|(_, face)| *face);
         if !recesses.is_empty() {
-            for &face in &via_faces {
+            for face in via_faces() {
                 let mut copper = Regions::circle(at, via.diameter_nm)?;
                 subtract_face_openings(&mut copper, face)?;
                 visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
@@ -228,7 +231,7 @@ pub(super) fn visit(
             }
             mesh
         };
-        for &face in &via_faces {
+        for face in via_faces() {
             visit_face(&mesh, face, &mut emit);
         }
     }
@@ -259,9 +262,10 @@ pub(super) fn drawing_arc_region(center: Point, start: Point, end: Point, direct
     arc_geometry_region(center, arc)
 }
 
-/// Collect the same supported round openings as the board substrate, suppressing duplicates.
+/// Collect the same supported round openings as the board substrate, suppressing duplicates. The hole
+/// of a blind or buried via is left out, as it doesn't go through the board.
 pub(super) fn round_drills(board: BoardView<'_>, footprints: &[FootprintView<'_>]) -> BTreeSet<([i64; 2], i64)> {
-    let vias = board.vias().iter().map(|via| (board1_xy(via.at), via.drill_nm));
+    let vias = board.vias().iter().filter(|via| via.span.is_none()).map(|via| (board1_xy(via.at), via.drill_nm));
     let footprint_drills = footprints.iter().flat_map(|footprint| {
         let pads = footprint.pads.iter().filter_map(|pad| Some((board1_xy(pad.center), pad.drill_nm?)));
         let holes = footprint.non_plated_holes.iter().map(|hole| (board1_xy(hole.center), hole.diameter_nm));

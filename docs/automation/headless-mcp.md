@@ -581,7 +581,9 @@ the spans with the ones the fabricator offers; without a profile any two layers 
 Until they support these vias, the following are refused on a board that has one, with the via
 named: fabrication files, the fabrication drawing, Specctra export, DXF export of holes, the board
 cross-section, copying the via or a block's layout, and guided, pair, group, fan-out and escape
-routing and length tuning. The editor draws such a via like any other.
+routing and length tuning. The 2D board view draws such a via
+like any other. The 3D view shows its copper on the layers it reaches and, like the exported board
+model, leaves out its hole.
 
 ### Board views in `inspect_project`
 
