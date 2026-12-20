@@ -767,6 +767,21 @@ fn a_name_used_by_a_label_and_a_power_symbol_is_refused_with_its_name() {
     assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("`GND`") && m.contains("power symbol")), "{refused:?}");
 }
 
+/// KiCad joins a local label to the power symbol of the same name on its sheet.
+#[test]
+fn a_local_label_joins_the_power_symbol_of_its_name() {
+    let items = [
+        place("T:R", "R1", 0.0, 0.0, 0, ""),
+        place("power:GND", "#PWR01", 0.0, 3.81, 0, ""),
+        place("T:R", "R2", 20.32, 0.0, 0, ""),
+        r#"(label "GND" (at 20.32 3.81 0))"#.into(),
+    ]
+    .concat();
+    let found = nets(&import(&file(&items), "Shared name").unwrap().project);
+    let shared = found.iter().filter(|net| net.iter().any(|pin| pin.starts_with("R1.")) && net.iter().any(|pin| pin.starts_with("R2."))).count();
+    assert_eq!(shared, 1, "{found:?}");
+}
+
 #[test]
 fn power_flags_are_left_out_rather_than_refused_on_a_pin() {
     let items = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("power:PWR_FLAG", "#FLG01", 0.0, 3.81, 0, "")].concat();
@@ -1783,7 +1798,7 @@ fn buses_entries_and_bus_labels_import() {
     assert_eq!(label.style, crate::net_labels::Style::Bus);
     let analysis = project.bus_analysis();
     assert_eq!(analysis.entries.iter().map(|entry| entry.member.clone()).collect::<Vec<_>>(), [Some("D0".into()), Some("D1".into())]);
-    assert_eq!(project.check_buses().total_findings, 0);
+    assert_eq!(project.check_buses(&mut Default::default()).total_findings, 0);
     let notes: Vec<_> = imported.report.notes().collect();
     assert!(!notes.iter().any(|(what, _)| *what == "wire ends that touch nothing"), "wires ending on entries touch them: {notes:?}");
     let saved = encode_documents(imported.project.clone()).unwrap();

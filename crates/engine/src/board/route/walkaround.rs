@@ -6,6 +6,7 @@
 //! last legal point. A final pass replaces runs of corners with elbows where they are clear.
 mod alternatives;
 mod approach;
+mod follow;
 mod neck_down;
 mod portals;
 mod tidy;

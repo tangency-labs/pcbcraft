@@ -225,7 +225,7 @@ impl NudgeBurst {
         let origin = if let Some(burst) = state.take()
             && burst.revision == before
             && session.redo.is_empty()
-            && matches!(session.undo.last(), Some(HistoryEntry::Project(Some(tip))) if Arc::ptr_eq(tip, &burst.origin))
+            && matches!(session.undo.last(), Some(HistoryEntry::Project(Some(tip), _)) if Arc::ptr_eq(tip, &burst.origin))
         {
             session.undo.pop()
         } else {
@@ -241,7 +241,7 @@ impl NudgeBurst {
             session.undo.push(origin);
         }
         if (changed || continued)
-            && let Some(HistoryEntry::Project(Some(origin))) = session.undo.last()
+            && let Some(HistoryEntry::Project(Some(origin), _)) = session.undo.last()
         {
             *state = Some(Self { origin: origin.clone(), revision: session.revision() });
         }

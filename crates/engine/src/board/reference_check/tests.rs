@@ -336,6 +336,13 @@ fn unresolved_competitor_in_ready_fill_is_not_a_modeled_absence() {
     assert!(row.get("geometry").is_none());
     let params = manual(&s, json!({"above":{"layer":layers[0],"net":competitor}}));
     assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("ambiguous")));
+
+    // A drawing export needs the fill of its own layers only.
+    add_zone(&mut s, layers[0], expected);
+    s.execute(crate::REFILL_ZONES, &json!({})).unwrap();
+    assert!(s.execute(crate::board::dxf::EXPORT_DXF, &json!({"layers":[layers[0]]})).is_ok());
+    let refused = s.execute(crate::board::dxf::EXPORT_DXF, &json!({"layers":[layers[3]]})).unwrap_err().to_string();
+    assert!(refused.contains("has no fill"), "{refused}");
 }
 
 /// Teardrop intent blocks the side that would need a pour, not independent proof that the
@@ -499,6 +506,28 @@ fn board_is_resolved_by_uuid_value_not_spelling() {
     assert!(matches!(s.execute(CHECK, &params), Err(CommandError::NotFound(_))));
 }
 
+/// A hatched zone of the reference net is never judged as a plane; one of another net changes
+/// nothing about the answer.
+#[test]
+fn a_hatched_reference_is_reported_as_not_modelled() {
+    let (mut s, layers, nets) = fixture();
+    add_stock(&mut s);
+    add_zone(&mut s, layers[3], nets[0]);
+    let params = |s: &Session| manual(s, json!({"below":{"layer":layers[3],"net":nets[0]}}));
+    let row = |s: &mut Session, params: Value| s.execute(CHECK, &params).unwrap()["reference_copper"]["references"][0].clone();
+    let solid = params(&s);
+    assert_eq!(row(&mut s, solid)["status"], "pending");
+    let zone = view(&s).zones()[0].clone();
+    let options = Options { hatch: Some(crate::board::zones::Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..zone.options };
+    edit(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone.id,"options":options}));
+    let current = params(&s);
+    let hatched = row(&mut s, current);
+    assert_eq!(hatched["status"], "unavailable", "{hatched}");
+    assert!(hatched["reason"].as_str().unwrap().contains("hatched zone"), "{hatched}");
+    let other = manual(&s, json!({"below":{"layer":layers[3],"net":nets[1]}}));
+    assert_eq!(row(&mut s, other)["status"], "pending");
+}
+
 /// Request-local `minimum_edge_margin_nm` extends `pcb.check_reference_copper` for both manual
 /// references and saved `ReferenceProfile`s without editing authored bytes or masking gaps.
 #[test]
@@ -599,4 +628,460 @@ fn edge_margin_reports_below_minimum_passes_exact_and_supports_saved_profiles() 
     let gapped = s.execute(CHECK, &gapped_params).unwrap();
     assert_eq!(gapped["reference_copper"]["references"][0]["geometry"]["state"], "uncovered");
     assert_eq!(gapped["reference_copper"]["references"][0]["geometry"]["edge_margin"], json!({"status":"coverage_gap","minimum_nm":200_000}));
+}
+
+/// Build a 4-layer board with a straight signal route transitioning L1 -> L4 through a centered
+/// via at (10 mm, 10 mm) and a closed board outline.
+fn transition_fixture() -> (Session, [Uuid; 4], [Uuid; 3], Uuid) {
+    use crate::{ADD_VIA, schematic::Point};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    for x in 0..6 {
+        edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let pins = pins(&s);
+    for (a, b) in [(0, 1), (2, 3), (4, 5)] {
+        edit(&mut s, CONNECT_PINS, json!({"from":pins[a],"to":pins[b]}));
+    }
+    let layers: [Uuid; 4] = view(&s).setup().unwrap().copper_stack().map(|copper| copper.layer).collect::<Vec<_>>().try_into().unwrap();
+    let nets = [0, 2, 4].map(|index| net(&s, index));
+    let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let rect = [[0, 0], [30_000_000, 0], [30_000_000, 20_000_000], [0, 20_000_000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    edit(&mut s, ADD_DRAWING, json!({"layer":outline,"points":rect,"closed":true}));
+    let via_at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    edit(&mut s, ADD_TRACKS, json!({"layer":layers[0],"width_nm":200_000,"points":[{"x_nm":4_000_000,"y_nm":10_000_000},via_at]}));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layers[3],"width_nm":200_000,"points":[via_at,{"x_nm":18_000_000,"y_nm":10_000_000}]}));
+    edit(&mut s, ADD_VIA, json!({"at":via_at,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let track = view(&s).tracks().iter().find(|track| track.layer == layers[0]).unwrap().id;
+    (s, layers, nets, track)
+}
+
+/// Add a solid zone covering the transition area on one copper layer for a persistent net.
+fn add_transition_zone(s: &mut Session, layer: Uuid, net: Uuid) {
+    let project = s.project().unwrap();
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    let points = [[2_000_000, 5_000_000], [22_000_000, 5_000_000], [22_000_000, 16_000_000], [2_000_000, 16_000_000]]
+        .map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    edit(s, ADD_ZONE, json!({"layer":layer,"target":target,"points":points,"options":options}));
+}
+
+/// Place a through stitching via assigned to a persistent net and return its UUID.
+fn add_stitch_via(s: &mut Session, x_nm: i64, y_nm: i64, net: Uuid) -> Uuid {
+    use crate::{ADD_VIA, schematic::Point};
+    let project = s.project().unwrap();
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    let at = Point { x_nm, y_nm };
+    edit(s, ADD_VIA, json!({"at":at,"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    view(s).vias().iter().find(|via| via.at == at).unwrap().id
+}
+
+/// The 1.5 mm limit flags a 2 mm stitch (carrying measured and required nm), accepts a closer
+/// 1 mm stitch, ignores a closer foreign-net via, passes at exact equality, and rejects invalid
+/// limits without mutating session state.
+#[test]
+fn return_via_uses_nearest_same_net_stitch_and_inclusive_limit() {
+    use crate::REFILL_ZONES;
+    let (mut s, layers, nets, track) = transition_fixture();
+    let (gnd, vcc) = (nets[0], nets[1]);
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        crate::SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{"profiles":[{
+            "id":PROFILE,"name":"Transition profile","signals":[
+                {"signal_layer":layers[0],"below":{"layer":layers[1],"net":gnd}},
+                {"signal_layer":layers[3],"above":{"layer":layers[2],"net":gnd}}
+            ]
+        }]}}),
+    );
+    add_transition_zone(&mut s, layers[1], gnd);
+    add_transition_zone(&mut s, layers[2], gnd);
+    let far = add_stitch_via(&mut s, 10_000_000, 12_000_000, gnd);
+    add_stitch_via(&mut s, 10_000_000, 9_000_000, vcc);
+    let board = view(&s).target.board;
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+
+    let mut params = json!({
+        "board":board,"track":track,"profile":PROFILE,
+        "expected_revision":s.revision(),"maximum_return_via_distance_nm":1_500_000
+    });
+    let report = s.execute(CHECK, &params).unwrap();
+    let rv = &report["reference_copper"]["return_via_distance"];
+    assert_eq!(rv["status"], "evaluated");
+    assert_eq!(rv["required_nm"], 1_500_000);
+    let transition = &rv["transitions"][0];
+    let signal_via = view(&s).vias().iter().find(|via| via.at.x_nm == 10_000_000 && via.at.y_nm == 10_000_000).unwrap().id;
+    assert_eq!(transition["signal_via"], json!(signal_via));
+    assert_eq!(transition["from_signal_layer"], json!(layers[0]));
+    assert_eq!(transition["to_signal_layer"], json!(layers[3]));
+    assert_eq!(transition["status"], "evaluated");
+    let check = &transition["checks"][0];
+    assert_eq!(check["expected_net"], json!(gnd));
+    assert_eq!(check["status"], "beyond_limit");
+    assert_eq!(check["measured_nm"], 2_000_000);
+    assert_eq!(check["required_nm"], 1_500_000);
+    assert_eq!(check["nearest_via"]["id"], json!(far));
+    assert_eq!(check["nearest_via"]["distance_nm"], 2_000_000);
+    let finding = &transition["findings"][0];
+    assert_eq!(finding["kind"], "beyond_limit");
+    assert_eq!(finding["measured_nm"], 2_000_000);
+    assert_eq!(finding["required_nm"], 1_500_000);
+    assert_eq!(finding["nearest_via"]["id"], json!(far));
+
+    let near = add_stitch_via(&mut s, 10_000_000, 11_000_000, gnd);
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    params["expected_revision"] = json!(s.revision());
+    let snapshot = s.snapshot().unwrap();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let revision = s.revision();
+
+    let passed = s.execute(CHECK, &params).unwrap();
+    let transition = &passed["reference_copper"]["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["checks"][0]["status"], "pass");
+    assert_eq!(transition["checks"][0]["nearest_via"]["id"], json!(near));
+    assert_eq!(transition["checks"][0]["measured_nm"], 1_000_000);
+    assert_eq!(transition["findings"], json!([]));
+
+    // Inclusive boundary: exactly 1 mm passes; 1 nm tighter fails with measured > required.
+    params["maximum_return_via_distance_nm"] = json!(1_000_000);
+    let exact = s.execute(CHECK, &params).unwrap();
+    assert_eq!(exact["reference_copper"]["return_via_distance"]["transitions"][0]["checks"][0]["status"], "pass");
+    assert_eq!(exact["reference_copper"]["return_via_distance"]["transitions"][0]["findings"], json!([]));
+
+    params["maximum_return_via_distance_nm"] = json!(999_999);
+    let tight = s.execute(CHECK, &params).unwrap();
+    let finding = &tight["reference_copper"]["return_via_distance"]["transitions"][0]["findings"][0];
+    assert_eq!(finding["kind"], "beyond_limit");
+    assert_eq!(finding["measured_nm"], 1_000_000);
+    assert_eq!(finding["required_nm"], 999_999);
+
+    // Omitting the parameter preserves the coverage-only response shape.
+    let mut omitted = params.clone();
+    omitted.as_object_mut().unwrap().remove("maximum_return_via_distance_nm");
+    assert!(s.execute(CHECK, &omitted).unwrap()["reference_copper"].get("return_via_distance").is_none());
+
+    // Invalid limits are rejected without mutating revision, snapshot, or saved bytes.
+    for bad in [json!(-1), json!(crate::schematic::MAX_CENTER_NM + 1), json!("1.5 mm")] {
+        params["maximum_return_via_distance_nm"] = bad;
+        assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(_))));
+    }
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A stitch touching only one plane cannot connect both; pending or unfilled pours never pass
+/// or masquerade as absent copper; different reference nets report unsupported_model; identical
+/// reference planes report no_plane_change.
+#[test]
+fn return_via_requires_both_filled_planes_and_respects_fill_states() {
+    use crate::{REFILL_ZONES, SET_BOARD_SETUP};
+    let (mut s, layers, nets, track) = transition_fixture();
+    let (gnd, vcc) = (nets[0], nets[1]);
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{"profiles":[{
+            "id":PROFILE,"name":"Transition profile","signals":[
+                {"signal_layer":layers[0],"below":{"layer":layers[1],"net":gnd}},
+                {"signal_layer":layers[3],"above":{"layer":layers[2],"net":gnd}}
+            ]
+        }]}}),
+    );
+    add_transition_zone(&mut s, layers[1], gnd);
+    add_stitch_via(&mut s, 10_000_000, 11_000_000, gnd);
+    let board = view(&s).target.board;
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+
+    // L3 has no authored zone at all -> determinately no_return_via with finding.
+    let mut params = json!({
+        "board":board,"track":track,"profile":PROFILE,
+        "expected_revision":s.revision(),"maximum_return_via_distance_nm":1_500_000
+    });
+    let report = s.execute(CHECK, &params).unwrap();
+    let transition = &report["reference_copper"]["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["checks"][0]["status"], "no_return_via");
+    assert_eq!(transition["findings"][0]["kind"], "no_return_via");
+    assert_eq!(transition["findings"][0]["measured_nm"], Value::Null);
+    assert_eq!(transition["findings"][0]["required_nm"], 1_500_000);
+
+    // Authoring a zone on L3 without refilling leaves fill pending (never false pass or absent).
+    add_transition_zone(&mut s, layers[2], gnd);
+    params["expected_revision"] = json!(s.revision());
+    let pending = s.execute(CHECK, &params).unwrap();
+    let transition = &pending["reference_copper"]["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["checks"][0]["status"], "pending");
+    assert_eq!(transition["findings"], json!([]));
+
+    // Refill, then explicitly remove pours -> unavailable (never false pass or absent).
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    s.execute(UNFILL_ZONES, &json!({"board":board})).unwrap();
+    let unfilled = s.execute(CHECK, &params).unwrap();
+    let transition = &unfilled["reference_copper"]["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["checks"][0]["status"], "unavailable");
+    assert_eq!(transition["findings"], json!([]));
+
+    // Differing reference-net sets report unsupported_model.
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{"profiles":[{
+            "id":PROFILE,"name":"Transition profile","signals":[
+                {"signal_layer":layers[0],"below":{"layer":layers[1],"net":gnd}},
+                {"signal_layer":layers[3],"above":{"layer":layers[2],"net":vcc}}
+            ]
+        }]}}),
+    );
+    params["expected_revision"] = json!(s.revision());
+    let diff_nets = s.execute(CHECK, &params).unwrap();
+    assert_eq!(diff_nets["reference_copper"]["return_via_distance"]["transitions"][0]["status"], "unsupported_model");
+
+    // Identical reference planes on both sides report no_plane_change.
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{"profiles":[{
+            "id":PROFILE,"name":"Transition profile","signals":[
+                {"signal_layer":layers[0],"below":{"layer":layers[1],"net":gnd}},
+                {"signal_layer":layers[3],"above":{"layer":layers[1],"net":gnd}}
+            ]
+        }]}}),
+    );
+    params["expected_revision"] = json!(s.revision());
+    let same_plane = s.execute(CHECK, &params).unwrap();
+    let transition = &same_plane["reference_copper"]["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["status"], "no_plane_change");
+    assert_eq!(transition["findings"], json!([]));
+}
+
+#[test]
+fn return_via_without_saved_profiles_reports_both_unmapped_layers() {
+    let (mut s, layers, nets, track) = transition_fixture();
+    let mut params = json!({"board":view(&s).target.board,"track":track,"expected_revision":s.revision()});
+    assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(_))));
+
+    params["maximum_return_via_distance_nm"] = json!(1_500_000);
+    let result = s.execute(CHECK, &params).unwrap();
+    let report = &result["reference_copper"];
+    assert!(report.get("profile").is_none());
+    assert_eq!(report["references"], json!([]));
+    let transition = &report["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["status"], "no_reference_set");
+    let findings = transition["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2);
+    for (finding, layer) in findings.iter().zip([layers[0], layers[3]]) {
+        assert_eq!(finding["kind"], "no_reference_set");
+        assert_eq!(finding["signal_layer"], json!(layer));
+    }
+
+    params["profile"] = json!(PROFILE);
+    params["references"] = json!({"below":{"layer":layers[1],"net":nets[0]}});
+    assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(_))));
+}
+
+/// Missing reference profile mappings report a `no_reference_set` finding and never guess a plane
+/// from plane defaults, adjacent copper layers, or unselected board profiles.
+#[test]
+fn return_via_reports_no_reference_set_and_never_guesses_planes() {
+    use crate::{REFILL_ZONES, SET_BOARD_SETUP};
+    let (mut s, layers, nets, track) = transition_fixture();
+    let gnd = nets[0];
+    // Set plane_defaults on L2 and L3, plus filled GND zones and a close stitch via,
+    // while mapping ONLY L1 in the selected profile (L4 has no reference set).
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{
+            "plane_defaults":[{"layer":layers[1],"net":gnd},{"layer":layers[2],"net":gnd}],
+            "profiles":[{
+                "id":PROFILE,"name":"Partial profile","signals":[
+                    {"signal_layer":layers[0],"below":{"layer":layers[1],"net":gnd}}
+                ]
+            }]
+        }}),
+    );
+    add_transition_zone(&mut s, layers[1], gnd);
+    add_transition_zone(&mut s, layers[2], gnd);
+    add_stitch_via(&mut s, 10_000_000, 10_800_000, gnd);
+    let board = view(&s).target.board;
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+
+    // Target layer missing from selected profile -> no_reference_set finding for layers[3].
+    let params = json!({
+        "board":board,"track":track,"profile":PROFILE,
+        "expected_revision":s.revision(),"maximum_return_via_distance_nm":1_500_000
+    });
+    let mut unselected = params.clone();
+    unselected.as_object_mut().unwrap().remove("profile");
+    assert!(matches!(s.execute(CHECK, &unselected), Err(CommandError::InvalidParams(_))));
+    let partial = s.execute(CHECK, &params).unwrap();
+    let transition = &partial["reference_copper"]["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["status"], "no_reference_set");
+    assert_eq!(transition["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(transition["findings"][0]["kind"], "no_reference_set");
+    assert_eq!(transition["findings"][0]["signal_layer"], json!(layers[3]));
+    assert!(transition["findings"][0]["message"].as_str().unwrap().contains("No reference set"));
+
+    // Source layer missing from selected profile (only L4 mapped) -> no_reference_set finding for layers[0].
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{
+            "plane_defaults":[{"layer":layers[1],"net":gnd},{"layer":layers[2],"net":gnd}],
+            "profiles":[{
+                "id":PROFILE,"name":"Target only","signals":[
+                    {"signal_layer":layers[3],"above":{"layer":layers[2],"net":gnd}}
+                ]
+            }]
+        }}),
+    );
+    let source_missing = s
+        .execute(
+            CHECK,
+            &json!({"board":board,"track":track,"profile":PROFILE,"expected_revision":s.revision(),"maximum_return_via_distance_nm":1_500_000}),
+        )
+        .unwrap();
+    assert_eq!(source_missing["reference_copper"]["references"], json!([]));
+    let transition = &source_missing["reference_copper"]["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["status"], "no_reference_set");
+    assert_eq!(transition["findings"][0]["kind"], "no_reference_set");
+    assert_eq!(transition["findings"][0]["signal_layer"], json!(layers[0]));
+    // Coverage-only check without maximum_return_via_distance_nm keeps its Unavailable rejection.
+    assert!(matches!(
+        s.execute(CHECK, &json!({"board":board,"track":track,"profile":PROFILE,"expected_revision":s.revision()})),
+        Err(CommandError::Unavailable(_))
+    ));
+
+    // Manual references mode never implicitly adopts a saved board profile -> no_reference_set.
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{"profiles":[{
+            "id":PROFILE,"name":"Complete profile","signals":[
+                {"signal_layer":layers[0],"below":{"layer":layers[1],"net":gnd}},
+                {"signal_layer":layers[3],"above":{"layer":layers[2],"net":gnd}}
+            ]
+        }]}}),
+    );
+    let manual_res = s
+        .execute(
+            CHECK,
+            &json!({
+                "board":board,"track":track,"expected_revision":s.revision(),
+                "references":{"below":{"layer":layers[1],"net":gnd}},
+                "maximum_return_via_distance_nm":1_500_000
+            }),
+        )
+        .unwrap();
+    let transition = &manual_res["reference_copper"]["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["status"], "no_reference_set");
+    assert_eq!(transition["findings"][0]["kind"], "no_reference_set");
+    assert_eq!(transition["findings"][0]["signal_layer"], json!(layers[3]));
+}
+
+/// Arc tracks on the board do not shift fill via-contact indices; coincident signal vias report
+/// unavailable; tracks with no layer change report an empty transitions list; unresolved saved
+/// bindings on the destination layer report unavailable rather than guessing.
+#[test]
+fn return_via_handles_arc_tracks_ambiguous_vias_and_unresolved_bindings() {
+    use crate::{REFILL_ZONES, SET_BOARD_SETUP};
+    let (mut s, layers, nets, track) = transition_fixture();
+    let gnd = nets[0];
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{"profiles":[{
+            "id":PROFILE,"name":"Transition profile","signals":[
+                {"signal_layer":layers[0],"below":{"layer":layers[1],"net":gnd}},
+                {"signal_layer":layers[3],"above":{"layer":layers[2],"net":gnd}}
+            ]
+        }]}}),
+    );
+    add_transition_zone(&mut s, layers[1], gnd);
+    add_transition_zone(&mut s, layers[2], gnd);
+    let stitch = add_stitch_via(&mut s, 10_000_000, 11_000_000, gnd);
+    // Add an unrelated arc track on L1 to verify copper-node indexing handles arcs cleanly.
+    let board = view(&s).target.board;
+    edit(
+        &mut s,
+        SET_ARCS,
+        json!({"board":board,"arcs":[{"id":Uuid::from_u128(0x2399),"layer":layers[0],"width_nm":200_000,
+        "center":{"x_nm":3_000_000,"y_nm":2_000_000},"start":{"x_nm":4_000_000,"y_nm":2_000_000},
+        "end":{"x_nm":3_000_000,"y_nm":3_000_000},"direction":"clockwise"}]}),
+    );
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+
+    let with_arc = s
+        .execute(
+            CHECK,
+            &json!({"board":board,"track":track,"profile":PROFILE,"expected_revision":s.revision(),"maximum_return_via_distance_nm":1_500_000}),
+        )
+        .unwrap();
+    let check = &with_arc["reference_copper"]["return_via_distance"]["transitions"][0]["checks"][0];
+    assert_eq!(check["status"], "pass");
+    assert_eq!(check["nearest_via"]["id"], json!(stitch));
+    assert_eq!(check["measured_nm"], 1_000_000);
+
+    // An isolated straight track with no layer-change via reports an empty transitions list.
+    edit(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer":layers[0],"width_nm":200_000,"points":[{"x_nm":24_000_000,"y_nm":2_000_000},{"x_nm":28_000_000,"y_nm":2_000_000}]}),
+    );
+    let isolated = view(&s).tracks().iter().find(|t| t.start.x_nm == 24_000_000).unwrap().id;
+    let empty = s
+        .execute(
+            CHECK,
+            &json!({"board":board,"track":isolated,"profile":PROFILE,"expected_revision":s.revision(),"maximum_return_via_distance_nm":1_500_000}),
+        )
+        .unwrap();
+    assert_eq!(empty["reference_copper"]["return_via_distance"], json!({"status":"evaluated","required_nm":1_500_000,"transitions":[]}));
+
+    // ADD_VIA rejects coincident centers. Exercise the detector on a malformed snapshot instead.
+    let board_view = view(&s);
+    let signal = board_view.tracks().iter().find(|t| t.id == track).unwrap();
+    let mut vias = board_view.vias().to_vec();
+    let mut duplicate = vias.iter().find(|via| via.at == signal.end).unwrap().clone();
+    duplicate.id = Uuid::from_u128(0x239a);
+    vias.push(duplicate);
+    let reason = return_via::transitions(&vias, board_view.tracks(), signal).unwrap_err();
+    assert!(reason.contains("More than one through via"));
+
+    // Retire the destination layer's saved reference net -> unavailable.
+    let vcc = nets[1];
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{"profiles":[{
+            "id":PROFILE,"name":"Transition profile","signals":[
+                {"signal_layer":layers[0],"below":{"layer":layers[1],"net":gnd}},
+                {"signal_layer":layers[3],"above":{"layer":layers[2],"net":vcc}}
+            ]
+        }]}}),
+    );
+    let symbols = pins(&s);
+    let selection = crate::selection::Selection {
+        symbols: [symbols[2]["symbol"].as_str().unwrap().into(), symbols[3]["symbol"].as_str().unwrap().into()].into(),
+        ..Default::default()
+    };
+    edit(&mut s, DELETE_ITEMS, json!({"items":selection}));
+    let retired = s
+        .execute(
+            CHECK,
+            &json!({"board":board,"track":track,"profile":PROFILE,"expected_revision":s.revision(),"maximum_return_via_distance_nm":1_500_000}),
+        )
+        .unwrap();
+    let transition = &retired["reference_copper"]["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["status"], "unavailable");
+    assert!(transition["reason"].as_str().unwrap().contains("retired"));
 }

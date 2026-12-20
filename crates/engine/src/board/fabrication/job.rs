@@ -1,5 +1,5 @@
 //! A cooperatively polled fabrication writer over one immutable project snapshot.
-use super::{CommandError, EXPORT_FABRICATION, Selection, Session, Value, output_recipe, report_value, review_assembly_archive};
+use super::{Captured, CommandError, EXPORT_FABRICATION, Selection, Session, Value, output_recipe};
 use crate::board::work::{Progress, Source};
 use std::{
     future::Future,
@@ -90,14 +90,12 @@ impl Session {
             target,
         };
         let neutral = params.get("neutral_net_names").and_then(Value::as_bool) == Some(true);
+        let variant_params = serde_json::json!({"variant": params["variant"]});
         let writer = Box::pin(async move {
             let view = snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
             let selection = Selection::output_setup(content.as_ref());
-            let fabrication = view.write_fabrication(selection, neutral).await.map_err(CommandError::Unavailable)?;
-            if content.as_ref().is_some_and(|c| c.assembly_layers) {
-                review_assembly_archive(&fabrication.files, neutral).map_err(CommandError::Unavailable)?;
-            }
-            Ok(report_value(fabrication, content.is_some(), neutral))
+            let variant = snapshot.selected_variant(&variant_params)?;
+            Ok(Captured::inline(view, selection, variant, neutral).await?.report())
         });
         Ok(FabricationExportJob { source, writer: Some(writer), completed: 0, result: None })
     }

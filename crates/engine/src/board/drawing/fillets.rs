@@ -2,7 +2,7 @@
 //! so adjacent trims are checked together before an edit enters history.
 use super::*;
 use crate::board::{
-    arc::Direction,
+    arc::{Direction, validate_arc_geometry},
     drc::{ContourEdge, contour_edge_crossings, contour_edges_meet},
     geometry::{ArcEdge, point_on_segment},
 };
@@ -123,6 +123,26 @@ fn trim(p: Point, corner: Point, q: Point, size: i64, style: CornerStyle, index:
     Ok(Trim { endpoints: [at(a), at(b)], arc: Some((at(c), direction)) })
 }
 
+/// Rounding a trim to the nm grid can rotate a short residual line substantially.
+/// Check both final neighbours (including another cut), not the original rays.
+fn validate_joins(points: &[Point], arc: DrawingArc, size: i64, corner: usize) -> Result<(), CommandError> {
+    let n = points.len();
+    let i = arc.edge;
+    validate_arc_geometry(arc.center, points[i], points[(i + 1) % n])
+        .map_err(|err| CommandError::InvalidParams(format!("Cannot fit a tangent arc at corner {corner}: {err}.")))?;
+    for (join, other) in [(i, (i + n - 1) % n), ((i + 1) % n, (i + 2) % n)] {
+        let p = points[join];
+        let (dx, dy) = (points[other].x_nm - p.x_nm, points[other].y_nm - p.y_nm);
+        let (rx, ry) = (p.x_nm - arc.center.x_nm, p.y_nm - arc.center.y_nm);
+        let dot = i128::from(dx) * i128::from(rx) + i128::from(dy) * i128::from(ry);
+        // Two independently rounded coordinates per vector: allow 2 nm of tangent projection.
+        if dot.abs() as f64 > 2. * (dx as f64).hypot(dy as f64) || ((rx as f64).hypot(ry as f64) - size as f64).abs() > 1.5 {
+            return Err(CommandError::InvalidParams(format!("Cannot fit a tangent arc at corner {corner} on the nanometer grid.")));
+        }
+    }
+    Ok(())
+}
+
 /// Split only the selected straight joins and reindex untouched arcs in path order.
 pub(super) fn plan(
     project: &Project,
@@ -136,8 +156,8 @@ pub(super) fn plan(
     let old = &data.items[index];
     let eligible = eligible_corners(old);
     let corners = resolve_corners(old.id, &old.points, Some(requested.unwrap_or(&eligible)))?;
-    if corners.iter().any(|i| eligible.binary_search(i).is_err()) {
-        return Err(CommandError::InvalidParams("Pick a corner between two straight edges.".into()));
+    if let Some(i) = corners.iter().find(|i| eligible.binary_search(i).is_err()) {
+        return Err(CommandError::InvalidParams(format!("Corner {i} is not between two straight edges.")));
     }
     let n = old.points.len();
     if n + corners.len() > MAX_POINTS {
@@ -147,12 +167,15 @@ pub(super) fn plan(
     next.points.clear();
     next.arcs.clear();
     let mut starts = Vec::with_capacity(n);
+    let mut joins = Vec::new();
     for (i, &p) in old.points.iter().enumerate() {
         starts.push(next.points.len());
         if corners.binary_search(&i).is_ok() {
             let Trim { endpoints, arc } = trim(old.points[(i + n - 1) % n], p, old.points[(i + 1) % n], size_nm, style, i)?;
             if let Some((center, direction)) = arc {
-                next.arcs.push(DrawingArc { edge: next.points.len(), center, direction });
+                let arc = DrawingArc { edge: next.points.len(), center, direction };
+                joins.push((i, arc));
+                next.arcs.push(arc);
             }
             next.points.extend(endpoints);
         } else {
@@ -171,8 +194,14 @@ pub(super) fn plan(
             + dot(old.points[j].y_nm - old.points[i].y_nm, next.points[b].y_nm - next.points[a].y_nm)
             <= 0
         {
-            return Err(CommandError::InvalidParams(format!("Leave some straight length on edge {i}. Reduce the corner size.")));
+            return Err(CommandError::InvalidParams(format!(
+                "Trims at corner {i} and corner {j} meet or overlap on edge {i}. Reduce the corner size."
+            )));
         }
+    }
+    // Report generated arc failures with the original corner before validating the whole drawing.
+    for (corner, arc) in joins {
+        validate_joins(&next.points, arc, size_nm, corner)?;
     }
     next.validate().map_err(CommandError::InvalidParams)?;
     check(view, &data.items, old, &next, style)?;
