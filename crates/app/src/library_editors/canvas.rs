@@ -817,9 +817,10 @@ impl Document {
         grid: (u8, grid::Style),
         active: bool,
         keymap: &crate::keymap::Keymap,
+        hatch_unconfirmed_previews: bool,
     ) {
         let highlight = self.pin_highlight.clone();
-        let item = highlight.as_ref().and_then(|highlight| highlight.other_unit.clone()).unwrap_or_else(|| self.session.snapshot());
+        let mut item = highlight.as_ref().and_then(|highlight| highlight.other_unit.clone()).unwrap_or_else(|| self.session.snapshot());
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
         let revision = self.session.revision();
         if self.user_artwork_paths.as_ref().is_none_or(|(cached, _)| *cached != revision) {
@@ -963,12 +964,15 @@ impl Document {
             cancelled_path.unwrap_or(tool)
         });
         let mut preview = Vec::new();
+        let mut fixed_polyline_preview: Option<Primitive> = None;
         let mut drag_invalid: Option<Point> = None;
         let mut path_preview = None;
         let mut path_alignment = None;
         // Objects the preview replaces, fixed while the drag tool is still active: the release
         // below returns the tool to Select, but this frame still paints the pre-commit snapshot.
         let mut replaced = std::collections::BTreeSet::new();
+        let mut replacement_committed = false;
+        let inserting = matches!(self.tool, Tool::Draw { .. } | Tool::Polyline { .. } | Tool::Courtyard { .. } | Tool::Paste { .. });
         let mut resizing = None;
         // Pins a rectangle resize moves along with a side, painted in their own slots.
         let mut moved_pins = BTreeMap::new();
@@ -1039,11 +1043,23 @@ impl Document {
                 Tool::Draw { kind: Place::Courtyard, .. } => Vec::new(),
                 Tool::Draw { kind, start, .. } => self.placement_primitive(&item, *kind, start.unwrap_or(at), at).into_iter().collect(),
                 Tool::Polyline { points, .. } => {
-                    let mut points = points.clone();
-                    if points.last() != Some(&at) {
-                        points.push(at);
+                    if hatch_unconfirmed_previews && points.len() >= 2 {
+                        fixed_polyline_preview =
+                            Some(graphic_object(points.clone(), false, item.kind, self.drawing_purpose, self.drawing_stroke_nm, self.drawing_fill));
+                        if let Some(&last) = points.last()
+                            && last != at
+                        {
+                            vec![graphic_object(vec![last, at], false, item.kind, self.drawing_purpose, self.drawing_stroke_nm, self.drawing_fill)]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        let mut points = points.clone();
+                        if points.last() != Some(&at) {
+                            points.push(at);
+                        }
+                        vec![graphic_object(points, false, item.kind, self.drawing_purpose, self.drawing_stroke_nm, self.drawing_fill)]
                     }
-                    vec![graphic_object(points, false, item.kind, self.drawing_purpose, self.drawing_stroke_nm, self.drawing_fill)]
                 }
                 _ => Vec::new(),
             };
@@ -1221,6 +1237,17 @@ impl Document {
                                 Err(error) => Err(error),
                             }
                         } else {
+                            if hatch_unconfirmed_previews && points.len() >= 2 {
+                                preview.clear();
+                                fixed_polyline_preview = Some(graphic_object(
+                                    points.clone(),
+                                    false,
+                                    item.kind,
+                                    self.drawing_purpose,
+                                    self.drawing_stroke_nm,
+                                    self.drawing_fill,
+                                ));
+                            }
                             self.tool = Tool::Polyline { kind, points, revision };
                             Ok(())
                         }
@@ -1246,6 +1273,8 @@ impl Document {
                     }
                     self.error = Some(error);
                     self.tool = Tool::Select;
+                } else {
+                    replacement_committed = (!replaced.is_empty() || path_preview.is_some()) && self.session.revision() != revision;
                 }
             }
         } else if response.drag_stopped()
@@ -1262,10 +1291,18 @@ impl Document {
                 cfg!(target_os = "windows"),
             );
         }
+        // Both clicks and Enter can insert after the preview was computed. Paint the
+        // accepted objects instead of either draft overlay on the commit frame.
+        if hatch_unconfirmed_previews && inserting && self.session.revision() != revision {
+            item = self.session.snapshot();
+            preview.clear();
+            fixed_polyline_preview = None;
+        }
         // Resize previews occupy their original slot. Other previews replace hidden objects
         // and paint above committed fills, before any lettering.
         let resized_in_place = resizing.filter(|_| preview.len() == 1);
         let is_courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;
+        let commit_state = pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews && !replacement_committed);
         let shown: Vec<_> = item
             .objects
             .iter()
@@ -1274,18 +1311,19 @@ impl Document {
                     return None;
                 }
                 if resized_in_place == Some(id) {
-                    Some((Some(id), &preview[0], true))
+                    Some((Some(id), &preview[0], true, commit_state))
                 } else if let Some(highlight) = &highlight {
-                    Some((Some(id), primitive, highlight.object == id))
+                    Some((Some(id), primitive, highlight.object == id, pcbcraft_chrome::preview_style::PreviewState::Solid))
                 } else if let Some(pin) = moved_pins.get(&id).filter(|_| resized_in_place.is_some()) {
-                    Some((Some(id), pin, self.selection.contains(&id)))
+                    Some((Some(id), pin, self.selection.contains(&id), commit_state))
                 } else if preview.is_empty() || path_preview != Some(id) && !replaced.contains(&id) {
-                    Some((Some(id), primitive, self.selection.contains(&id)))
+                    Some((Some(id), primitive, self.selection.contains(&id), pcbcraft_chrome::preview_style::PreviewState::Solid))
                 } else {
                     None
                 }
             })
-            .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true)))
+            .chain(fixed_polyline_preview.iter().map(|primitive| (None, primitive, true, pcbcraft_chrome::preview_style::PreviewState::Solid)))
+            .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true, commit_state)))
             .collect();
         paint_shown_primitives(&painter, &shown, &self.camera, area, item.kind == Kind::Footprint);
         let scale = self.camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
@@ -1316,7 +1354,7 @@ impl Document {
         if item.kind == Kind::Symbol && self.show_pin_types {
             paint_pin_type_labels(&painter, &shown, &self.camera, area);
         }
-        for (id, primitive, _) in &shown {
+        for (id, primitive, _, _) in &shown {
             let vertices = match id {
                 Some(id) => self.selected == Some(*id) && resized_in_place != Some(*id) && !is_courtyard(primitive),
                 None => path_preview.is_some(),
@@ -1334,7 +1372,7 @@ impl Document {
             && let Tool::Courtyard { points, .. } = &self.tool
             && let Some(point) = pointer.filter(|_| over)
         {
-            courtyard::paint_draw_preview(&painter, points, self.camera.snap(point, area), &self.camera, area);
+            courtyard::paint_draw_preview(&painter, points, self.camera.snap(point, area), &self.camera, area, hatch_unconfirmed_previews);
         }
         if self.show_courtyard
             && matches!(self.tool, Tool::Select | Tool::DragCourtyardVertex { .. })
@@ -1643,6 +1681,7 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                castellated: false,
                 finished_hole: None,
             },
         },
@@ -1732,38 +1771,38 @@ fn release_modifiers(input: &egui::InputState) -> egui::Modifiers {
 /// palette.
 fn paint_shown_primitives(
     painter: &egui::Painter,
-    shown: &[(Option<u64>, &Primitive, bool)],
+    shown: &[(Option<u64>, &Primitive, bool, pcbcraft_chrome::preview_style::PreviewState)],
     camera: &crate::canvas_camera::Camera,
     area: Rect,
     footprint: bool,
 ) {
-    let fills = LetteringFills::new(shown.iter().filter_map(|(_, primitive, _)| match primitive {
-        Primitive::Graphic { graphic } => Some(graphic),
+    let fills = LetteringFills::new(shown.iter().filter_map(|(_, primitive, _, state)| match primitive {
+        Primitive::Graphic { graphic } if *state == pcbcraft_chrome::preview_style::PreviewState::Solid => Some(graphic),
         _ => None,
     }));
     let courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;
     let filled = |primitive: &Primitive| matches!(primitive, Primitive::Graphic { graphic } if graphic.fill != Fill::None);
     let accent = handle_color(if footprint { Kind::Footprint } else { Kind::Symbol });
-    for (_, primitive, selected) in shown.iter().filter(|(_, primitive, _)| filled(primitive)) {
+    for (_, primitive, selected, state) in shown.iter().filter(|(_, primitive, _, _)| filled(primitive)) {
         if *selected {
             selection_halo::paint_halo(painter, primitive, camera, area, accent);
         }
-        paint(painter, primitive, camera, area, *selected, &fills, footprint);
+        paint(painter, primitive, camera, area, *selected, &fills, footprint, *state);
         if *selected {
             selection_halo::paint_tint(painter, primitive, camera, area, accent);
         }
     }
-    for (_, primitive, _) in shown.iter().filter(|(_, primitive, selected)| *selected && !filled(primitive)) {
+    for (_, primitive, _, _) in shown.iter().filter(|(_, primitive, selected, _)| *selected && !filled(primitive)) {
         selection_halo::paint_tint(painter, primitive, camera, area, accent);
         selection_halo::paint_halo(painter, primitive, camera, area, accent);
     }
-    for (_, primitive, selected) in shown
+    for (_, primitive, selected, state) in shown
         .iter()
-        .filter(|(id, primitive, _)| id.is_some() && !filled(primitive) && !courtyard(primitive))
-        .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && courtyard(primitive)))
-        .chain(shown.iter().filter(|(id, primitive, _)| id.is_none() && !filled(primitive)))
+        .filter(|(id, primitive, _, _)| id.is_some() && !filled(primitive) && !courtyard(primitive))
+        .chain(shown.iter().filter(|(id, primitive, _, _)| id.is_some() && courtyard(primitive)))
+        .chain(shown.iter().filter(|(id, primitive, _, _)| id.is_none() && !filled(primitive)))
     {
-        paint(painter, primitive, camera, area, *selected, &fills, footprint);
+        paint(painter, primitive, camera, area, *selected, &fills, footprint, *state);
     }
 }
 
@@ -1783,10 +1822,15 @@ fn pin_type_label_extent(ui: &Ui, primitive: &Primitive) -> Option<[Point; 2]> {
 /// Write each shown pin's electrical type beyond its connection point, scaled with the pin
 /// numbers. Pins without a native lead have no direction to follow and are skipped, as are
 /// labels too small to read at the current zoom.
-fn paint_pin_type_labels(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
+fn paint_pin_type_labels(
+    painter: &egui::Painter,
+    shown: &[(Option<u64>, &Primitive, bool, pcbcraft_chrome::preview_style::PreviewState)],
+    camera: &crate::canvas_camera::Camera,
+    area: Rect,
+) {
     let color = Tokens::drawing().accent;
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-    for (_, primitive, _) in shown {
+    for (_, primitive, _, _) in shown {
         let Primitive::Pin { at, electrical_type, appearance: Some(appearance), .. } = primitive else { continue };
         let font_size = appearance.number_height_nm as f32 * scale * pin_type_labels::HEIGHT_FRACTION;
         if font_size < pin_type_labels::MIN_FONT_SIZE {
@@ -1805,6 +1849,7 @@ fn paint_pin_type_labels(painter: &egui::Painter, shown: &[(Option<u64>, &Primit
 /// A symbol's Background fill uses the shared symbol-body colour. Lettering anchored on one of
 /// the drawing's Solid fills uses canvas-coloured ink where needed for contrast.
 /// `footprint` draws the selection box in the canvas scheme's selection colour.
+#[allow(clippy::too_many_arguments)]
 fn paint(
     painter: &egui::Painter,
     primitive: &Primitive,
@@ -1813,8 +1858,11 @@ fn paint(
     selected: bool,
     fills: &LetteringFills<'_>,
     footprint: bool,
+    preview_state: pcbcraft_chrome::preview_style::PreviewState,
 ) {
+    use pcbcraft_chrome::preview_style::{self, PreviewState};
     let t = Tokens::drawing();
+    let hatched = preview_state == PreviewState::CommitHatched;
     let at = |point| camera.screen(point, area);
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     let stroke = authoring::ink_stroke();
@@ -1828,16 +1876,21 @@ fn paint(
     let lettering = |point, f: &dyn Fn(&egui::Painter, egui::Color32)| {
         crate::definition_graphics::paint_lettering(painter, fills, point, at, t.canvas_ink, t.canvas, f);
     };
-    let paint_graphic = |graphic: &Graphic| {
-        let paint = |painter: &egui::Painter, ink| crate::definition_graphics::paint(painter, graphic, at, scale, ink, t.symbol_body);
-        if let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = graphic.geometry {
-            lettering(at, &paint);
+    let paint_graphic = |graphic: &Graphic, state: PreviewState| {
+        if let pcbcraft_engine::library_graphics::Geometry::Text { at: anchor, .. } = graphic.geometry {
+            if state == PreviewState::CommitHatched {
+                crate::definition_graphics::paint_lettering_hatch(painter, graphic, at, t.canvas_ink);
+            }
+            let text_state = if state == PreviewState::DeferredDimmed { PreviewState::DeferredDimmed } else { PreviewState::Solid };
+            lettering(anchor, &|painter, ink| {
+                crate::definition_graphics::paint_with_state(painter, graphic, at, scale, ink, t.symbol_body, text_state)
+            });
         } else {
-            paint(painter, t.canvas_ink);
+            crate::definition_graphics::paint_with_state(painter, graphic, at, scale, t.canvas_ink, t.symbol_body, state);
         }
     };
     match primitive {
-        Primitive::Graphic { graphic } => paint_graphic(graphic),
+        Primitive::Graphic { graphic } => paint_graphic(graphic, preview_state),
         Primitive::Artwork { artwork } => {
             let scheme = pcbcraft_chrome::canvas_scheme::active();
             let ink = match artwork.purpose {
@@ -1847,18 +1900,37 @@ fn paint(
             };
             if artwork.filled() {
                 // Filled silkscreen may be concave, so paint its triangles as Layout does.
+                let width = artwork.graphic.stroke_nm as f32 * scale;
                 for path in artwork.graphic.paths() {
                     let triangles = artwork.fill_triangles(&path);
                     let points: Vec<_> = path.into_iter().map(&at).collect();
-                    board::GraphicDrawing::paint_physical(painter, &points, &triangles, true, artwork.graphic.stroke_nm as f32 * scale, ink);
+                    match preview_state {
+                        PreviewState::Solid => {
+                            board::GraphicDrawing::paint_physical(painter, &points, &triangles, true, width, ink);
+                        }
+                        PreviewState::CommitHatched => {
+                            preview_style::hatched_artwork(painter, &points, &triangles, width, ink);
+                        }
+                        PreviewState::DeferredDimmed => {
+                            let dimmed = preview_style::deferred_painter(painter);
+                            board::GraphicDrawing::paint_physical(&dimmed, &points, &triangles, true, width, ink);
+                        }
+                    }
                 }
             } else {
-                crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, scheme.background);
+                crate::definition_graphics::paint_with_state(painter, &artwork.graphic, at, scale, ink, scheme.background, preview_state);
             }
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {
-                paint_graphic(&graphic);
+                let state = if matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. })
+                    && preview_state == PreviewState::CommitHatched
+                {
+                    PreviewState::Solid
+                } else {
+                    preview_state
+                };
+                paint_graphic(&graphic, state);
             }
             if selected {
                 painter.circle_stroke(at(*point), authoring::PIN_RADIUS, authoring::selection_stroke());
@@ -1866,7 +1938,11 @@ fn paint(
         }
         Primitive::Pin { at: point, number, name, .. } => {
             let point = at(*point);
-            painter.circle_stroke(point, authoring::PIN_RADIUS, stroke);
+            if hatched {
+                preview_style::hatched_circle(painter, point, authoring::PIN_RADIUS, 0.0, stroke.color, None);
+            } else {
+                painter.circle_stroke(point, authoring::PIN_RADIUS, stroke);
+            }
             let anchor = point + authoring::pin_label_offset();
             let text = format!("{number} {}", name.as_deref().unwrap_or(""));
             lettering(camera.unsnapped(anchor, area), &|painter, ink| {
@@ -1874,13 +1950,27 @@ fn paint(
             });
         }
         Primitive::Line { from, to } => {
-            painter.line_segment([at(*from), at(*to)], stroke);
+            if hatched {
+                preview_style::hatched_segment(painter, [at(*from), at(*to)], stroke.width, stroke.color);
+            } else {
+                painter.line_segment([at(*from), at(*to)], stroke);
+            }
         }
         Primitive::Rectangle { min, max } => {
-            painter.rect_stroke(Rect::from_two_pos(at(*min), at(*max)), 0, stroke, egui::StrokeKind::Middle);
+            let rect = Rect::from_two_pos(at(*min), at(*max));
+            if hatched {
+                preview_style::hatched_rect(painter, rect, stroke.color, false);
+            } else {
+                painter.rect_stroke(rect, 0, stroke, egui::StrokeKind::Middle);
+            }
         }
         Primitive::Circle { center, radius_nm } => {
-            painter.circle_stroke(at(*center), *radius_nm as f32 * scale, stroke);
+            let r = *radius_nm as f32 * scale;
+            if hatched {
+                preview_style::hatched_circle(painter, at(*center), r, 0.0, stroke.color, None);
+            } else {
+                painter.circle_stroke(at(*center), r, stroke);
+            }
         }
         Primitive::Text { at: point, text, align } => {
             let alignment = match align {
@@ -1888,17 +1978,29 @@ fn paint(
                 TextAlign::Middle => egui::Align2::CENTER_CENTER,
                 TextAlign::End => egui::Align2::RIGHT_CENTER,
             };
+            if hatched {
+                let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(t.font_body), stroke.color);
+                let text_rect = alignment.anchor_size(at(*point), galley.size());
+                preview_style::hatched_rect(painter, text_rect.expand(2.0), stroke.color, false);
+            }
             lettering(*point, &|painter, ink| {
                 painter.text(at(*point), alignment, text, egui::FontId::proportional(t.font_body), ink);
             });
         }
         Primitive::Polyline { points } => {
-            painter.add(egui::Shape::line(points.iter().map(|p| at(*p)).collect(), stroke));
+            let pts: Vec<_> = points.iter().map(|p| at(*p)).collect();
+            if hatched {
+                preview_style::hatched_polyline(painter, &pts, false, stroke.width, stroke.color);
+            } else {
+                painter.add(egui::Shape::line(pts, stroke));
+            }
         }
-        Primitive::NonPlatedHole { hole } => board::non_plated_hole(painter, at(hole.center), hole.diameter_nm as f32 * scale / 2., selected),
+        Primitive::NonPlatedHole { hole } => {
+            board::non_plated_hole_with_state(painter, at(hole.center), hole.diameter_nm as f32 * scale / 2., selected, preview_state);
+        }
         Primitive::Pad { pad } => {
             let land = mounting_land(pad);
-            board::footprint(
+            board::footprint_with_state(
                 painter,
                 &[board::PadDrawing {
                     color: Some(if pad.copper == CopperBinding::AllCopper {
@@ -1932,9 +2034,10 @@ fn paint(
                 false,
                 false,
                 egui::Vec2::ZERO,
+                preview_state,
             );
         }
-        Primitive::Outline { graphic } => board::footprint(
+        Primitive::Outline { graphic } => board::footprint_with_state(
             painter,
             &[],
             &[board::GraphicDrawing {
@@ -1957,8 +2060,9 @@ fn paint(
             false,
             false,
             egui::Vec2::ZERO,
+            preview_state,
         ),
-        Primitive::Silkscreen { path } => board::footprint(
+        Primitive::Silkscreen { path } => board::footprint_with_state(
             painter,
             &[],
             &[board::GraphicDrawing {
@@ -1977,6 +2081,7 @@ fn paint(
             false,
             false,
             egui::Vec2::ZERO,
+            preview_state,
         ),
     }
     if selected {
@@ -2097,7 +2202,14 @@ mod tests {
         let ctx = egui::Context::default();
         let t = Tokens::get();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &solid, false), (Some(2), &body, false), (Some(3), &pin, false)], &camera, area, false);
+            let solid_state = pcbcraft_chrome::preview_style::PreviewState::Solid;
+            paint_shown_primitives(
+                ui.painter(),
+                &[(Some(1), &solid, false, solid_state), (Some(2), &body, false, solid_state), (Some(3), &pin, false, solid_state)],
+                &camera,
+                area,
+                false,
+            );
         });
         output.textures_delta.clear();
         let labels: Vec<_> = output
@@ -2135,8 +2247,9 @@ mod tests {
         let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
         let t = Tokens::get();
         let ctx = egui::Context::default();
+        let solid_state = pcbcraft_chrome::preview_style::PreviewState::Solid;
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false), (None, &circle, true)], &camera, area, false);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false, solid_state), (None, &circle, true, solid_state)], &camera, area, false);
         });
         output.textures_delta.clear();
         let fill =
@@ -2148,7 +2261,7 @@ mod tests {
             .unwrap();
         assert!(fill < lettering);
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false)], &camera, area, false);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false, solid_state)], &camera, area, false);
         });
         output.textures_delta.clear();
         assert!(
@@ -2170,13 +2283,14 @@ mod tests {
         let camera = crate::canvas_camera::Camera::default();
         let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
         let ctx = egui::Context::default();
-        let paint = |shown: &[(Option<u64>, &Primitive, bool)]| -> Vec<egui::Shape> {
+        use pcbcraft_chrome::preview_style::PreviewState;
+        let paint = |shown: &[(Option<u64>, &Primitive, bool, PreviewState)]| -> Vec<egui::Shape> {
             let mut output = ctx.run_ui(Default::default(), |ui| paint_shown_primitives(ui.painter(), shown, &camera, area, true));
             output.textures_delta.clear();
             output.shapes.into_iter().map(|clipped| clipped.shape).collect()
         };
-        let alone = paint(&[(Some(1), &pad, false)]);
-        let shapes = paint(&[(Some(1), &pad, false), (Some(2), &around, true)]);
+        let alone = paint(&[(Some(1), &pad, false, PreviewState::Solid)]);
+        let shapes = paint(&[(Some(1), &pad, false, PreviewState::Solid), (Some(2), &around, true, PreviewState::Solid)]);
         let fill = handle_color(Kind::Footprint).gamma_multiply(0.12);
         let tint = shapes.iter().position(|shape| matches!(shape, egui::Shape::Path(path) if path.closed && path.fill == fill)).expect("tint");
         let first = shapes.iter().position(|shape| *shape == alone[0]).expect("pad");
@@ -3153,7 +3267,7 @@ mod tests {
 
     /// Windows AltGr characters (normalized to Ctrl+Alt from raw events lacking Ctrl/Alt) must
     /// never duplicate, select all, paste, move, rotate, or open properties in the library canvas,
-    /// while explicit Ctrl+Alt bindings and normal Ctrl chords continue to work.
+    /// even with an explicit Ctrl+Alt binding. Normal Ctrl chords continue to work.
     #[test]
     fn windows_altgr_does_not_duplicate_select_all_paste_or_trigger_canvas_tools() {
         let altgr_raw = |key: egui::Key, shift: bool| egui::RawInput {
@@ -3223,14 +3337,14 @@ mod tests {
                 assert_eq!(doc.session.revision(), rev0, "{kind:?}: AltGr+{key:?} (shift={shift}) must not rotate or edit");
             }
 
-            // Explicit Ctrl+Alt+D binding still fires on Windows AltGr+D.
+            // An explicit Ctrl+Alt+D binding must not fire on Windows AltGr+D.
             let mut explicit = crate::keymap::Keymap::default();
             explicit.bind(crate::keymap::EDIT_DUPLICATE, "Ctrl+Alt+D", false).unwrap();
             let mut output = ctx.run_ui(altgr_raw(egui::Key::D, false), |ui| {
                 doc.dispatch_canvas_keys(ui, &item, &explicit, key_ctx(), true);
             });
             output.textures_delta.clear();
-            assert!(matches!(doc.tool, Tool::Paste { .. }), "{kind:?}: explicit Ctrl+Alt+D binding must match Windows AltGr+D");
+            assert!(matches!(doc.tool, Tool::Select), "{kind:?}: AltGr+D must not duplicate");
 
             // Normal Ctrl+D (without AltGr) still duplicates under the default keymap.
             doc.tool = Tool::Select;
@@ -3251,5 +3365,160 @@ mod tests {
             output.textures_delta.clear();
             assert!(matches!(doc.tool, Tool::Paste { .. }), "{kind:?}: normal Ctrl+D must still duplicate");
         }
+    }
+
+    #[test]
+    fn polyline_click_frame_hatches_only_unaccepted_legs() {
+        use egui_kittest::kittest::Queryable;
+        for (closing, stale, enter) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
+            let mut app = crate::PcbApp::default();
+            app.new_library_item(Kind::Symbol);
+            app.preferences.hatch_unconfirmed_previews = true;
+            let id = app.library_editors.active.unwrap();
+            let mut h =
+                egui_kittest::Harness::builder().with_size(egui::vec2(1200., 800.)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+            h.run();
+            let area = h.get_by_label("Library canvas").rect();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            let revision = doc.session.revision();
+            let p = |x: i64, y: i64| Point { x_nm: x * 1_270_000, y_nm: y * 1_270_000 };
+            let (a, b, c) = (p(-2, -2), p(2, -2), p(2, 2));
+            let points = if closing { vec![a, b, c] } else { vec![a, b] };
+            let to = doc.camera.screen(if closing { a } else { c }, area);
+            let from = doc.camera.screen(*points.last().unwrap(), area);
+            let region = Rect::from_center_size(from.lerp(to, 0.5), vec2(30., 30.));
+            doc.tool = Tool::Polyline { kind: Place::Polyline, points, revision: revision + u64::from(stale) };
+            let hatched = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
+                painted(h).iter().any(|s| matches!(s, egui::Shape::LineSegment { points, stroke } if stroke.width == pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH && region.contains(points[0]) && region.contains(points[1])))
+            };
+            h.hover_at(to);
+            h.run();
+            assert!(hatched(&h));
+            if enter {
+                h.key_press(egui::Key::Enter);
+                h.step();
+            } else {
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                    h.step();
+                }
+            }
+            let doc = &h.state().library_editors.documents[&id];
+            assert_eq!(doc.session.revision(), revision + u64::from((closing || enter) && !stale));
+            if !closing && !enter {
+                assert!(matches!(&doc.tool, Tool::Polyline { points, .. } if points == &[a,b,c]));
+            }
+            assert_eq!(hatched(&h), stale, "closing={closing}, stale={stale}");
+        }
+    }
+
+    #[test]
+    fn rectangle_insert_and_paste_stop_hatching_on_release() {
+        use egui_kittest::kittest::Queryable;
+        for paste in [false, true] {
+            let mut app = crate::PcbApp::default();
+            app.new_library_item(Kind::Symbol);
+            app.preferences.hatch_unconfirmed_previews = true;
+            let id = app.library_editors.active.unwrap();
+            let mut h =
+                egui_kittest::Harness::builder().with_size(egui::vec2(1200., 800.)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+            h.run();
+            let area = h.get_by_label("Library canvas").rect();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            let revision = doc.session.revision();
+            let a = Point { x_nm: -2_540_000, y_nm: -2_540_000 };
+            let b = Point { x_nm: 2_540_000, y_nm: 2_540_000 };
+            let to = doc.camera.screen(b, area);
+            let region = Rect::from_two_pos(doc.camera.screen(a, area), to).expand(10.);
+            doc.tool = if paste {
+                let rect = doc.placement_primitive(&doc.session.snapshot(), Place::Rectangle, a, b).unwrap();
+                Tool::Paste { primitives: vec![rect], anchor: b, revision }
+            } else {
+                Tool::Draw { kind: Place::Rectangle, start: Some(a), revision }
+            };
+            let hatched = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
+                painted(h).iter().any(|s| matches!(s, egui::Shape::LineSegment { points, stroke } if stroke.width == pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH && region.contains(points[0]) && region.contains(points[1])))
+            };
+            h.hover_at(to);
+            h.run();
+            assert!(hatched(&h));
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                h.step();
+            }
+            assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision + 1);
+            assert!(!hatched(&h), "paste={paste}");
+        }
+    }
+
+    #[test]
+    fn filled_artwork_hatched_preview_preserves_physical_stroke() {
+        use pcbcraft_chrome::preview_style::{self, PreviewState};
+        use pcbcraft_engine::{
+            board::definition::{Artwork, GraphicPurpose},
+            library_graphics::{Fill, Geometry, Graphic, LetteringFills},
+        };
+        let mut camera = crate::canvas_camera::Camera::default();
+        camera.set_zoom(20.0);
+        let area = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(800.0, 600.0));
+        let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let poly = Geometry::Polyline {
+            points: vec![p(-2_000_000, -1_000_000), p(2_000_000, -1_000_000), p(2_000_000, 1_000_000), p(-2_000_000, 1_000_000)],
+            closed: true,
+        };
+        let thick_stroke_nm = (10.0 / scale).round() as i64;
+        let expected_width = thick_stroke_nm as f32 * scale;
+        assert!(expected_width > preview_style::HATCH_OUTLINE_WIDTH * 4.0);
+        let thick_artwork = Primitive::Artwork {
+            artwork: Artwork::new(GraphicPurpose::Silkscreen, Graphic { geometry: poly.clone(), stroke_nm: thick_stroke_nm, fill: Fill::Solid }),
+        };
+        let fills = LetteringFills::new(std::iter::empty());
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint(&ui.painter().with_clip_rect(area), &thick_artwork, &camera, area, false, &fills, true, PreviewState::CommitHatched);
+        });
+        output.textures_delta.clear();
+        let outline = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(path) if path.closed => Some(path),
+                _ => None,
+            })
+            .expect("combined perimeter");
+        let bounds = Rect::from_points(&outline.points);
+        assert!((bounds.width() - (4_000_000.0 * scale + expected_width)).abs() < 0.1);
+        assert!((bounds.height() - (2_000_000.0 * scale + expected_width)).abs() < 0.1);
+        assert!(outline.points.len() > 4, "physical round joins");
+        assert_eq!(outline.stroke.width, preview_style::HATCH_OUTLINE_WIDTH);
+        let hatches = output
+            .shapes
+            .iter()
+            .filter(
+                |s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() < 0.05),
+            )
+            .count();
+        assert!(!output.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Circle(_) => true,
+            egui::Shape::LineSegment { stroke, .. } => stroke.width > preview_style::HATCH_STROKE_WIDTH,
+            _ => false,
+        }));
+        assert!((1..=preview_style::MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatches));
+
+        // Zero-stroke filled artwork still gets the crisp preview outline instead of disappearing.
+        let zero_stroke =
+            Primitive::Artwork { artwork: Artwork::new(GraphicPurpose::Silkscreen, Graphic { geometry: poly, stroke_nm: 0, fill: Fill::Solid }) };
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint(&ui.painter().with_clip_rect(area), &zero_stroke, &camera, area, false, &fills, true, PreviewState::CommitHatched);
+        });
+        output.textures_delta.clear();
+        let outline_width = preview_style::HATCH_OUTLINE_WIDTH;
+        let outline_paths = output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Path(path) if path.closed && (path.stroke.width - outline_width).abs() < 0.05))
+            .count();
+        assert_eq!(outline_paths, 1, "zero-stroke filled artwork keeps its crisp preview outline");
     }
 }

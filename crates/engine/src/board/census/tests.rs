@@ -436,3 +436,94 @@ fn census_refuses_boards_with_via_teardrops() {
     assert_eq!(fixture.session.snapshot_census(target).unwrap().census, cleared);
     assert_eq!(fixture.session.execute(CENSUS, &params).unwrap()["census"], serde_json::to_value(&cleared).unwrap());
 }
+
+/// Zone digests detect solid-to-hatched transitions and individual hatch parameter changes
+/// even when all object, layer, net and lock counts stay identical.
+#[test]
+fn census_zone_digest_detects_hatch_changes() {
+    use crate::board::zones::{ADD_ZONE, SET_ZONE};
+
+    let mut fixture = census_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let net = fixture
+        .session
+        .project()
+        .unwrap()
+        .board_view(target)
+        .unwrap()
+        .net_class_target_for_copper(&fixture.locked_track.to_string())
+        .unwrap()
+        .unwrap();
+    let points = [
+        Point { x_nm: -9_000_000, y_nm: -9_000_000 },
+        Point { x_nm: -5_000_000, y_nm: -9_000_000 },
+        Point { x_nm: -5_000_000, y_nm: -5_000_000 },
+        Point { x_nm: -9_000_000, y_nm: -5_000_000 },
+    ];
+    fixture
+        .session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "board": fixture.board,
+                "layer": fixture.back,
+                "target": net,
+                "points": points,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let zone = fixture.session.project().unwrap().board.zones[0].clone();
+    let solid = fixture.session.snapshot_census(target).unwrap().census;
+
+    let mut seen = BTreeSet::from([solid.digests.zones.clone()]);
+    let hatches = [
+        Hatch { line_width_nm: 300_000, gap_nm: 500_000, angle_mdeg: 0 },
+        Hatch { line_width_nm: 400_000, gap_nm: 500_000, angle_mdeg: 0 },
+        Hatch { line_width_nm: 400_000, gap_nm: 600_000, angle_mdeg: 0 },
+        Hatch { line_width_nm: 400_000, gap_nm: 600_000, angle_mdeg: 45_000 },
+    ];
+    for hatch in hatches {
+        let mut options = zone.options.clone();
+        options.hatch = Some(hatch);
+        fixture
+            .session
+            .apply(
+                SET_ZONE,
+                &json!({
+                    "board": fixture.board,
+                    "zone": zone.id,
+                    "options": options,
+                    "expected_revision": fixture.session.revision(),
+                }),
+            )
+            .unwrap();
+        let after = fixture.session.snapshot_census(target).unwrap().census;
+        assert_eq!(after.by_kind, solid.by_kind);
+        assert_eq!(after.by_layer, solid.by_layer);
+        assert_eq!(after.by_net, solid.by_net);
+        assert_eq!(after.unresolved, solid.unresolved);
+        assert_eq!(after.locked, solid.locked);
+        assert_eq!(after.digests.footprints, solid.digests.footprints);
+        assert_eq!(after.digests.tracks, solid.digests.tracks);
+        assert_eq!(after.digests.vias, solid.digests.vias);
+        assert_eq!(after.digests.drawings, solid.digests.drawings);
+        assert!(seen.insert(after.digests.zones), "expected distinct zone digest for {hatch:?}");
+    }
+
+    // Returning to solid restores the exact original zone digest.
+    fixture
+        .session
+        .apply(
+            SET_ZONE,
+            &json!({
+                "board": fixture.board,
+                "zone": zone.id,
+                "options": zone.options,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let restored = fixture.session.snapshot_census(target).unwrap().census;
+    assert_eq!(restored.digests.zones, solid.digests.zones);
+}
