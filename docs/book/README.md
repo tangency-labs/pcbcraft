@@ -14,12 +14,12 @@ a chapter and reload the preview.
 
 [SUMMARY.md](SUMMARY.md) defines the sidebar and selects which guides go into
 the book and its search index. Edit each guide in its existing location. The
-build retains links between included chapters and serves the LED flasher
-archive alongside the book. Links to other repository files point back to
+build retains links between included chapters and serves the LED flasher and track group
+archives alongside the book. Links to other repository files point back to
 GitHub.
 
 The screenshots in [images/](images/) were captured from the native PCBcraft
-editor with the bundled LED flasher and separate practice schematics. The
+editor with the bundled LED flasher and separate practice projects. The
 Manufacturing screenshot shows a ZIP built from the flasher's headless
 fabrication export. For updates, use an isolated settings profile
 and disposable project copies. Capture the state described in the nearby

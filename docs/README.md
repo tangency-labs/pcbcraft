@@ -70,6 +70,7 @@ before treating an older plan as implemented behavior.
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Lengthen a differential pair, both tracks together | [Length tuning: differential pairs](pcb/length-tuning.md#differential-pairs) |
 | Route both tracks of a differential pair along one centerline | [Differential pairs](pcb/route-planning.md#differential-pairs) |
+| Route a differential pair alongside another net | [Track group walkthrough and practice board](pcb/track-group-spacing.md) |
 | Outer-layer trace impedance, effective Dk and delay | [Impedance estimate](pcb/impedance.md) · [Solder mask entries](pcb/board-materials.md#solder-mask-entries) |
 | Review routed copper for detours, loops and avoidable vias | [Route quality report](pcb/route-quality.md) |
 | Read board size, hole and part counts and smallest features for a quote | [Board statistics](pcb/board-statistics.md) |

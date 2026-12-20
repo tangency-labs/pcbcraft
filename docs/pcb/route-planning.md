@@ -898,6 +898,8 @@ entries from `pads` in the same start/end order).
 
 ### Interactive group routing
 
+Try [Route a track group](track-group-spacing.md) on a six-resistor practice board to compare track and pair spacing.
+
 **Route › Track group** in the Layout ribbon's Route menu, or **Shift+X**, arms the canvas client of
 `pcb.route_bundle` on the active copper layer. As for a pair, every preview is the command's `dry_run`
 on the view's copper worker, and finishing is one undo step.
