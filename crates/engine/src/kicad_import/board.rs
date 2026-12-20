@@ -733,7 +733,7 @@ fn convert(
             let mut frame = board::Footprint::new(next, 0, 0, local(footprint.at.position, false));
             frame.rotation = rotation;
             frame.bottom = bottom;
-            for artwork in &footprint.artwork {
+            for (index, artwork) in footprint.artwork.iter().enumerate() {
                 // Only board-only footprints: in a standalone import every footprint lacks an owner,
                 // and moving a part's filled silk to the board would detach it from the part.
                 if footprint.board_only
@@ -771,8 +771,12 @@ fn convert(
                     }
                     definition.layer_artwork.push(item);
                 } else if let Some(items) = convert_detailed_artwork(artwork, footprint.at.position, rotation, bottom)
-                    // Leave room for the footprint's other drawings within the native limit.
-                    .filter(|items| definition.layer_artwork.len() + items.len() + footprint.artwork.len() <= 512)
+                    // Leave room within the native limit for the drawings still to come and for the
+                    // copper that is added after them.
+                    .filter(|items| {
+                        let waiting = footprint.artwork.len() - index - 1 + copper_artwork.len();
+                        definition.layer_artwork.len() + items.len() + waiting <= 512
+                    })
                 {
                     definition.layer_artwork.extend(items);
                 } else {
@@ -1420,9 +1424,39 @@ fn convert_pad_process(source: source::PadProcess, bottom: bool, version: u32) -
     (process != Process::default()).then_some(process)
 }
 
+/// Widen each declared tie to the pads of every copper island in `contacts` that joins all of its
+/// pads and touches no other tie. A tie stays as declared when the wider one would pass the native
+/// limit of 128 pads or share a pad with another tie. The order of `contacts` does not matter.
+fn widen_ties<'a>(ties: &mut [board::pad_groups::Group], contacts: impl Iterator<Item = &'a BTreeSet<&'a str>>) {
+    let mut wider: Vec<BTreeSet<&str>> = vec![BTreeSet::new(); ties.len()];
+    for contacts in contacts {
+        let mut touched = (0..ties.len()).filter(|&index| ties[index].pads.iter().any(|pad| contacts.contains(pad.as_str())));
+        if let (Some(index), None) = (touched.next(), touched.next())
+            && ties[index].pads.iter().all(|pad| contacts.contains(pad.as_str()))
+        {
+            wider[index].extend(contacts);
+        }
+    }
+    let allowed: Vec<_> = (0..ties.len())
+        .map(|index| {
+            (ties[index].pads.len() + 1..=128).contains(&wider[index].len())
+                && (0..ties.len()).all(|other| {
+                    other == index
+                        || (wider[index].is_disjoint(&wider[other]) && !ties[other].pads.iter().any(|pad| wider[index].contains(pad.as_str())))
+                })
+        })
+        .collect();
+    for ((tie, pads), allowed) in ties.iter_mut().zip(wider).zip(allowed) {
+        if allowed {
+            tie.pads = pads.into_iter().map(str::to_owned).collect();
+        }
+    }
+}
+
 /// Resolve same-face artwork islands before assigning their geometry to a pad or tie.
 /// Copper that joins every pad of one declared tie and also reaches pads outside all ties widens
-/// that tie, since leaving the copper out would open the connection on the finished board. The
+/// that tie, since leaving the copper out would open the connection on the finished board. Every
+/// such shape is measured against the declared ties, so the drawing order does not matter. The
 /// result holds the kept artwork, the footprint's ties and the number of shapes left out.
 fn convert_copper_artwork(
     sources: Vec<&source::Artwork>,
@@ -1451,7 +1485,7 @@ fn convert_copper_artwork(
         .collect();
 
     let mut ties = definition.net_ties.clone();
-    let mut retained = Vec::new();
+    let mut groups = Vec::new();
     for first in 0..shapes.len() {
         let Some((side, contour, item)) = shapes[first].take() else { continue };
         let mut group = vec![(contour, item)];
@@ -1470,16 +1504,14 @@ fn convert_copper_artwork(
             group.extend(linked);
             current += 1;
         }
-        if contacts.is_empty() {
-            continue;
+        if !contacts.is_empty() {
+            groups.push((side, group, contacts));
         }
-        let touched = ties.iter().filter(|tie| tie.pads.iter().any(|pad| contacts.contains(pad.as_str()))).count();
-        if touched == 1
-            && contacts.len() <= 128
-            && let Some(tie) = ties.iter_mut().find(|tie| tie.pads.iter().all(|pad| contacts.contains(pad.as_str())))
-        {
-            tie.pads = contacts.iter().map(|&pad| pad.to_owned()).collect();
-        }
+    }
+    widen_ties(&mut ties, groups.iter().map(|(_, _, contacts)| contacts));
+
+    let mut retained = Vec::new();
+    for (side, group, contacts) in groups {
         let owner = if let Some(tie) = ties.iter().find(|tie| contacts.iter().all(|pad| tie.pads.iter().any(|id| id == pad))) {
             CopperOwner::NetTie { id: tie.id.clone() }
         } else if contacts.len() == 1 {
@@ -1873,6 +1905,15 @@ fn offset_opening(opening: Option<LayerFeature>, offset: Point) -> Option<LayerF
     })
 }
 
+/// Whether a custom pad's outline, centered on its anchor, already holds the whole anchor.
+fn anchor_covered(contour: &board::geometry::Contour, anchor: source::custom::Anchor, [width, height]: [i64; 2]) -> bool {
+    match anchor {
+        source::custom::Anchor::Circle => width == height && contour.boundary_margin_nm(ZERO) >= width as f64 / 2.,
+        // Test an enclosing integer rectangle when a half-width falls between nanometres.
+        source::custom::Anchor::Rectangle => contour.encloses_centered_rectangle((width + 1) / 2, (height + 1) / 2),
+    }
+}
+
 /// Convert copper, the finished hole, and process clearances in the same pad frame.
 /// Use a native simple land when it preserves the full outline, or a native compound land
 /// for supported primitives that need to retain their anchor. Reject copper or aperture geometry
@@ -1902,7 +1943,14 @@ fn convert_pad(
             if pad.kind != PadKind::Surface || pad.padstack.is_some() {
                 return Err("custom polygon requires a surface anchor and one shared land".into());
             }
-            analytic = Some(compound::native_pad(pad.custom.as_ref().ok_or("missing compound source")?)?);
+            let mut custom = pad.custom.clone().ok_or("missing compound source")?;
+            // The reader keeps hull clearance only for a convex outline, which is its own hull once
+            // it also holds the anchor.
+            let contour = board::geometry::Contour::polygon(points.into(), land.stroke_nm);
+            if custom.clearance == source::custom::Clearance::ConvexHull && anchor_covered(&contour, custom.anchor, pad.size_nm) {
+                custom.clearance = source::custom::Clearance::Outline;
+            }
+            analytic = Some(compound::native_pad(&custom)?);
             polygon = None;
         }
     }
@@ -1949,17 +1997,7 @@ fn convert_pad(
             return Err("custom pad outline must be simple, and a concave outline must have zero stroke".into());
         }
         let contour = crate::board::geometry::Contour::polygon(points.clone(), polygon.stroke_nm);
-        let [width, height] = pad.size_nm;
-        let anchor_covered = match polygon.anchor {
-            source::custom::Anchor::Circle => width == height && contour.boundary_margin_nm(ZERO) >= width as f64 / 2.,
-            source::custom::Anchor::Rectangle => {
-                // Test an enclosing integer rectangle when a half-width falls between nanometres.
-                let x = (width + 1) / 2;
-                let y = (height + 1) / 2;
-                contour.encloses_centered_rectangle(x, y)
-            }
-        };
-        if anchor_covered {
+        if anchor_covered(&contour, polygon.anchor, pad.size_nm) {
             polygon_land(points, polygon.stroke_nm, rotation)
         } else if polygon.anchor == source::custom::Anchor::Circle {
             let source = pad.custom.as_ref().ok_or("missing compound source")?;
@@ -5956,6 +5994,74 @@ mod tests {
         assert_eq!(definition.layer_artwork.len(), 1);
     }
 
+    /// Two separate bars that each reach one more pad both widen the tie, in either file order.
+    #[test]
+    fn bars_past_a_net_tie_are_kept_in_any_order() {
+        let upper =
+            r#"(fp_poly (pts (xy -2 -0.6) (xy 1.2 -0.6) (xy 1.2 -0.4) (xy -2 -0.4)) (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu"))"#;
+        let lower = r#"(fp_poly (pts (xy -1 0.4) (xy 2.2 0.4) (xy 2.2 0.6) (xy -1 0.6)) (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu"))"#;
+        for bars in [[upper, lower], [lower, upper]] {
+            let source = format!(
+                r#"(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+              (footprint "Original:Bridged" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "JP1")
+                (net_tie_pad_groups "1, 2") {} {}
+                (pad "3" smd rect (at -2 0) (size 0.6 1.5) (layers "F.Cu"))
+                (pad "1" smd rect (at -0.8 0) (size 0.6 1.5) (layers "F.Cu"))
+                (pad "2" smd rect (at 0.8 0) (size 0.6 1.5) (layers "F.Cu"))
+                (pad "4" smd rect (at 2 0) (size 0.6 1.5) (layers "F.Cu"))))"#,
+                bars[0], bars[1]
+            );
+            let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Bars").unwrap(), &source).unwrap();
+            let definition = imported.project.board.definitions.values().next().unwrap();
+            assert_eq!(definition.net_ties[0].pads, ["1", "2", "3", "4"]);
+            assert_eq!(definition.layer_artwork.len(), 2);
+        }
+    }
+
+    /// Two ties that would both take the same pad stay as declared, whichever island comes first.
+    #[test]
+    fn ties_that_would_share_a_pad_stay_as_declared() {
+        let group = |pads: [&str; 2]| board::pad_groups::Group { id: pads[0].into(), pads: pads.map(str::to_owned).to_vec() };
+        let declared = [group(["1", "2"]), group(["3", "4"])];
+        let (first, second, own) = (BTreeSet::from(["1", "2", "5"]), BTreeSet::from(["3", "4", "5"]), BTreeSet::from(["3", "4", "6"]));
+        for contacts in [[&first, &second], [&second, &first]] {
+            let mut ties = declared.clone();
+            widen_ties(&mut ties, contacts.into_iter());
+            assert_eq!(ties, declared);
+        }
+        let mut ties = declared.clone();
+        widen_ties(&mut ties, [&first, &own].into_iter());
+        assert_eq!((ties[0].pads.len(), ties[1].pads.len()), (3, 3));
+    }
+
+    /// A drawing split into pieces only has to leave room for drawings that have none yet.
+    #[test]
+    fn split_drawings_use_the_slots_that_are_left() {
+        let mut points = String::new();
+        for step in 0..65 {
+            let angle = std::f64::consts::TAU * f64::from(step) / 65.;
+            points.push_str(&format!("(xy {:.6} {:.6}) ", angle.cos(), angle.sin()));
+        }
+        let opening = format!(r#"(fp_poly (pts {points}) (stroke (width 0) (type solid)) (fill yes) (layer "F.Mask"))"#);
+        let lines = (0..255)
+            .map(|i| format!(r#"(fp_line (start -3 {0}) (end 3 {0}) (stroke (width 0.01) (type solid)) (layer "F.Mask"))"#, f64::from(i) / 100.))
+            .collect::<String>();
+        let count = |drawings: String| {
+            let source = format!(
+                r#"(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+              (footprint "Original:Openings" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1") {drawings}
+                (pad "1" smd circle (at 0 0) (size 2 2) (layers "F.Cu"))))"#
+            );
+            let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Openings").unwrap(), &source).unwrap();
+            imported.project.board.definitions.values().next().unwrap().layer_artwork.len()
+        };
+        let first = count(format!("{opening}{lines}"));
+        assert!(first > 256);
+        assert_eq!(count(format!("{lines}{opening}")), first);
+    }
+
     /// KiCad names the net of every pad of an unconnected pin separately. The pads stay one
     /// unconnected terminal, while two real nets on one number remain a refusal.
     #[test]
@@ -6024,6 +6130,130 @@ mod tests {
             let error = import(fresh(), &source.replace(from, to)).unwrap_err().to_string();
             assert!(error.contains("layer other than its mounting face"), "{error}");
         }
+    }
+
+    /// The imported plated hole after it took a land from the other face, or the refusal. `hole` and
+    /// `land` are the pad records after their numbers.
+    fn carried(hole: &str, land: &str) -> Result<RectPad, String> {
+        let source = format!(
+            r#"(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+              (footprint "Original:Thermal" (layer "F.Cu") (at 10 10) (zone_connect 1) (property "Reference" "R1")
+                (pad "1" thru_hole {hole} (net "GND"))
+                (pad "1" smd {land} (net "GND"))
+                (pad "2" smd rect (at 0 5) (size 1 1) (layers "F.Cu" "F.Mask"))))"#
+        );
+        let fresh = super::super::import(MECHANICAL_SCHEMATIC, "Opposite land").unwrap();
+        let imported = import(fresh, &source).map_err(|error| error.to_string())?;
+        let definition = imported.project.board.definitions.values().next().unwrap();
+        Ok(definition.pads.iter().find(|pad| pad.drill_nm.is_some()).unwrap().clone())
+    }
+
+    /// Containment follows the real outline of round, oval and rounded lands, not the box around
+    /// them.
+    #[test]
+    fn opposite_face_containment_uses_the_real_land_outline() {
+        let round = |x: f64, size: f64| format!(r#"circle (at {x} 0) (size {size} {size}) (drill 0.4) (layers "*.Cu")"#);
+        let circle = r#"circle (at 0 0) (size 1.2 1.2) (layers "B.Cu")"#;
+        let oval = r#"oval (at 0 0) (size 3 1) (layers "B.Cu")"#;
+        let rounded = r#"roundrect (at 0 0) (size 1.2 1.2) (roundrect_rratio 0.5) (layers "B.Cu")"#;
+        // The hole's land may touch the edge, and the same land fits itself.
+        for (hole, land) in [
+            (round(0., 1.), circle),
+            (round(0.1, 1.), circle),
+            (round(0., 1.2), circle),
+            (round(0., 1.), rounded),
+            (round(1., 1.), oval),
+            (round(-0.6, 0.8), oval),
+        ] {
+            let pad = carried(&hole, land).unwrap_or_else(|error| panic!("{hole} in {land}: {error}"));
+            assert!(pad.pad_stack.unwrap().copper.iter().any(|entry| entry.layer == CopperSelector::Opposite));
+        }
+        // A smaller circle that is off center sticks out, even where its box corners pass the test
+        // of a square land.
+        for (hole, land) in [(round(0.15, 1.), circle), (round(0.15, 1.), rounded), (round(1.1, 1.), oval), (round(0., 1.3), circle)] {
+            assert!(carried(&hole, land).unwrap_err().contains("no plated hole"), "{hole} in {land}");
+        }
+        // A land written for its own layer replaces the pad's common size.
+        let own_size = r#"rect (at 0 0) (size 2 2) (layers "B.Cu") (padstack (mode custom) (layer "B.Cu" (shape rect) (size 1.2 1.2)))"#;
+        let copper = carried(&round(0., 1.), own_size).unwrap().pad_stack.unwrap().copper;
+        let feature = &copper.iter().find(|entry| entry.layer == CopperSelector::Opposite).unwrap().feature;
+        assert!(matches!(feature, LayerFeature::Shape { land } if land.geometry.width_nm == 1_200_000), "{feature:?}");
+        // A square hole land whose corners pass the round edge.
+        assert!(carried(r#"rect (at 0 0) (size 1 1) (drill 0.4) (layers "*.Cu")"#, circle).is_err());
+        assert!(carried(r#"rect (at 0 0) (size 0.8 0.8) (drill 0.4) (layers "*.Cu")"#, circle).is_ok());
+    }
+
+    /// Openings of the land and of the hole are both kept on each face, when one land describes them.
+    #[test]
+    fn opposite_face_land_brings_its_openings_on_both_faces() {
+        let width = |feature: &Option<LayerFeature>| match feature {
+            Some(LayerFeature::Shape { land }) => Some(land.geometry.width_nm),
+            _ => None,
+        };
+        let hole = |size: f64, rest: &str| format!(r#"rect (at 0 0) (size {size} {size}) (drill 0.4) {rest}"#);
+        let land = |layers: &str| format!(r#"rect (at 0 0) (size 1.2 1.2) (layers {layers})"#);
+
+        let stack = carried(&hole(1., r#"(layers "*.Cu")"#), &land(r#""B.Cu" "*.Mask" "*.Paste""#)).unwrap().pad_stack.unwrap();
+        for opening in [&stack.mounting_mask, &stack.opposite_mask, &stack.mounting_paste, &stack.opposite_paste] {
+            assert_eq!(width(opening), Some(1_200_000));
+        }
+        // Without openings of its own the land adds none.
+        let stack = carried(&hole(1., r#"(layers "*.Cu")"#), &land(r#""B.Cu""#)).unwrap().pad_stack.unwrap();
+        for opening in [&stack.mounting_mask, &stack.opposite_mask, &stack.mounting_paste, &stack.opposite_paste] {
+            assert_eq!(width(opening), None);
+        }
+        // The hole's larger mask opening already contains the land's.
+        let wide = r#"(layers "*.Cu" "*.Mask") (solder_mask_margin 0.2)"#;
+        let stack = carried(&hole(1., wide), &land(r#""B.Cu" "*.Mask""#)).unwrap().pad_stack.unwrap();
+        assert_eq!((width(&stack.mounting_mask), width(&stack.opposite_mask)), (Some(1_400_000), Some(1_400_000)));
+        // The land's paste contains the hole's.
+        let stack = carried(&hole(1., r#"(layers "*.Cu" "B.Paste")"#), &land(r#""B.Cu" "B.Paste""#)).unwrap().pad_stack.unwrap();
+        assert_eq!((width(&stack.mounting_paste), width(&stack.opposite_paste)), (None, Some(1_200_000)));
+        // Neither opening contains the other, and one land cannot hold both.
+        let long = r#"rect (at 0 0) (size 3 1.2) (layers "B.Cu" "B.Mask")"#;
+        assert!(carried(&hole(1., r#"(layers "*.Cu" "*.Mask") (solder_mask_margin 0.3)"#), long).is_err());
+    }
+
+    /// A land without its own zone and thermal settings follows the footprint, so the hole's
+    /// settings do not stay on the copper.
+    #[test]
+    fn opposite_face_land_brings_inherited_thermal_settings() {
+        let hole = r#"rect (at 0 0) (size 1 1) (drill 0.4) (layers "*.Cu") (zone_connect 2) (thermal_gap 0.3) (clearance 0.25)"#;
+        let pad = carried(hole, r#"rect (at 0 0) (size 1.2 1.2) (layers "B.Cu")"#).unwrap();
+        let process = pad.process.unwrap();
+        assert_eq!((process.zone_connection, process.thermal_gap_nm, process.clearance_nm), (None, None, Some(250_000)));
+        let pad = carried(hole, r#"rect (at 0 0) (size 1.2 1.2) (layers "B.Cu") (thermal_gap 0.4)"#).unwrap();
+        assert_eq!(pad.process.unwrap().thermal_gap_nm, Some(400_000));
+    }
+
+    /// A convex outline with more corners than one native polygon is its own hull, so hull clearance
+    /// is kept. A concave outline, or an anchor outside the outline, still needs a different shape.
+    #[test]
+    fn detailed_convex_custom_pads_keep_hull_clearance() {
+        let outline = (0..40)
+            .map(|step| {
+                let angle = std::f64::consts::TAU * f64::from(step) / 40.;
+                format!("(xy {:.6} {:.6})", angle.cos(), angle.sin())
+            })
+            .collect::<Vec<_>>();
+        let load = |points: &str, size: f64, clearance: &str| {
+            let source = format!(
+                r#"(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+              (footprint "Original:Hull" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+                (pad "1" smd custom (at 0 0) (size {size} {size}) (layers "F.Cu" "F.Mask")
+                  (options (clearance {clearance}) (anchor rect))
+                  (primitives (gr_poly (pts {points}) (width 0) (fill yes))))))"#
+            );
+            let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Hull").unwrap(), &source);
+            imported.map(|imported| imported.project.board.definitions.values().next().unwrap().pads[0].clone())
+        };
+        let round = outline.join(" ");
+        assert_eq!(load(&round, 0.3, "convexhull").unwrap(), load(&round, 0.3, "outline").unwrap());
+        assert!(load(&round, 1.9, "convexhull").is_err() && load(&round, 1.9, "outline").is_ok());
+        let notched = format!("{round} (xy 0.2 0)");
+        assert!(load(&notched, 0.1, "convexhull").is_err());
     }
 
     /// Plotted corner arcs take a custom outline past one native polygon, and a stroke on a

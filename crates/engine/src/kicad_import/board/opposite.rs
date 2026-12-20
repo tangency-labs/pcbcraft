@@ -5,6 +5,7 @@
 //! opposite-face copper of one of the plated holes it covers.
 
 use super::{CopperBinding, CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadShape, PadStack, Point, RectPad, ZERO, source};
+use crate::board::{arc::geometry::CONTACT_TOLERANCE_NM, pad_process::Process};
 use pcbcraft_kicad::board::PadKind;
 
 /// Whether a surface pad's only copper is on the face opposite the mounting side.
@@ -14,10 +15,12 @@ pub(super) fn is_opposite(pad: &source::Pad, bottom: bool) -> bool {
     pad.kind == PadKind::Surface && copper.peek().is_some() && copper.all(|layer| layer == opposite)
 }
 
-/// The same pad with its front and back layers exchanged, so it converts as a mounting-face land.
+/// The same pad with its front and back layers exchanged, its own land on each layer included, so
+/// it converts as a mounting-face land.
 pub(super) fn facing_mount(pad: &source::Pad) -> source::Pad {
     let mut pad = pad.clone();
-    for layer in &mut pad.layers {
+    let own_lands = pad.padstack.iter_mut().flat_map(|stack| &mut stack.layers).map(|land| &mut land.layer);
+    for layer in pad.layers.iter_mut().chain(own_lands) {
         if let Some(rest) = layer.strip_prefix("F.") {
             *layer = format!("B.{rest}");
         } else if let Some(rest) = layer.strip_prefix("B.") {
@@ -29,9 +32,10 @@ pub(super) fn facing_mount(pad: &source::Pad) -> source::Pad {
 
 /// Give `land`, converted by [`facing_mount`], to the nearest of the `carriers` whose own
 /// opposite-face copper it covers. The carriers are indexes of plated pads with the same number
-/// and net. The hole keeps its other layers and openings, and takes the land's zone and thermal
-/// settings, which native pads hold for all layers at once. Returns whether those settings
-/// changed the hole. Without a suitable hole, nothing changes and the land is refused.
+/// and net. The hole keeps its other layers, gains the land's openings on both faces, and takes the
+/// land's zone and thermal settings, which native pads hold for all layers at once. Returns whether
+/// those settings changed the hole. Without a suitable hole, nothing changes and the land is
+/// refused.
 pub(super) fn attach(pads: &mut [RectPad], carriers: &[usize], land: &RectPad) -> Result<bool, String> {
     let distance = |pad: &RectPad| {
         let x = i128::from(pad.center.x_nm) - i128::from(land.center.x_nm);
@@ -59,7 +63,7 @@ fn merged(hole: &RectPad, land: &RectPad) -> Option<RectPad> {
         [CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }] => (land.geometry.clone(), land.offset),
         _ => return None,
     };
-    // The bounding corners below only settle containment in a convex outline.
+    // Containment is only settled for a convex outline.
     let convex = matches!(geometry.shape, PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Circle | PadShape::Oval);
     if !convex || hole.copper != CopperBinding::AllCopper || hole.opposite_copper.is_some() {
         return None;
@@ -72,12 +76,7 @@ fn merged(hole: &RectPad, land: &RectPad) -> Option<RectPad> {
         })
     };
     let copper = OffsetLand { geometry, offset: moved(shift)? };
-    let covers = |outer: &OffsetLand, inner: &OffsetLand| {
-        let place = |land: &OffsetLand| land.place(hole.center, &|point| point);
-        let (Some(outer), Some(inner)) = (place(outer), place(inner)) else { return false };
-        let contour = outer.contour();
-        inner.corners.iter().all(|&corner| contour.boundary_margin_nm(corner) >= 0.)
-    };
+    let at = hole.center;
 
     let mut stack = hole.pad_stack.as_deref().cloned().unwrap_or_default();
     let own = stack.copper.iter().position(|entry| entry.layer == CopperSelector::Opposite);
@@ -86,45 +85,96 @@ fn merged(hole: &RectPad, land: &RectPad) -> Option<RectPad> {
         Some(LayerFeature::Shape { land }) => Some(land),
         Some(LayerFeature::Omitted) => None,
     };
-    if own_copper.as_ref().is_some_and(|own| !covers(&copper, own)) {
+    if own_copper.as_ref().is_some_and(|own| !covers(at, &copper, own)) {
         return None;
     }
 
     // An opening that followed the hole's own copper is written out before that copper changes.
-    let own_mask = match stack.opposite_mask.take() {
-        None => own_copper,
-        Some(LayerFeature::Shape { land }) => Some(land),
+    if stack.opposite_mask.is_none() {
+        stack.opposite_mask = Some(own_copper.map_or(LayerFeature::Omitted, |land| LayerFeature::Shape { land }));
+    }
+    let mounting_copper = match stack.copper.iter().find(|entry| entry.layer == CopperSelector::Mounting).map(|entry| &entry.feature) {
+        None => Some(OffsetLand { geometry: hole.land(), offset: ZERO }),
+        Some(LayerFeature::Shape { land }) => Some(land.clone()),
         Some(LayerFeature::Omitted) => None,
     };
-    let opening = |feature: Option<LayerFeature>| match feature {
-        None => Some(Some(copper.clone())),
+    // The land's openings over its own copper follow that copper unless they are written out. Those
+    // on the hole's mounting face exist only when written out.
+    let opening = |feature: Option<LayerFeature>, follows: Option<&OffsetLand>| match feature {
+        None => Some(follows.cloned()),
         Some(LayerFeature::Shape { land }) => moved(land.offset).map(|offset| Some(OffsetLand { offset, ..land })),
         Some(LayerFeature::Omitted) => Some(None),
     };
-    stack.opposite_mask = Some(match (opening(source_stack.mounting_mask)?, own_mask) {
-        (None, None) => LayerFeature::Omitted,
-        (Some(land), None) | (None, Some(land)) => LayerFeature::Shape { land },
-        (Some(land), Some(own)) if covers(&land, &own) => LayerFeature::Shape { land },
-        _ => return None,
-    });
-    if let Some(land) = opening(source_stack.mounting_paste)? {
-        if matches!(stack.opposite_paste, Some(LayerFeature::Shape { .. })) {
-            return None;
-        }
-        stack.opposite_paste = Some(LayerFeature::Shape { land });
+    if !(source_stack.mounting_paste_openings.is_empty() && source_stack.opposite_paste_openings.is_empty()) {
+        return None;
     }
+    let opposite_paste = opening(source_stack.mounting_paste, Some(&copper))?;
+    let mounting_paste = opening(source_stack.opposite_paste, None)?;
+    if (opposite_paste.is_some() && !stack.opposite_paste_openings.is_empty())
+        || (mounting_paste.is_some() && !stack.mounting_paste_openings.is_empty())
+    {
+        return None;
+    }
+    join_opening(at, &mut stack.opposite_mask, None, opening(source_stack.mounting_mask, Some(&copper))?)?;
+    join_opening(at, &mut stack.mounting_mask, mounting_copper, opening(source_stack.opposite_mask, None)?)?;
+    join_opening(at, &mut stack.opposite_paste, None, opposite_paste)?;
+    join_opening(at, &mut stack.mounting_paste, None, mounting_paste)?;
     stack.copper.push(CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Shape { land: copper } });
 
     let mut merged = hole.clone();
     merged.pad_stack = (stack != PadStack::default()).then(|| Box::new(stack));
-    if let Some(wanted) = land.process {
-        let mut process = merged.process.unwrap_or_default();
-        process.clearance_nm = wanted.clearance_nm.or(process.clearance_nm);
-        process.zone_connection = wanted.zone_connection.or(process.zone_connection);
-        process.thermal_gap_nm = wanted.thermal_gap_nm.or(process.thermal_gap_nm);
-        process.thermal_spoke_width_nm = wanted.thermal_spoke_width_nm.or(process.thermal_spoke_width_nm);
-        process.thermal_spoke_angle_mdeg = wanted.thermal_spoke_angle_mdeg.or(process.thermal_spoke_angle_mdeg);
-        merged.process = Some(process);
-    }
+    // An option the land leaves unset inherits from the footprint, so the hole's own value must not
+    // stay in its place. The hole's clearance also guards its other layers and stays unless replaced.
+    let (own, wanted) = (hole.process.unwrap_or_default(), land.process.unwrap_or_default());
+    let process = Process {
+        clearance_nm: wanted.clearance_nm.or(own.clearance_nm),
+        zone_connection: wanted.zone_connection,
+        thermal_gap_nm: wanted.thermal_gap_nm,
+        thermal_spoke_width_nm: wanted.thermal_spoke_width_nm,
+        thermal_spoke_angle_mdeg: wanted.thermal_spoke_angle_mdeg,
+        ..own
+    };
+    merged.process = (process != Process::default()).then_some(process);
     merged.valid().then_some(merged)
+}
+
+/// Whether the land `outer` contains all of `inner`, both written from the pad center `at`. Curved
+/// and rounded lands are measured by their real outline. An outer land without a convex outline is
+/// never reported as containing a different land.
+fn covers(at: Point, outer: &OffsetLand, inner: &OffsetLand) -> bool {
+    if outer == inner {
+        return true;
+    }
+    let place = |land: &OffsetLand| land.place(at, &|point| point);
+    let (Some(outer), Some(inner)) = (place(outer), place(inner)) else { return false };
+    let outer = outer.contour();
+    if outer.rounded_core().is_none() {
+        return false;
+    }
+    let contour = inner.contour();
+    let inside = |core: &[Point], radius: f64| core.iter().all(|&point| outer.boundary_margin_nm(point) + CONTACT_TOLERANCE_NM >= radius);
+    match contour.rounded_core() {
+        Some((core, radius)) => inside(core, radius),
+        // The box around any other shape holds all of it.
+        None => inside(&inner.bounds_points(), 0.),
+    }
+}
+
+/// Add `incoming` to one opening of a pad centered at `at`. An unset opening has the shape of
+/// `follows`. The larger of the two is kept when it contains the other; `None` means that no single
+/// land describes both, and the opening is unchanged.
+fn join_opening(at: Point, opening: &mut Option<LayerFeature>, follows: Option<OffsetLand>, incoming: Option<OffsetLand>) -> Option<()> {
+    let Some(incoming) = incoming else { return Some(()) };
+    let own = match opening.as_ref() {
+        None => follows,
+        Some(LayerFeature::Shape { land }) => Some(land.clone()),
+        Some(LayerFeature::Omitted) => None,
+    };
+    match own {
+        Some(own) if covers(at, &own, &incoming) => return Some(()),
+        Some(own) if !covers(at, &incoming, &own) => return None,
+        _ => {}
+    }
+    *opening = Some(LayerFeature::Shape { land: incoming });
+    Some(())
 }

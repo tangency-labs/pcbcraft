@@ -131,13 +131,16 @@ copper with the same shape.
 The converter preserves pad numbering, orientation and layer membership. Mask and
 paste use the resolved process clearances where the native opening can represent
 them. Unsupported geometry such as curved primitives, disconnected unions, or
-a convex-hull clearance on concave copper stops import with a pad reference.
+a convex-hull clearance on concave copper stops import with a pad reference. A
+convex outline that covers its anchor is its own hull, so it keeps that clearance.
 
 KiCad's thermal-via footprints repeat the exposed pad on the face opposite the
 part. That land imports as the opposite-face copper of a plated hole with the
 same pad number and net whose own copper lies inside it, so each layer keeps its
-written shape. The land's zone and thermal settings then apply to that hole on
-every layer, and the report says so. A surface pad on the opposite face without
+written shape. Solder-mask and paste openings of both pads are kept on both
+faces when one of them contains the other. The land's zone and thermal settings
+then apply to that hole on every layer, including those it inherits from the
+footprint, and the report says so. A surface pad on the opposite face without
 such a hole, as on a card-edge connector, still stops the import.
 
 A filled solder-mask, paste or adhesive polygon in a footprint imports with up to
@@ -146,7 +149,8 @@ same area.
 
 Copper drawn across the pads of a declared net tie imports with the tie. When
 the copper also reaches pads the tie doesn't list, the copper is kept, the tie
-is widened to those pads and the report names the footprint. KiCad's own DRC
+is widened to those pads and the report names the footprint. If two ties would
+then share a pad, both stay as declared and that copper is left out. KiCad's own DRC
 reports such a pad as a short, so correct the net-tie pad group in the source
 footprint if the connection is intended.
 
@@ -474,7 +478,7 @@ What blocks and what is left out:
 | Such a footprint whose reference a schematic part claims, or that repeats a claimed reference | Blocks |
 | Footprint drawings on a user layer the board can't add | Left out, counted per footprint |
 | Sheet drawings, board text boxes, unsupported text styles and other appearance listed below | Left out, reported |
-| A drawing past its corner limit or outside native limits: a board silkscreen polygon over 2048 corners, a footprint drawing over its limit (2048 for filled silkscreen, 64 for other polygons) | Left out, reported |
+| A drawing past its corner limit or outside native limits: a board silkscreen polygon over 2048 corners, a footprint drawing over its limit (2048 for filled silkscreen, 256 for filled solder-mask, paste and adhesive, 64 for other polygons) | Left out, reported |
 
 ## What refuses a file
 
