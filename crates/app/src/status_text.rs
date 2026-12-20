@@ -21,8 +21,10 @@ pub(crate) fn in_units<S: AsRef<str>>(text: &str, unit: Unit, names: &[S]) -> St
 }
 
 /// Words after which a refusal names a net: `net CLK`, `the track of CLK`, `CLK and DATA`,
-/// `the pair's nets P and N`, `differential pair USB`.
-const NAME_FIELDS: [&str; 5] = ["net ", "nets ", "of ", "and ", "pair "];
+/// `the pair's nets P and N`, `differential pair USB`, `apart: CLK lies between`, `the clearance
+/// between CLK and DATA`. A name that opens the message, as in `CLK and DATA would cross`, counts
+/// too.
+const NAME_FIELDS: [&str; 7] = ["net ", "nets ", "of ", "and ", "pair ", ": ", "between "];
 
 /// The byte ranges of `text` that hold a net name, in order and not overlapping. A name counts
 /// where it follows one of [`NAME_FIELDS`], so that a net named `100 nm` keeps its name while a
@@ -35,7 +37,7 @@ fn kept_spans<S: AsRef<str>>(text: &str, names: &[S]) -> Vec<(usize, usize)> {
         for (start, _) in text.match_indices(name) {
             let end = start + name.len();
             if boundary(text[..start].chars().next_back()) && boundary(text[end..].chars().next()) {
-                let field = NAME_FIELDS.iter().any(|word| text[..start].ends_with(word));
+                let field = start == 0 || NAME_FIELDS.iter().any(|word| text[..start].ends_with(word));
                 spans.push((start, end, field));
             }
         }
@@ -207,6 +209,22 @@ mod tests {
             "the track of 100 nm would come 0.0001 mm from pad 1 of R5 (net X), inside the 0.0001 mm clearance",
             "a net named like a length keeps its name where the message names a net"
         );
+        for (text, shown) in [
+            (
+                "CLK 100 nm and DATA would cross: their ends lie in the opposite order",
+                "CLK 100 nm and DATA would cross: their ends lie in the opposite order",
+            ),
+            (
+                "the tracks of pair P cannot lie pair_gap_nm apart: CLK 100 nm lies between A and B",
+                "the tracks of pair P cannot lie pair_gap_nm apart: CLK 100 nm lies between A and B",
+            ),
+            (
+                "gap_nm 100000 is below the 100 nm clearance between CLK 100 nm and DATA; widen the gap",
+                "gap_nm 100000 is below the 0.0001 mm clearance between CLK 100 nm and DATA; widen the gap",
+            ),
+        ] {
+            assert_eq!(in_units(text, Unit::Mm, &["CLK 100 nm", "100 nm"]), shown, "every place a bundle refusal names a net");
+        }
         assert_eq!(in_units("net X 7 500 nm", Unit::Mm, &["X 7", "7 500 nm"]), "net X 7 500 nm", "overlapping names stay together");
         let mut cache = Cache::default();
         let mut reads = 0;
