@@ -7,7 +7,7 @@
 use super::{BoardRules, ClassRules, ScopedRule};
 use crate::{
     board::rules::{HOLE_FIELDS, MASK_FIELDS, ParallelRun, Settings, Values},
-    design_rules::Rule,
+    design_rules::{Enabled, Rule, Scope},
     net_classes::{Definition, Property},
 };
 use serde::Serialize;
@@ -248,28 +248,84 @@ pub(super) fn class(mut record: Recorder, current: &Definition, file: &ClassRule
     Ok(next)
 }
 
-/// Replace one scoped rule with the file's version of it, listing each changed field. A value that
-/// loosens the rule is taken too, but its row says so.
+/// Whether a scoped rule limits anything: preferred sizes and switched-off rules do not.
+fn is_limit(rule: &Rule) -> bool {
+    !rule.kind.is_preference() && (rule.enabled.live || rule.enabled.full)
+}
+
+/// Whether `wider` selects every ID `narrower` does. A missing term selects all of them.
+fn covers_ids(wider: Option<&Vec<Uuid>>, narrower: Option<&Vec<Uuid>>) -> bool {
+    match (wider, narrower) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(wider), Some(narrower)) => narrower.iter().all(|id| wider.contains(id)),
+    }
+}
+
+/// Whether `wider` applies to every object `narrower` applies to.
+fn covers_scope(wider: &Scope, narrower: &Scope) -> bool {
+    covers_ids(wider.boards.as_ref(), narrower.boards.as_ref()) && covers_ids(wider.net_classes.as_ref(), narrower.net_classes.as_ref())
+}
+
+/// Combine one scoped rule with the file's version of it, listing each changed field. A rule that
+/// limits something keeps its kind, and the value, scope and checks the file would loosen, unless
+/// looser limits are applied. Each rule is compared with its own earlier version only, so a new
+/// priority or another rule can still change which rule an object gets.
 ///
 /// # Errors
 ///
 /// Fails when the rule has used up its revision numbers.
 pub(super) fn rule(mut record: Recorder, current: &Rule, file: &ScopedRule) -> Result<Rule, String> {
+    let keep = is_limit(current) && !record.loosen;
+    let mut draft = file.draft();
+    if keep && current.kind != file.kind {
+        // The file's value and scope belong to another limit, so none of it fits this rule.
+        let reason = format!("The file's rule sets {} instead.", file.kind.as_str());
+        record.push(Change::Kept, Some("kind"), json!(current.kind), json!(current.kind), Some(reason));
+        return Ok(current.clone());
+    }
     record.field("name", &current.name, &file.name);
     record.field("kind", &current.kind, &file.kind);
-    record.field("scope", &current.scope, &file.scope);
-    if current.value_nm != file.value_nm {
-        let (before, after) = (current.value_nm, file.value_nm);
-        let looser = current.kind == file.kind && !file.kind.is_preference() && is_looser(file.kind, before, after);
-        let reason = looser.then(|| "Looser than the project's rule.".to_owned());
-        record.push(Change::Changed, Some("value_nm"), json!(before), json!(after), reason);
+    if keep && !covers_scope(&file.scope, &current.scope) {
+        let reason = "The file's rule does not apply to everything this one does.".to_owned();
+        record.push(Change::Kept, Some("scope"), json!(current.scope), json!(current.scope), Some(reason));
+        draft.scope = current.scope.clone();
+    } else {
+        record.field("scope", &current.scope, &file.scope);
+    }
+    if keep {
+        let value = record.limit("value_nm", file.kind.is_maximum(), Some(current.value_nm), Some(file.value_nm));
+        draft.value_nm = value.unwrap_or(current.value_nm);
+    } else {
+        record.field("value_nm", &current.value_nm, &file.value_nm);
     }
     record.field("priority", &current.priority, &file.priority);
-    record.field("enabled", &current.enabled, &file.enabled);
-    let draft = file.draft();
+    let checks = Enabled { live: current.enabled.live || file.enabled.live, full: current.enabled.full || file.enabled.full };
+    if keep && checks != file.enabled {
+        if checks != current.enabled {
+            record.field("enabled", &current.enabled, &checks);
+        }
+        record.push(Change::Kept, Some("enabled"), json!(checks), json!(checks), Some("The file switches off a check of this rule.".into()));
+        draft.enabled = checks;
+    } else {
+        record.field("enabled", &current.enabled, &file.enabled);
+    }
     if current.draft() == draft {
         return Ok(current.clone());
     }
     let revision = current.revision.checked_add(1).ok_or_else(|| format!("Design rule \"{}\" has no revisions left.", current.name))?;
     Ok(Rule::from_draft(current.id, revision, draft))
+}
+
+/// Decide about a scoped rule the file does not have, when missing rules are to be removed.
+/// Returns whether it stays: one that limits something does, unless looser limits are applied.
+pub(super) fn keep_missing_rule(mut record: Recorder, current: &Rule) -> bool {
+    let rule = json!(ScopedRule::of(current));
+    let keep = is_limit(current) && !record.loosen;
+    if keep {
+        record.push(Change::Kept, None, rule.clone(), rule, Some("The file does not have this rule.".into()));
+    } else {
+        record.push(Change::Removed, None, rule, Value::Null, None);
+    }
+    keep
 }

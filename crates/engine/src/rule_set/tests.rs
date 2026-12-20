@@ -424,7 +424,7 @@ fn missing_classes_are_removed_only_when_asked_and_unused() {
     assert!(errors[0].as_str().unwrap().contains("\"Used\"") && errors[0].as_str().unwrap().contains("1 net"), "{review}");
 
     session.apply("edit.undo", &Value::Null).unwrap();
-    let review = import(&mut session, &document, json!({"remove_missing":true}));
+    let review = import(&mut session, &document, json!({"remove_missing":true,"apply_looser_limits":true}));
     assert_eq!(rows(&review, "removed").len(), 3);
     assert!(session.project().unwrap().net_classes().definitions.is_empty());
     assert!(session.project().unwrap().design_rules().is_empty());
@@ -441,7 +441,9 @@ fn a_removed_class_is_checked_against_the_rules_that_remain() {
     classes_only.as_object_mut().unwrap().remove("scoped_rules");
     let review = refused(&mut session, &classes_only, json!({"remove_missing":true}));
     assert!(review["errors"][0].as_str().unwrap().contains("design rule \"Power rule\""), "{review}");
-    import(&mut session, &document, json!({"remove_missing":true}));
+    // The rule is a limit, so it stays too, and the class with it, until looser limits are applied.
+    refused(&mut session, &document, json!({"remove_missing":true}));
+    import(&mut session, &document, json!({"remove_missing":true,"apply_looser_limits":true}));
     assert!(session.project().unwrap().net_classes().definitions.is_empty());
 }
 
@@ -531,17 +533,86 @@ fn what_the_edit_refuses_is_refused_in_the_preview() {
     assert_eq!(review["unresolved"], json!([]));
 }
 
-/// A scoped rule takes the file's value in either direction. The row of a looser one says that it
-/// loosens the project's own rule, which is not the same as lowering a built-in default.
+/// Every way a file can weaken a project's scoped rule keeps that part of the rule, and the rest of
+/// the file's version still applies. With looser limits the file's version is taken whole.
 #[test]
-fn a_loosened_scoped_rule_is_called_out() {
+fn a_scoped_rule_is_not_loosened_unless_asked() {
     let mut session = empty();
-    rule(&mut session, "Everywhere", json!({}));
+    let classes = ["Power", "Signal", "Clock"].map(|name| class(&mut session, name, json!({})));
+    let [power, signal, clock] = classes;
+    rule(&mut session, "Spacing", json!({"net_classes":[power, signal]}));
     let document = export(&mut session);
-    for (value_nm, reason) in [(200_000, json!("Looser than the project's rule.")), (300_000, Value::Null)] {
+    let here = board(&session);
+    let sorted = |mut ids: Vec<Uuid>| {
+        ids.sort();
+        json!(ids)
+    };
+    let both = json!({"net_classes":sorted(vec![power, signal])});
+    for (field, value, kept) in [
+        ("value_nm", json!(200_000), Some(json!(250_000))),
+        ("value_nm", json!(300_000), None),
+        ("scope", json!({"net_classes":[power]}), Some(both.clone())),
+        ("scope", json!({"net_classes":sorted(vec![power, clock])}), Some(both.clone())),
+        ("scope", json!({"boards":[here],"net_classes":both["net_classes"]}), Some(both.clone())),
+        ("scope", json!({"net_classes":sorted(classes.to_vec())}), None),
+        ("scope", json!({}), None),
+        ("enabled", json!({"live":false,"full":false}), Some(json!({"live":false,"full":true}))),
+        ("enabled", json!({"live":true,"full":true}), None),
+        ("kind", json!("min_track_width_nm"), Some(json!("clearance_nm"))),
+    ] {
+        let before = document["scoped_rules"][0][field].clone();
+        let changed = with(&with(&document, &format!("/scoped_rules/0/{field}"), value.clone()), "/scoped_rules/0/priority", json!(7));
+        let review = preview(&mut session, &changed, &json!({}));
+        let priority = (json!("priority"), json!(2), json!(7));
+        match &kept {
+            Some(kept) => {
+                assert_eq!(rows(&review, "kept"), [(json!(field), kept.clone(), kept.clone())], "{field} {value}");
+                assert!(review["rows"].as_array().unwrap().iter().any(|row| row["change"] == "kept" && row["reason"].is_string()));
+                // A rule about something else has no priority to give to this one.
+                let others = if field == "kind" { vec![] } else { vec![priority.clone()] };
+                assert_eq!(rows(&review, "changed"), others, "{field} {value}");
+            }
+            None => {
+                assert_eq!(rows(&review, "kept"), [], "{field} {value}");
+                assert_eq!(rows(&review, "changed"), [(json!(field), before.clone(), value.clone()), priority.clone()], "{field} {value}");
+            }
+        }
+        let review = preview(&mut session, &changed, &json!({"apply_looser_limits":true}));
+        assert_eq!(rows(&review, "kept"), []);
+        assert_eq!(rows(&review, "changed"), [(json!(field), before, value), priority]);
+    }
+
+    // Switching one check off and another on keeps the first and takes the second.
+    let swapped = with(&document, "/scoped_rules/0/enabled", json!({"live":true,"full":false}));
+    import(&mut session, &swapped, json!({}));
+    let saved = &session.project().unwrap().design_rules()[0];
+    assert_eq!((saved.enabled, saved.value_nm, saved.revision), (design_rules::Enabled { live: true, full: true }, 250_000, 2));
+}
+
+/// A maximum is loosened by raising it. Preferred sizes and switched-off rules limit nothing, so
+/// they take the file's version and can be removed.
+#[test]
+fn only_scoped_rules_that_limit_something_are_kept() {
+    for (kind, on, value_nm, kept) in [
+        ("max_via_drill_nm", true, 600_000, true),
+        ("max_via_drill_nm", true, 400_000, false),
+        ("preferred_track_width_nm", true, 400_000, false),
+        ("clearance_nm", false, 400_000, false),
+    ] {
+        let mut session = empty();
+        let definition = json!({"name":"Rule","kind":kind,"scope":{},"value_nm":500_000,"priority":1,"enabled":{"live":on,"full":on}});
+        edit(&mut session, design_rules::CREATE, json!({"definition":definition})).unwrap();
+        let document = export(&mut session);
         let review = preview(&mut session, &with(&document, "/scoped_rules/0/value_nm", json!(value_nm)), &json!({}));
-        assert_eq!(rows(&review, "changed"), [(json!("value_nm"), json!(250_000), json!(value_nm))]);
-        assert_eq!(review["rows"][0]["reason"], reason);
-        assert!(review["acceptance"].is_string());
+        assert_eq!(rows(&review, "kept").len(), usize::from(kept), "{kind} {value_nm}");
+        assert_eq!(rows(&review, "changed").len(), usize::from(!kept), "{kind} {value_nm}");
+
+        let limits = on && kind != "preferred_track_width_nm";
+        let missing = with(&document, "/scoped_rules", json!([]));
+        let review = import(&mut session, &missing, json!({"remove_missing":true}));
+        assert_eq!(rows(&review, if limits { "kept" } else { "removed" }).len(), 1, "{kind} {on}");
+        assert_eq!(session.project().unwrap().design_rules().len(), usize::from(limits));
+        import(&mut session, &missing, json!({"remove_missing":true,"apply_looser_limits":true}));
+        assert!(session.project().unwrap().design_rules().is_empty());
     }
 }

@@ -2953,13 +2953,13 @@ const RULE_SET: Param = Param { required: true, name: "document", summary: "A co
 const RULE_SET_REMOVE_MISSING: Param = Param {
     required: false,
     name: "remove_missing",
-    summary: "Also remove net classes and scoped rules the document's sections do not have; off when omitted. A class still in use is never removed",
+    summary: "Also remove net classes and scoped rules the document's sections do not have; off when omitted. A class still in use is never removed, and a scoped rule that limits something is removed only with apply_looser_limits",
     kind: ParamKind::Flag,
 };
 const RULE_SET_APPLY_LOOSER: Param = Param {
     required: false,
     name: "apply_looser_limits",
-    summary: "Apply limits looser than the board's and its classes' own instead of keeping theirs; off when omitted",
+    summary: "Apply limits looser than the project's own, on the board, its classes and its scoped rules, instead of keeping them; off when omitted",
     kind: ParamKind::Flag,
 };
 const PAIR_REVISION: Param = Param {
@@ -6507,7 +6507,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: rule_set::IMPORT,
         title: "Import Rule Set",
-        summary: "Apply a previewed rule set in one undo step. Give the preview's document, options and acceptance digest. Limits of the board and of classes the project already has are kept where the document would loosen them, unless apply_looser_limits is on. Scoped rules take the document's values.",
+        summary: "Apply a previewed rule set in one undo step. Give the preview's document, options and acceptance digest. Limits of the board, and of classes and scoped rules the project already has, are kept where the document would loosen them, unless apply_looser_limits is on.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
