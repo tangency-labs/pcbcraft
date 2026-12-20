@@ -631,7 +631,7 @@ fn landings(before: &Project, after: &Project, motion: &Motion) -> (Vec<Value>, 
 }
 
 /// A readable name for one pin: its symbol's reference and pin number.
-fn pin_name(project: &Project, terminal: Terminal) -> String {
+pub(crate) fn pin_name(project: &Project, terminal: Terminal) -> String {
     match project.terminal_symbol(terminal) {
         Some(symbol) => format!("{} pin {}", project.reference(symbol), terminal.number()),
         None => format!("{} pin {}", crate::schematic::symbol_id(terminal.symbol), terminal.number()),

@@ -1304,7 +1304,7 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
         for i in 0..(16 * scale) as i64 {
             let x = (i % 16) * 10_160_000;
             let y = (i / 16) * 10_160_000;
-            apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y}));
+            apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y,"connect_pins":false}));
             let symbol = s.project().unwrap().symbols().last().unwrap().id();
             symbol_ids.push(symbol.clone());
             apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}));

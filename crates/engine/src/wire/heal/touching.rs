@@ -132,9 +132,15 @@ impl Connections {
             return false;
         }
         if self.is_established(a) && self.is_established(b) {
-            // An endpoint in no net joined one through an earlier pin of the same edit.
+            // An endpoint in no net joined one through an earlier pin of the same edit. A net
+            // without a name goes by its first pin.
+            let pin_name = |pin| crate::schematic::align::pin_name(&self.project, pin);
             let name = |group| match (group, self.root(group)) {
-                (Group::Net(index), _) | (_, Group::Net(index)) => self.graph().borrowed_net_name(index).map(str::to_owned),
+                (Group::Net(index), _) | (_, Group::Net(index)) => {
+                    let graph = self.graph();
+                    graph.borrowed_net_name(index).map(str::to_owned).or_else(|| graph.nets[index].first().copied().map(pin_name))
+                }
+                (Group::End(WireEndpoint::Terminal(pin)), _) => Some(pin_name(pin)),
                 _ => None,
             };
             self.merges.push(Merge { nets: own.map(name), pin, at });
