@@ -303,11 +303,13 @@ impl BoardView<'_> {
     /// width, clearance and via, and one class per distinct set of net-class rules.
     ///
     /// The output depends only on the board, so the same board gives the same bytes. Fails
-    /// without a board setup, copper layers or a closed Board Outline, and for outline drawings
-    /// with arc edges, which would otherwise become straight chords. Everything else the
+    /// without a board setup, copper layers or a closed Board Outline, on a board with blind or
+    /// buried vias, and for outline drawings with arc edges, which would otherwise become straight
+    /// chords. Everything else the
     /// file leaves out (routed copper, zones, holes, rule areas, further outline contours,
     /// unsupported pad shapes) or renames is reported in the findings.
     pub fn specctra_dsn(self) -> Result<Export, String> {
+        self.require_through_vias("Specctra export")?;
         let project = self.project();
         let setup = self.setup().ok_or("Initialize the board setup before exporting a Specctra design.")?;
         let mut findings = Vec::new();

@@ -550,6 +550,21 @@ fn component_reuse_refuses_removed_source_identities() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 
+/// The clipboard formats have no via span, so a clip that carries one is refused instead of pasted.
+#[test]
+fn a_clip_with_a_blind_via_is_refused() {
+    let mut s = fixture();
+    s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias()[0].id;
+    let items = BoardSelection { vias: [via].into_iter().collect(), ..Default::default() };
+    let result = s.execute(COPY, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    let mut envelope: Value = serde_json::from_str(result["clipboard"].as_str().unwrap()).unwrap();
+    assert!(BoardFragment::from_text(&envelope.to_string()).is_ok());
+    envelope["vias"][0]["span"] = json!({"start":Uuid::from_u128(1),"end":Uuid::from_u128(2)});
+    let error = BoardFragment::from_text(&envelope.to_string()).unwrap_err().to_string();
+    assert!(error.contains("blind and buried vias"), "{error}");
+}
+
 /// A physical clip rejects logical annotations outside its copied component scope.
 #[test]
 fn unrelated_power_annotations_cannot_travel_in_circuit_context() {

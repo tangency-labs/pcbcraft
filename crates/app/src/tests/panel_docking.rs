@@ -137,8 +137,10 @@ fn contextual_card_menus_and_live_docking_preserve_document_state() {
         h.get_by_label("PCB canvas").rect(),
         h.state().browser.rect(),
         &h.state().views.active.panels,
-        [true, true, true, false],
+        [true, true, true, false, false, false, false],
         false,
+        0.,
+        None,
     );
     assert!(slots[LAYERS].bottom() <= slots[PROPERTIES].top());
     assert!(slots[PROPERTIES].bottom() <= slots[FILTERS].top());
@@ -151,7 +153,7 @@ fn contextual_card_menus_and_live_docking_preserve_document_state() {
 
 /// In Compact, a card docked into a column sits directly beneath the card above it rather than
 /// at the column's bottom share, in both the schematic and PCB columns and on either side.
-/// Floating keeps the established split, with Selection filters at the column's bottom.
+/// Floating leaves the shared frame gap between cards.
 #[test]
 fn compact_columns_stack_selection_filters_under_the_card_above() {
     for (board, above, side) in
@@ -161,7 +163,7 @@ fn compact_columns_stack_selection_filters_under_the_card_above() {
         h.state_mut().views.active.panels[FILTERS].set_position(side, None);
         h.run();
         let floating = card_rect(&h, "Move Selection filters");
-        assert!(floating.top() > card_rect(&h, above).bottom() + 8.0, "{above}: floating keeps its column split");
+        assert!((floating.top() - card_rect(&h, above).bottom() - 12.).abs() < 1., "{above}: floating keeps its frame gap");
 
         h.state_mut().preferences.panel_style = PanelStyle::Compact;
         h.run();
@@ -247,6 +249,7 @@ fn header_drag_cancellation_and_edge_drop_keep_selection() {
     let mut h = fixture(false);
     let before = document(&h);
     let selection = h.state().views.active.schematic.selection.clone();
+    let committed = crate::workspace_panels::SavedPanels::capture(&h.state().views.active.panels);
     let from = h.get_by_label("Move Selection filters").rect().center();
     let to = h.get_by_label("Schematic canvas").rect().center();
     h.drag_at(from);
@@ -254,6 +257,7 @@ fn header_drag_cancellation_and_edge_drop_keep_selection() {
     h.hover_at(to);
     h.run();
     assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Floating);
+    assert_eq!(crate::workspace_panels::SavedPanels::capture(&h.state().views.active.panels), committed);
     h.key_press(Key::Escape);
     h.run();
     h.drop_at(to);
@@ -269,6 +273,8 @@ fn header_drag_cancellation_and_edge_drop_keep_selection() {
     h.drop_at(to);
     h.run();
     assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Left);
+    let gap = card_rect(&h, "Move Selection filters").top() - card_rect(&h, "Move Browser").bottom();
+    assert!((gap - 12.).abs() < 1., "Browser to filters gap {gap}");
     assert_eq!(h.state().views.active.schematic.selection, selection);
     let from = h.get_by_label("Move Selection filters").rect().center();
     let center = h.get_by_label("Schematic canvas").rect().center();
@@ -394,22 +400,28 @@ fn library_properties_use_the_same_docking_controls() {
     }
 }
 
-/// The Net Inspector replaces Properties without inheriting a floating card's full-height
-/// slot, and closing it restores the stored Properties placement.
-#[test]
-fn net_inspector_reserves_space_above_filters_without_moving_properties() {
+/// The Net Inspector opens in its own slot above Selection filters, beside Properties rather
+/// than in its place, whatever the stored Properties position.
+fn net_inspector_keeps_properties(board: bool) {
     for position in [Position::Left, Position::Floating, Position::Right] {
-        let mut h = fixture(false);
+        let mut h = fixture(board);
         h.state_mut().views.active.panels[PROPERTIES].set_position(position, None);
+        if !board {
+            h.state_mut().properties_open = true;
+        }
         let before = document(&h);
         h.state_mut().net_inspector.open = true;
         h.run();
-        h.get_by_label("Search nets or pins");
-        assert!(h.query_by_label("Move Properties").is_none());
+        if !board {
+            h.get_by_label("Search nets or pins");
+        }
+        let properties = h.get_by_label("Move Properties").rect();
         let inspector = h.state().net_inspector.rect;
         let filters = h.get_by_label("Move Selection filters").rect();
         assert!(inspector.is_positive());
+        assert!(!inspector.contains(properties.center()), "{position:?}: {inspector:?} covers {properties:?}");
         assert!(inspector.bottom() <= filters.top(), "{position:?}: {inspector:?} {filters:?}");
+        assert_eq!(h.state().views.active.panels[PROPERTIES].position(), position);
         h.state_mut().net_inspector.open = false;
         h.run();
         h.get_by_label("Move Properties");
@@ -418,27 +430,46 @@ fn net_inspector_reserves_space_above_filters_without_moving_properties() {
     }
 }
 
-/// In PCB Layout the Net Inspector also takes a right-docked slot above Selection filters,
-/// whatever the stored Properties position, and closing it restores that position.
+#[test]
+fn net_inspector_reserves_space_above_filters_without_moving_properties() {
+    net_inspector_keeps_properties(false);
+}
+
 #[test]
 fn board_net_inspector_reserves_space_above_filters_without_moving_properties() {
-    for position in [Position::Left, Position::Floating, Position::Right] {
-        let mut h = fixture(true);
-        h.state_mut().views.active.panels[PROPERTIES].set_position(position, None);
-        let before = document(&h);
-        h.state_mut().net_inspector.open = true;
-        h.run();
-        assert!(h.query_by_label("Move Properties").is_none());
-        let inspector = h.state().net_inspector.rect;
-        let filters = h.get_by_label("Move Selection filters").rect();
-        assert!(inspector.is_positive());
-        assert!(inspector.bottom() <= filters.top(), "{position:?}: {inspector:?} {filters:?}");
-        h.state_mut().net_inspector.open = false;
-        h.run();
-        h.get_by_label("Move Properties");
-        assert_eq!(h.state().views.active.panels[PROPERTIES].position(), position);
-        assert_eq!(document(&h), before);
-    }
+    net_inspector_keeps_properties(true);
+}
+
+/// Each inspector has its own placement: floating and resizing the Net Inspector leaves
+/// Properties docked, and the size and position survive a saved arrangement.
+#[test]
+fn inspectors_float_resize_and_save_independently() {
+    use crate::workspace_panels::{COMMENTS, NETS, POURS, SavedPanels};
+    let mut h = fixture(true);
+    h.state_mut().net_inspector.open = true;
+    h.run();
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let state = pcbcraft_chrome::workspace::panels::PanelState {
+        dock_last: false,
+        dock_index: None,
+        position: Position::Floating,
+        at: Some([40., 40.]),
+        size: Some([420., 380.]),
+    };
+    h.state_mut().views.active.panels[NETS] = pcbcraft_chrome::workspace::panels::Panel::from_state(state);
+    h.run();
+    let inspector = h.state().net_inspector.rect;
+    assert!((inspector.width() - 420.).abs() <= 1., "{inspector:?}");
+    assert!((inspector.left() - canvas.left() - 40.).abs() <= 1., "{inspector:?} {canvas:?}");
+    assert_eq!(h.state().views.active.panels[PROPERTIES].position(), Position::Right);
+    let saved = SavedPanels::capture(&h.state().views.active.panels);
+    let restored = saved.restore();
+    assert_eq!(restored[NETS].saved_state(), state);
+    assert_eq!(restored[COMMENTS].position(), Position::Right);
+    assert_eq!(restored[POURS].position(), Position::Right);
+    // Records from before the inspectors had their own panels still load, with defaults.
+    let old: SavedPanels = serde_json::from_value(serde_json::json!({"properties": {"position": "left"}})).unwrap();
+    assert_eq!(old.restore()[NETS].position(), Position::Right);
 }
 
 /// Exhausting a short Compact column hides DRC without changing its open state or dock intent.
@@ -595,6 +626,7 @@ fn automatic_review_waits_for_a_panel_drag_and_resize() {
     click(&mut h, "Preview position");
     click(&mut h, "Float");
     let before = h.get_by_label("Resize Preview width").rect().right() - h.get_by_label("Resize Preview width from left").rect().left();
+    let committed = h.state().views.active.panels[PROPERTIES].saved_state();
     let edge = h.get_by_label("Resize Preview width").rect().center();
     let target = edge - egui::vec2(80., 0.);
     h.drag_at(edge);
@@ -602,6 +634,7 @@ fn automatic_review_waits_for_a_panel_drag_and_resize() {
     h.hover_at(target);
     h.run();
     assert!(h.state().views.active.panels[PROPERTIES].is_dragging());
+    assert_eq!(h.state().views.active.panels[PROPERTIES].saved_state(), committed);
     manufacturing::finish_canvas_export(&mut h, dir.path());
     assert!(h.state().views.active.panels[PROPERTIES].is_dragging());
     h.drop_at(target);
@@ -609,4 +642,388 @@ fn automatic_review_waits_for_a_panel_drag_and_resize() {
     let width = h.state().views.view(editor).unwrap().panels[PROPERTIES].saved_state().size.unwrap()[0];
     assert!(width < before - 40.0, "floating resize must commit before review opens: before={before} width={width}");
     manufacturing::assert_canvas_review(&mut h, editor);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Closing one panel leaves the other panels and project contents intact.
+#[test]
+fn panel_close_is_independent_of_collapse_and_document_edits() {
+    for board in [false, true] {
+        let mut h = fixture(board);
+        let ctx = h.ctx.clone();
+        let before = document(&h);
+        let mut cards = vec![
+            ("Browser", "browser"),
+            ("Properties", "properties"),
+            ("Selection filters", "selection_filters"),
+            ("Net Inspector", "nets"),
+            ("Comments", "comments"),
+        ];
+        if board {
+            cards.extend([("Layers", "layers"), ("Pour Inspector", "pours")]);
+        }
+        for (title, key) in cards {
+            let open = json!({"window":0,"panel":key,"open":true});
+            h.state_mut().run_window_command(&ctx, "window.set_panel", &open).unwrap();
+            h.run();
+            let close = format!("Close {title}");
+            let collapse = format!("Collapse {title}");
+            assert!(!h.get_by_label(&close).rect().intersects(h.get_by_label(&collapse).rect().shrink(1.)));
+            click(&mut h, &collapse);
+            click(&mut h, &close);
+            assert!(h.query_by_label(&close).is_none(), "{title} stayed open");
+            assert_eq!(crate::window_commands::inspect_editor(h.state())["windows"][0]["panels"][key], false);
+            h.state_mut().run_window_command(&ctx, "window.set_panel", &open).unwrap();
+            h.run();
+            h.get_by_label(&format!("Expand {title}"));
+            click(&mut h, &format!("Expand {title}"));
+            click(&mut h, &close);
+            assert!(h.query_by_label(&close).is_none());
+        }
+        assert_eq!(document(&h), before);
+    }
+}
+
+/// Browser keeps its floating height across dock resizing and moves without editing the document.
+#[test]
+fn browser_drags_free_and_docks_above_the_opposite_column() {
+    use crate::workspace_panels::BROWSER;
+    for board in [false, true] {
+        let mut h = fixture(board);
+        let before = document(&h);
+        let canvas = h.get_by_label(if board { "PCB canvas" } else { "Schematic canvas" }).rect();
+        let panel = &mut h.state_mut().views.active.panels[BROWSER];
+        *panel = Panel::from_state(pcbcraft_chrome::workspace::panels::PanelState {
+            dock_last: false,
+            dock_index: None,
+            position: Position::Left,
+            at: None,
+            size: Some([300., 410.]),
+        });
+        h.run();
+        let sash = h.get_by_label("Resize Browser width").rect().center();
+        h.drag_at(sash);
+        h.run();
+        h.hover_at(sash + egui::vec2(40., 0.));
+        h.run();
+        h.drop_at(sash + egui::vec2(40., 0.));
+        h.run();
+        let size = h.state().views.active.panels[BROWSER].saved_state().size.unwrap();
+        assert!(size[0] > 320., "{size:?}");
+        assert_eq!(size[1], 410.);
+        let start = h.get_by_label("Move Browser").rect().center();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(canvas.center());
+        h.run();
+        h.drop_at(canvas.center());
+        h.run();
+        assert_eq!(h.state().views.active.panels[BROWSER].position(), Position::Floating);
+        h.get_by_label("Resize Browser height");
+        click(&mut h, "Browser position");
+        click(&mut h, "Dock right");
+        assert_eq!(h.state().views.active.panels[BROWSER].position(), Position::Right);
+        assert!(h.get_by_label("Move Browser").rect().bottom() < h.get_by_label("Move Properties").rect().top());
+        assert_eq!(document(&h), before);
+    }
+}
+
+/// Moving floating panels must leave the board count and canvas zoom controls at the same coordinates.
+#[test]
+fn floating_panels_do_not_reposition_board_labels_or_navigation() {
+    use crate::workspace_panels::BROWSER;
+    let mut h = fixture(true);
+    let positions = |h: &Harness<'_, PcbApp>| {
+        let count = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text().ends_with(" footprints") => Some(t.pos),
+                _ => None,
+            })
+            .unwrap();
+        (count, h.get_by_label("Zoom in (PCB canvas)").rect())
+    };
+    let mut baseline = None;
+    for x in [30., 820.] {
+        h.state_mut().views.active.panels[PROPERTIES].set_position(Position::Floating, Some([x, 360.]));
+        h.state_mut().views.active.panels[BROWSER].set_position(Position::Floating, Some([x, 10.]));
+        h.run();
+        let now = positions(&h);
+        if let Some(previous) = baseline {
+            assert_eq!(now, previous);
+        }
+        baseline = Some(now);
+    }
+}
+
+/// In both panel styles DRC stays below each right-docked card when Properties is hidden.
+#[test]
+fn board_verification_follows_each_right_docked_card() {
+    use crate::workspace_panels::{BROWSER, POURS};
+    for style in [PanelStyle::Compact, PanelStyle::Floating] {
+        for (index, label) in [(BROWSER, "Move Browser"), (LAYERS, "Move Layers"), (POURS, "Move Pour Inspector")] {
+            let mut h = fixture(true);
+            let app = h.state_mut();
+            app.preferences.panel_style = style;
+            app.browser.open = index == BROWSER;
+            let v = &mut app.views.active;
+            v.board.properties_panel_hidden = true;
+            v.filters_open = false;
+            v.board.drc.open = true;
+            v.board.pour_inspector.open = index == POURS;
+            v.panels[index].set_position(Position::Right, None);
+            h.run();
+            let card = card_rect(&h, label);
+            let drc = card_rect(&h, "Collapse DRC");
+            assert!(drc.top() >= card.bottom() - 0.5, "{label}: {card:?} {drc:?}");
+        }
+    }
+}
+
+/// Saving and recovering arrangements must leave the legacy copy and rejected settings intact.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn saving_new_panel_layouts_preserves_the_legacy_arrangement_store() {
+    use eframe::{App, Storage};
+    let mut storage = MemoryStorage::default();
+    let legacy = "pcbcraft.project_arrangements";
+    let original = r#"{"version":1,"projects":{"legacy":{}}}"#;
+    storage.set_string(legacy, original.to_owned());
+    let mut app = PcbApp { arrangements: crate::arrangements::load(&storage), ..Default::default() };
+    assert!(app.arrangements.storage_text().unwrap().contains("legacy"));
+    app.save(&mut storage);
+    assert_eq!(storage.get_string(legacy).as_deref(), Some(original));
+    assert!(storage.get_string(crate::arrangements::STORAGE_KEY).is_some());
+    storage.set_string(legacy, "bad".into());
+    assert!(crate::arrangements::load(&storage).storage_text().unwrap().contains("legacy"));
+    storage.set_string(crate::arrangements::STORAGE_KEY, "bad".into());
+    storage.set_string(legacy, original.into());
+    let recovered = crate::arrangements::load(&storage);
+    assert!(recovered.storage_text().is_none());
+    assert!(recovered.notice.as_deref().unwrap().contains("Earlier layouts"));
+    app.arrangements = recovered;
+    app.save(&mut storage);
+    assert_eq!(storage.get_string(crate::arrangements::STORAGE_KEY).as_deref(), Some("bad"));
+    assert_eq!(storage.get_string(legacy).as_deref(), Some(original));
+}
+
+/// The docked catalog and Net Inspector share the column without obscuring each other or editing the sheet.
+#[test]
+fn compact_catalog_shares_the_browser_column_with_net_inspector() {
+    use crate::workspace_panels::NETS;
+    let mut h = fixture(false);
+    let before = document(&h);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.preferences.panel_style = PanelStyle::Compact;
+    app.parts.set_compact(&ctx, true);
+    app.net_inspector.open = true;
+    app.views.active.panels[NETS].set_position(Position::Left, None);
+    h.run();
+    let catalog = card_rect(&h, "Move Parts Catalog");
+    assert!(catalog.top() >= card_rect(&h, "Move Browser").bottom() - 1.);
+    assert!(card_rect(&h, "Move Net Inspector").top() >= catalog.bottom() - 1.);
+    let app = h.state_mut();
+    app.browser.open = false;
+    app.properties_open = false;
+    app.views.active.filters_open = false;
+    app.net_inspector.open = false;
+    h.run();
+    let docked = h.get_by_label("Zoom in (Schematic canvas)").rect().center();
+    click(&mut h, "Parts Catalog position");
+    click(&mut h, "Float");
+    let floating = h.get_by_label("Zoom in (Schematic canvas)").rect().center();
+    assert!(docked.x > floating.x + 100., "{docked:?} {floating:?}");
+    click(&mut h, "Close Parts Catalog");
+    assert_eq!(floating, h.get_by_label("Zoom in (Schematic canvas)").rect().center());
+    assert_eq!(document(&h), before);
+}
+
+/// A nearly full floating panel must not confine verification controls to an unusable strip.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn verification_uses_the_dock_when_the_clear_strip_is_too_short() {
+    use crate::workspace_panels::verification_area;
+    use egui::{Rect, pos2};
+    let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1400., 400.));
+    let dock = Rect::from_min_max(pos2(0., 160.), canvas.max);
+    let covered = [canvas.shrink(12.)];
+    assert_eq!(verification_area(canvas, dock, &covered), dock);
+    assert_eq!(verification_area(canvas, Rect::NOTHING, &covered), canvas);
+    assert_eq!(verification_area(canvas, dock, &[]), canvas);
+}
+
+/// Ordinary drops avoid existing floating cards. Shift intentionally allows overlap without editing the board.
+#[test]
+fn floating_filter_drops_respect_shift_and_other_panels() {
+    use crate::workspace_panels::BROWSER;
+    for shift in [false, true] {
+        let mut h = fixture(true);
+        let before = document(&h);
+        h.state_mut().views.active.panels[BROWSER].set_position(Position::Floating, Some([480., 50.]));
+        h.run();
+        let browser = card_rect(&h, "Move Browser");
+        let start = h.get_by_label("Move Selection filters").rect().center();
+        let target = browser.center();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(target);
+        h.run();
+        let modifiers = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
+        h.event(egui::Event::ModifiersChanged(modifiers));
+        h.event(egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.run();
+        let filters = card_rect(&h, "Move Selection filters");
+        assert_eq!(filters.intersects(browser), shift, "{browser:?} {filters:?}");
+        assert_eq!(document(&h), before);
+    }
+}
+
+/// Dropping by the Browser's outer edge uses the space below filters, even when the pointer
+/// is well inside the pane. The layout round-trips without changing either document.
+#[test]
+fn browser_docks_below_filters_when_dropped_into_the_lower_right_column() {
+    use crate::workspace_panels::{BROWSER, SavedPanels};
+    for board in [false, true] {
+        let mut h = fixture(board);
+        h.set_size(egui::vec2(1400., 1100.));
+        h.run();
+        let before = document(&h);
+        let canvas = h.get_by_label(if board { "PCB canvas" } else { "Schematic canvas" }).rect();
+        let start = h.get_by_label("Move Browser").rect().center();
+        let target = egui::pos2(canvas.right() - 175., canvas.bottom() - 160.);
+        h.drag_at(start);
+        h.run();
+        h.hover_at(target);
+        h.run();
+        h.drop_at(target);
+        h.run();
+        let saved = SavedPanels::capture(&h.state().views.active.panels);
+        let restored = saved.restore();
+        assert_eq!(restored[BROWSER].position(), Position::Right);
+        assert!(restored[BROWSER].saved_state().dock_index > restored[FILTERS].saved_state().dock_index);
+        let filters = card_rect(&h, "Move Selection filters");
+        let browser = card_rect(&h, "Move Browser");
+        assert!((browser.top() - filters.bottom() - 12.).abs() < 1., "{filters:?} {browser:?}");
+        assert!(canvas.contains_rect(browser));
+        assert_eq!(document(&h), before);
+    }
+}
+
+/// Flush edges should dock even with the pointer over the title. Changing the order
+/// must survive arrangement restoration without altering the selection or board data.
+#[test]
+fn right_edge_drop_orders_properties_and_filters_by_pointer_height() {
+    use crate::workspace_panels::SavedPanels;
+    let mut h = fixture(true);
+    h.set_size(egui::vec2(1600., 1300.));
+    h.run();
+    let before = document(&h);
+    let canvas = h.get_by_label("PCB canvas").rect();
+    for (label, top, bottom) in
+        [("Move Properties", "Move Selection filters", "Move Properties"), ("Move Selection filters", "Move Properties", "Move Selection filters")]
+    {
+        let start = h.get_by_label(label).rect().center();
+        let target = egui::pos2(canvas.right() - 175., canvas.bottom() - 150.);
+        h.drag_at(start);
+        h.run();
+        h.hover_at(target);
+        h.run();
+        h.drop_at(target);
+        h.run();
+        let restored = SavedPanels::capture(&h.state().views.active.panels).restore();
+        assert_eq!(restored[PROPERTIES].position(), Position::Right);
+        assert_eq!(restored[FILTERS].position(), Position::Right);
+        h.state_mut().views.active.panels = restored;
+        h.run();
+        let first = card_rect(&h, top);
+        let last = card_rect(&h, bottom);
+        assert!(last.top() >= first.bottom() && last.top() - first.bottom() < 28., "{top} {first:?} {bottom} {last:?}");
+        assert_eq!(document(&h), before);
+    }
+}
+
+#[test]
+fn browser_can_dock_between_filters_and_layers_on_the_left() {
+    use crate::workspace_panels::{BROWSER, SavedPanels};
+    let mut h = fixture(true);
+    h.set_size(egui::vec2(1600., 1450.));
+    h.state_mut().views.active.panels[BROWSER].set_position(Position::Floating, Some([550., 80.]));
+    h.run();
+    let before = document(&h);
+    let canvas = h.get_by_label("PCB canvas").rect();
+    for label in ["Move Selection filters", "Move Browser"] {
+        let y = if label == "Move Browser" {
+            (card_rect(&h, "Move Selection filters").bottom() + card_rect(&h, "Move Layers").top()) * 0.5
+        } else {
+            canvas.top() + 40.
+        };
+        let start = h.get_by_label(label).rect().center();
+        let target = egui::pos2(canvas.left() + 85., y);
+        h.drag_at(start);
+        h.run();
+        h.hover_at(target);
+        h.run();
+        h.drop_at(target);
+        h.run();
+    }
+    let restored = SavedPanels::capture(&h.state().views.active.panels).restore();
+    assert_eq!(restored[BROWSER].position(), Position::Left);
+    h.state_mut().views.active.panels = restored;
+    h.run();
+    let filters = card_rect(&h, "Move Selection filters");
+    let browser = card_rect(&h, "Move Browser");
+    let layers = card_rect(&h, "Move Layers");
+    assert!(filters.bottom() < browser.top() && browser.bottom() < layers.top(), "{filters:?} {browser:?} {layers:?}");
+    assert_eq!(document(&h), before);
+}
+
+#[test]
+fn floating_filters_clear_reserved_drc_controls() {
+    let mut h = fixture(true);
+    h.state_mut().views.active.board.drc.open = true;
+    h.state_mut().views.active.panels[FILTERS].set_position(Position::Floating, Some([400., 100.]));
+    h.run();
+    let drc = card_rect(&h, "Collapse DRC");
+    let start = h.get_by_label("Move Selection filters").rect().center();
+    let target = egui::pos2(drc.left() - 30., drc.top() + 36.);
+    h.drag_at(start);
+    h.run();
+    h.hover_at(target);
+    h.run();
+    assert!(card_rect(&h, "Move Selection filters").intersects(drc));
+    h.drop_at(target);
+    h.run();
+    assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Floating);
+    assert!(!card_rect(&h, "Move Selection filters").intersects(card_rect(&h, "Collapse DRC")));
+}
+
+#[test]
+fn docked_router_settings_keeps_drag_until_release() {
+    use crate::workspace_panels::ROUTER;
+    let mut h = fixture(true);
+    h.set_size(egui::vec2(1600., 1200.));
+    h.state_mut().views.active.board.router_settings_open = true;
+    h.state_mut().views.active.panels[ROUTER].set_position(Position::Right, None);
+    h.run();
+    let start = h.get_by_label("Move Router Settings").rect().center();
+    let target = h.get_by_label("PCB canvas").rect().center();
+    h.drag_at(start);
+    h.run();
+    for point in [target - egui::vec2(50., 40.), target] {
+        h.hover_at(point);
+        h.run();
+        let panel = &h.state().views.active.panels[ROUTER];
+        assert!(panel.is_dragging());
+        assert_eq!(panel.position(), Position::Floating);
+        assert_eq!(panel.saved_state().position, Position::Right);
+    }
+    h.drop_at(target);
+    h.run();
+    let panel = &h.state().views.active.panels[ROUTER];
+    assert!(!panel.is_dragging());
+    assert_eq!(panel.saved_state().position, Position::Floating);
+    assert!(panel.saved_state().at.is_some());
 }
