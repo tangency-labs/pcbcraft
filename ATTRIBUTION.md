@@ -364,6 +364,7 @@ flat-bar treatment; no external source, artwork or dependency was added.
 | `crates/mcp/src/backend.rs`, `crates/mcp/src/tools.rs` | same paths | Kept the `Backend` seam and tool annotations. Wrote new tools over PCBCraft's commands. |
 | `apps/pcbcraft-web/` | `apps/solidcraft-web/` | Kept the Trunk setup, page layout and web runner start. Dropped offline use, installing, files and URL launch options. |
 | `apps/pcbcraft-web/index.html` loading screen, `dismiss_loading` in `apps/pcbcraft-web/src/main.rs` | `assets/styles/web/loading.css`, `dismiss_loading` in `apps/solidcraft-web/src/main.rs` at `de3c68956eebed3aa0ac0ba26e91492fa6adaea8` | Kept the fade-out class, the minimum time before dismissal and the timed removal. Inlined PCBCraft's own animated logo; SolidCraft's artwork is not used. |
+| `crates/engine/src/board/dxf/writer.rs` | `crates/io/src/dxf_out.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09` | Kept the AutoCAD 2000 file skeleton: classes, symbol tables, blocks and objects. Entities, layers, units and number formatting are PCBCraft's own. |
 | `.github/workflows/`, `deny.toml`, `rustfmt.toml`, `clippy.toml` | same paths | Cut down to what PCBCraft needs. `deny.toml` adds the license allow list. |
 | `crates/storage/src/recovery.rs` | `crates/engine/src/recovery.rs` at `73bdb6cdd39efc3899fb54e7217289a630a89efe` | Kept the per-user recovery folder rules, the override variable and the `<id>` entry with its held lock. Added the edit journal; dropped the legacy folder copy and reopen marker. |
 
@@ -572,7 +573,7 @@ mark adapted its original `assets/original/pcbcraft.svg`. The current logo in
 `assets/branding/pcbcraft.svg` is original PCBcraft vector artwork selected by
 @travle1 on December 7, 2026, under MIT OR Apache-2.0. It depicts three rounded
 green/gold boards without traces. The title bar embeds that master; the desktop
-SVG, 256 px PNG and macOS ICNS are generated from it. No external artwork or
+SVG, 256 px PNG, macOS ICNS and Windows ICO are generated from it. No external artwork or
 SolidCraft brand mark is included. See [the asset guide](assets/branding/README.md).
 The right-side utilities follow SolidCraft's `toolbar.rs::app_bar`. The File
 popup follows PCBcraft Next's `src/desktop/controls.rs` and `src/desktop/mod.rs`.
@@ -772,6 +773,14 @@ The Parts collapse control uses the chevron and accessible naming of the
 collapsing card header in Next's `src/desktop/panels.rs` at the same revision.
 Applying that control to the Parts card, preserving its search/view/position,
 and expanding it on **A** are upstream additions.
+
+## Windows executable icon
+
+`apps/pcbcraft/build.rs` follows SolidCraft's `apps/solidcraft/build.rs` at revision
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09` (MIT OR Apache-2.0, SolidCraft contributors):
+it writes a one-line `.rc` naming the icon and compiles it into the desktop executable
+with the `embed-resource` build dependency (MIT), only for Windows targets. The icon is
+PCBcraft's own logo; no SolidCraft artwork, stack size or version resource is included.
 
 ## Box selection and group editing
 

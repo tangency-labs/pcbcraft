@@ -159,6 +159,8 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
+        Dialog::WaiveErc(_) => ("waive_erc_finding", Some("Waive Finding"), fixed(dialog_target!("waive_erc_finding", "cancel"))),
+        Dialog::RatingRules(edit) => ("rating_rules", Some("Voltage Ratings"), owned(edit.dismiss_target())),
         Dialog::NoConnects(_) => ("no_connect_check", Some("Electrical rules check"), fixed(dialog_target!("no_connect_check", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::KiCadImport(status) => {
@@ -175,6 +177,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
         Dialog::Statistics(_) => ("statistics", Some("Board statistics"), fixed(dialog_target!("statistics", "close"))),
+        Dialog::Mass(_) => ("mass", Some("Board mass"), fixed(dialog_target!("mass", "close"))),
         Dialog::FabricationCheck(_) => ("fabrication_check", Some("Fabrication check"), fixed(dialog_target!("fabrication_check", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
@@ -219,6 +222,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Zone(_) => ("zone", Some("New Zone"), fixed(dialog_target!("zone", "cancel"))),
         Dialog::CopperPour(_) => ("copper_pour", Some("Pouring copper"), fixed(dialog_target!("copper_pour", "cancel"))),
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), fixed("via_net_picker:cancel")),
+        Dialog::Waive(_) => ("waive_finding", Some("Waive Finding"), fixed(dialog_target!("waive_finding", "cancel"))),
         Dialog::DetachBranch(_) => ("detach_junction_branch", Some("Detach Branch"), fixed("detach_junction_branch:cancel")),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
         Dialog::ViewPreset(edit) => ("view_preset", None, owned(edit.dismiss_target())),
@@ -229,14 +233,18 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Versions(_) => ("versions", Some("Version History"), fixed(crate::project_versions::CLOSE)),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some(edit.title()), owned(edit.dismiss_target())),
         Dialog::StraightenTracks(edit) => ("straighten_tracks", Some("Straighten Tracks"), owned(edit.dismiss_target())),
+        Dialog::Decoupling(edit) => ("decoupling", Some("Decoupling"), owned(edit.dismiss_target())),
+        Dialog::Fanout(edit) => ("fanout", Some("Fan out to planes"), owned(edit.dismiss_target())),
         Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::TestPoints(edit) => ("test_points", Some("Choose Test Points"), owned(edit.dismiss_target())),
         Dialog::CopyLayout(edit) => ("copy_layout", Some("Copy Layout to Matching Blocks"), owned(edit.dismiss_target())),
+        Dialog::OutlinePreview { .. } => ("outline_preview", Some("Set Board Outline"), fixed(dialog_target!("outline_preview", "cancel"))),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
+        Dialog::Dxf(draft) => ("export_dxf", Some("Export DXF"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
@@ -268,7 +276,6 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::ModelImport(_) => ("model_import", Some("Import 3D model"), fixed("model_import:cancel")),
         Dialog::SaveChanges(_) => ("save_changes", None, fixed("file:unsaved:cancel")),
-        #[cfg(not(target_arch = "wasm32"))]
         Dialog::Recovery => ("recovery", Some("Recover unsaved work"), fixed("startup_recovery:keep")),
         Dialog::SaveEncoding => {
             ("save_as", Some(if crate::IN_BROWSER { "Download Project" } else { "Save Project As" }), fixed("file:save_as:cancel"))
@@ -308,7 +315,6 @@ impl PcbApp {
         {
             dismiss = fixed("part_publish:cancel");
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if matches!(self.dialog, Dialog::Recovery) && self.recovery.confirming_discard() {
             dismiss = fixed("startup_recovery:confirm_back");
         }
@@ -399,20 +405,22 @@ mod tests {
             | Dialog::LibraryProperties(..)
             | Dialog::SaveChanges(_)
             | Dialog::NewLibrary(_)
-            | Dialog::Report(_) => Checked::Constructed,
+            | Dialog::Report(_)
+            | Dialog::Recovery => Checked::Constructed,
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) => Checked::FileJob,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(_) | Dialog::Recovery | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => {
-                Checked::Constructed
-            }
+            Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => Checked::Constructed,
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)
             | Dialog::Bom(_)
             | Dialog::Statistics(_)
+            | Dialog::Mass(_)
             | Dialog::FabricationCheck(_)
             | Dialog::NoConnects(_)
+            | Dialog::RatingRules(_)
+            | Dialog::WaiveErc(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)
             | Dialog::NetLabel(_)
@@ -443,17 +451,22 @@ mod tests {
             | Dialog::CopperPour(_)
             | Dialog::ViaNet(_)
             | Dialog::RoutingSize(_)
+            | Dialog::Waive(_)
             | Dialog::ViewPreset(_)
             | Dialog::Versions(_)
             | Dialog::OutlineCorners(_)
             | Dialog::StraightenTracks(_)
+            | Dialog::Fanout(_)
             | Dialog::SelectMatching(_)
             | Dialog::Code(_)
             | Dialog::ArtworkImport(_)
             | Dialog::TestPoints(_)
             | Dialog::CopyLayout(_)
+            | Dialog::OutlinePreview { .. }
             | Dialog::ArrangeCircle(_)
+            | Dialog::Decoupling(_)
             | Dialog::OutputSetup(_)
+            | Dialog::Dxf(_)
             | Dialog::SchematicPdf(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)
