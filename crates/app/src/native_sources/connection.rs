@@ -7,7 +7,7 @@ use crate::{Dialog, PcbApp, ViewId, dialog_target};
 use pcbcraft_chrome::{Tokens, controls, library_workspace as chrome, shell};
 use std::sync::Arc;
 
-/// Available persistent library providers in **Add connection +**.
+/// Available persistent library providers in **Add connection**.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Provider {
     Git,
@@ -56,9 +56,9 @@ impl ProviderForm {
         }
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, enabled: bool) {
+    fn show(&mut self, ui: &mut egui::Ui, enabled: bool, picker: &mut git::Picker, error: &mut Option<String>) {
         match self {
-            Self::Git(selection) => git::form_fields(ui, selection, enabled),
+            Self::Git(selection) => picker.show(ui, selection, enabled, error),
         }
     }
 }
@@ -112,15 +112,17 @@ enum Step {
 pub(crate) struct Flow {
     step: Step,
     view: Option<ViewId>,
+    picker: git::Picker,
+    auto_save: bool,
 }
 
 impl Flow {
     pub(crate) fn choose_provider() -> Self {
-        Self { step: Step::ChooseProvider, view: None }
+        Self { step: Step::ChooseProvider, view: None, picker: git::Picker::default(), auto_save: false }
     }
 
     pub(crate) fn for_provider(provider: Provider) -> Self {
-        Self { step: Step::Configure { form: provider.default_form(), testing: false, error: None }, view: None }
+        Self { step: Step::Configure { form: provider.default_form(), testing: false, error: None }, ..Self::choose_provider() }
     }
 
     pub(crate) fn with_view(mut self, view: ViewId) -> Self {
@@ -173,6 +175,13 @@ impl Flow {
         *testing = false;
         match outcome {
             PreviewOutcome::Ready(preview) => {
+                if let Some(commit) = self.picker.commit() {
+                    if commit != preview.revision {
+                        *error = Some("Git revision changed. Go back and preview again before connecting.".into());
+                        return;
+                    }
+                    self.auto_save = preview.error.is_none();
+                }
                 let kept = form.clone();
                 self.step = Step::Preview { form: kept, preview, saving: false, save_error: None };
             }
@@ -268,6 +277,7 @@ impl PcbApp {
             cancel: bool,
         }
         let mut actions = UiAction { picked: None, back: false, test: false, cancel_fetch: false, save: false, cancel_save: false, cancel: false };
+        actions.save = std::mem::take(&mut flow.auto_save);
         let active_stage = self.library_sources.git.active.as_ref().map(|progress| {
             let cancelling = progress.cancelled.load(std::sync::atomic::Ordering::Relaxed);
             let stage = progress.stage_text();
@@ -296,7 +306,7 @@ impl PcbApp {
                 Step::Configure { form, testing, error } => {
                     chrome::detail(ui, "Provider", form.provider().label());
                     ui.add_space(Tokens::get().space_4);
-                    form.show(ui, !*testing);
+                    form.show(ui, !*testing, &mut flow.picker, error);
                     if *testing {
                         ui.add_space(Tokens::get().space_8);
                         ui.horizontal(|ui| {
@@ -350,10 +360,15 @@ impl PcbApp {
                     match &flow.step {
                         Step::ChooseProvider => {}
                         Step::Configure { testing, .. } => {
-                            if controls::named_button(ui, !*testing, "Back", "add_connection:back").clicked() {
+                            if controls::named_button(ui, !*testing && !flow.picker.busy(), "Back", "add_connection:back").clicked() {
                                 actions.back = true;
                             }
-                            if controls::named_button(ui, !*testing && !busy, "Test & preview", "add_connection:test").clicked() {
+                            let (label, handle) = if flow.picker.commit().is_some() {
+                                ("Connect", "add_connection:save")
+                            } else {
+                                ("Test & preview", "add_connection:test")
+                            };
+                            if controls::named_button(ui, !*testing && !busy && !flow.picker.busy(), label, handle).clicked() {
                                 actions.test = true;
                             }
                         }
@@ -385,23 +400,24 @@ impl PcbApp {
         }
         if let Some(provider) = actions.picked {
             self.library_sources.clear_staged_git_preview();
+            flow.picker = git::Picker::default();
             flow.step = Step::Configure { form: provider.default_form(), testing: false, error: None };
         } else if actions.back {
             self.library_sources.clear_staged_git_preview();
             flow.step = match flow.step {
+                step @ Step::Configure { .. } if flow.picker.back() => step,
                 Step::ChooseProvider | Step::Configure { .. } => Step::ChooseProvider,
                 Step::Preview { form, .. } => Step::Configure { form, testing: false, error: None },
             };
         } else if actions.test {
             if let Step::Configure { form, testing, error } = &mut flow.step {
-                match self.start_connection_preview(ctx, form) {
-                    Ok(()) => {
-                        *testing = true;
-                        *error = None;
-                    }
-                    Err(err) => {
-                        *error = Some(err);
-                    }
+                let ProviderForm::Git(input) = form;
+                if let Some(selection) = flow.picker.selection(input) {
+                    *error = self.start_connection_preview(ctx, &ProviderForm::Git(selection)).err();
+                    *testing = error.is_none();
+                } else {
+                    flow.picker.back();
+                    *error = flow.picker.start(ctx, Some(input.clone())).err();
                 }
             }
         } else if actions.save

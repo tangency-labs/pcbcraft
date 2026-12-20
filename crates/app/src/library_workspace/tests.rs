@@ -1223,9 +1223,10 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache.clone()).unwrap()));
     h.run();
 
-    // Add connection + sits beside Add library in the Sources ribbon.
+    git(&remote, &empty_config, &["symbolic-ref", "HEAD", "refs/heads/stable"], "");
+    // The ribbon shortcut remains beside Add library.
     let add_lib = h.get_by_label("Add library").rect();
-    let add_conn = h.get_by_label("Add connection +").rect();
+    let add_conn = h.get_by_label("Add connection").rect();
     assert!(add_conn.left() >= add_lib.right() - 1., "add_lib={add_lib:?}, add_conn={add_conn:?}");
 
     // Add library no longer offers Git or disabled remote placeholders.
@@ -1238,7 +1239,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     // Add connection + opens a provider choice with Git as the only provider.
     let before_buttons: BTreeSet<String> =
         h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
-    click(&mut h, "Add connection +");
+    click(&mut h, "+");
     let git_row = h.get_by_label("Git");
     assert!(!git_row.accesskit_node().is_disabled());
     assert!(h.query_by_label("Connect remote catalog…").is_none());
@@ -1257,6 +1258,11 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     h.event(egui::Event::Text("https://user@example.invalid/repo".into()));
     h.run();
     click(&mut h, "Test & preview");
+    let start = std::time::Instant::now();
+    while h.query_by_label("Test & preview").is_none_or(|node| node.accesskit_node().is_disabled()) {
+        assert!(start.elapsed().as_secs() < 10);
+        h.step();
+    }
     assert!(matches!(h.state().dialog, Dialog::AddConnection(_)));
     assert_eq!(
         h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value().as_deref(),
@@ -1278,7 +1284,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
         let start = std::time::Instant::now();
         loop {
             h.step();
-            if !h.state().library_sources.busy() && h.query_by_label("Save").is_some() {
+            if !h.state().library_sources.busy() && h.query_by_label("Connect").is_some() {
                 break;
             }
             assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
@@ -1289,13 +1295,12 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
 
     // Test & preview resolves the fixture repo and shows pre-save details before saving.
     set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
-    set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
-    set_field(&mut h, "Library subfolder (optional)", "native");
+    assert!(h.query_by_label("Library subfolder (optional)").is_none());
     test_and_wait(&mut h);
     assert!(h.state().library_sources.registered.is_empty(), "preview must not save before confirmation");
-    assert!(h.query_by_label("Fixture Git Parts (git-demo · 4 items)").is_some());
+    assert!(h.query_by_label("Fixture Git Parts (git-demo)").is_some());
     assert!(h.query_by_label(&origin_text).is_some());
-    assert!(h.query_by_label(&format!("{commit} (refs/heads/stable)")).is_some());
+    assert!(h.query_by_label(&commit).is_some());
     assert!(
         h.get_all_by_role(egui::accesskit::Role::Label)
             .filter_map(|node| node.accesskit_node().value().or_else(|| node.accesskit_node().label()))
@@ -1315,6 +1320,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     assert!(h.query_by_label("Connect remote catalog…").is_none());
     click(&mut h, "Git");
     set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
+    click(&mut h, "Advanced");
     set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
     set_field(&mut h, "Library subfolder (optional)", "native");
     test_and_wait(&mut h);
@@ -1327,13 +1333,11 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
 
     // Connecting again and clicking Save verifies the cache on a background worker and registers
     // the source in Library workspace and Parts Catalog.
-    click(&mut h, "Add connection +");
+    click(&mut h, "Add connection");
     click(&mut h, "Git");
     set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
-    set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
-    set_field(&mut h, "Library subfolder (optional)", "native");
     test_and_wait(&mut h);
-    h.get_by_label("Save").click();
+    h.get_by_label("Connect").click();
     let start = std::time::Instant::now();
     loop {
         h.step();

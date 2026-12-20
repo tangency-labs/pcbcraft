@@ -294,7 +294,7 @@ fn add_connection_git_flow_uses_live_handles_and_named_input() {
         command(h, "ui.click", json!({"window":0,"target":{"handle":"add_connection:test"}})).unwrap();
         assert_eq!(finish(h)["state"], "completed");
         let start = std::time::Instant::now();
-        while h.state().library_sources.busy() || h.query_by_label("Save").is_none() {
+        while h.state().library_sources.busy() || h.query_by_label("Connect").is_none() {
             assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
             h.step();
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -303,8 +303,8 @@ fn add_connection_git_flow_uses_live_handles_and_named_input() {
     };
 
     // 1. Discover Add connection + and its Git provider row through ui.handles.
-    assert!(has_enabled(&mut h, "toolbar:Sources:", "toolbar:Sources:Add connection +"));
-    click_handle(&mut h, "toolbar:Sources:Add connection +");
+    assert!(has_enabled(&mut h, "toolbar:Sources:", "toolbar:Sources:Add connection"));
+    click_handle(&mut h, "library:add_connection");
     assert!(has_enabled(&mut h, "menu:", "menu:Git"));
     assert!(has_enabled(&mut h, "add_connection:provider:", "add_connection:provider:git"));
     click_handle(&mut h, "add_connection:provider:git");
@@ -314,6 +314,8 @@ fn add_connection_git_flow_uses_live_handles_and_named_input() {
         inspected_dialog(&h),
         json!({"kind": "add_connection", "title": "Add connection", "window": 0, "dismiss": "dialog:add_connection:cancel"})
     );
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:git:browse"));
+    click_handle(&mut h, "add_connection:git:advanced");
     for target in
         ["add_connection:git:origin", "add_connection:git:reference", "add_connection:git:folder", "add_connection:back", "add_connection:test"]
     {
@@ -328,6 +330,7 @@ fn add_connection_git_flow_uses_live_handles_and_named_input() {
     click_handle(&mut h, "add_connection:provider:git");
 
     // 4. Fill form inputs via named input, preview, then cancel via the scoped dismiss handle.
+    click_handle(&mut h, "add_connection:git:advanced");
     replace_named_text(&mut h, "add_connection:git:origin", &origin);
     replace_named_text(&mut h, "add_connection:git:reference", "refs/heads/stable");
     replace_named_text(&mut h, "add_connection:git:folder", "native");
@@ -339,8 +342,9 @@ fn add_connection_git_flow_uses_live_handles_and_named_input() {
     assert!(h.state().library_sources.registered.is_empty());
 
     // 5. Re-open, fill via named input, preview, and Save asynchronously via add_connection:save.
-    click_handle(&mut h, "toolbar:Sources:Add connection +");
+    click_handle(&mut h, "toolbar:Sources:Add connection");
     click_handle(&mut h, "add_connection:provider:git");
+    click_handle(&mut h, "add_connection:git:advanced");
     replace_named_text(&mut h, "add_connection:git:origin", &origin);
     replace_named_text(&mut h, "add_connection:git:reference", "refs/heads/stable");
     replace_named_text(&mut h, "add_connection:git:folder", "native");
