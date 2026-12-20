@@ -903,7 +903,7 @@ fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry
     };
     let mut params = json!({
         "board": board, "layer": draft.layer, "centerline": centerline, "gap_nm": gap_nm,
-        "starts": draft.members.iter().map(|member| member.pad.address()).collect::<Vec<_>>(),
+        "starts": draft.members.iter().map(|member| member.pad.number_address()).collect::<Vec<_>>(),
         "expected_revision": draft.source.revision,
     });
     if let Some(width_nm) = tool.width_override {
@@ -926,7 +926,7 @@ fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry
         params["sideways_steps"] = json!(steps);
     }
     if let Target::Pads(pads) = target {
-        params["ends"] = pads.iter().map(Pad::address).collect();
+        params["ends"] = pads.iter().map(Pad::number_address).collect();
     }
     if let Target::Open(group, meeting) = target
         && meeting.ends

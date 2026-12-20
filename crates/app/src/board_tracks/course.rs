@@ -18,7 +18,7 @@ const SMALLEST_STEP_NM: f64 = 1_000.;
 const SETTLE_PITCH_FRACTION: f64 = 0.25;
 
 /// One pad a track runs from or to: its `{footprint, pad}` address and where a track meets it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct Pad {
     pub(super) footprint: String,
     pub(super) number: String,
@@ -26,14 +26,31 @@ pub(super) struct Pad {
     /// Whether the footprint has more lands with this number on the route's layer, so that the
     /// address needs the point to name this one.
     pub(super) repeated: bool,
+    /// The middle of the pad itself, which with its number tells the drawn pad.
+    pub(super) middle: Point,
+    /// Where the pad was clicked, when another land with its number has the same `center`, so that
+    /// only this point can tell them apart.
+    pub(super) clicked: Option<Point>,
+}
+
+/// The same land, wherever on it the click was.
+impl PartialEq for Pad {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.footprint, &self.number, self.center, self.middle) == (&other.footprint, &other.number, other.center, other.middle)
+    }
 }
 
 impl Pad {
-    /// The command's pad address.
+    /// The address for `pcb.route_bundle`, which takes the footprint and number only.
+    pub(super) fn number_address(&self) -> Value {
+        json!({"footprint": self.footprint, "pad": self.number})
+    }
+
+    /// The address for `pcb.route_pair`, with a point on this land where the number is repeated.
     pub(super) fn address(&self) -> Value {
-        let mut address = json!({"footprint": self.footprint, "pad": self.number});
+        let mut address = self.number_address();
         if self.repeated {
-            address["at"] = json!(self.center);
+            address["at"] = json!(self.clicked.unwrap_or(self.center));
         }
         address
     }
@@ -48,7 +65,7 @@ pub(super) fn lands<'a>(footprint: &'a FootprintView<'_>, layer: Uuid) -> impl I
     }
     contacts.into_iter().map(move |(pad, center)| {
         let repeated = counts.get(pad.number.as_str()).is_some_and(|count| *count > 1);
-        (pad, Pad { footprint: footprint.id.to_string(), number: pad.number.clone(), center, repeated })
+        (pad, Pad { footprint: footprint.id.to_string(), number: pad.number.clone(), center, repeated, middle: pad.center, clicked: None })
     })
 }
 
@@ -156,11 +173,12 @@ impl Candidates {
     }
 }
 
-/// The pads a route in progress can end on while it is on one layer, by footprint and number.
+/// The pads a route in progress can end on while it is on one layer, by footprint, with their number
+/// and middle.
 #[derive(Clone, Debug)]
 pub(crate) struct EndPads {
     pub(super) layer: Uuid,
-    pads: std::collections::BTreeMap<String, BTreeSet<String>>,
+    pads: std::collections::BTreeMap<String, Vec<(String, Point)>>,
 }
 
 impl EndPads {
@@ -169,14 +187,15 @@ impl EndPads {
         let chosen = pads.pads.iter().filter(|(net, pad)| ends(*net, pad));
         let mut result = Self { layer, pads: Default::default() };
         for (_, pad) in chosen {
-            result.pads.entry(pad.footprint.clone()).or_default().insert(pad.number.clone());
+            result.pads.entry(pad.footprint.clone()).or_default().push((pad.number.clone(), pad.middle));
         }
         result
     }
 
-    /// Whether `footprint`'s pad `number` is one of them.
-    pub(crate) fn contains(&self, footprint: &str, number: &str) -> bool {
-        self.pads.get(footprint).is_some_and(|pads| pads.contains(number))
+    /// Whether `footprint`'s pad `number`, whose middle `is_middle` accepts, is one of them. Other
+    /// lands with the same number may not be.
+    pub(crate) fn contains(&self, footprint: &str, number: &str, is_middle: impl Fn(Point) -> bool) -> bool {
+        self.pads.get(footprint).is_some_and(|pads| pads.iter().any(|(name, middle)| name == number && is_middle(*middle)))
     }
 }
 
@@ -483,10 +502,16 @@ pub(super) fn distance2(a: Point, b: Point) -> i128 {
 /// snap radius. Pad copper actually under the pointer wins, as for single-track routing, and where
 /// lands overlap, the one whose contact point is nearest.
 pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, layer: Uuid) -> Option<Hit> {
+    pad_among(pointer, camera, rect, view.footprints(), layer)
+}
+
+/// As [`pad_at`], among `footprints`. A click on a land that shares its contact point with another
+/// land of its number keeps the clicked point, which is all that can tell them apart.
+fn pad_among<'a>(pointer: Pos2, camera: &Camera, rect: Rect, footprints: impl Iterator<Item = FootprintView<'a>>, layer: Uuid) -> Option<Hit> {
     let free = camera.unsnapped(pointer, rect);
     let mut best: Option<((bool, f32), Hit)> = None;
-    for footprint in view.footprints() {
-        for (land, pad) in lands(&footprint, layer) {
+    for footprint in footprints {
+        for (land, mut pad) in lands(&footprint, layer) {
             let over = land.copper_land_on(layer).is_some_and(|land| {
                 let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
                 egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free)
@@ -494,6 +519,10 @@ pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView
             let distance = camera.screen(pad.center, rect).distance(pointer);
             let rank = (!over, distance);
             if (over || distance <= SNAP_PX) && best.as_ref().is_none_or(|(nearest, _)| rank < *nearest) {
+                let shared = || lands(&footprint, layer).filter(|(_, other)| other.number == pad.number && other.center == pad.center).count() > 1;
+                if over && pad.repeated && shared() {
+                    pad.clicked = Some(free);
+                }
                 let hit = Hit { pad, membership: land.net_membership, over };
                 best = Some((rank, hit));
             }
@@ -515,6 +544,39 @@ mod tests {
     /// The sizes of a pair with 0.2 mm tracks and a gap of 0.2 mm.
     fn sizes(radius_nm: i64) -> Sizes {
         Sizes { pitch_nm: 400_000, span_nm: 400_000, radius_nm }
+    }
+
+    /// Of two lands with one number, only the one a route can end on is outlined. Lands that also
+    /// share their contact point are addressed by the clicked point, and stay the same land.
+    #[test]
+    fn lands_with_the_same_number_are_told_apart() {
+        let h = crate::tests::board_pair_route::pair_board(true);
+        let project = h.state().session.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let layer = Uuid::parse_str(h.state().views.active.board.active_layer.as_ref().unwrap()).unwrap();
+        let mut footprint = view.footprints().next().unwrap();
+        let original = footprint.pads[0].clone();
+        assert!(lands(&footprint, layer).all(|(_, pad)| !pad.repeated));
+
+        let mut sibling = original.clone();
+        sibling.center.x_nm += 5_000_000;
+        footprint.pads.push(sibling.clone());
+        let candidates = Candidates { pads: vec![(0, lands(&footprint, layer).next().unwrap().1)] };
+        let ends = EndPads::new(layer, &candidates, |_, _| true);
+        assert!(ends.contains(&footprint.id, &original.number, |middle| middle == original.center));
+        assert!(!ends.contains(&footprint.id, &original.number, |middle| middle == sibling.center));
+
+        footprint.pads.pop();
+        footprint.pads.push(original.clone());
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let contact = original.contact_on(layer).unwrap();
+        let pointer = camera.screen(p(contact.x_nm + 100_000, contact.y_nm), rect);
+        let hit = pad_among(pointer, &camera, rect, std::iter::once(footprint), layer).unwrap().pad;
+        assert_eq!(hit.address()["at"], json!(camera.unsnapped(pointer, rect)));
+        assert_ne!(hit.address()["at"], json!(contact));
+        assert_eq!(hit, Pad { clicked: None, ..hit.clone() });
+        assert!(hit.number_address().get("at").is_none(), "a group route takes the number only");
     }
 
     /// A rounded corner is drawn along its arc, from where the arc leaves one line to where it
