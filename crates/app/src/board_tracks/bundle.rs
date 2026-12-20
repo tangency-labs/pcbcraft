@@ -1382,7 +1382,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     let tool = &state.bundle;
     let refresh = hatch && tool.refresh_fixed && tool.pending.is_none();
     let request = if refresh {
-        draft.points.last().and_then(|at| params(tool, &Target::Free(*at), state.corners, view.target.board, true))
+        draft.points.last().and_then(|at| params(tool, &Target::Free(*at, None), state.corners, view.target.board, true))
     } else {
         tool.target.as_ref().filter(|_| tool.box_start.is_none()).and_then(|target| params(tool, target, state.corners, view.target.board, true))
     };
