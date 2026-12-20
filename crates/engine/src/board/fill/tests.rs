@@ -2588,7 +2588,7 @@ fn opening_cuts_a_neck_between_sharp_corners_but_not_a_bulge() {
 fn opening_keeps_the_size_of_a_clearance_that_just_fits_beside_an_edge() {
     for gap in [99_997, 99_998, 99_999, 100_000] {
         let plane = rectangle(0, 0, 4_000_000, 2_000_000);
-        let hole = Regions::circle([2_000_000, 2_000_000 - gap - 400_002], 400_002).unwrap();
+        let hole = Regions::circle([2_000_000, 2_000_000 - gap - 400_002], 2 * 400_002).unwrap();
         let material = plane.subtract_independent_enclosed(&[hole]).unwrap().unwrap();
         let (islands, _) = open_to_width(&material, 100_000, None).unwrap();
         assert_eq!(islands.len(), 1, "gap {gap}");
