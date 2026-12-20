@@ -170,6 +170,7 @@ mod sheet_graphics;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
+mod status_text;
 mod theme_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
@@ -2599,7 +2600,7 @@ impl PcbApp {
                     if self.views.active.board.dimension.offered(&message) {
                         add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
                     }
-                    ui.label(shell::error(message.as_str()));
+                    ui.label(shell::error(status_text::in_units(&message, unit)));
                     if let Some(notice) = &self.file_notice {
                         ui.label(dim(notice.as_str()));
                     }
