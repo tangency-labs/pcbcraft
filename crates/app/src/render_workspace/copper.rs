@@ -307,7 +307,7 @@ fn overlaps_circle(bounds: [f64; 4], point: [i64; 2], diameter: i64) -> bool {
 }
 
 /// Limit drill candidates by their sorted center X, expanded by the largest drill radius.
-fn nearby_drills(drills: &BTreeSet<([i64; 2], i64)>, bounds: [f64; 4], max_diameter: i64) -> impl Iterator<Item = &([i64; 2], i64)> {
+pub(super) fn nearby_drills(drills: &BTreeSet<([i64; 2], i64)>, bounds: [f64; 4], max_diameter: i64) -> impl Iterator<Item = &([i64; 2], i64)> {
     let radius = max_diameter as f64 * 0.5;
     let left = (bounds[0] - radius).floor() as i64;
     let right = (bounds[2] + radius).ceil() as i64;
@@ -382,7 +382,9 @@ mod tests {
     /// Every copper category leaves a slot owned by a different footprint open.
     #[test]
     fn mechanical_slots_clip_intersecting_copper_across_the_board() {
+        use crate::render_workspace::pick;
         use pcbcraft_engine::kicad_import;
+        use solidcraft_viewport::vec::Bounds;
         let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
         let source = r#"(kicad_pcb (version 20260206)
             (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
@@ -395,6 +397,7 @@ mod tests {
               (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu")))
             (segment (start 3 10) (end 7 10) (width 0.2) (layer "F.Cu") (net 0))
             (arc (start 9 10) (mid 10 9) (end 11 10) (width 0.2) (layer "F.Cu") (net 0))
+            (via (at 15.5 10.65) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0))
             (via (at 20 10) (size 0.9) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0))
             (via (at 24 10) (size 0.9) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0)))"#;
         let project = kicad_import::board::import(kicad_import::import(schematic, "Slot render").unwrap(), source).unwrap().project;
@@ -418,6 +421,19 @@ mod tests {
         assert!(!covers(back, 20., 10.21));
         assert!(covers(back, 20., 10.38));
         assert!(covers(front, 24., 10.21), "disjoint same-size via still uses its full land");
+
+        let stock = Bounds { min: Vec3::new(0., -20., -1.6), max: Vec3::new(30., 0., 0.) };
+        let ids = board.footprint_ids().collect();
+        let openings = pick::Openings::new(board);
+        let pads = pick::pad_faces(board, &stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &ids);
+        let tp = pick::footprint_number(&board.footprints().find(|fp| fp.reference == "TP1").unwrap().id).unwrap();
+        let hit = |x: f64, y: f64| pick::pick(Vec3::new(x - 15., 10. - y, 100.), Vec3::new(0., 0., -1.), None, &pads, None, &openings);
+        assert_eq!(hit(15., 10.), None, "H1 cuts through TP1");
+        assert_eq!(hit(15., 10.65), Some(tp));
+        assert!(!covers(front, 15.5, 10.65));
+        assert_eq!(hit(15.5, 10.65), None, "via drill in TP1");
+        assert!(covers(front, 15.7, 10.65));
+        assert_eq!(hit(15.7, 10.65), Some(tp), "copper beside the via drill");
     }
 
     #[test]

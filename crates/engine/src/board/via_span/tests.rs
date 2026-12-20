@@ -63,6 +63,30 @@ fn a_blind_via_is_saved_and_reopened() {
     assert_eq!(blind.span_layers(), Some(stack[..2].to_vec()));
 }
 
+/// A blind via saves beside a drill limit, which the format for limits alone then refuses, and the
+/// board returns to that format when the span goes.
+#[test]
+fn a_blind_via_keeps_drill_limits() {
+    let (mut s, stack) = four_layers();
+    let values = crate::board::rules::Values { min_plated_drill_nm: 300_000, ..Default::default() };
+    let board = s.project().unwrap().board_target().unwrap().board;
+    run(&mut s, crate::SET_RULES, json!({"board": board, "rules": values})).unwrap();
+    run(&mut s, ADD_VIA, json!({"at": Point { x_nm: 0, y_nm: 0 }, "span": span(stack[0], stack[1])})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = saved.keys().find(|path| path.ends_with("board.json")).unwrap().clone();
+    let record: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!((&record["format"], &record["rules"]["format"]), (&json!("pcbcraft-board/99"), &json!("pcbcraft-rules/2")));
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    let mut earlier = saved.clone();
+    let text = String::from_utf8(saved[&path].clone()).unwrap().replace("pcbcraft-board/99", "pcbcraft-board/98");
+    earlier.insert(path.clone(), text.into_bytes());
+    assert!(decode_documents(&earlier).err().unwrap().contains("blind and buried vias require board format pcbcraft-board/99"));
+    let id = vias(&s)[0].id;
+    run(&mut s, SET_VIA_SPAN, json!({"vias": [id], "span": null})).unwrap();
+    let without = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&without[&path]).contains("pcbcraft-board/98"));
+}
+
 /// A via connects only the tracks on the layers it reaches, so tracks of two nets can cross its place
 /// on the others. Changing the span connects them, in one step that Undo takes back.
 #[test]

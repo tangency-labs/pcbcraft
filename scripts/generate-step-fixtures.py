@@ -8,6 +8,9 @@ body placements it holds and the bounding box of the placed bodies in nanometres
 worked out here from the dimensions each file is written with, not measured by a kernel, so the
 same file gates any kernel.
 
+The files in step-fitted beside that folder have edges with no closed-form parameter curve on their
+surface. Only the display reader takes them, so they have no row in expected.json.
+
 Run from the repository root; the output is the same on every run:
 
     python3 scripts/generate-step-fixtures.py
@@ -18,6 +21,7 @@ import math
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parent.parent / "crates" / "geometry" / "tests" / "fixtures" / "step"
+FITTED = OUT.parent / "step-fitted"
 
 NM_PER_MM = 1_000_000
 MM_PER_UNIT = {"mm": 1.0, "inch": 25.4, "m": 1000.0}
@@ -196,10 +200,28 @@ def cylinder(w, name, origin, axis, ref, r, h, seam=True):
     return w.solid(name, [side, base, cap])
 
 
+def slanted_cylinder(w, name, r, h, angle):
+    """A cylinder of radius `r` about z from the origin, cut by a plane through its axis at height
+    `h` that rises along x by `angle` radians. The cut's edge is an ellipse on the side face."""
+    rise = math.tan(angle)
+    p0, p1 = (r, 0.0, 0.0), (r, 0.0, h + r * rise)
+    v0, v1 = w.vertex(p0), w.vertex(p1)
+    bottom = w.circle_edge(v0, (0.0, 0.0, 0.0), Z, X, r)
+    normal, along = (-math.sin(angle), 0.0, math.cos(angle)), (math.cos(angle), 0.0, math.sin(angle))
+    ellipse = w.add(f"ELLIPSE('',#{w.axis((0.0, 0.0, h), normal, along)},{real(r / math.cos(angle))},{real(r)})")
+    top = w.add(f"EDGE_CURVE('',#{v1},#{v1},#{ellipse},.T.)")
+    seam = w.line_edge(v0, p0, v1, p1)
+    surface = w.cylinder_surface((0.0, 0.0, 0.0), Z, X, r)
+    side = w.face([w.bound([(bottom, True), (seam, True), (top, False), (seam, False)], True)], surface, True)
+    base = w.face([w.bound([(bottom, False)], True)], w.plane((0.0, 0.0, 0.0), Z, X), False)
+    cap = w.face([w.bound([(top, True)], True)], w.plane((0.0, 0.0, h), normal, along), True)
+    return w.solid(name, [side, base, cap])
+
+
 class StepFile:
     """A file of parts and assemblies in one schema and one length unit."""
 
-    def __init__(self, schema, unit):
+    def __init__(self, schema, unit, accuracy_mm=1e-6):
         self.w = Writer()
         self.schema = schema
         _, protocol, context, year = SCHEMAS[schema]
@@ -219,9 +241,9 @@ class StepFile:
             length = w.add(f"(CONVERSION_BASED_UNIT('INCH',#{measure})LENGTH_UNIT()NAMED_UNIT(#{exponents}))")
         angle = w.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))")
         solid_angle = w.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())")
-        # One nanometre, in the file's unit.
+        # One nanometre unless told otherwise, in the file's unit.
         uncertainty = w.add(
-            f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({real(1e-6 / MM_PER_UNIT[unit])}),#{length},"
+            f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({real(accuracy_mm / MM_PER_UNIT[unit])}),#{length},"
             "'distance_accuracy_value','confusion accuracy')"
         )
         self.context = w.add(
@@ -419,6 +441,12 @@ def main():
     document = '{\n  "tolerance_nm": 1000,\n  "fixtures": [\n' + rows + "\n  ]\n}\n"
     json.loads(document)
     (OUT / "expected.json").write_text(document, newline="\n")
+
+    # The display reader needs more segments than it allows itself for an ellipse this size at 1 nm.
+    f = StepFile("ap214", "mm", accuracy_mm=1e-5)
+    f.part("slanted_pin", [slanted_cylinder(f.w, "slanted_pin", 1.0, 3.0, math.radians(30))])
+    FITTED.mkdir(parents=True, exist_ok=True)
+    (FITTED / "slanted_pin.step").write_text(f.text("slanted_pin.step"), newline="\n")
 
 
 if __name__ == "__main__":

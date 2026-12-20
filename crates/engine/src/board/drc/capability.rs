@@ -372,11 +372,19 @@ impl BoardView<'_> {
             min_track_width_nm: get(Limit::TraceWidth).unwrap_or(0),
             edge_clearance_nm: get(Limit::CopperToEdge).unwrap_or(0),
             min_annular_ring_nm: get(Limit::AnnularRing).unwrap_or(0),
-            // Via sizes are measured with the other holes, by `check_hole_limits`.
+            // Via and hole sizes are measured with the other holes, by `check_hole_limits`.
             min_via_diameter_nm: 0,
             max_via_diameter_nm: i64::MAX,
             min_via_drill_nm: 0,
             max_via_drill_nm: i64::MAX,
+            min_plated_drill_nm: 0,
+            max_plated_drill_nm: i64::MAX,
+            min_plated_slot_width_nm: 0,
+            max_plated_slot_width_nm: i64::MAX,
+            min_non_plated_drill_nm: 0,
+            max_non_plated_drill_nm: i64::MAX,
+            min_non_plated_slot_width_nm: 0,
+            max_non_plated_slot_width_nm: i64::MAX,
             ..Rules::default()
         };
         let mut found = Findings::new(Page::default());

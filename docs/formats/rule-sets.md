@@ -1,9 +1,19 @@
 # Rule sets
 
-A rule set is one JSON file (`pcbcraft-rule-set/1`) with the rules of a board: its limits, the net
+A rule set is one JSON file with the rules of a board: its limits, the net
 classes and the scoped design rules. Export it from one project and import it into another, or keep
 it as a company standard. Export and import are available on the command line and
 [through MCP](../mcp.md); there is no window for them yet.
+
+Export uses `pcbcraft-rule-set/2` when `board.values` has a non-default minimum or maximum
+for a plated or non-plated drill diameter or slot width, or a net class sets a plated drill or
+slot limit (even a zero minimum). Otherwise export uses `pcbcraft-rule-set/1`. Via limits and
+hole spacing alone do not require `/2`. Reset the board limits to their defaults (0 and 100 mm)
+and remove the class overrides to export `/1` again.
+
+On import the tag must match the contents. Omit the eight board drill and slot fields when
+all are at their defaults. A `/1` file cannot include even a default-valued one. A `/2` file
+must contain a non-default board limit or a class override for these openings.
 
 ## Reuse rules on another project
 
@@ -45,7 +55,7 @@ changes nothing and adds no Undo step.
   "name": "Four-layer defaults",
   "source_board": "<board ID>",
   "board": {
-    "values": {"clearance_nm": 150000, "min_track_width_nm": 120000, "…": "all 11 fields"},
+    "values": {"clearance_nm": 150000, "min_track_width_nm": 120000, "…": "all 11 base fields"},
     "hole_spacing": {"hole_to_hole_nm": 250000},
     "solder_mask": {"min_mask_sliver_nm": 100000},
     "parallel_runs": [
