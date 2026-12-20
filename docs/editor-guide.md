@@ -127,7 +127,7 @@ the project, its unsaved marker and Undo stay as they are.
 
 The app bar shows the project name and an unsaved marker beside **Undo**, **Redo**, and **Save** (**Download** in the
 browser). The gear (or **Ctrl+,**) opens **Preferences**, with
-pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, units), Navigation (whether the wheel
+pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, hatched unconfirmed previews, units), Navigation (whether the wheel
 zooms or pans, zoom direction, speed and anchor, and how middle- and right-button drag behave), Views (selection following),
 a list of Shortcuts and, on the desktop, the AI page for the Assistant. The
 [schematic keyboard shortcuts](schematic/keyboard-shortcuts.md) page inventories the
@@ -254,6 +254,28 @@ color** changes the schematic editing surface. Both colours follow the active
 theme until overridden, with separate light/dark choices. **Use theme** clears
 an override. These preferences do not change page geometry, snapping, project
 files or Undo.
+
+Under **Appearance → Canvas**, **Hatch previews** is off by default so existing
+preview styling stays unchanged. Hover over the checkbox for a routing example. Turn it on to
+distinguish geometry across three states in PCB Layout, the Schematic Editor,
+and the Footprint and Symbol Editors:
+
+- **Solid (unchanged):** already-placed geometry, including already-fixed
+  segments and vertices of an in-progress track route, multi-vertex drawing,
+  wire or bus polyline.
+- **Hatched:** unconfirmed preview geometry that will be placed on the next
+  click (active track route sections, numeric-radius and circular-guide arcs
+  with their tangent leads, previewed vias, unconfirmed board
+  drawings/outlines/zones (including moved or pasted circles),
+  footprint placement/move/paste/drag and shove
+  previews, schematic wire/bus/bus entry/label/sheet/symbol/clipboard and
+  move previews, and footprint/symbol editor drawing and placement previews).
+- **Dimmed:** unhatched low-opacity preview for trailing geometry excluded from
+  the immediate click (such as sections 2+ and trailing vias while holding
+  **Shift** or hovering **Place next section** during track routing).
+
+The setting is saved with your personal preferences and never changes project
+files or placed colors.
 
 In PCB layout, wheel and pinch zoom go up to 64× for close inspection of copper
 and clearances. **Fit board** returns to the whole board.
