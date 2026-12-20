@@ -688,6 +688,8 @@ enum ParamKind {
     ClassTarget,
     /// The authored fields of a design rule.
     DesignRuleDraft,
+    /// A unary rule lookup on one board object.
+    DesignRuleQuery,
     /// A design rule UUID from inspection.
     DesignRuleId,
     IntentVersion,
@@ -1184,6 +1186,7 @@ impl ParamKind {
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::DesignRuleDraft => design_rules::draft_schema(),
+            Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
@@ -2018,6 +2021,7 @@ impl ParamKind {
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
             Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
+            Self::DesignRuleQuery => design_rules::parse_query(value).map(|_| ()).map_err(|_| "must identify a board, optional net, kind and mode"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
                 .ok()
                 .filter(|id| !id.is_nil())
@@ -2978,7 +2982,7 @@ const EXPECTED_REVISION: Param =
 const RULE_SET: Param = Param {
     required: true,
     name: "document",
-    summary: "A complete pcbcraft-rule-set/1 document, or pcbcraft-rule-set/2 with drill or slot limits",
+    summary: "A complete pcbcraft-rule-set/1 document, /2 with drill or slot limits, or /3 with net scopes",
     kind: ParamKind::RuleSet,
 };
 const RULE_SET_REMOVE_MISSING: Param = Param {
@@ -6618,13 +6622,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
-        summary: "List the project's design rules. Returns the revision without changing history.",
-        params: &[],
+        summary: "List or resolve project design rules. Returns the revision and either all rules or the winner, level, contributors and conflicts without changing history.",
+        params: &[Param {
+            name: "resolve",
+            kind: ParamKind::DesignRuleQuery,
+            required: false,
+            summary: "Board UUID, optional persistent net UUID, kind and live/full mode",
+        }],
     },
     Command {
         id: rule_set::EXPORT,
         title: "Export Rule Set",
-        summary: "Return a board's limits, the net classes and the scoped rules as one pcbcraft-rule-set/1 document (/2 with drill or slot limits) to reuse on another project. Leaves out which nets are in a class. Edits nothing.",
+        summary: "Return board limits, net classes and scoped rules as pcbcraft-rule-set/1 (/2 with drill or slot limits, /3 with net scopes). Net scopes retain persistent IDs. Leaves out class memberships. Edits nothing.",
         params: &[
             BOARD,
             Param { name: "name", required: false, summary: "Name of the rule set; the project's name when omitted", kind: ParamKind::Text },
@@ -10546,7 +10555,7 @@ impl Session {
         }
         if id == design_rules::INSPECT {
             self.validate_project_command(id, params)?;
-            return self.design_rule_query();
+            return self.design_rule_query(params);
         }
         if id == rule_set::EXPORT {
             self.validate_project_command(id, params)?;
@@ -12006,7 +12015,7 @@ impl Session {
                 self.open_project()?;
             }
             design_rules::INSPECT => {
-                self.design_rule_query()?;
+                self.design_rule_query(params)?;
             }
             rule_set::EXPORT => {
                 self.export_rule_set(params)?;

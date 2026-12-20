@@ -33969,6 +33969,16 @@
                     "minItems": 1,
                     "type": "array",
                     "uniqueItems": true
+                  },
+                  "nets": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
                   }
                 },
                 "type": "object"
@@ -34037,7 +34047,8 @@
               "format": {
                 "enum": [
                   "pcbcraft-rule-set/1",
-                  "pcbcraft-rule-set/2"
+                  "pcbcraft-rule-set/2",
+                  "pcbcraft-rule-set/3"
                 ],
                 "type": "string"
               }
@@ -34068,7 +34079,50 @@
     "rules.inspect": {
       "params": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "resolve": {
+            "additionalProperties": false,
+            "properties": {
+              "board": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "clearance_nm",
+                  "min_track_width_nm",
+                  "edge_clearance_nm",
+                  "min_annular_ring_nm",
+                  "min_via_diameter_nm",
+                  "max_via_diameter_nm",
+                  "min_via_drill_nm",
+                  "max_via_drill_nm",
+                  "preferred_track_width_nm",
+                  "preferred_via_diameter_nm",
+                  "preferred_via_drill_nm"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "enum": [
+                  "live",
+                  "full"
+                ],
+                "type": "string"
+              },
+              "net": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "board",
+              "kind",
+              "mode"
+            ],
+            "type": "object"
+          }
+        },
         "required": [],
         "type": "object"
       }
@@ -34097,7 +34151,8 @@
               "format": {
                 "enum": [
                   "pcbcraft-rule-set/1",
-                  "pcbcraft-rule-set/2"
+                  "pcbcraft-rule-set/2",
+                  "pcbcraft-rule-set/3"
                 ],
                 "type": "string"
               }
@@ -34424,6 +34479,16 @@
                     "uniqueItems": true
                   },
                   "net_classes": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "nets": {
                     "items": {
                       "format": "uuid",
                       "type": "string"

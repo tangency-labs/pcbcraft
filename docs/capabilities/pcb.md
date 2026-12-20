@@ -10,10 +10,11 @@
 - Stable rule identity, effective values/provenance, diagnostic overrides that cannot weaken
   authored limits, DRC/query integration and undo/save/reopen.
 - Project-owned scoped [design rules](../pcb/design-rules.md), each with a stable id, a kind, a
-  project, board or net-class scope, a value, a priority and separate live/full enabling, created,
-  updated, removed and inspected through shared commands with undo and save/reopen.
+  project, board, net-class or persistent-net scope, a value, a priority and separate live/full enabling.
+  Shared commands support edits with undo, save/reopen and inspection of the winning rule for one object.
 - [Rule sets](../formats/rule-sets.md): export a board's limits, the net classes and the scoped rules
   as one file through shared commands/MCP, then preview and import it into another project.
+  Net scopes require matching active net IDs in the destination.
 
 - Project-level [class definitions and dimensional resolution](../formats/net-classes.md), plus [persistent
   assignments](../formats/net-class-assignments.md), are available through shared commands/MCP.
