@@ -121,7 +121,13 @@ pub fn pair_centerline(points: &[Point], steps: &[SidewaysStep], pitch_nm: i64, 
 
 /// How far ahead a step of `sideways_nm` needs, for the same pair as in [`pair_centerline`].
 pub fn step_ahead(sideways_nm: i64, pitch_nm: i64, corner_radius_nm: i64) -> i64 {
-    geometry::step_ahead(sideways_nm.abs() as f64, centre_radius(pitch_nm, corner_radius_nm))
+    step_ahead_exact(sideways_nm as f64, pitch_nm, corner_radius_nm)
+}
+
+/// [`step_ahead`] for a sideways distance that is not a whole number of nanometres, such as one
+/// measured diagonally, so a caller tests the same value the step check does.
+pub fn step_ahead_exact(sideways_nm: f64, pitch_nm: i64, corner_radius_nm: i64) -> i64 {
+    geometry::step_ahead(sideways_nm.abs(), centre_radius(pitch_nm, corner_radius_nm))
 }
 
 /// The radius on the centerline of a bend whose inner track has `corner_radius_nm`, with `pitch_nm`

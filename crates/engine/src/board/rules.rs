@@ -274,7 +274,7 @@ pub struct ParallelRun {
 impl ParallelRun {
     /// Whether two limits check the same thing: they are equal, or name their classes in the
     /// opposite order.
-    fn repeats(&self, other: &Self) -> bool {
+    pub(crate) fn repeats(&self, other: &Self) -> bool {
         let [first, second] = other.classes;
         self == other || *self == Self { classes: [second, first], ..*other }
     }

@@ -372,7 +372,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             false,
             false,
             Navigation::default(),
-            super::Display { opacity: 35, outside_paper: true, appearance: Default::default() },
+            super::Display { opacity: 35, outside_paper: true, appearance: Default::default(), hatch_unconfirmed_previews: false },
             true,
             false,
             pcbcraft_chrome::units::Unit::Mil,
@@ -381,6 +381,8 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             None,
             &crate::keymap::Keymap::default(),
             None,
+            false,
+            &Default::default(),
         );
     });
     output.textures_delta.clear();

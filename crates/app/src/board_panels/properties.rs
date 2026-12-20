@@ -141,6 +141,13 @@ pub(super) enum CopperAction {
     ChooseViaNet(Vec<uuid::Uuid>),
 }
 
+/// The selected via when the selection holds nothing else.
+pub(super) fn sole_via(target: pcbcraft_engine::board::view::BoardView<'_>, selected: &std::collections::BTreeSet<uuid::Uuid>) -> Option<uuid::Uuid> {
+    let mut ids = selected.iter();
+    let id = ids.next().filter(|_| ids.next().is_none())?;
+    target.vias().iter().find(|via| via.id == *id).map(|via| via.id)
+}
+
 /// Inspect selected copper and atomically change its lock state; locked or mixed-locked selections keep sizes read-only.
 /// Returns at most one command or a net-chooser request. The caller adds the board and `revision`
 /// to commands and captures the selection for chooser requests. Length drafts belong to `view`,

@@ -752,3 +752,142 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
     let merge = json!({"board": target.board, "tracks": [track, next]});
     assert_recipe_edits_and_geometry_refusal(&mut session, &content, (MERGE_TRACKS, merge), crate::board::teardrop::UNSUPPORTED);
 }
+
+/// Optional `placement_columns` round-trip through documents, packed archives and Undo, stay
+/// omitted when absent so existing recipe bytes are unchanged, and refuse invalid layouts.
+#[test]
+fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
+    let (mut session, base_content) = fixture();
+    set(&mut session, ID, &base_content).unwrap();
+    let without_columns = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&without_columns[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/68");
+    assert!(entry["output_recipes"][0]["content"].get("placement_columns").is_none(), "omitted when default");
+    session.open_snapshot(decode_documents(&without_columns).unwrap());
+    assert!(session.project().unwrap().output_recipes()[0].content.placement_columns.is_none());
+    let missing = replace_entry(&without_columns, |entry| entry["format"] = json!("pcbcraft-project/83"));
+    assert!(decode_documents(&missing).err().unwrap().contains("requires custom placement_columns"));
+
+    let mut with_columns = base_content.clone();
+    with_columns["placement_columns"] = json!([
+        {"field": "reference", "title": "Designator"},
+        {"field": "x_mm", "title": "Mid X"},
+        {"field": "y_mm", "title": "Mid Y"},
+        {"field": "side", "title": "Layer"},
+        {"field": "rotation_deg", "title": "Rotation"},
+    ]);
+    set(&mut session, ID, &with_columns).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/83");
+    assert!(entry.get("comments").is_none());
+    assert!(!crate::persistence::project_owns_comments(&saved[ENTRY_POINT]));
+    assert_eq!(entry["output_recipes"][0]["content"], with_columns);
+    for earlier in ["pcbcraft-project/68", "pcbcraft-project/79"] {
+        let downgraded = replace_entry(&saved, |entry| entry["format"] = json!(earlier));
+        assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/83"));
+    }
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.output_recipes(), session.project().unwrap().output_recipes());
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    let packed = decode_packed(&encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(packed.project.output_recipes(), session.project().unwrap().output_recipes());
+
+    // Undo restores exact byte-for-byte recipe without placement_columns.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), without_columns);
+
+    // Reset the reopened layout by omitting it or explicitly spelling out the default CSV.
+    let mut explicit = base_content.clone();
+    explicit["placement_columns"] = json!(PlacementColumn::defaults());
+    let mut titled = explicit.clone();
+    titled["placement_columns"][0]["title"] = json!(PlacementColumn::defaults()[0].header());
+    for reset in [&base_content, &explicit, &titled] {
+        session.open_snapshot(decode_documents(&saved).unwrap());
+        set(&mut session, ID, reset).unwrap();
+        let restored = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(restored, without_columns);
+        assert!(decode_documents(&restored).unwrap().output_recipes()[0].content.placement_columns.is_none());
+    }
+
+    // Decoupling remains optional in /83 and gets its own header back after reset.
+    let combined = replace_entry(&saved, |entry| entry["decoupling"] = json!({"max_distance_nm":3_000_000}));
+    session.open_snapshot(decode_documents(&combined).unwrap());
+    let both = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/83");
+    assert_eq!(entry["decoupling"]["max_distance_nm"], 3_000_000);
+    let downgraded = replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/80"));
+    assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/83"));
+    set(&mut session, ID, &base_content).unwrap();
+    let restored = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&restored[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/80");
+    assert_eq!(entry["decoupling"]["max_distance_nm"], 3_000_000);
+
+    // Page references remain optional in /83, and get their own header back after reset.
+    let combined = replace_entry(&saved, |entry| entry["page_references"] = json!({"limit":5}));
+    session.open_snapshot(decode_documents(&combined).unwrap());
+    set(&mut session, ID, &base_content).unwrap();
+    let restored = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&restored[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/78");
+    assert_eq!(entry["page_references"], json!({"limit":5}));
+    let downgraded = replace_entry(&combined, |entry| entry["format"] = json!("pcbcraft-project/78"));
+    assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/83"));
+
+    // Review comments combine with /83 via `"comments": true`, keep comment ownership after reset
+    // back to /79, and reject false/null flags or unowned comment documents.
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    let comment_id = session
+        .execute(
+            crate::review_comments::ADD,
+            &json!({"expected_revision":session.revision(),"at":{"x_nm":0,"y_nm":0},"text":"Check placement","author":"Ada"}),
+        )
+        .unwrap()["comment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let with_comments = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&with_comments[ENTRY_POINT]).unwrap();
+    assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/83"), &json!(true)));
+    assert!(crate::persistence::project_owns_comments(&with_comments[ENTRY_POINT]));
+    let reopened = decode_documents(&with_comments).unwrap();
+    assert_eq!(reopened.review_comments().len(), 1);
+    assert_eq!(encode_documents(reopened).unwrap(), with_comments);
+    for (flag, expected) in [(json!(false), "comments is true or omitted"), (json!(null), "null")] {
+        let bad = replace_entry(&saved, |entry| entry["comments"] = flag);
+        assert!(decode_documents(&bad).err().unwrap().contains(expected));
+    }
+    let unowned = replace_entry(&with_comments, |entry| {
+        entry.as_object_mut().unwrap().remove("comments");
+    });
+    assert!(decode_documents(&unowned).err().unwrap().contains("review comments require"));
+    // Resetting custom placement columns returns to /79 without the /83 flag while keeping the comment.
+    set(&mut session, ID, &base_content).unwrap();
+    let comments_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&comments_only[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/79");
+    assert!(entry.get("comments").is_none());
+    assert!(crate::persistence::project_owns_comments(&comments_only[ENTRY_POINT]));
+    assert!(comments_only.contains_key(&format!("comments/{comment_id}.json")));
+    let bad_flag_on_79 = replace_entry(&comments_only, |entry| entry["comments"] = json!(true));
+    assert!(decode_documents(&bad_flag_on_79).err().unwrap().contains("comments not allowed in pcbcraft-project/79"));
+
+    // Invalid placement_columns are refused by both the command and the native document reader.
+    for invalid in [
+        json!(null),
+        json!([]),
+        json!([["reference", "Designator"]]),
+        json!([{"field": "reference"}, {"field": "reference"}]),
+        json!([{"field": "reference", "title": " "}]),
+        json!([{"field": "reference", "title": "Mid X"}, {"field": "x_mm", "title": "mid x"}]),
+        json!([{"field": "unknown"}]),
+    ] {
+        let mut bad = base_content.clone();
+        bad["placement_columns"] = invalid.clone();
+        assert!(matches!(set(&mut session, ID, &bad), Err(CommandError::InvalidParams(_))), "command should reject {invalid}");
+        let tampered = replace_entry(&saved, |entry| entry["output_recipes"][0]["content"]["placement_columns"] = invalid.clone());
+        assert!(decode_documents(&tampered).is_err(), "decoder should reject {invalid}");
+    }
+}

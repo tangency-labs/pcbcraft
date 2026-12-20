@@ -210,9 +210,10 @@ fn pitch(h: &Harness<'_, PcbApp>) -> i64 {
     pair.size(Size::Width) + pair.size(Size::Gap)
 }
 
-/// The coupled stub that the first click of [`VERTICES`] fixes: one pitch on up from the join.
-fn stub(h: &Harness<'_, PcbApp>) -> Point {
-    p(0, -1_270_000 - pitch(h))
+/// Where the pair joins for the first click of [`VERTICES`]: one pitch back down from the click,
+/// where the coupled stub after the join ends.
+fn join(h: &Harness<'_, PcbApp>) -> Point {
+    p(0, -1_270_000 + pitch(h))
 }
 
 /// The preview drawn while hovering the far pads is exactly what the command's dry run reports
@@ -233,7 +234,7 @@ fn pair_preview_tracks_match_the_command_dry_run() {
     let [positive, negative] = pair.preview_tracks().unwrap().map(<[Point]>::to_vec);
     assert_eq!(request["dry_run"], true);
     // Square to the end pads, centred on them, before the tracks split.
-    let line = json!([p(0, -1_270_000), stub(&h), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, -1_650_000), p(PITCH, -1_200_000)]);
+    let line = json!([join(&h), p(0, -1_270_000), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, -1_650_000), p(PITCH, -1_200_000)]);
     assert_eq!(request["centerline"], line, "the centerline starts where the pair joins");
     assert_eq!(request["end_positive"], json!({"footprint":right,"pad":"1"}), "the far partner pad is on the positive net");
     assert_eq!(request["end_negative"], json!({"footprint":right,"pad":"2"}));
@@ -277,30 +278,30 @@ fn turns_at_pad(track: &[Point]) -> bool {
 fn the_first_click_fixes_the_join_and_slash_switches_where_the_tracks_converge() {
     let mut h = pair_board(true);
     start_pair(&mut h);
-    let join = p(0, -2_540_000);
-    let first = preview_where(&mut h, join, |_| true);
-    assert_eq!(first["centerline"][0], json!(join), "the pair starts at the pointer");
+    let click = p(0, -2_540_000);
+    let first = preview_where(&mut h, click, |_| true);
+    let join = p(0, click.y_nm + pitch(&h));
+    assert_eq!(first["centerline"], json!([join, click]), "the pair joins one stub before the pointer and ends there");
     assert_eq!(first.get("start_converge"), None, "the command chooses until / does");
     let at_pads = turns_at_pad(h.state().views.active.board.tracks.pair.preview_tracks().unwrap()[0]);
 
     h.key_press(Key::Slash);
     h.run();
     let other = if at_pads { "pair" } else { "pads" };
-    preview_where(&mut h, join, |request| request["start_converge"] == other);
+    preview_where(&mut h, click, |request| request["start_converge"] == other);
     let tracks = h.state().views.active.board.tracks.pair.preview_tracks().unwrap();
     assert_ne!(turns_at_pad(tracks[0]), at_pads, "/ moved where they converge: {tracks:?}");
     h.key_press(Key::Slash);
     h.run();
     let back = if at_pads { "pads" } else { "pair" };
-    preview_where(&mut h, join, |request| request["start_converge"] == back);
+    preview_where(&mut h, click, |request| request["start_converge"] == back);
 
-    click_board(&mut h, join);
+    click_board(&mut h, click);
     assert_eq!(h.state().message, None);
     let pair = &h.state().views.active.board.tracks.pair;
     assert!(pair.joined());
-    let stub = p(0, join.y_nm - pitch(&h));
     let pair = &h.state().views.active.board.tracks.pair;
-    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()), "the join comes with one pitch of the pair");
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, click].as_slice()), "the pair ends at the click, one pitch after the join");
     let posture = |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.pair.requested().map(|request| request["centerline"].clone());
     let right = p(PITCH / 2, -5_080_000);
     let before = preview_where(&mut h, right, |request| request["centerline"][0] == json!(join));
@@ -313,6 +314,75 @@ fn the_first_click_fixes_the_join_and_slash_switches_where_the_tracks_converge()
     h.key_press(Key::Backspace);
     h.run();
     assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0)].as_slice()), "Backspace takes the join and its stub");
+}
+
+#[test]
+fn undo_rebuilds_pair_preview_ink_before_rehover() {
+    let mut h = pair_board(true);
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    start_pair(&mut h);
+    let join = p(0, -1_270_000);
+    hover_until_previewed(&mut h, join);
+    click_board(&mut h, join);
+    let fixed = |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.pair.fixed_tracks().map(|paths| paths.map(<[Point]>::to_vec));
+    let stub_paths = fixed(&h).unwrap();
+    let next = p(0, -2_540_000);
+    hover_until_previewed(&mut h, next);
+    click_board(&mut h, next);
+    let extended = fixed(&h).unwrap();
+    assert_ne!(extended, stub_paths);
+    h.key_press(Key::Backspace);
+    h.run();
+    hover_until_previewed(&mut h, next);
+    assert_eq!(fixed(&h), Some(stub_paths));
+    assert_eq!(h.state().views.active.board.tracks.pair.preview_tracks().unwrap().map(<[Point]>::to_vec), extended);
+    h.key_press(Key::Backspace);
+    h.run();
+    hover_until_previewed(&mut h, join);
+    assert_eq!(fixed(&h), None, "the re-hovered join must hatch from the pads");
+}
+
+/// User report on 0.3.0: the first click fixed the join there and the coupled stub ran on one
+/// pitch past it, so the placed pair ended beyond the click. The preview and the placed pair now
+/// end at the click, with the join one stub before it.
+#[test]
+fn the_pair_ends_at_the_clicked_join() {
+    let mut h = pair_board(true);
+    start_pair(&mut h);
+    let click = p(0, -3_810_000);
+    preview_where(&mut h, click, |request| request["centerline"].as_array().and_then(|line| line.last()) == Some(&json!(click)));
+    let [positive, negative] = h.state().views.active.board.tracks.pair.preview_tracks().unwrap().map(<[Point]>::to_vec);
+    for point in positive.iter().chain(&negative) {
+        assert!(point.y_nm >= click.y_nm, "the preview runs past the pointer to {point:?}");
+    }
+    click_board(&mut h, click);
+    assert_eq!(h.state().message, None);
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), p(0, click.y_nm + pitch(&h)), click].as_slice()), "the pair ends at the click");
+}
+
+/// User report on 0.3.0: with Offset on, a pointer a little beside the pair's line planned a
+/// sideways step whose bends did not fit before it, and the preview ran on past the pointer until
+/// they did. Now no centerline vertex lies farther along the run than the pointer, sharp or
+/// rounded; a step without room waits on the pair's line.
+#[test]
+fn an_offset_pair_preview_never_runs_past_the_pointer() {
+    let mut h = pair_board(true);
+    assert!(h.state_mut().views.active.camera.set_snap_nm(127_000));
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -2_540_000));
+    assert_eq!(h.state().message, None);
+    h.key_press(Key::O);
+    h.run();
+    for radius in [0, 500_000] {
+        h.state_mut().views.active.board.tracks.pair.select(crate::board_tracks::pair::Size::Radius, radius).unwrap();
+        for pointer in [p(127_000, -2_794_000), p(-127_000, -3_048_000), p(254_000, -3_302_000), p(1_270_000, -3_175_000), p(381_000, -6_350_000)] {
+            let before = h.state().views.active.board.tracks.pair.requested().cloned();
+            let request = preview_where(&mut h, pointer, |request| Some(request) != before.as_ref());
+            let line: Vec<Point> = serde_json::from_value(request["centerline"].clone()).unwrap();
+            assert!(line.iter().all(|point| point.y_nm >= pointer.y_nm), "radius {radius}: past the pointer {pointer:?}: {request}");
+        }
+    }
 }
 
 /// Escape drops an unfinished pair route without editing and keeps the tool armed; a second
@@ -328,7 +398,7 @@ fn escape_drops_the_pair_route_without_editing() {
     }
     h.key_press(Key::Backspace);
     h.run();
-    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0), p(0, -1_270_000), stub(&h), p(0, -2_540_000)].as_slice()));
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0), join(&h), p(0, -1_270_000), p(0, -2_540_000)].as_slice()));
     h.key_press(Key::Escape);
     h.run();
     let pair = &h.state().views.active.board.tracks.pair;
@@ -379,7 +449,7 @@ fn pair_commit_equals_the_mcp_route_pair_result() {
     let params = json!({
         "pair": project.differential_pairs()[0].id,
         "layer": h.state().views.active.board.active_layer,
-        "centerline": [p(0, -1_270_000), stub(&h), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, -1_650_000), p(PITCH, -1_200_000)],
+        "centerline": [join(&h), p(0, -1_270_000), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, -1_650_000), p(PITCH, -1_200_000)],
         "width_nm": width, "gap_nm": gap,
         "start_positive": {"footprint":left,"pad":"2"}, "start_negative": {"footprint":left,"pad":"1"},
         "end_positive": {"footprint":right,"pad":"1"}, "end_negative": {"footprint":right,"pad":"2"},
@@ -741,11 +811,11 @@ fn v_switches_the_pair_through_via_pairs_like_the_command() {
     let revision = h.state().session.revision();
     start_pair(&mut h);
     click_board(&mut h, p(0, -1_270_000));
-    let stub = stub(&h);
+    let join = join(&h);
     click_board(&mut h, p(0, -2_540_000));
     via_pair_at(&mut h, p(2_540_000, -2_540_000));
     let pair = &h.state().views.active.board.tracks.pair;
-    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), p(0, -1_270_000), stub, p(0, -2_540_000), p(2_540_000, -2_540_000)].as_slice()));
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, p(0, -1_270_000), p(0, -2_540_000), p(2_540_000, -2_540_000)].as_slice()));
     assert_eq!(pair.layer_changes(), Some([(4, bottom.clone())].as_slice()));
     assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()), "the view follows the via pair");
 
@@ -753,7 +823,7 @@ fn v_switches_the_pair_through_via_pairs_like_the_command() {
     h.key_press(Key::Backspace);
     h.run();
     let pair = &h.state().views.active.board.tracks.pair;
-    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), p(0, -1_270_000), stub, p(0, -2_540_000)].as_slice()));
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, p(0, -1_270_000), p(0, -2_540_000)].as_slice()));
     assert!(pair.layer_changes().is_some_and(<[_]>::is_empty), "the via pair went with its vertex");
     assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(top.as_str()));
 
@@ -806,17 +876,17 @@ fn a_pair_starts_cleanly_from_pads_off_a_fine_grid() {
     let up = p(origin.x_nm, origin.y_nm - 2_540_000);
     click_board(&mut h, up);
     assert_eq!(h.state().message, None);
-    let stub = p(up.x_nm, up.y_nm - pitch(&h));
+    let join = p(up.x_nm, up.y_nm + pitch(&h));
     assert_eq!(
         h.state().views.active.board.tracks.pair.fixed_centerline(),
-        Some([origin, up, stub].as_slice()),
-        "the join is on the midpoint's grid"
+        Some([origin, join, up].as_slice()),
+        "the pair ends at the click, on the midpoint's grid"
     );
     let right = p(origin.x_nm + 5_080_000, up.y_nm);
     hover_until_previewed(&mut h, right);
     let request = h.state().views.active.board.tracks.pair.requested().unwrap().clone();
     let line = request["centerline"].as_array().unwrap();
-    assert_eq!(line[..2], [json!(up), json!(stub)], "the first click fixed where the pair joins");
+    assert_eq!(line[..2], [json!(join), json!(up)], "the first click fixed where the pair joins");
     assert_eq!(line.last(), Some(&json!(right)));
 }
 
@@ -862,7 +932,7 @@ fn pair_route_keys_work_while_ctrl_bypasses_the_grid() {
     }
     h.key_press_modifiers(Modifiers::CTRL, Key::Backspace);
     h.run();
-    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0), p(0, -1_270_000), stub(&h), p(0, -2_540_000)].as_slice()));
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0), join(&h), p(0, -1_270_000), p(0, -2_540_000)].as_slice()));
     h.key_press_modifiers(Modifiers::CTRL, Key::Escape);
     h.run();
     let pair = &h.state().views.active.board.tracks.pair;
@@ -973,9 +1043,9 @@ fn v_on_the_join_stub_puts_the_via_pair_on_its_end() {
     let mut h = pair_board(true);
     let bottom = layer_named(&h, "Bottom");
     start_pair(&mut h);
-    let join = p(0, -1_270_000);
-    click_board(&mut h, join);
-    let stub = stub(&h);
+    let stub = p(0, -1_270_000);
+    click_board(&mut h, stub);
+    let join = join(&h);
     via_pair_at(&mut h, p(0, (join.y_nm + stub.y_nm) / 2));
     let pair = &h.state().views.active.board.tracks.pair;
     assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()));

@@ -4,11 +4,31 @@ use crate::library::parts::{ManufacturerPart, PartDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Revision {
     key: Key,
     body: Value,
+}
+
+impl<'de> Deserialize<'de> for Revision {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawRevision<'a> {
+            key: Key,
+            #[serde(borrow)]
+            body: &'a serde_json::value::RawValue,
+        }
+
+        // Check symbol declarations before conversion to Value can hide duplicate keys.
+        let RawRevision { key, body } = RawRevision::deserialize(deserializer)?;
+        let body = if key.kind == Kind::Symbol {
+            crate::library::parse_symbol_json(body.get().as_bytes()).map_err(serde::de::Error::custom)?
+        } else {
+            serde_json::from_str(body.get()).map_err(serde::de::Error::custom)?
+        };
+        Ok(Self { key, body })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

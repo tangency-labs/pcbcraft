@@ -223,18 +223,18 @@ fn routable_with<'a>(definition: &str) -> Harness<'a, PcbApp> {
 
 /// Resolve the same command-created board at a chosen footprint pitch for routing channels.
 fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
-    routable_connected(definition, pitch_nm, &["1"])
+    routable_connected(definition, pitch_nm, &["1"], 2)
 }
 
 /// Two 0402 resistors on the routable board with two accepted nets: terminal 1 to terminal 1
 /// and terminal 2 to terminal 2, so copper can be refused for joining them.
-fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
-    routable_connected("resistor-0402", 10_160_000, &["1", "2"])
+pub(super) fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
+    routable_connected("resistor-0402", 10_160_000, &["1", "2"], 2)
 }
 
 /// The routable board, connecting each listed terminal of the first resistor to the same
 /// terminal of the second before board setup and the accepted baseline.
-fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -> Harness<'a, PcbApp> {
+fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str], layers: usize) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -259,7 +259,7 @@ fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -
         assert_eq!(h.state().message, None, "connect terminal {terminal}");
     }
     let revision = h.state().session.revision();
-    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":layers,"resolve_existing_footprints":true,"expected_revision":revision}));
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
     assert_eq!(h.state().message, None);
@@ -482,6 +482,12 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
     h.run();
     h.get_by_label(notice);
     assert!(h.query_all_by_label("PCB canvas").next().is_none());
+    // Comments need no copper, so their card still opens.
+    h.state_mut().comments.open = true;
+    h.run();
+    h.get_by_label("Add comment…");
+    h.state_mut().comments.open = false;
+    h.run();
     assert!(
         h.query_all_by_label("Exact arc records are preserved. Board display, picking and edits are unavailable until circular copper is supported.")
             .next()
@@ -1016,6 +1022,38 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
     h.run();
     assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
     assert!(tracks(&h).is_empty());
+}
+
+/// Near the horizontal line through the pad it can end on, a route's free point moves onto that line,
+/// so the last run enters the pad straight. Ctrl, Snap to grid off and points away from the line leave it alone.
+#[test]
+fn a_track_lines_up_with_its_end_pad() {
+    let mut h = routable();
+    let line = airwires(&h)[0].clone();
+    let (start, end) = (line.from.position, line.to.position);
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
+    let middle = at(&h, Point { x_nm: (start.x_nm + end.x_nm) / 2, y_nm: end.y_nm });
+    let hover = |h: &mut Harness<'_, PcbApp>, dy: f32| {
+        h.hover_at(middle + egui::vec2(0., dy));
+        h.run();
+        h.state().views.active.board.tracks.lined_up_for_test()
+    };
+    let (target, lined_up) = hover(&mut h, 5.);
+    assert_eq!((target.map(|at| at.y_nm), lined_up), (Some(end.y_nm), Some(end)));
+    let (target, lined_up) = hover(&mut h, 60.);
+    assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none());
+    h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
+    let (target, lined_up) = hover(&mut h, 5.);
+    assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none());
+    assert!(preview_ends_at(&h, copper, middle + egui::vec2(0., 5.)));
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    assert_eq!(hover(&mut h, 4.).1, Some(end));
+    h.state_mut().views.active.camera.set_snap_enabled(false);
+    let (target, lined_up) = hover(&mut h, 5.);
+    assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none(), "with Snap to grid off a free point is exact");
 }
 
 /// Held Ctrl updates the preview without pointer movement, places free vertices and vias off-grid,
@@ -2010,6 +2048,43 @@ fn preserving_preview_matches_the_committed_move() {
     for (original, moved) in before.iter().zip(tracks(&h)) {
         let drawn = preview.get(&original.id).copied().unwrap_or([original.start, original.end]);
         assert_eq!(drawn, [moved.start, moved.end], "preview and commit agree for {}", original.id);
+    }
+}
+
+#[test]
+fn via_moves_hatch_the_follower_but_not_stationary_copper() {
+    for drag in [false, true] {
+        let (mut h, _, _, far, joint) = via_track_board();
+        let control = [far, joint].map(|pt| Point { y_nm: pt.y_nm - 5_080_000, ..pt });
+        add_track(&mut h, control[0], control[1]);
+        let target = Point { x_nm: 6_350_000, y_nm: -5_080_000 };
+        if drag {
+            hold_drag(&mut h, joint, target);
+        } else {
+            let grab = at(&h, joint);
+            click_canvas_at(&mut h, grab);
+            h.hover_at(grab);
+            h.run();
+            h.key_press(Key::M);
+            h.run();
+            h.hover_at(at(&h, target));
+        }
+        h.run_steps(5);
+        assert!(stroke_between(&h, far, target));
+        h.state_mut().preferences.hatch_unconfirmed_previews = true;
+        h.run_steps(3);
+        let hatched = |a, b| {
+            let mid = at(&h, a).lerp(at(&h, b), 0.5);
+            h.output().shapes.iter().any(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01
+                        && points[0].lerp(points[1], 0.5).distance(mid) < 6.
+                }
+                _ => false,
+            })
+        };
+        assert!(hatched(far, target));
+        assert!(!hatched(control[0], control[1]));
     }
 }
 
@@ -6017,6 +6092,104 @@ fn modify_menu_merges_selected_straight_run_in_one_undo_step() {
     h.run();
     assert_eq!(h.state().message, None);
     assert_eq!(tracks(&h), segments, "one Undo restores the original segments");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Both selection forms preview the command's proposal. Only accepting publishes copper.
+#[test]
+fn fanout_canvas_reviews_pads_and_footprint_before_one_undoable_edit() {
+    use engine::board::{
+        Pad,
+        correspondence::{PadTarget, Source},
+    };
+    let mut h = routable_connected("resistor-0402", 4_000_000, &["1", "2"], 4);
+    let project = h.state().session.project().unwrap();
+    let board = project.board_target().unwrap();
+    let id = project.board_view(board).unwrap().footprints().next().unwrap().id.to_string();
+    let nets = project.inspect_net_registry().unwrap();
+    let corners = |r: i64| [(-r, -r), (r, -r), (r, r), (-r, r)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let outline = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_DRAWING, &json!({"layer":outline,"points":corners(10_000_000),"closed":true,"expected_revision":revision}));
+    for (index, name) in ["Inner 1", "Inner 2"].into_iter().enumerate() {
+        let layer = layer_named(&h, name);
+        let revision = h.state().session.revision();
+        let target = json!({"kind":"derived","anchor":nets["nets"][index]["anchor"]});
+        h.state_mut().run("pcb.add_zone", &json!({"layer":layer,"target":target,"points":corners(9_000_000),"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    // Selected reference text beside pads or the footprint hides the action; pads alone keep it.
+    {
+        let view = &mut h.state_mut().views.active;
+        view.inspection = vec![Source::Pad(PadTarget { board, pad: Pad::parse(&id, "1").unwrap().on_board(board.board) })];
+        view.board.reference.selected = Some(id.clone());
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_none());
+    }
+    h.run();
+    right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+    assert_eq!(h.state().views.active.board.reference.selected.as_deref(), Some(id.as_str()));
+    assert_eq!(h.state().views.active.inspection.len(), 1);
+    assert!(h.query_by_label("Select all").is_some());
+    assert!(h.query_by_label("Fan out to planes").is_none());
+    h.key_press(Key::Escape);
+    h.run();
+    {
+        let view = &mut h.state_mut().views.active;
+        view.inspection.clear();
+        view.board.reference.selected = Some(id.clone());
+        view.board.selection.insert(id.clone());
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_none());
+    }
+    h.run();
+    right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+    assert_eq!(h.state().views.active.board.reference.selected.as_deref(), Some(id.as_str()));
+    assert!(h.query_by_label("Select all").is_some());
+    assert!(h.query_by_label("Fan out to planes").is_none());
+    h.key_press(Key::Escape);
+    h.run();
+    {
+        let view = &mut h.state_mut().views.active;
+        view.board.reference.selected = None;
+        view.board.selection.clear();
+        view.inspection = vec![Source::Pad(PadTarget { board, pad: Pad::parse(&id, "1").unwrap().on_board(board.board) })];
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_some());
+        view.inspection.clear();
+    }
+    for button in ["Cancel", "Apply"] {
+        let view = &mut h.state_mut().views.active;
+        let mut params = json!({"board":board.board,"expected_revision":revision,"dry_run":true});
+        if button == "Cancel" {
+            view.inspection =
+                ["2", "1"].map(|number| Source::Pad(PadTarget { board, pad: Pad::parse(&id, number).unwrap().on_board(board.board) })).to_vec();
+            params["pads"] = json!([{"footprint":id,"pad":"2"},{"footprint":id,"pad":"1"}]);
+        } else {
+            view.inspection.clear();
+            view.board.selection.insert(id.clone());
+            params["footprint"] = json!(id);
+        }
+        let result = h.state_mut().session.execute(engine::FANOUT_PADS, &params).unwrap();
+        let hash = result["fanout"]["proposal_hash"].as_str().unwrap();
+        assert_eq!(result["fanout"]["fanned"].as_array().unwrap().len(), 2, "{result}");
+        h.run();
+        right_click_route(&mut h, Point { x_nm: 0, y_nm: 0 });
+        click(&mut h, "Fan out to planes");
+        h.run_steps(100);
+        assert!(h.query_by_label(&format!("Proposal: {hash}")).is_some());
+        assert_eq!(h.state().session.revision(), revision);
+        click(&mut h, button);
+        h.run_steps(100);
+        assert!(matches!(h.state().dialog, Dialog::None));
+        if button == "Cancel" {
+            assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        }
+    }
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(tracks(&h).len(), 2);
+    assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().vias().len(), 2);
+    h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 

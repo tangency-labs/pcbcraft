@@ -495,9 +495,26 @@ impl PcbApp {
             self.views.active.schematic.clipboard.paste = None;
             return false;
         };
-        let (candidate, selection, block, error) = match preview.at(at, placement.options.quarter_turns) {
-            Ok(p) => (p, preview.selection().clone(), preview.sheet_symbol(), None),
-            Err(error) => (std::sync::Arc::new(project.clone()), Default::default(), None, Some(error.to_string())),
+        let (candidate, selection, block, preview_hierarchy, error) = match preview.at(at, placement.options.quarter_turns) {
+            Ok(p) => {
+                let mut pasted = std::collections::BTreeSet::new();
+                if self.preferences.hatch_unconfirmed_previews {
+                    let existing_labels: std::collections::BTreeSet<u64> = project.hierarchical_labels().iter().map(|l| l.id).collect();
+                    let existing_sheets: std::collections::BTreeSet<u64> = project.sheet_symbols().iter().map(|s| s.id).collect();
+                    for label in p.hierarchical_labels() {
+                        if !existing_labels.contains(&label.id) {
+                            pasted.insert((crate::hierarchy::Kind::Label, label.id));
+                        }
+                    }
+                    for sheet in p.sheet_symbols() {
+                        if !existing_sheets.contains(&sheet.id) {
+                            pasted.insert((crate::hierarchy::Kind::Sheet, sheet.id));
+                        }
+                    }
+                }
+                (p, preview.selection().clone(), preview.sheet_symbol(), pasted, None)
+            }
+            Err(error) => (std::sync::Arc::new(project.clone()), Default::default(), None, Default::default(), Some(error.to_string())),
         };
         let sources = self.views.active.source_labels(&candidate);
         crate::schematic_canvas::show(
@@ -532,6 +549,8 @@ impl PcbApp {
             None,
             &self.keymap,
             None,
+            true,
+            &preview_hierarchy,
         );
         if input_enabled && pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);

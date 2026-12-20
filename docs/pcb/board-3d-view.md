@@ -1,14 +1,28 @@
 # 3D board views and headless snapshots
 
-The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
-renders the substrate, copper, solder mask, silkscreen and bound STEP components on
-`solidcraft_viewport::{Camera, StandardView}`. `pcbcraft-cli snapshot` and
+The [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
+renders the substrate, copper, solder mask and silkscreen in the browser and on
+desktop. Both viewers render embedded STEP components. `pcbcraft-cli snapshot` and
 headless MCP `pcb.render_snapshot` use the bare board surfaces and CPU software
 rasterizer (`crates/app/src/render_workspace/`) without a window or GPU. They
 read the project without editing its native files, adding undo steps or changing
 its revision.
 
 ## Component models
+
+The browser shows the board first, then adds components. When you change
+layer visibility, a worker reuses unchanged board geometry from the current
+project snapshot. It releases that snapshot after a minute of inactivity.
+
+PCBcraft stores up to 64 MiB of component triangles in the browser's
+IndexedDB for repeat visits. The cache uses the embedded file's content
+hash, so a changed model gets a new mesh. Clearing site data removes the
+cache. If browser storage is unavailable, the viewer still builds meshes
+from embedded files. Up to two workers process missing meshes in parallel.
+
+The browser skips external links, individual files over 16 MiB and models
+exceeding the preview triangle budget. If the STEP worker fails, the bare
+board remains available.
 
 The desktop preview and ray tracer use the same neutral-shaded component
 geometry. **Visibility filters → Components** starts enabled. Each occurrence
