@@ -2506,6 +2506,7 @@ impl PcbApp {
         };
         let mut grid_changed = false;
         let mut unit = self.preferences.units;
+        let message_unit = unit;
         let pointer = self.pointer.filter(|_| grid_view.is_some());
         let units_shortcut = self.keymap.display_or_empty(keymap::VIEW_SWITCH_UNITS);
         let mut board_status =
@@ -2600,7 +2601,7 @@ impl PcbApp {
                     if self.views.active.board.dimension.offered(&message) {
                         add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
                     }
-                    ui.label(shell::error(status_text::in_units(&message, unit)));
+                    ui.label(shell::error(status_text::in_units(&message, message_unit)));
                     if let Some(notice) = &self.file_notice {
                         ui.label(dim(notice.as_str()));
                     }
