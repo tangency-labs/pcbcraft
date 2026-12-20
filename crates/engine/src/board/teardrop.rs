@@ -195,6 +195,9 @@ impl ViaTeardrop {
         let vias = board.vias();
         let track = &tracks[tracks.binary_search_by_key(&self.track, |track| track.id).map_err(|_| Error::MissingTrack)?];
         let via = &vias[vias.binary_search_by_key(&self.via, |via| via.id).map_err(|_| Error::MissingVia)?];
+        if !via.reaches(track.layer) {
+            return Err(Error::NotCentered);
+        }
         let outer = if track.start == via.at {
             track.end
         } else if track.end == via.at {

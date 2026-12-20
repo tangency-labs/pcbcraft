@@ -136,6 +136,14 @@ impl BoardView<'_> {
     pub fn via_protection(self, via: &Via) -> Option<ViaProtection> {
         via.protection.or(self.project().board.via_protection)
     }
+
+    /// Whether `via` reaches the board's front face, or its back face with `bottom`. Without a
+    /// board setup every via goes through.
+    pub fn via_on_face(self, via: &Via, bottom: bool) -> bool {
+        let Some(setup) = self.setup() else { return true };
+        let layer = if bottom { setup.copper_stack().last() } else { setup.copper_stack().next() };
+        layer.is_none_or(|layer| via.reaches(layer.layer))
+    }
 }
 
 impl Session {

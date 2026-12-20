@@ -126,6 +126,10 @@ impl Kind {
             | Self::TrackWidth
             | Self::ViaDiameter
             | Self::ViaDrill
+            | Self::PlatedDrill
+            | Self::PlatedSlotWidth
+            | Self::NonPlatedDrill
+            | Self::NonPlatedSlotWidth
             | Self::AnnularRing
             | Self::HoleToHole
             | Self::HoleToCopper
@@ -164,6 +168,10 @@ impl Kind {
                 | Self::TrackWidth
                 | Self::ViaDiameter
                 | Self::ViaDrill
+                | Self::PlatedDrill
+                | Self::PlatedSlotWidth
+                | Self::NonPlatedDrill
+                | Self::NonPlatedSlotWidth
                 | Self::AnnularRing
                 | Self::HoleToHole
                 | Self::HoleToCopper
@@ -233,6 +241,13 @@ impl Waiver {
         let slack = if self.kind == Kind::ThermalSpokes { 0 } else { TOLERANCE_NM };
         match (self.measure, finding.measure) {
             (Some(accepted), Some(now)) if accepted.limit != now.limit || accepted.gap_limit != now.gap_limit => Err(Stale::LimitChanged),
+            // A minimum and maximum can have the same numeric limit and absolute miss.
+            (Some(accepted), Some(now))
+                if matches!(self.kind, Kind::PlatedDrill | Kind::PlatedSlotWidth | Kind::NonPlatedDrill | Kind::NonPlatedSlotWidth)
+                    && accepted.value.cmp(&accepted.limit) != now.value.cmp(&now.limit) =>
+            {
+                Err(Stale::LimitChanged)
+            }
             (Some(accepted), Some(now)) if now.crosses && !accepted.crosses => Err(Stale::Worse),
             (Some(accepted), Some(now)) if now.miss() > accepted.miss().saturating_add(slack) => Err(Stale::Worse),
             (Some(_), Some(_)) => Ok(()),

@@ -22,7 +22,8 @@ use uuid::Uuid;
 /// What an import may do beyond adding and changing records.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Options {
-    /// Remove classes and scoped rules the file does not have, in the sections the file has.
+    /// Remove classes and scoped rules the file does not have, in the sections the file has. A
+    /// scoped rule that limits something also needs `apply_looser_limits`.
     pub remove_missing: bool,
     /// Apply limits that are looser than the project's instead of keeping the project's.
     pub apply_looser_limits: bool,
@@ -111,6 +112,7 @@ pub(super) fn plan(project: &Project, target: BoardTarget, set: &RuleSet, option
     let file_classes = set.net_classes.as_deref().unwrap_or_default();
     let matched = match_classes(&catalog.definitions, file_classes, &mut unresolved);
     let mut references = References {
+        project,
         source_board: set.source_board,
         target_board: target.board,
         in_file: file_classes.iter().map(|class| class.id).collect(),
@@ -217,6 +219,7 @@ fn map_rules(current: &[Arc<Rule>], file: &[ScopedRule]) -> Vec<MappingEntry> {
 
 /// Translates the file's IDs to the project's and collects the ones without a match.
 struct References<'a> {
+    project: &'a Project,
     source_board: Uuid,
     target_board: Uuid,
     /// Classes the file lists, matched or not.
@@ -290,7 +293,20 @@ impl References<'_> {
         let net_classes = rule.scope.net_classes.as_ref().map(|classes| {
             classes.iter().filter_map(|&class| self.reference(class, Section::ScopedRules, Some(&rule.name), "scope.net_classes")).collect()
         });
-        let mut scope = Scope { boards, net_classes };
+        // Unlike boards and classes, nets are never remapped by position or name.
+        for &net in rule.scope.nets.iter().flatten() {
+            let record = self.project.net_registry.canonical_record(net);
+            if !record.is_some_and(|record| matches!(record.state, crate::nets::State::Active {})) {
+                self.unresolved.push(Unresolved {
+                    section: Section::ScopedRules,
+                    name: Some(rule.name.clone()),
+                    field: "scope.nets",
+                    reference: net,
+                    message: format!("Design rule \"{}\" needs net {net}, which is missing or inactive in this project.", rule.name),
+                });
+            }
+        }
+        let mut scope = Scope { boards, net_classes, nets: rule.scope.nets.clone() };
         scope.normalize();
         ScopedRule { scope, ..rule.clone() }
     }
@@ -340,7 +356,8 @@ fn merge_classes(
     Ok(next)
 }
 
-/// Combine the scoped rule lists as [`merge_classes`] combines classes.
+/// Combine the scoped rule lists as [`merge_classes`] combines classes, except that a missing rule
+/// that limits something is removed only with `loosen`.
 fn merge_rules(
     current: &[Arc<Rule>],
     file: &[ScopedRule],
@@ -351,11 +368,14 @@ fn merge_rules(
     let mut proposed: BTreeMap<Uuid, &ScopedRule> = file.iter().map(|rule| (rule.id, rule)).collect();
     let mut next = Vec::with_capacity(current.len().max(file.len()));
     for rule in current {
-        let mut record = Recorder { rows: &mut *rows, section: Section::ScopedRules, name: Some(&rule.name), id: rule.id, loosen };
+        let record = Recorder { rows: &mut *rows, section: Section::ScopedRules, name: Some(&rule.name), id: rule.id, loosen };
         match proposed.remove(&rule.id) {
             Some(file) => next.push(Arc::new(merge::rule(record, rule, file)?)),
-            None if remove_missing => record.push(Change::Removed, None, json!(ScopedRule::of(rule)), Value::Null, None),
-            None => next.push(Arc::clone(rule)),
+            None => {
+                if !remove_missing || merge::keep_missing_rule(record, rule) {
+                    next.push(Arc::clone(rule));
+                }
+            }
         }
     }
     for rule in proposed.into_values() {

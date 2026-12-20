@@ -6,8 +6,8 @@
 
 use super::{BoardRules, ClassRules, ScopedRule};
 use crate::{
-    board::rules::{HOLE_FIELDS, MASK_FIELDS, ParallelRun, Settings, Values},
-    design_rules::Rule,
+    board::rules::{Field, HOLE_FIELDS, MASK_FIELDS, ParallelRun, Settings, Values},
+    design_rules::{Enabled, Rule, Scope},
     net_classes::{Definition, Property},
 };
 use serde::Serialize;
@@ -58,7 +58,7 @@ pub struct Row {
     pub before: Value,
     /// The project's value after the import; null when there is none.
     pub after: Value,
-    /// Why a limit stays, or another note a person needs.
+    /// Why a limit stays or gets looser, or another note a person needs.
     pub reason: Option<String>,
 }
 
@@ -95,26 +95,25 @@ impl Recorder<'_> {
     }
 
     /// The limit the project ends up with. A saved one stays when the file leaves it out, lowers
-    /// a minimum or raises a maximum, unless looser limits are applied.
+    /// a minimum or raises a maximum, unless looser limits are applied. Either row says why.
     fn limit(&mut self, field: &str, maximum: bool, before: Option<i64>, after: Option<i64>) -> Option<i64> {
         if before == after {
             return before;
         }
-        if let Some(limit) = before
-            && !self.loosen
-            && after.is_none_or(|value| if maximum { value > limit } else { value < limit })
-        {
-            let reason = after.map_or_else(|| "The file does not set this limit.".to_owned(), |value| format!("The file's {value} nm is looser."));
-            self.push(Change::Kept, Some(field), json!(limit), json!(limit), Some(reason));
+        let looser = before.is_some_and(|limit| after.is_none_or(|value| if maximum { value > limit } else { value < limit }));
+        let reason =
+            looser.then(|| after.map_or_else(|| "The file does not set this limit.".to_owned(), |value| format!("The file's {value} nm is looser.")));
+        if looser && !self.loosen {
+            self.push(Change::Kept, Some(field), json!(before), json!(before), reason);
             return before;
         }
-        self.push(Change::Changed, Some(field), json!(before), json!(after), None);
+        self.push(Change::Changed, Some(field), json!(before), json!(after), reason);
         after
     }
 }
 
 /// Whether `after` is less strict than `before` as a limit on `property`.
-fn is_looser(property: Property, before: i64, after: i64) -> bool {
+fn is_looser(property: Field, before: i64, after: i64) -> bool {
     if property.is_maximum() { after > before } else { after < before }
 }
 
@@ -125,7 +124,7 @@ pub(super) fn board(mut record: Recorder, current: Option<&Settings>, file: &Boa
     let Some(current) = current else {
         record.push(Change::Added, None, Value::Null, json!(file), Some("The board used the built-in defaults.".into()));
         let defaults = Values::default();
-        for property in Property::ALL.into_iter().filter(|property| !property.is_preference()) {
+        for property in Field::ALL.into_iter().filter(|property| !property.is_preference()) {
             let (before, after) = (property.value(&defaults), property.value(&file.values));
             if is_looser(property, before, after) {
                 let reason = Some("Looser than the built-in default.".into());
@@ -135,7 +134,7 @@ pub(super) fn board(mut record: Recorder, current: Option<&Settings>, file: &Boa
         return file.clone();
     };
     let mut values = file.values;
-    for property in Property::ALL {
+    for property in Field::ALL {
         let (before, after) = (property.value(&current.values), property.value(&file.values));
         if property.is_preference() {
             record.field(property.as_str(), &before, &after);
@@ -182,6 +181,7 @@ fn covers(stricter: &ParallelRun, looser: &ParallelRun) -> bool {
 /// that stays covers it. Saved limits keep their order, with new ones after them.
 fn parallel_runs(record: &mut Recorder, current: &[ParallelRun], file: &[ParallelRun]) -> Vec<ParallelRun> {
     const FIELD: Option<&str> = Some("parallel_runs");
+    let loosened = || "No limit in the file is as strict.".to_owned();
     let mut result = Vec::with_capacity(current.len().max(file.len()));
     let (mut kept, mut replaced) = (Vec::new(), Vec::new());
     for run in current {
@@ -190,7 +190,7 @@ fn parallel_runs(record: &mut Recorder, current: &[ParallelRun], file: &[Paralle
         } else if record.loosen || file.iter().any(|new| covers(new, run)) {
             replaced.push(*run);
         } else {
-            record.push(Change::Kept, FIELD, json!(run), json!(run), Some("No limit in the file is as strict.".into()));
+            record.push(Change::Kept, FIELD, json!(run), json!(run), Some(loosened()));
             result.push(*run);
             kept.push(*run);
         }
@@ -202,15 +202,16 @@ fn parallel_runs(record: &mut Recorder, current: &[ParallelRun], file: &[Paralle
         match replaced.iter().position(|run| same_pair(run, new)) {
             Some(index) => {
                 let before = replaced.remove(index);
-                record.push(Change::Changed, FIELD, json!(before), json!(new), None);
+                let reason = (!file.iter().any(|new| covers(new, &before))).then(loosened);
+                record.push(Change::Changed, FIELD, json!(before), json!(new), reason);
             }
             None => record.push(Change::Added, FIELD, Value::Null, json!(new), None),
         }
         result.push(*new);
     }
     for run in replaced {
-        let reason = file.iter().any(|new| covers(new, &run)).then(|| "A limit in the file covers it.".to_owned());
-        record.push(Change::Removed, FIELD, json!(run), Value::Null, reason);
+        let reason = if file.iter().any(|new| covers(new, &run)) { "A limit in the file covers it.".to_owned() } else { loosened() };
+        record.push(Change::Removed, FIELD, json!(run), Value::Null, Some(reason));
     }
     result
 }
@@ -248,28 +249,100 @@ pub(super) fn class(mut record: Recorder, current: &Definition, file: &ClassRule
     Ok(next)
 }
 
-/// Replace one scoped rule with the file's version of it, listing each changed field. A value that
-/// loosens the rule is taken too, but its row says so.
+/// Whether a scoped rule limits anything: preferred sizes and switched-off rules do not.
+fn is_limit(rule: &Rule) -> bool {
+    !rule.kind.is_preference() && (rule.enabled.live || rule.enabled.full)
+}
+
+/// Whether `wider` selects every ID `narrower` does. A missing term selects all of them.
+fn covers_ids(wider: Option<&Vec<Uuid>>, narrower: Option<&Vec<Uuid>>) -> bool {
+    match (wider, narrower) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(wider), Some(narrower)) => narrower.iter().all(|id| wider.contains(id)),
+    }
+}
+
+/// Whether `wider` applies to every object `narrower` applies to.
+fn covers_scope(wider: &Scope, narrower: &Scope) -> bool {
+    covers_ids(wider.boards.as_ref(), narrower.boards.as_ref())
+        && covers_ids(wider.net_classes.as_ref(), narrower.net_classes.as_ref())
+        && covers_ids(wider.nets.as_ref(), narrower.nets.as_ref())
+}
+
+/// Combine one scoped rule with the file's version of it, listing each changed field. A rule that
+/// limits something keeps its kind, and the value, scope and checks the file would loosen, unless
+/// looser limits are applied; then the row of each such change says what gets looser. A `kept` row
+/// for the checks ends at the checks that will be on, which can include one the file adds. Each rule is compared with its own earlier version only, so a new
+/// priority or another rule can still change which rule an object gets.
 ///
 /// # Errors
 ///
 /// Fails when the rule has used up its revision numbers.
 pub(super) fn rule(mut record: Recorder, current: &Rule, file: &ScopedRule) -> Result<Rule, String> {
+    let limits = is_limit(current);
+    let keep = limits && !record.loosen;
+    let mut draft = file.draft();
+    let other_kind = (limits && current.kind != file.kind).then(|| format!("The file's rule sets {} instead.", file.kind.as_str()));
+    if keep && other_kind.is_some() {
+        // The file's value and scope belong to another limit, so none of it fits this rule.
+        record.push(Change::Kept, Some("kind"), json!(current.kind), json!(current.kind), other_kind);
+        return Ok(current.clone());
+    }
     record.field("name", &current.name, &file.name);
-    record.field("kind", &current.kind, &file.kind);
-    record.field("scope", &current.scope, &file.scope);
-    if current.value_nm != file.value_nm {
-        let (before, after) = (current.value_nm, file.value_nm);
-        let looser = current.kind == file.kind && !file.kind.is_preference() && is_looser(file.kind, before, after);
-        let reason = looser.then(|| "Looser than the project's rule.".to_owned());
-        record.push(Change::Changed, Some("value_nm"), json!(before), json!(after), reason);
+    let same_kind = current.kind == file.kind;
+    if !same_kind {
+        record.push(Change::Changed, Some("kind"), json!(current.kind), json!(file.kind), other_kind);
+    }
+    if limits && !covers_scope(&file.scope, &current.scope) {
+        let reason = Some("The file's rule does not apply to everything this one does.".to_owned());
+        if keep {
+            record.push(Change::Kept, Some("scope"), json!(current.scope), json!(current.scope), reason);
+            draft.scope = current.scope.clone();
+        } else {
+            record.push(Change::Changed, Some("scope"), json!(current.scope), json!(file.scope), reason);
+        }
+    } else {
+        record.field("scope", &current.scope, &file.scope);
+    }
+    if limits && same_kind {
+        let value = record.limit("value_nm", file.kind.is_maximum(), Some(current.value_nm), Some(file.value_nm));
+        draft.value_nm = value.unwrap_or(current.value_nm);
+    } else {
+        record.field("value_nm", &current.value_nm, &file.value_nm);
     }
     record.field("priority", &current.priority, &file.priority);
-    record.field("enabled", &current.enabled, &file.enabled);
-    let draft = file.draft();
+    let checks = Enabled { live: current.enabled.live || file.enabled.live, full: current.enabled.full || file.enabled.full };
+    if limits && checks != file.enabled {
+        let reason = Some("The file switches off a check of this rule.".to_owned());
+        if keep {
+            record.field("enabled", &current.enabled, &checks);
+            record.push(Change::Kept, Some("enabled"), json!(current.enabled), json!(checks), reason);
+            draft.enabled = checks;
+        } else {
+            record.push(Change::Changed, Some("enabled"), json!(current.enabled), json!(file.enabled), reason);
+        }
+    } else {
+        record.field("enabled", &current.enabled, &file.enabled);
+    }
     if current.draft() == draft {
         return Ok(current.clone());
     }
     let revision = current.revision.checked_add(1).ok_or_else(|| format!("Design rule \"{}\" has no revisions left.", current.name))?;
     Ok(Rule::from_draft(current.id, revision, draft))
+}
+
+/// Decide about a scoped rule the file does not have, when missing rules are to be removed.
+/// Returns whether it stays: one that limits something does, unless looser limits are applied. Only
+/// the row of a rule that limits something gives a reason.
+pub(super) fn keep_missing_rule(mut record: Recorder, current: &Rule) -> bool {
+    let rule = json!(ScopedRule::of(current));
+    let keep = is_limit(current) && !record.loosen;
+    if keep {
+        record.push(Change::Kept, None, rule.clone(), rule, Some("The file does not have this rule.".into()));
+    } else {
+        let reason = is_limit(current).then(|| "The file does not have this rule.".to_owned());
+        record.push(Change::Removed, None, rule, Value::Null, reason);
+    }
+    keep
 }

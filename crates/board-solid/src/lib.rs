@@ -244,10 +244,11 @@ fn board_profile(board: BoardView<'_>, profile: Profile) -> Result<(Thickness, V
     Ok((thickness, outline, round_drills(board)))
 }
 
-/// Round openings shared by exact solids, display meshes and measurements, before tessellation.
+/// Round openings shared by exact solids and display meshes, before tessellation.
 /// Centres are in board/1 XY nanometres; the top surface is at Z = 0. Slots are not round drills.
+/// Holes of blind and buried vias are left out, since they don't go through the board.
 pub fn round_drills(board: BoardView<'_>) -> Vec<RoundDrill> {
-    let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
+    let vias = board.vias().iter().filter(|via| via.span.is_none()).map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
     let footprints = board.footprints().flat_map(|footprint| {
         let pads = footprint.pads.into_iter().filter_map(|pad| Some(RoundDrill { center: board1_point(pad.center), diameter_nm: pad.drill_nm? }));
         let holes =

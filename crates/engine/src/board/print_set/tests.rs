@@ -11,7 +11,7 @@ use crate::{
 };
 
 const ID: Uuid = Uuid::from_u128(0x51);
-const FORMAT: &str = "pcbcraft-project/84";
+const FORMAT: &str = "pcbcraft-project/86";
 /// PDF points per board millimetre at 1:1.
 const POINTS_PER_MM: f64 = 72. / 25.4;
 /// The A4 landscape drawing area: the paper less 36 pt margins and the 104 pt title block with
@@ -558,7 +558,7 @@ fn stored_set_round_trips_and_undo_restores_previous_bytes() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), empty);
 }
 
-/// Only project/84 stores print sets, and it requires a nonempty, valid list for the registered
+/// Only project/86 stores print sets, and it requires a nonempty, valid list for the registered
 /// board; page references stay optional in it.
 #[test]
 fn print_set_envelope_is_required_and_checked() {
@@ -575,7 +575,7 @@ fn print_set_envelope_is_required_and_checked() {
             entry["format"] = json!("pcbcraft-project/78");
             entry["page_references"] = json!({"limit":5});
         }),
-        "print_sets require pcbcraft-project/84",
+        "print_sets require pcbcraft-project/86",
     );
     refused(replace_entry(&saved, |entry| drop(entry.as_object_mut().unwrap().remove("print_sets"))), "requires a nonempty print_sets list");
     refused(replace_entry(&saved, |entry| entry["print_sets"] = json!([])), "requires a nonempty print_sets list");
