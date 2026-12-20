@@ -183,9 +183,11 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
         changed |= controls::checkbox(ui, &mut draft.content.assembly_layers, "Gerber X3 assembly layers").changed();
         ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
     });
-    controls::named_checkbox(ui, &mut draft.neutral_net_names, "Replace Gerber net names", format!("{scope}:neutral_net_names"))
-        .on_hover_text("For this ZIP only, generate from the displayed settings. Does not rename nets in the IPC-D-356A test netlist.");
-    ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
+    ui.horizontal_wrapped(|ui| {
+        controls::named_checkbox(ui, &mut draft.neutral_net_names, "Replace Gerber net names", format!("{scope}:neutral_net_names"))
+            .on_hover_text("For this ZIP only, generate from the displayed settings. Does not rename nets in the IPC-D-356A test netlist.");
+        ui.label(shell::dim("Gerber X2 · millimeters"));
+    });
     if !crate::IN_BROWSER {
         ui.horizontal_wrapped(|ui| {
             controls::named_checkbox(ui, &mut draft.open_in_viewer, "Open in Manufacturing after an output run", format!("{scope}:open_in_viewer"));
