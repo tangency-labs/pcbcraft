@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:pcbcraft:schema:rule-set",
   "title": "PCBcraft rule set, formats 1 and 2",
-  "description": "Format 2 adds scope.nets and is used only when a rule has it. Unique record IDs, trimmed names, limits that contradict each other, references between records and the 1 MiB size limit are checked by the reader.",
+  "description": "Format 2 adds scope.nets and is used only when a rule has it. Unique record IDs, trimmed names, limits that contradict each other, references between records and the 1 MiB size limit are checked by the reader. IDs are lowercase with hyphens, as the program writes them; the reader also takes other spellings.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -188,7 +188,8 @@
               "type": "integer"
             }
           },
-          "type": "object"
+          "type": "object",
+          "minProperties": 1
         },
         "solder_mask": {
           "additionalProperties": false,
@@ -199,7 +200,8 @@
               "type": "integer"
             }
           },
-          "type": "object"
+          "type": "object",
+          "minProperties": 1
         },
         "parallel_runs": {
           "items": {

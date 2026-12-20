@@ -92,8 +92,9 @@ Lengths are whole nanometres. The values are checked as the commands above check
 
 The [JSON Schema](../schemas/rule-set.schema.json) describes the file for other programs. The reader
 also checks what a schema cannot: IDs that repeat, limits that contradict each other, and the size.
-The schema already covers the proposed `pcbcraft-rule-set/2`, which adds `scope.nets`; this version
-reads and writes only `/1`.
+The schema also covers `pcbcraft-rule-set/2`, which adds `scope.nets`. Readers that only support
+`pcbcraft-rule-set/1` refuse those files. IDs are lowercase with hyphens in the schema, as the
+program writes them.
 
 The file does not have:
 

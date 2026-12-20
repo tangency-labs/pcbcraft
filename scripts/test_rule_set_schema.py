@@ -90,6 +90,8 @@ class RuleSetSchemaTests(unittest.TestCase):
             ([*board, "values", "clearance_nm"], MISSING),
             ([*board, "values", "clearance_nm"], -1),
             ([*board, "hole_spacing"], None),
+            ([*board, "hole_spacing"], {}),
+            ([*board, "solder_mask"], {}),
             ([*board, "parallel_runs", 0, "classes"], [None]),
             ([*net_class, "revision"], 1),
             ([*net_class, "authored_intent"], {}),
@@ -116,7 +118,8 @@ class RuleSetSchemaTests(unittest.TestCase):
         values = next(option for option in board["rules"]["oneOf"] if option["type"] == "object")
         self.assertEqual(defs["board"]["properties"]["values"], values)
         for field in ("hole_spacing", "solder_mask"):
-            self.assertEqual(defs["board"]["properties"][field], board[field])
+            # A command clears these with an empty object; a file leaves them out instead.
+            self.assertEqual(defs["board"]["properties"][field], {**board[field], "minProperties": 1})
         runs, published = defs["board"]["properties"]["parallel_runs"], board["parallel_runs"]
         self.assertEqual(runs["maxItems"], published["maxItems"])
         for field in ("layers", "gap_nm", "length_nm"):
