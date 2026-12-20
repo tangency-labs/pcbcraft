@@ -589,7 +589,9 @@ fn a_scoped_rule_is_not_loosened_unless_asked() {
 
     // Switching one check off and another on keeps the first and takes the second.
     let swapped = with(&document, "/scoped_rules/0/enabled", json!({"live":true,"full":false}));
-    import(&mut session, &swapped, json!({}));
+    let review = import(&mut session, &swapped, json!({}));
+    let on = (json!("enabled"), json!({"live":false,"full":true}), json!({"live":true,"full":true}));
+    assert_eq!((rows(&review, "changed"), rows(&review, "kept")), (vec![on.clone()], vec![on]));
     let saved = &session.project().unwrap().design_rules()[0];
     assert_eq!((saved.enabled, saved.value_nm, saved.revision), (design_rules::Enabled { live: true, full: true }, 250_000, 2));
 }

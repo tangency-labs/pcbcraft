@@ -305,7 +305,7 @@ pub(super) fn rule(mut record: Recorder, current: &Rule, file: &ScopedRule) -> R
         if checks != current.enabled {
             record.field("enabled", &current.enabled, &checks);
         }
-        record.push(Change::Kept, Some("enabled"), json!(checks), json!(checks), Some("The file switches off a check of this rule.".into()));
+        record.push(Change::Kept, Some("enabled"), json!(current.enabled), json!(checks), Some("The file switches off a check of this rule.".into()));
         draft.enabled = checks;
     } else {
         record.field("enabled", &current.enabled, &file.enabled);
