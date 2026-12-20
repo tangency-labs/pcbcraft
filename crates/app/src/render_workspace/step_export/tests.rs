@@ -189,6 +189,47 @@ fn copper_is_written_per_outer_layer() {
     assert_eq!(written, expected);
 }
 
+#[test]
+fn via_teardrops_refuse_only_copper_even_without_zones() {
+    use pcbcraft_engine::board::{
+        rules::Values,
+        setup::LayerPurpose,
+        teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
+    };
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
+    let mut setup = session.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    apply(&mut session, SET_BOARD_SETUP, json!({"setup": setup}));
+    let target = session.project().unwrap().board_target().unwrap();
+    let layers = board_view(&session).layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper = layers.iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let points = [[-5, -5], [5, -5], [5, 5], [-5, 5]].map(|[x, y]| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000}));
+    apply(&mut session, pcbcraft_engine::ADD_DRAWING, json!({"layer": outline, "closed": true, "points": points}));
+    apply(&mut session, pcbcraft_engine::SET_RULES, json!({"board": target.board, "rules": Values { clearance_nm: 35_000, ..Values::default() }}));
+    apply(&mut session, pcbcraft_engine::ADD_VIA, json!({"at":{"x_nm":0,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+    apply(
+        &mut session,
+        pcbcraft_engine::ADD_TRACKS,
+        json!({"layer":copper,"width_nm":100_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":600_000,"y_nm":0}]}),
+    );
+    let board = board_view(&session);
+    assert!(board.zones().is_empty());
+    let intent = Record {
+        id: uuid::Uuid::from_u128(7),
+        via: board.vias()[0].id,
+        track: board.tracks()[0].id,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    apply(&mut session, EDIT_TEARDROPS, json!({"board":target.board,"edits":{"add":[intent],"remove":[]}}));
+    let reason = board_view(&session).require_no_teardrops().unwrap_err();
+    let error = run(&session, Options { include_copper: true, ..Options::default() }).unwrap_err();
+    assert_eq!(error, AssemblyError::Copper(reason));
+    run(&session, Options::default()).unwrap();
+}
+
 /// A board without a Board Outline is refused before anything is read, with a message that says
 /// what to draw.
 #[test]

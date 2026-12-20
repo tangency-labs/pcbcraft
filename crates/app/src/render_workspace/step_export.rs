@@ -471,7 +471,11 @@ fn copper_solids<S: Stop>(board: BoardView<'_>, thickness_nm: i64, stop: &S) -> 
     let recesses: Vec<_> = board.machined_recesses().collect();
     let slots = copper::slot_cutters(&footprints)?;
     stop.check().map_err(StopOr::Cancelled)?;
-    let (fill, _) = super::snapshot::current_fill(board);
+    board.require_no_teardrops().map_err(AssemblyError::Copper)?;
+    let (fill, pours) = super::snapshot::current_fill(board);
+    if let super::snapshot::Pours::Unavailable(reason) = pours {
+        return Err(AssemblyError::Copper(format!("zone fill failed: {reason}")).into());
+    }
     let mut solids = Vec::new();
     for side in [Side::Front, Side::Back] {
         for stratum in &setup.stackup().strata {

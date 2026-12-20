@@ -55,6 +55,8 @@ pub enum AssemblyError {
     UnknownFootprint(String),
     /// A binding names a model that was not supplied.
     UnknownModel { footprint: String, model: usize },
+    /// Requested copper cannot be represented completely.
+    Copper(String),
     /// The board solid or the STEP writer refused.
     Geometry(GeometryError),
 }
@@ -66,6 +68,7 @@ impl fmt::Display for AssemblyError {
             Self::NoFinishedThickness => f.write_str("declare the finished board thickness in Board Setup before exporting the assembly"),
             Self::UnknownFootprint(id) => write!(f, "a model is bound to {id}, which is not on the board"),
             Self::UnknownModel { footprint, model } => write!(f, "{footprint} is bound to model {model}, which was not supplied"),
+            Self::Copper(reason) => write!(f, "cannot export STEP copper: {reason}"),
             Self::Geometry(e) => fmt::Display::fmt(e, f),
         }
     }

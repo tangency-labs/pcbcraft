@@ -83,6 +83,10 @@ from the record, or the STEP reader refused one of its solids.
   rather than approximated.
 - A board whose Board Setup declares no finished thickness; bottom parts sit on
   the bottom surface, so no nominal value stands in for it.
+- With outer copper enabled, export stops if an enabled zone cannot fill or
+  the board has unsupported via teardrops. The error explains why. Intentionally
+  removed pours stay unfilled. Turn off copper to export the mechanical assembly
+  without it.
 - The CLI and MCP never replace an existing file, and refuse a destination
   inside the opened split project folder. In the editor the system Save dialog
   chooses the file and asks before replacing one.
