@@ -10,7 +10,7 @@ Copy and Cut leave design rules in the source project. Schematic fragments,
 board circuits and reusable blocks do not carry them. A project created from
 a template keeps its rules, with board selectors pointing to the copied boards.
 
-Use `rules.inspect` to find the winning rule for one dimension on one board
+Use `rules.inspect` to resolve one dimension on one board
 object. This lookup does not combine rules for pairs of objects or change
 routing and design checks; those consumers still use their existing defaults
 and class resolution.
@@ -71,7 +71,7 @@ all three terms selects objects on a listed board whose persistent net is
 listed and belongs to a listed class. A retired net's saved UUID stays in
 the scope; the rule does not silently transfer to its successors.
 
-## Finding the winner
+## Resolving a dimension
 
 ```json
 {"command":"rules.inspect","params":{"resolve":{"board":"<board UUID>",
@@ -84,9 +84,26 @@ Omit `net` for an object without a persistent net: only project and board
 rules can match. Of the enabled matches of the requested kind, the highest
 level wins: net beats class, class beats board, and board beats project.
 The most specific term determines the level, regardless of list length or
-additional terms. Within a level, the highest priority wins, then the lowest
-rule UUID. The result contains `revision`, the complete `winner` rule and its
-`level`. With no match, `winner` and `level` are both null.
+additional terms. Within a level, the highest priority wins. For each kind,
+combine the rules tied at that level and priority:
+
+- Take the largest minimum (including clearance and edge clearance). For
+  example, 0.20 mm and 0.30 mm clearances together require 0.30 mm.
+- Take the smallest maximum for via diameter and drill.
+- Preferences must agree. A preference cannot relax a hard bound.
+
+The result contains `revision`, the requested `level` and the complete `winner`
+rule. Only when several rules supply the same effective value does the lowest
+UUID choose which one to display. `contributors` lists the top-ranked inputs
+(`kind`, `id`, `revision`, `value_nm`), grouped by kind and ordered by UUID
+within each kind. It includes related inputs for reported conflicts.
+
+Check `conflicts` for incompatible requirements involving this dimension.
+Each entry names the `properties` and gives a `message`. For example, a via
+minimum above its maximum leaves both unresolved. Conflicting preferences
+are unresolved too, but a preference outside a hard limit leaves the hard
+limit in force. An unresolved dimension has a null `winner` and retains its
+`level`. With no match, both are null and both lists are empty.
 
 ## Commands
 

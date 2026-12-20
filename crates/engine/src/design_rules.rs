@@ -446,7 +446,7 @@ pub(crate) fn parse_draft(value: &Value) -> Result<Draft, String> {
 }
 
 mod resolve;
-pub use resolve::Mode;
+pub use resolve::{Conflict, Contributor, Mode, Resolution};
 pub(crate) use resolve::{parse_query, query_schema};
 
 impl Project {
@@ -511,8 +511,8 @@ impl Session {
     ///
     /// Without `resolve`, return `{revision, rules}` with the rules in ascending id order.
     /// With `resolve` (`board`, optional `net`, `kind` and `mode`), return
-    /// `{revision, winner, level}`: the winning rule from [`Project::resolve_design_rule`] and
-    /// its scope level, both null when no enabled rule of that kind and mode matches.
+    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule`].
+    /// No match gives null winner and level; an unresolved match retains its level and conflicts.
     ///
     /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
     /// for a malformed `resolve` object; `NotFound` for an unknown board or net.
@@ -520,8 +520,9 @@ impl Session {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let winner = project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?;
-            return Ok(json!({"revision":self.revision(),"winner":winner,"level":winner.map(|rule| rule.scope.level())}));
+            let mut result = json!(project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?);
+            result["revision"] = json!(self.revision());
+            return Ok(result);
         }
         Ok(json!({"revision":self.revision(),"rules":project.design_rules()}))
     }
