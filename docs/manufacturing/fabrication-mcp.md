@@ -16,8 +16,10 @@ the closed contours on the selected outline layers. Omitted open paths and unsel
 layers do not shift the output. If no outline layer is selected, the corner follows
 the board-wide profile. A configured `origin` always takes precedence for that run.
 Pass the same `configuration` to [`pcb.export_assembly`](bom-and-placement.md)
-to measure `Placement.csv` from the same corner or configured origin. Without it,
-assembly uses the board-wide placement origin.
+to measure `Placement.csv` from the same corner or configured origin, or pass a
+saved recipe's UUID as `recipe` to use that recipe's origin and selected profile
+layers; passing both is refused as `invalid_params`. With neither, assembly uses
+the board-wide placement origin.
 
 **Upgrading an existing output set:** Regenerate fabrication files and
 `Placement.csv` together. Earlier versions counted open Board Outline paths

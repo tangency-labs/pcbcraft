@@ -15,14 +15,14 @@ use pcbcraft_engine::{
 use serde_json::{Value, json};
 
 mod constraints;
-pub(super) use constraints::placement_constraints;
+pub(super) use constraints::{Outcome, placement_constraints};
 
 /// Shown in place of the distances once the project changed under the form.
 const STALE: &str = "The project changed. Cancel and open Decoupling again.";
 /// The part choice that takes the ties away.
 const NONE: &str = "none";
 
-/// One capacitor with the parts it could serve, as the form and board Properties edit it.
+/// One capacitor with the parts it could serve, as the form and Properties edit it.
 #[derive(Clone, Debug)]
 struct Capacitor {
     /// `component-N`.

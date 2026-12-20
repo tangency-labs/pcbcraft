@@ -12,6 +12,8 @@
 - Project-owned scoped [design rules](../pcb/design-rules.md), each with a stable id, a kind, a
   project, board or net-class scope, a value, a priority and separate live/full enabling, created,
   updated, removed and inspected through shared commands with undo and save/reopen.
+- [Rule sets](../formats/rule-sets.md): export a board's limits, the net classes and the scoped rules
+  as one file through shared commands/MCP, then preview and import it into another project.
 
 - Project-level [class definitions and dimensional resolution](../formats/net-classes.md), plus [persistent
   assignments](../formats/net-class-assignments.md), are available through shared commands/MCP.
@@ -151,6 +153,12 @@
   Shorts, new violations and incomplete DRC comparisons prevent publication, even when the same
   outline ambiguity appears before and after the proposed edit.
   Diagnostic rule overrides can be previewed but cannot change the limits used for apply.
+  Apply enforces a before-and-after board census gate inside the atomic publication check
+  (`apply_routing_proposal` and `apply_routing_proposal_with_census`), proving by SHA-256
+  record digests, object/layer/lock counts and resolved net memberships that existing
+  footprints, drawings, zones, circular arcs, retained tracks and vias stay untouched and that
+  only the declared tracks and vias are published; any mismatch rolls back publication with no
+  partial edit or history change.
   Removing pours after apply keeps them off through undo and redo until an explicit refill.
 - `Session::routing_job_report` takes ownership of the proposal. For a finished run it records
   baseline and candidate DRC (including resolved rules, parallel-run limits and unavailable
@@ -311,9 +319,12 @@
   [Interactive pair routing](../pcb/route-planning.md#interactive-pair-routing).
 - `pcb.route_bundle` routes 2 to 32 nets side by side along a 45° centerline at a constant gap,
   from pads, vias or track ends and optionally out to matching ends, in one undo step. Orders
-  that would cross, too-tight bends and copper within clearance are refused. Bends can be
+  that would cross, too-tight bends and copper within clearance are refused. Saved differential
+  pairs in the bundle can keep a gap of their own, chosen nets can get a wider one on both sides, and the
+  tracks can keep the spacing of their starts until they close up for their ends. Bends can be
   arcs about one centre, and a segment can step sideways. **Route › Track group** (Shift+X) drives it
-  from the canvas: pick the pads, click centerline vertices and finish on the far pads. No layer
+  from the canvas: pick the pads, click centerline vertices and finish on the far pads; its canvas menu keeps the
+  spacing of the pads or widens the gap around a net. No layer
   changes yet. See [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 - `pcb.resolve_bus_connections` resolves a schematic bus label by name (or sheet and label ID) to
   its board-side member airwires (`{footprint, pad, at}`) and pads (`{footprint, pad}`) in written

@@ -128,7 +128,7 @@ impl Scope {
     }
 
     /// Put set terms in canonical order; repeated ids are left for validation to refuse.
-    fn normalize(&mut self) {
+    pub(crate) fn normalize(&mut self) {
         for ids in [&mut self.boards, &mut self.net_classes].into_iter().flatten() {
             ids.sort();
         }
@@ -190,8 +190,9 @@ pub struct Draft {
     pub enabled: Enabled,
 }
 
-// The wire format is a string, not Serde's alternate externally tagged unit-variant object.
-fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
+/// Read a kind by its name. The wire format is a string, not Serde's alternate externally tagged
+/// unit-variant object.
+pub(crate) fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
     let name = String::deserialize(deserializer)?;
     Property::ALL.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
 }
@@ -216,7 +217,7 @@ impl<'de> Deserialize<'de> for Draft {
 
 impl Draft {
     /// Validate fields that do not depend on the open project's board and class catalogs.
-    fn validate_fields(&self) -> Result<(), String> {
+    pub(crate) fn validate_fields(&self) -> Result<(), String> {
         crate::named_catalog::validate_name("design rule", &self.name)?;
         let (min, max) = self.kind.range();
         if !(min..=max).contains(&self.value_nm) {
@@ -269,7 +270,7 @@ impl<'de> Deserialize<'de> for Rule {
 
 impl Rule {
     /// Build a rule from its identity, revision and authored fields.
-    fn from_draft(id: Uuid, revision: u32, draft: Draft) -> Self {
+    pub(crate) fn from_draft(id: Uuid, revision: u32, draft: Draft) -> Self {
         Self {
             id,
             revision,
@@ -283,7 +284,7 @@ impl Rule {
     }
 
     /// The authored fields, for comparison with a requested replacement.
-    fn draft(&self) -> Draft {
+    pub(crate) fn draft(&self) -> Draft {
         Draft {
             name: self.name.clone(),
             kind: self.kind,

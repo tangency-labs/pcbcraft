@@ -259,8 +259,17 @@ In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
 fields for a symbol, text note, net label, or sheet. Sheet parameter fields
 include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
 under the sheet prefix.
+Dismissible workspace cards publish `panel:TITLE:close` on the header ×, including
+when collapsed. Use the displayed title, such as `panel:Browser:close` or
+`panel:Net Inspector:close`. This leaves existing body actions available when expanded.
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
+Browser uses these controls and retains `browser:VIEW_ID:collapse` for compatibility.
+Net Inspector, Comments and Pour Inspector use these too. Pour Inspector
+collapses through `panel:Pour Inspector:collapse` or the legacy
+`pour_inspector:VIEW_ID:collapse` handle and keeps its rows, overview
+and close under `pour_inspector:VIEW_ID:`. Resizable panels add `:expand` and
+`:reset_size` to the Position menu where they apply.
 Wire appearance and bulk class edits use `net_properties:VIEW_ID:` followed
 by the typed net selection. Discover the current prefix with `ui.handles`
 after selecting the nets. Definition editors use
@@ -338,7 +347,8 @@ name, such as `copper:mounting:mode` or `opening:mounting_mask:width`.
 Custom dimensions appear after choosing Custom. The pad modal also exposes
 `cancel`. The inline footprint inspector uses
 `footprint_transform:VIEW_ID:FOOTPRINT_ID:KEY` for pose controls and
-`silkscreen`. For one selected capacitor, its **Placement constraints** publish
+`silkscreen`. For one selected capacitor, its **Placement constraints**, in the schematic
+and in PCB Layout, publish
 `properties:decoupling:VIEW_ID:KEY` with `pin`, `limit` and `clear`. Open `pin`
 before clicking `pin:component-N:PIN` for a pin of part `component-N`; see
 [decoupling distance](../pcb/decoupling.md#in-properties).

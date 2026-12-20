@@ -4463,9 +4463,10 @@ fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
         finished_hole: None,
     }]);
     let board = view(&session);
+    let board_id = board.target.board;
     let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     let recipe = Uuid::from_u128(0x123);
-    let mut content = json!({"board":board.target.board,"name":"Drill test","units":"mm","file_stem":"captured",
+    let mut content = json!({"board":board_id,"name":"Drill test","units":"mm","file_stem":"captured",
         "gerber_layers":[outline],"drill":true,"origin":{"kind":"board_zero"}});
     let run = |session: &mut Session, content: &serde_json::Value| {
         session
@@ -4491,6 +4492,18 @@ fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
         without_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1,
         with_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1
     );
+
+    let generated = session.export_fabrication_recipe(&json!({"board": board_id, "recipe": recipe})).unwrap();
+    assert_eq!(generated.record().recipe, recipe);
+    assert_eq!(generated.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["captured-Outline.gbr"]);
+    assert!(matches!(
+        session.export_fabrication_recipe(&json!({"board": board_id})),
+        Err(CommandError::InvalidParams(message)) if message.contains("non-nil UUID")
+    ));
+    assert!(matches!(
+        session.export_fabrication_recipe(&json!({"board": board_id, "recipe": recipe, "configuration": content})),
+        Err(CommandError::InvalidParams(message)) if message.contains("not both")
+    ));
 }
 
 /// A named build changes only X3 population and the manifest, never physical outputs.

@@ -475,129 +475,139 @@ impl Drc {
         let mut close = false;
         let mut cancel_deferred_frame = false;
         let width = if area.width() < 600. { area.width() } else { 300. };
-        let (rect, collapse) = workspace::floating_card_width(ui, ui.scope_id().with("board_drc"), "DRC", area, self.collapsed, true, width, |ui| {
-            properties::inspector_body(ui);
-            ui.horizontal(|ui| {
-                if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
-                    cancel_deferred_frame |= self.cancel();
-                }
-                if pcbcraft_chrome::controls::button(ui, "Run again").clicked() {
-                    action = Action::Rerun;
-                }
-                if pcbcraft_chrome::controls::button(ui, "Close").clicked() {
-                    close = true;
-                }
-            });
-            if self.waiting {
-                if let Some(progress) = self.queue.progress() {
-                    ui.label(progress.stage);
-                    let fraction = progress.completed as f32 / progress.total.max(1) as f32;
-                    pcbcraft_chrome::controls::progress(ui, "drc", fraction);
-                }
-            } else if let Some(notice) = &self.notice {
-                ui.label(shell::dim(notice));
-            }
-            let Some(ran) = self.result.as_ref().filter(|ran| ran.current(session, board)) else {
-                if !self.waiting && self.notice.is_none() {
-                    ui.label(shell::dim("Not run"));
-                }
-                return;
-            };
-            ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
-            let report = &ran.report;
-            if report.total == 0 {
-                ui.label("No problems found with the current rules.");
-            } else {
-                let summary: Vec<_> = report.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
-                ui.label(format!("{} issue{}: {}", report.total, if report.total == 1 { "" } else { "s" }, summary.join(", ")));
-            }
-            let mut rules = format!(
-                "Clearance {} · track ≥ {} · edge {} · ring ≥ {}",
-                units::label(report.rules.clearance_nm, unit),
-                units::label(report.rules.min_track_width_nm, unit),
-                units::label(report.rules.edge_clearance_nm, unit),
-                units::label(report.rules.min_annular_ring_nm, unit),
-            );
-            for (name, value) in [
-                ("hole to hole", report.hole_spacing.hole_to_hole_nm),
-                ("hole to copper", report.hole_spacing.hole_to_copper_nm),
-                ("mask sliver", report.solder_mask.min_mask_sliver_nm),
-            ] {
-                if let Some(value) = value {
-                    rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
-                }
-            }
-            ui.label(shell::dim(rules));
-            if let Some(hint) = &self.hidden_layers_hint {
-                ui.label(shell::dim(hint));
-            }
-            if self.deferred_frame_hint {
-                ui.label(shell::dim(NARROW_PANE_HINT));
-            }
-            if report.offset > 0 || report.next_offset.is_some() {
-                let pageable = !self.waiting;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(page_range(report));
-                    let previous = pcbcraft_chrome::controls::named_button(
-                        ui,
-                        pageable && !ran.trail.is_empty(),
-                        "Previous page",
-                        format!("board_drc:{}:page:previous", view.0),
-                    );
-                    if previous.clicked() {
-                        let mut trail = ran.trail.clone();
-                        trail.pop();
-                        action = Action::Page { trail };
+        let (rect, collapse, header_close) = workspace::named_floating_card_width(
+            ui,
+            ui.scope_id().with("board_drc"),
+            "DRC",
+            area,
+            self.collapsed,
+            true,
+            width,
+            "board_drc:collapse",
+            |ui| {
+                properties::inspector_body(ui);
+                ui.horizontal(|ui| {
+                    if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
+                        cancel_deferred_frame |= self.cancel();
                     }
-                    let next = pcbcraft_chrome::controls::named_button(
-                        ui,
-                        pageable && report.next.is_some(),
-                        "Next page",
-                        format!("board_drc:{}:page:next", view.0),
-                    );
-                    if next.clicked()
-                        && let Some(cursor) = &report.next
-                    {
-                        action = Action::Page { trail: ran.trail.iter().cloned().chain([cursor.clone()]).collect() };
+                    if pcbcraft_chrome::controls::button(ui, "Run again").clicked() {
+                        action = Action::Rerun;
+                    }
+                    if pcbcraft_chrome::controls::button(ui, "Close").clicked() {
+                        close = true;
                     }
                 });
-            }
-            // Each page keeps its own scroll position, so a new page starts at its first row.
-            egui::ScrollArea::vertical().id_salt(("board_drc_list", report.offset)).max_height(320.).show(ui, |ui| {
-                for (position, violation) in report.violations.iter().enumerate() {
-                    let index = report.offset + position;
-                    let text = format!("{} · {}", label(violation.kind), violation.message);
-                    let row = ui.add(egui::Button::selectable(self.focus == Some(index), text));
-                    automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
-                    if row.clicked() {
-                        self.focus = Some(index);
-                        self.waiver = None;
-                        action = Action::Focus { at: violation.at, board: ran.source.target(), index };
+                if self.waiting {
+                    if let Some(progress) = self.queue.progress() {
+                        ui.label(progress.stage);
+                        let fraction = progress.completed as f32 / progress.total.max(1) as f32;
+                        pcbcraft_chrome::controls::progress(ui, "drc", fraction);
                     }
-                    if self.focus == Some(index)
-                        && violation.can_be_waived()
-                        && pcbcraft_chrome::controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0)).clicked()
-                    {
-                        action = Action::Waive { index };
+                } else if let Some(notice) = &self.notice {
+                    ui.label(shell::dim(notice));
+                }
+                let Some(ran) = self.result.as_ref().filter(|ran| ran.current(session, board)) else {
+                    if !self.waiting && self.notice.is_none() {
+                        ui.label(shell::dim("Not run"));
+                    }
+                    return;
+                };
+                ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
+                let report = &ran.report;
+                if report.total == 0 {
+                    ui.label("No problems found with the current rules.");
+                } else {
+                    let summary: Vec<_> = report.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
+                    ui.label(format!("{} issue{}: {}", report.total, if report.total == 1 { "" } else { "s" }, summary.join(", ")));
+                }
+                let mut rules = format!(
+                    "Clearance {} · track ≥ {} · edge {} · ring ≥ {}",
+                    units::label(report.rules.clearance_nm, unit),
+                    units::label(report.rules.min_track_width_nm, unit),
+                    units::label(report.rules.edge_clearance_nm, unit),
+                    units::label(report.rules.min_annular_ring_nm, unit),
+                );
+                for (name, value) in [
+                    ("hole to hole", report.hole_spacing.hole_to_hole_nm),
+                    ("hole to copper", report.hole_spacing.hole_to_copper_nm),
+                    ("mask sliver", report.solder_mask.min_mask_sliver_nm),
+                ] {
+                    if let Some(value) = value {
+                        rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
                     }
                 }
-                let usable = !self.waiting;
-                let before = self.waiver;
-                let picked = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver);
-                // Selecting any waiver row, stale ones included, ends the finding's focus and its Waive… control.
-                if picked.is_some() || self.waiver != before {
-                    self.focus = None;
+                ui.label(shell::dim(rules));
+                if let Some(hint) = &self.hidden_layers_hint {
+                    ui.label(shell::dim(hint));
                 }
-                if let Some(picked) = picked {
-                    action = picked;
+                if self.deferred_frame_hint {
+                    ui.label(shell::dim(NARROW_PANE_HINT));
                 }
-            });
-        });
+                if report.offset > 0 || report.next_offset.is_some() {
+                    let pageable = !self.waiting;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(page_range(report));
+                        let previous = pcbcraft_chrome::controls::named_button(
+                            ui,
+                            pageable && !ran.trail.is_empty(),
+                            "Previous page",
+                            format!("board_drc:{}:page:previous", view.0),
+                        );
+                        if previous.clicked() {
+                            let mut trail = ran.trail.clone();
+                            trail.pop();
+                            action = Action::Page { trail };
+                        }
+                        let next = pcbcraft_chrome::controls::named_button(
+                            ui,
+                            pageable && report.next.is_some(),
+                            "Next page",
+                            format!("board_drc:{}:page:next", view.0),
+                        );
+                        if next.clicked()
+                            && let Some(cursor) = &report.next
+                        {
+                            action = Action::Page { trail: ran.trail.iter().cloned().chain([cursor.clone()]).collect() };
+                        }
+                    });
+                }
+                // Each page keeps its own scroll position, so a new page starts at its first row.
+                egui::ScrollArea::vertical().id_salt(("board_drc_list", report.offset)).max_height(320.).show(ui, |ui| {
+                    for (position, violation) in report.violations.iter().enumerate() {
+                        let index = report.offset + position;
+                        let text = format!("{} · {}", label(violation.kind), violation.message);
+                        let row = ui.add(egui::Button::selectable(self.focus == Some(index), text));
+                        automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
+                        if row.clicked() {
+                            self.focus = Some(index);
+                            self.waiver = None;
+                            action = Action::Focus { at: violation.at, board: ran.source.target(), index };
+                        }
+                        if self.focus == Some(index)
+                            && violation.can_be_waived()
+                            && pcbcraft_chrome::controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0)).clicked()
+                        {
+                            action = Action::Waive { index };
+                        }
+                    }
+                    let usable = !self.waiting;
+                    let before = self.waiver;
+                    let picked = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver);
+                    // Selecting any waiver row, stale ones included, ends the finding's focus and its Waive… control.
+                    if picked.is_some() || self.waiver != before {
+                        self.focus = None;
+                    }
+                    if let Some(picked) = picked {
+                        action = picked;
+                    }
+                });
+            },
+        );
         self.rect = rect;
         if collapse {
             self.collapsed = !self.collapsed;
         }
-        if close {
+        if close || header_close {
             cancel_deferred_frame |= self.deferred_frame_hint;
             cancel_deferred_frame |= self.cancel();
             self.clear_focus_hints();

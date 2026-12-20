@@ -150,11 +150,14 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
+            | crate::EXPORT_VARIANT_MATRIX
             | crate::CHECK_BOM
             | crate::COMPARE_BOM
             | net_classes::INSPECT
             | design_rules::INSPECT
             | design_rules::KINDS
+            | crate::rule_set::EXPORT
+            | crate::rule_set::PREVIEW
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES

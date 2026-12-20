@@ -747,10 +747,10 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    pitch beside the route's line also runs straight on. **O** again
    turns towards the pointer as before. Near the midpoint between a pair of pads the route can
    end on, a free point snaps to it, and near the horizontal or vertical line through that
-   midpoint it snaps onto the line, which is drawn to the midpoint, so the pair runs straight
+   midpoint it snaps onto the line, which is drawn dashed to the midpoint, so the pair runs straight
    into its end pads. The horizontal and vertical lines through the midpoint of the start pads
    snap the same way, so the pair can leave them straight. **Ctrl** turns this snapping off along
-   with the grid.
+   with the grid, and so does **Snap to grid** off in the Grid menu.
 4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline turns to come in centred on the pads, square to the line between
    them, and splits before them, so each track leaves the coupled run with a 45° leg where the
@@ -874,6 +874,23 @@ a path.
 - **Spacing.** Neighbouring tracks are `gap_nm` apart, edge to edge, along the whole
   centerline, through 45° and 90° turns too. The bundle is centred on the centerline. Positions round to whole
   nanometres, which can widen a gap by a few nanometres and never narrows one.
+- **Differential pairs.** With `pair_gap_nm` the two nets of each saved differential pair in the bundle
+  lie that far apart, and `gap_nm` separates the pairs and the single nets from each other. The gap
+  within a pair sets its impedance, so it stays the same when you widen `gap_nm`. Pairs and single
+  nets can be mixed, and a pair with one net in the bundle is an ordinary track. The starts of a pair must
+  lie next to each other: with another net between them, or for a pair that needs review, the command
+  refuses and names the pair. Each gap must keep the clearance between its own two nets.
+  `coupled_pairs` in the report lists the pairs and their lanes. Without
+  `pair_gap_nm` every gap is `gap_nm`, also within pairs.
+- **Wider gap around chosen nets.** `wide_starts` lists the nets to lay farther from the others, such as a
+  clock or strobe, by their index in `starts` counted from 0. They get `wide_gap_nm` on both sides in place of
+  `gap_nm`; the two parameters go together. With `pair_gap_nm`, either net of a differential pair stands for
+  the pair: the wide gap goes around it, and the gap within stays `pair_gap_nm`.
+- **Spacing of the starts.** With `keep_start_spacing` neighbouring tracks stay as far apart as their
+  starts, measured across the first segment of the centerline, until they close up in front of their ends.
+  Without it they close up to `gap_nm` right after the starts. Starts closer together than the gap asked
+  for spread to that gap. A pair with `pair_gap_nm` closes up to it about its middle, and the tracks beside it
+  keep their places. `lane_gaps_nm` in the report lists the gaps between the lanes from left to right.
 - **Width.** `width_nm` applies to every track. Without it each net uses its preferred width
   from its net classes or the board rules, so widths can differ within a bundle.
 - **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
@@ -896,7 +913,7 @@ centerline that runs along the row has every start at the same place across the 
 usually refused because the tracks would cross neighbouring pads.
 
 The command refuses, with the board, revision and history unchanged, when a start is on no net,
-two starts share a net, `gap_nm` is below the clearance between two neighbours, a bend is too
+two starts share a net, `gap_nm`, `pair_gap_nm` or `wide_gap_nm` is below the clearance between two neighbours, a bend is too
 short for the width of the bundle, or a track would come within clearance of another track, of
 other copper or of the board edge. The command also refuses when separate sections of the coupled run
 would bring neighbours closer than the requested gap. The message names the nets, the segment or the obstacle. The
@@ -905,7 +922,8 @@ changing anything.
 
 `length_spread_nm` is the difference between the longest and the shortest track; even it out
 with [Length tuning](length-tuning.md). Not yet covered: layer changes within
-the bundle. Two nets of a differential pair belong in [`pcb.route_pair`](#differential-pairs).
+the bundle. To route one differential pair on its own, or with via pairs, use
+[`pcb.route_pair`](#differential-pairs).
 
 ### Select a bus for routing
 
@@ -927,6 +945,8 @@ entries from `pads` in the same start/end order).
 
 ### Interactive group routing
 
+Try [Route a track group](track-group-spacing.md) on a six-resistor practice board to compare track and pair spacing.
+
 **Route › Track group** in the Layout ribbon's Route menu, or **Shift+X**, arms the canvas client of
 `pcb.route_bundle` on the active copper layer. As for a pair, every preview is the command's `dry_run`
 on the view's copper worker, and finishing is one undo step.
@@ -937,23 +957,37 @@ on the view's copper worker, and finishing is one undo step.
    the group then stays as it is. The centerline starts in the middle of the pads and takes the same
    keys as [a pair](#interactive-pair-routing): **/** flips the posture, **Ctrl+/** switches 45° and 90°
    corners, **O** steps sideways, and **.**, **,** or the wheel
-   over the canvas with **Alt** held change the corner radius. As for a pair, the route ends at the
+   over the canvas with **Alt** held change the corner radius. **Alt+.** and **Alt+,**, or the wheel
+   with **Alt** and **Shift** held, make the track gap larger and smaller in round numbers, down to the
+   clearance of the picked nets. They never change the gap within a differential pair. As for a pair, the route ends at the
    pointer and stops short of it where a step has no room. A vertex is fixed only once the dry run
    for that click passes; a refused click, such as one back along the last run, keeps the route as it
    was and shows why.
 3. Click another pad of one of the nets to finish there. Every other net ends on its pad nearest to the
    clicked one, on the same footprint if it has one there. The pads of these nets are outlined once the
-   route has left its start, and a click on a pad of another net is refused with the name of its net. **Enter**, **End** or a double-click finishes
+   route has left its start, and a click on a pad of another net is refused with the name of its net.
+   Near the horizontal or vertical line through the middle of the row of these pads nearest the pointer, a free
+   point snaps onto the line, which is drawn dashed to that middle, so the group runs straight into the row.
+   **Ctrl** turns this off along with the grid, and so does **Snap to grid** off in the Grid menu. **Enter**, **End** or a double-click finishes
    at the last vertex without end pads.
 4. To route a group from both sides, finish the first half beside its last vertex and start the second
    at the other pads. Where tracks of all the nets end in the open side by side on this layer, their ends
    are marked. Near them the route runs to them, in line with the old tracks, and a click finishes there.
-   Where the old tracks lie about as far apart as the **Track gap** would lay the new ones, the new ones
-   take the old half's gap and run straight into them. Others close up or spread to them, up to three
+   Where the old tracks lie about as far apart as the **Track gap**, and the **Pair gap** within pairs, would lay the new ones, the new ones
+   take the old half's gaps and run straight into them. Others close up or spread to them, up to three
    times their own width across. For up to 64 combinations per starting end, the router chooses the tightest group
    across the row. Above that limit it takes the nearest end of each net to the starting end. The nets have to lie in the same order in both halves. Rounded bends
    lay three or more tracks a few nanometres wider apart than the gap, so they cannot meet tracks that
    lie at the clearance; the pointer then says so, and sharp corners meet them.
+
+To keep the tracks as far apart as their start pads until they close up for the end pads, right-click the
+canvas and choose **Keep pad spacing**. It stays on for later groups in this view until you choose it again.
+Pads closer together than **Track gap** spread to that gap. Tracks that their pads keep farther apart than the
+gaps also close up to the open ends of an earlier half.
+
+To give a clock or strobe more room, right-click its start pad and choose **Wider gap around this net**. The
+gap goes on both sides of that net, and of the whole pair for a net of a picked differential pair. A second
+time takes it back.
 
 **Backspace** takes back the last vertex, then the last pad. **Esc** drops the group, and a second
 **Esc** the tool. A group stays on one layer: **V** says so, and changing the active layer drops the
@@ -962,9 +996,22 @@ can vias be ends.
 
 **Track width**, **Track gap** and **Corner radius** take the place of the track and via sizes in the
 ribbon. Each net keeps the width of its own rules until you enter one; the field reads *By net* while
-they differ. The gap starts as the largest clearance of the picked nets. The live MCP targets are
-`toolbar:Route:menu:Track group`, `routing_size:{view}:group_width`, `group_gap` and `group_radius`, and
-the `canvas_menu:{view}:route_bundle:…` rows.
+they differ. The gap starts as the largest clearance of the picked nets. That is the closest the rules
+allow; single-ended buses usually want more room against crosstalk. A chosen gap is kept for later
+groups in this view until the board or its rules change.
+
+While both nets of a saved differential pair are picked, **Pair gap** joins the fields. It is the gap
+within every picked pair and starts as for [the pair tool](#interactive-pair-routing): the larger clearance of
+the two nets, or the largest one over several pairs. **Track gap** is then the space between the pairs
+and other tracks. The tool sends the two as `pair_gap_nm` and `gap_nm`.
+
+While a net has the wider gap, **Wide gap** joins the fields. It is twice the **Track gap**, also when that
+changes, until you enter one, and never less than the **Track gap**. **Alt+.** and **Alt+,** step the
+**Track gap** only.
+
+The live MCP targets are
+`toolbar:Route:menu:Track group`, `routing_size:{view}:group_width`, `group_gap`, `group_pair_gap` (with a
+complete pair only), `group_wide_gap` (with a wider gap only) and `group_radius`, and the `canvas_menu:{view}:route_bundle:…` rows.
 
 ## Measurement
 
