@@ -72,6 +72,27 @@ fn export_step_writes_the_assembly_through_mcp() {
     assert_eq!(occurrences(&std::fs::read(&board).unwrap()), 3);
 }
 
+#[test]
+fn export_step_through_mcp_follows_variant_population() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lite.step");
+    let mut session = pcbcraft_engine::Session::default();
+    session.open_snapshot(example());
+    let id = "11110000-0000-4000-8000-000000000001";
+    session.apply("project.create_variant", &json!({"variant": id, "name": "Lite", "expected_revision": session.revision()})).unwrap();
+    session
+        .apply(
+            "project.set_variant_population",
+            &json!({"variant": id, "population": {"component-8": false}, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let mut cli = CliHeadless::new(Headless::with_scope(SessionScope::Edit, session.snapshot()));
+    let report = reply(&export(&mut cli, json!({"path": path, "variant": "Lite"})));
+    assert_eq!(report["components"].as_array().unwrap().len(), 13);
+    assert_eq!(report["excluded"][0]["reference"], "R1");
+    assert_eq!(occurrences(&std::fs::read(path).unwrap()), 14);
+}
+
 /// Discovery marks `pcb.export_step` `"allowed": false` exactly where `execute` refuses it with
 /// `out_of_scope`: in a read-only session, in the detailed list and in `describe_command`, and
 /// `allowed_only` leaves it out there. An edit session lists it unmarked.
